@@ -29,6 +29,7 @@ import {
 } from "../artifacts/signatures.js";
 import { ed25519Verify, publicKeyFromRaw, signedBytes } from "../crypto/index.js";
 import { DacsError } from "../errors.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   assertDemosCciResponseBounds,
   identityBundleHash,
@@ -3318,6 +3319,10 @@ async function authenticatePartyComponent<TKey>(
   deps: CapturedPartyVetDeps<TKey>,
   expectedSigner?: Readonly<Pick<ComponentSignature, "algorithm" | "signer">>,
 ): Promise<void> {
+  if (separator === "dacs-composite:v1:" &&
+      !recordSigningBytes(artifact, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
+    throw new DacsError("party Vet composite cannot be checked");
+  }
   let verdict: Awaited<ReturnType<typeof verifyComponentSignature<TKey>>>;
   try {
     verdict = await verifyComponentSignature(
@@ -3925,17 +3930,17 @@ async function partyVetCoreCaptured<TKey>(
   if (new Set(claimRefs).size !== claimRefs.length) {
     throw new DacsError("party Vet IdentityBundle repeats a claim reference");
   }
-  const bundleHash = identityBundleHash(request.identityBundle);
+  const presentation = recordSigningBytes(request.identityBundle, "IdentityBundle", isIdentityBundle);
+  if (!presentation.ok) {
+    throw new DacsError("party Vet requires a current IdentityBundle and BundleRequirement");
+  }
   let presentationValid = false;
   try {
     presentationValid = (
       await deps.verifyIdentityPresentation(
         deepFreeze({
           bundle: snapshot(request.identityBundle, "party Vet presentation bundle"),
-          signedBytes: signedBytes(
-            "dacs-bundle-presentation:v1:",
-            bundleHash,
-          ),
+          signedBytes: presentation.value.bytes,
         }),
       )
     ) === true;
@@ -4287,6 +4292,11 @@ async function partyVetCoreCaptured<TKey>(
             ...(plan.warnings !== undefined ? { warnings: plan.warnings } : {}),
             generatedAt,
           };
+          const { algorithm, signer } = compositeEffectDeps.componentSigner;
+          const signature = { algorithm, signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+          const input = recordSigningBytes(unsignedRecord, "CompositeVerificationRecord", (value) =>
+            isRecord(value) && isCompositeVerificationRecord({ ...value, signature }));
+          if (!input.ok) throw new DacsError("party Vet composite draft is malformed");
           return signComponentArtifact(
             snapshot(unsignedRecord, "unsigned party Vet composite"),
             "dacs-composite:v1:",

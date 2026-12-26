@@ -1,4 +1,6 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
+import { RUNS } from "../ingress/signing/signer-runs.js";
+import * as signing from "../../src/ingress/v1/signing/record-signing-bytes.js";
 
 import {
   publishListingCore,
@@ -488,6 +490,28 @@ describe("publishListingCore (§6.3.4 versioned + write-once — #29/#46)", () =
       /indeterminate.*registry-unavailable.*LP-6/,
     );
     expect(deps.stats.creates).toBe(0);
+  });
+
+  test("offers only a checked Listing draft to the signer and writer", async () => {
+    const deps = fakeDeps();
+    const signDraft = vi.spyOn(deps, "sign");
+    const write = vi.spyOn(deps, "writeArtifact");
+    for (const run of [RUNS.RevocationMarker, RUNS.IdentityBundle, RUNS.CompositeVerificationRecord,
+      RUNS.RailDefinition, RUNS.PayeeBoundAgreementDocument, RUNS.FinalityCommitmentRecord, RUNS.SettlementEvidence]) {
+      await expect(publishListingCore((await run()).record as ListingDraft, deps)).rejects.toThrow();
+    }
+    const build = signing.recordSigningBytes;
+    const check = vi.spyOn(signing, "recordSigningBytes").mockImplementationOnce((record, kind) => build(record, kind, () => false));
+    try {
+      await expect(publishListingCore(listing(), deps)).rejects.toThrow("Listing draft cannot be signed");
+    } finally {
+      check.mockRestore();
+    }
+    expect(signDraft).not.toHaveBeenCalled();
+    expect(write).not.toHaveBeenCalled();
+    await publishListingCore(listing(), deps);
+    expect(signDraft).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenCalledTimes(1);
   });
 
   test("publishes a normative signed v1 and returns its exact LR-1 pin", async () => {

@@ -3,7 +3,7 @@ import { types as nodeTypes } from "node:util";
 import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { signedBytes } from "../crypto/index.js";
 import type { AnchorReceipt } from "../artifacts/types.js";
-import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
+import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   isAnchorReceipt,
   isAttestationRef,
@@ -345,6 +345,14 @@ const isSafeUint = (value: unknown): value is number =>
   typeof value === "number" && Number.isSafeInteger(value) && value >= 0 &&
   !Object.is(value, -0);
 const clone = <T>(value: T): T => structuredClone(value);
+
+function evidenceBytes(evidence: unknown, evidenceHash: string): Uint8Array {
+  const input = recordSigningBytes(evidence, "SettlementEvidence", isSettlementEvidence);
+  if (!input.ok || input.value.recordHash !== evidenceHash) {
+    throw new Error("durable evidence publication signature is not authenticated");
+  }
+  return input.value.bytes;
+}
 
 function hasExactJcsView(value: unknown, seen = new WeakSet<object>()): boolean {
   if (value === undefined || typeof value === "function" || typeof value === "symbol" ||
@@ -2018,10 +2026,7 @@ class DurableCoordinator {
       SellerFulfilmentDeps["verifyEvidenceSignature"]
     >[0] = {
       evidence: clone(result.evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        result.evidenceHash,
-      ),
+      signedBytes: evidenceBytes(result.evidence, result.evidenceHash),
       signature: clone(result.evidence.signature),
       expectedSigner,
     };
@@ -4039,10 +4044,7 @@ class DurableCoordinator {
       SellerFulfilmentDeps["verifyEvidenceSignature"]
     >[0] = {
       evidence: clone(input.evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        input.evidenceHash,
-      ),
+      signedBytes: evidenceBytes(input.evidence, input.evidenceHash),
       signature: clone(input.evidence.signature),
       expectedSigner,
     };

@@ -19,6 +19,7 @@ import {
   isComponentSignature,
   isDeliverableSpec,
   isPhaseStep,
+  isSettlementEvidence,
   signComponentArtifact,
   type BuildComponentSignatureOptions,
 } from "../artifacts/index.js";
@@ -28,6 +29,7 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
 import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
 import {
@@ -2551,16 +2553,20 @@ async function verifySignedEvidence(
   deps: SellerFulfilmentDeps,
 ): Promise<{ status: "ok" } | { status: "invalid" | "indeterminate"; reason: string }> {
   let input: Parameters<SellerFulfilmentDeps["verifyEvidenceSignature"]>[0];
+  const signing = recordSigningBytes(evidence, "SettlementEvidence", isSettlementEvidence);
+  if (!signing.ok) {
+    return { status: "indeterminate", reason: `SettlementEvidence cannot be checked (${signing.error.code})` };
+  }
+  if (signing.value.recordHash !== evidenceHash) {
+    return { status: "indeterminate", reason: "SettlementEvidence does not match its signed scope" };
+  }
   let evidenceBefore: string;
   let signatureBefore: string;
   let bytesBefore: string;
   try {
     input = {
       evidence: structuredClone(evidence),
-      signedBytes: signedBytes(
-        ARTIFACT_SEPARATORS.SettlementEvidence,
-        evidenceHash,
-      ),
+      signedBytes: signing.value.bytes,
       signature: structuredClone(evidence.signature),
       expectedSigner,
     };
@@ -2784,6 +2790,10 @@ async function publishEvidence(
   let signedScopeCanonical: string;
   let evidenceHash: string;
   try {
+    const signature = { algorithm: evidenceSigner.algorithm, signer: evidenceSigner.signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+    const input = recordSigningBytes(evidence, "SettlementEvidence", (value) =>
+      isRecord(value) && isSettlementEvidence({ ...value, signature }));
+    if (!input.ok) throw new TypeError(`SettlementEvidence cannot be signed (${input.error.code})`);
     signed = await signComponentArtifact(
       evidence,
       ARTIFACT_SEPARATORS.SettlementEvidence,

@@ -1,6 +1,13 @@
 // Gives signingBytesFor one record of every listed type, made and signed by the package's own signers with keys made
 // in memory, and records that it has to refuse.
-import { beforeAll, describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import { contentHash } from "../../../src/canonical/hash.js";
+import { createFixedPriceAgreementSigningPlan } from "../../../src/negotiate/fixedPriceExchange.js";
+import { evaluateRailAvailabilitySelection } from "../../../src/registry/railAvailability.js";
+import { commitmentReceiptTime } from "../../../src/wire/commitment.js";
+import * as validation from "../../../src/wire/validate.js";
+import { WireError } from "../../../src/wire/index.js";
+import { bytes, committedPurchase } from "../../wire/committedPurchaseFixture.js";
 import {
   identityBundleHash, signComponentArtifact, siwdBundleResource, verifyComponentSignature, type ComponentSignature, type DomainSeparator,
   type IdentityBundle,
@@ -330,4 +337,94 @@ describe("the check that the caller brings", () => {
     }
     expect(asked).toBe(0);
   });
+});
+
+const variedField = {
+  Listing: "listingVersion", RevocationMarker: "revokedAt", IdentityBundle: "presentedAt",
+  CompositeVerificationRecord: "generatedAt", RailDefinition: "railVersion",
+  PayeeBoundAgreementDocument: "generatedAt", FinalityCommitmentRecord: "createdAt", SettlementEvidence: "observedAt",
+} as const;
+
+for (const type of Object.keys(variedField) as (keyof typeof variedField)[]) {
+  for (let batch = 0; batch < 4; batch++) {
+    it(`matches the signed scope of 500 seeded ${type} records in batch ${batch + 1}`, () => {
+      const { domain, passes } = KINDS[type];
+      const base = recordOf(type);
+      const field = variedField[type];
+      let seed = 0x7d13ab + batch;
+      for (let i = 0; i < 500; i++) {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        const record = { ...base, [field]: Number(base[field]) + 1 + seed };
+        const hash = type === "IdentityBundle" ? identityBundleHash(record as unknown as IdentityBundle) : contentHash(record);
+        const input = given(recordSigningBytes(record, type, passes));
+        expect(text(input.bytes), String(i)).toBe(domain + hash);
+      }
+    });
+  }
+}
+
+it("only builds a payee-bound signing plan for a complete Agreement draft", () => {
+  const plan = (value: unknown) => createFixedPriceAgreementSigningPlan(value as Parameters<typeof createFixedPriceAgreementSigningPlan>[0]);
+  const draft = draftOf("PayeeBoundAgreementDocument");
+  expect(plan(draft).agreementHash).toBe(contentHash(draft));
+  delete draft.terms;
+  expect(() => plan(draft)).toThrow();
+  for (const type of Object.keys(variedField) as RecordType[]) {
+    if (type !== "PayeeBoundAgreementDocument") expect(() => plan(recordOf(type))).toThrow();
+  }
+});
+
+it("refuses other record kinds as rails before checking signatures", () => {
+  const authority = {
+    stewardClaim: null, stewardPublicKey: null, pinnedRailDigest: null, sessionState: "new",
+    operatorContext: { source: "local-operator-policy", production: true }, operatorPreflightOk: true,
+  };
+  for (const type of Object.keys(variedField) as RecordType[]) {
+    const result = evaluateRailAvailabilitySelection(recordOf(type), authority);
+    expect(result, type).toMatchObject(type === "RailDefinition"
+      ? { decision: "indeterminate", reason: "steward-unavailable" }
+      : { decision: "error", reason: "malformed-rail" });
+  }
+});
+
+function doubled(value: object): Buffer {
+  const [name, first] = Object.entries(value)[0]!;
+  return Buffer.from(`{${JSON.stringify(name)}:${JSON.stringify(first)},${JSON.stringify(value).slice(1)}`);
+}
+
+it("stops a repeated member before checking that record or reading the receipt", async () => {
+  const p = await committedPurchase();
+  const read = vi.fn(() => "valid");
+  const reader = Object.assign(read, { chainIdentity: p.scope.binding.profile.chainIdentity });
+  const verify = vi.spyOn(validation, "verifyEd25519");
+  try {
+    for (const [part, priorChecks] of [["listing", 0], ["anchored", 1], ["agreement", 2]] as const) {
+      verify.mockClear();
+      const raw = (key: typeof part) => key === part ? doubled(p[key]) : bytes(p[key]);
+      await expect(commitmentReceiptTime(raw("anchored"), raw("agreement"), raw("listing"), reader, p.scope))
+        .rejects.toBeInstanceOf(WireError);
+      expect(verify, part).toHaveBeenCalledTimes(priorChecks);
+      expect(read).not.toHaveBeenCalled();
+    }
+  } finally {
+    verify.mockRestore();
+  }
+});
+
+it("stops a different record in the commitment after checking only the Listing", async () => {
+  const p = await committedPurchase();
+  const read = vi.fn(() => "valid");
+  const reader = Object.assign(read, { chainIdentity: p.scope.binding.profile.chainIdentity });
+  const verify = vi.spyOn(validation, "verifyEd25519");
+  try {
+    for (const record of [p.listing, p.agreement, recordOf("SettlementEvidence")]) {
+      verify.mockClear();
+      await expect(commitmentReceiptTime(bytes({ ...p.anchored, record }), bytes(p.agreement), bytes(p.listing), reader, p.scope))
+        .rejects.toMatchObject({ code: "continuation_commitment_invalid" });
+      expect(verify).toHaveBeenCalledTimes(1);
+      expect(read).not.toHaveBeenCalled();
+    }
+  } finally {
+    verify.mockRestore();
+  }
 });

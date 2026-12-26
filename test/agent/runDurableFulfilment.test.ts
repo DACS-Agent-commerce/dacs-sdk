@@ -2452,6 +2452,21 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
     },
   );
 
+  test("a paid delivery retains its audit signature and evidence when the publication answer is lost", async () => {
+    const h = durableHarness();
+    const audit = vi.spyOn(h.deps.auditSourceCommitmentSigner, "sign");
+    const evidence = vi.spyOn(h.deps.evidenceSigner, "sign");
+    h.loseAfter.add("evidence");
+    const run = (workerId: string) => runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
+    expect((await run("first")).decision).toBe("indeterminate");
+    const result = await run("second");
+    expect(result.decision).toBe("completed");
+    expect(await run("third")).toEqual(result);
+    expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+    expect(audit).toHaveBeenCalledTimes(1);
+    expect(evidence).toHaveBeenCalledTimes(1);
+  });
+
   test("evidence response loss survives signer rotation and returns the original signature", async () => {
     const h = durableHarness();
     h.loseAfter.add("evidence");

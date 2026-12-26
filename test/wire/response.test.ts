@@ -44,3 +44,15 @@ it("requires the seller-signed request hash to match the buyer's retained reques
   await expect(Promise.resolve().then(() => wire.verifyWireResponse(f.request, { ...f.received, header })))
     .rejects.toMatchObject({ code: "peer_response_mismatch" });
 });
+
+it("authenticates the seller response to a payment request", async () => {
+  const x = await wireWorld();
+  const payload = { ...x.request, path: wire.DACS_SELLER_HTTP_PATHS.payments };
+  const body = { status: "delivered" };
+  const text = JSON.stringify(body);
+  const header = await wire.signWireResponse(payload, 200, text, { ...x.context, signer: x.seller, now: x.options.now });
+  const answer = await wire.verifyWireResponse(payload, {
+    header, status: 200, body: Buffer.from(text), now: x.options.now, binding: x.binding, local: x.local,
+  });
+  expect(answer.body).toEqual(body);
+});

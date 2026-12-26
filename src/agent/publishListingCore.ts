@@ -20,6 +20,7 @@ import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError, SubstrateError } from "../errors.js";
+import { recordSigningBytes } from "../ingress/v1/signing/record-signing-bytes.js";
 import type { OwnedAnchorScan } from "../substrate/anchorResolution.js";
 import type { AnchorWriteOnceOptions } from "../substrate/SubstrateAdapter.js";
 import type { Signer } from "../crypto/byteSignerTypes.js";
@@ -534,6 +535,9 @@ export async function publishListingCore(
     }
   }
 
+  if (!recordSigningBytes(listing, "Listing", isListingDraft).ok) {
+    throw new DacsError("Listing draft cannot be signed");
+  }
   const signed = await signComponentArtifact(
     listing,
     ARTIFACT_SEPARATORS.Listing,

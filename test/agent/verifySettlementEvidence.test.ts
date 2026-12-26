@@ -470,6 +470,18 @@ describe.skipIf(!haveVectors)("verifySettlementEvidence — settlement decision 
   });
 
   // Key-dependent verdicts (error / indeterminate / signature-fail).
+  test("malformed evidence stops before key resolution and signature verification", async () => {
+    const ev = payment();
+    ev.phaseIndex = 0;
+    const resolvePublicKey = vi.fn(async () => new Uint8Array(32));
+    const verify = vi.fn(() => { throw new Error("verifier unavailable"); });
+    const result = await verifySettlementEvidence(ev, paymentAuthenticatedContext(), { resolvePublicKey, verify });
+    expect(result.decision).toBe("fail");
+    expect(result.reasons).toContain("evidence has no bytes that a signature could cover");
+    expect(resolvePublicKey).not.toHaveBeenCalled();
+    expect(verify).not.toHaveBeenCalled();
+  });
+
   test("unresolvableKey → indeterminate", async () => {
     const ev = payment();
     const r = await verifySettlementEvidence(ev, paymentAuthenticatedContext(), {
