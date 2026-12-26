@@ -447,7 +447,7 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
-    // The agent's own records of an order, read by the store before an ended order gives its place back.
+    // The agent's own records of an order: the store reads them before an ended order gives its place back, and so does the host's reader.
     const orderReaders = { retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId), retainsOrder: (jobId) => agent.stageOf(jobId) !== null };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
@@ -536,8 +536,7 @@ export async function startSellerHost(options) {
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }).state,
-      retainsCommitmentWork: (jobId) => agent.retainsCommitmentWork(jobId),
-      holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId) });
+      ...orderReaders });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
     const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: target => inspectWireOperation(journal, target), admissionTransaction: admission,
