@@ -328,6 +328,45 @@ for (const outcome of ['commits', 'rolls back']) {
   });
 }
 
+test('a declined send waits one read deadline for the writer and keeps the prepared CREATE', async (t) => {
+  const w = approvingWallet(t), first = w.input(), other = otherOrder(w, first);
+  const asking = Promise.withResolvers(), decision = Promise.withResolvers();
+  const signing = Promise.withResolvers(), signature = Promise.withResolvers();
+  const journal = w.open({ approveSendAhead: () => { asking.resolve(); return decision.promise; } });
+  t.after(() => journal.close());
+  const send = delegated(journal, first);
+  await Promise.race([asking.promise, send]);
+  const prepared = w.marker(first.logicalAddress);
+  assert.equal(prepared.disposition, 'prepared');
+  w.grant.beforeSign = () => { signing.resolve(); return signature.promise; };
+  const second = delegated(journal, other);
+  await Promise.race([signing.promise, second]);
+
+  // Advance only the refusal's timer while the other job holds the writer.
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const reason = declined();
+  let refusal;
+  const result = send.catch((error) => { refusal = error; });
+  try {
+    decision.reject(reason);
+    await nextTurn();
+    t.mock.timers.tick(199);
+    await nextTurn();
+    assert.equal(refusal, undefined);
+    t.mock.timers.tick(1);
+    await nextTurn();
+    assert.equal(refusal, reason);
+  } finally {
+    t.mock.timers.reset();
+    await endSignature({ second, signature });
+    await result;
+  }
+  await assert.rejects(delegated(journal, first, { resume: true }), { code: 'explicit_resume_required' });
+  assert.deepEqual(w.marker(first.logicalAddress), prepared);
+  assert.equal((await scopeOf(journal, first)).hash, prepared.hash);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
 test('a delegated broadcast observes committed sending after another signature rolls back', async (t) => {
   const w = approvingWallet(t), pair = await overlap(w);
   const { journal, first, seen, send } = pair;

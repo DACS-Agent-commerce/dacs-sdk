@@ -10,6 +10,8 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { BUYER, LOCAL, SELLER, cryptoCalls, importSellerKey, keyFixture, openOptions, requestPayload, responsePayload, testBinding, verifiesUnder, walletFor, wire } from './helpers/seller-key-fixture.mjs';
 
 const { openSellerKey } = await importSellerKey();
+const { createAnswerSigners } = await import('../src/dacs/answer-signers.mjs');
+const { testEffectBoundary } = await import('./helpers/agent-signing.mjs');
 const { isFinalRefusal } = await import('../src/dacs/final-command-refusal.mjs');
 const { NO_EFFECT_ERRORS } = await import('../src/dacs/seller-agent.mjs');
 const binding = await testBinding();
@@ -49,7 +51,7 @@ async function openKey(t) {
       assert.equal(cryptoCalls.signs, before, `${leg}: no signature`);
     }
   };
-  return { sign, refuses };
+  return { key, sign, refuses };
 }
 
 test('the key signs the final refusal of a delegated proposal in its one form, for each final code, with and without a message', async (t) => {
@@ -151,6 +153,30 @@ test('the key refuses a delegated refusal for another route, a success, a refusa
       [503, 'operation_uncertain'], [503, 'seller_stopped'], [503, 'seller_source_unavailable']].map(([status, error]) => [`${status} ${error}`, textOf(request, { error, message: error }), { payload, status }]),
     ['a top-level error in place of the wrapped form', canonicalize(REFUSAL), { payload }],
   ]);
+});
+
+async function paymentProgress(t, answer) {
+  const { key } = await openKey(t), local = () => LOCAL;
+  const { effectBoundary } = testEffectBoundary({ binding, currentLocal: local });
+  const { signAnswer } = createAnswerSigners({ roles: key, effectBoundary, binding, local });
+  const { payload, request } = commandRequest({ path: PATHS.payments, requestId: 'TEST-payment' });
+  const text = textOf({ ...request, agreementHash: payload.agreementHash }, answer);
+  const bytes = wire.wireEnvelopeSigningBytes(responsePayload(payload, 200, text));
+  return { bytes, sign: () => signAnswer({ request: payload, status: 200, text, live: () => true }, (signer) => signer.sign(bytes)) };
+}
+
+test('the seller key signs one held answer for the delegated payment command', async (t) => {
+  const { bytes, sign } = await paymentProgress(t, { status: 'held', reason: 'payment_in_progress' });
+  const before = cryptoCalls.signs;
+  assert.ok(verifiesUnder(SELLER, bytes, await sign()));
+  assert.equal(cryptoCalls.signs - before, 1);
+});
+
+test('the seller key refuses a changed payment status even when the response hash covers it', async (t) => {
+  const { sign } = await paymentProgress(t, { status: 'accepted', reason: 'payment_in_progress' });
+  const before = cryptoCalls.signs;
+  await assert.rejects(sign(), { code: 'seller_key_role_refused', details: 'not-payment-progress' });
+  assert.equal(cryptoCalls.signs, before);
 });
 
 test('the refusal purpose signs a top-level error as before, and never the wrapped form', async (t) => {
