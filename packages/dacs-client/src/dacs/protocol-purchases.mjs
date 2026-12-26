@@ -422,8 +422,8 @@ export function protocolApprovalFields(operation) {
 function pendingPaymentId(row, time) {
   const p = row?.state?.protocol;
   if (row?.status !== 'settled_verified' || p?.sellerSuspension || !p?.sessionBegin?.scope || !(p.sessionCommandCapability?.expiresAt > time)) return;
-  const [id, entry] = routeEntries(p, DACS_SELLER_HTTP_PATHS.payments)[0] ?? [];
-  if (entry && !entry.resumeOf && unanswered(entry) && p.sellerRequests?.[sessionRequestKey(id)]?.undecided && !resumeHead(p)) return id;
+  const [id, entry] = routeEntries(p, DACS_SELLER_HTTP_PATHS.payments)[0] ?? [], [, head] = resumeHead(p) ?? [];
+  if (entry && !entry.resumeOf && unanswered(entry) && p.sellerRequests?.[sessionRequestKey(id)]?.undecided && !(head && (unanswered(head) || head.refusedUnsent))) return id;
 }
 
 const lateResume = (p, time) => {

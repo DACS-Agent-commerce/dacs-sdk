@@ -334,6 +334,44 @@ test('a progress lookup after a declined delivery leads to one linked report in 
   assert.deepEqual([entriesOn(b, p).at(-1)[1].resumeOf, effectsOf(b, p).deliverable], [next, 0]);
 });
 
+test('a slow declined resume followed by an undecided report offers the report for the next resume, also after restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
+  const slowDecline = () => {
+    let release;
+    const waiting = new Promise((resolve) => { release = resolve; });
+    b.approval.script.push(async (_request, grant) => {
+      b.advanceBoth(10_000);
+      await waiting;
+      grant.outcome = 'released';
+      throw Object.assign(new Error('TEST the operator declined the delivery'), { code: 'approval_required' });
+    });
+    b.changeNext(PAYMENTS, (answer) => { release(); return answer; });
+    return () => release();
+  };
+  let release = slowDecline();
+  try { await p.call('reportWalletResult', { txHash: b.buyerPays(p) }); } finally { release(); }
+  const [[firstId], [linkedId]] = entriesOn(b, p);
+  release = slowDecline();
+  try { await p.call('protocolRecheck', { resumeSuspensionId: linkedId }); } finally { release(); }
+  const resumeId = entriesOn(b, p).at(-1)[0];
+  assert.equal(entriesOn(b, p).at(-1)[1].answer.result.answer.reason, 'payment_in_progress');
+  await p.call('protocolRecheck');
+  const [plainId, plain] = entriesOn(b, p).at(-1);
+  assert.notEqual(plainId, resumeId);
+  assert.deepEqual([plain.resumeOf, plain.stage, plain.answer], [undefined, 'pending', undefined]);
+  b.restart();
+  const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
+  const view = protocolView(b.stored(p.id), { now: b.now });
+  assert.deepEqual([view.sellerSuspension, view.resumeSuspensionId], [undefined, plainId]);
+  assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 2]);
+  await p.call('protocolRecheck', { resumeSuspensionId: plainId });
+  assert.equal(entriesOn(b, p).at(-1)[1].resumeOf, plainId);
+  assert.notEqual(firstId, plainId);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable], [1, 1]);
+});
+
 test('a late report of an indeterminate payment records one send and waits after an unsigned undecided answer', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true });
   const p = await answeredFirstClaim(b, resignedAnswer(b, () => ({ status: 'indeterminate', reason: 'demos-amount-unreadable' })));
