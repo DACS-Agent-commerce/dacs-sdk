@@ -190,7 +190,8 @@ test('the anchor is bound to the claimed request', async () => {
 });
 
 test('the anchor is bound to the exact signed CREATE', async () => {
-  const w = await stoppedAt(), unread = (change) => over(w, () => { editRow(w, ({ protocol }) => { delete protocol.agreement; }); change?.(); });
+  // Before the plan is adopted, only the wallet's history names the signed bytes.
+  const w = await stoppedAt('broadcast'), unread = (change) => over(w, () => { editRow(w, ({ protocol }) => { delete protocol.agreement; }); change?.(); });
   journalAs(w, (key, value) => (isSigned(key) ? [[key, { ...value, bytes: Buffer.from(` ${Buffer.from(value.bytes, 'base64')}`).toString('base64') }]] : undefined));
   assert.deepEqual(await unread(), unavailable(w), 'one more space under the old hash');
   signedInstead(w, { change: later });
@@ -207,6 +208,10 @@ test('the anchor is bound to the exact signed CREATE', async () => {
   w.rows = undefined; w.node.created = [w.sent];
   assert.deepEqual(await unread(() => editClaim(w, (claim) => { const copy = { ...claim }; delete copy.feeCeilingOs; return copy; })), unavailable(w), 'a claim without a limit');
   assert.deepEqual(await unread(), verified(w));
+  // An adopted plan holds its own signed CREATE, so another one within the limit is refused too.
+  await stoppedAt();
+  signedInstead(w, { change: (content) => { content.transaction_fee.network_fee = '2'; } });
+  assert.deepEqual(await unread(), unavailable(w), 'another CREATE than the adopted one');
 });
 
 test('the anchor is bound to its signer', async () => {

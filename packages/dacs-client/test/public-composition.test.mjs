@@ -16,7 +16,7 @@ if (!packed) {
   installPurchaseAdmissionHook();
   ({ setPurchaseAdmission: setAdmission } = await loadAdmissionDouble());
 }
-const { compositionWorld, assertComplete, ACCOUNT_ID } = await import('./helpers/public-composition-world.mjs');
+const { compositionWorld, assertComplete, ACCOUNT_ID, NOW } = await import('./helpers/public-composition-world.mjs');
 
 const admitted = (t) => { setAdmission('testnet-tp1'); t.after(() => setAdmission('held')); };
 const settle = () => new Promise((resolve) => setImmediate(resolve));
@@ -116,6 +116,10 @@ test('a stop during the context read defers the plan and a stop during the fee r
   stopped = false;
   const { request } = await world.service.agreementPlan(args);
   const agreementSignature = world.wallet.signHex(request.agreementMessage);
+  // The seller session that the Agreement needs time in, as its bootstrap saves it.
+  const row = current(), { protocol } = row.state;
+  world.ops.transition(row.id, row.status, row.status, { state: { ...row.state, protocol: { ...protocol, revision: protocol.revision + 1,
+    sessionCommandCapability: { ...protocol.sessionCommandCapability, expiresAt: NOW + 3_600_000 } } }, event: 'TEST-seller-session', data: {} });
   const planned = world.rows();
   world.chain.getTransactionFees = async () => { stopped = true; return 1n; };
   await assert.rejects(world.protocol.submitAgreement(current(), { agreementSignature }), { code: 'writes_stopped' });

@@ -4,6 +4,7 @@ import { isRecord, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { decodeSignedTransaction, nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
+import { isWalletLaneKey } from '../wallet/wallet-lane.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -23,7 +24,7 @@ export async function readIssuedArtifacts({sourceCapability,writer,jobId,unknown
     if (content?.from !== address || content.type !== 'storageProgram' || content.data?.[1]?.data?.jobId !== jobId) continue;
     const { hash, signedTransaction, stage } = value;
     if (unknownOnly && stage === 'observed') continue;
-    if (unknownOnly && key.startsWith('sr2/wallet/') && stage === 'broadcast-accepted') {
+    if (unknownOnly && isWalletLaneKey(key) && stage === 'broadcast-accepted') {
       if (typeof hash === 'string' && TRANSFER_HASH.test(hash) && signedTransaction.hash === hash && sha256Hex(JSON.stringify(content)) === hash
         && value.anchorReceipt?.transactionRef?.value === hash && value.observation === 'native-read-visible') continue;
       // Another row for this hash cannot establish the wallet's observation.
