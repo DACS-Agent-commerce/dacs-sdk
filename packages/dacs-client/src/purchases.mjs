@@ -202,6 +202,7 @@ export function purchaseNext(operation, chainMode) {
 }
 
 function nextAt(operation, chainMode, now) {
+  if (operation?.status === 'cancelled' && operation.state?.protocol?.stage === 'agreement-signing') return 'This purchase was cancelled before payment approval.';
   if (operation?.terms?.protocol && (['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)
     || (operation.status === 'expired' && operation.state?.protocol?.sessionBegin))) {
     const stage = operation.state?.protocol?.stage;
@@ -1886,7 +1887,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       const attached = await attachHashAndVerify(operation, txHash, 'verify_deal', { attachOnly });
       if (attached) return continueProtocol(attached);
     }
-    if (operation.status === 'agreement_pending') return continueProtocol({ operation, verification: { outcome: 'agreement_pending' } });
+    if (operation.status === 'agreement_pending') {
+      const checked = await continueProtocol({ operation, verification: { outcome: 'agreement_pending' } });
+      if (checked.operation.status === 'awaiting_approval' && !coordinates.get(operation.id)) {
+        return { ...checked, verification: { outcome: 'no_transaction_reported' } };
+      }
+      return checked;
+    }
     if (operation.status === 'payment_handoff') {
       const coords = coordinates.get(operation.id);
       // A nonce read from another network proves nothing about this handoff.

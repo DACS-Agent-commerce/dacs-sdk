@@ -61,7 +61,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // `start` runs the host, which builds the guarded capabilities; the testnet admission reads and writes its admission record only.
   'src/cli/start.mjs': { effect: { runStart: ['runStart', 'startSellerHost'] }, pure: [] },
   'src/cli/testnet-admission.mjs': { effect: { createTestnetAdmission: ['createTestnetAdmission'] }, pure: [] },
-  'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState'] },
+  'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState', 'provenUnpaid'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   'src/dacs/admission-buyer-reader.mjs': { effect: {}, pure: ['admissionBuyerReader'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.

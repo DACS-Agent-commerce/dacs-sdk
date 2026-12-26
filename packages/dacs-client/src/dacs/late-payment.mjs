@@ -2,7 +2,7 @@
 // across a restart. Starting that report consumes the saved lookup.
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
+import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
 import { refusedResumeScope } from './payment-resume-retry.mjs';
 import { sessionRequestKey } from './seller-session-records.mjs';
 
@@ -92,7 +92,11 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
   return savedAnswer(await ask(entry, savedCommandBody(entry), false));
 }
 
-// Missing commands and replay refusals leave the search open. Invalid proofs fail it.
+// A signed 409 for a replay or a closed payment context gives the lookup no payment result.
+const lookupWithoutResult = (error) => error?.code === 'peer_request_replayed'
+  || (error?.details?.status === 409 && refusedWithoutResult(payments, { status: 409, error: error.code }));
+
+// Missing commands and refusals without a result leave the search open. Invalid proofs fail it.
 async function readPaymentBack(p, payload, ask, exhausted) {
   let unknown;
   for (const { entry, body } of matching(p, payload)) {
@@ -101,7 +105,7 @@ async function readPaymentBack(p, payload, ask, exhausted) {
       if (!refusedResumeScope(p, read)) return savedAnswer(read);
     } catch (error) {
       if (error === exhausted) throw error;
-      if (error?.code !== 'seller_command_answer_invalid' && error?.code !== 'peer_request_replayed') throw error;
+      if (error?.code !== 'seller_command_answer_invalid' && !lookupWithoutResult(error)) throw error;
       if (error.details?.undecided || error.details?.unsignedStatus === 429 || error.details?.status === 429) throw error;
       unknown = error;
     }
