@@ -38,7 +38,7 @@ function shop(stopAt = 0, sent = false) {
   const issued = { hash, signedTransaction: tx, nonce: 1, stage: sent ? 'broadcast-accepted' : 'broadcast-started' };
   const source = new Map([entry('signed'), entry('dispatch-started'), entry(sent ? 'dispatch-acknowledged' : 'dispatch-withheld'), [lane, issued], [transfer, issued]]);
   const artifacts = new Map([[key, intent], [wallet, issued]]);
-  const node = { head: 100, number: 0, calls: [], owner: false, name: false, known: true };
+  const node = { now: 40_001, locks: 0, head: 100, number: 0, calls: [], owner: false, name: false, known: true };
   const saved = [];
   let ended, recovery;
   let locked = false, stopped = false, released = false;
@@ -88,6 +88,8 @@ function shop(stopAt = 0, sent = false) {
     const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
       assert.equal(nativeWalletLaneKey(scope, scope.owner), lane);
       assert.equal(locked, false);
+      node.locks++;
+      if (node.atLock !== undefined) node.now = node.atLock;
       locked = true;
       try { return await work(); } finally { locked = false; }
     } };
@@ -96,7 +98,7 @@ function shop(stopAt = 0, sent = false) {
     const withheldReopen = { eligibility: async (scope) => classifyDispatchHistory(await history.readOperation(scope)) };
     const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); } } };
     const session = { transport, artifactJournal, address };
-    bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => 40_001);
+    bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } });
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
@@ -329,6 +331,31 @@ test('the withheld list omits a closed commitment while proof is pending', async
   await s.open()();
   assert.equal(s.held().state, 'held');
   assert.deepEqual(await withheldCreatesOf(anchor, { jobId }), []);
+});
+
+for (const offset of [-1, 0, 1]) {
+  test(`the commitment sweep observes the cutoff at offset ${offset} ms`, async () => {
+    const s = shop();
+    s.node.now = 40_000 + offset;
+    await s.open()();
+    assert.equal(s.node.locks, offset < 0 ? 0 : 1);
+    assert.equal(Boolean(s.artifacts.get(s.first.key).commitmentClose), offset >= 0);
+    if (offset < 0) {
+      assert.deepEqual(s.saved, []);
+      assert.deepEqual(s.node.calls, []);
+    }
+    assert.equal(s.released(), false);
+  });
+}
+
+test('the locked check leaves a commitment open with one millisecond remaining', async () => {
+  const s = shop();
+  s.node.atLock = 39_999;
+  await s.open()();
+  assert.equal(s.node.locks, 1);
+  assert.deepEqual(s.saved, []);
+  assert.deepEqual(s.node.calls, []);
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose, undefined);
 });
 
 test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
