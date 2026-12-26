@@ -76,3 +76,13 @@ test('concurrent releases of one expired manual approval share one ledger entry'
   await approve.settle(request, 'released');
   assert.equal(world.ledgerLines().filter(line => line.reason === 'approval-expired').length, 1);
 });
+
+test('a clock that throws ends a manual approval through subsequent valid readings', async t => {
+  const world = await channelWorld(t), { hold, start } = await obtain(world, 'manual');
+  Object.defineProperty(world.clock, 'wallMs', { get() { throw new Error('clock unavailable'); } });
+  assert.equal(hold.revision(), null);
+  Object.defineProperty(world.clock, 'wallMs', { value: start + 1, writable: true });
+  assert.equal(hold.revision(), null);
+  await hold.release();
+  assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
+});

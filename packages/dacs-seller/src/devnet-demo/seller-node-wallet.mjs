@@ -171,12 +171,18 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
     if (accepted) current?.approved.push(request);
     if (accepted && approve.settle) current?.requests.push(request);
     if (accepted === true && current) {
-      const now = () => clock?.now() ?? Date.now(), start = now(), steady = performance.now();
+      const now = () => clock === undefined ? Date.now() : clock.now();
+      const steady = performance.now();
+      let start, ended = false;
+      try { start = now(); } catch { ended = true; }
       current.expired = () => {
-        if (current.signing) return false;
-        const at = now();
-        return approve.expired?.(request) === true || !Number.isSafeInteger(at) || at < start ||
-          at - start >= SELLER_POLICY_WINDOW_MS || performance.now() - steady >= SELLER_POLICY_WINDOW_MS;
+        if (ended || current.signing) return ended;
+        try {
+          const at = now();
+          ended = approve.expired?.(request) === true || !Number.isSafeInteger(start) || !Number.isSafeInteger(at) ||
+            at < start || at - start >= SELLER_POLICY_WINDOW_MS || performance.now() - steady >= SELLER_POLICY_WINDOW_MS;
+        } catch { ended = true; }
+        return ended;
       };
     }
     if (accepted === true) checkRequest(current, 'after its approval');

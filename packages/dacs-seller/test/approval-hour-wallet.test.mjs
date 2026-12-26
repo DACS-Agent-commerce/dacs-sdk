@@ -64,3 +64,23 @@ test('a recorded write uses the hour of its new decision even when the first is 
   assert.equal(answer.success, true);
   assert.deepEqual([world.node.confirms.length, world.node.broadcasts.length], [1, 1]);
 });
+
+for (const fault of ['throw', 'hour']) {
+  test(`wallet approval expiry persists after the clock recovers (${fault})`, async t => {
+    let at = T0;
+    const world = await settlingWorld(t, { clock: { now() {
+      if (at === null) throw new Error('clock unavailable');
+      return at;
+    } } });
+    const { wallet, request } = await preparedWrite(world);
+    const { approval } = await wallet.approveAhead(request);
+    at = fault === 'throw' ? null : T0 + 60 * minute;
+    assert.equal(approval.revision(), null);
+    at = T0 + 1;
+    assert.equal(approval.revision(), null);
+    assert.equal((await wallet.request(request, { approval })).error.code, 'not-authorized');
+    await approval.release();
+    assert.deepEqual(outcomes(world), ['released']);
+    assert.deepEqual([world.node.confirms.length, world.node.broadcasts.length], [0, 0]);
+  });
+}
