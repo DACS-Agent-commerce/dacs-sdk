@@ -2838,7 +2838,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if ((!guard && !['awaiting_approval', 'approved'].includes(operation.status)) || !operation.terms.protocol?.sellerTransport?.delegation) return;
     const saved = operation.state?.protocol?.sessionBegin?.approvalSnapshot;
     if (approvalDigest(admission.binding) === saved?.bindingDigest || approvedAsSaved(operation, saved, admission.binding, walletConfig?.journal, feeLimits)) return;
-    // A program that neither sends its payments nor reads the relay that does cannot decide a cancel (decideWalletRelease).
+    // A program that neither sends its payments nor reads the relay that does usually lacks the proof a cancel needs (decideWalletRelease).
     const decides = signedLane !== undefined || typeof sourceCapability?.rpc === 'function';
     if (guard) throw new OperationError('approval_scope_changed', `The approved values differ or are missing. T${HANDED_OUT.slice(1)}. The purchase can continue only with the approved values. If they were not saved or the approval has ended, ${decides ? '' : 'start this program with the reader of the relay that sends its payments, then '}cancel the purchase. This ends the hold only when the wallet's records prove that nothing was sent.`);
     throw new OperationError('approval_scope_changed', 'this purchase was approved under other values than this program has, or it was saved without them, so no payment was started; nothing was signed or sent. Cancel it and prepare a new purchase');

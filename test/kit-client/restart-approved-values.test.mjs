@@ -171,6 +171,9 @@ test('after handoff a restarted program holds the number and issues no guard whi
 
 test('a session begun without a journal tie gives no wallet guard on a new connection', async (t) => {
   const { setup, purchase, handoff } = await handedOut(t, { hostSession: parts => webSession({ ...parts, tied: false }) });
+  const files = copyFiles(setup, 'reader'), reading = await openProgram(t, files, withRelayReader);
+  await refusesGuard(reading, files, purchase, handoff);
+  await reading.close();
   const world = await openProgram(t, setup);
   assert.equal(snapshotOf(world, purchase).recoveryDigest, null);
   await refusesGuard(world, setup, purchase, handoff, SCOPE, true);
