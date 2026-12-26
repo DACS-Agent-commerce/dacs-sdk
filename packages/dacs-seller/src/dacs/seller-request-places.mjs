@@ -205,7 +205,7 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
     let total = 0;
     let done = false;
     const chunks = [];
-    const reader = { evict: () => pauseAndError(new SellerTransportError('body_timeout', 408)) };
+    const reader = { progress: now(), evict: () => pauseAndError(new SellerTransportError('body_timeout', 408)) };
     const cleanup = () => {
       reading.delete(reader);
       clearTimeout(timer);
@@ -234,7 +234,12 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
         pauseAndError(new SellerTransportError('body_too_large', 413));
         return;
       }
-      chunks.push(chunk);
+      if (chunk.byteLength) {
+        reader.progress = now();
+        reading.delete(reader);
+        reading.add(reader);
+        chunks.push(chunk);
+      }
     };
     const end = () => {
       if (done) return;
@@ -243,7 +248,13 @@ export function createRequestPlaces({ now, maxConcurrent, maxRequestsPerWindow, 
       resolve(Buffer.concat(chunks));
     };
     const timer = setTimeout(() => pauseAndError(new SellerTransportError('body_timeout', 408)), timeoutMs);
-    while (reading.size >= MAX_READING) reading.values().next().value.evict();
+    // Readers are ordered by the last byte received, or arrival for an empty
+    // body. Give each reader half a body deadline to make progress.
+    if (reading.size >= MAX_READING) {
+      const oldest = reading.values().next().value;
+      if (reader.progress - oldest.progress < timeoutMs / 2) return reader.evict();
+      oldest.evict();
+    }
     reading.add(reader);
     req.on('data', data);
     req.once('end', end);

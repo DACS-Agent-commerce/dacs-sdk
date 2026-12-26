@@ -214,10 +214,13 @@ test('all configured delivery places can be active together beyond the usual tab
 });
 
 test('body reads bound the number waiting, bytes and time and release interrupted readers', async () => {
-  const { places } = harness();
+  const { places, clock } = harness();
   const read = (req, timeoutMs = 5000) => places.read(req, { timeoutMs, maxBytes: 4 });
   const streams = Array.from({ length: 257 }, () => new PassThrough());
-  const pending = streams.map((stream) => read(stream));
+  const pending = streams.slice(0, 256).map((stream) => read(stream));
+  clock.ms += 4999;
+  pending.push(read(streams[256]));
+  assert.equal(streams[0].isPaused(), true);
   await assert.rejects(pending[0], { code: 'body_timeout', status: 408 });
   assert.equal(streams[0].isPaused(), true);
   for (const stream of streams.slice(1)) stream.end('1234');
@@ -226,6 +229,7 @@ test('body reads bound the number waiting, bytes and time and release interrupte
   large.write('123');
   large.write('45');
   await assert.rejects(tooLarge, { code: 'body_too_large', status: 413 });
+  assert.equal(large.isPaused(), true);
   const broken = new PassThrough(), interrupted = read(broken);
   broken.emit('aborted');
   await assert.rejects(interrupted, { code: 'body_interrupted', status: 408 });
@@ -359,4 +363,25 @@ test('a fully refilled entry keeps its active requests through table reuse', () 
   assert.equal(ask(job), false);
   for (const place of held) place.end();
   assert.ok(ask(job));
+});
+
+test('the reader keeps new and progressing bodies and evicts a stalled body immediately', async () => {
+  const { places, clock } = harness();
+  const streams = Array.from({ length: 258 }, () => new PassThrough());
+  const read = (stream) => places.read(stream, { timeoutMs: 5000, maxBytes: 4 });
+  const pending = streams.slice(0, 256).map(read);
+  const full = read(streams[256]);
+  assert.equal(streams[0].isPaused(), false);
+  assert.equal(streams[256].isPaused(), true);
+  await assert.rejects(full, { code: 'body_timeout', status: 408 });
+  clock.ms += 3000;
+  streams[0].write('1');
+  const next = read(streams[257]);
+  assert.equal(streams[1].isPaused(), true);
+  assert.equal(streams[0].isPaused(), false);
+  await assert.rejects(pending[1], { code: 'body_timeout', status: 408 });
+  streams[0].end('2');
+  for (const stream of streams.slice(2)) stream.end('2');
+  assert.equal((await pending[0]).toString(), '12');
+  for (const body of await Promise.all([...pending.slice(2), next])) assert.equal(body.toString(), '2');
 });
