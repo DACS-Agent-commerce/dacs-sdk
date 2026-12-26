@@ -134,9 +134,24 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   }
 
   const ended = new Map();
-  closers.set(journal, { close, ended, sweep: async () => {
+  let unpaid;
+  closers.set(journal, { close, ended, sweep: async reader => {
+    unpaid ??= reader;
+    unpaid?.begin();
     for (const [key, row] of await journal.entries()) {
-      if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND || row.stage === 'verified' || row.commitmentClose?.resolved) continue;
+      if (!key.startsWith('demo/artifact/') || row?.input?.artifactKind !== KIND) continue;
+      if (row.stage === 'verified') {
+        if (unpaid) {
+          try {
+            requireOwnership();
+            await journal.withWalletLock(key, async () => {
+              if (isDeepStrictEqual(row, await journal.get(key))) await unpaid.check({ key, row, artifacts: journal, chain, pins });
+            });
+          } catch { /* Retry only under the lock with readable records. */ }
+        }
+        continue;
+      }
+      if (row.commitmentClose?.resolved) continue;
       const artifact = row.input.artifact;
       if (row.stage === 'expired' && row.commitmentClose?.proven) {
         ended.set(artifact.jobId, artifact.agreementHash);
@@ -149,9 +164,10 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         if (after?.stage === 'expired' && after.commitmentClose?.proven) ended.set(artifact.jobId, artifact.agreementHash);
       } catch { /* A busy lock or unreadable record leaves the write held for the next sweep. */ }
     }
+    unpaid?.report();
   } });
 }
 
 export const markClosedCommitment = (journal, key) => closers.get(journal)?.close(key, false);
-export const sweepCommitments = (journal) => closers.get(journal)?.sweep();
+export const sweepCommitments = (journal, unpaid) => closers.get(journal)?.sweep(unpaid);
 export const expiredAgreement = (journal, jobId) => closers.get(journal)?.ended.get(jobId);

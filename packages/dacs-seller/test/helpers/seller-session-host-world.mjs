@@ -64,12 +64,12 @@ const HOLD_ENDINGS = Object.freeze(['broadcast', 'refusal']);
 const CLAIM_PREFIX = 'did:demos:agent:';
 
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
-function sellerListing(signer, produce) {
+function sellerListing(signer, produce, deadlineSecAfterCommit) {
   const signWallet = (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`;
   const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: 'seller-session-host-world' });
   const draft = buildListingDraft({ identityBundle: attachIdentityPresentation(unsigned, signWallet(unsigned.message)), displayName: 'Session host seller',
     publicEndpoint: FIXTURE_ENDPOINT, listingId: 'seller-session-host-world', listingVersion: 1, title: 'Session host report',
-    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, notBefore: T0 - LISTING_LEAD_MS });
+    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });
   delete draft.offering.deliverable.schemaUrl;
   const listingRef = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
   const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: draft, settlementId: `demos:${'0'.repeat(64)}` });
@@ -628,7 +628,7 @@ function withSessionHook(capabilities, hook) {
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
+  deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -662,7 +662,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => producedText() });
-  const listing = sellerListing(signer, deliverableProducer);
+  const listing = sellerListing(signer, deliverableProducer, deadlineSecAfterCommit);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
   const buildCapabilities = async (lease) => {
