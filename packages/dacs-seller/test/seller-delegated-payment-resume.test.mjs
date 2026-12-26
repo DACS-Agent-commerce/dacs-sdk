@@ -876,6 +876,34 @@ test('a second handle past the holder expiry stays refused while the wire lease 
   assertPaidOnce(w, s);
 });
 
+test('a second resume stays refused while the first takeover is live even when the original report sorts first', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope } = await withheldPayment(w);
+  const firstId = await resumeCutByCrash(w, { s, requestId, body, scope }, RESUME_CUTS.before);
+  assert.ok(requestId < firstId, 'the original report sorts before the first resume');
+  w.advance(ATTEMPT_LEASE_MS + 1);
+  w.wallet.grant.send = 'open';
+  const takeId = 'TEST-z2-take', rivalId = 'TEST-z3-rival';
+  const agent = w.agent(), run = agent.withPaymentResume;
+  let reached, release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const entered = new Promise((resolve) => { reached = resolve; });
+  t.mock.method(agent, 'withPaymentResume', async function (input, work) {
+    reached();
+    await gate;
+    return run.call(this, input, work);
+  }, { times: 1 });
+  const take = payWith(w, s, scope, takeId, body);
+  try {
+    await entered;
+    assert.deepEqual([rowOf(w, firstId).state, rowOf(w, firstId).resumedBy], ['resuming', takeId]);
+    const before = w.rows(), rival = await payWith(w, s, scope, rivalId, body);
+    assert.deepEqual([rival.status, refusalOf(rival)], [503, 'operation_uncertain'], rival.text);
+    assert.deepEqual(w.rows(), before);
+  } finally { release(); }
+  assert.equal((await take).status, 200);
+  assertPaidOnce(w, s);
+});
+
 test('a fresh signed state read reports only a proved retained payment', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   const absent = await stateRead(w, s, `TEST-state-absent-${s.jobId}`);
