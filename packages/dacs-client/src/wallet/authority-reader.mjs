@@ -1,6 +1,7 @@
 // The client's production TP-1 authority reader. It reads only: the chain through the session's authority seam, and
 // local evidence (the Listing registry, saved purchases and the enrollment source), each on every call. It takes no
 // connection fence, journal lock or signer, and it keeps no state between calls.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
@@ -19,6 +20,22 @@ const REQUIRED_MEMBERS = {
   purchases: ['findByJobId'],
   participantImplementations: ['entriesFor'],
 };
+
+// Where a reader notes the claim it answers for, while `claimAnsweredDuring` runs.
+const claimNotes = new AsyncLocalStorage();
+
+/** Runs `work` and resolves the claim the client's reader answered for in it: null for a reader of no wallet, undefined when none answered or its claim is not known yet. Rejects as `work` does. */
+export async function claimAnsweredDuring(work) {
+  const note = { claim: undefined };
+  await claimNotes.run(note, work);
+  return note.claim;
+}
+
+function noteClaim(claim) {
+  const note = claimNotes.getStore();
+  if (!note) return;
+  try { note.claim = claim(); } catch { /* the session's wallet is not open yet, so its claim stays unknown */ }
+}
 
 function requireInputs({ identityRecord, claim, ...sources } = {}) {
   for (const [name, members] of Object.entries(REQUIRED_MEMBERS)) {
@@ -120,6 +137,7 @@ export function createAuthorityReader(inputs) {
   }
 
   return async function readAuthority(scope) {
+    noteClaim(claim);
     const { endpoint, transportAuthority, connectionId } = authority.context();
     const chainIdentity = await observeChainIdentity(authority, identityRecord);
     if (chainIdentity === undefined) return undefined;

@@ -795,10 +795,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertNativeAgreement(operation);
     return protocol.withNativePaymentLane(operation, () => prepareHandoffCore({ operationId, token }));
   }
-  // Nothing was handed out: the purchase stays as it is. Only the refusal for time has a text for the buyer.
+  // Nothing was handed out: the purchase stays as it is. The refusals that only a new purchase gets past have a text for the buyer.
   function refusedToHandOut(operation, { code, message }) {
     ops.record(operation.id, 'handoff_refused', { reason: code });
-    return { operation, payload: null, refused: code, ...(code === 'payment_time_too_short' ? { refusal: message } : {}) };
+    return { operation, payload: null, refused: code, ...(['payment_time_too_short', 'approval_scope_changed'].includes(code) ? { refusal: message } : {}) };
   }
   async function prepareHandoffCore({ operationId, token }) {
     let operation = portalOperation(operationId, token);
@@ -2114,7 +2114,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     assertPurchaseOpen();
     const operation = ownedPurchase(request?.accountId, request?.operationId);
     protocol?.assertBuyerAccess?.(operation.terms.buyer.wallet, operation);
-    if (!protocol?.retireUnsentAgreementPlan) throw protocolUnavailable();
+    if (!protocol?.retireUnsentAgreementPlan) throw protocolUnavailable(operation);
     return protocol.retireUnsentAgreementPlan(operation);
   }
 

@@ -239,6 +239,28 @@ test('a record waits until the next block has recorded the result of its block, 
   assert.deepEqual((await read(restarted)).artifact, f.artifact);
   assert.equal(await verdictOf(restarted, receipt), 'valid');
 });
+for (const [label, status] of Object.entries({
+  'the result is pending': inBlock1.pending,
+  'the result names another block': nodeInclusionAnswer({ blockNumber: 1 }, { resultCommittedInBlock: 3, checkedThroughBlock: 3 }),
+  'the inclusion moves to another block': nodeInclusionForms(2).committed,
+  'the result is unreadable': nodeInclusionAnswer({ blockNumber: 1 }, { resultCommittedInBlock: '2' }),
+})) {
+  test(`a record stays undecided when ${label} after reading the including block`, async () => {
+    let afterBlock = inBlock1.committed;
+    const f = readbackFixture({ respond(_url, init, state) {
+      const call = init.body && JSON.parse(init.body).params[0];
+      if (call?.message === 'getTxByHash') state.status = inBlock1.committed;
+      if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 1) state.status = afterBlock;
+    } });
+    const { receipt } = await read(f);
+    afterBlock = status;
+    await assert.rejects(read(f), { code: 'indeterminate' });
+    await assert.rejects(f.adapter.recheck(receipt, { expectedWriter: f.expectedWriter }), { code: 'indeterminate' });
+    assert.match(await verdictOf(f, receipt), /^indeterminate:/);
+    afterBlock = inBlock1.committed;
+    assert.equal(await verdictOf(f, receipt), 'valid');
+  });
+}
 test('a record whose block disappears after a first reading is open again, never refused, and counts in the block that includes it next', async () => {
   const f = readbackFixture(), { receipt } = await read(f), { tx, block } = f.state;
   f.state.block = null;

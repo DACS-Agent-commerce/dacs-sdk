@@ -1,10 +1,10 @@
-import { generateKeyPairSync } from 'node:crypto';
+import { generateKeyPairSync, sign } from 'node:crypto';
 import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { once } from 'node:events';
-import { sha256Hex } from '@kynesyslabs/dacs/canonical';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { makeProfile } from '../../scripts/rig/make-profile.mjs';
 
 // One trusted operator for concurrent profiles in the same test process.
@@ -12,7 +12,16 @@ const configured = new WeakSet();
 const operator = generateKeyPairSync('ed25519');
 export const operatorPin = operator.publicKey.export({ format: 'jwk' }).x;
 
-export async function fakeNode(t, origins = {}, { enrollmentKey, generate = true } = {}) {
+/** The bytes of the v4 profile `file` signed by this process's operator; a signature it already has is replaced. */
+export function signProfile(file) {
+  const body = { ...file };
+  delete body.signature;
+  const value = sign(null, Buffer.from('dacs-rig-profile:v4\n' + canonicalize(body)), operator.privateKey).toString('base64url');
+  return Buffer.from(canonicalize({ ...body, signature: { algorithm: 'ed25519', value } }));
+}
+
+/** With `replies`, rows of `{ message, data, status, raw }`, the node answers what was recorded and its profile names that chain. */
+export async function fakeNode(t, origins = {}, { enrollmentKey, generate = true, replies } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'dacs-rig-'));
   const chain = { chainId: 7, genesisHash: sha256Hex('rig genesis'), genesisDataHash: sha256Hex('rig data') };
   const nodeVersion = { version: '0.9.8', commit: sha256Hex('commit').slice(0, 40), dirty: false };
@@ -32,6 +41,11 @@ export async function fakeNode(t, origins = {}, { enrollmentKey, generate = true
     for await (const part of req) parts.push(part);
     const { message, data } = JSON.parse(Buffer.concat(parts).toString('utf8')).params[0];
     if (customHandler && await customHandler(message, data, res)) return;
+    if (replies) {
+      const row = replies.find(row => row.message === message && String(row.data.blockNumber) === String(data?.blockNumber));
+      res.writeHead(row?.status ?? 404, { 'content-type': 'application/json' }).end(row?.raw);
+      return;
+    }
     const response = {
       getChainIdentity: chain,
       getNetworkInfo: info,

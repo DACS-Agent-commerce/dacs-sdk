@@ -7,6 +7,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { createDemosSr2Adapter } from './demos-sr2-adapter.mjs';
+import { paymentSoFar } from './delegated-commands.mjs';
 import { createSellerSr2AgreementAnchor, SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { OperationError } from '../client-errors.mjs';
@@ -15,6 +16,8 @@ export const NATIVE_AGREEMENT_PAYMENT = 'native-dem-once-after-public-agreement-
 export const usesNativeAgreementPayment = (op) => op?.terms?.protocol?.profile === 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1'
   && op.terms.protocol.nativePayment === NATIVE_AGREEMENT_PAYMENT
   && op.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
+// The end of a refusal for a purchase whose payment was handed out: that it may have been sent. Before that a refusal says nothing about it.
+const soFar = (op) => { const said = paymentSoFar(op, ''); return said && `; ${said}`; };
 /** Returns a retained Agreement CREATE receipt's nonce, a canonical decimal string, as a safe integer of at least 1, or null for any other value. */
 export function createNonceOf(value) {
   if (typeof value !== 'string' || !/^[1-9][0-9]*$/.test(value)) return null;
@@ -35,22 +38,22 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
   const lane = (op) => walletLane({ network: op.terms.network, chainIdentity: sourceCapability.pins.chainIdentity, address: op.terms.buyer.wallet });
   const laneKey = (op) => walletLaneKey(lane(op));
   function assertSourceBound(op) {
-    if(op.terms.domain.mode !== 'public-chain-read' || op.terms.domain.chainIdentity !== sourceCapability.pins.chainIdentity || op.terms.network !== sourceCapability.pins.network || canonicalize(op.terms.protocol.transportBinding) !== canonicalize(sourceCapability.transportBinding)) throw new OperationError('network_identity_mismatch','these terms do not carry the exact source capability binding');
+    if(op.terms.domain.mode !== 'public-chain-read' || op.terms.domain.chainIdentity !== sourceCapability.pins.chainIdentity || op.terms.network !== sourceCapability.pins.network || canonicalize(op.terms.protocol.transportBinding) !== canonicalize(sourceCapability.transportBinding)) throw new OperationError('network_identity_mismatch',`these terms do not carry the exact source capability binding${soFar(op)}`);
   }
   function unresolved(op) {
     assertSourceBound(op);
     const pending = coordinates.unresolvedForSender(op.terms.buyer.wallet, op.id, ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'publication_handoff']);
-    if (pending.length) throw new OperationError('unresolved_payment', 'the shared wallet nonce lane has an unresolved handoff; no CREATE or payment may be issued');
+    if (pending.length) throw new OperationError('unresolved_payment', `the shared wallet nonce lane has an unresolved handoff; no CREATE or payment may be issued${soFar(op)}`);
   }
   async function assertReady(op) {
     unresolved(op);
     const records = await journal.entries();
     const writer = claimForAddress(op.terms.buyer.wallet);
     if (records.some(([key, r]) => key.startsWith('sr2/adapter/') && r.writer === writer && !['verified', 'denied-unsigned'].includes(r.stage))) {
-      throw new OperationError('wallet_fenced', 'an existing CREATE intent occupies the shared wallet lane; read it back first');
+      throw new OperationError('wallet_fenced', `an existing CREATE intent occupies the shared wallet lane; read it back first${soFar(op)}`);
     }
     const lane = await journal.get(laneKey(op));
-    if (lane && lane.stage !== 'broadcast-accepted') throw new OperationError('wallet_fenced', 'the shared CREATE journal has an unresolved wallet outcome');
+    if (lane && lane.stage !== 'broadcast-accepted') throw new OperationError('wallet_fenced', `the shared CREATE journal has an unresolved wallet outcome${soFar(op)}`);
   }
   // The payment handoff gate and the wallet guard read always re-read the
   // chain's current Agreement state. Only callers off the payment path
@@ -76,7 +79,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
       immutable.delete(ttlKey);
       // The payment gate carries the reader's authentication mark. An
       // unmarked failure cannot lower an already verified delivery.
-      throw Object.assign(new OperationError('agreement_unverified', 'fresh native Agreement/projection readback did not verify'),
+      throw Object.assign(new OperationError('agreement_unverified', `fresh native Agreement/projection readback did not verify; ${paymentSoFar(op, 'no payment is issued')}`),
         { readbackDisposition: result.disposition === 'present' || (result.disposition === 'rejected' && result.authenticated === true) ? 'rejected' : 'indeterminate',
           readbackAuthenticated: result.disposition === 'present' || result.authenticated === true });
     }
@@ -88,7 +91,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
       if (key !== lane(op)) throw new OperationError('wallet_lane_mismatch', 'only this purchase wallet lane may be read');
       await assertReady(op); await verifyAgreement(op);
       const record = await journal.get(laneKey(op));
-      if (!record || record.stage !== 'broadcast-accepted' || record.hash !== op.state.protocol.agreement.anchorReceipt.transactionRef.value) throw new OperationError('wallet_fenced', 'the retained verified CREATE lane differs from this Agreement');
+      if (!record || record.stage !== 'broadcast-accepted' || record.hash !== op.state.protocol.agreement.anchorReceipt.transactionRef.value) throw new OperationError('wallet_fenced', `the retained verified CREATE lane differs from this Agreement${soFar(op)}`);
       // Public read-only guard projection of an ACTUAL retained record. This
       // does not approve payment, write a wallet record or extend CREATE scope.
       return { stage: record.stage, hash: record.hash, nonce: record.nonce };
@@ -101,7 +104,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
       const receipt = op.state.protocol.agreement.anchorReceipt, nonce = createNonceOf(receipt.nonce);
       const record = await journal.get(laneKey(op));
       if (nonce === null || !record || record.stage !== 'broadcast-accepted' || record.hash !== receipt.transactionRef.value || record.nonce !== nonce) {
-        throw new OperationError('wallet_fenced', 'the retained CREATE lane differs from this Agreement');
+        throw new OperationError('wallet_fenced', `the retained CREATE lane differs from this Agreement${soFar(op)}`);
       }
       return { readback: true, retained: { stage: record.stage, hash: record.hash, nonce: record.nonce } };
     } };

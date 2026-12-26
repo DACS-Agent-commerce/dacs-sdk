@@ -334,7 +334,7 @@ for (const [label, listing] of [
       await p.service.recheck(p.get(), { verifiedAt: 'TEST-verified', reportedTxHash: 'a'.repeat(64), observation: { observation: { blockNumber: 1 } } });
       const event = p.ops.history(p.op.id).filter(event => event.type === 'protocol_native-evidence').at(-1);
       assert.equal(event.data.code, 'seller_agent_unavailable');
-      assert.equal(event.data.reason, 'paid, delivery not confirmed yet; do not pay again (no seller agent endpoint is known for this seller; this payment was already handed out and may have been sent: do not pay again)');
+      assert.equal(event.data.reason, 'paid, delivery not confirmed yet; do not pay again (held: no seller agent endpoint is known for this seller)');
       assert.equal(p.get().status, 'settled_verified');
     };
     await recheck();

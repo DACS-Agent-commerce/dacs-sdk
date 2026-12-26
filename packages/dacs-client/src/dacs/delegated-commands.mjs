@@ -167,13 +167,52 @@ export async function runOrAskAgain({ requestId, run, refusalOf, sentBefore, adm
   return run(admitAgain(requestId));
 }
 
+// What a refusal says about the payment. Once it was handed out, nothing in the purchase's own rows proves that it was not sent.
+export const HANDED_OUT = 'this payment was already handed out and may have been sent: do not pay again';
+const HANDED_OUT_STATUSES = ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'payment_mismatch', 'settled_verified'];
+/** What a refusal may say about the payment of `operation`: that it may have been sent once it was handed out, else `before`. */
+export const paymentSoFar = (operation, before = 'nothing was signed or sent') => (HANDED_OUT_STATUSES.includes(operation?.status) ? HANDED_OUT : before);
+
 const PAID_HELD = 'paid; the payment has arrived and the seller is checking it (its block came at or after the end of this approval, so a person at the seller releases the delivery; send no second payment, keep the transaction hash and ask the seller)';
+const PAID_OPEN = 'paid, delivery not confirmed yet; do not pay again', HELD_HERE = `${PAID_OPEN} (held: `;
+/** The text of a paid purchase that this program holds and does not ask the seller about, with `why` in plain words. */
+export const paidHeldText = (why) => `${HELD_HERE}${why})`;
+// Why the approval check holds a paid purchase, by the code of its refusal.
+const APPROVAL_HOLDS = {
+  approval_missing: 'no approval of it is saved here',
+  approval_withdrawn: 'its approval was withdrawn',
+  approval_terminal: 'its approval is closed',
+  approval_unreadable: 'its approval could not be read; ask again later',
+  approval_scope_changed: 'this program does not have the values of its approval, or they were not saved: buyer, amount, wallet journal, network, seller connection, fee limits',
+  approval_revision_changed: 'its saved approval is not the one the wallet signed',
+  approval_deadline_changed: 'the end of its approval is not the saved one',
+  session_key_expired: 'its approval or seller session has ended',
+};
+/** What a refusal `code` of the approval check says of the paid purchase it holds. */
+export const approvalHoldText = (code) => paidHeldText(APPROVAL_HOLDS[code]);
+/** What is said of a paid purchase whose payment has to be read again from the chain before it goes on, and does not read back. */
+export const PAYMENT_NOT_READ_BACK = paidHeldText('the payment does not read back as the approved one with the result of its block recorded; ask again later');
+/** What is said of a paid purchase whose saved commitment of the seller does not read back before the payment is reported. */
+export const COMMITMENT_NOT_READ_BACK = paidHeldText('the commitment of the seller does not read back from the chain as it was saved; ask again later');
+const HOLD_TEXTS = new Set([...Object.keys(APPROVAL_HOLDS).map(approvalHoldText), PAYMENT_NOT_READ_BACK, COMMITMENT_NOT_READ_BACK]);
+/**
+ * What the last check of a paid purchase, the last of its saved `attempts`, says when it held it, or undefined when it did not. The
+ * reason of a failed read may carry the words of the node, so it is only pointed to.
+ */
+export function lastHoldText({ attempts }) {
+  const reason = attempts?.at(-1)?.reason;
+  if (typeof reason !== 'string' || !reason.startsWith(HELD_HERE)) return undefined;
+  return HOLD_TEXTS.has(reason) ? reason : paidHeldText('the last check failed for the reason in lastAttempt; ask again later');
+}
 /**
  * The text of a paid purchase, protocol state `p`, whose delivery is not confirmed: that it is open, with `why`, or, when the block the
- * buyer read lies at or after the end its wallet signed, that it has arrived and waits for a person at the seller.
+ * buyer read lies at or after the end its wallet signed, that it has arrived and waits for a person at the seller. A `why` that is
+ * the text of a held purchase is the whole answer.
  */
-export const paidText = (p, why = 'the seller has not confirmed the delivery; ask again later') =>
-  (Number.isSafeInteger(p.transfer?.includedAt) && p.transfer.includedAt >= p.sessionDelegation?.payload?.expiresAt ? PAID_HELD : `paid, delivery not confirmed yet; do not pay again (${why})`);
+export function paidText(p, why = 'the seller has not confirmed the delivery; ask again later') {
+  if (why.startsWith(HELD_HERE)) return why;
+  return Number.isSafeInteger(p.transfer?.includedAt) && p.transfer.includedAt >= p.sessionDelegation?.payload?.expiresAt ? PAID_HELD : `${PAID_OPEN} (${why})`;
+}
 
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
 // The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
