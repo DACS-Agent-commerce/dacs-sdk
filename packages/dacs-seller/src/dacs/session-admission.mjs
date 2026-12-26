@@ -104,6 +104,7 @@ const ADMITTED_KEYS = ['disposition', 'jobId', 'buyer', 'buyerBundleHash', 'list
 // presentation is its challenger), so it is not compared with this session's.
 export function sellerSessionPresentationProblem(bundle, listingIdentity) {
   if (same(bundle, listingIdentity)) return null;
+  // Also checked inside identityPresentationValid; kept here to guard the comparison below and keep this message.
   if (!isIdentityBundle(bundle)) return 'the seller bundle is not an IdentityBundle';
   const fixed = ({ presentedAt: _at, sessionNonce: _nonce, presentation: _presentation, ...rest }) => rest;
   if (!same(fixed(bundle), fixed(listingIdentity))) return 'the seller bundle is not a presentation of the Listing identity';
