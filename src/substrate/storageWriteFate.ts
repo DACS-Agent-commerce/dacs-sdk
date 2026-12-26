@@ -481,6 +481,12 @@ export async function proveNeverExecuted({
         ) {
           throw unproven(`block ${numbers[index]} cannot be read`);
         }
+        if (Object.hasOwn(block, "parent_hash")) {
+          const parent = index === 0 ? saved : blocks[index - 1];
+          if (!isRecord(parent) || typeof parent.hash !== "string" || !HEX64.test(parent.hash) || block.parent_hash !== parent.hash) {
+            throw unproven(`block ${numbers[index]} does not follow its predecessor`);
+          }
+        }
         return block.content.ordered_transactions;
       }),
     ];

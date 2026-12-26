@@ -188,3 +188,17 @@ test('each missing, unclear or changed part of the proof keeps the write held', 
   await assert.rejects(prove(stopped, { signal: AbortSignal.abort(reason) }), error => error === reason);
   assert.deepEqual(stopped.asked, [], 'nothing is read after a stop');
 });
+
+test('a reported parent hash links each confirmed block to its predecessor', async () => {
+  const hashOf = number => number === CLOSING ? CLOSING_HASH : String(number).padStart(64, '0');
+  const linked = mismatch => node({ replies: {
+    getBlockByNumber: ({ blockNumber }) => envelope(200, {
+      number: blockNumber, status: 'confirmed', hash: hashOf(blockNumber),
+      parent_hash: blockNumber === mismatch ? OTHER : hashOf(blockNumber - 1), content: { ordered_transactions: [] },
+    }),
+  } });
+  assert.deepEqual(await prove(linked()), NEVER);
+  for (const height of [CLOSING + 1, CLOSING + 10, END]) {
+    await assert.rejects(prove(linked(height)), { code: FATE_UNPROVEN });
+  }
+});

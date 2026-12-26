@@ -71,7 +71,8 @@ function shop(stopAt = 0, sent = false) {
       switch (message) {
         case 'getAddressNonce': return json(ok(node.number));
         case 'getLastBlockNumber': return json(ok(node.head));
-        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
+        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
+          ...(node.otherParentAt === data.blockNumber ? { parent_hash: sha256Hex('other') } : {}), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
         case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
         case 'getTransactionStatus':
           assert.equal(data.hash, hash);
@@ -444,4 +445,14 @@ test('a bound window without a matching session reports readback only and refuse
     assert.match(await recovery.waitsFor(hash, pending, tx), /readback only \(no Agreement window\)/);
     await assert.rejects(recovery.resendIfEligible(hash, tx, pending, { resend: true }), { code: 'not-authorized' });
   }
+});
+
+test('a sent commitment stays held when the successor of the saved head names a different parent', async () => {
+  const s = shop(0, true);
+  await s.open()();
+  Object.assign(s.node, { head: 117, otherParentAt: 101 });
+  await s.open()();
+  assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.ended(), undefined);
 });

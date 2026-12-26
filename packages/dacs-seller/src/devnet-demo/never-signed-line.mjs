@@ -151,9 +151,10 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
 const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `${ASKED_ONCE} It ends once the chain proves that nothing signed for it can run: this number is still unused and every block up to ${end} or later is confirmed and read. The chain is at block ${head}, so at least ${end - head} more blocks must pass. ${CHECKED_AGAIN}` });
 
 // Reads the block `head` as the line's closing block, which the ledger saves before anything is counted from it.
-async function closingBlockAt(reads, head) {
+async function closingBlockAt(reads, head, parent) {
   const block = await reads.node('getBlockByNumber', { blockNumber: head });
   if (block?.number !== head || block.status !== 'confirmed' || !BLOCK_HASH.test(block.hash)) throw unproven(`block ${head} cannot be read as confirmed`);
+  if (parent && Object.hasOwn(block, 'parent_hash') && block.parent_hash !== parent.hash) throw unproven('the successor does not follow the closing block');
   return { number: head, hash: block.hash };
 }
 
@@ -328,7 +329,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
       const entries = block?.content?.ordered_transactions;
       if (block?.number !== closingBlock.number || block.status !== 'confirmed' || block.hash !== closingBlock.hash
         || !Array.isArray(entries) || entries.includes(hash)) return wait('commitment not proven absent, awaiting readback');
-      start = await closingBlockAt(reads, closingBlock.number + 1);
+      start = await closingBlockAt(reads, closingBlock.number + 1, closingBlock);
     }
     const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock: start, address, pins, signal, reads: reads.fate });
     if (proof.numberUsedBy !== null || proof.sameLogicalAddress) return wait('number used, awaiting readback');
