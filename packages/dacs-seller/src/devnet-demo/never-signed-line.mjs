@@ -387,7 +387,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, closingB
 // A final block supplies the time. The account may advance while the window
 // passes, so prove every intervening number through the last observation.
 async function unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal }) {
-  const { deadline, tx, ref, payee, commitment } = unpaid;
+  const { deadline, tx, ref, commitment } = unpaid;
   const build = await reads.onKnownBuild(connection);
   const number = closingBlock?.number ?? head;
   if (!Number.isSafeInteger(number) || number < tx.blockNumber || head < number) return {};
