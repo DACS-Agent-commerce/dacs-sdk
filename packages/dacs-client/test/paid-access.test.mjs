@@ -16,7 +16,7 @@ const { OFFLINE_AGREEMENT_MODE, PAYMENT_START_MIN_LEFT_MS } = await import('../s
 const { SELLER_REQUEST_POLICY } = await import('../src/dacs/seller-http.mjs');
 const { requestHashOf } = await import('../src/client-errors.mjs');
 
-const { context: CONTEXT } = DACS_SELLER_HTTP_PATHS;
+const { context: CONTEXT, contextChallenge: CONTEXT_CHALLENGE } = DACS_SELLER_HTTP_PATHS;
 
 // The seller session of these purchases ends with its challenge, before their approval does.
 const SESSION_MINUTES = 10;
@@ -245,7 +245,7 @@ for (const ownReader of [false, true]) {
     b.changeNext(CONTEXT, (answer) => { b.advanceBoth(SELLER_REQUEST_POLICY[CONTEXT].timeoutMs); return answer; });
     const askedFrom = b.host.asked.length;
     assert.equal(await outcomeOf(w.purchaseAgain), 'seller_command_answer_invalid');
-    assert.deepEqual(b.host.asked.slice(askedFrom).map(({ request, status, answer }) => [request.route, status, answer.error]), [[CONTEXT, 503, 'peer_job_capacity']], 'the seller has no place for it');
+    assert.deepEqual(b.host.asked.slice(askedFrom).map(({ request, status, answer }) => [request.route, status, answer.error]), [[CONTEXT_CHALLENGE, 200, undefined], [CONTEXT, 503, 'peer_job_capacity']], 'the challenge takes no place and the seller has no place for the context');
     assert.equal(described(b.relayed(CONTEXT).at(-1)), 'unsigned 503 operation_uncertain', 'the place can become free, so the seller does not sign that refusal');
     await recheck(b, p);
     assertReceiptHeld(b, p);
