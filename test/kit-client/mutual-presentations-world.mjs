@@ -356,12 +356,8 @@ export function readRelayCounts(passed, passedFrom = 0) {
       }
       if (isRepliesOk && (entry.kind === 'record' || entry.kind === 'identity')) {
         const parsed = readJsonRecord(entry.reply.body, `${entry.kind} reply body`);
-        const bundle = isPlainRecord(parsed.sellerIdentityBundle)
-          ? parsed.sellerIdentityBundle
-          : isPlainRecord(parsed.bundle)
-            ? parsed.bundle
-            : null;
-        if (bundle === null) {
+        const bundle = [parsed.identityBundle, parsed.sellerIdentityBundle, parsed.bundle].find(isPlainRecord);
+        if (bundle === undefined) {
           throw new Error(`${entry.kind} reply on ${REPLIES_PATH} is missing a known bundle`);
         }
         presentations.seller.add(sha256Hex(canonicalize(bundle)));
