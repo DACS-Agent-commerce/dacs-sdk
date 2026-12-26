@@ -13,8 +13,10 @@ export function commitmentSweep(journal, visit, ended) {
     const signal = stop ? AbortSignal.any([stop, deadline.signal]) : deadline.signal;
     const timer = setTimeout(() => deadline.abort(), TURN_MS);
     const check = () => {
-      if (performance.now() >= limit) deadline.abort();
+      const remaining = limit - performance.now();
+      if (remaining <= 0) deadline.abort();
       signal.throwIfAborted();
+      return remaining;
     };
     try {
       const rows = await journal.entries();
@@ -52,7 +54,7 @@ export function commitmentSweep(journal, visit, ended) {
         if (retry?.after > performance.now()) continue;
 
         let asked = false, progressed = false, failed = false;
-        const read = async work => {
+        const read = async (work, onTimeout) => {
           check();
           asked = true;
           orders++;
@@ -62,6 +64,10 @@ export function commitmentSweep(journal, visit, ended) {
           const interrupted = new Promise((_, reject) => { abort = () => reject(signal.reason); });
           signal.addEventListener('abort', abort, { once: true });
           try { return await Promise.race([interrupted, work()]); }
+          catch (error) {
+            if (deadline.signal.aborted) onTimeout?.();
+            throw error;
+          }
           finally { signal.removeEventListener('abort', abort); }
         };
         try {

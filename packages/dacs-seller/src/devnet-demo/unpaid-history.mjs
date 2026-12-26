@@ -12,10 +12,10 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
     block = progress.block;
   }
 
-  const start = through;
+  let saved = through;
   let checkpoint = true;
   try {
-    for (let nonce = start + 1; nonce <= last; nonce++) {
+    for (let nonce = through + 1; nonce <= last; nonce++) {
       const used = await read(nonce);
       if (!used) return { historyMissing: true };
       if (used.blockNumber < ref.blockNumber || used.blockNumber > head) return {};
@@ -29,6 +29,11 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
       if (!await confirm()) return {};
       if (used.blockNumber > block.number) block = { number: used.blockNumber, hash: used.blockHash };
       through = nonce;
+      // Shorten the group as the shared deadline approaches.
+      if (through - saved >= 4 || unpaid.remaining?.() < 15_000) {
+        saved = through;
+        await save(closingBlock, { first, through, block });
+      }
     }
     if (!await finalized()) {
       checkpoint = false;
@@ -38,6 +43,6 @@ export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, la
     checkpoint = false;
     return { proven: true, head, first, last };
   } finally {
-    if (checkpoint && through > start) await save(closingBlock, { first, through, block });
+    if (checkpoint && through > saved) await save(closingBlock, { first, through, block });
   }
 }

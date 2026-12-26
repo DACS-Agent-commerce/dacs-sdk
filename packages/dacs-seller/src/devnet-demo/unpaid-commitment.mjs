@@ -109,7 +109,8 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
       const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
-        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress } }, turn.signal));
+        closingBlock: saved?.closingBlock, save: record, unpaid: { ...current, progress, remaining: turn.check } }, turn.signal),
+      () => timedOut.add(jobId));
       turn.check();
       if (result.timedOut) timedOut.add(jobId);
       else timedOut.delete(jobId);

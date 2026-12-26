@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { checkUnpaidHistory } from '../src/devnet-demo/unpaid-history.mjs';
+import { commitmentSweep } from '../src/devnet-demo/commitment-sweep.mjs';
 
 const hash = 'b'.repeat(64);
 const transfer = (to, recipient = to) => ({
@@ -29,6 +30,58 @@ function history() {
   };
   return { input, seen, saved };
 }
+
+function timedHistory(t, cost) {
+  const { input, seen, saved } = history();
+  const read = input.read;
+  let now = 0, timeouts = 0, proven = false;
+  t.mock.method(performance, 'now', () => now);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  input.last = input.first + 60;
+  input.read = nonce => {
+    now += cost;
+    t.mock.timers.tick(cost);
+    return read(nonce);
+  };
+  const journal = { entries: () => [['demo/artifact/a', { stage: 'verified', input: { artifactKind: 'FinalityCommitmentRecord' },
+    progress: structuredClone(saved.at(-1)) }]] };
+  const open = () => commitmentSweep(journal, async (key, row, turn) => {
+    const result = await turn.read(() => checkUnpaidHistory({
+      ...input, unpaid: { ...input.unpaid, progress: row.progress, remaining: turn.check },
+      save: async (mark, progress) => {
+        turn.check();
+        await input.save(mark, progress);
+        turn.progress();
+      },
+    }), () => { timeouts++; });
+    turn.check();
+    proven = result.proven;
+  });
+  return { open, seen, saved, proven: () => proven, timeouts: () => timeouts };
+}
+
+test('sixty confirmed numbers at one second each finish over timed sweeps across restart', async t => {
+  const f = timedHistory(t, 1000);
+  await f.open()();
+  assert.equal(f.proven(), false);
+  const through = f.saved.at(-1)?.through;
+  assert.ok(through > 1 && through < 31);
+  const restart = f.open(), count = f.seen.length;
+  await restart();
+  assert.equal(f.seen[count], through + 1);
+  assert.ok(f.saved.at(-1).through > through);
+  await restart();
+  assert.equal(f.proven(), true);
+  assert.equal(f.seen.at(-1), 61);
+});
+
+test('the sweep reports a deadline too short for one number and saves nothing', async t => {
+  const f = timedHistory(t, 30_000);
+  await f.open()();
+  assert.equal(f.timeouts(), 1);
+  assert.equal(f.proven(), false);
+  assert.deepEqual(f.saved, []);
+});
 
 test('each interrupted read keeps only the contiguous checked numbers for the next sweep', async () => {
   const { input, seen, saved } = history();
