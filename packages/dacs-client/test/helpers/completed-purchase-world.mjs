@@ -419,12 +419,12 @@ async function build(options = {}) {
         }
       },
       pause: point => { events.pause = point; },
-      async reopen() {
+      async reopen(buyerBinding = binding) {
         await buyerScope?.close();
         const mode = buyerScope ? 'open' : 'create';
         buyerScope = closers();
         const register = (name, close) => buyerScope.after(track(name, close));
-        Object.assign(world, openBuyer({ node, seller, directory, binding, now, reachHost, register, mode }));
+        Object.assign(world, openBuyer({ node, seller, directory, binding: buyerBinding, now, reachHost, register, mode }));
       } };
     t.after(() => buyerScope?.close());
     await world.reopen();
