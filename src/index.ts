@@ -16,7 +16,8 @@ export {
  */
 
 export { VERSION, DACS_MVP_TARGET, DACS_STANDARD_PIN } from "./version.js";
-export { readAgeSetting } from "./credentials/ages.js";
+export { ageWords, readAgeSetting } from "./credentials/ages.js";
+export { BASE_REQUIREMENT, NO_CHOICE, requirementFor } from "./credentials/requirement.js";
 export {
   readListedSocialLinks,
   unprovenDomainLink,
