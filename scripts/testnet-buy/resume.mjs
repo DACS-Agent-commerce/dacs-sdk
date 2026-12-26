@@ -9,6 +9,9 @@ const LOCK_FILE = 'run.lock.sqlite';
 const DATABASE_FILE = 'purchases.sqlite';
 const POSITIVE_OS = /^[1-9][0-9]*$/;
 const FINAL_DELIVERY_STAGES = new Set(['delivery-ready', 'delivered']);
+/** PAID_PURCHASE_STATUSES names saved statuses at or past the payment handoff. */
+export const PAID_PURCHASE_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
+const UNPAID_OPEN_STATUSES = new Set(['agreement_pending', 'awaiting_approval', 'approved']);
 const OPEN_STATUSES = new Set([
   'agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain', 'broadcast_reported',
 ]);
@@ -126,7 +129,7 @@ export function classifySavedPurchase(operation) {
     state: 'unsupported',
     code: 'unexpected_purchase_state',
     status: typeof status === 'string' ? status : 'unknown',
-    message: 'The saved purchase is in a state that this command cannot continue; nothing new was signed or paid.',
+    message: 'The saved purchase is in a state that this command cannot continue; this start signed and paid nothing. Check the wallet\'s payments before starting any new purchase.',
   };
 }
 
@@ -192,5 +195,41 @@ export function computeTokenWindowEnd(operation, { clock, now, tokenWindowMs = 8
   return { remainingMs, tokenWindowEnd: remainingMs <= 0 ? clock.now() : clock.now() + remainingMs };
 }
 
-/** formatMismatchMessage(field) returns one clear sentence naming the differing field. */
-export const formatMismatchMessage = (field) => `The saved purchase differs on: ${field}. Nothing was requested or paid.`;
+/**
+ * readSavedPurchaseMeta(stateDir) reads `{ status, preparedAt }` for the sole saved purchase row in read-only mode,
+ * or returns null when no single purchase row can be read. Never writes and never throws.
+ */
+export function readSavedPurchaseMeta(stateDir) {
+  let db;
+  try {
+    db = new DatabaseSync(join(stateDir, DATABASE_FILE), { readOnly: true });
+    const rows = db.prepare("SELECT status, terms FROM operations WHERE kind = 'purchase' LIMIT 2").all();
+    if (rows.length !== 1) return null;
+    let preparedAt = null;
+    try { preparedAt = JSON.parse(rows[0].terms)?.preparedAt ?? null; } catch { preparedAt = null; }
+    return { status: typeof rows[0].status === 'string' ? rows[0].status : null, preparedAt: typeof preparedAt === 'string' ? preparedAt : null };
+  } catch {
+    return null;
+  } finally {
+    try { if (db?.isOpen) db.close(); } catch { /* already closed */ }
+  }
+}
+
+/**
+ * formatMismatchMessage(field, options) returns one sentence naming the differing field and what this start did.
+ * When the saved purchase is at or past payment handoff, it states that a payment may already have been sent and
+ * names the recovery action appropriate for whether the 14-minute token window is still open.
+ */
+export function formatMismatchMessage(field, { status, requested = false, windowElapsed = false } = {}) {
+  const thisStart = requested ? 'This start paid nothing.' : 'This start requested and paid nothing.';
+  if (PAID_PURCHASE_STATUSES.has(status)) {
+    const followUp = windowElapsed
+      ? 'This version can no longer read this purchase; check the wallet\'s payments before starting any new purchase.'
+      : 'Run readback on this same state directory before starting any new purchase.';
+    return `The saved purchase differs on: ${field}. ${thisStart} A payment may already have been sent for the saved purchase. ${followUp}`;
+  }
+  if (status === undefined || status === null || (!UNPAID_OPEN_STATUSES.has(status) && status !== 'expired' && !REFUSED_STATUSES.has(status))) {
+    return `The saved purchase differs on: ${field}. ${thisStart} Check the wallet's payments before starting any new purchase.`;
+  }
+  return `The saved purchase differs on: ${field}. ${thisStart}`;
+}

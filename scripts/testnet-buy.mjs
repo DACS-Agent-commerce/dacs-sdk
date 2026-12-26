@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
 export const RUN_USAGE_EXIT = 2;
@@ -26,7 +26,12 @@ export const RUN_REFUSAL_EXIT = 1;
 const POLICY_MAX_BYTES = 65_536;
 const GAS_OS = 1_000_000_000n;
 // From handoff the transfer may have left the wallet, so the retained purchase is read whatever its seller's enrollment says now.
-const PAID_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
+const PAID_STATUSES = PAID_PURCHASE_STATUSES;
+const isWindowElapsedFor = (preparedAt, wallNow) => {
+  const ms = typeof preparedAt === 'string' ? Date.parse(preparedAt) : NaN;
+  const epoch = wallNow();
+  return Number.isSafeInteger(epoch) && !Number.isNaN(ms) && new Date(ms).toISOString() === preparedAt && epoch - ms >= TOKEN_WINDOW_MS;
+};
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
   'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
@@ -259,7 +264,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     try {
       policy = await openPurchasePolicy({ stateDir, mode: mode === 'buy' ? 'buy' : 'readback', policy: values.policy });
     } catch (error) {
-      if (mode === 'resume' && error?.code === 'purchase_policy_invalid') io.stdout.write(`${formatMismatchMessage('policy')}\n`);
+      if (mode === 'resume' && error?.code === 'purchase_policy_invalid') {
+        const saved = readSavedPurchaseMeta(stateDir);
+        io.stdout.write(`${formatMismatchMessage('policy', { status: saved?.status, windowElapsed: isWindowElapsedFor(saved?.preparedAt, wallNow) })}\n`);
+      }
       throw error;
     }
     let resumeOp = null, tokenWindowEnd = null, resumingExisting = false;
@@ -284,7 +292,9 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       try {
         checkResumeMatch({ operation: resumeOp, selection, buyerAddress: values['buyer-address'], feeCeilingOs: values['fee-ceiling-os'] });
       } catch (error) {
-        if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field)}\n`);
+        if (error?.field) {
+          io.stdout.write(`${formatMismatchMessage(error.field, { status: resumeOp.status, windowElapsed: isWindowElapsedFor(resumeOp.terms?.preparedAt, wallNow) })}\n`);
+        }
         throw error;
       }
       const classified = classifySavedPurchase(resumeOp);
@@ -333,7 +343,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         try {
           checkResumeListingMatch({ operation: resumeOp, verified });
         } catch (error) {
-          if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field)}\n`);
+          if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field, { status: resumeOp.status, requested: true })}\n`);
           error.step = 'listing-verify';
           throw error;
         }

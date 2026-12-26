@@ -346,3 +346,24 @@ test('resume with an elapsed token window makes zero token-authenticated calls',
   assert.equal(passive.calls.length, 0);
   assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'token_window_elapsed' });
 });
+
+test('formatMismatchMessage scopes statements to the current start and names readback for paid statuses', () => {
+  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']) {
+    const open = formatMismatchMessage('listingId', { status });
+    assert.match(open, /This start requested and paid nothing\./);
+    assert.match(open, /payment may already have been sent/i);
+    assert.match(open, /readback/i);
+    const expired = formatMismatchMessage('listingId', { status, windowElapsed: true });
+    assert.match(expired, /can no longer read/i);
+    assert.doesNotMatch(expired, /run readback/i);
+  }
+  const unpaid = formatMismatchMessage('seller', { status: 'agreement_pending' });
+  assert.equal(unpaid, 'The saved purchase differs on: seller. This start requested and paid nothing.');
+  const afterListing = formatMismatchMessage('listing', { status: 'agreement_pending', requested: true });
+  assert.equal(afterListing, 'The saved purchase differs on: listing. This start paid nothing.');
+  assert.doesNotMatch(afterListing, /requested/i);
+  const unknown = formatMismatchMessage('policy');
+  assert.match(unknown, /This start requested and paid nothing\./);
+  assert.match(unknown, /wallet's payments/i);
+  assert.match(classifySavedPurchase(op('publication_handoff', {})).message, /this start signed and paid nothing/i);
+});

@@ -687,8 +687,23 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
     assert.equal(await runTestnetBuy({ argv: buyArgv(mismatchWorld, override), io: term.io, clock: cliClock() }), 1);
     assert.equal(started, 0);
     assert.match(term.written(), new RegExp(field));
+    assert.match(term.written(), /This start requested and paid nothing\./);
     assert.equal((await readRecord(mismatchWorld.resultPath)).stop.code, 'resume_selector_mismatch');
   }
+
+  // Paid purchase mismatch notes a payment may have been sent and names readback.
+  const paidMismatchWorld = await setup(t);
+  await seedDir(paidMismatchWorld);
+  cells.buyerState = () => makeState({ ...openOp, status: 'payment_handoff', state: { protocol: { stage: 'seller-committed' } } });
+  let paidStarted = 0;
+  cells.buyer = () => { paidStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { paidStarted += 1; return sellerStub(); };
+  const paidTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(paidMismatchWorld, { 'listing-id': 'other-listing' }), io: paidTerm.io, clock: cliClock() }), 1);
+  assert.equal(paidStarted, 0);
+  assert.match(paidTerm.written(), /This start requested and paid nothing\./);
+  assert.match(paidTerm.written(), /payment may already have been sent/i);
+  assert.match(paidTerm.written(), /readback/i);
 
   // Policy mismatch refuses before starting seller or composing buyer, naming policy.
   const policyWorld = await setup(t);
