@@ -9,6 +9,7 @@ const { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } = await import('@ky
 const { storedWorld, PATHS, bodyFor, errorCode, reader, suspension } = await import('./helpers/stored-request-fixture.mjs');
 const { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } = await import('./helpers/wire-client-fixture.mjs');
 const { delegatedStoredWorld } = await import('./helpers/stored-request-flows.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { createPurchaseService } = await import('../src/purchases.mjs');
@@ -516,7 +517,9 @@ test('a stop that turns on while agreementSubmit waits on its network check susp
 
 test('a delegated suspended payment waits through recheck and reopen for its matching explicit resume', async (t) => {
   t.mock.restoreAll();
-  const s = await delegatedStoredWorld(t, { sendControl: true }), { w, purchase: p } = s;
+  // This case runs with a seller's own key object, which signs any answer: the key of the seller package signs no suspension, and the
+  // buyer reads one a seller's own key signed.
+  const s = await delegatedStoredWorld(t, { sendControl: { capabilities: withOwnKeyObject } }), { w, purchase: p } = s;
   await p.call('agreementSubmit', { agreementSignature: s.signature() });
   await w.handOff(p);
   w.approval.script.push('refuse');

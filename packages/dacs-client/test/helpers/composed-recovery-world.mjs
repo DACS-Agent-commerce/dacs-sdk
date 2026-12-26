@@ -566,8 +566,10 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   closers.push(() => wallet.close());
   let units = null, contextChanges = {}, host = null;
   const startHost = async () => {
+    // Only the delivered-order test supplies a finalised session. Otherwise the host reads its own admission and retained work.
+    const contextSessionState = world.finished.size === 0 ? null : ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null);
     host = await f.start({ ...sellerMembers(world, f, { artifactAnchor, wallet, signer }), demDeliveryContext: sellerContext(world, f, contextChanges),
-      contextSessionState: ({ jobId }) => (world.finished.has(jobId) ? 'finalised' : null), ...(units === null ? {} : { maxReservationUnits: units }) });
+      contextSessionState, ...(units === null ? {} : { maxReservationUnits: units }) });
     return host;
   };
   await startHost();
@@ -583,7 +585,7 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   };
   /** Sets the host's reservation limit and restarts it. */
   world.setUnits = async (n) => { units = n; return world.restartSeller(); };
-  /** The host's purchase capacity, `{ report, reservations, results, retirements }`, read with the host closed; it is started again after. */
+  /** The host's purchase capacity, `{ report, admissions, reservations, results, retirements }`, read with the host closed; it is started again after. */
   world.sellerCapacity = async () => {
     await host.close();
     try { return readCapacity({ dataDirectory: f.dataDirectory, now: world.clock, maxRecords: units ?? HOST_DEFAULT_UNITS, commitOnSignature }); }
@@ -721,12 +723,13 @@ function readCapacity({ dataDirectory, now, maxRecords, commitOnSignature }) {
   } finally { store.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
+    const admissions = db.prepare('SELECT jobId, admittedAt FROM kit_context_admissions').all();
     const reservations = db.prepare('SELECT jobId, route, class, state FROM kit_reservations ORDER BY rowid').all().map((row) => ({ ...row }));
     const label = (result) => (result === null ? 'unclassified' : result.kind === 'not-published' ? 'not-published' : result.attempt === null ? result.effectState : `${result.effectState}/${result.attempt}`);
     const results = db.prepare('SELECT k.jobId, k.route, x.result FROM kit_reservations k LEFT JOIN kit_reservation_results x ON x.key = k.key WHERE k.state = ? ORDER BY k.rowid').all('reserving')
       .map((row) => ({ jobId: row.jobId, route: row.route, label: label(row.result === null ? null : JSON.parse(row.result)) }));
     const retirements = db.prepare('SELECT * FROM kit_slot_retirements').all().map((row) => ({ ...row }));
-    return { report, reservations, results, retirements };
+    return { report, admissions, reservations, results, retirements };
   } finally { db.close(); }
 }
 

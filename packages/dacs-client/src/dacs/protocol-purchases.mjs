@@ -62,7 +62,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
-import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry } from './delegated-commands.mjs';
+import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, requestOutlived, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -328,13 +328,53 @@ const SELLER_CANNOT_WRITE = 'the seller has recorded your payment and keeps the 
 // Whether the seller answered the last check so. A later check that got no such answer has another reason.
 const sellerCannotWrite = ({ nativeEvidence, attempts }) => nativeEvidence?.anchorError?.code === 'deployment_unqualified' && attempts?.at(-1)?.reason === nativeEvidence.reason;
 
+// Until the Agreement is anchored its deadline belongs to the saved draft.
+function proposalEnd(operation) {
+  const p = operation.state.protocol, { scope, approvalSnapshot } = p.sessionBegin;
+  return Math.min(Date.parse(operation.expiresAt), approvalSnapshot?.originalDeadline ?? Infinity, approvalSnapshot?.currentDeadline ?? Infinity,
+    p.planned?.draft?.terms?.deadline ?? Infinity, scope.expiresAt, p.sessionCommandCapability?.expiresAt ?? Infinity);
+}
+
+// A pending ask with the planned hash continues the same proposal wait. An answered entry supersedes the earlier ask.
+function waitingForSeller(operation, paid, now) {
+  const p = operation?.state?.protocol;
+  if (!p?.sessionBegin?.scope || (!paid && !['agreement_pending', 'awaiting_approval', 'expired'].includes(operation.status))) return;
+  const proposals = DACS_SELLER_HTTP_PATHS.proposals;
+  const proposal = p.stage === 'agreement-signing' && routeEntries(p, proposals)[0]?.[1];
+  const waiting = Object.entries(p.sellerRequests ?? {}).some(([key, record]) => {
+    if (!record?.undecided || record.stage !== p.stage) return false;
+    const entry = p.delegatedCommandHandoffs?.[key.slice('session:'.length)];
+    if (entry?.route === proposals) return proposal?.stage === 'pending' && (entry === proposal || record.previousUndecided);
+    return !entry || (entry.stage === 'pending' && routeEntries(p, entry.route)[0]?.[1] === entry);
+  });
+  if (!waiting) return;
+  if (!paid && (p.transfer || p.claim || p.paymentEvidence || p.nativeEvidence || p.stage === 'payment-observed'
+    || routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).length)) return HANDED_OUT;
+  if (!paid && p.stage === 'agreement-signing' && p.walletAnchorClaimed) return CLAIMED_CREATE_HELP;
+  if (proposal && (!['agreement_pending', 'expired'].includes(operation.status) || p.proposalResult || p.agreementBinding || p.agreement || proposal.stage !== 'pending')) return;
+  if (operation.status === 'expired') return 'The approval window expired. This purchase ended unpaid.';
+  const approval = Date.parse(operation.expiresAt), deadline = p.agreement?.artifact?.terms?.deadline;
+  const end = paid ? deadline ?? approval : proposal ? proposalEnd(operation) : Math.min(approval, p.sessionBegin.scope.expiresAt, deadline ?? Infinity);
+  if (!Number.isSafeInteger(end) || end < 0 || end > 8640000000000000) return;
+  const until = new Date(end).toISOString();
+  if (paid) return paidText(p, now() >= end ? `the deadline ${until} has passed; ask again to check delivery` : `ask again to check delivery before the deadline ${until}`);
+  if (proposal && now() >= end) return 'The order window expired. This purchase ended unpaid.';
+  if (proposal) return `Waiting for the seller. No payment was signed or sent, and nothing was paid. You can ask again until ${until}.`;
+  return `the seller has not confirmed the result; ask again until ${until}`;
+}
+
 export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
   const p = operation?.state?.protocol, paid = operation?.status === 'settled_verified' && p && !DELIVERY_SHOWN.has(p.stage) && !PAID_REFUSED.has(p.stage);
+  if (operation?.status === 'expired' && p?.sessionBegin) return waitingForSeller(operation, false, now) ?? null;
   if (paid && p.sellerSuspension && suspensionOver(p, now())) return paidText(p);
   if (operation?.state?.protocol?.sellerSuspension) return STAGE_HELP[PAYMENT_CAN_LAND_STATUSES.has(operation.status) ? 'suspended-ended' : 'suspended'];
   const notSaved = operation?.state?.protocol?.notSaved;
   if (notSaved) return `This check's result was not saved: another check saved newer progress for this purchase first (saved step: ${notSaved.savedStage ?? 'unset'}). Call verify_deal again, or re-check in the approval link, to read the saved state.`;
-  if (paid) return paidText(p, sellerCannotWrite(p) ? SELLER_CANNOT_WRITE : lastHoldText(p));
+  const hold = paid && (sellerCannotWrite(p) ? SELLER_CANNOT_WRITE : lastHoldText(p));
+  if (hold) return paidText(p, hold);
+  const waiting = waitingForSeller(operation, paid, now);
+  if (waiting) return waiting;
+  if (paid) return paidText(p);
   if (shownStage(operation?.state?.protocol) === 'awaiting-countersignature' && operation.state.protocol.bundle?.buyerSignature) return COUNTERSIGNED_HELP;
   if (operation?.state?.protocol?.stage === 'agreement-signing' && operation.state.protocol.walletAnchorClaimed === true) return CLAIMED_CREATE_HELP;
   if(operation.terms?.protocol?.transportBinding?.source==='devnet-agreement-transport/v1'){
@@ -714,7 +754,9 @@ function storedRequestBody(record, path) {
  * On a route whose policy row is `session`, the request is kept under `session:<requestId>` as the canonical JSON of
  * `body` (seller-session-records.mjs), and the attempt also carries `replay`: null, or for an ID with a stored answer that
  * answer `{status, headers, body}`, with nothing to send. After the caller has authenticated the answer and saved its
- * stage, `finish(answerClass, {status, headers, body})` stores it. A bad request ID or answer throws seller_request_invalid,
+ * stage, `finish(answerClass, {status, headers, body})` stores it. An attempt that is sent also carries `undecided()`, which marks its
+ * still unanswered record `undecided` until the next send of the ID, but on no purchase that has no digest of its terms and fee limits
+ * saved. A bad request ID or answer throws seller_request_invalid,
  * and a new ID past the purchase's session bounds seller_request_limit.
  * `hostStop` is the factory's stop gate: `start` and the pre-send `check()` read it after the hold, and `assertNotStopped(path)` reads it for the wire signer.
  * `suspend(cause)` records one for a caller that saw the stop or re-hold, `resume(id)` clears it.
@@ -854,6 +896,15 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     });
     holder.set(saved);
   }
+  // The seller's unsigned undecided answer to this attempt: the request stays unanswered, and only the wait before the next ask reads the mark.
+  // A purchase with no digest of its terms and fee limits saved keeps the form it was begun in (begunByAlpha2): no mark, so it asks again at once.
+  function markUndecided(key, attemptId) {
+    holder.set(transaction(db, () => {
+      const row = reload(), { sellerRequests, sessionBegin } = row.state.protocol, prior = sellerRequests?.[key];
+      const marks = sessionBegin?.approvalSnapshot?.valuesDigest !== undefined;
+      return marks && prior?.attemptId === attemptId && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? write(row, key, { ...prior, undecided: true }) : row;
+    }));
+  }
   // A session request is found by its record key, not its path, and is not bound to the purchase stage: the key, the
   // path and the canonical body hash bind it. A retry sends the stored bytes; a completed ID returns its stored answer as
   // `replay` and writes nothing. `resumed`, for a buyer's resume, is the protocol patch written with the new record.
@@ -869,9 +920,23 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (replay) return { row, attempt: { ...attemptFor(path, text, false, () => {}), replay } };
     }
     const bodyB64 = Buffer.from(text).toString('base64url');
+    // Context waits inside its own call. Commitments and live payment re-asks also check their remaining window.
+    const route = path === DACS_SELLER_SESSION_PATHS.commands ? body.body?.route : null;
+    const { context, contextChallenge, commitments, state, bundleBuyerCopy, bundleRequest, bundleCountersignature } = DACS_SELLER_HTTP_PATHS;
+    if (![context, contextChallenge, commitments].includes(route)) {
+      const freshId = !prior && protocol.delegatedCommandHandoffs && [state, bundleBuyerCopy, bundleRequest, bundleCountersignature].includes(route);
+      const previous = freshId ? routeEntries(protocol, route)[0]?.[0] : undefined;
+      const last = previous ? protocol.sellerRequests?.[sessionRequestKey(previous)] : prior, time = now();
+      if (last?.undecided && time >= last.sentAt && time - last.sentAt < REASK_GAP_MS) {
+        if (route) throw stillUndecided();
+        throw new OperationError('seller_session_answer_invalid', 'the seller has not answered yet; ask again after the wait');
+      }
+    }
     if (!prior) admitNewSessionRequest(protocol, bodyB64);
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
     const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN, sentAt: now() };
+    // Admission and lost replies count as attempts. Only an undecided reply counts towards the two proposal waits.
+    if (route === DACS_SELLER_HTTP_PATHS.proposals && (prior?.undecided || prior?.previousUndecided)) record.previousUndecided = true;
     const saved = resumed ? writeProtocol(row, { ...resumed, sellerRequests: { ...protocol.sellerRequests, [key]: record } }, 'seller_resumed', { requestId: body.requestId })
       : write(row, key, record);
     // A withheld payment's suspension names the payment route for its resume; the record stays under its session key.
@@ -881,7 +946,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (answerClass === SELLER_ANSWER_CLASS.UNKNOWN || UNSTARTED_CLASSES.has(answerClass)) return finishAttempt(key, attemptId, answerClass);
       return finishSession(key, path, attemptId, answerClass, outcome);
     };
-    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null } };
+    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null, undecided: () => markUndecided(key, attemptId) } };
   }
   function checkBegin(row) {
     hostStop.assert();
@@ -1211,11 +1276,31 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // One context command on `route`. Its request ID and body are saved once, with a 'pending' handoff entry; a restart sends the same
   // ID and bytes, and a saved answer or signed refusal answers with nothing sent.
   // With `reaskOf`, the ID of a saved answered command whose outcome the seller left unknown, one new command is admitted that records it.
+  // After the seller's undecided answer the same ID and bytes go out again once the gap since that send is over, all within one route
+  // timeout; a call made inside the gap first waits for the rest of it. Without the time for another ask that answer is thrown.
   async function contextCommand(pipe, route, reaskOf) {
-    const field = CONTEXT_COMMAND_FIELDS[route];
-    if (reaskOf || !pipe.holder.get().state.protocol[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }), ...(reaskOf ? { members: { reaskOf } } : {}) });
-    return runCommand(pipe, pipe.holder.get().state.protocol[field].requestId, route === DACS_SELLER_HTTP_PATHS.context ? SELLER_REQUEST_POLICY[route].timeoutMs : undefined);
+    const field = CONTEXT_COMMAND_FIELDS[route], state = () => pipe.holder.get().state.protocol, limit = SELLER_REQUEST_POLICY[route].timeoutMs, end = performance.now() + limit;
+    if (reaskOf || !state()[field]) admitCommand(pipe, route, {}, { patch: (requestId, body) => ({ [field]: { requestId, body } }), ...(reaskOf ? { members: { reaskOf } } : {}) });
+    const { requestId } = state()[field];
+    for (let timeoutMs = limit, undecided = null; ;) {
+      const wait = reaskWait(state(), requestId, contextAskEnd);
+      if (undecided || wait) timeoutMs = Math.floor(end - performance.now() - wait);
+      if (undecided && (wait === null || timeoutMs < SELLER_TIMEOUT_MIN_MS)) throw undecided;
+      if (wait) await new Promise((resolve) => { setTimeout(resolve, wait); });
+      try { return await runCommand(pipe, requestId, timeoutMs); } catch (error) {
+        if (error?.code !== 'seller_command_answer_invalid') throw error;
+        undecided = error;
+      }
+    }
   }
+  // What is left of the wait after the seller's undecided answer to the latest ask of the command first saved under `firstId`, or null
+  // when no such answer holds it back. A wait that would reach `endOf` the asks, the end of the session or the approval, is none.
+  function reaskWait(p, firstId, endOf = sellerSessionEnd) {
+    const wait = undecidedWait(p, firstId, now());
+    return wait !== null && now() + wait < endOf(p) ? wait : null;
+  }
+  // A context step also needs the safety margin of the seller's delegation (requireDelegationMargin).
+  const contextAskEnd = (p) => Math.min(sellerSessionEnd(p), p.sessionDelegation.payload.expiresAt - SELLER_DELEGATION_SAFETY_MARGIN_MS);
   // The proposal: the latest entry with the same payload answers or is sent again, and only without one is a new ID admitted. Before
   // the seller bound an Agreement it carries no Agreement hash and accepts an answer that bound the planned Agreement or none.
   async function proposalCommand(pipe, payload) {
@@ -1229,7 +1314,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // on the stored row. An answer that is not final (`answerOpen`) is asked again under a new command ID; after a signed refusal without
   // a result (5xx, 408 `peer_expired`, 409 `peer_request_replayed`, or commitment 422 `agreement_not_anchored`) it waits for the gap.
   // A ready delivery, a signed rejection or any other saved refusal is reused. An unanswered commitment that may have reached the
-  // seller is asked once more when its resend gets no usable answer. Once the session has ended, an open payment is looked up and
+  // seller is asked once more when its resend gets no usable answer. After the seller's undecided answer each of these asks waits for the
+  // same gap, unless the session or the approval ends before it. Once the session has ended, an open payment is looked up and
   // then reported late (`reportLate`).
   async function effectCommand(pipe, route, payload, timeoutMs) {
     const p = pipe.holder.get().state.protocol, payments = route === DACS_SELLER_HTTP_PATHS.payments, selected = selectedEffectEntry(p, route, payload);
@@ -1238,16 +1324,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (candidate) return savedAnswer(candidate);
     const entry = p.delegatedCommandHandoffs?.[selected], unsent = entry !== undefined && entry.stage !== 'answered' && !entry.resumeOf;
     if (payments && sessionEnded(p) && (selected === null || unsent || answerOpen(p, selected))) return reportLate(pipe, payload, timeoutMs);
+    const reaskOf = selected === null ? null : p.delegatedCommandHandoffs[selected].reaskOf ?? selected;
+    const assertReaskDue = () => { if (reaskWait(pipe.holder.get().state.protocol, reaskOf)) throw stillUndecided(); };
+    const askAnew = () => { assertReaskDue(); return admitEffect(pipe, route, payload, { members: { reaskOf } }); };
     if (selected === null || !answerOpen(p, selected)) {
       if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
         return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
       }
+      assertReaskDue();
+      if (undecidedAgain(p, selected)) return runCommand(pipe, askAnew(), timeoutMs);
       return runOrAskAgain({ requestId: selected, run: (requestId) => runCommand(pipe, requestId, timeoutMs), refusalOf: () => undefined,
-        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId),
-        admitAgain: (requestId) => admitEffect(pipe, route, payload, { members: { reaskOf: p.delegatedCommandHandoffs[requestId].reaskOf ?? requestId } }) });
+        sentBefore: (requestId) => mayHaveReachedSeller(p, requestId), admitAgain: askAnew });
     }
-    const reaskOf = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, reaskOf, now());
-    return held ? savedAnswer(held) : runCommand(pipe, admitEffect(pipe, route, payload, { members: { reaskOf } }), timeoutMs);
+    const held = reaskHeldBack(p, reaskOf, now());
+    return held ? savedAnswer(held) : runCommand(pipe, askAnew(), timeoutMs);
   }
   // The payment report on `route` of a transfer already on the chain. While the seller answers that the payment is still running, the
   // same payload is asked about again after a pause, all within one seller timeout; a later call goes on from the saved commands.
@@ -1368,15 +1458,20 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const [latest] = routeEntries(pipe.holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.proposals);
     if (latest?.[1].stage === 'pending') await resendProposal(pipe, latest[0]);
   }
-  // A proposal whose answer was never saved is sent again under its own ID and bytes. Once the seller has bound the Agreement it
-  // refuses that unbound scope unsigned, which the session client reports as seller_command_answer_invalid; the same payload then
-  // goes once under a new ID whose scope carries the planned Agreement hash, and the seller answers it from its recorded proposal.
-  // The old entry stays pending and is never sent again: the new one is saved later, so it is the latest.
+  // The first undecided reply delays a byte-identical resend. The second delays the one ask with the planned hash.
+  // A bound seller can instead refuse the unbound replay of a lost answer immediately and return its recorded result.
   async function resendProposal(pipe, requestId) {
-    const body = savedCommandBody(pipe.holder.get().state.protocol.delegatedCommandHandoffs[requestId]);
-    try { return await runCommand(pipe, requestId); }
-    catch (error) { if (error?.code !== 'seller_command_answer_invalid' || body.scope.agreementHash !== null) throw error; }
-    return runCommand(pipe, admitCommand(pipe, body.body.route, body.body.payload, { agreementHash: pipe.holder.get().state.protocol.planned.plan.agreementHash }));
+    const p = pipe.holder.get().state.protocol, body = savedCommandBody(p.delegatedCommandHandoffs[requestId]);
+    if (body.scope.agreementHash !== null) return runCommand(pipe, requestId);
+    if (undecidedWait(p, requestId, now())) throw stillUndecided();
+    if (!undecidedAgain(p, requestId)) {
+      try { return await runCommand(pipe, requestId); }
+      catch (error) {
+        if (error?.code !== 'seller_command_answer_invalid'
+          || pipe.holder.get().state.protocol.sellerRequests?.[sessionRequestKey(requestId)]?.undecided) throw error;
+      }
+    }
+    return runCommand(pipe, admitCommand(pipe, body.body.route, body.body.payload, { agreementHash: p.planned.plan.agreementHash }));
   }
   // The signed Agreement state read of a buyer's resume of suspension `resumeSuspensionId`: the one entry saved for it is reused, so
   // an ordinary state answer never stands for it; else, once `room(body)` admits the new body, one is admitted carrying that ID.

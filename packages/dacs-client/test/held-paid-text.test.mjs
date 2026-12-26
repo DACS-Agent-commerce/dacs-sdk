@@ -6,6 +6,7 @@ import test from 'node:test';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
 const { committedPurchase, outcomeOf, paidReportLost, protocolOf, recheck, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
 
 const held = (why) => `paid, delivery not confirmed yet; do not pay again (held: ${why})`;
@@ -75,7 +76,7 @@ test('a paid purchase that is held before the seller is asked says so too, and t
 });
 
 test('a paid purchase whose approval holds the buyer\'s own resume of a withheld payment is refused with the same text', async (t) => {
-  const { b, p, minute } = await committedPurchase(t, { world: { sendControl: true } });
+  const { b, p, minute } = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } });
   minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');

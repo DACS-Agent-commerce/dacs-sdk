@@ -4,12 +4,18 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { answerOf, APPROVAL_MINUTES, ask, askToEnd, assertHeldText, assertLateDelivery, committedPurchase, effectsOf, IN_PROGRESS, MINUTE, ONE_OF_EACH, outcomeOf, paidAndRecorded, paidReportLost, PAYMENTS, placeOf, protocolOf,
   recheck, REFUSED, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
+const { described } = await import('./helpers/paid-order-steps.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { OFFLINE_AGREEMENT_MODE, PAYMENT_START_MIN_LEFT_MS } = await import('../src/dacs/protocol-purchases.mjs');
+const { SELLER_REQUEST_POLICY } = await import('../src/dacs/seller-http.mjs');
 const { requestHashOf } = await import('../src/client-errors.mjs');
+
+const { context: CONTEXT } = DACS_SELLER_HTTP_PATHS;
 
 // The seller session of these purchases ends with its challenge, before their approval does.
 const SESSION_MINUTES = 10;
@@ -151,7 +157,7 @@ test('a payment included after the end is held for a person, and every way to pa
 });
 
 test('a payment the seller withheld keeps its resume text until the session ends and then reads as paid and not confirmed, and a recheck sends nothing', async (t) => {
-  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
+  const w = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } }), { b, p } = w;
   w.minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
@@ -168,7 +174,7 @@ test('a payment the seller withheld keeps its resume text until the session ends
 });
 
 test('a payment the seller withheld, whose answer was lost, is only looked up after the session, and a late report of it is refused and sends nothing', async (t) => {
-  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
+  const w = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } }), { b, p } = w;
   w.minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
@@ -211,7 +217,14 @@ for (const ownReader of [false, true]) {
     if (ownReader) w.ended.add(p.jobId);
     w.minute(ownReader ? 90 : 31);
     await w.cleanUp();
-    assert.equal(await outcomeOf(w.purchaseAgain), ownReader ? 'answered' : 'peer_job_capacity');
+    // The buyer's context step is over once the seller has refused it the place.
+    if (!ownReader) b.changeNext(CONTEXT, (answer) => { b.advanceBoth(SELLER_REQUEST_POLICY[CONTEXT].timeoutMs); return answer; });
+    const askedFrom = b.host.asked.length;
+    assert.equal(await outcomeOf(w.purchaseAgain), ownReader ? 'answered' : 'seller_command_answer_invalid');
+    if (!ownReader) {
+      assert.deepEqual(b.host.asked.slice(askedFrom).map(({ request, status, answer }) => [request.route, status, answer.error]), [[CONTEXT, 503, 'peer_job_capacity']], 'the seller has no place for it');
+      assert.equal(described(b.relayed(CONTEXT).at(-1)), 'unsigned 503 operation_uncertain', 'the place can become free, so the seller does not sign that refusal');
+    }
     await recheck(b, p);
     assertReceiptHeld(b, p);
   });

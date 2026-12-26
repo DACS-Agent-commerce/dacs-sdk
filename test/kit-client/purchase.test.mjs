@@ -15,6 +15,7 @@ import { DEMOS_SR2_FIXTURE_RECEIPT } from '../../packages/dacs-seller/src/dacs/d
 import { buyer as rawSeedBuyer, seller as rawSeedSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { enrolled } from '../../packages/dacs-seller/test/helpers/kit-wallet-session.mjs';
+import { assertUnsigned } from '../../packages/dacs-seller/test/helpers/undecided-answer.mjs';
 import { NOW, beginCompletedPurchase, buyerCommitmentReceipts, completedWorld, completedWorldBuyer, completedWorldFixture, drivePurchase, driveCompletedPurchase,
   fetchThroughNode, openCompletedBuyerWorld, payCompletedPurchase, purchaseWorld, savedOperation, sellerAuthorityOf, sellerRequestsOf, sellerRoutesOf, signAsBuyer,
   submitCompletedAgreement, worldPaths } from './client-purchase.mjs';
@@ -283,12 +284,15 @@ test('the seller host\'s job access lets the completed world\'s buyer reach the 
     assert.notEqual(buyerAddress, rawSeedBuyer.address);
   });
   await t.test('an access with no retained buyer', async (run) => {
-    const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: () => null });
+    const askedFor = [], buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => { askedFor.push(jobId); return null; } });
     const { node, world } = await completedWorld(run, { changes: { buyerAccess } });
     const purchase = await beginCompletedPurchase(world);
     await assert.rejects(submitCompletedAgreement(world, purchase).then(() => payCompletedPurchase(world, purchase)));
     assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'seller-committed');
-    assert.equal(answerOf(posts(world, 'commitments').at(-1)).error, 'buyer_access_closed');
+    assert.ok(askedFor.includes(purchase.jobId), 'the job access was asked for the buyer of this job, and has none');
+    const refused = posts(world, 'commitments').at(-1);
+    assertUnsigned({ ...refused, json: JSON.parse(refused.text), peer: refused.signed || null }, 'the refusal of the job access');
+    assert.deepEqual(Object.values(savedOperation(world, purchase.operationId).state.protocol.delegatedCommandHandoffs).filter((entry) => entry.route === routeFor('commitments') && entry.refusal !== undefined), [], 'the buyer saves no refusal');
     assert.deepEqual(paymentQuestions(world), []);
     assert.deepEqual(buyerTransfers(node, world.wallet.getPublicAccount().address), []);
   });

@@ -112,9 +112,10 @@ function routeEvidence(agent, path, jobId, outcome) {
     if (path === PAYMENT_PATH && work === false) work = agent.retainsPaymentWork?.(jobId);
   } catch { work = undefined; }
   const retained = work === true ? 'work' : work === false ? 'none' : 'unknown';
-  // A delegated payment whose Deliverable CREATE the journal proves was withheld before any broadcast was invoked.
+  // Settlement checks the explicit resume answer inside the job lock.
+  const stopped = outcome.status === 503 && outcome.value?.error === 'seller_stopped' && outcome.value.cause === 'explicit_resume_required';
   let withheldNeverInvoked = false;
-  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId) === true; } catch { /* not proved */ }
+  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId, stopped) === true; } catch { /* not proved */ }
   return Object.freeze({ retained, workerQuiescent: retained === 'none', signatureIntent: path === PROPOSAL_PATH && retained === 'work', createIntent: commitment && retained === 'work',
     final: outcome.status === 200 && !outcome.retry && !outcome.noEffect, withheldNeverInvoked });
 }
@@ -404,6 +405,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (Buffer.byteLength(proofHeader) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) throw new SellerTransportError('seller_response_too_large', 503);
       write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
     } catch (error) {
+      // A delegation read can time out directly, or inside the key's check of a staged session answer.
+      const timedOut = error?.code === 'tp1_authority_timeout' || error?.cause?.cause?.code === 'tp1_authority_timeout';
+      if (timedOut) return await refuseUnsigned(res, new SellerTransportError('operation_uncertain', 503, { cause: error }));
       const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
       await refuseUnsigned(res, refusal);
     } finally {

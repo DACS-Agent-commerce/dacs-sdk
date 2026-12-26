@@ -75,7 +75,8 @@
 //    approval wait. After that every ask and every new signature at its pass's last
 //    check is refused with the signal's reason, and nothing is signed or kept for that
 //    call; a kept CREATE whose send approval is not held is not sent by that call,
-//    which is refused operator_closing; a send whose approval is held still runs;
+//    which is refused operator_closing; a send whose approval is held still runs
+//    unless a delegated CREATE stops before the sending commit or at broadcast;
 //  - readAccountNonce({ signal }) -> a non-negative safe integer, or an authenticated
 //    { nonce, blockHeight } snapshot from the qualified wallet reader;
 //  - readTransactionState({ txHash, signedTransaction, nonce }, { signal }) -> 'applied', 'pending', or 'absent'.
@@ -107,7 +108,9 @@
 //    accepted, so a CREATE signed for an active fork is refused (wallet_sign_invalid).
 //    A `signatureChainId` option is refused (TypeError): no caller names the domain.
 //  Each read, signCreate and broadcast (not an approval wait) is given readTimeoutMs (default 10 s) to
-//  settle, and is passed { signal } to stop at the deadline; the reads of superseded CREATEs share
+//  settle, and is passed { signal } to stop at the deadline. The broadcast budget
+//  includes waiting for the writer lock and committing a delegated CREATE's
+//  sending marker. The reads of superseded CREATEs share
 //  one time per payment claim (payment-evidence-replacements.mjs). A signCreate that
 //  does not (wallet_sign_timeout) keeps nothing and frees the journal; a
 //  broadcast that does not (wallet_broadcast_timeout) leaves the kept CREATE
@@ -137,7 +140,9 @@
 // journal over its own table and file: createSignedCreateJournal is the body of
 // both, and a Deliverable CREATE also carries (and is checked for) its delivery
 // binding. Its only wallet operation is guardedCreate: owner-bound, and
-// authorized right before each signature and broadcast.
+// authorized right before each signature and broadcast. A delegated CREATE
+// commits sending under the writer lock before broadcast. Once marked sending,
+// it is read back only.
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';
@@ -403,7 +408,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // A crash releases it. Commit the signed bytes before any broadcast.
   db.exec('PRAGMA busy_timeout=0');
   let queue = Promise.resolve();
-  async function locked(change) {
+  async function locked(change, checkWait) {
     network.assertWrite();
     const previous = queue;
     let release;
@@ -413,10 +418,11 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const deadline = performance.now() + readTimeoutMs;
     try {
       while (!begun) {
+        checkWait?.();
         try { db.exec('BEGIN IMMEDIATE'); begun = true; }
         catch (cause) {
           if (cause.code !== 'SQLITE_BUSY') throw cause;
-          if (performance.now() >= deadline) throw journalBusy(cause);
+          if (performance.now() >= deadline) { checkWait?.(); throw journalBusy(cause); }
           await delay(LOCK_POLL_MS);
         }
       }
@@ -481,26 +487,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (row) return () => { permit(); assertLiveRow(row); return true; };
     return () => { approvalWait.throwIfAborted(); permit(); return true; };
   }
-  const broadcastTimedOut = (txHash) => () => Object.assign(new Error(`broadcasting the kept signed CREATE ${txHash} did not settle in ${readTimeoutMs} ms; its fate is not known`), { code: 'wallet_broadcast_timeout' });
-  // Sends the kept bytes once. `beforeSend` (the caller's awaited re-check) runs right before the send's pass; `marked` records
-  // `sending` right before the broadcast and `withheld` after a refusal before it. An approving-ahead journal asks the approval first.
-  async function sendSigned(signed, permit = allow, input, beforeSend, marked = null) {
-    network.assertWrite();
-    const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
-    let invoking = false;
-    const invoke = (options) => { network.assertWrite(); permit(); invoking = true; marked?.sending(); return broadcast(retained, options); };
-    const sendNow = async (extra) => { if (activeRig()) await readSignatureDomain(); await beforeSend?.(); network.assertWrite(); return withDeadline((signal) => invoke({ signal, ...extra }), broadcastTimedOut(retained.txHash)); };
-    try {
-      if (!approvesAhead) return await sendNow({});
-      const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
-      if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
-      permit();
-      let approval;
-      try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
-      catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
-      try { return await sendNow({ approval, authorize, jobId: input.jobId }); } finally { await approval.release(); }
-    } catch (error) { if (!invoking) marked?.withheld(); throw error; }
-  }
+  const markers = createPaymentCreateMarkers({ db, table, journalId });
+  const sendSigned = markers.markedSend({ activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
+    approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast });
   const readState = (signed, ms) => read((signal) => readTransactionState({ txHash: signed.txHash, signedTransaction: signed.signedTransaction, nonce: signed.nonce }, { signal }), (value) => {
     if (TX_STATES.has(value)) return { state: value, checkedThroughBlock: null };
     return object(value) && TX_STATES.has(value.state) ? { state: value.state, checkedThroughBlock: nonceOf(value.checkedThroughBlock, 0) } : neverExecutedAnswer(value);
@@ -718,7 +707,6 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return { status: 'rebroadcast', txHash: signed.txHash, ...(unread ? { reason: unread } : {}) };
   }
 
-  const markers = createPaymentCreateMarkers({ db, table, journalId });
   // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else wallet_journal_changed)
   // and authorize() must answer true, synchronously, under the lease and before each signature and broadcast (else wallet_not_authorized;
   // a kept row stays). `paymentCreateAdmission` must be this call's and job's private admission (admittedScope), checked at entry and
@@ -732,13 +720,14 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const kept = await keptWithApproval(input, permit, async (observed, ahead) => {
       permit();
       const scope = admittedScope(mode, input.jobId), found = await liveFor(input, observed);
-      if (found.live) return { ...found, send: markers.sendDecision(input, found, scope) };
+      const send = markers.sendDecision(input, found, scope, mode);
+      if (found.live) return { ...found, send };
       if (resume) return found;
       if (scope !== null) throw paymentScopeRefused();
       const live = await prepareAnchor(input, observed, permit, ahead);
       return { live, send: { marker: mode === 'delegated' ? markers.keepPrepared(input, live.txHash) : null } };
     });
-    const marked = markers.markedSend(input.logicalAddress, kept.send?.marker ?? null);
+    const marked = kept.send?.marker ?? null;
     if (kept.send?.readback) { if (!resume) throw unresolvedSend(kept.live.txHash); return { status: 'pending', txHash: kept.live.txHash, reason: unresolvedSend(kept.live.txHash).message }; }
     if (resume) return answerFor(input, undefined, kept, permit, marked);
     if (!kept.applied) await sendSigned(kept.live, permit, input, undefined, marked);

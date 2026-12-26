@@ -66,6 +66,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/admission-buyer-reader.mjs': { effect: {}, pure: ['admissionBuyerReader'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
   'src/dacs/agent-effect-signer.mjs': { effect: {}, pure: ['agentEffectOperation', 'createAgentEffectSigner'] },
+  'src/dacs/answer-body-check.mjs': { effect: {}, pure: ['assertAnswerPurpose', 'assertClosedRefusalBody'] },
   // Constructing it signs nothing; its answers are signed only through the roles it is given: the effect role inside a pass of the
   // guarded effect boundary, and the closed read-only role otherwise. Its returned signAnswer is classified in RETURNED_CLASSIFICATION.
   'src/dacs/answer-signers.mjs': { effect: {}, pure: ['createAnswerSigners'] },
@@ -96,6 +97,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
     'resumeRouteKinds', 'resumeRouteOf', 'runExplicitResume'] },
   'src/dacs/resume-proof-ledger.mjs': { effect: {}, pure: ['createResumeProofLedger'] },
   'src/dacs/enrollment-proof.mjs': { effect: {}, pure: ['parseTrustedNodePin', 'verifyEnrollmentAnswer'] },
+  'src/dacs/final-command-refusal.mjs': { effect: {}, pure: ['commandNonce', 'isFinalRefusal', 'isFinalRefusalText'] },
   'src/dacs/fixture-anchors.mjs':{ effect: { signAnchorWrite: ['signAnchorWrite'] }, pure: ['anchorWriteMessage', 'canonicalSignature', 'fixtureRef', 'fixtureTxRef', 'fixtureWriteHash', 'verifyFixtureReceipt', 'verifyFixtureRecord'] },
   'src/dacs/fixture-settlement.mjs': { effect: {  }, pure: ['createFixtureSettlement'] },
   'src/dacs/host-ownership.mjs': { effect: {}, pure: ['createHostOwnership', 'hostStartUnsettled'] },

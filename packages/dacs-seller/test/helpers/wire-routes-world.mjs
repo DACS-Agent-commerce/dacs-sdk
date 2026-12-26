@@ -122,9 +122,9 @@ export function stubAgent() {
 
 /** One seller: a transport store, a bound profile, the wire journal and the handler, with a buyer that signs for it. */
 // With `allocatedStages`, the wire context reads the purchase capacity, so a stage of a purchase with a live allocation and a settled
-// successful context is retained work (`allocated`), as on the host.
+// successful context is retained work (`allocated`), as on the host. `keyed(built)` gives the wire's `signer` its seller key object.
 export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, readAuthority = authorityReader(), fixture = null, leaseMs = JOURNAL_LEASE_MS, commitOnSignature = true, existingDirectory = null,
-  allocatedStages = false } = {}) {
+  allocatedStages = false, keyed = (built) => built } = {}) {
   const pin = fixture ? listingPin(fixture.listing) : PIN;
   // A world over an existing directory reopens its store and journal; whoever made the directory removes it.
   const directory = existingDirectory ?? await mkdtemp(join(tmpdir(), 'TEST-wire-routes-'));
@@ -153,7 +153,7 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
     return seller.signBytes(bytes);
   } };
   // The seller key's roles over the counting signer: read answers and refusals reach it through the read-only role.
-  const sellerRoles = { ...sellerSigner, readOnlyAnswerSigner: readOnlyRoleOf(sellerSigner) };
+  const { signer: sellerRoles } = keyed({ signer: { ...sellerSigner, readOnlyAnswerSigner: readOnlyRoleOf(sellerSigner) } });
   const reader = (scope) => {
     state.authorityReads++;
     if (state.withdrawAtRead === state.authorityReads) throw new WireError('tp1_participant_refused', 503, undefined, new Error('TEST authority withdrawn'));

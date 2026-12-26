@@ -18,6 +18,7 @@ import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { DACS_SELLER_HTTP_PATHS: PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } = await import('@kynesyslabs/dacs/wire');
 const { createSellerSessionHostWorld, paidState } = await import('./seller-session-host-world.mjs');
+const { withOwnKeyObject } = await import('./agent-signing.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { APPROVAL_LEDGER, manualApprovalFor, approvalLedgerLines } = await import('./seller-wallet-session-world.mjs');
@@ -94,9 +95,10 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * `(provider) => resumeWithheldVet` composes its resume member as that function returns it. `afterFinalize(input, members)`, when
  * given, is the host world's own hook (seller-session-host-world.mjs): it sees the finalized session in `input` and returns `members`.
  * `contextSessionState` and `newOrdersUntil`, when given, are the host's own options; `producedText()` gives the report text at each call.
+ * `keyed`, when given, is the host world's own option.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
-  afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined } = {}) {
+  afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -118,7 +120,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, newOrdersUntil });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, newOrdersUntil, keyed });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.
@@ -298,6 +300,9 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
 function answerOf({ status, body, signed }, path) {
   return { status, body, signed, buyerClass: classifySellerAnswer({ signed, status, body }, { dispatched: true, path }).answerClass };
 }
+
+/** The world of a seller that brings a key object of its own, which also signs the undecided answer of a withheld CREATE. */
+export const ownKeyWorld = (t, options) => resumeHostWorld(t, { ...options, keyed: withOwnKeyObject });
 
 /** Asserts a withheld starting state: the withheld answer, which the shipped buyer classes suspended, nothing of the CREATE at
  * `address` (the job's commitment by default) broadcast, and an acknowledged confirmation of it in a history the client classifies

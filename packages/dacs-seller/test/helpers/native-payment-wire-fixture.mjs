@@ -74,7 +74,8 @@ let jobSequence = 0;
  * the same signed request can go twice; `p.send(txHash, options)` does both. `restart()` closes and reopens the seller over the same stores.
  *
  * `faults.walletSignature`, `faults.walletBroadcast` and `faults.responseSignature` each fail that many next steps
- * (the wallet faults fail before the step, so nothing is signed or sent). `hold(point)` stops the seller after that step until `release()`.
+ * (the wallet faults fail before the step, so nothing is signed or sent), and with `vettedContext` `faults.identityWrite` leaves that many next
+ * identity record writes undecided, with nothing written. `hold(point)` stops the seller after that step until `release()`.
  * The wallet journal gives a wallet call 10 seconds; `walletTimeoutMs` sets another limit, for a hold of a wallet step that lasts longer.
  *
  * What the seller really did: `counts` (evidence, wallet, broadcast and response signatures, plus `resends` of an accepted CREATE the node
@@ -177,7 +178,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const listing = seller.attachListingSignature(draft, sellerKey.signWallet(seller.listingSigningMessage(draft))), pin = seller.listingPin(listing);
 
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
-  const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0 };
+  const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0, identityWrite: 0 };
   // `hold(point)` stops the next step at that point once the step has happened and counted, until the test calls `release()`. It returns
   // `reached`, which settles when the seller is stopped there. The points are `responseSignature`, `walletSignature`, `walletSend`
   // (before the node receives anything), `walletBroadcast` and `deliverableBlock`.
@@ -352,6 +353,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // Agreement for a state read before the proposal.
   const sellerVerifier = vettedContext === 'independent' ? walletOf(19) : sellerKey, vettedAnswers = new Map();
   const vettedContextAnswer = async ({ scope, buyerIdentityBundle }) => {
+    // An identity record write whose outcome the writer does not know yet: the provider fails with that cause.
+    if (faults.identityWrite > 0) { faults.identityWrite--; throw Object.assign(new Error('TEST the identity record write is not known yet'), { code: 'indeterminate' }); }
     const input = seller.agreementInput({ jobId: scope.jobId, listing, buyerBundle: buyerIdentityBundle, generatedAt: scope.generatedAt });
     const buyerRef = await admission.vetRecord(scope.jobId, buyerKey.claim, buyerIdentityBundle, { requirement: listing.buyerRequirement });
     const sellerRef = await admission.vetRecord(scope.jobId, sellerKey.claim, listing.seller.identity, { requirement: SELLER_REQUIREMENT, verifier: sellerVerifier });
@@ -382,7 +385,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     try { return read(db); } finally { db.close(); }
   };
   const lockedJobs = () => readStore(join('seller', 'seller-state.sqlite'), [], (db) => db.prepare('SELECT job FROM seller_locks ORDER BY job').all().map((row) => row.job));
-  const rails = { authority: railSteward().railAuthority() };
+  const rails = { authority: railSteward(worldOptions.stewardTag).railAuthority() };
   const hosts = [];
   // Every request reaches the host under the Host its Listing's endpoint names, and every answer is logged.
   const listingFetch = fetchAsHost({ authority: new URL(listing.seller.publicEndpoint).host });

@@ -9,6 +9,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
 const { askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -136,7 +137,7 @@ test('a withdrawn or changed approval and a stopped host still hold a late repor
 });
 
 test('a request of another kind does not leave once the approval has ended, also for a paid purchase', async (t) => {
-  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w;
+  const w = await committedPurchase(t, { world: { sendControl: { capabilities: withOwnKeyObject } } }), { b, p } = w;
   w.minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
@@ -205,7 +206,7 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     await outcomeOf(() => p.call('reportWalletResult', { txHash }));
     rmSync(kill);
     await native.restart();
-    const from = b.relayed(PAYMENTS).length;
+    const from = b.relayed(PAYMENTS).length, askedFrom = b.host.asked.length;
     if (!sellerBehind) {
       const [[firstId]] = entriesOn(b, p, PAYMENTS), key = sessionRequestKey(firstId), { sellerRequests } = protocolOf(b, p);
       b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [key]: { ...sellerRequests[key], clearAttempts: sellerRequests[key].attempts - 1 } } });
@@ -213,7 +214,8 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     }
     minute(end + 0.05);
     await outcomeOf(() => p.call('protocolRecheck'));
-    assert.ok(b.relayed(PAYMENTS).slice(from).some((answer) => described(answer) === 'signed 409 peer_request_replayed'), 'the seller answered the command with its stored 409');
+    assert.ok(b.host.asked.slice(askedFrom).some(({ request, status, answer }) => request.route === PAYMENTS && status === 409 && answer.error === 'peer_request_replayed'), 'the seller answered the command with its stored 409');
+    assert.deepEqual([...new Set(b.relayed(PAYMENTS).slice(from).filter(({ host }) => host.status !== 200).map(described))], ['unsigned 503 operation_uncertain'], 'that answer decides nothing, so the seller does not sign it');
     if (sellerBehind) b.setSellerBehind(0);
     minute(end + 1);
     await recheck(b, p);

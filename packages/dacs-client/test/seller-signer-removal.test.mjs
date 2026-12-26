@@ -11,6 +11,7 @@ import { createSourceDemoSellerTransport, sourceDemoSellerTransportConfig } from
 
 // The seller world loads only after the kit guard registers the checkout's operation guard.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry } = await import('../src/dacs/delegated-commands.mjs');
@@ -136,6 +137,10 @@ async function agreedPurchase(w) {
   return p;
 }
 
+// The cases with this world run with a seller's own key object, which signs any answer: the key of the seller package signs no suspension,
+// and the buyer reads one a seller's own key signed.
+const ownKeyWorld = (t) => delegatedBuyerWorld(t, { paid: true, sendControl: { capabilities: withOwnKeyObject } });
+
 /**
  * A paid purchase whose first payment command the seller withheld: the buyer approves and pays, the first send approval is refused,
  * and the reported transfer sends the payment command. Waits for the host's own answer, which a loaded machine may give after the
@@ -171,7 +176,7 @@ function sentCommand(w, requestId) {
 const resumedDerived = (w) => JSON.parse(Buffer.from(w.relayed(PAYMENTS).at(-1).answer.headers['x-dacs-derived-request'], 'base64url').toString('utf8'));
 
 test("a delegated suspended payment reads the seller's retained scope before explicit resume", async (t) => {
-  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+  const w = await ownKeyWorld(t);
   const { p, requestId, entry } = await withheldPurchase(w);
   const suspension = suspensionOf(w, p), scope = await w.withheldScope(p.jobId);
   assert.deepEqual(Object.keys(scope).sort(), ['hash', 'lane', 'operationId']);
@@ -225,7 +230,7 @@ test("a delegated suspended payment reads the seller's retained scope before exp
 });
 
 test('a signed suspended payment refusal resumes once for the matching buyer action', async (t) => {
-  const w = await delegatedBuyerWorld(t, { paid: true, sendControl: true });
+  const w = await ownKeyWorld(t);
   const { p, requestId, entry, txHash } = await withheldPurchase(w);
   const suspension = suspensionOf(w, p), scope = await w.withheldScope(p.jobId), signatures = w.signatures();
   // The authenticated suspension arrives under the payment's own ID.

@@ -32,31 +32,103 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
     try { const { jobId, hash, disposition } = JSON.parse(row.value); if (markerText(jobId, hash, disposition) === row.value) return { jobId, hash, disposition }; } catch { /* refused below */ }
     throw Object.assign(new Error('the payment CREATE marker of this address cannot be read'), { code: 'wallet_journal_unreadable' });
   };
-  // Moves a marker on by compare-and-swap of its exact stored value.
+  // The writer holds the lock from this check through any new signature and marker insert.
+  // An ended CREATE stays in the journal. A missing row cannot prove that the nonce was retired.
+  function markerFor(input, liveHash) {
+    const marker = readMarker(input.logicalAddress);
+    if (marker === null) return null;
+    if (marker.jobId !== input.jobId) throw paymentScopeRefused();
+    if (liveHash !== null && marker.hash === liveHash) return marker;
+    if (marker.disposition === 'applied' || !db.prepare(`SELECT 1 FROM ${table} WHERE logical_address = ? AND tx_hash = ? AND superseded_at IS NOT NULL`).get(input.logicalAddress, marker.hash)) {
+      throw Object.assign(new Error('the journal cannot replace this payment CREATE without its supersession record'), { code: 'wallet_journal_conflict' });
+    }
+    return null;
+  }
+  // Only a never-sent marker may enter sending or withheld. Compare the exact bytes even after approval.
   const moveMarker = (logicalAddress, from, disposition) => {
+    if (disposition !== 'applied' && !RESUMABLE.has(from.disposition)) throw unresolvedSend(from.hash);
     const changed = db.prepare('UPDATE journal_meta SET value = ? WHERE key = ? AND value = ?').run(markerText(from.jobId, from.hash, disposition), PAYMENT_CREATE_KEY + logicalAddress, markerText(from.jobId, from.hash, from.disposition));
     if (changed.changes !== 1) throw Object.assign(new Error('the payment CREATE marker changed while it was sent'), { code: 'wallet_journal_conflict' });
   };
   const scopeFor = (logicalAddress, hash) => Object.freeze({ operationId: journalId, lane: logicalAddress, hash });
   // Keeps the `prepared` marker of the CREATE `txHash` just kept for `input`, in the caller's transaction, and returns it.
   const keepPrepared = (input, txHash) => {
+    markerFor(input, null);
     const marker = { jobId: input.jobId, hash: txHash, disposition: 'prepared' };
     db.prepare('INSERT OR REPLACE INTO journal_meta VALUES (?, ?)').run(PAYMENT_CREATE_KEY + input.logicalAddress, markerText(marker.jobId, marker.hash, marker.disposition)); return marker;
   };
-  // A delegated CREATE's send records, or null without a marker; a failed `withheld` write leaves the marker as it was (never invoked).
-  const markedSend = (logicalAddress, marker) => (marker === null ? null : {
-    sending: () => moveMarker(logicalAddress, marker, 'sending'),
-    withheld: () => { try { moveMarker(logicalAddress, marker, 'withheld'); } catch { /* left as it was */ } },
-  });
+  // Bind the journal's send step once for both ordinary and marked CREATEs.
+  function markedSend({ activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
+    approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast }) {
+    const broadcastTimedOut = (txHash, started) => Object.assign(new Error(started
+      ? `broadcasting the kept signed CREATE ${txHash} did not settle in ${readTimeoutMs} ms; its fate is not known`
+      : `the wait to broadcast the kept signed CREATE ${txHash} expired after ${readTimeoutMs} ms. This call did not start a broadcast`),
+    { code: 'wallet_broadcast_timeout' });
+    // A refusal waits at most one read budget for its own transaction, including time in the writer queue.
+    async function withhold(logicalAddress, marker, reason) {
+      const deadline = performance.now() + readTimeoutMs;
+      try {
+        await withDeadline((signal) => {
+          const check = () => { if (signal.aborted || performance.now() >= deadline) throw reason; };
+          return locked(() => { check(); moveMarker(logicalAddress, marker, 'withheld'); }, check);
+        }, () => reason);
+      } catch { /* The stored marker still decides whether a resume is possible. */ }
+    }
+    // Ask outside the lock. Commit sending under the lock, then check again without yielding before broadcast.
+    async function sendSigned(signed, permit, input, beforeSend, marker = null) {
+      network.assertWrite();
+      const retained = { signedTransaction: signed.signedTransaction, txHash: signed.txHash };
+      let sending = false;
+      const sendNow = async (extra) => {
+        if (activeRig()) await readSignatureDomain();
+        await beforeSend?.();
+        network.assertWrite();
+        const deadline = performance.now() + readTimeoutMs;
+        let broadcastStarted = false;
+        const timedOut = () => broadcastTimedOut(retained.txHash, broadcastStarted);
+        return withDeadline(async (signal) => {
+          const checkWait = () => {
+            if (approvalWait.aborted) throw sending ? unresolvedSend(retained.txHash) : keptUnsent(retained.txHash, approvalWait.reason);
+            if (signal.aborted || performance.now() >= deadline) throw timedOut();
+          };
+          const check = () => {
+            network.assertWrite();
+            permit();
+            if (!marker) return;
+            assertLiveRow({ logicalAddress: input.logicalAddress, txHash: retained.txHash });
+            checkWait();
+          };
+          if (marker) {
+            await locked(() => { check(); moveMarker(input.logicalAddress, marker, 'sending'); }, checkWait);
+            sending = true;
+          }
+          check();
+          broadcastStarted = true;
+          return broadcast(retained, { signal, ...extra });
+        }, timedOut);
+      };
+      try {
+        if (!approvesAhead) return await sendNow({});
+        const authorize = authorizationOf(permit, { logicalAddress: input.logicalAddress, txHash: retained.txHash });
+        if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
+        permit();
+        let approval;
+        try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
+        catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
+        try { return await sendNow({ approval, authorize, jobId: input.jobId }); } finally { await approval.release(); }
+      } catch (error) { if (marker && !sending) await withhold(input.logicalAddress, marker, error); throw error; }
+    }
+    return sendSigned;
+  }
   // Under the writer lock, what a call with resume scope `scope` may do with the live kept CREATE: send it (`{ marker }`), read it
   // back only (`{ readback: true }`), or complete an applied one's marker. A foreign scope or a resumable CREATE without one is refused.
-  function sendDecision(input, { live, applied }, scope) {
-    const marker = readMarker(input.logicalAddress), own = marker?.hash === live.txHash ? marker : null;
-    if (own !== null && own.jobId !== input.jobId) throw paymentScopeRefused();
+  function sendDecision(input, { live, applied }, scope, mode) {
+    const own = markerFor(input, live?.txHash ?? null);
+    if (!live) return null;
     const resumable = own !== null && RESUMABLE.has(own.disposition);
     if (scope !== null && !(resumable && sameScope(scope, scopeFor(input.logicalAddress, live.txHash)))) throw paymentScopeRefused();
     if (applied) { if (own !== null && own.disposition !== 'applied') moveMarker(input.logicalAddress, own, 'applied'); return { marker: null }; }
-    if (own?.disposition === 'sending') return { readback: true };
+    if (!resumable && (own !== null || mode === 'delegated')) return { readback: true };
     if (resumable && scope === null) throw resumeRequired(live.txHash);
     return { marker: own };
   }
@@ -72,13 +144,12 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
   async function requireWithheldCreateScope({ scope, ...where }) {
     if (!sameScope(await readWithheldCreateScope(where), scope ?? null)) throw paymentScopeRefused();
   }
-  // Read only and synchronous: 'withheld' when the live CREATE at `logicalAddress` is `jobId`'s and its send stopped before the
-  // broadcast was invoked, else null. Unreadable marker bytes are refused as a storage failure.
+  // Read the job's live, unsent CREATE disposition synchronously. Unreadable marker bytes are a storage failure.
   function withheldMarkerOf({ logicalAddress, jobId }) {
     const marker = readMarker(logicalAddress);
-    if (marker?.disposition !== 'withheld' || marker.jobId !== jobId) return null;
+    if (marker === null || marker.jobId !== jobId || !RESUMABLE.has(marker.disposition)) return null;
     const live = db.prepare(`SELECT tx_hash FROM ${table} WHERE logical_address = ? AND superseded_at IS NULL`).get(logicalAddress);
-    return live?.tx_hash === marker.hash ? 'withheld' : null;
+    return live?.tx_hash === marker.hash ? marker.disposition : null;
   }
   return Object.freeze({ keepPrepared, markedSend, sendDecision, readWithheldCreateScope, requireWithheldCreateScope, withheldMarkerOf });
 }

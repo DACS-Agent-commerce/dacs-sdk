@@ -196,10 +196,15 @@ export function purchaseHelp(status, chainMode) {
 // The next step for a purchase: a DACS purchase's protocol stage explains the
 // statuses the protocol owns; payment statuses keep their own help.
 export function purchaseNext(operation, chainMode) {
-  if (operation?.terms?.protocol && ['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)) {
+  return nextAt(operation, chainMode);
+}
+
+function nextAt(operation, chainMode, now) {
+  if (operation?.terms?.protocol && (['agreement_pending', 'agreement_rejected', 'settled_verified'].includes(operation.status)
+    || (operation.status === 'expired' && operation.state?.protocol?.sessionBegin))) {
     const stage = operation.state?.protocol?.stage;
     const view = operation.status === 'settled_verified' && stage === 'committed' ? { state: { protocol: { stage: 'awaiting-claim' } } } : operation;
-    return protocolStageHelp(view) ?? purchaseHelp(operation.status, chainMode);
+    return protocolStageHelp(view, { now }) ?? purchaseHelp(operation.status, chainMode);
   }
   return purchaseHelp(operation.status, chainMode);
 }
@@ -574,17 +579,23 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return found;
   }
 
-  const nextFor = (operation, chainMode) => {
+  // A saved handoff takes precedence even if an earlier purchase status is being projected.
+  const paymentHold = (operation, coords) => coords && operation.state?.protocol?.sessionBegin
+    && ['agreement_pending', 'awaiting_approval', 'expired'].includes(operation.status) ? paymentSoFar({ status: 'payment_handoff' }) : null;
+  const nextFor = (operation, coords) => {
     if (diagnostic()) return diagnosticPurchaseNext(operation);
     const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
-    return neverPaid ? HANDOFF_NOT_ISSUED_HELP : purchaseNext(operation, chainMode);
+    return neverPaid ? HANDOFF_NOT_ISSUED_HELP : paymentHold(operation, coords) ?? nextAt(operation, coords?.observation?.chainMode, now);
   };
   const guidanceFor = (operation, coords) => {
     const payment = !diagnostic() && unconfirmedPayment(operation, coords, now);
-    return payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords?.observation?.chainMode) };
+    return payment ? { next: payment.message, unconfirmedPayment: payment } : { next: nextFor(operation, coords) };
   };
-  const protocolFor = operation => (diagnostic() ? diagnosticProtocolView : protocolView)(operation,
-    { now, enabled: config.deliveryDeadlineWatch === 'on' });
+  const protocolFor = (operation, coords) => {
+    const view = (diagnostic() ? diagnosticProtocolView : protocolView)(operation, { now, enabled: config.deliveryDeadlineWatch === 'on' });
+    const hold = !diagnostic() && paymentHold(operation, coords);
+    return view && hold ? { ...view, next: hold } : view;
+  };
 
   const transferDiagnosticFields = ['status', 'txHash', 'payer', 'payee', 'amountOs', 'blockNumber', 'includedAt', 'sourceDisposition', 'reason'];
   function diagnosticFields(value, fields) {
@@ -630,7 +641,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // The protocol view with the payment receipts of the stored rows (purchase-completion.mjs), outside diagnostic mode.
   function protocolStatus(operation, coords, history) {
-    const view = protocolFor(operation);
+    const view = protocolFor(operation, coords);
     return view === null || diagnostic() ? view : { ...view, ...paymentReceipts({ operation, coordinates: coords, history }) };
   }
 
@@ -692,7 +703,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         : null,
       ...guidanceFor(operation, coords),
       actionable: !diagnostic() && linkable(operation),
-      ...(operation.terms.protocol ? { protocol: protocolFor(operation) } : {}),
+      ...(operation.terms.protocol ? { protocol: protocolFor(operation, coords) } : {}),
     };
     return diagnostic() ? projectDiagnostic(evidence) : evidence;
   }

@@ -289,15 +289,16 @@ export async function retainedApprovalIncluded(anchor, request) {
 
 /** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's unverified retained CREATEs (by their
  * signed binding) with one authenticated projection and a 'never-transmitted' history, each frozen `{ logicalAddress, artifactKind,
- * operationId, lane, hash }`. No lock, no write; rejects with the journal's or the eligibility read's own error. */
-export async function withheldCreatesOf(anchor, { jobId }) {
+ * operationId, lane, hash }`. With `history: 'earlier-possible'` it lists the ones that may have left instead. No lock, no write; rejects with the
+ * journal's or the eligibility read's own error. */
+export async function withheldCreatesOf(anchor, { jobId, history = 'never-transmitted' }) {
   const found = [];
   for (const [key, row] of await anchor.journal.entries()) {
     if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
     const hash = await anchor.retainedHash(row.input, row), projection = hash ? await anchor.publicProjection(hash) : null;
     if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) continue;
     const scope = { operationId: operationOf(key, row.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
-    if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
+    if ((await anchor.withheldReopen.eligibility(scope)).status === history) found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
   }
   return found;
 }

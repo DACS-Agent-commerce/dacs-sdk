@@ -2,13 +2,18 @@
 // seller's private admission of that job, is kept with a marker before any send approval is asked, and is marked withheld only when
 // its send stopped before the broadcast was invoked. A withheld (or never invoked) CREATE is sent only under the matching explicit
 // resume scope; a send that may have reached the node is read back only.
-import test from 'node:test';
+import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { setImmediate as nextTurn } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDeliverableWalletJournal } from '../src/index.mjs';
+import { createPaymentCreateMarkers } from '../src/dacs/payment-create-markers.mjs';
 import { createSignedCreateJournal } from '../src/dacs/payment-evidence-wallet-journal.mjs';
 import { withDelegatedPaymentCreate, withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { deliverableInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
@@ -22,10 +27,14 @@ const declined = () => Object.assign(new Error('TEST the operator declined the s
 // 'hang' waits until the approval wait ends, 'open' grants it. `faults.broadcast` takes 'throw' (the answer is lost after the
 // node may have received it) or 'hang' (no answer). `steps` records each wallet step in order, the send approval with the journal's
 // marker and the answer of the authorization it was given.
-function approvingWallet(t, { make = createDeliverableWalletJournal } = {}) {
+function approvingWallet(t, { make } = {}) {
   const dir = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-payment-resume-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const node = walletChain(), path = join(dir, 'journal.sqlite'), steps = [], calls = { sign: 0, broadcast: 0 }, grant = { send: 'declined' }, faults = { broadcast: [] };
+  return walletAt(join(dir, 'journal.sqlite'), make);
+}
+
+function walletAt(path, make = createDeliverableWalletJournal) {
+  const node = walletChain(), steps = [], calls = { sign: 0, broadcast: 0 }, grant = { send: 'declined' }, faults = { broadcast: [] };
   const marker = (address) => {
     const db = new DatabaseSync(path, { readonly: true });
     try { const row = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(`payment-create:${address}`); return row ? JSON.parse(row.value) : null; } finally { db.close(); }
@@ -35,12 +44,12 @@ function approvingWallet(t, { make = createDeliverableWalletJournal } = {}) {
     const db = new DatabaseSync(path);
     try { db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(JSON.stringify({ ...marker(address), disposition }), `payment-create:${address}`); } finally { db.close(); }
   };
-  const open = () => make({ path, readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo, ...(make === createDeliverableWalletJournal ? {} : { table: 'deliverable_creates' }),
+  const open = (overrides = {}) => make({ path, readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo, ...(make === createDeliverableWalletJournal ? {} : { table: 'deliverable_creates' }),
     approveAhead: async () => { steps.push('approveAhead'); return { approval: { release: async () => { steps.push('releaseSignature'); } } }; },
-    signCreate: async (asked, { authorize }) => { assert.equal(authorize(), true); calls.sign++; steps.push('sign'); return node.signCreate(asked); },
+    signCreate: async (asked, { authorize }) => { assert.equal(authorize(), true); if (grant.beforeSign) await grant.beforeSign(); calls.sign++; steps.push('sign'); return node.signCreate(asked); },
     approveSendAhead: async (retained, { signal, authorize }) => {
       steps.push({ approveSendAhead: marker(JSON.parse(retained.signedTransaction).content.data[1].metadata.logicalAddress), authorized: authorize() });
-      grant.atSendApproval?.();
+      if (grant.atSendApproval) await grant.atSendApproval();
       if (grant.send === 'declined') throw declined();
       if (grant.send === 'hang') { grant.waiting?.(); return new Promise((_, reject) => signal.addEventListener('abort', () => reject(signal.reason), { once: true })); }
       return { approval: { release: async () => {} } };
@@ -53,7 +62,7 @@ function approvingWallet(t, { make = createDeliverableWalletJournal } = {}) {
       if (fault === 'throw') throw new Error('TEST the broadcast answer was lost');
     },
     readAccountNonce: async () => ({ nonce: node.accountNonce(), blockHeight: node.accountNonce() }),
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }) });
+    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }), ...overrides });
   return { node, path, steps, calls, grant, faults, marker, rewriteMarker, open, input: (extra) => deliverableInput(node.claim, extra) };
 }
 
@@ -63,6 +72,53 @@ const delegated = (journal, input, { jobId = input.jobId, scope = null, mode = '
   withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, () => journal[resume ? 'resume' : 'submitAuthorized'](named(journal, input, mode), authorize));
 const direct = (journal, input, { resume = false } = {}) => withDirectPaymentCreate({ jobId: input.jobId }, () => journal[resume ? 'resume' : 'submitAuthorized'](named(journal, input, 'direct'), allow));
 const scopeOf = (journal, input) => journal.readWithheldCreateScope({ logicalAddress: input.logicalAddress, jobId: input.jobId, expectedJournalId: journal.journalId });
+
+function otherOrder(w, first) {
+  const report = { ...first.report, jobId: OTHER_JOB }, hash = sha256Hex(canonicalize(report));
+  return w.input({ jobId: OTHER_JOB, report, logicalAddress: `dacs4:deliverable:${OTHER_JOB}`, receiptContentHash: hash,
+    deliveryBinding: { ...first.deliveryBinding, jobId: OTHER_JOB, payloadHash: hash } });
+}
+
+// Hold the second job inside its signing transaction while the first receives send approval.
+async function overlap(w, onBroadcast) {
+  const first = w.input(), other = otherOrder(w, first);
+  const asking = Promise.withResolvers(), grant = Promise.withResolvers(), signing = Promise.withResolvers(), signature = Promise.withResolvers();
+  const stop = new AbortController(), seen = [];
+  const journal = w.open({
+    approvalSignal: stop.signal,
+    approveSendAhead: async () => { asking.resolve(); await grant.promise; return { approval: { release: async () => {} } }; },
+    signCreate: (input) => {
+      if (input.jobId !== OTHER_JOB) { w.calls.sign++; return w.node.signCreate(input); }
+      signing.resolve();
+      return signature.promise;
+    },
+    broadcast: async (signed) => {
+      w.calls.broadcast++;
+      const marker = w.marker(first.logicalAddress);
+      seen.push(marker.disposition);
+      return onBroadcast?.(signed, marker, first.jobId);
+    },
+  });
+  const send = delegated(journal, first);
+  await Promise.race([asking.promise, send]);
+  const second = delegated(journal, other);
+  await Promise.race([signing.promise, second]);
+  grant.resolve();
+  await nextTurn();
+  return { journal, first, other, send, second, signature, stop, seen };
+}
+
+async function endSignature({ second, signature }) {
+  const ended = assert.rejects(second, /TEST signature declined/);
+  signature.reject(new Error('TEST signature declined'));
+  await ended;
+}
+
+if (process.argv[2] === 'stop-during-signature') {
+  const { seen } = await overlap(walletAt(process.argv[3]));
+  writeFileSync(process.argv[4], JSON.stringify(seen));
+  process.kill(process.pid, 'SIGKILL');
+}
 
 test('a retained delegated CREATE withheld before broadcast survives reopen without sending', async (t) => {
   const w = approvingWallet(t), input = w.input();
@@ -90,6 +146,31 @@ test('a retained delegated CREATE withheld before broadcast survives reopen with
   await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' }, 'an unscoped retry sends nothing');
   await assert.rejects(direct(journal, input, { resume: true }), { code: 'explicit_resume_required' }, 'a direct caller sends nothing either');
   assert.deepEqual([w.calls.sign, w.calls.broadcast], [1, 0]);
+});
+
+test('a delegated send records its disposition independently of another job rolling back', async (t) => {
+  for (const [approval, disposition, broadcasts] of [['declined', 'withheld', 0], ['open', 'sending', 1]]) {
+    const w = approvingWallet(t), journal = w.open(), input = w.input();
+    t.after(() => journal.close());
+    const other = otherOrder(w, input);
+    let reach, release;
+    const asked = new Promise((resolve) => { reach = resolve; }), writing = new Promise((resolve) => { release = resolve; });
+    w.grant.send = approval;
+    w.grant.atSendApproval = () => { reach(); return writing; };
+    const first = delegated(journal, input);
+    await Promise.race([asked, first]);
+    // Finish the first job's approval while the second holds the writer lock until the next turn.
+    w.grant.beforeSign = async () => {
+      release();
+      await new Promise((resolve) => setImmediate(resolve));
+      throw new Error('TEST second job ends before signing');
+    };
+    const rollback = assert.rejects(delegated(journal, other), /TEST second job ends before signing/);
+    if (approval === 'declined') await assert.rejects(first, { code: 'approval_required' });
+    else await first;
+    await rollback;
+    assert.deepEqual([w.marker(input.logicalAddress).disposition, w.calls.sign, w.calls.broadcast], [disposition, 1, broadcasts]);
+  }
 });
 
 test('a direct paid CREATE signs and sends through the approval pair with no marker', async (t) => {
@@ -128,7 +209,7 @@ test('an attempted broadcast is readback only after a crash or unknown result', 
     t.after(() => held.close());
     u.grant.send = 'open';
     u.faults.broadcast.push(fault);
-    await assert.rejects(delegated(held, unknown), fault === 'hang' ? { code: 'wallet_broadcast_timeout' } : /TEST the broadcast answer was lost/);
+    await assert.rejects(delegated(held, unknown), fault === 'hang' ? { code: 'wallet_broadcast_timeout', message: /its fate is not known/ } : /TEST the broadcast answer was lost/);
     const hash = u.marker(unknown.logicalAddress).hash;
     assert.equal(u.marker(unknown.logicalAddress).disposition, 'sending', `${fault}: never relabeled withheld`);
     held.close();
@@ -206,4 +287,350 @@ test('withheld CREATE scope checks retain journal ownership and storage bounds',
   core = c.open();
   assert.deepEqual(c.marker(coreInput(longest).logicalAddress), { jobId: longest, hash: c.marker(coreInput(longest).logicalAddress).hash, disposition: 'withheld' });
   assert.equal((await core.readWithheldCreateScope({ logicalAddress: coreInput(longest).logicalAddress, jobId: longest, expectedJournalId: core.journalId })).operationId, core.journalId);
+});
+
+for (const outcome of ['commits', 'rolls back']) {
+  test(`a declined send is withheld after another signature ${outcome}`, async (t) => {
+    const w = approvingWallet(t), first = w.input(), other = otherOrder(w, first);
+    const asking = Promise.withResolvers(), decision = Promise.withResolvers();
+    const signing = Promise.withResolvers(), finish = Promise.withResolvers();
+    const journal = w.open({
+      approveSendAhead: () => { asking.resolve(); return decision.promise; },
+      signCreate: async (input) => {
+        if (input.jobId === other.jobId) { signing.resolve(); await finish.promise; }
+        return w.node.signCreate(input);
+      },
+    });
+    t.after(() => journal.close());
+    const send = delegated(journal, first);
+    await Promise.race([asking.promise, send]);
+    const second = delegated(journal, other);
+    await Promise.race([signing.promise, second]);
+    let returned = false;
+    const refusal = assert.rejects(send, { code: 'approval_required' }).then(() => { returned = true; });
+    decision.reject(declined());
+    await nextTurn();
+    assert.equal(returned, false, 'the refusal waits for the writer');
+    assert.equal(w.marker(first.logicalAddress).disposition, 'prepared');
+    if (outcome === 'commits') {
+      finish.resolve();
+      await assert.rejects(second, { code: 'approval_required' });
+      assert.equal(w.marker(other.logicalAddress).disposition, 'withheld');
+    } else {
+      finish.reject(new Error('TEST signature declined'));
+      await assert.rejects(second, /TEST signature declined/);
+      assert.equal(w.marker(other.logicalAddress), null);
+    }
+    await refusal;
+    assert.equal(journal.withheldMarkerOf(first), 'withheld');
+    assert.equal((await scopeOf(journal, first)).hash, w.marker(first.logicalAddress).hash);
+    assert.equal(w.calls.broadcast, 0);
+  });
+}
+
+test('a delegated broadcast observes committed sending after another signature rolls back', async (t) => {
+  const w = approvingWallet(t), pair = await overlap(w);
+  const { journal, first, seen, send } = pair;
+  t.after(() => journal.close());
+  await endSignature(pair);
+  await send;
+  assert.deepEqual(seen, ['sending']);
+  assert.equal(w.marker(first.logicalAddress).disposition, 'sending');
+  assert.equal(await scopeOf(journal, first), null);
+  assert.equal((await delegated(journal, first, { resume: true })).status, 'pending');
+  assert.equal(seen.length, 1);
+});
+
+test('a restart during another signature sends the prepared CREATE once with its scope', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  const checkpoint = w.path + '.broadcasts';
+  const child = spawnSync(process.execPath, ['--experimental-vm-modules', fileURLToPath(import.meta.url), 'stop-during-signature', w.path, checkpoint],
+    { encoding: 'utf8', timeout: 60000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  const seen = JSON.parse(readFileSync(checkpoint, 'utf8')), journal = w.open();
+  t.after(() => journal.close());
+  assert.deepEqual([seen, w.marker(input.logicalAddress).disposition], [[], 'prepared']);
+  const scope = await scopeOf(journal, input);
+  w.grant.send = 'open';
+  assert.equal((await delegated(journal, input, { resume: true, scope })).status, 'rebroadcast');
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual([seen.length + w.calls.broadcast, w.calls.sign, w.marker(input.logicalAddress).disposition], [1, 0, 'sending']);
+});
+
+test('a stop during the writer wait keeps the delegated CREATE unsent', async (t) => {
+  const w = approvingWallet(t), pair = await overlap(w);
+  const { journal, first, seen, send, stop } = pair;
+  t.after(() => journal.close());
+  const stopped = assert.rejects(send, { code: 'operator_closing' });
+  stop.abort();
+  await endSignature(pair);
+  await stopped;
+  assert.deepEqual([seen.length, w.marker(first.logicalAddress).disposition], [0, 'withheld']);
+  assert.ok(await scopeOf(journal, first));
+});
+
+test('a busy SQLite writer cannot start a send after the broadcast timeout', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open(), writer = new DatabaseSync(w.path);
+  t.after(() => { writer.close(); journal.close(); });
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => writer.exec('BEGIN IMMEDIATE');
+  await assert.rejects(delegated(journal, input), { code: 'wallet_broadcast_timeout' });
+  writer.exec('ROLLBACK');
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' });
+  assert.deepEqual([w.calls.broadcast, w.marker(input.logicalAddress).disposition], [0, 'prepared']);
+});
+
+test('a signature waiting for a queued send and the send both end at their deadlines', async (t) => {
+  const w = approvingWallet(t), { journal, first, seen, signature, second, send } = await overlap(w);
+  t.after(() => journal.close());
+  signature.resolve(send);
+  // Keep the 200 ms timers from running until the writer wait has used the whole broadcast budget.
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 220);
+  await Promise.all([assert.rejects(second, { code: 'wallet_sign_timeout' }), assert.rejects(send, { code: 'wallet_broadcast_timeout', message: /This call did not start a broadcast/ })]);
+  assert.deepEqual([seen.length, w.marker(first.logicalAddress).disposition], [0, 'withheld']);
+  assert.ok(await scopeOf(journal, first));
+});
+
+test('a busy sending commit leaves the signed CREATE withheld when the reader releases', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  const journal = w.open({
+    approveSendAhead: async () => {
+      reader.exec('BEGIN');
+      reader.prepare('SELECT value FROM journal_meta').get();
+      return { approval: { release: async () => reader.exec('ROLLBACK') } };
+    },
+  });
+  const reader = new DatabaseSync(w.path, { readonly: true });
+  t.after(() => { reader.close(); journal.close(); });
+  await assert.rejects(delegated(journal, input), { code: 'SQLITE_BUSY' });
+  assert.equal(journal.withheldMarkerOf(input), 'withheld');
+  assert.equal((await scopeOf(journal, input)).hash, w.marker(input.logicalAddress).hash);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('authorization checked after the sending commit can leave a CREATE readback only', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open();
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  let approved = false;
+  const checks = [];
+  w.grant.atSendApproval = () => { approved = true; };
+  const authorize = () => {
+    if (!approved) return true;
+    const { disposition } = w.marker(input.logicalAddress);
+    checks.push(disposition);
+    return disposition !== 'sending';
+  };
+  await assert.rejects(delegated(journal, input, { authorize }), { code: 'wallet_not_authorized' });
+  assert.deepEqual(checks, ['prepared', 'sending']);
+  assert.equal(await scopeOf(journal, input), null);
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual([w.calls.broadcast, w.marker(input.logicalAddress).disposition], [0, 'sending']);
+});
+
+// Grant the send during the other signature. Observe the commit from a second connection inside broadcast.
+// The time limits stand still here, so the case waits for its events and not for the machine's speed.
+async function interruptBroadcast(w, checkpoint) {
+  const start = performance.now(), clock = mock.method(performance, 'now', () => start);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  try { return await interruptedBroadcast(w, checkpoint); } finally { mock.timers.reset(); clock.mock.restore(); }
+}
+
+async function interruptedBroadcast(w, checkpoint) {
+  const entered = Promise.withResolvers(), answer = Promise.withResolvers();
+  const { journal, first, other, send, second, signature, seen } = await overlap(w, ({ txHash }, marker, jobId) => {
+    assert.deepEqual(marker, { jobId, hash: txHash, disposition: 'sending' });
+    if (checkpoint) {
+      writeFileSync(checkpoint, JSON.stringify({ marker, calls: w.calls, chain: w.node.chain }));
+      process.kill(process.pid, 'SIGKILL');
+    }
+    entered.resolve(marker);
+    return answer.promise;
+  });
+  try {
+    assert.deepEqual(seen, [], 'the open signature holds the writer');
+    signature.reject(new Error('TEST second signature refused'));
+    await assert.rejects(second, /TEST second signature refused/);
+    const marker = await Promise.race([entered.promise, send]);
+    assert.deepEqual(w.marker(first.logicalAddress), marker);
+    assert.equal(w.marker(other.logicalAddress), null);
+    assert.equal(await scopeOf(journal, first), null);
+    return marker;
+  } finally {
+    answer.resolve();
+    try { await send; } finally { journal.close(); }
+  }
+}
+
+if (process.argv[2] === 'stop-during-broadcast') {
+  await interruptBroadcast(walletAt(process.argv[3]), process.argv[4]);
+  assert.fail('the broadcast must reach the checkpoint');
+}
+
+async function settleAfterRestart(t, w, marker) {
+  const input = w.input(), reads = [];
+  const journal = w.open({ readTransactionState: async ({ txHash }) => {
+    reads.push(txHash);
+    return { state: w.node.transactionState(txHash), checkedThroughBlock: w.node.accountNonce() };
+  } });
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  assert.deepEqual(w.marker(input.logicalAddress), marker);
+  assert.equal(await scopeOf(journal, input), null);
+  const scope = { operationId: journal.journalId, lane: input.logicalAddress, hash: marker.hash };
+  const before = w.steps.length;
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual(reads, [marker.hash]);
+  await assert.rejects(delegated(journal, input, { resume: true, scope }), { code: 'session_scope_refused' });
+  assert.deepEqual(w.marker(input.logicalAddress), marker);
+  w.node.land(marker.hash);
+  assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: marker.hash });
+  assert.deepEqual(w.marker(input.logicalAddress), { ...marker, disposition: 'applied' });
+  assert.deepEqual(w.steps.slice(before), [], 'no approval, signature or send on restart');
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+}
+
+test('a delegated CREATE waits for another signature to fail and reopens for readback', async (t) => {
+  const w = approvingWallet(t);
+  await settleAfterRestart(t, w, await interruptBroadcast(w));
+});
+
+test('a process killed inside a delegated broadcast reopens for readback only', async (t) => {
+  const w = approvingWallet(t), checkpoint = w.path + '.sent';
+  const child = spawnSync(process.execPath, ['--experimental-vm-modules', fileURLToPath(import.meta.url), 'stop-during-broadcast', w.path, checkpoint],
+    { encoding: 'utf8', timeout: 60000 });
+  assert.equal(child.signal, 'SIGKILL', child.stderr);
+  const { marker, calls, chain } = JSON.parse(readFileSync(checkpoint, 'utf8'));
+  Object.assign(w.calls, calls);
+  Object.assign(w.node.chain, chain);
+  await settleAfterRestart(t, w, marker);
+});
+
+test('an applied CREATE stays held across a complete absence answer at its nonce', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  w.grant.send = 'open';
+  const { reconciliationId: hash } = await delegated(journal, input);
+  assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: hash });
+  journal.close();
+  journal = w.open({ readTransactionState: async () => ({ state: 'absent', checkedThroughBlock: w.node.accountNonce() }) });
+  t.after(() => journal.close());
+  const before = w.steps.length;
+  await assert.rejects(delegated(journal, input), { code: 'wallet_journal_conflict' });
+  assert.deepEqual(w.marker(input.logicalAddress), { jobId: input.jobId, hash, disposition: 'applied' });
+  assert.deepEqual(w.steps.slice(before), []);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('send approval requires the retained CREATE to remain live', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open();
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => {
+    const db = new DatabaseSync(w.path);
+    try { assert.equal(db.prepare('DELETE FROM deliverable_creates WHERE logical_address = ?').run(input.logicalAddress).changes, 1); }
+    finally { db.close(); }
+  };
+  await assert.rejects(delegated(journal, input), { code: 'wallet_journal_conflict' });
+  assert.equal(await scopeOf(journal, input), null);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('the marker store refuses both replacement and send of a live sending CREATE', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  const { reconciliationId: txHash } = await delegated(journal, input);
+  const marker = w.marker(input.logicalAddress), db = new DatabaseSync(w.path);
+  t.after(() => db.close());
+  const store = createPaymentCreateMarkers({ db, table: 'deliverable_creates', journalId: journal.journalId });
+  assert.throws(() => store.keepPrepared(input, 'a'.repeat(64)), { code: 'wallet_journal_conflict' });
+  const send = store.markedSend({
+    activeRig: () => false, network: { assertWrite() {} }, locked: (run) => run(), assertLiveRow() {},
+    approvalWait: new AbortController().signal, readTimeoutMs: 200, withDeadline: (run) => run(new AbortController().signal),
+    broadcast: () => { w.calls.broadcast++; },
+  });
+  await assert.rejects(send({ txHash }, allow, input, undefined, marker), { code: 'payment_create_unresolved' });
+  assert.deepEqual(w.marker(input.logicalAddress), marker);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('a stop during SQLite writer contention ends the send wait before broadcast', async (t) => {
+  const w = approvingWallet(t), input = w.input(), stop = new AbortController();
+  const journal = w.open({ approvalSignal: stop.signal }), writer = new DatabaseSync(w.path);
+  t.after(() => { writer.close(); journal.close(); });
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => {
+    writer.exec('BEGIN IMMEDIATE');
+    setImmediate(() => stop.abort());
+  };
+  await assert.rejects(delegated(journal, input), { code: 'operator_closing' });
+  writer.exec('ROLLBACK');
+  assert.equal(w.marker(input.logicalAddress).disposition, 'prepared');
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('a sending marker without its signed row blocks a new signature', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  const { reconciliationId: hash } = await delegated(journal, input);
+  const db = new DatabaseSync(w.path);
+  try { assert.equal(db.prepare('DELETE FROM deliverable_creates WHERE tx_hash = ?').run(hash).changes, 1); }
+  finally { db.close(); }
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'wallet_journal_conflict' });
+  await assert.rejects(delegated(journal, input), { code: 'wallet_journal_conflict' });
+  await assert.rejects(direct(journal, input), { code: 'wallet_journal_conflict' });
+  assert.deepEqual(w.marker(input.logicalAddress), { jobId: input.jobId, hash, disposition: 'sending' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('complete absence through an overtaken nonce permits a new delegated CREATE', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  const first = await delegated(journal, input);
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  assert.equal(w.marker(input.logicalAddress).disposition, 'sending');
+  w.node.other();
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'unsigned');
+  assert.equal(await scopeOf(journal, input), null);
+  const second = await delegated(journal, input);
+  assert.notEqual(second.reconciliationId, first.reconciliationId);
+  assert.deepEqual(w.marker(input.logicalAddress), { jobId: input.jobId, hash: second.reconciliationId, disposition: 'sending' });
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 2 });
+});
+
+test('an applied delegated CREATE needs no send approval after a failed read', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  w.grant.send = 'open';
+  const { reconciliationId: hash } = await delegated(journal, input);
+  assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: hash });
+  journal.close();
+  journal = w.open({ readTransactionState: async () => { throw new Error('TEST no transaction answer'); } });
+  t.after(() => journal.close());
+  const before = w.steps.length;
+  for (const grant of ['declined', 'open']) {
+    w.grant.send = grant;
+    assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+    assert.deepEqual(w.marker(input.logicalAddress), { jobId: input.jobId, hash, disposition: 'applied' });
+    assert.equal(await scopeOf(journal, input), null);
+  }
+  assert.deepEqual(w.steps.slice(before), []);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('delegated submit and resume only read back a live CREATE without its marker', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  await delegated(journal, input);
+  const db = new DatabaseSync(w.path);
+  try { assert.equal(db.prepare('DELETE FROM journal_meta WHERE key = ?').run(`payment-create:${input.logicalAddress}`).changes, 1); }
+  finally { db.close(); }
+  assert.equal(await scopeOf(journal, input), null);
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  await assert.rejects(delegated(journal, input), { code: 'payment_create_unresolved' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
 });

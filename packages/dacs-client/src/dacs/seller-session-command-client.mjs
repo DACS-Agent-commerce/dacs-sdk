@@ -122,6 +122,14 @@ function withheldAnswer(bytes) {
   return sameNames(answer, WITHHELD_ANSWER_MEMBERS) && answer.error === 'seller_stopped' && typeof answer.message === 'string' && answer.cause === EXPLICIT_RESUME_REQUIRED;
 }
 
+// True when the unsigned session or command answer has the form of the seller's undecided one: 503 with exactly its code and at most a message. It proves nothing.
+function undecidedForm({ status, body }) {
+  let value;
+  try { value = JSON.parse(STRICT_UTF8.decode(body)); } catch { return false; }
+  return status === 503 && isRecord(value) && value.error === 'operation_uncertain'
+    && (sameNames(value, ['error']) || (sameNames(value, ['error', 'message']) && typeof value.message === 'string'));
+}
+
 /**
  * Creates the buyer's client for a delegated seller's session routes. `endpoint` is the pinned seller origin, `seller`
  * the pinned seller claim, `connector` the pinned HTTPS connector,
@@ -140,7 +148,8 @@ function withheldAnswer(bytes) {
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
- * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`.
+ * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`; one in
+ * the seller's undecided form (503 `operation_uncertain`) also calls the attempt's `undecided()`, so the caller can wait before it asks again.
  * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
  * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer
  * proof, which must verify over those bytes and name this command's request ID, route, job and body hash; the call resolves with these four
@@ -216,9 +225,16 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     return Object.freeze({ status: answer.status, ...members, replayed, finish });
   }
 
+  // The mark only delays another send. No unsigned answer finishes the attempt.
+  function markUndecided({ answer, attempt }) {
+    if (!undecidedForm(answer)) return;
+    try { attempt.undecided?.(); } catch { /* the answer still needs its proof */ }
+  }
+
   const admissionStep = (path) => async ({ body }) => {
     const sent = await exchange(path, body);
     const { answer, attempt } = sent;
+    if (answer.headers[SESSION_ANSWER_HEADER] === undefined) markUndecided(sent);
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
       requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now });
     return verified(path, sent, { bodyBytes });
@@ -256,7 +272,10 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     const sent = await exchange(path, body, timeoutMs, headers, replayOnly, late);
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
-    if (typeof peerHeader !== 'string') throw commandRefused({ unsignedStatus: answer.status });
+    if (typeof peerHeader !== 'string') {
+      markUndecided(sent);
+      throw commandRefused({ unsignedStatus: answer.status });
+    }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;
     const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',

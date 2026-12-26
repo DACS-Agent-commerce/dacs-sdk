@@ -615,6 +615,7 @@ function withSessionHook(capabilities, hook) {
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
  * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * `keyed(built)` gives each host's capabilities their seller key object; without it they keep the roles of this package's key.
  * `rowBuyers` (claims enrolled beside the test buyer's) opens buyer access to every buyer and reads each job's buyer from its admission
  * row through the host's lease, as the CLI's composition does; without it every job's buyer is the test buyer.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
@@ -628,7 +629,7 @@ function withSessionHook(capabilities, hook) {
  */
 export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.' } = {}) {
+  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.', keyed = (built) => built } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -685,13 +686,13 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
       const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
         release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
         ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
-      const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
+      const capabilities = keyed({ walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
         signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
         // With `publications` given the world's caller builds nativeDemDelivery in afterFinalize: a bound anchor authority needs a token.
         nativeDemDelivery: publications === undefined ? createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) : undefined,
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
-        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }), ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) };
+        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }), ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
       handedOff = true;
       return afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
     } catch (error) {

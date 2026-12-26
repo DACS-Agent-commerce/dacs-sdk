@@ -9,13 +9,15 @@ import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { nodeInclusionForms } from '../helpers/node-transaction-answer.mjs';
-import { payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
+import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
 import { FEE_LIMITS, OTHER_HASH, askedOf, changedProgram, copyFiles, editSaved, firstProgram, loseAnswers, openProgram, refuses, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 import { releasedPurchase } from './released-purchase.mjs';
 
 const { payments } = DACS_SELLER_HTTP_PATHS, HELD = /^paid, delivery not confirmed yet; do not pay again \(held: .*approval/;
 const NOT_READ_BACK = /^paid, .*do not pay again \(held: the payment does not read back as the approved one with the result of its block recorded/;
 const ALPHA2_FIELDS = ['approved', 'bindingDigest', 'buyer', 'currentDeadline', 'expiresAt', 'originalDeadline', 'purchaseId', 'recoveryDigest', 'signedRev'];
+// The fields of the released client's saved requests, and the sending time that this client adds to the payment report.
+const REPORTED_FIELDS = ['answer', 'attemptId', 'attempts', 'bodyB64', 'bodyHash', 'clearAttempts', 'lastClass', 'path', 'sentAt', 'stage'];
 const NOTHING = { signatures: 0, routes: [], sends: 0, seller: [] };
 const stateOf = (world, purchase) => { const { status, state } = savedOperation(world, purchase.operationId); return [status, state.protocol.stage]; };
 const kindsOf = (node) => node.snapshot().creates.map(({ artifactKind }) => artifactKind).sort();
@@ -200,6 +202,36 @@ test('paid: a first report that lost its answer does not hold the purchase, and 
   const again = await openProgram(t, setup);
   await again.service.protocolRecheck(requestOf(purchase));
   assert.deepEqual([stateOf(again, purchase), askedOf(again, setup, purchase).signatures, writesOf(node)], [['settled_verified', 'delivery-ready'], 0, { agreements: 1, payments: 1 }], 'the row as saved goes on and is delivered once');
+});
+
+test('paid: after an undecided answer to its report the purchase keeps the form the released client saved, over a restart too, and gets its one delivery', async (t) => {
+  const setup = await releasedPurchase(t, 'paid'), { purchase, node } = setup, kinds = kindsOf(node), { fetchAsHost } = setup.fixture;
+  let undecided = 0;
+  setup.fixture.fetchAsHost = (options) => async (url, init) => {
+    if (sellerRoutesOf([{ url, init }])[0] !== payments) return fetchAsHost(options)(url, init);
+    undecided++;
+    return Response.json({ error: 'operation_uncertain' }, { status: 503 });
+  };
+  const asked = async (world) => {
+    const before = undecided;
+    await world.service.protocolRecheck(requestOf(purchase));
+    const { status, state: { protocol } } = savedOperation(world, purchase.operationId);
+    assert.deepEqual([status, protocol.stage, undecided - before, protocol.attempts.at(-1).reason.includes('held')], ['settled_verified', 'payment-observed', 1, false], 'the report is asked at once, and its answer decides nothing');
+    assert.deepEqual([askedOf(world, setup, purchase).signatures, writesOf(node), kindsOf(node)], [0, { agreements: 1, payments: 1 }, kinds]);
+  };
+  const first = await openProgram(t, setup);
+  await asked(first);
+  // The next program asks six seconds after the last send, and then again in the same moment.
+  const later = { now: () => NOW + 6_000 }, second = await restart(t, setup, first, later);
+  await asked(second);
+  await asked(second);
+  const { sellerRequests, sessionBegin } = savedOperation(second, purchase.operationId).state.protocol;
+  assert.deepEqual([Object.keys(sessionBegin.approvalSnapshot).sort(), [...new Set(Object.values(sellerRequests).flatMap(Object.keys))].sort()], [ALPHA2_FIELDS, REPORTED_FIELDS]);
+  setup.fixture.fetchAsHost = fetchAsHost;
+  const last = await restart(t, setup, second, later);
+  await last.service.protocolRecheck(requestOf(purchase));
+  assert.deepEqual([stateOf(last, purchase), askedOf(last, setup, purchase)], [['settled_verified', 'delivery-ready'], { ...NOTHING, routes: [payments] }]);
+  assert.deepEqual([writesOf(node), kindsOf(node)], [{ agreements: 1, payments: 1 }, kinds], 'the seller delivers once');
 });
 
 test('a paid purchase of this client is held without its digest of the terms and fee limits', async (t) => {
