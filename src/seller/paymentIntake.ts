@@ -33,7 +33,7 @@ import {
   isPayeeBoundAgreementDocument,
 } from "../artifacts/validators.js";
 import { identityBundleHash } from "../identity/bundle.js";
-import { sameCanonicalClaimIdentity } from "../identity/claimReference.js";
+import { carriesClaim, sameCanonicalClaimIdentity } from "../identity/claimReference.js";
 import { validateFixedPriceAgreementBinding } from "../negotiate/commitment.js";
 import {
   verifyX402ReceiptClaim,
@@ -2546,9 +2546,7 @@ export async function verifySellerPaymentIntake(
       )) {
     return reject("party-bundle-agreement-mismatch");
   }
-  if (!buyerBundle.claims.some((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, request.payerPayingKey)
-  )) {
+  if (!carriesClaim(buyerBundle.claims, request.payerPayingKey)) {
     return reject("payer-paying-key-not-in-bundle");
   }
 

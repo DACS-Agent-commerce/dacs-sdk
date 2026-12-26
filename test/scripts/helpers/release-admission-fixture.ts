@@ -158,7 +158,7 @@ function resultRecord(kind: string, bindings: JsonObject, dependencyGraphs: Reco
   if (TEST_RUN_KINDS.includes(kind)) {
     record.testRun = { suiteSha256: seededHex(`TEST-suite ${id}`), reportSha256: seededHex(`TEST-report ${id}`), requiredChecks: 3, passedRequired: 3 };
   }
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "TEST-seller", sellerOrigin: "https://seller.test", jobId: "TEST-job", driverSha256: seededHex("TEST-driver") });
   if (kind === "empty-directory-install") record.nodeVersions = ["v22.22.2", "v24.15.0"];
   return record;
 }

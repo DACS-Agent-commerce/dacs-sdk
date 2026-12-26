@@ -1,9 +1,7 @@
-// The child side of the host approval channel. A driver child asks its host over one inherited socket descriptor: one JSON
-// line `{type: 'approval-request', id, request}` per call, answered by one `{type: 'approval-answer', id, answer}` line on the
-// same socket. Only the exact boolean `true` approves; anything else, a broken or closed socket, or a stop answers false.
+// A true answer lets the child ask to take that approval. Only the matching confirmation on this socket approves the call.
 import { fstatSync } from 'node:fs';
 import { Socket } from 'node:net';
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { exactKeys } from '../dacs/agreement-context-consumer.mjs';
 import { createHostStop, stopRefuses } from '../host-stop.mjs';
@@ -13,13 +11,19 @@ import { nonSynchronous } from '../util/sqlite-purchase-admission.mjs';
 // wallet's paid-write approval content limit, and the request frame limit leaves room for the envelope with any id.
 const APPROVAL_CONTENT_MAX_BYTES = 262144;
 const APPROVAL_ANSWER_MAX_BYTES = 4096;
+// Allow a busy host or child time to confirm a yes. The 15-minute paid approval window still runs from the preview.
+const CONFIRMATION_TIMEOUT_MS = 10_000;
 export const APPROVAL_REQUEST_MAX_BYTES = APPROVAL_CONTENT_MAX_BYTES + 64;
 
 const isSocket = fd => { try { return fstatSync(fd).isSocket(); } catch { return false; } };
 
-/** Returns the parsed JSON of one frame line, or undefined when it is not JSON. */
+/** Returns the parsed frame, or undefined for invalid JSON or a malformed field name. */
 export function parseFrame(line) {
-  try { return JSON.parse(line); } catch { return undefined; }
+  try {
+    const frame = JSON.parse(line);
+    // Envelope keys must be valid Unicode for the canonical key comparison.
+    return Object.keys(frame).every(key => key.isWellFormed()) ? frame : undefined;
+  } catch { return undefined; }
 }
 
 /** Returns the canonical JSON of approval content, rejecting OperationError(approval_request_invalid) or (approval_request_too_large). */
@@ -50,7 +54,8 @@ export function createFrameReader(maxFrameBytes, { isLive, onFrame, onOverflow }
 
 /**
  * openChildApprovalStep({fd, stopped}) returns {approval(request), close()} over the connected socket at descriptor `fd`.
- * `approval(request)` resolves true only when the host answers the exact boolean `true` for this call's id. It resolves false without
+ * `approval(request)` resolves true only for the exact answer `true` followed within ten seconds of the take by a confirmation
+ * of this id and the SHA-256 of the canonical request, while the child's stop is off. It resolves false without
  * writing while `stopped()` answers anything but false, after `close()`, or once the ids run out; and false when the host answers
  * anything else, sends a malformed or unknown frame or one over 4 KiB, or the socket ends or fails (which ends every waiting call).
  * It rejects OperationError(approval_request_invalid) for content that is not JSON and (approval_request_too_large) for content over
@@ -66,16 +71,36 @@ export function openChildApprovalStep({ fd, stopped } = {}) {
   function close() {
     if (closed) return;
     closed = true;
-    for (const resolve of pending.values()) resolve(false);
+    for (const call of pending.values()) {
+      clearTimeout(call.timer);
+      call.resolve(false);
+    }
     pending.clear();
     socket.destroy();
   }
   function settle(frame) {
-    if (!exactKeys(frame, ['type', 'id', 'answer']) || frame.type !== 'approval-answer' || !pending.has(frame.id)) return close();
-    const resolve = pending.get(frame.id);
+    const call = pending.get(frame?.id);
+    if (!call) return close();
+    let approved = false;
+    if (call.timer) {
+      if (!exactKeys(frame, ['type', 'id', 'requestSha256']) || frame.type !== 'approval-confirm' || frame.requestSha256 !== call.digest) return close();
+      // A busy child can read a queued frame before its timeout callback runs.
+      if (stopRefuses(gate) || performance.now() >= call.deadline) return close();
+      approved = true;
+      clearTimeout(call.timer);
+    } else {
+      if (!exactKeys(frame, ['type', 'id', 'answer']) || frame.type !== 'approval-answer') return close();
+      if (frame.answer === true) {
+        if (stopRefuses(gate) || closed) return close();
+        call.deadline = performance.now() + CONFIRMATION_TIMEOUT_MS;
+        call.timer = setTimeout(close, CONFIRMATION_TIMEOUT_MS);
+        socket.write(`${JSON.stringify({ type: 'approval-take', id: frame.id, requestSha256: call.digest })}\n`);
+        return;
+      }
+    }
     pending.delete(frame.id);
     if (pending.size === 0) socket.unref();
-    resolve(frame.answer === true);
+    call.resolve(approved);
   }
   socket.on('data', createFrameReader(APPROVAL_ANSWER_MAX_BYTES, { isLive: () => !closed, onFrame: line => settle(parseFrame(line)), onOverflow: close }));
   for (const event of ['end', 'error', 'close']) socket.on(event, close);
@@ -83,9 +108,9 @@ export function openChildApprovalStep({ fd, stopped } = {}) {
     if (closed || stopRefuses(gate) || nextId > Number.MAX_SAFE_INTEGER) return false;
     const content = approvalContent(request), id = nextId++;
     return new Promise(resolve => {
-      pending.set(id, resolve);
+      pending.set(id, { resolve, digest: sha256Hex(content) });
       socket.ref();
-      socket.write(`{"type":"approval-request","id":${id},"request":${content}}\n`);
+      socket.write(`{"type":"approval-preview","id":${id},"request":${content}}\n`);
     });
   }
   return Object.freeze({ approval, close });

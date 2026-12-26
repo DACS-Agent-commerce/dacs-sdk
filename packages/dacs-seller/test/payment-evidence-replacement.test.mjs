@@ -307,6 +307,26 @@ test('a record signed before the switch of the signature form is held until the 
   assert.deepEqual(s.counts(), { signatures: 4, sends: 4, records: 0, deliveries: 0 });
 });
 
+test('a record signed before the switch of the signature form is held until proven over, then replaced once in the new form and delivered once', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.activationHeight = FIRST_BLOCK + 1;
+  for (const head of [FIRST_BLOCK + 1, CLOSE_AT, OVER - 1]) {
+    s.chain.head = head;
+    assert.deepEqual([await s.ask(), await s.ask('b')], ['wallet_journal_conflict', 'signer_lane_busy'], `block ${head}`);
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  }
+  s.chain.head = OVER;
+  lands(s.chain);
+  await s.ask();
+  await s.ask();
+  const formOf = ({ hash, signature }) => ['', signatureDomainPrefix(1)].find((prefix) => signature.data === signText(`${prefix}${hash}`));
+  assert.deepEqual(s.chain.broadcasts.map(formOf), ['', signatureDomainPrefix(1)]);
+  assert.deepEqual(s.chain.broadcasts.map((tx) => tx.content.nonce), [1, 1]);
+  assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+});
+
 // The claims of one paid order on a slow node, with the times of the production host: 45 s for one wallet read, a lease of 300 s, and an
 // ask of the operator that ends 90 s before the lease does.
 const LEASE_MS = 300_000, ASK_MARGIN_MS = 90_000, WALLET_READ_MS = 45_000, SLOW_READ_MS = 1_400, HELD_READ_MS = 2_000;

@@ -54,6 +54,7 @@ import {
   isComponentSignature,
 } from "./signaturePredicates.js";
 import {
+  carriesClaim,
   isCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "../identity/claimReference.js";
@@ -310,6 +311,7 @@ const isCanonicalClaimRef = (v: unknown): v is string => {
   const query = remainder.slice(question + 1);
   if (!query) return false;
   const keys: string[] = [];
+  const seen = new Set<string>();
   for (const parameter of query.split("&")) {
     const equals = parameter.indexOf("=");
     if (equals <= 0 || equals !== parameter.lastIndexOf("=")) return false;
@@ -324,7 +326,8 @@ const isCanonicalClaimRef = (v: unknown): v is string => {
     ) {
       return false;
     }
-    if (keys.includes(key)) return false;
+    if (seen.has(key)) return false;
+    seen.add(key);
     keys.push(key);
   }
   return keys.every((key, index) => index === 0 || keys[index - 1]! < key);
@@ -417,11 +420,7 @@ export function isIdentityBundle(v: unknown): v is IdentityBundle {
     return false;
   }
   // DACS-1 §6.3.2 BP-3: presentedBy resolves to one carried claim.
-  return v.claims.some(
-    (claim) =>
-      isObj(claim) &&
-      sameCanonicalClaimIdentity(claim.ref, v.presentedBy),
-  );
+  return carriesClaim(v.claims, v.presentedBy);
 }
 
 const isClaimRequirement = (v: unknown): boolean =>
@@ -953,9 +952,8 @@ export function isListing(v: unknown): v is Listing {
   ) {
     return false;
   }
-  return v.seller.identity.claims.some(
-    (claim) => sameCanonicalClaimIdentity(claim.ref, v.signature.signer),
-  ); // §6.3.4 ListingSignature signer authorization.
+  // §6.3.4 ListingSignature signer authorization.
+  return carriesClaim(v.seller.identity.claims, v.signature.signer);
 }
 
 /** DACS-1 §6.3.4 RB-1 RevocationMarker structural validator. */
