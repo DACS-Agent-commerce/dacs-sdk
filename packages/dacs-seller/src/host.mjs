@@ -113,6 +113,7 @@ import { SellerTransportError, createSellerTransportStore, sellerStoreInternals 
 import { createWireContext } from './dacs/seller-wire-requests.mjs';
 import { operatorBuyerAccessConfig } from './devnet-demo/buyer-access.mjs';
 import { DURABLE_SYNC } from './devnet-demo/durable-file.mjs';
+import { watchUnpaidCommitments } from './devnet-demo/unpaid-commitment.mjs';
 import { expiredAgreement, sweepCommitments } from './devnet-demo/commitment-close.mjs';
 import { bindCommitmentExpiry } from './dacs/seller-durable-state.mjs';
 import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
@@ -549,6 +550,9 @@ export async function startSellerHost(options) {
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
+    const unpaid = productionPort && reconciliation.ready && contextSessionState === null
+      ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
+        profile: binding.profile, now, held: lock.held }) : null;
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => {
         const operation = inspectWireOperation(journal, { jobId, seller: sellerClaim, path });
@@ -557,7 +561,7 @@ export async function startSellerHost(options) {
           && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
         return operation.state;
       },
-      retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId),
+      retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId) && !unpaid?.ended(jobId),
       holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId) });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
@@ -587,7 +591,7 @@ export async function startSellerHost(options) {
     const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
       && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
     const checkCommitments = async () => {
-      if (productionPort) await sweepCommitments(session.artifactJournal);
+      if (productionPort) await sweepCommitments(session.artifactJournal, unpaid);
     };
     await checkCommitments().catch(() => {});
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
