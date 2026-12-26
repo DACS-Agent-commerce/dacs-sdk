@@ -71,7 +71,7 @@ function recordFor(manifest, kind, id = `result-${kind}`) {
     cause: null,
   };
   if (TEST_RUN_KINDS.includes(kind)) record.testRun = { suiteSha256: hex(`suite ${id}`), reportSha256: hex(`report ${id}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "seller-id", sellerOrigin: "https://seller.test", jobId: "job-1", driverSha256: hex(`driver ${id}`) });
   if (kind === "empty-directory-install") record.nodeVersions = ["v22.22.2", "v24.15.0"];
   return record;
 }
@@ -619,6 +619,17 @@ test("the validator admits the shared producer shape and refuses missing or misp
   const cases = [
     [(m) => { delete twoProcess(m).scope; }, `results[${indexOf(produced, "two-process-run")}].record.scope`],
     [(m) => { delete twoProcess(m).skipped; }, `results[${indexOf(produced, "two-process-run")}].record.skipped`],
+    [(m) => { delete twoProcess(m).seller; }, `results[${indexOf(produced, "two-process-run")}].record.seller`],
+    [(m) => { delete twoProcess(m).sellerOrigin; }, `results[${indexOf(produced, "two-process-run")}].record.sellerOrigin`],
+    [(m) => { delete twoProcess(m).jobId; }, `results[${indexOf(produced, "two-process-run")}].record.jobId`],
+    [(m) => { delete twoProcess(m).driverSha256; }, `results[${indexOf(produced, "two-process-run")}].record.driverSha256`],
+    [(m) => { twoProcess(m).seller = ""; }, `results[${indexOf(produced, "two-process-run")}].record.seller`],
+    [(m) => { twoProcess(m).seller = null; }, `results[${indexOf(produced, "two-process-run")}].record.seller`],
+    [(m) => { twoProcess(m).sellerOrigin = "http://seller.test"; }, `results[${indexOf(produced, "two-process-run")}].record.sellerOrigin`],
+    [(m) => { twoProcess(m).sellerOrigin = "https://seller.test/path"; }, `results[${indexOf(produced, "two-process-run")}].record.sellerOrigin`],
+    [(m) => { twoProcess(m).jobId = ""; }, `results[${indexOf(produced, "two-process-run")}].record.jobId`],
+    [(m) => { twoProcess(m).jobId = null; }, `results[${indexOf(produced, "two-process-run")}].record.jobId`],
+    [(m) => { twoProcess(m).driverSha256 = null; }, `results[${indexOf(produced, "two-process-run")}].record.driverSha256`],
     [(m) => { twoProcess(m).scope = "partial"; }, `results[${indexOf(produced, "two-process-run")}].record.scope`],
     [(m) => { twoProcess(m).nodeVersions = ["v22.22.2", "v24.15.0"]; }, `results[${indexOf(produced, "two-process-run")}].record.nodeVersions`],
     [(m) => { delete emptyDirectory(m).nodeVersions; }, `results[${indexOf(produced, "empty-directory-install")}].record.nodeVersions`],
@@ -626,6 +637,12 @@ test("the validator admits the shared producer shape and refuses missing or misp
     [(m) => { resultOf(m, "node-operation:fee").record.testRun = clone(resultOf(m, "r1").record.testRun); }, `results[${indexOf(produced, "node-operation:fee")}].record.testRun`],
   ];
   for (const [change, path] of cases) assertManifestRefused(mutatedBytes(change), "manifest_malformed", path);
+  assert.ok(validateQualificationManifest(mutatedBytes((m) => {
+    Object.assign(twoProcess(m), { status: "failed", seller: null, sellerOrigin: null, jobId: null, driverSha256: null });
+  })));
+  assertManifestRefused(mutatedBytes((m) => {
+    Object.assign(twoProcess(m), { status: "failed", driverSha256: "bad" });
+  }), "manifest_malformed", `results[${indexOf(produced, "two-process-run")}].record.driverSha256`);
 });
 
 test("required node-operation kinds come from the seller kit's exported operation list", () => {
@@ -776,6 +793,7 @@ test("typed and bounded schema fields each reject independently", () => {
     [(m) => r1(m).evidence[0], "sha256", `${r1Path}.evidence[0].sha256`, 64],
     [(m) => r1(m).testRun, "suiteSha256", `${r1Path}.testRun.suiteSha256`, 64],
     [(m) => r1(m).testRun, "reportSha256", `${r1Path}.testRun.reportSha256`, 64],
+    [(m) => twoProcess(m), "driverSha256", `${twoProcessPath}.driverSha256`, 64],
   ];
   const cases = [[(m) => { m.source.repository = ""; }, "source.repository"]];
   for (const [owner, key, path, length] of digests) {

@@ -38,7 +38,7 @@ function resultRecord(kind) {
   const record = { id, kind, status: "passed", authority: "production", bindings: { graphs: Object.fromEntries(graphs.map((name) => [name, null])) },
     evidence: [{ name: "log", sha256: hex(`TEST-log ${id}`) }], cause: null };
   if (TEST_RUN_KINDS.includes(kind)) record.testRun = { suiteSha256: hex(`TEST-suite ${id}`), reportSha256: hex(`TEST-report ${id}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "TEST-seller", sellerOrigin: "https://seller.test", jobId: "TEST-job", driverSha256: hex("TEST-driver") });
   if (kind === "empty-directory-install") record.nodeVersions = ["v22.22.2", "v24.15.0"];
   return record;
 }
@@ -48,7 +48,7 @@ function basePieces() {
   const toolchain = { node: "v22.22.2", npm: PINNED_ACCEPTANCE_NPM_VERSION };
   const archives = Object.fromEntries(NAMES.map((name) => [name, { bytes: Buffer.from(`TEST-archive ${name}`), packedManifest: { name, version: plannedVersion } }]));
   return {
-    source: { commit, tree, lockfileSha256, workflowCommit: commit },
+    source: { commit, tree, lockfileSha256, workflowCommit: commit, seller: "TEST-seller", sellerOrigin: "https://seller.test", driverSha256: hex("TEST-driver") },
     toolchain,
     archives,
     sboms: Object.fromEntries(NAMES.map((name) => [name, sbomOf(name, archives[name].bytes)])),

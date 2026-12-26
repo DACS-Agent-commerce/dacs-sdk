@@ -31,7 +31,7 @@ function statsOf(node) {
   const size = node.kind === "file" ? node.content.length : 0;
   return {
     dev: DEVICE, ino: node.ino, size, mtimeMs: node.mtimeMs,
-    isFile: () => node.kind === "file", isSymbolicLink: () => node.kind === "link",
+    isDirectory: () => node.kind === "dir", isFile: () => node.kind === "file", isSymbolicLink: () => node.kind === "link",
   };
 }
 

@@ -5,7 +5,8 @@ the qualification scripts write.
 
 ## The evidence directory
 
-- Use one evidence directory per release candidate.
+- Use a separate evidence directory for each release candidate and each purchase. Keep the same
+  directory for every attempt at that purchase, including readbacks.
 - The scripts create `index/` and `manifests/` inside it. `index/` holds one small file per result id. It
   records which content hash that id was qualified with.
 - Never edit a result or an index entry in place. A result whose content changed under an existing id is
@@ -38,6 +39,11 @@ other tests may be skipped. An exit code of 0 alone never passes a run.
 
 ## Before you run a command
 
+Before freezing the checkout, set two top-level fields in `scripts/release-policy.json`. Set `seller` to the exact
+`seller` identifier in the signed Listing and `sellerOrigin` to the canonical HTTPS origin without a trailing slash,
+path, query or fragment. Each field is limited to 256 characters. The producer and release admission compare both
+values and the SHA-256 of the committed `scripts/qualification-client-driver.mjs` with the two-process result.
+
 Run `npm run build` first: the scripts read the core package's built output. Run every command from the
 repository root. The graph, test-run and manifest commands below print one line on success. A refusal goes to
 standard error as one JSON line with a `code` and a `message`, and the exit code is 1. A mistake in the
@@ -51,6 +57,8 @@ command line prints the usage and exits with 2 before any file is read. No workf
 - `runs/<run-id>/` holds the records of one qualification run. A run id has 1 to 64 characters from
   `A-Z a-z 0-9 . _ -` and is not `.` or `..`. Copy the records you select into `results/` before you
   produce the manifest.
+- `approvals/<run-id>/` holds the numbered decisions for each two-process run that requested approval. Keep the
+  directory and its files available to the producer, including those from earlier attempts.
 - `test-runs/` holds suites, reports, runner stderr and signed observations, each named by the SHA-256 of
   its bytes.
 - `graphs/plugin-<name>/` holds the `package.json` and `package-lock.json` of a plugin's candidate install.
@@ -317,7 +325,28 @@ What the fixture run does not show:
 - `SIGTERM` is a clean stop: the driver finishes the call it is in and starts no new one.
 - `--approval-source policy` is the default of the production run. It accepts one Agreement, one payment and at most ten
   signatures of one wallet, each write within the fee ceiling. `manual` prints every request and accepts it only when the operator
-  types its `requestSha256`. Every decision is kept under `<evidence>/approvals/<run-id>/`.
+  types its `requestSha256`. In policy mode nobody reviews the purchase ID. The producer compares the result's `jobId`
+  with the ID in the automatically accepted Agreement creation request.
+- If an Agreement creation was approved but never sent, qualification needs a new purchase in a new evidence
+  directory. Preserve the original directory. A second creation approval is refused even for the same `jobId`
+  because the records cannot distinguish an unused approval from two creations.
+- Keep `<evidence>/approvals/<run-id>/decision-1.json` and all following numbered decisions for each run, together
+  with the records under `<evidence>/runs/<run-id>/`. The producer reads the canonical files in sequence, up to 24
+  decisions per run. Use the same evidence directory and purchase store throughout a retry.
+- The producer requires exactly one accepted Agreement creation and one accepted payment across the purchase.
+  A second payment approval is refused even if the digests match. The producer checks up to 256 run
+  entries, the source commit, five archives, nine graphs, plugin revisions,
+  node record and evidence digests, wallet address and all recorded seller, origin, driver and purchase fields.
+  A failed run may have null fields. If the run stopped before writing a result, keep its
+  `empty-directory-install.json` with the matching run ID and frozen bindings. A refusal with a reason counts
+  as no approval in an earlier run. A refusal in the passing run stops production.
+- An earlier attempt can report neither paid write, even after payment approval or a complete readback.
+  A fee readback can report both writes first. The passing run must report both digests. A partial pair
+  or a differing digest is refused. The records contain no store path or count of requests.
+- Only the passing run and strictly earlier timestamped runs can supply decisions. The producer checks
+  up to 257 entries under `approvals/` and refuses any other populated folder by name. The runner creates
+  a run's approvals folder on the first request, so a run without requests can have no folder.
+  A history error identifies the run and the missing or conflicting evidence. Keep the original records intact.
 - When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
   record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
 

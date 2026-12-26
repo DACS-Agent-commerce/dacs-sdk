@@ -1265,10 +1265,18 @@ test("a result file that is malformed, has a duplicate key, starts with a byte-o
 
 test("a complete set of ten results each carrying all nine graph claims fits the manifest limit", async () => {
   const { model, set } = await modelSet();
-  REQUIRED_QUALIFICATION_RESULTS.forEach((kind, index) => set.writeResult({ ...set.records[kind], id: `${String(index).padStart(2, "0")}${"x".repeat(126)}` }));
+  const run = set.records["two-process-run"];
+  REQUIRED_QUALIFICATION_RESULTS.forEach((kind, index) => {
+    if (kind !== run.kind) set.writeResult({ ...set.records[kind], id: `${String(index).padStart(2, "0")}${"x".repeat(126)}` });
+  });
   const result = await produceInModel(model, set);
   const manifest = publishedManifest(model, result);
-  assert.ok(manifest.results.every(({ record }) => record.id.length === 128 && Object.keys(record.bindings.graphs).length === 9));
+  assert.equal(manifest.results.length, 10);
+  for (const { record } of manifest.results) {
+    if (record.kind === run.kind) assert.equal(record.id, run.id);
+    else assert.equal(record.id.length, 128);
+    assert.equal(Object.keys(record.bindings.graphs).length, 9);
+  }
   assert.ok(model.read(result.manifestPath).length <= QUALIFICATION_MANIFEST_MAX_BYTES);
 });
 
