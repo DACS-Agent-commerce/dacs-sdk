@@ -83,7 +83,9 @@ async function shop(t) {
     review: async (watch, job, turn) => {
       const [key, row] = await entry(job);
       const source = { currentLocal: () => ({ connectionId: 'fixture' }), observeIdentity: async () => pins.chainIdentity, fetchImpl: r.node.fetch };
-      await watch.check({ key, row, artifacts, chain: { source }, pins }, turn);
+      // The qualified build that a running seller reads for this node.
+      const readQualifiedBuild = async () => ({ commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9', connectionGeneration: 'fixture' });
+      await watch.check({ key, row, artifacts, chain: { source, readQualifiedBuild }, pins }, turn);
     },
     transfer(to, amount = '1') {
       const content = nativePaymentContent({ from: buyer.address, to, amount, nonce: wallet.length + 1, timestamp: r.clock.now() });
