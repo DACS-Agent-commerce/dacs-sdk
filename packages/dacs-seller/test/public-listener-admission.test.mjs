@@ -415,7 +415,8 @@ test('lookup header and read refusals draw once from the general allowance', asy
 test('host request windows follow elapsed time across wall clock changes', async (t) => {
   const { beginWorld } = await import('./helpers/delegated-session-routes-world.mjs');
   const w = await beginWorld(t, { handlerOptions: (agent, options) => ({ ...options, maxRequestsPerWindow: 1 }) });
-  let elapsed = performance.now();
+  // A whole number, so that adding a window gives exactly a window.
+  let elapsed = Math.ceil(performance.now());
   t.mock.method(performance, 'now', () => elapsed);
   await w.start();
   const status = async () => (await w.post({}, { path: '/unknown' })).status;
