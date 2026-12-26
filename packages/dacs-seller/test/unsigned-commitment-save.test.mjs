@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { durableFixture } from './helpers/durable-state-fixture.mjs';
 import { buyer, seller, JOB } from './helpers/protocol-fixture.mjs';
-import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 
 test('saving the unsigned session and releasing its early reservation commit together', async t => {
   let stopping = false;
@@ -28,4 +28,23 @@ test('saving the unsigned session and releasing its early reservation commit tog
   await current.withJob(JOB, () => current.saveSession(clean, provenUnsignedAbsence('no CREATE')));
   assert.deepEqual(current.loadSession(JOB), clean);
   await current.withJob(next, () => current.reserveSignatureCommitment(buyer.claim, next));
+});
+
+test('the early reservation requires the authenticated proof of a dead CREATE', async t => {
+  const { store } = await durableFixture(t);
+  t.after(() => store.close());
+  const clean = { jobId: JOB, buyerBundle: { presentedBy: buyer.claim } };
+  const pending = { ...clean, commitCreatedAt: 1, signatureCommitmentAttempt: true, commitmentPublishAsked: true };
+  const proof = deadRefusedCreate('another write used the number');
+  const next = JOB.slice(0, -1) + 'B';
+  await store.withJob(JOB, () => {
+    store.reserveSignatureCommitment(buyer.claim, JOB);
+    store.saveSession(pending);
+    assert.throws(() => store.saveSession(clean, structuredClone(proof)), { code: 'seller_state_binding_invalid' });
+  });
+  assert.deepEqual(store.loadSession(JOB), pending);
+  await assert.rejects(store.withJob(next, () => store.reserveSignatureCommitment(buyer.claim, next)), { code: 'seller_signature_buyer_unresolved' });
+  await store.withJob(JOB, () => store.saveSession(clean, proof));
+  assert.deepEqual(store.loadSession(JOB), clean);
+  await store.withJob(next, () => store.reserveSignatureCommitment(buyer.claim, next));
 });

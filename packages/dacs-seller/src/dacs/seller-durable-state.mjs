@@ -1,7 +1,7 @@
 // Opt-in host-local recovery for the SIMULATED seller adapter. This retains
 // seller-authenticated application context beside the pinned SDK stores. It
 // never obtains a buyer key or reconstructs facts from a cached HTTP answer.
-import { isProvenUnsignedAbsence } from './native-dem-delivery-consumer.mjs';
+import { mayPublishAgain } from './native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
@@ -415,7 +415,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         }
       },
       loadSession: (jobId) => load(jobId)?.session ?? null,
-      saveSession(session, unsignedProof) {
+      saveSession(session, publicationProof) {
         const jobId = session.jobId;
         // The row is keyed by `jobId` but signed over this copy: they must agree.
         const snapshot = clone(session);
@@ -425,8 +425,8 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           const previous = load(jobId);
           if ((previous?.revision ?? 0) !== held.revision) fail('seller_state_fenced');
           if (!previous && activeSessionCount() >= maxJobs) fail('seller_state_capacity');
-          if (unsignedProof !== undefined) {
-            if (!isProvenUnsignedAbsence(unsignedProof) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
+          if (publicationProof !== undefined) {
+            if (!mayPublishAgain(publicationProof) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
             releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
           }
           const revision = held.revision + 1;
