@@ -22,7 +22,7 @@ import {
   sha256Hex,
 } from "../canonical/index.js";
 import { DacsError } from "../errors.js";
-import { carriesClaim, claimIdentityKey } from "../identity/claimReference.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import {
   identityBundleHash,
   parseCanonicalClaimReference,
@@ -36,7 +36,7 @@ import {
 } from "./durableRecipePin.js";
 import type { VerificationMethod } from "../registry/types.js";
 import {
-  classifyPresenceClaimRequirement,
+  createPresenceClassifier,
   isCompositeBundleRequirement,
   presenceRequirementPreflight,
   type CompositeBundleRequirement,
@@ -503,22 +503,12 @@ export function partyVetCompositeAddress(
   );
 }
 
-function carriedClaimsByScheme(bundle: Readonly<IdentityBundle>): Map<string, string[]> {
-  const claims = new Map<string, string[]>();
-  for (const claim of bundle.claims) {
-    const { scheme } = claimParts(claim.ref, "IdentityBundle claim");
-    const entries = claims.get(scheme) ?? [];
-    entries.push(claim.ref);
-    claims.set(scheme, entries);
-  }
-  return claims;
-}
-
 function expectedAttemptPaths(
   requirement: Readonly<CompositeBundleRequirement>,
   identityBundle: Readonly<IdentityBundle>,
   presenceEvaluatedAt?: number,
 ): {
+  carries: (ref: string) => boolean;
   paths: PartyVetRequirementPath[];
   requirementPaths: Array<{
     requirementPath: PartyVetRequirementPath;
@@ -527,11 +517,18 @@ function expectedAttemptPaths(
     presenceDecision?: PresenceClaimDecision;
   }>;
 } {
-  const claims = carriedClaimsByScheme(identityBundle);
-  const carriedFor = (scheme: string): boolean => {
-    const count = claims.get(scheme)?.length ?? 0;
-    return count > 0;
+  const schemes = new Set<string>();
+  const identities = new Set<string>();
+  for (const claim of identityBundle.claims) {
+    schemes.add(claimParts(claim.ref, "IdentityBundle claim").scheme);
+    const key = claimIdentityKey(claim.ref);
+    if (key !== null) identities.add(key);
+  }
+  const carries = (ref: string): boolean => {
+    const key = claimIdentityKey(ref);
+    return key !== null && identities.has(key);
   };
+  const classifyPresence = createPresenceClassifier();
   const paths: PartyVetRequirementPath[] = [];
   const requirementPaths: Array<{
     requirementPath: PartyVetRequirementPath;
@@ -541,7 +538,7 @@ function expectedAttemptPaths(
   }> = [];
   for (let index = 0; index < requirement.required.length; index += 1) {
     const claim = requirement.required[index]!;
-    const carried = carriedFor(claim.scheme);
+    const carried = schemes.has(claim.scheme);
     const requirementPath = { kind: "required" as const, index };
     if (!claim.verificationRequired) {
       requirementPaths.push({
@@ -551,7 +548,7 @@ function expectedAttemptPaths(
         ...(presenceEvaluatedAt === undefined
           ? {}
           : {
-              presenceDecision: classifyPresenceClaimRequirement(
+              presenceDecision: classifyPresence(
                 identityBundle,
                 claim,
                 presenceEvaluatedAt,
@@ -572,7 +569,7 @@ function expectedAttemptPaths(
     const group = requirement.oneOf![groupIndex]!;
     for (let alternativeIndex = 0; alternativeIndex < group.length; alternativeIndex += 1) {
       const claim = group[alternativeIndex]!;
-      const carried = carriedFor(claim.scheme);
+      const carried = schemes.has(claim.scheme);
       const requirementPath = {
         kind: "oneOf" as const,
         groupIndex,
@@ -586,7 +583,7 @@ function expectedAttemptPaths(
           ...(presenceEvaluatedAt === undefined
             ? {}
             : {
-                presenceDecision: classifyPresenceClaimRequirement(
+                presenceDecision: classifyPresence(
                   identityBundle,
                   claim,
                   presenceEvaluatedAt,
@@ -603,7 +600,7 @@ function expectedAttemptPaths(
       if (carried) paths.push(requirementPath);
     }
   }
-  return { paths, requirementPaths };
+  return { paths, requirementPaths, carries };
 }
 
 function captureMethodInput(
@@ -839,7 +836,7 @@ export function partyVetPinScopeHash(source: PartyVetPinScopeInput): string {
       !claimRequirement ||
       !claimRequirement.verificationRequired ||
       claimRequirement.scheme !== scheme ||
-      !carriesClaim(identityBundle.claims, attempt.claimSubject)
+      !expected.carries(attempt.claimSubject)
     ) {
       throw new DacsError(
         `party Vet pin-scope attempt ${index} does not bind its exact claim path`,
@@ -1089,7 +1086,7 @@ export function createPartyVetPlan(source: PartyVetPlanInput): PartyVetPlan {
         "through an external verification recipe",
       );
     }
-    if (!carriesClaim(identityBundle.claims, attempt.claimSubject)) {
+    if (!expected.carries(attempt.claimSubject)) {
       throw new DacsError(
         `party Vet attempt ${index} subject is not carried by the IdentityBundle`,
       );
@@ -1538,13 +1535,14 @@ function planSelectorAuthorized(
       qualifications,
     ) === "pass";
   });
+  const classifyPresence = createPresenceClassifier();
   const presencePassesExact = (
     entry: Readonly<PartyVetPlannedRequirement>,
   ): boolean =>
     entry.disposition === "presence" &&
     entry.requirement.scheme === selector &&
     plan.presenceEvaluatedAt !== undefined &&
-    classifyPresenceClaimRequirement(
+    classifyPresence(
       plan.identityBundle,
       entry.requirement,
       plan.presenceEvaluatedAt,

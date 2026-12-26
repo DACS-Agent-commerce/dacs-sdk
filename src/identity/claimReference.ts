@@ -299,8 +299,13 @@ export function carriesClaim(claims: ReadonlyArray<{ readonly ref: unknown }>, r
 
 /** CORE B.1 CF-3 comparison: scheme + identifier only; parameters are advisory. */
 export function sameCanonicalClaimIdentity(left: unknown, right: unknown): boolean {
-  const a = parseCanonicalClaimReference(left);
-  const b = parseCanonicalClaimReference(right);
+  return sameParsedClaimIdentity(parseCanonicalClaimReference(left), parseCanonicalClaimReference(right));
+}
+
+export function sameParsedClaimIdentity(
+  a: CanonicalClaimReferenceParts | null,
+  b: CanonicalClaimReferenceParts | null,
+): boolean {
   return a !== null && b !== null &&
     a.identity.scheme === b.identity.scheme &&
     a.identity.identifier === b.identity.identifier;

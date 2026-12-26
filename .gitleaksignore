@@ -139,7 +139,7 @@ f34e08418bfc4316254d04bf9fac534c277118b3:test/identity/domainClaimVerification.t
 6e8be9636a671249f3f5420e4b63f5b4eb1c0de5:test/ingress/cases/v1/cases.json:generic-api-key:1
 70a8519db4e8e9829549313ce8a1f046c719cb33:test/ingress/cases/v1/cases.json:generic-api-key:1
 8976e7187a2391555c1c22ae2559c5f4f549b4ff:test/ingress/cases/v1/cases.json:generic-api-key:1
-d7f1233d62950b28a3ddb7091f55ccc14ad98a08:test/ingress/cases/v1/cases.json:generic-api-key:1
+b8c1936d03f1e4281503cfe28eb5c0c2692123a5:test/ingress/cases/v1/cases.json:generic-api-key:1
 # presentation control test: public key identifiers of generated test keys.
 f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.ts:generic-api-key:855
 f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.ts:generic-api-key:860
@@ -148,6 +148,6 @@ f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.
 f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.ts:generic-api-key:885
 f8d9e23341d9932935c82ffad13e0a9c79b9f936:test/identity/presentationControl.test.ts:generic-api-key:892
 # delivery look test: a marker text that must not appear in the output.
-e47cde836fca3ec887780eb9f65b7e45ff277d0a:test/scripts/testnet-buy-delivery-look.test.mjs:generic-api-key:141
+08d4a6452ee0f1c041d9e5779e7e292d873eb38c:test/scripts/testnet-buy-delivery-look.test.mjs:generic-api-key:141
 # acceptance observer test: a made-up storage address.
 cceebb34ef99c899c16a2cc753e5646981aabbf0:test/kit-client/acceptance-observer.test.mjs:generic-api-key:24
