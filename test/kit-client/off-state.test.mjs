@@ -58,12 +58,12 @@ test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` ste
   const jobs = workflowJobs();
   const harness = stepsRunning(HARNESS_STEP, jobs.flatMap((job) => job.steps));
   assert.equal(harness.length, 1);
-  // The step runs only in the kit-client job of the build-test shard matrix, and the shard plan has that job once per
-  // event, on the Node 22 leg only.
+  // The one workflow step runs in each kit-client shard on the Node 22 leg only.
   assert.equal(harness[0].if, KIT_CLIENT_SHARD_ONLY);
   const plan = await shardPlan();
   for (const event of ['pull_request', 'push', 'merge_group', 'workflow_dispatch']) {
-    assert.deepEqual(plan(event).filter((entry) => entry.suite === 'kit-client').map((entry) => entry['node-version']), ['22'], event);
+    assert.deepEqual(plan(event).filter((entry) => entry.suite === 'kit-client').map((entry) => [entry['node-version'], entry.shard]),
+      [['22', '1/3'], ['22', '2/3'], ['22', '3/3']], event);
   }
   assert.equal(stepsRunning(SELLER_STEP, jobs.flatMap((job) => job.steps)).length, 1);
   const { steps } = jobs.find((job) => job.steps.includes(harness[0]));
