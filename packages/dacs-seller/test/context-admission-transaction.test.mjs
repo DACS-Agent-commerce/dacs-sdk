@@ -52,6 +52,9 @@ try {
   if (typeof sellerStoreInternals !== 'function') throw new Error('sellerStoreInternals is not exported');
 } catch (error) { importFailure = error; }
 
+const PURCHASE_STEPS = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature, DACS_SELLER_HTTP_PATHS.payments]);
+const noPurchaseSteps = ({ path }) => PURCHASE_STEPS.has(path) ? { state: 'none' } : null;
+
 // A store, a policy double and a wire double on one clock. `reopen()` is a restart: the old handle closes
 // and the durable rows are all that remains. `cut(at, when)` fails the next commit for which `when()` holds,
 // before it or just after it.
@@ -87,8 +90,11 @@ function world(t, config = {}) {
   function reopen() {
     if (!control.killed) store?.close();
     control.killed = false;
+    // No order here gets past its proposal, so the records its seller would keep show no commitment and no payment.
+    // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
-      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: options.wireOperationView, contextStartLimits: options.contextStartLimits });
+      retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true,
+      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
     admission = createContextAdmissionTransaction({ store, policy: options.policy ?? defaultPolicy, capacity,
@@ -1674,6 +1680,21 @@ for (const [name, terminal, elapsed] of [
     assert.equal(w.calls.reserve, 2, 'retirement and restart never repeat the first hold');
     assert.equal(w.internals.admissionCounts().contextRecords, 1);
   }
+});
+
+test('an ended order keeps its place while the store has no journal reader, also after a restart', async t => {
+  let session = null;
+  const w = world(t, { maxJobs: 1, maxContextRecords: 1, contextSessionState: () => session, wireOperationView: undefined });
+  const p = w.prepare(), next = w.prepare(0x22), capability = await running(w, p);
+  await capability.complete(outcome);
+  session = 'finalised'; w.control.clock += HOUR + 1;
+  const kept = () => {
+    assert.equal(w.internals.admissionCounts().contextRecords, 1);
+    assert.equal(w.db.prepare('SELECT job FROM kit_slot_retirements WHERE job = ?').get(p.input.jobId), undefined);
+  };
+  await w.admission.sweep({ startup: false }); kept();
+  await reject(w.admission.begin(next.input), 'peer_job_capacity', 503);
+  w.reopen(); await w.admission.sweep({ startup: true }); kept();
 });
 
 test('a stored context challenge keeps its exact answer after retirement and restart', async t => {
