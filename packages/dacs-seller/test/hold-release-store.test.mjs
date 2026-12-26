@@ -17,7 +17,8 @@ async function accountingFixture(t, options = {}) {
   const path = join(dir, 'transport.sqlite'), journal = new Map();
   let time = T0, sequence = 0;
   const now = () => time;
-  const readers = { wireOperationView: target => journal.get(wireOperationId(target)) ?? { state: 'none' }, retainsUnfinishedWork: () => false };
+  const readers = { wireOperationView: target => journal.get(wireOperationId(target)) ?? { state: 'none' }, retainsUnfinishedWork: () => false,
+    retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true };
   let store = createSellerTransportStore({ path, now, ...readers, ...options });
   const db = new DatabaseSync(path);
   t.after(() => { db.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });

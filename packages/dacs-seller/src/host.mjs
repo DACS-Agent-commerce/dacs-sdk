@@ -451,6 +451,8 @@ export async function startSellerHost(options) {
     mkdirSync(transport, { recursive: true, mode: 0o700 });
     // Without an operator reader the host reads abandoned purchases itself; the reader is set once the admission records and the journal exist.
     let abandonedPurchaseState = () => null;
+    // Set once the admission records exist, below. No reader answers on it before.
+    let unpaid = null;
     const commitmentEnded = (jobId) => {
       const hash = productionPort && expiredAgreement(session.artifactJournal, jobId);
       if (!hash) return false;
@@ -462,9 +464,23 @@ export async function startSellerHost(options) {
       if ([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path) && commitmentEnded(target.jobId)) return false;
       return agent.retainsUnfinishedWork(target);
     };
+    // The agent's own records of an order, less a commitment proven absent or unpaid: the store reads them before an ended order gives
+    // its place back, and so does the host's reader.
+    const orderReaders = { retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId) && !unpaid?.ended(jobId),
+      holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId), retainsOrder: (jobId) => agent.stageOf(jobId) !== null };
+    // A late report or an earlier seller can finish delivery without a wire answer. Keep the actual operation state for replay.
+    const wireOperationView = (target) => {
+      const view = inspectWireOperation(journal, target);
+      if (target.path !== DACS_SELLER_HTTP_PATHS.payments || !['none', 'ended'].includes(view.state)) return view;
+      const session = agent.durableSessionOf(target.jobId);
+      if (!session?.nativeEvidenceWork || !session.deliveryReady || session.settlementCredit === 'indeterminate') return view;
+      if ((deliveryEvidenceEnabled || session.deliveryEvidenceWork) && !session.deliveryEvidenceWork?.receipt) return view;
+      return { ...view, delivered: true };
+    };
     const store = createSellerTransportStore({ path: join(dataDirectory, TRANSPORT_STORE_FILE), maxJobs, maxRecords, now, generation, stopped: isStopped,
       contextSessionState: contextSessionState ?? ((target) => abandonedPurchaseState(target)),
-      wireOperationView: (target) => inspectWireOperation(journal, target), retainsUnfinishedWork,
+      wireOperationView, retainsUnfinishedWork, ...orderReaders,
+      // A proven unpaid order keeps its details: a payment included before the deadline can still be reported late.
       keepsPurchase: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId), delegatedKeys: delegatedKey !== null });
     ownership.adopt('store', () => store.close());
     // The lease's admission buyer reader reads the store's committed admission rows, so it is bound before the agent restores its
@@ -550,7 +566,7 @@ export async function startSellerHost(options) {
     const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
-    const unpaid = productionPort && reconciliation.ready && contextSessionState === null
+    unpaid = productionPort && reconciliation.ready && contextSessionState === null
       ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
         profile: binding.profile, now, held: lock.held }) : null;
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
@@ -561,8 +577,7 @@ export async function startSellerHost(options) {
           && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
         return operation.state;
       },
-      retainsCommitmentWork: (jobId) => !commitmentEnded(jobId) && agent.retainsCommitmentWork(jobId) && !unpaid?.ended(jobId),
-      holdsPayment: (jobId) => agent.retainsPaymentWork(jobId) || agent.holdsRecordedPayment(jobId) });
+      ...orderReaders });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
     // of unfinished work lets a payment retry finish a payment the agent recorded, even after the job's session ended.
     const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: target => inspectWireOperation(journal, target), admissionTransaction: admission,

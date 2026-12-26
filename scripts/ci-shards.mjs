@@ -191,6 +191,7 @@ export const WEIGHTS = {
     "effect-boundary-barriers.test.mjs": 1.2,
     "effect-boundary.test.mjs": 3.2,
     "effect-history.test.mjs": 2.4,
+    "ended-order-place.test.mjs": 7,
     "enrollment-host.test.mjs": 0.6,
     "enrollment-proof.test.mjs": 0.5,
     "enrollment-reader.test.mjs": 0.5,
