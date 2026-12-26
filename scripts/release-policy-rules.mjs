@@ -100,10 +100,12 @@ function definitionDefects(definition, [name, directory], index) {
 }
 
 /**
- * Checks a parsed release policy: exactly `plannedVersion` (a semver version), `engines` (exactly a `node` semver range) and
+ * Checks a parsed release policy with optional `seller` and `sellerOrigin`.
+ * Requires `plannedVersion` (a semver version), `engines` (exactly a `node` semver range) and
  * `packages` (the five release packages in publish order, each with its required exports, allow-list and optional exact
  * export flag, Node 20 import rejections, packed-content rules and an optional preparation manifest digest). Returns nothing;
  * throws one Error with one defect per line, naming every unknown key and every other `preparation` field.
+ * Its `field` identifies the first malformed seller field, if any.
  */
 export function validatePolicy(policy) {
   if (!isRecord(policy)) throw new Error("policy must be an object");
@@ -112,13 +114,18 @@ export function validatePolicy(policy) {
   if (typeof policy.plannedVersion !== "string" || semver.valid(policy.plannedVersion) !== policy.plannedVersion) {
     defects.push("plannedVersion must be a semver version");
   }
+  let field;
   if (Object.hasOwn(policy, "seller") && (typeof policy.seller !== "string" || !policy.seller.trim() || policy.seller.length > MAX_SELLER_FIELD_LENGTH)) {
+    field = "seller";
     defects.push("seller must be a non-empty seller identifier of at most 256 characters");
   }
   if (Object.hasOwn(policy, "sellerOrigin")) {
     const origin = policy.sellerOrigin;
     const url = typeof origin === "string" && origin.length <= MAX_SELLER_FIELD_LENGTH && URL.canParse(origin) ? new URL(origin) : null;
-    if (url?.protocol !== "https:" || url.origin !== origin) defects.push("sellerOrigin must be an HTTPS origin of at most 256 characters");
+    if (url?.protocol !== "https:" || url.origin !== origin) {
+      field ??= "sellerOrigin";
+      defects.push("sellerOrigin must be an HTTPS origin of at most 256 characters");
+    }
   }
   const engines = policy.engines;
   if (!isRecord(engines) || Object.keys(engines).join() !== "node" || typeof engines.node !== "string" || engines.node.trim() === "" ||
@@ -126,7 +133,11 @@ export function validatePolicy(policy) {
   if (!Array.isArray(policy.packages) || policy.packages.length !== RELEASE_PACKAGES.length) {
     defects.push(`packages must list exactly the ${RELEASE_PACKAGES.length} release packages`);
   } else policy.packages.forEach((definition, index) => defects.push(...definitionDefects(definition, RELEASE_PACKAGES[index], index)));
-  if (defects.length) throw new Error(defects.join("\n"));
+  if (defects.length) {
+    const error = new Error(defects.join("\n"));
+    if (field) error.field = field;
+    throw error;
+  }
 }
 
 /**

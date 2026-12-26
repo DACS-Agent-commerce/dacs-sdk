@@ -548,7 +548,8 @@ function resultCodes(manifest, source, causes) {
         if (!missing && record[field] === source[field]) continue;
         const code = `qualification_${name}_${missing ? "missing" : "mismatch"}`;
         codes.push(code);
-        causes[code] = new QualificationManifestError(code, missing ? `checkout lacks ${field}` : `two-process-run ${field} differs from the checkout`,
+        const sourceName = field === "driverSha256" ? "checkout" : "scripts/release-policy.json";
+        causes[code] = new QualificationManifestError(code, missing ? `${sourceName} lacks ${field}` : `two-process-run ${field} differs from ${sourceName}`,
           { detail: { path: field } });
       }
     }

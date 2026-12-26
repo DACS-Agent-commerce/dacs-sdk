@@ -174,18 +174,22 @@ function frozenBlob(fs, commit, path) {
     { cwd: import.meta.dirname, timeout: 30_000, maxBuffer: PROVENANCE_MAX_BYTES, stdio: ["ignore", "pipe", "ignore"] });
 }
 
+const POLICY_FILE = "scripts/release-policy.json";
 const mismatch = (field, cause) => refusal("result_binding_mismatch", `two-process-run ${field} does not match the reviewed checkout or purchase evidence`, cause);
 
 function checkCheckout(record, commit, fs) {
   let policy, driverSha256;
   try {
-    policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frozenBlob(fs, commit, "scripts/release-policy.json")));
+    policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(frozenBlob(fs, commit, POLICY_FILE)));
     validatePolicy(policy);
-  } catch (cause) { throw refusal("policy_invalid", `release policy refused: ${cause.message}`, cause); }
+  } catch (cause) { throw refusal("policy_invalid", `${POLICY_FILE} refused: ${cause.message}`, cause); }
   const fields = ["seller", "sellerOrigin"];
   const missing = fields.filter(field => !Object.hasOwn(policy, field));
-  if (missing.length) throw refusal("result_binding_mismatch", `release policy lacks ${missing.join(", ")}`);
-  for (const field of fields) if (record[field] !== policy[field]) throw mismatch(field);
+  if (missing.length) {
+    const expected = { seller: "the signed Listing's seller", sellerOrigin: "the seller's exact HTTPS origin" };
+    throw refusal("result_binding_mismatch", `${POLICY_FILE} requires ${missing.map(field => field + " (" + expected[field] + ")").join(", ")}`);
+  }
+  for (const field of fields) if (record[field] !== policy[field]) throw mismatch(`${field} in ${POLICY_FILE}`);
   try { driverSha256 = sha256Hex(frozenBlob(fs, commit, "scripts/qualification-client-driver.mjs")); }
   catch (cause) { throw mismatch("driverSha256", cause); }
   if (record.driverSha256 !== driverSha256) throw mismatch("driverSha256");
@@ -377,7 +381,8 @@ async function publishManifest({ manifest, bytes }, { evidenceDirectory }, { fs,
 }
 
 /** Checks the manifest of `{evidenceDirectory, provenancePath, receiptsDirectory, pluginRevisions, nodeRecordPath}`
- * (identities, every staged result's authority, status, scope, nine graph claims and bindings, the shared validator),
+ * (identities, every staged result's authority, status, scope, nine graph claims and bindings, the shared validator,
+ * the committed seller, origin and driver digest, and the purchase ID in the run's or an earlier run's decisions),
  * then every test-run result against its signed observation. Writes nothing. Throws the re-check's `test_run_unobserved`
  * and `test_run_incomplete`, then always `production_proof_required`: the node record is not admitted for production. */
 export async function produceQualificationManifest(inputs, { fs = nodeEvidenceFs } = {}) {

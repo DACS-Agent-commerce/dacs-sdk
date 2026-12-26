@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { canonicalize, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { admitQualifiedRelease, validateQualificationManifest } from "../../scripts/qualification-manifest.mjs";
-import { produceQualificationManifestForTests } from "../../scripts/qualification-producer.mjs";
+import { produceQualificationManifest, produceQualificationManifestForTests } from "../../scripts/qualification-producer.mjs";
 import { validatePolicy } from "../../scripts/release-policy-rules.mjs";
 import { createEvidenceFsModel } from "./fixtures/evidence-fs-model.mjs";
 import { frozenSet } from "./fixtures/qualification-fixtures.mjs";
@@ -249,3 +251,128 @@ for (const field of ["sourceCommit", "archives", "graphs", "pluginRevisions", "n
     await refuse(field);
   });
 }
+
+for (const [field, value] of [["decision", "refuse"], ["reason", "operator_declined"], ["method", "sign"], ["artifactKind", "Listing"], ["seq", 2]]) {
+  test(`an accepted Agreement requires the logged ${field}`, async () => {
+    const { write, refuse } = await setup();
+    const entry = decision("job-1");
+    if (field === "method") entry.request.method = value;
+    else if (field === "artifactKind") entry.request.content.artifactKind = value;
+    else entry[field] = value;
+    entry.requestSha256 = sha256Hex(canonicalize(entry.request));
+    write("approvals/run-1/decision-1.json", entry);
+    await refuse("jobId");
+  });
+}
+
+test("decisions require canonical bytes", async () => {
+  const { set, refuse } = await setup();
+  set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"), Buffer.concat([bytes(decision("job-1")), Buffer.from("\n")]));
+  await refuse("jobId");
+});
+
+for (const [field, value] of [["authority", "fixture"], ["id", unreadable + ":" + runId(2)], ["status", "failed"]]) {
+  test(`readback checks the previous fee record's ${field}`, async () => {
+    const { stage, log, refuse } = await retrySet(1);
+    stage(0, "unreadable", previous => { previous[field] = value; });
+    log(0, "create", "payment");
+    await refuse("jobId");
+  });
+}
+
+test("a later run cannot supply an earlier Agreement", async () => {
+  const { stage, log, refuse } = await retrySet(1);
+  stage(2, "unreadable");
+  log(2, "create", "payment");
+  await refuse("jobId");
+});
+
+test("readback accepts 256 run entries and refuses 257", async () => {
+  for (const count of [256, 257]) {
+    const { stage, log, produce, refuse } = await retrySet(count);
+    log(0, "create", "payment");
+    for (let i = 0; i < count; i++) stage(i, "unreadable");
+    if (count === 256) assert.equal((await produce()).outcome, "created");
+    else await refuse("jobId");
+  }
+});
+
+test("a run accepts 24 decision files and refuses 25", async () => {
+  for (const count of [24, 25]) {
+    const { approve, produce, refuse } = await setup();
+    approve("run-1", decision("job-1"));
+    for (let i = 2; i <= count; i++) approve("run-1", requestDecision("sign", i));
+    if (count === 24) assert.equal((await produce()).outcome, "created");
+    else await refuse("jobId");
+  }
+});
+
+const policyFile = "scripts/release-policy.json";
+function scratch(t) {
+  const path = mkdtempSync(join(tmpdir(), "qualification-checkout-"));
+  t.after(() => rmSync(path, { recursive: true, force: true }));
+  return path;
+}
+
+for (const [field, name] of [["seller", "seller"], ["sellerOrigin", "seller_origin"]]) {
+  test(`the producer and admission identify the policy file for a missing ${field}`, async () => {
+    const pins = { ...reviewed };
+    delete pins[field];
+    const { produce } = await setup(pins);
+    await assert.rejects(produce(), error => error.message.includes(policyFile) && error.message.includes(field));
+    const result = await admit(source => { delete source[field]; });
+    assert.ok(result.causes[`qualification_${name}_missing`].message.includes(policyFile));
+  });
+
+  test(`a malformed ${field} identifies its policy field without printing the value`, async t => {
+    const directory = scratch(t);
+    const pins = { ...reviewed, [field]: "private".repeat(40) };
+    const { produce } = await setup(pins);
+    await assert.rejects(produce(), error => error.code === "policy_invalid" && error.message.includes(policyFile) && error.message.includes(field));
+    writeFileSync(join(directory, "policy"), bytes({ ...policy, ...pins }));
+    writeFileSync(join(directory, "git"), `#!/bin/sh
+case "$*" in
+  "rev-parse HEAD") echo ${"a".repeat(40)} ;;
+  "--no-replace-objects cat-file blob ${"a".repeat(40)}:${policyFile}") read -r line < "$RUNNER_TEMP/policy"; printf '%s' "$line" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+    const result = spawnSync(process.execPath, ["scripts/admit-qualified-release.mjs", "--artifact-dir", directory], {
+      encoding: "utf8", env: { ...process.env, RUNNER_TEMP: directory, PATH: directory, DACS_PUBLISH_JOB_STARTED_AT: String(Date.now()) },
+    });
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /qualification_input_invalid/);
+    assert.ok(result.stderr.includes(policyFile), result.stderr);
+    assert.match(result.stderr, new RegExp(`field=${field}\\b`));
+    assert.ok(!result.stderr.includes("private"));
+  });
+}
+
+test("the producer reads both frozen blobs through Git at the recorded revision", async t => {
+  const root = scratch(t), gitDir = join(root, "objects.git");
+  const git = (args, input) => execFileSync("git", args, { cwd: root, input, encoding: "utf8" }).trim();
+  git(["init", "-q", "--bare", gitDir]);
+  const saved = process.env.GIT_DIR;
+  process.env.GIT_DIR = gitDir;
+  t.after(() => {
+    if (saved === undefined) delete process.env.GIT_DIR;
+    else process.env.GIT_DIR = saved;
+  });
+  const blob = value => git(["hash-object", "-w", "--stdin"], value);
+  const scripts = git(["mktree"], `100644 blob ${blob(bytes({ ...policy, ...reviewed }))}\trelease-policy.json\n` +
+    `100644 blob ${blob("frozen driver")}\tqualification-client-driver.mjs\n`);
+  const revision = git(["mktree"], `040000 tree ${scripts}\tscripts\n`);
+  const set = await frozenSet({ root });
+  const provenance = JSON.parse(readFileSync(set.provenancePath));
+  provenance.source.commit = revision;
+  set.writeFile(set.provenancePath, Buffer.from(JSON.stringify(provenance)));
+  for (const record of Object.values(set.records)) {
+    record.bindings.sourceCommit = revision;
+    set.writeResult(record);
+  }
+  await assert.rejects(produceQualificationManifest(set), { code: "result_binding_mismatch", message: /driverSha256/ });
+  set.writeResult({ ...set.records[kind], driverSha256: sha256Hex("frozen driver") });
+  set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"), bytes(decision("job-1")));
+  await assert.rejects(produceQualificationManifest(set), { code: "test_run_unobserved" });
+});

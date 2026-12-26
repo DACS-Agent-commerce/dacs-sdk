@@ -38,6 +38,11 @@ other tests may be skipped. An exit code of 0 alone never passes a run.
 
 ## Before you run a command
 
+Before freezing the checkout, set two top-level fields in `scripts/release-policy.json`. Set `seller` to the exact
+`seller` identifier in the signed Listing and `sellerOrigin` to the canonical HTTPS origin without a trailing slash,
+path, query or fragment. Each field is limited to 256 characters. The producer and release admission compare both
+values and the SHA-256 of the committed `scripts/qualification-client-driver.mjs` with the two-process result.
+
 Run `npm run build` first: the scripts read the core package's built output. Run every command from the
 repository root. The graph, test-run and manifest commands below print one line on success. A refusal goes to
 standard error as one JSON line with a `code` and a `message`, and the exit code is 1. A mistake in the
@@ -51,6 +56,8 @@ command line prints the usage and exits with 2 before any file is read. No workf
 - `runs/<run-id>/` holds the records of one qualification run. A run id has 1 to 64 characters from
   `A-Z a-z 0-9 . _ -` and is not `.` or `..`. Copy the records you select into `results/` before you
   produce the manifest.
+- `approvals/<run-id>/` holds the numbered decisions for each two-process run that requested approval. Keep the
+  directory and its files available to the producer, including those from earlier attempts.
 - `test-runs/` holds suites, reports, runner stderr and signed observations, each named by the SHA-256 of
   its bytes.
 - `graphs/plugin-<name>/` holds the `package.json` and `package-lock.json` of a plugin's candidate install.
@@ -84,6 +91,7 @@ npm run release:qualification:run -- plugin --evidence <dir> --run-id <id> --plu
 Use a new run id for every attempt. Releases use Node 22.22.2. Recording requires synchronous module hooks
 (Node 22.15+ in the 22 line or 23.5+). On older versions the recorder refuses and the failed run uses up its id.
 Set `DACS_RELEASE_NODE_RPC_URL` and `DACS_RELEASE_SELLER_CLAIM` for the node check. Neither reaches the tests.
+
 Keep the checkout at the frozen revision. Use the frozen set of five archives for the SDK dependencies in a separate candidate tree and record
 its graph first. The command checks the revision, reviewed suite, source, manifest, lock, graph receipt and node.
 Pass the directory containing both consume locks as `--receipts`. Use the clean SDK checkout described below.
@@ -317,7 +325,17 @@ What the fixture run does not show:
 - `SIGTERM` is a clean stop: the driver finishes the call it is in and starts no new one.
 - `--approval-source policy` is the default of the production run. It accepts one Agreement, one payment and at most ten
   signatures of one wallet, each write within the fee ceiling. `manual` prints every request and accepts it only when the operator
-  types its `requestSha256`. Every decision is kept under `<evidence>/approvals/<run-id>/`.
+  types its `requestSha256`. In policy mode nobody reviews the purchase ID. The producer compares the result's `jobId`
+  with the ID in the automatically accepted Agreement creation request.
+- Keep `<evidence>/approvals/<run-id>/decision-1.json` and all following numbered decisions for each run, together
+  with the records under `<evidence>/runs/<run-id>/`. The producer reads the canonical files in sequence, up to 24
+  decisions per run. Use the same evidence directory and purchase store throughout a retry.
+- When the passing run has no Agreement creation decision, the producer looks for exactly one accepted creation
+  in earlier runs. It checks up to 256 run entries, the source commit, five archives, nine graphs, plugin revisions,
+  node record and evidence digests, wallet address and all recorded seller, origin, driver and purchase fields.
+  A failed run can stop before reporting either paid write. Each available transaction digest must match the
+  passing result. An earlier run without decisions must repeat both digests of an already logged purchase.
+  The evidence contains no store path or count of requests. A repeated pair identifies the same paid writes.
 - When a paid write's fee stays unreadable, the production run writes `two-process-paid-fee-unreadable.json` instead of a failed
   record. Follow its `readbackRunStep`: the same config, store, passphrase file and seller folder, which only reads back.
 

@@ -84,7 +84,8 @@ function validateAdmittedArchives(artifacts, policy) {
 
 /**
  * Admits the release set in `artifactDir` against the reviewed manifest in `env`, then runs strict consume and consumed-graph
- * admission on exactly those archives. `source` ({commit, tree, lockfileSha256, workflowCommit}) and `toolchain` ({node, npm})
+ * admission on exactly those archives. `source` ({commit, tree, lockfileSha256, workflowCommit, seller, sellerOrigin,
+ * driverSha256}) and `toolchain` ({node, npm})
  * are the caller's measurements; `readNodeBuild`, `consume` and `admitGraphs` are the node read, strict consume and graph
  * admission; `scratch` is consume's working directory and `log` its output. Each step runs only after the one before it
  * passed. Resolves `{ok: true, manifestSha256, graphs}` or `{ok: false, codes, causes}`; an error that is not a refusal rejects.
@@ -130,7 +131,12 @@ async function measureCheckout(env) {
   const blob = name => execFileSync("git", ["--no-replace-objects", "cat-file", "blob", `${commit}:scripts/${name}`],
     { timeout: MEASURE_TIMEOUT_MS, maxBuffer: EVIDENCE_MAX_BYTES, stdio: ["ignore", "pipe", "ignore"] });
   const policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(blob("release-policy.json")));
-  validatePolicy(policy);
+  try { validatePolicy(policy); }
+  catch (cause) {
+    if (!cause.field) throw cause;
+    throw new QualificationManifestError(INPUT_INVALID, `scripts/release-policy.json has an invalid ${cause.field}`,
+      { detail: { path: cause.field }, cause });
+  }
   let driverSha256;
   try { driverSha256 = sha256Hex(blob("qualification-client-driver.mjs")); }
   catch (cause) {
@@ -174,7 +180,8 @@ function report(result) {
     const printed = typeof code === "string" && CODE.test(code) ? code : ADMISSION_FAILED;
     const path = cause instanceof QualificationManifestError ? cause.detail?.path : undefined;
     const field = /^(?:results\[\d+\]\.record\.)?(seller|sellerOrigin|jobId|driverSha256)$/.exec(path)?.[1];
-    const detail = field ? ` field=${field}` : "";
+    const policy = path === "seller" || path === "sellerOrigin" ? " file=scripts/release-policy.json" : "";
+    const detail = field ? ` field=${field}${policy}` : "";
     process.stderr.write(`qualification refused: ${printed}${detail}${cause === undefined ? "" : ` cause=${causeClass(cause)}`}\n`);
   }
   return 1;
