@@ -56,8 +56,10 @@ async function stoppedAt(t, step = 'confirm-started') {
     if (step === 'accepted-lane' && value.stage === 'observed' && key.startsWith('devnet/native-transfer/')) keep();
   };
   await w.submit(id);
-  const expected = w.row(id).state.protocol.agreement;
-  assert.ok(expected?.anchorReceipt);
+  // The purchase adds the signed CREATE only when it asks the seller to commit, which a settlement never does.
+  const { signedProjection, ...expected } = w.row(id).state.protocol.agreement;
+  assert.ok(expected.anchorReceipt);
+  assert.deepEqual(signedProjection, w.node.created[0]);
   assert.ok(image, step);
   Object.assign(w, { id, expected, at: undefined, afterLane: undefined, onPut: undefined, bridges: 0 });
   w.reopen(image);
@@ -120,6 +122,16 @@ for (const step of ['confirm-started', 'wallet', 'lane-record', 'broadcast', 'ad
     const w = await stoppedAt(t, step);
     await checkAnchor(w);
     assert.equal(sourceRows(await w.journal.entries()).length, ['wallet', 'confirm-started'].includes(step) ? 0 : 2);
+    if (['wallet', 'confirm-started'].includes(step)) {
+      // The purchase goes on from the settled Agreement: its next check asks the seller with the same signed CREATE.
+      w.bridgeFor = undefined;
+      const calls = w.sellerCalls;
+      await w.recheck(w.id);
+      const { agreement } = w.row(w.id).state.protocol;
+      assert.deepEqual(agreement, { ...w.expected, anchorReceipt: agreement.anchorReceipt, signedProjection: w.node.created[0] });
+      assert.equal(w.sellerCalls, calls + 1);
+      assert.equal(w.node.created.length, 1);
+    }
     if (step === 'confirm-started') {
       assert.deepEqual(await w.reachGuard(w.id), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
     }
