@@ -66,6 +66,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   wire-effect-routes, vet-orchestrator-consumers, seller-lifecycle-gates) to their weights above; with it, the file list
 //   that was once seller-1 comes to 27 minutes, where a normal run took 28. seller-effect-paths (about 3 minutes)
 //   and seller-commitment-resume (about 2) are the longest of them.
+//   A new seller file has an estimate of two seconds plus half a second per test until it is timed.
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
@@ -73,6 +74,8 @@ export const WEIGHTS = {
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,
     "approval-default.test.mjs": 1.1,
+    "approval-hour-wallet.test.mjs": 4,
+    "approval-hour.test.mjs": 6,
     "approval-ledger.test.mjs": 0.5,
     "approval-regressions.test.mjs": 1.7,
     "approval-retained.test.mjs": 2.6,
@@ -130,9 +133,15 @@ export const WEIGHTS = {
     "closed-job-capacity-rows.test.mjs": 2.9,
     "commit-after-deadline.test.mjs": 3.2,
     "commit-deliverable-check.test.mjs": 66,
+    "commitment-close-host.test.mjs": 3,
+    "commitment-close.test.mjs": 11,
+    "commitment-publication.test.mjs": 3,
     "commitment-receipt-budget.test.mjs": 3.8,
     "commitment-recovery.test.mjs": 50.7,
+    "commitment-sweep-delivery.test.mjs": 2.5,
+    "commitment-sweep.test.mjs": 4,
     "commitment-through-seller-restart.test.mjs": 2,
+    "commitment-window.test.mjs": 5,
     "compensation-proof.test.mjs": 2.8,
     "completed-at-capacity.test.mjs": 7.7,
     "confirmed-native-transfer-fixture.test.mjs": 0.5,
@@ -185,6 +194,7 @@ export const WEIGHTS = {
     "enrollment-proof.test.mjs": 0.5,
     "enrollment-reader.test.mjs": 0.5,
     "finalized-commitment-reader.test.mjs": 0.9,
+    "fixture-commitment-margin.test.mjs": 2.5,
     "fixture-deployment-seam.test.mjs": 7,
     "fixture-settlement-malformed-claims.test.mjs": 5.9,
     "fsync-spy.test.mjs": 0.9,
@@ -210,6 +220,8 @@ export const WEIGHTS = {
     "late-vet-write-watch.test.mjs": 0.5,
     "listing-create-history.test.mjs": 0.5,
     "listing-create-pass-check.test.mjs": 0.5,
+    "listing-deadline.test.mjs": 2.5,
+    "listing-history-lanes.test.mjs": 2.5,
     "listing-publish-session.test.mjs": 1.1,
     "listing-publish-stop.test.mjs": 3.2,
     "listing-stop-after-approval.test.mjs": 0.9,
@@ -392,6 +404,9 @@ export const WEIGHTS = {
     "transport-readback.test.mjs": 8.7,
     "transport-reconciliation.test.mjs": 19.9,
     "transport-session-restore.test.mjs": 1.5,
+    "unpaid-commitment.test.mjs": 8,
+    "unpaid-history.test.mjs": 6,
+    "unsigned-commitment-save.test.mjs": 3.5,
     "vet-anchor-retry.test.mjs": 2.3,
     "vet-challenge-retry.test.mjs": 11.3,
     "vet-checkpoints.test.mjs": 0.9,
