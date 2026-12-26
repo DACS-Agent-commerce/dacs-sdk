@@ -110,8 +110,11 @@ function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FU
     vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(record.evaluatedParty,writer)
       ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer));
   if(kind==='FinalityCommitmentRecord') return signed(isFinalityCommitmentRecord,expectedSigner);
-  if(kind==='SettlementEvidence')return isCanonicalJobId(value?.jobId) && isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
-  return kind==='Deliverable' && isCanonicalJobId(value?.jobId) && isDevnetPurchasedReport(value,{producer:writer});
+  if(kind!=='SettlementEvidence' && kind!=='Deliverable') return false;
+  let copy;
+  try { canonicalize(value); copy=structuredClone(value); } catch { return false; }
+  if(!isCanonicalJobId(copy?.jobId)) return false;
+  return kind==='SettlementEvidence' ? isNativeDeliveryEvidence(copy,writer,`dacs4:evidence:${copy.jobId}`) : isDevnetPurchasedReport(copy,{producer:writer});
 }
 // One successfully read snapshot supplies unsignedness, projection identity and
 // nonce reservations. Index historical evidence once, never inside a row loop.
