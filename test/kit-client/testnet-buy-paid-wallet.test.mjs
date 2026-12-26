@@ -138,10 +138,20 @@ test('a paid native transfer above 18 DEM is previewed, shown, authorized on the
   assert.deepEqual(v.marks(), untouched);
 });
 
-test('synchronous checks of the approval run in the turn of the signature and of each request, a throwing one signs nothing, and without them the pass has none', async (t) => {
+test('synchronous checks of the approval run in the turn of the signature and of each request, a throwing one signs nothing, and without them the pass still has the one check of the stop, which refuses before the signature', async (t) => {
   const plain = await paidWorld(t);
   assert.equal((await plain.factory()().request(plain.native(), { agreedAmountOs: PRICE_OS })).success, true);
-  assert.deepEqual(plain.passes[0].synchronousChecks, []);
+  const [stopCheck, ...others] = plain.passes[0].synchronousChecks;
+  assert.deepEqual(others, []);
+  assert.equal(stopCheck({ phase: 'sign' }), undefined, 'it goes on while nothing is stopped');
+
+  // The stop comes after the pass was made, and this pass has no other check that sees it.
+  const s = await paidWorld(t), unsigned = s.marks();
+  let stopped = false;
+  s.spy.passWrap = (options, real) => { const pass = real({ ...options, finalStop: () => false }); stopped = true; return pass; };
+  refusedWith(await s.factory({ approval: { ...s.approval, stopped: () => stopped } })().request(s.native(), { agreedAmountOs: PRICE_OS }), 'writes_stopped');
+  assert.equal(stopped, true);
+  assert.deepEqual(s.marks(), unsigned, 'nothing is signed or sent');
 
   const w = await paidWorld(t), before = w.marks(), steps = [];
   const watched = { ...w.approval, synchronousChecks: [({ phase }) => { steps.push([phase, w.marks()]); }] };
