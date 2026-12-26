@@ -97,3 +97,46 @@ for (const [label, content, number] of [
     assert.equal(saved.length, 1);
   });
 }
+
+test('storage writes and one-argument sends to other recipients pass the final observations', async () => {
+  const { input } = history();
+  input.read = async nonce => ({
+    content: nonce === 2 ? { type: 'storageProgram', data: ['storageProgram', {}] }
+      : { type: 'native', to: 'other', data: ['native', { nativeOperation: 'send', args: ['other'] }] },
+    blockNumber: nonce === 2 ? 10 : 216, blockHash: hash,
+  });
+  assert.deepEqual(await checkUnpaidHistory(input), { proven: true, head: 216, first: 1, last: 5 });
+});
+
+test('native history requires a send with one or two arguments', async () => {
+  for (const [nativeOperation, args] of [['send', []], ['send', ['other', '1', 'extra']], ['other', ['other']]]) {
+    const { input, saved } = history();
+    input.read = async () => ({ content: { type: 'native', to: 'other', data: ['native', { nativeOperation, args }] }, blockNumber: 201 });
+    assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+    assert.equal(saved.length, 0);
+  }
+});
+
+test('a transaction outside the agreement and head or a checkpoint outside the mark and head keeps the place', async () => {
+  for (const blockNumber of [9, 217]) {
+    const { input, saved } = history();
+    input.read = async () => ({ content: transfer('other'), blockNumber, blockHash: hash });
+    assert.deepEqual(await checkUnpaidHistory(input), {});
+    assert.equal(saved.length, 0);
+  }
+  for (const number of [199, 217, 201.5]) {
+    const { input, seen } = history();
+    input.unpaid.progress = { first: 1, through: 2, block: { number, hash } };
+    assert.deepEqual(await checkUnpaidHistory(input), {});
+    assert.deepEqual(seen, []);
+  }
+});
+
+test('a different account number or a lower head requires another final observation', async () => {
+  for (const change of [{ accountNumber: async () => 6 }, { head: async () => 215 }]) {
+    const { input, saved } = history();
+    Object.assign(input.reads, change);
+    assert.deepEqual(await checkUnpaidHistory(input), {});
+    assert.equal(saved[0].through, 5);
+  }
+});

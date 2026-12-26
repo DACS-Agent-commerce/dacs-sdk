@@ -347,8 +347,8 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network)
   };
 }
 
-// Every pass made through this wallet carries the request's own signing check and network guard as its last synchronous checks, on a copy of
-// the caller's options. A list that is not an array is passed on unchanged, and the client refuses it.
+// Append the network guard and the request's signing check to each array of synchronous checks.
+// The client refuses other values unchanged.
 const passWithRequestCheck = (effectPass, check, network) => options => {
   const copy = { ...options };
   if (Array.isArray(copy.synchronousChecks)) copy.synchronousChecks = [...copy.synchronousChecks, () => { network.assertWrite(); return true; }, check];

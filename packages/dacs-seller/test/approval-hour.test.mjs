@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { channelWorld, jobOperation, unpaidPurchase } from './helpers/approval-channel-world.mjs';
-import { requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { address, requestFor, seller, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 import { createApprovalHold, takeApprovalHold } from '../src/devnet-demo/approval-hold.mjs';
 
 const hour = 3_600_000;
@@ -85,4 +85,41 @@ test('a clock that throws ends a manual approval through subsequent valid readin
   assert.equal(hold.revision(), null);
   await hold.release();
   assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
+});
+
+test('an unpolled manual decision expires on release and leaves its history available', async t => {
+  const world = await channelWorld(t), { hold, start } = await obtain(world, 'manual');
+  const scope = { seller, address, sourceBinding };
+  const approvals = () => world.manual.approvedCreateRequests(scope);
+  const [first] = await approvals();
+  assert.ok(first);
+  world.clock.wallMs = start + hour;
+  await hold.release();
+  assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
+  assert.deepEqual(await approvals(), []);
+  await world.reopen();
+  assert.deepEqual(await approvals(), []);
+  const history = await world.manual.approvedCreateRequests({ ...scope, writesTo: first.request.content.logicalAddress });
+  assert.equal(history.some(entry => entry.approved), true);
+  await obtain(world, 'manual');
+  assert.equal((await approvals()).length, 1);
+});
+
+test('the policy records expiry when the first check at the hour is release', async t => {
+  const world = await channelWorld(t, { resolvePurchase: () => ({ ...unpaidPurchase(), prePaymentOpen: true }) });
+  const approve = world.composed(), request = requestForCommitment();
+  assert.equal(await jobOperation(world.channel.endSignal).run(() => approve(request)), true);
+  world.clock.wallMs += hour;
+  await approve.settle(request, 'released');
+  assert.equal(world.ledgerLines().at(-1).reason, 'approval-expired');
+});
+
+test('a sign line stays open on an unrecognised release reason', async t => {
+  const world = await channelWorld(t, { resolvePurchase: () => ({ ...unpaidPurchase(), prePaymentOpen: true }) });
+  const approve = world.composed(), request = requestForCommitment();
+  assert.equal(await jobOperation(world.channel.endSignal).run(() => approve(request)), true);
+  const before = world.ledgerLines();
+  await assert.rejects(approve.releaseUnsent(request, 'unknown'), TypeError);
+  assert.deepEqual(world.ledgerLines(), before);
+  assert.equal(world.ledger().rows.some(row => row.signAuthorized && row.outcome === null), true);
 });
