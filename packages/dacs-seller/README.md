@@ -850,6 +850,18 @@ process-local proof. Missing reasons become empty text; errors and
 message-bearing objects use their name and message; function and symbol
 reasons become text. Other reason values must pass the JSON reply limits.
 
+### Checking a storage write
+
+For a fresh read of a record the seller asks for the CREATE's status before and
+after it reads the block that includes it. When the node reports
+`resultCommittedInBlock`, it must name the following block, and the node must
+have checked through that height. A pending result, a block mismatch or an
+unreadable status leaves the read undecided; a later read checks again.
+
+A node that omits the field is accepted by the default policy when it reports
+inclusion in the expected block. A selected network profile can require the
+recorded result.
+
 ### Seller receipt
 
 Every ordinary `committed` answer of `/dacs/v1/commitments` carries
@@ -2352,9 +2364,10 @@ sent again at most once, and a record that can never land is replaced (below).
 If another transaction of the wallet used the write's account number, the write can never land and is not
 sent again. The seller looks for that transaction in the wallet's last 500 transactions and proves from
 the chain that it is in a block, that the wallet signed it and that it used this number, and the node must
-clearly not know the lost write. A transaction that the seller's own journal does not hold must be signed in the
-form of its own block, whatever form the lost write has: over the transaction hash alone below the activation
-height of the node's `signatureDomain` fork, and with the node's chain id from that height on. From that
+clearly not know the lost write. If the seller's own journal does not hold that transaction, it and the lost write
+must both be signed in the one form of that transaction's block: over the transaction hash alone below the activation
+height of the node's `signatureDomain` fork, and with the node's chain id from that height on. Two different forms
+prove nothing, and the wallet stays held until this SDK knows the network's chain id from its own records. From that
 height through 50 blocks above it, a signature over the hash alone cannot be decided from here, so the wallet
 stays held. One that its journal holds under another network or chain identity proves nothing, whatever form
 it is signed in. The seller saves this first; then the wallet is free. The record is signed again once,
@@ -2405,7 +2418,7 @@ the last try ended:
 | `stopped_before_send` | the write stopped after the wallet recorded it as started and before the transport recorded a send; its bytes are not sent again automatically | the wallet stays held by this unsent write |
 | `number_used_other_not_found` | the account number is used, but the wallet's last 500 history rows do not clearly show by what | wait if the node's index may be late; if the search ended at the 500-row limit, waiting does not help — look the write up by its hash, and if an explorer shows no transaction of yours with this number, someone else may have the key |
 | `write_seen_in_history` | the account number is used by the write itself | wait; it landed |
-| `number_used_proof_refused` | another transaction with this number was found, but its proof is not complete | wait; if it stays, report both hashes |
+| `number_used_proof_refused` | another transaction with this number was found, but its proof is not complete | wait; if it stays, report both hashes. If the two are signed in different forms, waiting does not help and no command of this version frees the wallet; that needs a version that knows the network's chain id |
 | `number_used_read_failed` | the node gave no usable answer for the account number, the history or the proof | wait, then run the command again |
 | `release_not_allowed` | the number is used, but the stored write does not say when it was sent, or is of a kind that is never released | look the write up by its hash |
 

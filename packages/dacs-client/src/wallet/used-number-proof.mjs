@@ -1,7 +1,7 @@
 // Proves from a node's answer which transaction of a wallet used an account number. The answer itself proves nothing: its content
 // is not tied to the hash, and its signature is not checked. Neither is trusted here before both are verified.
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
-import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
+import { signatureDomainFromNetworkInfo, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 
 // The members of a payment-evidence CREATE in the order the wallet signs them; its reference block comes last and is in the answer's `attrs`.
@@ -22,10 +22,6 @@ async function namedDomain(readNetworkInfo) {
   try { return signatureDomainFromNetworkInfo(info); } catch { return null; }
 }
 
-// Whether the held write is authentic in the one form it was signed in: over its hash alone, or for the chain id the node names.
-const heldAuthentic = (held, address, domain) => [BARE_HASH_DOMAIN, domain].some((form) =>
-  verifyTransactionSignature({ address, hash: held.hash, signature: held.signature?.data, domain: form }));
-
 // The wallet's own ed25519 signature in the answer. A transaction signed by another key carries it beside that key's signature.
 function walletSignature({ signature, ed25519_signature: beside }, content, address) {
   if (content.from === address) return signature?.type === 'ed25519' ? signature.data : undefined;
@@ -37,9 +33,9 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * `transaction` does not prove it. The content is rebuilt from the answer and has exactly that hash. It counts when
  * - the wallet's journal keeps it: `rows` are the rows the journal has for `hash` (absent ones are left out), each under the
  *   network and chain identity of `pins`, which are the held write's; or
- * - the wallet signed it in the form of its own block `blockNumber`, and the held write is authentic in the form it was signed in. Below
- *   the activation height of the node's signature domain, and while that domain is not active, the form is the hash alone; from
- *   the activation height on it is the domain form with the node's chain id. A signature over the hash alone in a block of the
+ * - the wallet signed both transactions in the form required by the block that includes `hash`. Before activation or while the
+ *   signature domain is inactive, both signatures cover the bare hash. From the activation height on, both cover the hash
+ *   with the same chain id. A signature over the hash alone in a block of the
  *   activation window (`inSignatureDomainPoolGrace`) cannot be decided from here and proves nothing.
  * A kept row whose bytes do not have the hash, or that names another network or chain identity or none, proves nothing and
  * refuses the answer, however the transaction is signed. A transaction whose `from` is another
@@ -59,5 +55,6 @@ export async function provenUsedNumberContent({ transaction, hash, blockNumber, 
   const signature = walletSignature(transaction, content, address);
   if (signature === undefined || !Number.isSafeInteger(blockNumber) || blockNumber < 0) return null;
   const domain = await namedDomain(readNetworkInfo);
-  return heldAuthentic(held, address, domain) && verifyTransactionSignature({ address, hash, signature, domain, blockNumber }) ? content : null;
+  const verifies = (txHash, data) => verifyTransactionSignature({ address, hash: txHash, signature: data, domain, blockNumber });
+  return verifies(held.hash, held.signature?.data) && verifies(hash, signature) ? content : null;
 }
