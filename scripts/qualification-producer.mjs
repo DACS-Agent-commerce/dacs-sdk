@@ -329,13 +329,12 @@ async function readPrevious(fs, directory, id) {
 
 async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purchase) {
   const runs = join(evidenceDirectory, "runs"), stamp = runStamp(runId);
-  if (!stamp || !await directoryExists(fs, runs)) return;
   for (const name of PAID_WRITES) {
     if (!record.evidence.some(item => item.name === name)) throw historyMismatch(runId, "missing " + name);
   }
+  if (!stamp || !await directoryExists(fs, runs)) return;
   const names = await fs.readdir(runs, MAX_RUNS);
   if (names.length > MAX_RUNS) throw mismatch("jobId");
-  let reported = false;
   for (const name of names.sort()) {
     const earlier = runStamp(name);
     if (!earlier || earlier >= stamp) continue;
@@ -344,14 +343,10 @@ async function earlierApprovals(fs, evidenceDirectory, root, runId, record, purc
     const complete = writes === PAID_WRITES.length;
     const logged = await readDecisions(fs, root, purchase, { id: name, earlier, complete });
     if (purchase.jobId !== undefined && purchase.jobId !== record.jobId) throw historyMismatch(name, "agreement-create jobId");
-    if (!logged) {
-      if (!purchase.payment && !writes) continue;
-      if (!purchase.payment || purchase.payment.earlier >= earlier) throw historyMismatch(name, "missing earlier payment decision");
-      // A fee readback or the passing run can supply the first pair of paid writes.
-      const unresolved = !reported && !writes && kind === RUN && previous.cause === "two_process_client_failed: 1";
-      if (!unresolved && !complete) throw historyMismatch(name, "missing decisions and incomplete paid writes");
-    }
-    if (writes) reported = true;
+    // A fee readback or the passing run can supply the first pair of paid writes.
+    if (!writes) continue;
+    if (!complete) throw historyMismatch(name, "incomplete paid writes");
+    if (!logged && (!purchase.payment || purchase.payment.earlier >= earlier)) throw historyMismatch(name, "missing earlier payment decision");
   }
 }
 

@@ -29,6 +29,8 @@ function decision(jobId, seq = 1) {
 
 async function setup(pins = reviewed) {
   const model = createEvidenceFsModel(), set = await frozenSet({ model }), record = set.records[kind];
+  record.evidence = paid;
+  set.writeResult(record);
   await model.fs.unlink(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"));
   const checkout = { ...policy };
   delete checkout.seller;
@@ -284,14 +286,34 @@ test("a fee readback of an unresolved payment must match the payment digest", as
   await refuse("paid-write-payment");
 });
 
-test("a run without decisions cannot omit the paid writes after a reported payment", async () => {
-  const { refuse } = await history("pay", "unresolved again", "pass");
-  await refuse("jobId");
+test("a retry can report no writes after a reported payment", async () => {
+  const { produce } = await history("pay", "unresolved again", "pass");
+  assert.equal((await produce()).outcome, "created");
 });
 
-test("an install alone cannot account for an earlier payment approval", async () => {
-  const { refuse } = await history("unresolved payment", "stop before requests", "pass");
-  await refuse("jobId");
+test("a retry can stop after installation while payment is unresolved", async () => {
+  const { produce } = await history("unresolved payment", "stop before requests", "pass");
+  assert.equal((await produce()).outcome, "created");
+});
+
+test("a client timeout without writes can follow a fee readback", async () => {
+  const { stage, produce } = await history("unresolved payment", "fee readback", "wait again", "pass");
+  stage(2, "waiting", previous => { previous.cause = "two_process_timeout"; });
+  assert.equal((await produce()).outcome, "created");
+});
+
+test("a signature cannot complete a partial paid readback", async () => {
+  const { log, stage, refuse } = await history("pay", "wait again", "pass");
+  log(1, "sign");
+  stage(1, "waiting", previous => { previous.evidence.push(paid[0]); });
+  await refuse(runId(1) + ".*incomplete paid writes");
+});
+
+test("a passing run needs both paid writes even without a runs directory", async () => {
+  const { set, record, log, refuse } = await retrySet(0);
+  log(0, "create", "payment");
+  set.writeResult({ ...record, id: kind + ":" + runId(0), evidence: [paid[0]] });
+  await refuse(runId(0) + ".*paid-write-payment");
 });
 
 test("a readback after payment approval must report both writes together", async () => {
@@ -463,9 +485,9 @@ test("each repeated payment approval needs a distinct report even after an equal
   await refuse(runId(1) + ".*payment");
 });
 
-test("a seller timeout cannot account for an earlier unreported payment approval", async () => {
-  const { refuse } = await history("unresolved payment", "seller timeout", "pass");
-  await refuse(runId(1) + ".*missing decisions");
+test("a seller timeout can precede the first paid readback", async () => {
+  const { produce } = await history("unresolved payment", "seller timeout", "pass");
+  assert.equal((await produce()).outcome, "created");
 });
 
 test("a paid run without decisions identifies its run and the missing payment approval", async () => {
@@ -628,7 +650,7 @@ test("the producer reads both frozen blobs through Git at the recorded revision"
     set.writeResult(record);
   }
   await assert.rejects(produceQualificationManifest(set), { code: "result_binding_mismatch", message: /driverSha256/ });
-  set.writeResult({ ...set.records[kind], driverSha256: sha256Hex("frozen driver") });
+  set.writeResult({ ...set.records[kind], driverSha256: sha256Hex("frozen driver"), evidence: paid });
   set.writeFile(join(set.evidenceDirectory, "approvals/run-1/decision-1.json"), bytes(decision("job-1")));
   await assert.rejects(produceQualificationManifest(set), { code: "test_run_unobserved" });
 });
