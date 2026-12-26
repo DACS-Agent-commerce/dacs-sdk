@@ -308,8 +308,8 @@ test('Reviews require a current offer and the evidence for that step', () => {
     assert.equal(show(row).review, null);
   }
   for (const change of [
-    row => { row.amounts.maximumDebitOs = '106'; }, row => { row.amounts.feeCapOs = null; },
-    row => { row.amounts.asset = 'other'; }, row => { row.amounts.principalOs = '0100'; },
+    row => { row.amounts.maximumDebitOs = '106'; }, row => { row.amounts.asset = 'other'; },
+    row => { row.amounts.feeCapOs = null; }, row => { row.amounts.principalOs = '0100'; },
     row => { row.job.commitmentSigner = null; }, row => { row.job.status = 'approved'; },
     row => { row.eligible.hash = ''; }, row => { row.eligible.expiresAt = now; },
     row => { row.directions.sellerAboutBuyer.verified.receipt = null; },
@@ -374,6 +374,8 @@ test('A different binding or malformed record cannot authorize Pay', () => {
     const dir = row.directions.buyerAboutSeller;
     change(dir);
     assert.equal(show(row).buyerAboutSeller.state, 'unavailable');
+    assert.equal(show(row).buyerAboutSeller.evaluator, buyer);
+    assert.equal(show(row).buyerAboutSeller.subject, seller);
     assert.equal(show(row).review, null);
     if (dir.expected.evaluator === seller || dir.verified.for.evaluator === seller) {
       dir.verified.state = 'absent';
@@ -508,6 +510,7 @@ function facts(status, patch = {}, protocol = {}) {
 function fromFacts(status, money, expired = false) {
   const row = input();
   row.job.status = status;
+  row.job.delivery = 'unknown';
   return show({ ...row, ...money, expired });
 }
 
