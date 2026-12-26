@@ -250,11 +250,22 @@ export async function readPackagedListingEvidence({ signal } = {}) {
     readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() }, signal });
 }
 
-// The signed transaction a signed history record holds, with the exact bytes it was decoded from, or null.
-function signedTransactionOf(record) {
-  if (typeof record?.bytes !== 'string') return null;
+function signedBytesOf(record) {
+  if (typeof record.bytes !== 'string') return null;
   const bytes = Buffer.from(record.bytes, 'base64');
-  if (bytes.toString('base64') !== record.bytes || sha256Hex(bytes) !== record.artifactHash) return null;
+  return bytes.toString('base64') === record.bytes && sha256Hex(bytes) === record.artifactHash ? bytes : null;
+}
+
+// Each general wallet message has its own lane and stores the Ed25519 signature as hex text.
+function isWalletMessage(record, bytes) {
+  return record.kind === 'signature' && record.paidWrite === false && record.passId === 'p1'
+    && record.pinVersion === networkIdentityRecord().pinVersion && record.operationId === record.lane
+    && /^wallet-message:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(record.lane)
+    && hasExactKeys(record, ['operationId', 'lane', 'kind', 'paidWrite', 'pinVersion', 'artifactHash', 'bytes', 'passId', 'state'])
+    && /^(?:0x)?[0-9a-f]{128}$/.test(bytes.toString('utf8'));
+}
+
+function signedTransactionOf(bytes) {
   try {
     const parsed = JSON.parse(bytes.toString('utf8'));
     return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
@@ -311,7 +322,9 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
   const released = ({ hash }) => isReleasedRow(kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`));
   for (const [key, record] of rows) {
     if (!key.startsWith('eb/') || record?.state !== 'signed') continue;
-    const tx = signedTransactionOf(record);
+    const bytes = signedBytesOf(record);
+    if (bytes && isWalletMessage(record, bytes)) continue;
+    const tx = bytes && signedTransactionOf(bytes);
     if (tx === null) throw historyUnavailable(new TypeError('a signed history record cannot be decoded'));
     if (!isListingCreateOf(tx, address, logicalAddress)) continue;
     if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);

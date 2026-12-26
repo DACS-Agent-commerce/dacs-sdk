@@ -273,6 +273,44 @@ test('the retained local pin view counts distinct stage-5 pins by canonical byte
   }
 });
 
+test('Listing publication continues after a wallet message signature and a restart', async (t) => {
+  const first = await walletSessionWorld(t), { session: initial } = await first.finalize();
+  const wallet = initial.walletFactory({ anchorJournal: initial.artifactJournal });
+  const pass = { lane: 'seller-wallet', operationClass: 'job-create', currentAuthorization: () => true };
+  const answer = await first.port.runCreate({ ...pass, operationId: 'demo/artifact/TEST-message' },
+    () => wallet.request({ method: 'sign', params: ['TEST general message'] }));
+  assert.equal(answer.success, true);
+  const { world, session } = await restart(t, first);
+  const { transport, address } = session;
+  assert.ok((await transport.journal.entries()).some(([, row]) => row?.kind === 'signature' && row.state === 'signed'));
+  const request = listingCreateRequest({ transport, address, signer: world.signer, nonce: world.node.nonce + 1 });
+  const read = () => composition.readListingCreateHistory({ transport, address, logicalAddress: request.params[0].logicalAddress });
+  assert.deepEqual(await read(), { signed: null, records: [], submission: null });
+  const publisher = session.walletFactory({ anchorJournal: session.artifactJournal });
+  await world.port.runCreate({ ...pass, operationId: CREATE_OP }, () => publisher.request(request));
+  assert.equal((await read()).signed.operationId, CREATE_OP);
+  assert.equal(world.node.broadcasts.length, 1);
+});
+
+test('Listing history excludes only the exact wallet message signature record', async () => {
+  const operationId = 'wallet-message:38ebf47c-8e04-4ac7-8c39-a3faa01dbff9';
+  const encoded = (text) => ({ artifactHash: sha(text), bytes: Buffer.from(text).toString('base64') });
+  const signature = { lane: operationId, operationId, kind: 'signature', paidWrite: false, pinVersion: TP1_PROFILE.pinVersion,
+    passId: 'p1', state: 'signed', ...encoded('ab'.repeat(64)) };
+  const read = async (change) => {
+    const rows = [];
+    const journal = { entries: async () => rows, withOwnedOrAcquiredLane: (lane, work) => work(), appendUnderLock: (lane, key, row) => rows.push([key, row]) };
+    await createClientEffectHistory({ journal }).append({ ...signature, ...change });
+    return composition.readListingCreateHistory({ transport: { journal }, address: seller.address, logicalAddress: listingAddress(seller.claim, 'TEST-new', 1) });
+  };
+  assert.deepEqual(await read({}), { signed: null, records: [], submission: null });
+  for (const change of [
+    { operationId: 'another' }, { lane: 'other', operationId: 'other' }, { kind: 'native' }, { paidWrite: true },
+    { pinVersion: null }, { passId: 'p2' }, { debitOs: '1' }, { artifactHash: '0'.repeat(64) },
+    { bytes: signature.bytes + '!' }, encoded('ab'.repeat(63)), encoded('z'.repeat(128)),
+  ]) await assert.rejects(read(change), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
+});
+
 test('the Listing CREATE history read returns the one signed Listing CREATE of this writer and logical address with every record of its artifact in commit order and the matching lane/intent answer class, an empty history when there is none, and refuses listing_publication_unresolved{history-unavailable} for an unreadable journal, a malformed or conflicting answer pair, two Listing CREATEs or two operations; the two opened journals are byte-identical before and after and seller-wallet.sqlite remains absent', async (t) => {
   const { world, session, logicalAddress } = await retainedCreate(t, 'broadcast');
   const read = (transport = session.transport, at = logicalAddress) => composition.readListingCreateHistory({ transport, address: session.address, logicalAddress: at });
