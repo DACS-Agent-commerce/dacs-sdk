@@ -607,18 +607,19 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   const delegated = delegatedCommands === null ? null
     : createDelegatedCommands({ delegatedCommands, wire, agent, auth, runBaseRoute, assertAnswerable, write, refuseUnsigned, routes: delegatedCommandRoutes(commitOnSignature) });
   return Object.assign(async (req, res) => {
-    let place = null;
+    let place = null, awaitingLookup = false;
     const rateRefusal = () => send(res, 429, { error: 'seller_rate_limited' }, null, { close: true });
     const refuseEarly = (status, error) => {
+      awaitingLookup = false;
       place ??= places.take(null);
       return place === null ? rateRefusal() : send(res, status, { error }, null, { close: true });
     };
     try {
       if (listener?.mode !== 'tls' && (!loopbackSocket(req.socket.remoteAddress) || !loopbackSocket(req.socket.localAddress))) return await send(res, 403, { error: 'loopback_only' }, null, { close: true });
       const commandRoute = delegated !== null && req.url === DELEGATED_COMMANDS_PATH;
-      const lookup = jobOf !== null && req.method === 'POST' && (commandRoute
+      awaitingLookup = jobOf !== null && req.method === 'POST' && (commandRoute
         || req.url === DACS_SELLER_SESSION_PATHS.bootstrap || req.url === DACS_SELLER_SESSION_PATHS.identity);
-      if (!lookup) {
+      if (!awaitingLookup) {
         place = places.take(null);
         if (place === null) return await rateRefusal();
       }
@@ -644,7 +645,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (req.headers['content-encoding'] && req.headers['content-encoding'] !== 'identity') return await refuseEarly(415, 'encoded_body_unsupported');
       if (req.headers['content-length'] && Number(req.headers['content-length']) > MAX_BODY) return await refuseEarly(413, 'body_too_large');
       const rawBody = await places.read(req, { timeoutMs: bodyTimeoutMs, maxBytes: MAX_BODY });
-      if (lookup) {
+      if (awaitingLookup) {
+        awaitingLookup = false;
         place = places.take(rawBody, req.url);
         if (place === null) return await rateRefusal();
       }
@@ -656,6 +658,10 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (commandRoute) return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly });
       return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
     } catch (error) {
+      if (awaitingLookup) {
+        place = places.take(null);
+        if (place === null) return await rateRefusal();
+      }
       // A request refused before its route ran was never opened: its refusal goes out unsigned.
       try { await refuseUnsigned(res, error, { close: error?.status === 408 || error?.status === 413 }); } catch (failure) { writeUncertain(res, failure); }
     } finally {
