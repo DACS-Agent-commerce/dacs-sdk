@@ -15,14 +15,17 @@
 import { createHash } from 'node:crypto';
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, includedInBlock,
-  proveNeverExecuted, rpcEnvelope, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
+import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, includedInBlock,
+  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { normalizeDemosAddress } from '../dacs/demos-claims.mjs';
 import { signatureDomainFromNetworkInfo } from '../dacs/signature-domain.mjs';
 import { verifyTransactionSignature } from '../dacs/transaction-signature.mjs';
 import { fetchBoundedJson } from '../util/http.mjs';
+import { checkUnpaidHistory } from './unpaid-history.mjs';
+import { commitmentKey } from './commitment-window.mjs';
 import { signedContentDebitOs } from './operator-approval.mjs';
 import { signLineOfThisProcess } from './wallet-asks.mjs';
 
@@ -133,26 +136,32 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
     if (unknown !== undefined) throw unproven(`the node reports an unknown reference block window fork (${unknown})`);
     if (named.length > 0) {
       if (typeof forks[WINDOW_FORK]?.activated !== 'boolean') throw unproven(`the node does not report a valid ${WINDOW_FORK} fork`);
-      return;
+      return `${WINDOW_FORK}:${forks[WINDOW_FORK].activated}`;
     }
     const qualified = await readQualifiedBuild({ signal });
     if (qualified?.commit !== QUALIFIED_LEGACY_ROOM1_COMMIT || qualified.connectionGeneration !== connectionId) throw unproven('the qualified build evidence does not match a known reference block window on this connection');
+    return qualified.commit;
   };
   // The public reader names its network by its own label; the chain is the one of `pins`.
   const transactionAt = (nonce) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
     .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal });
-  // What proveNeverExecuted reads. It has no hash to look up here, so no history and no failed record is asked for.
+  // A known commitment hash in any state keeps its reservation, including a failed execution.
   const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild: () => readQualifiedBuild({ signal }) };
-  return { node, accountNumber, head, connection, onBoundChain, onKnownBuild, transactionAt, fate };
+  const program = (address) => fetchBoundedJson(`${origin}/storage-program/${encodeURIComponent(address)}`, { ...READ_LIMITS, expectedOrigin: origin, fetchImpl });
+  return { node, program, accountNumber, head, connection, onBoundChain, onKnownBuild, transactionAt, fate };
 }
 
 const heldUntil = (head, end) => ({ reason: 'wallet-asked', until: end, says: `${ASKED_ONCE} It ends once the chain proves that nothing signed for it can run: this number is still unused and every block up to ${end} or later is confirmed and read. The chain is at block ${head}, so at least ${end - head} more blocks must pass. ${CHECKED_AGAIN}` });
 
 // Reads the block `head` as the line's closing block, which the ledger saves before anything is counted from it.
-async function closingBlockAt(reads, head) {
+async function closingBlockAt(reads, head, { parent, deadline } = {}) {
   const block = await reads.node('getBlockByNumber', { blockNumber: head });
   if (block?.number !== head || block.status !== 'confirmed' || !BLOCK_HASH.test(block.hash)) throw unproven(`block ${head} cannot be read as confirmed`);
-  return { number: head, hash: block.hash };
+  if (parent && Object.hasOwn(block.content ?? {}, 'previousHash') && block.content.previousHash !== parent.hash) throw unproven('the successor does not follow the closing block');
+  if (deadline === undefined) return { number: head, hash: block.hash };
+  const stamp = block.content?.timestamp, time = stamp < 100_000_000_000 ? stamp * 1000 : stamp;
+  if (!Array.isArray(block.content?.ordered_transactions) || !Number.isSafeInteger(stamp) || time < deadline) throw unproven('the deadline is not final');
+  return { number: head, hash: block.hash, time };
 }
 
 // `signedBlocks` are the reference blocks of the signatures other operations saved at the line's number. The number is free only when
@@ -175,16 +184,19 @@ async function endUnused({ line, signedBlocks, beside, reads, connection, pins, 
 }
 
 // The proven content and block of the transaction that used the line's number; throws when any part of it is not shown.
-async function numberUsedBy({ reads, pins, address, nonce }) {
-  const found = await reads.transactionAt(nonce);
+async function numberUsedBy({ reads, pins, address, nonce, knownHash }) {
+  const found = knownHash ? { status: 'found', hash: knownHash } : await reads.transactionAt(nonce);
   if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) throw unproven('the wallet\'s history does not show which transaction used the number');
   const { hash } = found, status = await reads.node('getTransactionStatus', { hash }), body = await reads.node('getTxByHash', { hash });
   const content = signedContentOf(hash, body, pins);
+  if (knownHash && nonce === undefined) nonce = content?.nonce;
+  if (knownHash && decodeDemosCommittedInclusion(status)?.state !== 'committed') throw unproven('the result is not final');
   if (content === undefined || !usedAccountNumber({ hash, status, body, address, nonce, pins }) || content.nonce !== nonce) throw unproven('the transaction that used the number cannot be rebuilt to its hash');
   const { blockNumber } = status, domain = signatureDomainFromNetworkInfo(await reads.node('getNetworkInfo', {}));
   if (body.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address, hash, signature: body.signature.data, domain, blockNumber })) throw unproven('the transaction that used the number is not shown to be signed by this wallet');
-  if (!includedInBlock(await reads.node('getBlockByNumber', { blockNumber }), hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
-  return { hash, content, blockNumber };
+  const block = await reads.node('getBlockByNumber', { blockNumber });
+  if (!includedInBlock(block, hash, blockNumber)) throw unproven('the transaction that used the number is not shown in its block');
+  return { hash, content, blockNumber, blockHash: block.hash };
 }
 
 async function endUsed({ line, reads, pins, address }) {
@@ -221,6 +233,7 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
 }
 
 /**
+ * `artifactJournal` holds the commitment intents of this session.
  * Returns `prove(line, ledgerPath, ledgerRows)` for the wallet `address` of a finalized session: `journal` and `pins` are its transport's durable
  * journal and chain, `stateLock` the seller state lock its data directory is run under, and `chain` the reads of its connection,
  * `{ source: { fetchImpl, currentLocal, observeIdentity }, readQualifiedBuild({ signal }) }`; without `chain` a line whose key was asked
@@ -234,7 +247,9 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
  *   number;
  * - `history-unreadable`: the history could not be read whole, or holds a record that cannot be judged.
  * It resolves an object `{ reason, says }` instead of that reason alone where it has a text for the operator, `says`. For a line whose key
- * was asked and whose own signature was at most given to a node to confirm, `{ outcome, reason, says, numberUsed }` ends the line: 'released' as
+ * was asked and whose signature was at most given to a node to confirm, this proof applies until its artifact journal records a
+ * commitment close. A closed commitment uses its retained hash under the wallet lock. For the other lines the proof returns
+ * `{ outcome, reason, says, numberUsed }` when the line ends, 'released' as
  * `never-executed`, or 'spent' when the transaction that used its number is exactly the approved write. `{ reason, says, until,
  * closingBlock }` keeps it open, with the block `until` which the chain must be read and the closing block the ledger must save, if there
  * is one; `reason` is `wallet-asked` (blocks must still pass, the line names no reference block, or something else is open at its number:
@@ -242,7 +257,7 @@ async function askedLineEnd({ line, signedBlocks, beside, chain, pins, address }
  * proof is missing) or `number-used` (the transaction that used the number is not proven).
  * It reads only, ends nothing by a clock and never rejects.
  */
-export function createNeverSignedProof({ journal, pins, address, stateLock, chain = null }) {
+export function createNeverSignedProof({ journal, artifactJournal, pins, address, stateLock, chain = null }) {
   const lane = nativeWalletLaneKey(pins, address);
   const lockCovers = (ledgerPath) => {
     try { return stateLock.held() === true && dirname(realpathSync(ledgerPath)) === dirname(stateLock.path); } catch { return false; }
@@ -252,19 +267,177 @@ export function createNeverSignedProof({ journal, pins, address, stateLock, chai
     if (!lockCovers(ledgerPath)) return 'seller-lock-not-held';
     if (line.operationId === null || line.request.content.wallet !== address) return 'operation-unnamed';
     if (line.walletAsked && chain === null) return 'wallet-asked';
-    let own, signedBlocks, beside = null;
+    let own, signedBlocks, commitment, beside = null;
     try {
       // One read of the journal, so the operation and the numbers are judged on the same rows.
       const rows = await journal.entries(), { nonce } = line.request.content;
       if (line.walletAsked) beside = openBeside({ line, rows: ledgerRows, evidenceSigned: signedByEvidenceSigner(rows, { address, nonce }), address });
       const records = await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId });
       own = records.length > 0 && !(line.walletAsked && onlyConfirmed(records, line));
+      if (!own && records.length && line.request.content.artifactKind === 'FinalityCommitmentRecord') {
+        commitment = commitmentKey(signedContent(records.find((record) => record.state === 'signed')));
+        own = Boolean((await artifactJournal.get(commitment))?.commitmentClose);
+      }
       signedBlocks = signedAtNumber(rows, { lane, address, nonce });
     } catch { return 'history-unreadable'; }
     // A signature that was sent is the readback's to decide, by its own bytes. Another operation's signature at the number may still run, so
     // it holds a line that was never asked, which nothing else proves; the proof of an asked line covers every transaction at the number.
     if (own || (!line.walletAsked && signedBlocks.length > 0)) return { reason: line.walletAsked ? 'wallet-asked' : 'signature-recorded', says: own ? OWN_SAVED : OTHER_SAVED };
     const end = line.walletAsked ? await askedLineEnd({ line, signedBlocks, beside, chain, pins, address }) : null;
+    if (commitment && end?.outcome) {
+      try { if ((await artifactJournal.get(commitment))?.commitmentClose) return 'wallet-asked'; }
+      catch { return 'history-unreadable'; }
+    }
     return lockCovers(ledgerPath) ? end : 'seller-lock-not-held';
   };
+}
+
+// A known, authenticated CREATE closed to every sender. The caller has persisted
+// the mark before entering here and saves the closing block before the proof.
+// This proof trusts the single node configured by the operator.
+export async function closedCommitmentProof({ chain, pins, address, tx, closingBlock, sent, save, unpaid }, stop) {
+  const timeout = AbortSignal.timeout(PROOF_DEADLINE_MS);
+  const signal = stop ? AbortSignal.any([timeout, stop]) : timeout;
+  signal.throwIfAborted();
+  const reads = chainReads(chain, { pins, address, signal });
+  const { hash, content } = tx, { nonce, reference_block: reference } = content;
+  const create = content.data[1];
+  let head;
+  // The head sampled after the mark may already have existed when the send ended.
+  // For a possible broadcast, start the execution window at its confirmed successor.
+  const distance = PROOF_BLOCKS + (sent ? 1 : 0);
+  let needed = closingBlock ? closingBlock.number + distance : undefined;
+  const wait = (reason) => ({ reason, head, needed });
+  if (!Number.isSafeInteger(reference) || reference < 0) return wait('missing reference block');
+  try {
+    const connection = await reads.connection();
+    const bound = async () => {
+      await reads.onBoundChain();
+      if (await reads.connection() !== connection) throw unproven('the connection changed during the proof');
+      signal.throwIfAborted();
+    };
+    await bound();
+    head = await reads.head();
+    if (unpaid) {
+      const result = await unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal });
+      signal.throwIfAborted();
+      return result;
+    }
+    if (!closingBlock) {
+      if (head < reference) return wait('head below reference block');
+      closingBlock = await closingBlockAt(reads, head);
+      await bound();
+      await save(closingBlock);
+    }
+    if (!Number.isSafeInteger(closingBlock.number) || closingBlock.number < reference) return wait('invalid closing block');
+    needed = closingBlock.number + distance;
+    const number = await reads.accountNumber();
+    if (number >= nonce) {
+      const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
+      return wait(status?.result === 200 && status.response?.state === 'included'
+        ? 'commitment listed, awaiting readback' : 'number used, awaiting readback');
+    }
+    if (number !== nonce - 1) return wait('account number behind');
+    await reads.onKnownBuild(connection);
+    if (head < needed) return wait('waiting for confirmed blocks');
+    let start = closingBlock;
+    if (sent) {
+      const block = await reads.node('getBlockByNumber', { blockNumber: closingBlock.number });
+      const entries = block?.content?.ordered_transactions;
+      if (block?.number !== closingBlock.number || block.status !== 'confirmed' || block.hash !== closingBlock.hash
+        || !Array.isArray(entries) || entries.includes(hash)) return wait('commitment not proven absent, awaiting readback');
+      start = await closingBlockAt(reads, closingBlock.number + 1, { parent: closingBlock });
+    }
+    const proof = await proveNeverExecuted({ hash, nonce, create, closingBlock: start, address, pins, signal, reads: reads.fate });
+    if (proof.numberUsedBy !== null || proof.sameLogicalAddress) return wait('number used, awaiting readback');
+
+    // A native miss alone says nothing about another CREATE of the same name.
+    const readProgram = reads.program;
+    try {
+      await readProgram(create.storageAddress);
+      return wait('commitment address occupied, awaiting readback');
+    } catch (error) {
+      if (error?.kind !== 'not-found' || error.status !== 404) throw error;
+    }
+    const lookup = await resolveOwnedStorageProgram({
+      logicalAddress: create.metadata.logicalAddress, programName: create.programName, expectedOwner: address,
+      knownAddresses: [], cancelSignal: signal, pageSize: 50, maxPages: 1, readProgram,
+      readListPage: async (offset, limit) => {
+        const rows = await reads.node('searchStoragePrograms', { query: create.programName, options: { exactMatch: true, limit, offset } });
+        return Array.isArray(rows) && rows.some((row) => row?.storageAddress === create.storageAddress) ? null : rows;
+      },
+    });
+    if (lookup.status !== 'absent' || !lookup.complete || lookup.others > 32) return wait('commitment name not proven empty, awaiting readback');
+    const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
+    const body = await reads.fate.call('getTxByHash', { hash }, signal);
+    if (!storageWriteAbsentThrough(status, body, needed)) return wait('commitment not proven absent, awaiting readback');
+    if (await reads.accountNumber() !== number || await reads.head() < head) return wait('chain observation changed');
+    await bound();
+    return { proven: true, head, needed };
+  } catch (error) {
+    if (unpaid && (timeout.aborted || error?.name === 'TimeoutError' || error?.cause?.name === 'TimeoutError')) return { timedOut: true };
+    if (error?.code !== FATE_UNPROVEN) return wait('chain read failed');
+    const detail = error.cause?.message ?? '';
+    if (/build|fork|window/.test(detail)) return wait('unknown or changed node version');
+    if (/write was not executed|block lists/.test(detail)) return wait('commitment not proven absent, awaiting readback');
+    return wait('chain proof incomplete');
+  }
+}
+
+// A final block supplies the time. The account may advance while the window
+// passes, so prove every intervening number through the last observation.
+async function unpaidWindow({ reads, pins, address, connection, bound, head, closingBlock, save, unpaid, signal }) {
+  const { deadline, tx, ref, commitment } = unpaid;
+  const build = await reads.onKnownBuild(connection);
+  const number = closingBlock?.number ?? head;
+  if (!Number.isSafeInteger(number) || number < tx.blockNumber || head < number) return {};
+  // A mark whose block changed or whose node has another build can never match again. A new one is taken at the head;
+  // its later account number covers everything the old one did, and the whole window starts again.
+  const block = closingBlock && await closingBlockAt(reads, number, { deadline: 0 });
+  const stale = block && (closingBlock.hash !== block.hash || closingBlock.time !== block.time || closingBlock.build !== build);
+  const mark = block && !stale ? block : await closingBlockAt(reads, head, { deadline });
+  const last = await reads.accountNumber();
+  if (closingBlock && last < closingBlock.account) return {};
+  if (!closingBlock || stale) {
+    if (await reads.accountNumber() !== last || await reads.head() < head) return {};
+    await bound();
+    await save({ ...mark, account: last, build });
+    return {};
+  }
+  if (!Number.isSafeInteger(last + 1) || head < number + PROOF_BLOCKS) return {};
+
+  // Use the same hashless proof as a sign line. Its next number must be unused.
+  const call = async (message, data, cancel) => {
+    const reply = await reads.fate.call(message, data, cancel);
+    if (message === 'getAddressNonce' && storageWriteAccountNonce(reply?.response) !== last) throw unproven('buyer number changed');
+    return reply;
+  };
+  await proveNeverExecuted({ hash: null, nonce: last + 1, create: {}, closingBlock, address, pins, signal, reads: { ...reads.fate, call } });
+  const finalized = async () => {
+    const status = decodeDemosCommittedInclusion(await reads.node('getTransactionStatus', { hash: tx.txHash }));
+    return status?.state === 'committed' && status.blockNumber === tx.blockNumber;
+  };
+  if (!await finalized()) return {};
+  const included = await reads.node('getBlockByNumber', { blockNumber: tx.blockNumber });
+  if (included?.hash !== commitment.anchorReceipt.blockRef.id || !includedInBlock(included, tx.txHash, tx.blockNumber)) return {};
+  const body = await reads.node('getTxByHash', { hash: tx.txHash });
+  if (body?.hash !== tx.txHash || body.status !== 'confirmed' || body.blockNumber !== tx.blockNumber
+    || !signedContentOf(tx.txHash, body, pins)) return {};
+
+  const agreement = await numberUsedBy({ reads, pins, address, knownHash: ref.txHash });
+  const first = agreement.content.nonce;
+  if (!Number.isSafeInteger(first) || first < 1 || first > closingBlock.account || agreement.blockNumber !== ref.blockNumber
+    || agreement.content.type !== 'storageProgram') return {};
+  const read = async nonce => {
+    const found = await reads.transactionAt(nonce);
+    if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) return null;
+    return numberUsedBy({ reads, pins, address, nonce, knownHash: found.hash });
+  };
+  const confirm = async () => {
+    if (await reads.onKnownBuild(connection) !== build) return false;
+    await bound();
+    return true;
+  };
+  return checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize: normalizeDemosAddress,
+    confirm, blockAt: number => closingBlockAt(reads, number), save, finalized, reads });
 }

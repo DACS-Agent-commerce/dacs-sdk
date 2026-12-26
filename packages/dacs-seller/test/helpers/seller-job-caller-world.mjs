@@ -2,6 +2,7 @@
 // The agent opens over the commitment fixture with the session's own seller key, and its native anchor is the port's artifact
 // anchor, so its FinalityCommitmentRecord CREATE runs through the anchor's publish, the real session and the port's approval.
 // The policy approval is the kit's real policy ledger in the world's directory, with an open, unpaid purchase for each job.
+import { bindCommitmentWindow } from '../../src/devnet-demo/commitment-window.mjs';
 import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { privateDataDirectory, sellerPublications, T0 } from './seller-node-wallet-world.mjs';
@@ -63,6 +64,7 @@ export async function jobCallerWorld(t, { manualOperator = null, limits = {}, on
     purchases.set(jobId, { ...purchases.get(JOB), jobId, paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
     return evidenceInputFor(seller.claim, jobId);
   };
+  bindCommitmentWindow(session.artifactJournal, (job) => job === JOB ? { agreement, agreementHash: request.proposal.plan.agreementHash } : null, fixture.config.now);
   const commit = () => agent.commitOnSignature({ jobId: JOB, agreement, signedProjection: agreementCreateProjection(agreement) });
   const dropJobLock = () => {
     const db = new Database(join(fixture.dir, 'seller-state.sqlite'));

@@ -36,8 +36,8 @@ function toldOf(t) {
 
 // One approval ledger with a policy approver under `limits` that asks an operator, and `other`, an approver with the default limits over
 // the same file, as another process would hold it. `paid` says whether the buyer paid the jobs. `answer(request)` is the operator's.
-function ledgerPair(t, { limits, paid = true, answer }) {
-  const evidencePath = join(privateDataDirectory(t), 'approvals.jsonl'), clock = { at: T0 }, asked = [];
+function ledgerPair(t, { limits, paid = true, answer }, evidencePath = join(privateDataDirectory(t), 'approvals.jsonl')) {
+  const clock = { at: T0 }, asked = [];
   const purchase = (jobId) => ({ jobId, seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64),
     amountOs: '1000000000', paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
   const approver = (limitsOf) => {
@@ -96,12 +96,12 @@ test('an operator\'s no to a held delivery is final, also when its wallet number
   assert.deepEqual([pair.signed(), pair.attempts()], [[], [{ outcome: 'released', reason: 'manual-declined' }]]);
 });
 
-test('a yes to a write before payment that comes after a limit was reached stays a final refusal', async (t) => {
+test('a pre-payment Vet waits without signing when the hour fills before the operator answers yes', async (t) => {
   const pair = ledgerPair(t, { limits: { maxWritesPerHour: 2 }, paid: false, answer: async () => {
     for (const nonce of [2, 3]) await writeBy(pair.other, requestFor({ artifactKind: 'CompositeVerificationRecord', job: JOBS[1], nonce }), 'spent');
     return true;
   } });
-  assert.equal(await pair.approve(requestFor({ artifactKind: 'CompositeVerificationRecord', nonce: 1 })), false);
+  await assert.rejects(pair.approve(requestFor({ artifactKind: 'CompositeVerificationRecord', nonce: 1 })), undecided('hourly-write-limit'));
   assert.deepEqual([pair.asked.length, pair.signed()], [1, []]);
 });
 
@@ -187,7 +187,6 @@ test('a delivery the operator refuses is refused for good: a repeat asks nobody 
 });
 
 test('a buyer whose paid order was approved too late for its wallet number claims again and gets the delivery once, on the operator\'s new yes', { timeout: 2 * WORLD_TEST_TIMEOUT_MS }, async (t) => {
-  // The job's two Vet records, its commitment and its payment evidence use the hour's four writes, so the operator is asked about the delivery.
   const asked = [], other = { policy: null, write: null };
   const host = await policyHostWorld(t, { limits: { maxWritesPerHour: 4 }, operator: async (request) => {
     const { artifactKind } = request.content;
@@ -199,6 +198,11 @@ test('a buyer whose paid order was approved too late for its wallet number claim
   } });
   const { job } = await host.commit();
   await host.pay([job]);
+  // Three other payments and this job's payment evidence fill the paid hour.
+  const prior = ledgerPair(t, { limits: {} }, host.ledgerPath).other;
+  for (const nonce of [1, 2, 3]) {
+    await writeBy(prior, requestFor({ job: JOBS[nonce], artifactKind: 'SettlementEvidence', phase: 'pay-dem', nonce }), 'spent');
+  }
   const delivered = () => host.node.broadcasts.filter((tx) => tx.content.data[1].metadata.artifactKind === 'Deliverable').length;
   const late = await host.claim(job.jobId);
   assert.deepEqual([late.status, late.body.delivery?.status, asked.length, delivered()], [200, 'held', 1, 0], JSON.stringify(late.body).slice(0, 400));

@@ -9,6 +9,10 @@
 export class SellerConfigError extends TypeError {
   constructor(code, field, cause, canonical) {
     super(`${code}{${field}}`, cause === undefined ? undefined : { cause });
+    if (code === 'seller_config_invalid' && field === 'listing.deadlineSecAfterCommit') {
+      this.hint = 'Set listing.deadlineSecAfterCommit to at least 61 seconds. The seller needs more than 60 seconds left to sign a commitment.';
+      this.message += ' ' + this.hint;
+    }
     this.name = 'SellerConfigError';
     this.code = code;
     this.field = field;

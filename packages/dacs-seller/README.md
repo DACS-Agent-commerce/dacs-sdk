@@ -119,9 +119,12 @@ sudo -u dacs-seller /opt/dacs-seller/node_modules/.bin/dacs-seller session-key -
 
 6. Fund the printed `address` with testnet DEM. Each write the seller makes
 debits at most 50 DEM, network fee included, and no setting raises that ceiling.
-With `sellerApproval` in `policy` mode the seller approves by default at most
-24 writes and 1,200 DEM in a rolling hour; `seller.json` may set other validated
-hourly amounts. These amounts are not the receipt fee ceilings of step 7.
+In `policy` mode the default rolling hour allows 24 writes and 1,200 DEM
+before payment and another 24 writes and 1,200 DEM after payment, up to
+48 writes and 2,400 DEM combined. The shipped seller admits up to twelve
+starts per rolling hour, five per buyer. Two Vet writes per start can fill
+the before-payment hour and delay commitments. See [Seller approval](#seller-approval)
+for configured limits. Step 7 sets separate receipt fee ceilings.
 
 7. As `dacs-seller`, merge these settings into the `seller.json` that `init`
 wrote, keeping its `format`, `dataDirectory` and `keyPath`. Replace each quoted
@@ -148,7 +151,11 @@ The placeholders:
 - `<listener-port>`: the loopback port the seller listens on behind Caddy.
 - `<listing-id>`, `<listing-display-name>`, `<listing-title>`, `<listing-description>`,
 `<listing-category>` and `<price-dem>`, with `tags`: the held Listing's terms as published.
-- `<deadline-seconds>`: the Listing's delivery deadline after commitment, in seconds.
+- `<deadline-seconds>` sets the Agreement deadline in whole seconds from the order timestamp.
+  The minimum is 61 seconds. The seller signs a fresh commitment only with more than
+  60 seconds left to record it. Allow time for both Vets, the Agreement and approval.
+  At the minimum those steps must finish in under one second. A published Listing
+  with a shorter deadline can still start and reports its deadline at startup.
 - `<service-text>`: the text the seller delivers.
 - `<enrollment-attestation-key>`: the 32-byte Ed25519 public key that the testnet node
 operator has published for enrollment attestations, as 43 characters of canonical
@@ -1259,8 +1266,14 @@ must send the public `Host`, or it is answered 421.
   request the wallet presents, while no wallet lane or fence is held, so no
   other publication waits for a manual `APPROVE`. In a payment claim the ask
   ends before the claim's attempt does, and the buyer's next claim asks again.
-  The pass uses that approval once, and only for a request with the same bytes;
-  any other request is refused `not-authorized` before it is signed. A fee or
+  A fresh CREATE needs a decision less than one hour old when it is signed.
+  An open approval of a payment-evidence write is the exception and has no such
+  limit.
+  The hour starts at the answer and includes time spent waiting for locks.
+  An expired approval is recorded as `approval-expired`. A retry needs a fresh
+  decision and a commitment must still have more than 60 seconds left.
+  The pass uses the approval once, only for the same request bytes.
+  It refuses any other request as `not-authorized` before signing. A fee or
   fork change between the approval and the pass changes the bytes, so it is
   refused this way and the next publication asks the operator again. Publications of one seller
   wallet are prepared one at a time, but no lock is held while the operator
@@ -2237,10 +2250,34 @@ orders stored in the data directory cannot be read; `doctor` names the cause.
 
 ### Seller approval
 
-`init` writes `"sellerApproval": null` to `seller.json`. Null is a complete choice: the
-seller policy decides each write, at most 50 DEM per write, 24 writes and 1,200 DEM per
-hour. Set `{ "mode": "policy", ... }` to change those limits, or `{ "mode": "manual" }` to
-approve every write by hand. Every decision is one line in `seller-approvals.jsonl` with
+`init` writes `"sellerApproval": null` to `seller.json`. Both null and
+`{ "mode": "policy" }` select the defaults. The policy allows six writes per
+job and up to 50 DEM per write. Across all jobs, each rolling hour allows
+24 writes and 1,200 DEM before payment and another 24 writes and 1,200 DEM
+after payment, up to 48 writes and 2,400 DEM combined.
+
+Setting any of `maxWriteTotalOs`, `maxWritesPerHour` or `maxTotalOsPerHour`
+in policy mode applies both of the following rules to new work before
+payment, including context holds. Omitted limits use their default values.
+
+- If the hourly write limit is at least six, subtract three writes.
+- If the hourly amount is at least six times the per-write cap, subtract
+  three times that cap.
+
+Each smaller limit applies in full. A Vet replacing a held slot counts once
+at its actual debit against the full before-payment limits. Paid writes use
+the full limits in their own rolling hour. For example, setting only
+`maxWritesPerHour` to 24 allows 21 writes and 1,050 DEM before payment and
+24 writes and 1,200 DEM after payment.
+
+The shipped seller allows up to twelve starts per rolling hour, five per
+buyer, and checks each Vet without reserving writes. Hosts using
+[context holds](ADMISSION.md) reserve two writes per start at the fee cap.
+Only when `maxWritesPerHour` is omitted do these holds also have a ten-job
+limit.
+
+Set `{ "mode": "manual" }` to approve every write by hand.
+Every decision is one line in `seller-approvals.jsonl` with
 the exact request bytes and their SHA-256 hash. A write the policy holds, and every write in
 manual mode, waits for the operator. When `dacs-seller start` runs with stdin and stderr on
 a terminal, it shows each such write there, one at a time, and only the line
@@ -2342,10 +2379,34 @@ a stop between the two another order can be approved and signed at the same numb
 
 A node can accept a signed write and forget it, refuse it, or never answer. The seller sends one
 storage write at a time, so a write whose result is not known holds the wallet: the seller's next
-Listing, Vet record, commitment or delivery waits for it. The seller then sends the same signed bytes
-again until the write is on the chain. It makes no new signature, approval or account number for that.
+Listing, Vet record, commitment or delivery waits for it. An automatic retry uses the same signed bytes,
+approval and account number.
 
-There is no timer. A try starts only when something reads that write or needs the wallet: an order's
+A commitment needs more than 60 seconds left before the Agreement deadline for approval, an explicit
+resume or an automatic retry. Without the host's Agreement window the seller only reads the commitment
+back. If it holds the wallet, `dacs-seller listing publish` reports the pending commitment hash and leaves
+the Listing unpublished. Run the seller to reconcile the write, then retry publication.
+
+A commitment given to the node only for confirmation follows the approval proof above until the seller
+records a close. At the cutoff the host closes the retained signed commitment under the wallet lock,
+including when a broadcast may have reached the node. The timed sweep makes this check.
+The wallet section of seller status gives the hold reason and the required and observed blocks when known.
+
+The seller saves the close mark once the send has settled, then records a confirmed block at or
+above the signed reference block. If a broadcast may have reached the node, the seller starts the
+count at the next confirmed block. It checks 11 execution blocks and five safety blocks after that.
+Reuse requires an unknown transaction hash, an unused account number, an empty storage address
+and a complete exact-name lookup on the bound connection. A failed transaction known to the node
+keeps the number held. The seller saves the proof before ending reservations.
+Inclusion and a used number go through readback. A restart, elapsed time or a failed read leaves the hold in place.
+
+The seller checks open commitments every minute. A pass has 30 seconds and checks at most 16 orders that need the node.
+The next pass goes on with the order behind the last one. An order that makes no progress, or whose records cannot be
+checked, waits two minutes, then four, eight and up to fifteen. A saved proof is used at once. A restart resets these
+waits and keeps the recorded evidence. The node is read outside the wallet lock, so other work goes on meanwhile. The
+seller compares the retained records again under the lock before it saves a decision.
+
+A resend starts only when something reads that write or needs the wallet: an order's
 next request, the next write, or `dacs-seller listing publish`. The first try may start ten minutes after
 the first send, and each gap is twice as long as the one before, up to 24 hours. No setting shortens it.
 Each try asks the node again first. The node must clearly not know the write, the write's account number
@@ -2363,7 +2424,7 @@ prove nothing, and the wallet stays held until this SDK knows the network's chai
 height through 50 blocks above it, a signature over the hash alone cannot be decided from here, so the wallet
 stays held. One that its journal holds under another network or chain identity proves nothing, whatever form
 it is signed in. The seller saves this first; then the wallet is free. The record is signed again once,
-at a new account number and with a new approval: an order's record on the order's next request, a Listing
+at a new account number with a new approval while the write is still permitted. This happens for an order's record on the next request and for a Listing
 only when you run `dacs-seller listing publish`. A replacement is never replaced again. Without the full proof
 the wallet stays held and `reason` says why; no command skips the proof.
 

@@ -22,11 +22,17 @@ export function isProvenOnChainFailure(row) {
 /** Whether a transport row is a write that can never land: the chain proved that the transaction it names used its account number. */
 export const isReleasedRow = (row) => row?.stage === 'failed' && HASH.test(row.failure?.supersededByHash ?? '');
 
+// The exact projection archived by the seller's unused-number proof.
+export const expiredCommitment = (row) => row?.commitmentClose?.proven === true && HASH.test(row.commitmentClose.hash)
+  && row.expiredCommitment?.hash === row.commitmentClose.hash && row.expiredCommitment.signedTransaction?.content?.nonce === row.commitmentClose.nonce;
+
 /** Whether a transport row leaves the wallet free for the next write (observed on chain, or proven failed on chain). */
-export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row);
+export const isFreeTransportRow = (row) => row?.stage === 'observed' || isProvenOnChainFailure(row)
+  || (row?.stage === 'failed' && expiredCommitment(row));
 
 /** Whether a `demo/wallet/...` row in the artifact journal blocks the next write in the wallet provider (`stage !== 'broadcast-accepted'`). */
-export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted';
+export const isBlockingWalletLaneRow = (key, row) => key.startsWith('demo/wallet/') && row != null && row.stage !== 'broadcast-accepted'
+  && !(row.stage === 'expired' && expiredCommitment(row));
 
 /** The superseded hashes and rejected/superseded lane tuples read from the artifact journal's rows. */
 export function artifactRowSuppression(walletRows) {
@@ -78,6 +84,15 @@ function sourceReasonOf(row, recovery) {
  * sdk-provider's `demo/wallet/...` gate refuses the next write; a failed write whose execution on the chain is proven stays free.
  */
 export function findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf = (hash) => `demo/recovery/${hash}` }) {
+  for (const [key, row] of artifactRows) {
+    const close = row?.commitmentClose;
+    if (!key.startsWith('demo/artifact/') || !close || close.resolved || row.stage === 'expired' || row.stage === 'verified') continue;
+    const status = close.sent === false ? 'Never sent. Closed to sends.'
+      : close.sent === true ? 'Sent with unknown outcome. Closed to further sends.' : 'Send history not yet classified. Closed to sends.';
+    const blocks = Number.isSafeInteger(close.needed) ? ` Needs block ${close.needed}. Current block ${close.head ?? 'unknown'}.` : '';
+    return { state: 'held', write: { hash: close.hash, kind: row.input.artifactKind, nonce: close.nonce,
+      reason: `Commitment deadline reached. ${status} Number held for proof of non-execution. ${close.reason}.${blocks}` } };
+  }
   const blocking = blockingSourceRows(sourceRows, artifactRows, { isNativeWalletLaneKey });
   if (blocking.length > 0) {
     const [, row] = blocking.find(([key]) => isNativeWalletLaneKey?.(key)) ?? blocking[0];

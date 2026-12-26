@@ -209,7 +209,7 @@ const ownString = (error, name) => {
 };
 
 function refusalReport(error) {
-  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH) };
+  if (error instanceof SellerConfigError) return { code: error.code, field: error.field.slice(0, MAX_REPORTED_FIELD_LENGTH), ...(error.hint ? { hint: error.hint } : {}) };
   if (FILESYSTEM_REFUSAL_CODES.includes(error.code)) {
     return { code: error.code, reason: filesystemCause(error.cause) };
   }

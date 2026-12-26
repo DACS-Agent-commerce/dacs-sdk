@@ -3,6 +3,7 @@
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -97,7 +98,15 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       if (prior && prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
       const suspensionOf = operationsOf(hash, signedTransaction), resumesAfterStop = ofPaidOrder(hash, signedTransaction);
       // A replacement was signed under its own operation, so a suspension of that one refuses its resend too.
-      const { supersedes } = await journal.get(suspensionOf[0]) ?? {};
+      const { supersedes, commitmentClose } = await journal.get(suspensionOf[0]) ?? {};
+      if (commitmentClose) return;
+      const create = signedTransaction.content.data[1];
+      if (create.metadata.artifactKind === 'FinalityCommitmentRecord') {
+        const window = commitmentWindow(journal, create.data);
+        if (window.remaining() <= 0) return;
+        const authorized = currentAuthorization;
+        currentAuthorization = () => window.check() && authorized();
+      }
       if (supersedes && supersedes.hash !== hash) suspensionOf.push(replacementIdOf(supersedes.hash));
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
@@ -119,15 +128,30 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   return Object.freeze({
     // What a refusal says of the write `hash` it waits for: the hash and, when its readback names its tries, when the same bytes may
     // go out again and why the last try left it pending. A write without a count was saved before the tries were kept.
-    async waitsFor(hash, { tries }) {
+    async waitsFor(hash, { tries }, projection) {
       if (!tries) return `; write ${hash}`;
       const recovery = await journal.get(recoveryKeyOf(hash)), reason = tries.count === null ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
-      return `; write ${hash}; ${tries.nextAt === null ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
+      const create = projection?.content?.data?.[1];
+      let noSend = tries.nextAt === null;
+      if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
+        const window = commitmentWindow(journal, create.data);
+        const readOnly = `; write ${hash}; readback only (no Agreement window); last try: ${reason}`;
+        if (!window.bound) return readOnly;
+        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose);
+        try { noSend ||= window.remaining() <= 0; }
+        catch { return readOnly; }
+      }
+      return `; write ${hash}; ${noSend ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
     },
     async resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) {
       if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;
       // An early read opens no pass, so it records and costs nothing; nor does one of payment evidence that may not go out again.
       if (observed.noFurtherSend === true) return false;
+      const create = projection.content.data[1];
+      if (create.metadata?.artifactKind === 'FinalityCommitmentRecord') {
+        const window = commitmentWindow(journal, create.data);
+        if (!window.bound || window.remaining() <= 0) return false;
+      }
       if (observed.tries && (observed.tries.nextAt === null || observed.tries.nextAt > now())) return false;
       if (stoppedBeforeRecovery(hash, projection)) return false;
       if (!kitOperationAdmitted()) {

@@ -1,0 +1,43 @@
+// A checkpoint covers a contiguous prefix of confirmed, non-paying transactions.
+// Only the final account, commitment and chain checks can complete the proof.
+export async function checkUnpaidHistory({ unpaid, closingBlock, head, first, last, read, normalize, confirm, blockAt, save, finalized, reads }) {
+  const { progress, ref, payee } = unpaid;
+  let block = { number: closingBlock.number, hash: closingBlock.hash };
+  let through = first;
+  if (progress !== undefined) {
+    if (progress.first !== first || !Number.isSafeInteger(progress.through) || progress.through <= first || progress.through > last
+      || !Number.isSafeInteger(progress.block?.number) || progress.block.number < block.number || progress.block.number > head
+      || (await blockAt(progress.block.number)).hash !== progress.block.hash) return {};
+    through = progress.through;
+    block = progress.block;
+  }
+
+  const start = through;
+  let checkpoint = true;
+  try {
+    for (let nonce = start + 1; nonce <= last; nonce++) {
+      const used = await read(nonce);
+      if (!used) return { historyMissing: true };
+      if (used.blockNumber < ref.blockNumber || used.blockNumber > head) return {};
+      const { content } = used;
+      if (content.type !== 'storageProgram' || content.data?.[0] !== 'storageProgram') {
+        const send = content.data?.[1];
+        if (content.type !== 'native' || content.data?.[0] !== 'native' || send?.nativeOperation !== 'send'
+          || !Array.isArray(send.args) || ![1, 2].includes(send.args.length) || normalize(content.to) !== normalize(send.args[0])
+          || normalize(content.to) === payee) return { historyMissing: false };
+      }
+      if (!await confirm()) return {};
+      if (used.blockNumber > block.number) block = { number: used.blockNumber, hash: used.blockHash };
+      through = nonce;
+    }
+    if (!await finalized()) {
+      checkpoint = false;
+      return {};
+    }
+    if (await reads.accountNumber() !== last || await reads.head() < head || !await confirm()) return {};
+    checkpoint = false;
+    return { proven: true, head, first, last };
+  } finally {
+    if (checkpoint && through > start) await save(closingBlock, { first, through, block });
+  }
+}

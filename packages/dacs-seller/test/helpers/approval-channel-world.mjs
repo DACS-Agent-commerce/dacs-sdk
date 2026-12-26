@@ -110,9 +110,9 @@ export async function channelWorld(t, { dataDirectory = privateDirectory(t), res
       policy: { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, resolvePurchase: async () => resolvePurchase(), paymentPhaseIndex: () => 2,
         deliveryPhaseIndex: () => 3, deliveredPayloadHash: deliveredHashFor } });
     world.manual = createExactOperatorApproval({ ...settings, sellerApproval: { mode: 'manual' }, signal: world.lifecycle.signal,
-      authorize: async (record) => {
+      authorize: async (record, onApproval) => {
         world.seen.push(record);
-        const answer = await channel.authorize(record);
+        const answer = await channel.authorize(record, onApproval);
         await world.afterAnswer?.(answer, record);
         return answer;
       } });

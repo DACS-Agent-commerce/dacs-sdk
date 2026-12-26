@@ -9,6 +9,7 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProf
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
+import { closedUnstartedContext, unstartedOnly, unstartedReservation } from './unstarted-reservations.mjs';
 import { dropEmptyObsoleteTables } from './seller-obsolete-store-tables.mjs';
 
 const MAX_TRANSPORT_LIFETIME_MS = 60_000;
@@ -155,22 +156,20 @@ const DELEGATED_KEY_TABLES = `CREATE TABLE IF NOT EXISTS seller_delegated_keys (
     listingPin TEXT NOT NULL, claim TEXT NOT NULL, ciphertext BLOB NOT NULL, nonce BLOB NOT NULL, version INTEGER NOT NULL CHECK (version = 1),
     generation INTEGER NOT NULL CHECK (generation >= 0), expiresAt INTEGER NOT NULL, status TEXT NOT NULL, revision INTEGER NOT NULL CHECK (revision >= 1));
   CREATE TABLE IF NOT EXISTS seller_delegated_retirement_reports (jobId TEXT PRIMARY KEY, code TEXT NOT NULL, at INTEGER NOT NULL, revision INTEGER NOT NULL);`;
-// The default unpaid-start limits: five accepted starts per buyer per rolling hour, and 12 overall, which fill the default 24 policy writes
-// an hour (operator-approval.mjs SELLER_POLICY_DEFAULTS) at two Vet CREATEs a start. They count the durable admission records, so only
-// accepted new starts count, also after a restart.
+// Admission counts accepted starts across restarts, up to five per buyer and twelve overall per rolling hour.
+// The default wallet policy reserves three of its 24 writes for paid work, leaving room for ten two-Vet starts.
 const SELLER_CONTEXT_START_LIMITS = Object.freeze({ maxStartsPerHour: 12, maxStartsPerBuyerPerHour: 5 });
 /** The store's default window for a buyer's nonces, in milliseconds. */
 export const DEFAULT_NONCE_WINDOW_MS = 60_000;
 // An accounting row stops counting once its request has expired (a request admitted at `at` is expired by
-// `at` plus one transport lifetime, and the wire journal refuses its nonce key again). It is kept while it is `reserving`
-// (a crash left it) and, while its job is not retired, while it is the first settled row of its job and route, the witness of
-// that route's one effect (`terminalStartWithin`). Once the job is retired every expired row except
-// a `reserving` one stops counting, witnesses included; the rows stay in the table and keep answering that read.
-// The one parameter is the cutoff time.
-const RETIRABLE_RESERVATION = `at <= ? AND state <> 'reserving' AND (state = 'refused'
-  OR EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1)
-  OR EXISTS (SELECT 1 FROM kit_reservations w
-  WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key))`;
+// `at` plus one transport lifetime). A retired job also returns expired charges proven unstarted.
+// The first settled row of each live route remains its effect witness.
+const RETIRABLE_RESERVATION = `at <= ? AND (
+  ((state <> 'reserving' OR (${unstartedReservation}))
+    AND EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = kit_reservations.jobId AND r.job_retired = 1))
+  OR state = 'refused'
+  OR (state <> 'reserving' AND EXISTS (SELECT 1 FROM kit_reservations w
+    WHERE w.jobId = kit_reservations.jobId AND w.route = kit_reservations.route AND w.state IN ('new', 'recover', 'completed') AND w.key < kit_reservations.key)))`;
 
 /**
  * The accounting rows that still count at `nowMs`, for a store whose nonce window is `nonceWindowMs`: frozen `{ where, cutoff }`, an
@@ -242,6 +241,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     CREATE TABLE IF NOT EXISTS kit_reservations (key TEXT PRIMARY KEY, buyer TEXT NOT NULL, jobId TEXT NOT NULL REFERENCES kit_job_holds(jobId),
       operationId TEXT NOT NULL, route TEXT NOT NULL, allocationId TEXT, class TEXT NOT NULL, requestHash TEXT NOT NULL,
       at INTEGER NOT NULL, state TEXT NOT NULL, code TEXT, rev INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS kit_reservations_buyer_at ON kit_reservations(buyer, at);
     CREATE INDEX IF NOT EXISTS kit_reservations_job ON kit_reservations(jobId);
     CREATE TABLE IF NOT EXISTS kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT NOT NULL, operationId TEXT NOT NULL);
@@ -492,8 +492,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     for (const { job } of db.prepare(`SELECT job FROM (SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled' AND admittedAt <= ? UNION SELECT jobId AS job FROM kit_job_holds) candidates
       WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`).all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId]))) {
       if (get("SELECT 1 FROM kit_context_admissions WHERE jobId = ? AND (state NOT IN ('settled', 'aborted') OR admittedAt > ?)", job, time - CHALLENGE_RATE_WINDOW_MS) ||
-          get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND (state NOT IN ('new', 'recover', 'completed', 'refused') OR at > ? OR (route = ? AND at > ?))", job, time - nonceWindowMs, CONTEXT, time - CHALLENGE_RATE_WINDOW_MS) ||
-          db.prepare("SELECT route, MIN(state = 'refused') AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route HAVING MAX(state = 'completed') = 0").all(job).some(({ route, refused }) => {
+          get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND (state NOT IN ('new', 'recover', 'completed', 'refused', 'reserving') OR at > ? OR (route = ? AND at > ?))", job, time - nonceWindowMs, CONTEXT, time - CHALLENGE_RATE_WINDOW_MS) ||
+          !unstartedOnly(db, job, wireOperationView) ||
+          db.prepare("SELECT route, MIN(state IN ('refused', 'reserving')) AS refused FROM kit_reservations WHERE jobId = ? GROUP BY route HAVING MAX(state = 'completed') = 0").all(job).some(({ route, refused }) => {
             if (READ_ROUTES.has(route)) return false;
             try {
               const state = wireOperationView({ jobId: job, seller: get('SELECT seller FROM kit_job_holds WHERE jobId = ?', job).seller, path: route })?.state;
@@ -502,7 +503,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           }) ||
           get("SELECT 1 FROM peer_effect_jobs m LEFT JOIN peer_effects e ON e.effect = m.effect WHERE m.job = ? AND e.state IS NULL", job) ||
           get("SELECT 1 FROM peer_effects e LEFT JOIN peer_effect_jobs m ON m.effect = e.effect WHERE m.effect IS NULL OR (m.job = ? AND e.state <> 'complete')", job) ||
-          (admissions() && get('SELECT 1 FROM peer_context_admissions WHERE job = ? AND admitted_at > ?', job, time - CHALLENGE_RATE_WINDOW_MS)) || !terminalForReclamation(job)) continue;
+          (admissions() && get('SELECT 1 FROM peer_context_admissions WHERE job = ? AND admitted_at > ?', job, time - CHALLENGE_RATE_WINDOW_MS)) ||
+          (!terminalForReclamation(job) && !closedUnstartedContext(db, job, CONTEXT))) continue;
       run('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?, 1, 1) ON CONFLICT(job) DO UPDATE SET job_retired = 1, context_retired = 1', job);
       run('UPDATE kit_job_owners SET closed = 1 WHERE job = ?', job);
       if (!get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) dropPurchase(job);
