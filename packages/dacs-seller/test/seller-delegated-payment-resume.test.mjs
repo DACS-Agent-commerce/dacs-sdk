@@ -856,6 +856,26 @@ test('two processes sharing the pending payment admit one resume before dispatch
   assertPaidOnce(w, s);
 });
 
+test('a second handle past the holder expiry stays refused while the wire lease is live', async (t) => {
+  const w = await controlledDelegatedPaymentWorld(t), { s, requestId, body, scope } = await pendingPayment(w);
+  const original = rowOf(w, requestId);
+  const contender = fileURLToPath(new URL('./helpers/payment-resume-contender.mjs', import.meta.url));
+  w.wallet.grant.send = 'open';
+  const approval = holdNextSendApproval(w), pending = payWith(w, s, scope, 'TEST-live-lease', body);
+  try {
+    assert.equal(await approval.reachedBefore(pending), true);
+    const holder = rowOf(w, 'TEST-live-lease'), before = w.rows();
+    const child = spawnSync(process.execPath, [contender], { encoding: 'utf8', timeout: 60000,
+      input: JSON.stringify({ directory: w.native.dataDirectory, wallet: w.wallet.path, body: paymentBody(s, 'TEST-second-handle', body),
+        pointer: scope, original, at: holder.expiresAt + 1, endpoint: w.native.listing.seller.publicEndpoint }) });
+    assert.equal(child.status, 0, child.stderr);
+    assert.deepEqual(w.rows(), before, 'a live wire lease blocks takeover by a handle with an ahead clock');
+    assert.equal(rowOf(w, requestId).resumedBy, 'TEST-live-lease');
+  } finally { approval.release(); }
+  assert.equal((await pending).status, 200);
+  assertPaidOnce(w, s);
+});
+
 test('a fresh signed state read reports only a proved retained payment', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w);
   const absent = await stateRead(w, s, `TEST-state-absent-${s.jobId}`);

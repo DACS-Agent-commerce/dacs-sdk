@@ -267,9 +267,10 @@ function pendingPaymentId(tx, row, { wire, seller, now, inFlight }) {
     if (!holder || holder.jobId !== jobId || holder.route !== route || holder.pointer !== pointer ||
         holder.wireBody !== wireBody || holder.wireBodyHash !== row.wireBodyHash) continue;
     const refused = holder.state === 'completed' && holder.status >= 400 && holder.text !== null;
-    if (!original && !(refused && matchesAttempt(holder, last.requestHash))) continue;
-    // If the original is still the last wire attempt, its holder never took
-    // that attempt. A live request may still dispatch its stored envelope.
+    const pendingHolder = holder.state === 'pending' && holder.text === null;
+    if (!original && !((refused || pendingHolder) && matchesAttempt(holder, last.requestHash))) continue;
+    // A pending or prepared holder may give way only after it expires, its wire
+    // lease ends and no run of it is active here.
     const expired = ['prepared', 'pending'].includes(holder.state) && holder.text === null && holder.expiresAt <= time;
     if (running || inFlight.has(`${capabilityDigest}:${holder.requestId}`) || !(refused || expired)) uncertain();
     return payment.requestId;
