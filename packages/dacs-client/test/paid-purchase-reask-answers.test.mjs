@@ -358,10 +358,10 @@ test('a slow declined resume followed by an undecided report offers the report f
   const [[firstId], [linkedId]] = entriesOn(b, p);
   release = slowDecline();
   try { await p.call('protocolRecheck', { resumeSuspensionId: linkedId }); } finally { release(); }
-  const resumeId = entriesOn(b, p).at(-1)[0];
-  assert.equal(entriesOn(b, p).at(-1)[1].answer.result.answer.reason, 'payment_in_progress');
+  // The act goes on from the resume's progress answer to one plain report, and a check inside the gap sends nothing more.
   await p.call('protocolRecheck');
-  const [plainId, plain] = entriesOn(b, p).at(-1);
+  const [, , [resumeId, resumed], [plainId, plain], ...more] = entriesOn(b, p);
+  assert.deepEqual([resumed.resumeOf, resumed.answer.result.answer.reason, plain.reaskOf, more.length], [linkedId, 'payment_in_progress', resumeId, 0]);
   assert.notEqual(plainId, resumeId);
   assert.deepEqual([plain.resumeOf, plain.stage, plain.answer], [undefined, 'pending', undefined]);
   b.restart();
@@ -372,8 +372,11 @@ test('a slow declined resume followed by an undecided report offers the report f
   await p.call('protocolRecheck', { resumeSuspensionId: plainId });
   assert.equal(entriesOn(b, p).at(-1)[1].resumeOf, plainId);
   assert.notEqual(firstId, plainId);
+  // The seller of this world sends its Deliverable through the send wallet, which keeps the signed CREATE, and publishes no delivery evidence.
+  b.host.lookupWith(async ({ artifactKind }) => (artifactKind === 'Deliverable' ? b.keptDeliverable(p.jobId) : null));
   await p.call('protocolRecheck');
-  assertReceiptHeld(b, p);
+  const { stage, delivery, nativeEvidence } = protocolOf(b, p);
+  assert.deepEqual([b.stored(p.id).status, stage, delivery?.status, nativeEvidence?.nativeReadback], ['settled_verified', 'delivery-ready', 'delivery-ready', 'present']);
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable], [1, 1]);
 });
 
