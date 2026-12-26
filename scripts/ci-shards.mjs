@@ -66,6 +66,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   wire-effect-routes, vet-orchestrator-consumers, seller-lifecycle-gates) to their weights above; with it, the file list
 //   that was once seller-1 comes to 27 minutes, where a normal run took 28. seller-effect-paths (about 3 minutes)
 //   and seller-commitment-resume (about 2) are the longest of them.
+//   A new seller file has an estimate of two seconds plus half a second per test until it is timed.
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
@@ -352,6 +353,7 @@ export const WEIGHTS = {
     "seller-publish-trace.test.mjs": 0.8,
     "seller-raw-json.test.mjs": 9,
     "seller-readonly-answers.test.mjs": 3.4,
+    "seller-request-places.test.mjs": 8,
     "seller-resume-hint.test.mjs": 4.1,
     "seller-resume-proof-durability.test.mjs": 44.2,
     "seller-session-host-ownership.test.mjs": 8.1,
