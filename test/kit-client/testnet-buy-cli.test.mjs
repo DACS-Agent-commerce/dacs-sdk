@@ -695,6 +695,27 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
   });
 }
 
+for (const [status, reads] of [['approved', 0], ['payment_handoff', 1], ['broadcast_reported', 1], ['payment_uncertain', 1], ['settled_verified', 1]]) {
+  for (const enrolled of ['unenrolled', 'revoked']) {
+    test(`restart readback of a purchase in ${status} with ${enrolled === 'unenrolled' ? 'an' : 'a'} ${enrolled} seller ${reads ? 'reads the chain once' : 'refuses before any chain read'}`, async (t) => {
+      const world = await setup(t, { entries: enrolled === 'unenrolled' ? [] : [{ ...ENTRY, revoked: true }] });
+      await mkdir(world.stateDir, { mode: 0o700 });
+      await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+      let read = 0;
+      cells.readback = async () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 2_000_000,
+        close: async () => {}, service: {
+          status: () => ({ operation: { status, terms: { seller: { claim: SELLER.claim } } } }),
+          verifyDeal: async () => { read += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
+        } });
+      assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
+      const step = (await readRecord(world.resultPath)).steps.find((row) => row.step === 'readback');
+      assert.equal(read, reads);
+      if (reads === 0) assert.deepEqual([step.outcome, step.code], ['refused', 'seller_not_enrolled']);
+      else assert.notEqual(step.code, 'seller_not_enrolled');
+    });
+  }
+}
+
 for (const command of ['buy', 'readback']) {
   for (const stop of ['SIGINT', 'SIGTERM', 'deadline', 'raw-interrupt', 'pre-deadline']) {
     test(`${command} stops after a passphrase ${stop} without opening a buyer`, async (t) => {

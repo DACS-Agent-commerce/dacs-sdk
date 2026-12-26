@@ -24,6 +24,8 @@ export const RUN_REFUSAL_EXIT = 1;
 
 const POLICY_MAX_BYTES = 65_536;
 const GAS_OS = 1_000_000_000n;
+// From handoff the transfer may have left the wallet, so the retained purchase is read whatever its seller's enrollment says now.
+const PAID_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
   'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
@@ -290,9 +292,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     record.purchaseId = opened.operationId;
     let inProgress = false;
     if (clock.now() < opened.tokenWindowEnd && !latch.stopped()) {
-      // status reads the retained local operation; enrollment is checked before any chain observation.
+      // status reads the retained local operation; before the payment handoff, enrollment is checked before any chain observation.
       const retained = await opened.service.status(opened.accountId, opened.operationId, opened.token);
-      if (enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
+      if (!PAID_STATUSES.has(retained?.operation?.status) && enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
         throw Object.assign(new Error('the retained seller is not enrolled'), { code: 'seller_not_enrolled' });
       }
       inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported',
