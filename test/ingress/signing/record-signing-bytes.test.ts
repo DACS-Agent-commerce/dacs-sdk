@@ -24,8 +24,8 @@ import { ed25519Verify, publicKeyFromRaw } from "../../../src/crypto/ed25519Veri
 import { DacsError } from "../../../src/errors.js";
 import { capture } from "../../../src/ingress/v1/bytes/capture.js";
 import type { Result } from "../../../src/ingress/v1/contract/types.js";
-import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../../../src/ingress/v1/signing/record-signing-bytes.js";
-import { SIGNING_PAIRS, type SigningInput, type SigningPair } from "../../../src/ingress/v1/signing/signing-bytes.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor, type SigningRecordInput } from "../../../src/ingress/v1/signing/record-signing-bytes.js";
+import { SIGNING_PAIRS, type SigningPair } from "../../../src/ingress/v1/signing/signing-bytes.js";
 import { isRailDefinitionWire, isRecipeDescriptor } from "../../../src/registry/resolve.js";
 import { SELLER, SELLER_SEED } from "../../helpers/durableFulfilmentHarness.js";
 import { fixedSigningExamples, RUNS, text, type Used } from "./signer-runs.js";
@@ -74,7 +74,7 @@ const named = (type: RecordType): string => `${type === "IdentityBundle" ? "an" 
 const refused = (code: string) => ({ ok: false, error: { code, cause: "invalid", effect: "none", next: "stop" } });
 const INVALID = refused("SIGNING-RECORD-INVALID");
 const yes = (): boolean => true;
-function given(result: Result<SigningInput>): SigningInput {
+function given(result: Result<SigningRecordInput>): SigningRecordInput {
   if (!result.ok) throw new Error(`refused: ${result.error.code}`);
   return result.value;
 }
