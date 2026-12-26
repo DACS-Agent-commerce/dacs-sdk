@@ -273,7 +273,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') {
-      markUndecided(sent);
+      if (!replayOnly) markUndecided(sent);
       throw commandRefused({ unsignedStatus: answer.status });
     }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
