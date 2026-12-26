@@ -594,3 +594,130 @@ test('real composeTestnetBuyer creates the purchase store on an empty directory 
     directoryOrigin: 'https://directory.example.com', purchasePolicy: policy, sellerEnrollmentFile: enroll, selection });
   await resumed.close();
 });
+
+for (const targetStatus of ['awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']) {
+  test(`host stop at ${targetStatus} with the real purchase service resumes to delivery with one approval, one payment and one report`, async (t) => {
+    const w = await openWorld(t, { after() {} });
+    if (targetStatus === 'settled_verified' || targetStatus === 'broadcast_reported') w.holdDelivery(true);
+    const firstLatch = createRunLatch();
+    const shouldStop = () => firstLatch.stopped() || (targetStatus === 'approved' && w.operation()?.status === 'approved')
+      || (targetStatus === 'broadcast_reported' && w.operation()?.status === 'broadcast_reported');
+    globalThis.__testnetBuyStopped = shouldStop;
+    t.after(() => { delete globalThis.__testnetBuyStopped; });
+    const tracker = makeTracker();
+    const selection = makeSelection(w);
+    let approvals = 0;
+    const firstBuyer = makeBuyerAdapter(w, tracker);
+    const rawApprove = firstBuyer.service.approve;
+    firstBuyer.service.approve = async (...args) => { approvals += 1; return rawApprove(...args); };
+    if (targetStatus === 'awaiting_approval') {
+      const rawIssue = firstBuyer.service.issueApprovalChallenge;
+      firstBuyer.service.issueApprovalChallenge = async (...args) => {
+        firstLatch.stop('operator-interrupt');
+        return rawIssue(...args);
+      };
+    } else if (targetStatus === 'payment_uncertain') {
+      const rawReport = firstBuyer.service.reportWalletResult;
+      firstBuyer.service.reportWalletResult = async ({ operationId, token }) => {
+        await rawReport({ operationId, token, walletError: 'interrupted', walletErrorCode: 'interrupted' });
+        firstLatch.stop('operator-interrupt');
+        return firstBuyer.service.protocolRecheck({ operationId, token });
+      };
+    } else if (targetStatus === 'payment_handoff') {
+      const rawReport = firstBuyer.service.reportWalletResult;
+      firstBuyer.service.reportWalletResult = async ({ operationId, token }) => {
+        firstLatch.stop('operator-interrupt');
+        return firstBuyer.service.protocolRecheck({ operationId, token });
+      };
+    } else if (targetStatus === 'broadcast_reported') {
+      const rawVerify = firstBuyer.service.verifyDeal;
+      firstBuyer.service.verifyDeal = async (args) => {
+        firstLatch.stop('operator-interrupt');
+        return rawVerify(args);
+      };
+    } else if (targetStatus === 'settled_verified') {
+      const rawVerify = firstBuyer.service.verifyDeal;
+      firstBuyer.service.verifyDeal = async (args) => {
+        firstLatch.stop('operator-interrupt');
+        return rawVerify(args);
+      };
+    }
+    const firstRecord = createRunRecord(new Date().toISOString());
+    await runPurchase({
+      buyer: firstBuyer,
+      passiveReadback: { service: w.passive },
+      latch: firstLatch,
+      record: firstRecord,
+      selection,
+      clock: realClock(),
+    });
+    assert.equal(firstRecord.success, false, `first run stopped at ${targetStatus}`);
+    const suspendedOp = w.operation();
+    assert.equal(suspendedOp.state.protocol.sellerSuspension?.cause, 'writes_stopped', `${targetStatus} saved writes_stopped`);
+    if (targetStatus === 'awaiting_approval' || targetStatus === 'approved' || targetStatus === 'payment_handoff' || targetStatus === 'settled_verified') {
+      assert.equal(suspendedOp.status, targetStatus);
+    }
+
+    w.holdDelivery(false);
+    await w.reopen();
+    const secondLatch = createRunLatch();
+    globalThis.__testnetBuyStopped = secondLatch.stopped;
+    const op = w.operation();
+    const resumeBuyer = makeBuyerAdapter(w, tracker);
+    const resumeApprove = resumeBuyer.service.approve;
+    resumeBuyer.service.approve = async (...args) => { approvals += 1; return resumeApprove(...args); };
+    const resumeRecord = createRunRecord(new Date().toISOString());
+    const clock = realClock();
+    await resumePurchase({
+      buyer: resumeBuyer,
+      passiveReadback: { service: w.passive },
+      latch: secondLatch,
+      record: resumeRecord,
+      selection,
+      clock,
+      retained: { accountId: op.accountId, operationId: op.id, token: w.inputs.handoffTokenFor(op.id), operation: op },
+      tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS,
+    });
+    assert.equal(resumeRecord.success, true, `${targetStatus}: ${JSON.stringify(resumeRecord.steps)}`);
+    assert.equal(approvals, 1, `${targetStatus}: one approval`);
+    assertSinglePurchaseEffects(observeCounts(w, tracker), `host-stop-${targetStatus}`);
+  });
+}
+
+test('a non-host suspension saved on the real purchase service is never lifted', async (t) => {
+  const w = await openWorld(t, { after() {} });
+  w.holdDelivery(true);
+  const firstLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = firstLatch.stopped;
+  t.after(() => { delete globalThis.__testnetBuyStopped; });
+  const tracker = makeTracker();
+  const selection = makeSelection(w);
+  const firstBuyer = makeBuyerAdapter(w, tracker);
+  const rawVerify = firstBuyer.service.verifyDeal;
+  firstBuyer.service.verifyDeal = async (args) => {
+    firstLatch.stop('operator-interrupt');
+    return rawVerify(args);
+  };
+  await runPurchase({ buyer: firstBuyer, passiveReadback: { service: w.passive }, latch: firstLatch, record: createRunRecord(new Date().toISOString()), selection, clock: realClock() });
+  const stoppedOp = w.operation();
+  const nextState = structuredClone(stoppedOp.state);
+  nextState.protocol.sellerSuspension = { id: stoppedOp.state.protocol.sellerSuspension.id, cause: 'seller_stopped' };
+  w.db.prepare('UPDATE operations SET state = ? WHERE id = ?').run(JSON.stringify(nextState), stoppedOp.id);
+  w.holdDelivery(false);
+  await w.reopen();
+  const secondLatch = createRunLatch();
+  globalThis.__testnetBuyStopped = secondLatch.stopped;
+  const op = w.operation();
+  const resumeBuyer = makeBuyerAdapter(w, tracker);
+  let rechecks = 0;
+  const rawRecheck = resumeBuyer.service.protocolRecheck;
+  resumeBuyer.service.protocolRecheck = async (args) => { rechecks += 1; return rawRecheck(args); };
+  const resumeRecord = createRunRecord(new Date().toISOString());
+  const clock = realClock();
+  await resumePurchase({ buyer: resumeBuyer, passiveReadback: { service: w.passive }, latch: secondLatch, record: resumeRecord, selection, clock,
+    retained: { accountId: op.accountId, operationId: op.id, token: w.inputs.handoffTokenFor(op.id), operation: op }, tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS });
+  assert.equal(resumeRecord.success, false);
+  assert.deepEqual(resumeRecord.stop, { reason: 'refused', code: 'purchase_suspended' });
+  assert.equal(rechecks, 0);
+  assert.equal(tracker.paymentSigns, 1);
+});

@@ -323,14 +323,9 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   let waitBeforeCommitCheck = true;
   let deliveryVerified = false;
   let lastCodes = {}, currentStep = 'prepare';
-  let pendingResumeSuspensionId = null;
+  let pendingResumeSuspensionId = null, commitLiftTried = false, pollLiftTried = false;
   const attempted = new Set();
-
-  const takeResumeSuspension = () => {
-    const id = pendingResumeSuspensionId;
-    pendingResumeSuspensionId = null;
-    return id;
-  };
+  const clearLifted = () => { if (!operation?.state?.protocol?.sellerSuspension) pendingResumeSuspensionId = null; };
   const stopSuspended = () => {
     if (latch.stopped()) return false;
     record.step(currentStep === 'prepare' ? 'agreement-submit' : currentStep, 'refused', 'purchase_suspended');
@@ -383,11 +378,13 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   };
   const recoverFromHandoff = async (reportedOnly) => {
     currentStep = 'payment-report';
-    const resumeSuspensionId = takeResumeSuspension();
-    const answer = await activeCall(() => buyer.service.protocolRecheck({
-      operationId, token, ...(resumeSuspensionId ? { resumeSuspensionId } : {}),
-    }));
+    const id = pendingResumeSuspensionId;
+    const answer = await activeCall(() => buyer.service.protocolRecheck({ operationId, token, ...(id ? { resumeSuspensionId: id } : {}) }));
     operation = answer?.operation ?? operation;
+    clearLifted();
+    if (id && operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) {
+      pollLiftTried = true; stopSuspended(); return { done: true };
+    }
     const verification = answer?.verification;
     if (typeof verification?.txHash === 'string' && CREATE_HASH.test(verification.txHash)) {
       record.transaction('payment-report', verification.txHash);
@@ -468,14 +465,13 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       resumeAction = entry.action ?? null;
       forcePoll = entry.forcePoll === true;
       if (pendingResumeSuspensionId !== null && completed !== 'agreementSubmit'
-        && resumeAction !== 'recoverPayment' && resumeAction !== 'recoverReported') {
+        && (operation?.status === 'agreement_pending' || operation?.status === 'settled_verified')) {
         if (typeof buyer.service.protocolRecheck !== 'function') { stopSuspended(); return await finish(); }
         currentStep = forcePoll ? 'verify-deal-poll' : 'prepare';
         try {
-          const answer = await activeCall(() => buyer.service.protocolRecheck({
-            operationId, token, resumeSuspensionId: takeResumeSuspension(),
-          }));
+          const answer = await activeCall(() => buyer.service.protocolRecheck({ operationId, token, resumeSuspensionId: pendingResumeSuspensionId }));
           operation = answer?.operation ?? operation;
+          clearLifted();
           if (operation?.state?.protocol?.sellerSuspension) { stopSuspended(); return await finish(); }
         } catch (error) { refuseStep(currentStep, error); return await finish(); }
       }
@@ -634,7 +630,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
           stepOf('payment-handoff');
           currentStep = 'payment-report';
           const reported = await activeCall(() => buyer.service.reportWalletResult({ operationId, token, txHash }));
-          operation = reported.operation; stepOf('payment-report'); completed = 'reportWalletResult';
+          operation = reported.operation; clearLifted(); stepOf('payment-report'); completed = 'reportWalletResult';
         } else if (next === 'success') {
           acceptDelivery();
           break;
@@ -694,7 +690,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     for (;;) {
       if (latch.stopped()) return false;
       if (operation?.state?.protocol?.sellerSuspension) {
-        if (pendingResumeSuspensionId === null || hasNonHostSuspension(operation)) return stopSuspended();
+        if (pendingResumeSuspensionId === null || hasNonHostSuspension(operation) || commitLiftTried) return stopSuspended();
         wait = false;
       }
       if (attempts >= COMMIT_WAIT_MAX_ATTEMPTS || clock.now() >= end) return stopPending();
@@ -707,7 +703,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       }
       wait = true;
       attempts += 1;
-      const resumeSuspensionId = takeResumeSuspension();
+      const resumeSuspensionId = pendingResumeSuspensionId;
+      if (resumeSuspensionId) commitLiftTried = true;
       let expire;
       const expired = new Promise((resolve) => { expire = resolve; });
       const timer = clock.setTimer(() => expire(DEADLINE), Math.max(0, end - clock.now()));
@@ -727,6 +724,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       } finally { clock.clearTimer(timer); }
       if (answer === DEADLINE || clock.now() >= end) return stopPending();
       operation = answer?.operation ?? operation;
+      clearLifted();
       recordAnchorHashes(record, operation);
       if (operation?.status !== 'agreement_pending') return true;
     }
@@ -735,6 +733,16 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   // One bounded active observation pass: poll while the pair stays in a poll row, stop at the window or the latch.
   async function poll(accept) {
     while (!latch.stopped() && clock.now() < tokenWindowEnd) {
+      if (operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) {
+        if (pollLiftTried || pendingResumeSuspensionId === null || resumableHostSuspensionId(operation) !== pendingResumeSuspensionId
+          || typeof buyer.service.protocolRecheck !== 'function') { stopSuspended(); return false; }
+        pollLiftTried = true;
+        const lifted = await activeCall(() => buyer.service.protocolRecheck({ operationId, token, resumeSuspensionId: pendingResumeSuspensionId }));
+        operation = lifted?.operation ?? operation; clearLifted();
+        if (operation?.state?.protocol?.sellerSuspension) { stopSuspended(); return false; }
+        if (lifted?.verification?.outcome === 'verified' && resolveNextStep(operation, 'verify-deal-poll') === 'success') { acceptDelivery(); return true; }
+        continue;
+      }
       const controller = new AbortController();
       const end = Math.min(tokenWindowEnd, clock.now() + READBACK_DEADLINE_MS);
       let expire;
@@ -749,6 +757,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       } finally { clock.clearTimer(timer); }
 
       const verification = accept(answer) ?? {};
+      clearLifted();
       const next = resolveNextStep(operation, 'verify-deal-poll');
       if (verification.outcome === 'verified' && next === 'success') { acceptDelivery(); return true; }
       if (next === 'success') {
@@ -757,6 +766,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
         return false;
       }
       if (next !== 'poll') { completed = 'verify-deal-poll'; return false; }
+      if (operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) continue;
       if (clock.now() + POLL_INTERVAL_MS >= tokenWindowEnd) {
         record.step('verify-deal-poll', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');

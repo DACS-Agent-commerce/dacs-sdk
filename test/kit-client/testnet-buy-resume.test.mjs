@@ -525,3 +525,87 @@ test('classifySavedPurchase cancelled message states an earlier transfer can sti
   assert.match(classified.message, /transfer sent earlier can still arrive/i);
   assert.match(classified.message, /wallet's payments/i);
 });
+
+test('resume keeps host-stop suspension id across non-liftable statuses and lifts it once at settled_verified', async () => {
+  // Faithful model of purchases.mjs: protocolRecheck lifts sellerSuspension only at agreement_pending and settled_verified.
+  const makeServiceModel = (initialOp, { settleOnRecheck = false, settleOnPoll = 1 } = {}) => {
+    let state = structuredClone(initialOp);
+    let pollCalls = 0;
+    const recheckArgs = [];
+    const buyer = makeBuyer();
+    buyer.on('issueApprovalChallenge', () => ({ challengeId: 'ch-1', message: 'MSG-approve' }));
+    buyer.on('approve', () => {
+      state = { ...state, status: 'payment_handoff' };
+      return { operation: structuredClone(state), payload: { content: { amount: '2500000000' } } };
+    });
+    buyer.on('prepareHandoff', () => {
+      state = { ...state, status: 'payment_handoff' };
+      return { operation: structuredClone(state), payload: { content: { amount: '2500000000' } } };
+    });
+    buyer.on('reportWalletResult', () => {
+      state = { ...state, status: 'settled_verified', state: { protocol: { ...state.state.protocol, stage: 'payment-observed' } } };
+      return { operation: structuredClone(state) };
+    });
+    buyer.on('protocolRecheck', (args) => {
+      recheckArgs.push(args);
+      if (settleOnRecheck && ['payment_handoff', 'payment_uncertain', 'broadcast_reported'].includes(state.status)) {
+        state = { ...state, status: 'settled_verified', state: { protocol: { ...state.state.protocol, stage: 'payment-observed' } } };
+      }
+      if ((state.status === 'agreement_pending' || state.status === 'settled_verified')
+        && args.resumeSuspensionId && state.state.protocol.sellerSuspension?.id === args.resumeSuspensionId) {
+        const nextProto = { ...state.state.protocol };
+        delete nextProto.sellerSuspension;
+        if (state.status === 'settled_verified') nextProto.stage = 'delivered';
+        state = { ...state, state: { protocol: nextProto } };
+        return { operation: structuredClone(state), verification: { outcome: 'verified', txHash: PAY_HASH } };
+      }
+      return { operation: structuredClone(state), verification: { outcome: state.state.protocol.sellerSuspension ? 'readback_only' : 'verified', txHash: PAY_HASH } };
+    });
+    buyer.on('verifyDeal', () => {
+      pollCalls += 1;
+      if (state.status === 'broadcast_reported' && pollCalls >= settleOnPoll) {
+        state = { ...state, status: 'settled_verified', state: { protocol: { ...state.state.protocol, stage: 'payment-observed' } } };
+      }
+      if (state.state.protocol.sellerSuspension) {
+        return { operation: structuredClone(state), verification: { outcome: 'readback_only', reason: 'writes_stopped' } };
+      }
+      state = { ...state, status: 'settled_verified', state: { protocol: { ...state.state.protocol, stage: 'delivered' } } };
+      return { operation: structuredClone(state), verification: { outcome: 'verified', txHash: PAY_HASH } };
+    });
+    return { buyer, recheckArgs, getState: () => state };
+  };
+
+  const cases = [
+    { name: 'awaiting_approval', status: 'awaiting_approval', stage: 'seller-committed', approvals: 1, sends: 1, reports: 1, settleOnRecheck: false },
+    { name: 'approved', status: 'approved', stage: 'seller-committed', approvals: 0, sends: 1, reports: 1, settleOnRecheck: false },
+    { name: 'payment_handoff', status: 'payment_handoff', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: true },
+    { name: 'payment_uncertain', status: 'payment_uncertain', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: true },
+    { name: 'broadcast_reported_delayed', status: 'broadcast_reported', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: false },
+    { name: 'settled_verified', status: 'settled_verified', stage: 'payment-observed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: false },
+  ];
+
+  for (const c of cases) {
+    const suspId = `susp_${c.name}`;
+    const initial = op(c.status, { stage: c.stage, sellerSuspension: { id: suspId, cause: 'writes_stopped' } });
+    const model = makeServiceModel(initial, { settleOnRecheck: c.settleOnRecheck });
+    const { record } = await runResume(model.buyer, initial);
+    assert.equal(record.success, true, `${c.name}: ${JSON.stringify(record.steps)}`);
+    assert.equal(model.buyer.count('approve'), c.approvals, `${c.name} approvals`);
+    assert.equal(model.buyer.sends.length, c.sends, `${c.name} sends`);
+    assert.equal(model.buyer.count('reportWalletResult'), c.reports, `${c.name} reports`);
+    assert.equal(model.recheckArgs.some((a) => a.resumeSuspensionId === suspId), true, `${c.name} passed lift id`);
+    assert.equal(model.getState().state.protocol.sellerSuspension, undefined, `${c.name} suspension lifted`);
+    assert.equal(model.getState().state.protocol.stage, 'delivered', `${c.name} delivered`);
+  }
+
+  // A suspension with any other cause is never lifted.
+  for (const status of ['awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']) {
+    const initial = op(status, { stage: 'seller-committed', sellerSuspension: { id: 'susp_other', cause: 'seller_stopped' } });
+    const model = makeServiceModel(initial);
+    const { record } = await runResume(model.buyer, initial);
+    assert.equal(record.success, false, `non-host ${status} refused`);
+    assert.equal(model.recheckArgs.length, 0, `non-host ${status} never rechecked`);
+    assert.equal(model.buyer.sends.length, 0, `non-host ${status} never sent`);
+    assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
+  }
+});
