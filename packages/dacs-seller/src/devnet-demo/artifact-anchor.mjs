@@ -349,8 +349,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       // another job's lost write after access closed.
       // It adds no transaction signature, approval or nonce; refusing it would
       // fence this lane. The source reports it (operator.mjs logs it).
-      const hash=[...hashes][0],observed=await observeSource(hash,await publicProjection(hash),undefined,{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed)}`);
+      const hash=[...hashes][0],projection=await publicProjection(hash),observed=await observeSource(hash,projection,undefined,{...laneResend,resend});
+      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed,projection)}`);
     }
   }
 
@@ -371,7 +371,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
       const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed)}`);
+      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed,projection)}`);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);
         if(current?.stage==='broadcast-started'&&current.hash===value.hash&&canonicalize(current.signedTransaction)===canonicalize(value.signedTransaction)) await journal.put(key,{...current,stage:'broadcast-accepted',included:observed.disposition==='included'});
@@ -414,7 +414,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(watch) included=await watch(included,hash,projection,()=>observeSource(hash,projection,writeProof,{resend:false}));
     // A replacement is never replaced again: publish asks for one new signature once.
     if(released(included)) return retained.supersedes?{status:'rejected',reason:`${CREATE_RELEASED}; a replacement is not replaced again`,noResend:true}:deadRefusedCreate(CREATE_RELEASED);
-    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included):''}`,noResend:true};
+    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included,projection):''}`,noResend:true};
     const own={signedProjection:projection,isKept:keptBy(projection,input.logicalAddress)};
     const record=await reader.read(input.logicalAddress,{expectedWriter:claim,expectedArtifactKind:input.artifactKind,...(input.deliveryBinding?{expectedDeliveryBinding:input.deliveryBinding}:{}),...own});
     if(record.status!=='present' || canonicalize(record.artifact)!==canonicalize(input.artifact) || record.receipt.contentHash!==input.receiptContentHash) {

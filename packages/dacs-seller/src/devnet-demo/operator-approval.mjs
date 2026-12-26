@@ -1071,10 +1071,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       else if(record&&outcome==='released')await endRecord(request,record,reason);
     }));
   };
-  // Releases the open sign lines of exactly this request, for a write its caller proved was never sent and decides again.
-  approve.releaseUnsent=(request)=>fly(serializedPolicy(evidencePath,async()=>{
+  // The caller proves that this exact write was withheld or that its closed commitment can never execute.
+  approve.releaseUnsent=(request,reason)=>fly(serializedPolicy(evidencePath,async()=>{
     for(const row of(await readPolicyLedger(evidencePath)).rows.filter(entry=>entry.signAuthorized&&entry.outcome===null&&entry.retained!==true&&JSON.stringify(entry.request)===JSON.stringify(request))){
-      appendCompletion(row,'released','unsent-at-restart',lineIds(row));
+      appendCompletion(row,'released',reason==='never-executed'?'never-executed':'unsent-at-restart',lineIds(row));
       open.delete(row.reservationId);
       for(const[held,record]of records)if(record.reservation?.reservationId===row.reservationId)records.delete(held);
     }

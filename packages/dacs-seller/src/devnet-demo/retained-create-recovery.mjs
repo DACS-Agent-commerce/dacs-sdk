@@ -3,7 +3,7 @@
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
-import { commitmentWindow } from './commitment-window.mjs';
+import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -128,10 +128,16 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   return Object.freeze({
     // What a refusal says of the write `hash` it waits for: the hash and, when its readback names its tries, when the same bytes may
     // go out again and why the last try left it pending. A write without a count was saved before the tries were kept.
-    async waitsFor(hash, { tries }) {
+    async waitsFor(hash, { tries }, projection) {
       if (!tries) return `; write ${hash}`;
       const recovery = await journal.get(recoveryKeyOf(hash)), reason = tries.count === null ? untriedReason(recovery, 'saved_before_resend_rule') : recovery?.reason ?? 'none';
-      return `; write ${hash}; ${tries.nextAt === null ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
+      const create = projection?.content?.data?.[1];
+      let noSend = tries.nextAt === null;
+      if (create?.metadata?.artifactKind === 'FinalityCommitmentRecord') {
+        noSend ||= Boolean((await journal.get(commitmentKey(projection.content)))?.commitmentClose)
+          || commitmentWindow(journal, create.data).remaining() <= 0;
+      }
+      return `; write ${hash}; ${noSend ? 'its bytes are not sent again' : `its same bytes may be sent again after ${new Date(tries.nextAt).toISOString()}`}; last try: ${reason}`;
     },
     async resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) {
       if (!(resend && observed.disposition === 'pending' && signRpc && projection?.content?.type === 'storageProgram')) return false;

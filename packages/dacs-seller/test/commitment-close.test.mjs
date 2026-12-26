@@ -5,6 +5,7 @@ import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { bindCommitmentWindow, commitmentKey, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
 import { expiredAgreement, trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { createRetainedCreateRecovery } from '../src/devnet-demo/retained-create-recovery.mjs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { findHeldWrite } from '../src/devnet-demo/wallet-lane-hold.mjs';
 
@@ -14,13 +15,13 @@ const kind = 'FinalityCommitmentRecord', wallet = 'demo/wallet/first';
 const ok = (response) => ({ result: 200, response, require_reply: false, extra: null });
 const json = (value) => Response.json(value);
 
-function order(jobId) {
-  const logicalAddress = 'dacs3:commit:' + jobId, programName = logicalToStorageProgramName(logicalAddress);
+function order(jobId, artifactKind = kind) {
+  const logicalAddress = (artifactKind === kind ? 'dacs3:commit:' : 'dacs4:deliverable:') + jobId, programName = logicalToStorageProgramName(logicalAddress);
   const artifact = { agreementHash: sha256Hex(jobId), jobId };
-  const input = { artifact, logicalAddress, artifactKind: kind, writer: claim };
-  const metadata = { logicalAddress, artifactKind: kind, artifactBinding: { writer: claim, jobId } };
+  const input = { artifact, logicalAddress, artifactKind, writer: claim };
+  const metadata = { logicalAddress, artifactKind, artifactBinding: { writer: claim, jobId } };
   const create = { programName, storageAddress: deriveStorageAddress(address, programName, 1, ''), metadata, data: artifact };
-  const content = { network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce: 1, data: ['storageProgram', create], reference_block: 99 };
+  const content = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce: 1, data: ['storageProgram', create], reference_block: 99 };
   const hash = sha256Hex(JSON.stringify(content)), tx = { hash, content, signature: { type: 'fixture' } };
   const key = commitmentKey(content);
   const intent = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content }, signedTransaction: tx, hash };
@@ -31,15 +32,15 @@ function order(jobId) {
 }
 
 // A stop follows a durable write, so reopening sees precisely its saved prefix.
-function shop(stopAt = 0) {
+function shop(stopAt = 0, sent = false) {
   const first = order('01J8N4YV7YVYQ4DB7M8T000001');
   const { key, tx, intent, entry, transfer, hash } = first;
-  const issued = { hash, signedTransaction: tx, nonce: 1, stage: 'broadcast-started' };
-  const source = new Map([entry('signed'), entry('dispatch-started'), entry('dispatch-withheld'), [lane, issued], [transfer, issued]]);
+  const issued = { hash, signedTransaction: tx, nonce: 1, stage: sent ? 'broadcast-accepted' : 'broadcast-started' };
+  const source = new Map([entry('signed'), entry('dispatch-started'), entry(sent ? 'dispatch-acknowledged' : 'dispatch-withheld'), [lane, issued], [transfer, issued]]);
   const artifacts = new Map([[key, intent], [wallet, issued]]);
   const node = { head: 100, number: 0, calls: [], owner: false, name: false, known: true };
   const saved = [];
-  let ended;
+  let ended, recovery;
   let locked = false, stopped = false, released = false;
   function save(key) {
     assert.ok(locked);
@@ -66,7 +67,7 @@ function shop(stopAt = 0) {
       switch (message) {
         case 'getAddressNonce': return json(ok(node.number));
         case 'getLastBlockNumber': return json(ok(node.head));
-        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: [] } }));
+        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
         case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
         case 'getTransactionStatus':
           assert.equal(data.hash, hash);
@@ -90,6 +91,7 @@ function shop(stopAt = 0) {
       locked = true;
       try { return await work(); } finally { locked = false; }
     } };
+    recovery = createRetainedCreateRecovery({ journal: artifactJournal, signRpc: assert.fail, now: () => 40_001, stopped: assert.fail });
     const history = createEffectHistoryReader(transport.journal);
     const withheldReopen = { eligibility: async (scope) => classifyDispatchHistory(await history.readOperation(scope)) };
     const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); } } };
@@ -101,9 +103,9 @@ function shop(stopAt = 0) {
     return () => sweepCommitments(artifactJournal);
   }
   const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
-  async function completeNext() {
+  async function completeNext(artifactKind = kind) {
     if (held().state !== 'free' || !released) return false;
-    const next = order('01J8N4YV7YVYQ4DB7M8T000002');
+    const next = order('01J8N4YV7YVYQ4DB7M8T000002', artifactKind);
     const artifactsView = journal(artifacts);
     bindCommitmentWindow(artifactsView, () => ({ agreementHash: next.intent.input.artifact.agreementHash, agreement: { terms: { deadline: 200_000 } } }), () => 40_001);
     artifacts.set(next.key, next.intent);
@@ -118,7 +120,7 @@ function shop(stopAt = 0) {
     });
     return true;
   }
-  return { open, node, saved, ended: () => ended(), first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
+  return { open, node, recovery: () => recovery, saved, ended: () => ended(), first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
 }
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
@@ -163,16 +165,57 @@ for (const [name, change] of Object.entries({
   assert.equal(await s.completeNext(), false);
 });
 
-test('a dispatch that may have left stays with readback and has no closing mark', async () => {
-  const s = shop();
-  s.source.delete(s.first.entry('dispatch-withheld')[0]);
-  s.source.set(...s.first.entry('dispatch-acknowledged'));
+test('an acknowledged commitment closes to sends and stays held on inclusion', async () => {
+  const s = shop(0, true);
   s.node.included = true;
-  await s.open()();
-  assert.equal(s.artifacts.get(s.first.key).commitmentClose, undefined);
-  assert.deepEqual(s.saved, []);
+  const sweep = s.open();
+  await sweep();
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose.hash, s.first.hash);
+  assert.deepEqual(s.saved, [s.first.key, s.first.key, s.first.key]);
+  const observed = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
+  assert.equal(await s.recovery().resendIfEligible(s.first.hash, s.first.tx, observed, { resend: true }), false);
+  assert.match(await s.recovery().waitsFor(s.first.hash, observed, s.first.tx), /bytes are not sent again/);
+  s.node.head = 116;
+  await sweep();
   assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'held');
 });
+
+for (const listed of [false, true]) {
+  const saves = listed ? 6 : 10;
+  for (let stop = 0; stop <= saves; stop++) {
+    test(`an acknowledged commitment ${listed ? 'listed in the last execution block stays held' : 'absent through the margin frees the number'}${stop ? ' after save ' + stop : ''}`, async () => {
+      const s = shop(stop, true);
+      let sweep = s.open();
+      const check = async (head) => {
+        s.node.head = head;
+        await sweep();
+        if (s.stopped()) { sweep = s.open(); await sweep(); }
+      };
+      await check(100);
+      assert.match(s.held().write.reason, /Needs block 116/);
+      if (listed) s.node.listedAt = s.first.tx.content.reference_block + 11;
+      await check(115);
+      assert.equal(s.released(), false);
+      await check(116);
+      assert.equal(s.released(), !listed);
+      if (listed) {
+        assert.match(s.held().write.reason, /not proven absent/);
+        s.node.included = true;
+        s.node.number = 1;
+        await check(5000);
+        assert.equal(s.released(), false);
+        assert.match(s.held().write.reason, /listed, awaiting readback/);
+      } else {
+        assert.equal(s.held().state, 'free');
+        assert.equal(await s.completeNext('Deliverable'), true);
+        assert.equal(s.source.get(lane).signedTransaction.content.data[1].metadata.artifactKind, 'Deliverable');
+        assert.equal(s.saved.filter((key) => key === 'approval').length, 1);
+      }
+      assert.equal(s.saved.length, saves);
+    });
+  }
+}
 
 test('a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
   const { entry, key, intent, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
@@ -203,4 +246,20 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
   const before = calls;
   assert.equal((await prove(line, path, [])).reason, 'wallet-asked');
   assert.equal(calls, before);
+});
+
+test('a saved proof must cover all execution and safety blocks before retirement resumes', async () => {
+  const s = shop(5, true), sweep = s.open();
+  await sweep();
+  s.node.head = 115;
+  await sweep();
+  s.node.head++;
+  await sweep();
+  assert.ok(s.stopped());
+  const close = s.artifacts.get(s.first.key).commitmentClose;
+  assert.equal(close.proven, true);
+  close.needed--;
+  await s.open()();
+  assert.equal(s.released(), false);
+  assert.equal(s.held().state, 'held');
 });

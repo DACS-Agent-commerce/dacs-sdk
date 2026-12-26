@@ -3,6 +3,7 @@
 import { createHash } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
@@ -42,7 +43,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (value?.hash === hash && value.signedTransaction && !isDeepStrictEqual(value.signedTransaction, tx)) invalid();
     }
     const wallets = walletRows.filter(([name, value]) => name.startsWith('demo/wallet/') && value?.hash === hash);
-    if (wallets.some(([, value]) => value.stage !== 'broadcast-started' || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
+    if (wallets.some(([, value]) => !['broadcast-started', 'broadcast-accepted'].includes(value.stage) || value.included === true || !isDeepStrictEqual(value.signedTransaction, tx))) return null;
     const { request } = await authenticate(row, tx, sourceRows, walletRows);
     return { scope: { operationId, lane, hash }, tx, request, wallets };
   }
@@ -52,7 +53,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   async function retire(key, row, { tx, request, wallets }) {
     const { hash } = tx;
     requireOwnership();
-    await approve.releaseUnsent?.(request);
+    await approve.releaseUnsent?.(request, 'never-executed');
     for (const name of [`devnet/native-transfer/${hash}`, lane]) {
       const current = await source.get(name);
       if (current?.hash !== hash) continue;
@@ -81,11 +82,15 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const { tx, scope } = kept;
     if (row.commitmentClose?.proven) {
       const { closingBlock, nonce, head, needed } = row.commitmentClose;
-      if (nonce !== tx.content.nonce || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < tx.content.reference_block
-        || !Number.isSafeInteger(head) || !Number.isSafeInteger(needed) || head < needed) invalid();
+      const reference = tx.content.reference_block;
+      if (nonce !== tx.content.nonce || !Number.isSafeInteger(reference) || reference < 0
+        || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < reference || !/^[0-9a-f]{64}$/.test(closingBlock.hash)
+        || !Number.isSafeInteger(needed) || needed !== closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS
+        || !Number.isSafeInteger(head) || head < needed) invalid();
       return retire(key, row, kept);
     }
-    if ((await withheldReopen.eligibility(scope)).status !== 'never-transmitted') return;
+    const { status } = await withheldReopen.eligibility(scope);
+    if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
     const save = async (change) => {
       requireOwnership();
       const last = await journal.get(key);
@@ -98,7 +103,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (!prove) return;
     const result = await closedCommitmentProof({ chain, pins, address: owner, tx, closingBlock: row.commitmentClose.closingBlock,
       save: (closingBlock) => save({ closingBlock }) });
-    if (result.proven && (await withheldReopen.eligibility(scope)).status !== 'never-transmitted') return;
+    if (result.proven && (await withheldReopen.eligibility(scope)).status !== status) return;
     const change = { reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
     if (Object.keys(change).some((field) => row.commitmentClose[field] !== change[field])) await save(change);
     if (result.proven) await retire(key, row, kept);
