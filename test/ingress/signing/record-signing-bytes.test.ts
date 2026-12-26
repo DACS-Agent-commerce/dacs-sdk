@@ -1,12 +1,15 @@
 // Gives signingBytesFor one record of every listed type, made and signed by the package's own signers with keys made
 // in memory, and records that it has to refuse.
+import { createHash } from "node:crypto";
 import { beforeAll, describe, expect, it, vi } from "vitest";
+import { canonicalize } from "../../../src/canonical/jcs.js";
 import { contentHash } from "../../../src/canonical/hash.js";
 import { createFixedPriceAgreementSigningPlan } from "../../../src/negotiate/fixedPriceExchange.js";
 import { evaluateRailAvailabilitySelection } from "../../../src/registry/railAvailability.js";
 import { commitmentReceiptTime } from "../../../src/wire/commitment.js";
 import * as validation from "../../../src/wire/validate.js";
 import { WireError } from "../../../src/wire/index.js";
+import { wireEnvelopeSigningBytes, type WireRequestPayload } from "../../../src/wire/envelope.js";
 import { bytes, committedPurchase } from "../../wire/committedPurchaseFixture.js";
 import {
   identityBundleHash, signComponentArtifact, siwdBundleResource, verifyComponentSignature, type ComponentSignature, type DomainSeparator,
@@ -25,7 +28,7 @@ import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../../../src/ingre
 import { SIGNING_PAIRS, type SigningInput, type SigningPair } from "../../../src/ingress/v1/signing/signing-bytes.js";
 import { isRailDefinitionWire, isRecipeDescriptor } from "../../../src/registry/resolve.js";
 import { SELLER, SELLER_SEED } from "../../helpers/durableFulfilmentHarness.js";
-import { RUNS, text, type Used } from "./signer-runs.js";
+import { fixedSigningExamples, RUNS, text, type Used } from "./signer-runs.js";
 
 type RecordType = SigningPair["recordType"];
 type Json = Record<string, unknown>;
@@ -101,6 +104,61 @@ async function existingBytes(type: RecordType, draft: Json): Promise<string> {
   });
   return seen;
 }
+
+// Build the signed text directly from the fixed input, independently of the record hash and signing helpers.
+function referenceBytes(domain: string, record: unknown, omitted: string[]): Buffer {
+  const scope = Object.fromEntries(Object.entries(record as Json).filter(([name]) => !omitted.includes(name)));
+  const digest = createHash("sha256").update(canonicalize(scope)).digest("hex");
+  return Buffer.concat([Buffer.from(domain, "utf8"), Buffer.from(digest, "ascii")]);
+}
+
+describe("fixed purchase messages", () => {
+  let examples: Awaited<ReturnType<typeof fixedSigningExamples>>;
+  beforeAll(async () => { examples = await fixedSigningExamples(); });
+
+  it.each(TYPES)("matches every byte given to the signer or verifier of %s", (type) => {
+    const { domain, passes } = KINDS[type];
+    const { record, bytes: observed } = examples[type];
+    const expected = referenceBytes(domain, record, type === "IdentityBundle" ? ["presentation"] : ["signature", "signatures"]);
+    expect(Buffer.from(given(signingBytesFor(record, type, passes)).bytes)).toStrictEqual(expected);
+    expect(observed.length).toBeGreaterThan(0);
+    for (const message of observed) expect(Buffer.from(message, "latin1")).toStrictEqual(expected);
+  });
+
+  it("matches the payment evidence as well as delivery evidence", () => {
+    const { jobId, observedAt, signature } = examples.SettlementEvidence.record as Json;
+    const payment = {
+      evidenceVersion: "1", jobId, phase: "pay-dem", outcome: "success", observedAt, signature,
+      paymentTxRefs: [{ kind: "demos", txHash: "a".repeat(64), blockNumber: 1 }],
+      paymentAmount: { currency: "DEM", amount: "1" },
+      settlementFinality: { model: "bft-final", finalityObservedAt: observedAt },
+    };
+    const input = given(signingBytesFor(payment, "SettlementEvidence", isSettlementEvidence));
+    expect(Buffer.from(input.bytes)).toStrictEqual(referenceBytes("dacs-evidence:v1:", payment, ["signature", "signatures"]));
+  });
+
+  it("matches the audit source commitment sent to the signer", () => {
+    const { record, bytes: observed } = examples.audit;
+    const expected = referenceBytes("dacs-x-seller-fulfilment-audit-source:v1:", record, ["signature"]);
+    expect(observed.map(message => Buffer.from(message, "latin1"))).toStrictEqual([expected]);
+  });
+
+  it("covers the complete request and response payloads", async () => {
+    const { scope } = await committedPurchase();
+    const request: WireRequestPayload = {
+      ...scope.request, version: "1", kind: "request", method: "POST", path: "/dacs/v1/commitments",
+      seller: scope.seller, listingPin: scope.listingPin, profile: scope.binding.profile,
+      bodyHash: createHash("sha256").update(canonicalize(scope.request)).digest("hex"),
+      nonce: Buffer.alloc(16, 1).toString("base64url"), expiresAt: scope.now + 1_000,
+    };
+    const requestHash = createHash("sha256").update(canonicalize(request)).digest("hex");
+    const response = { ...request, kind: "response" as const, requestHash, status: 200 };
+    for (const payload of [request, response]) {
+      const expected = Buffer.from(`dacs-seller-http:v1:${payload.kind}:${canonicalize(payload)}`, "utf8");
+      expect(wireEnvelopeSigningBytes(payload)).toStrictEqual(expected);
+    }
+  });
+});
 
 describe("signing bytes of a whole record", () => {
   it("has one row here for every listed type", () => {

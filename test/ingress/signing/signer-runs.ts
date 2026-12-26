@@ -1,6 +1,6 @@
 // For every listed pair, a run of the package's own signer or check of that record, with a key made in memory. Each run
 // gives the record and the bytes that the signer or check handed to its wallet or signature check.
-import { generateKeyPairSync, sign, type KeyObject } from "node:crypto";
+import { sign, type KeyObject } from "node:crypto";
 import { expect } from "vitest";
 import {
   checkListingRevocation, contentHash, deriveFixedPriceAgreement, identityBundleHash, publishListingCore, resolveRail, resolveRecipe,
@@ -11,7 +11,7 @@ import {
 import { encodeAddressSegment, sha256Hex, stripSignature } from "../../../src/canonical/index.js";
 import type { SigningPair } from "../../../src/ingress/v1/signing/signing-bytes.js";
 import { fixture } from "../../helpers/durableFulfilmentHarness.js";
-import { commitPurchase, tp1Listing, type SeededParty } from "../../wire/commitmentFixture.js";
+import { commitPurchase, ed25519KeyPair, tp1Listing, type SeededParty } from "../../wire/commitmentFixture.js";
 
 const JOB = "01ARZ3NDEKTSV4RRFFQ69G5FAV";
 const NOW = Date.UTC(2026, 5, 1);
@@ -25,8 +25,8 @@ export interface Used { readonly record: unknown; readonly bytes: readonly strin
 interface Wallet extends SeededParty { readonly signed: string[]; readonly publicKey: Uint8Array }
 
 /** A wallet with a key made now. It writes down every message it signs. */
-function wallet(): Wallet {
-  const { privateKey, publicKey } = generateKeyPairSync("ed25519");
+function wallet(seed?: number): Wallet {
+  const { privateKey, publicKey } = ed25519KeyPair(seed);
   const rawKey = Uint8Array.from((publicKey.export({ format: "der", type: "spki" }) as Buffer).subarray(-32));
   const raw = Buffer.from(rawKey).toString("hex");
   const signed: string[] = [];
@@ -50,8 +50,7 @@ const railAuthority = (): ListingRailAuthorityInput => ({
 });
 
 /** Publishes a Listing with the publisher, then reads it with the ordered Listing check. */
-async function listingRun(): Promise<{ listing: Used; bundle: Used }> {
-  const seller = wallet();
+async function listingRun(seller = wallet()): Promise<{ listing: Used; bundle: Used }> {
   const draft = stripSignature(tp1Listing({ seller }).listing as unknown as Record<string, unknown>) as unknown as ListingDraft;
   seller.signed.length = 0;
   let published: Record<string, unknown> = {};
@@ -88,8 +87,7 @@ async function listingRun(): Promise<{ listing: Used; bundle: Used }> {
 }
 
 /** Signs a revocation marker and lets the revocation check read it. */
-async function revocationRun(): Promise<Used> {
-  const seller = wallet();
+async function revocationRun(seller = wallet()): Promise<Used> {
   const { listing, pin } = tp1Listing({ seller });
   seller.signed.length = 0;
   const listingContentHash = pin.contentHash;
@@ -114,9 +112,7 @@ async function revocationRun(): Promise<Used> {
 }
 
 /** Signs a recipe, resolves it from a registry, and runs a Vet with it that signs a result and its composite record. */
-async function vetRun(): Promise<{ recipe: Used; result: Used; composite: Used }> {
-  const steward = wallet();
-  const verifier = wallet();
+async function vetRun(steward = wallet(), verifier = wallet()): Promise<{ recipe: Used; result: Used; composite: Used }> {
   const descriptor: RecipeDescriptor = {
     recipeVersion: 1, scheme: "domain",
     defaultMethod: { kind: "consensus-backed-proxy", endpoint: { method: "GET", urlTemplate: "https://authority.example/claim/{identifier}" } },
@@ -191,8 +187,7 @@ async function vetRun(): Promise<{ recipe: Used; result: Used; composite: Used }
 }
 
 /** Signs a rail definition and resolves it through the rail registry. */
-async function railRun(): Promise<Used> {
-  const steward = wallet();
+async function railRun(steward = wallet()): Promise<Used> {
   const rail = await signWith(steward, {
     ...RAIL, railType: "demos-native", asset: { kind: "native-dem", symbol: "DEM", decimals: 9 }, network: { kind: "demos" },
     phaseHandler: "pay-dem", parameters: {}, availability: "live",
@@ -225,9 +220,7 @@ async function railRun(): Promise<Used> {
 }
 
 /** Both parties sign a fixed-price Agreement, and the seller signs the commitment to it. */
-async function agreementRun(): Promise<{ agreement: Used; commitment: Used }> {
-  const buyer = wallet();
-  const seller = wallet();
+async function agreementRun(buyer = wallet(), seller = wallet()): Promise<{ agreement: Used; commitment: Used }> {
   const { listing, pin } = tp1Listing({ seller });
   const vetRecordRef = { anchor: { kind: "storage-program" as const, locator: "vet" }, contentHash: "a".repeat(64) };
   const draft = deriveFixedPriceAgreement({
@@ -249,8 +242,17 @@ async function agreementRun(): Promise<{ agreement: Used; commitment: Used }> {
 }
 
 /** Delivers a paid job; the seller signs the evidence of it. */
-async function evidenceRun(): Promise<Used> {
-  const { request, deps } = fixture();
+async function evidenceRun(): Promise<Used & { audit: Used }> {
+  const { request, deps, store } = fixture();
+  const auditBytes: string[] = [];
+  const signer = deps.auditSourceCommitmentSigner;
+  deps.auditSourceCommitmentSigner = {
+    ...signer,
+    sign: (bytes, context) => {
+      auditBytes.push(text(bytes));
+      return signer.sign(bytes, context);
+    },
+  };
   const signed: string[] = [];
   let record: unknown;
   const { evidenceSigner, anchorEvidence } = deps;
@@ -266,7 +268,21 @@ async function evidenceRun(): Promise<Used> {
     return anchorEvidence(input);
   };
   expect((await runFulfilmentCore(request, deps)).decision).toBe("completed");
-  return { record, bytes: signed };
+  return { record, bytes: signed, audit: { record: store.handoffValue?.auditSourceCommitment, bytes: auditBytes } };
+}
+
+/** Fixed participants and clocks for reproducible examples of the messages seen by signers. */
+export async function fixedSigningExamples() {
+  const { listing, bundle } = await listingRun(wallet(17));
+  const { recipe, result, composite } = await vetRun(wallet(18), wallet(19));
+  const { agreement, commitment } = await agreementRun(wallet(12), wallet(17));
+  const evidence = await evidenceRun();
+  return {
+    Listing: listing, IdentityBundle: bundle, RevocationMarker: await revocationRun(wallet(17)),
+    RecipeDescriptor: recipe, VerifyResult: result, CompositeVerificationRecord: composite,
+    RailDefinition: await railRun(wallet(18)), PayeeBoundAgreementDocument: agreement,
+    FinalityCommitmentRecord: commitment, SettlementEvidence: evidence, audit: evidence.audit,
+  };
 }
 
 export const RUNS: Record<SigningPair["recordType"], () => Promise<Used>> = {
