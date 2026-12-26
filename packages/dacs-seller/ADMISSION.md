@@ -52,8 +52,8 @@ per-buyer window. New jobs at the job limit return peer_job_capacity (503) befor
 The host's durable agent excludes a saved session from this limit only after the transport store records job
 retirement and no transport source still holds its slot. Saved sessions, payment history and retry answers remain
 available after retirement and restart. Without transport retirement proof, a saved session still counts.
-A committed order without a report can occupy a place indefinitely. A payment included before the deadline can
-still be reported after it. Review all three settings together. Raising `maxJobs` alone leaves both record limits unchanged.
+A payment included before the deadline can still be reported after it, so a committed order keeps its place until the
+seller can prove its outcome. Review all three settings together. Raising `maxJobs` alone leaves both record limits unchanged.
 
 After closure and the retention windows, an order with a context, proposal and one commitment route keeps three
 rows, one per route, until retirement. Each counts against both record limits. Each additional reserved route
