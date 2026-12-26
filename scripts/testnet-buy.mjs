@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, TOKEN_WINDOW_ELAPSED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
 export const RUN_USAGE_EXIT = 2;
@@ -311,7 +311,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       const windowState = computeTokenWindowEnd(resumeOp, { clock, now: wallNow, tokenWindowMs: TOKEN_WINDOW_MS });
       tokenWindowEnd = windowState.tokenWindowEnd;
       if (windowState.remainingMs <= 0) {
-        io.stdout.write(`${TOKEN_WINDOW_ELAPSED_MESSAGE}\n`);
+        io.stdout.write(`${formatTokenWindowElapsedMessage({ status: resumeOp.status })}\n`);
         record.step('readback', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');
         record.stop = { reason: 'unknown-outcome', code: 'token_window_elapsed' };
@@ -420,6 +420,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
       }
       inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported',
         'payment_uncertain', 'publication_handoff', 'publication_uncertain'].includes(retained.operation.status);
+    } else if (!latch.stopped()) {
+      const saved = readSavedPurchaseMeta(stateDir);
+      io.stdout.write(`${formatTokenWindowElapsedMessage({ status: saved?.status })}\n`);
     }
     const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
       token: opened.token, clock, tokenWindowEnd: latch.stopped() ? clock.now() : opened.tokenWindowEnd });

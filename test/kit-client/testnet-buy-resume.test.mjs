@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, resumePurchase } from '../../scripts/testnet-buy/steps.mjs';
-import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage } from '../../scripts/testnet-buy/resume.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage } from '../../scripts/testnet-buy/resume.mjs';
 
 const ACCOUNT = 'local:TEST-buyer-address';
 const WALLET = 'TEST-buyer-address';
@@ -438,4 +438,26 @@ test('a host-stop suspension that remains set after one resume attempt stops wit
   assert.equal(calls.length, 1);
   assert.equal(calls[0].resumeSuspensionId, 'susp_h');
   assert.deepEqual(record.stop, { reason: 'refused', code: 'purchase_suspended' });
+});
+
+test('formatTokenWindowElapsedMessage reports unreadable window, payment state and wallet check without advising readback', () => {
+  for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified', 'payment_failed', 'payment_mismatch']) {
+    const msg = formatTokenWindowElapsedMessage({ status });
+    assert.match(msg, /can no longer read/i);
+    assert.match(msg, /A payment was handed out/);
+    assert.match(msg, /wallet's payments/i);
+    assert.doesNotMatch(msg, /readback/i);
+  }
+  for (const status of ['agreement_pending', 'awaiting_approval', 'approved', 'expired', 'agreement_rejected']) {
+    const msg = formatTokenWindowElapsedMessage({ status });
+    assert.match(msg, /can no longer read/i);
+    assert.match(msg, /No payment was handed out/);
+    assert.match(msg, /wallet's payments/i);
+    assert.doesNotMatch(msg, /readback/i);
+  }
+  const unknown = formatTokenWindowElapsedMessage();
+  assert.match(unknown, /can no longer read/i);
+  assert.match(unknown, /could not be determined/i);
+  assert.match(unknown, /wallet's payments/i);
+  assert.doesNotMatch(unknown, /readback/i);
 });

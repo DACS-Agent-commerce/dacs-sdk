@@ -25,8 +25,21 @@ const REFUSED_STATUSES = new Set(['agreement_rejected', 'payment_failed', 'payme
 /** PURCHASE_SUSPENDED_MESSAGE reports a suspension that restarting this command does not clear. */
 export const PURCHASE_SUSPENDED_MESSAGE = 'The saved purchase is suspended and cannot be continued automatically by this command. Do not pay again; inspect the saved suspension and check the wallet\'s payments before starting any new purchase.';
 
-/** TOKEN_WINDOW_ELAPSED_MESSAGE explains what helps once the 14-minute token window has ended. */
-export const TOKEN_WINDOW_ELAPSED_MESSAGE = 'The 14-minute token window has ended; nothing new was signed or sent. Run readback on this same state directory before starting any new purchase in a new state directory.';
+const UNPAID_REFUSED_STATUSES = new Set(['agreement_rejected', 'terms_changed', 'superseded']);
+const PAID_ENDED_STATUSES = new Set(['payment_failed', 'payment_mismatch']);
+
+/** formatTokenWindowElapsedMessage({ status }) explains that this version can no longer read the purchase after 14 minutes. */
+export function formatTokenWindowElapsedMessage({ status } = {}) {
+  const paymentLine = PAID_PURCHASE_STATUSES.has(status) || PAID_ENDED_STATUSES.has(status)
+    ? 'A payment was handed out for the saved purchase.'
+    : (UNPAID_OPEN_STATUSES.has(status) || status === 'expired' || UNPAID_REFUSED_STATUSES.has(status)
+      ? 'No payment was handed out for the saved purchase.'
+      : 'Whether a payment was handed out could not be determined from the saved state.');
+  return `The 14-minute token window has ended; this version can no longer read this purchase. This start signed and sent nothing. ${paymentLine} Check the wallet's payments before starting any new purchase.`;
+}
+
+/** TOKEN_WINDOW_ELAPSED_MESSAGE is the fallback elapsed-window message when no saved status is supplied. */
+export const TOKEN_WINDOW_ELAPSED_MESSAGE = formatTokenWindowElapsedMessage();
 
 const refusal = (code, message, extra = {}) => Object.assign(new Error(message), { code, ...extra });
 

@@ -750,7 +750,10 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
   assert.equal(await runTestnetBuy({ argv: buyArgv(expiredWindowWorld), io: windowTerm.io, clock: cliClock() }), 1);
   assert.equal(windowStarted, 0);
   assert.equal((await readRecord(expiredWindowWorld.resultPath)).stop.code, 'token_window_elapsed');
-  assert.match(windowTerm.written(), /readback/i);
+  assert.doesNotMatch(windowTerm.written(), /readback/i);
+  assert.match(windowTerm.written(), /can no longer read/i);
+  assert.match(windowTerm.written(), /no payment was handed out/i);
+  assert.match(windowTerm.written(), /wallet's payments/i);
 
   // Busy directory held by another run refuses state_dir_busy.
   const busyWorld = await setup(t);
@@ -865,8 +868,14 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
           verifyDeal: async () => { reads += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
         } };
     };
-    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
+    const term = terminal();
+    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: term.io, clock }), 1);
     const record = await readRecord(world.resultPath), step = record.steps.find((row) => row.step === 'readback');
+    if (scenario === 'expired') {
+      assert.doesNotMatch(term.written(), /readback/i);
+      assert.match(term.written(), /can no longer read/i);
+      assert.match(term.written(), /wallet's payments/i);
+    }
     if (['unenrolled', 'revoked', 'different-seller'].includes(scenario)) {
       assert.equal(reads, 0);
       assert.equal(step.code, 'seller_not_enrolled');
