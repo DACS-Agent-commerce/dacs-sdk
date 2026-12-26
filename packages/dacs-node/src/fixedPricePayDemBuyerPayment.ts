@@ -21,6 +21,7 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { recheckPayDemBuyerListing } from "./payDemBuyerListing.js";
 import { DacsPayDemDeadlinePassedError } from "./payDemOrderDeadline.js";
 import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import type {
@@ -167,6 +168,9 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             typeof payee !== "string" || payer === null || seller === null ||
             payee !== seller || binding.payeeAddress !== payee ||
             artifact.jobId !== operation.order.jobId ||
+            artifact.listingRef.listingId !== application.listing.listingId ||
+            artifact.listingRef.version !== application.listing.listingVersion ||
+            artifact.listingRef.contentHash !== application.listingContentHash ||
             artifact.terms.price.currency !== "DEM" ||
             agreement.agreementHash !== contentHash(
               artifact as unknown as Record<string, unknown>,
@@ -183,6 +187,7 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             "pay-dem-payment-authority-invalid",
           );
         }
+        await recheckPayDemBuyerListing(context, rail, application, plan);
         const authority = Object.freeze({
           authorityVersion: "1" as const,
           jobId: operation.order.jobId,

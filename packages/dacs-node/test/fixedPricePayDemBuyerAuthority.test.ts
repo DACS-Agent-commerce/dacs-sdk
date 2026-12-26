@@ -1,6 +1,8 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { contentHash } from "@kynesyslabs/dacs/canonical";
+import {
+  canonicalize, contentHash, encodeAddressSegment, listingAddress, sha256Hex,
+} from "@kynesyslabs/dacs/canonical";
 import { demosAgentClaimRef } from "@kynesyslabs/dacs/identity";
 
 import { createDacsGuardedPayDemPurchasePlanV1 } from "../src/guardedCommands.js";
@@ -15,8 +17,14 @@ import { DEMOS_PAYEE, DEMOS_PAYER } from "./helpers/walletSpendDemosNode.js";
 const loaded = vi.hoisted(() => ({
   application: {} as Record<string, unknown>,
   agreement: {} as Record<string, unknown>,
+  readJson: vi.fn<(url: string) => unknown>(),
 }));
 
+vi.mock("../src/publicJson.js", () => ({ readDacsPublicJsonV1: loaded.readJson }));
+vi.mock("@kynesyslabs/dacs/crypto", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@kynesyslabs/dacs/crypto")>()),
+  ed25519Verify: () => true,
+}));
 vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@kynesyslabs/dacs")>()),
   isAuthenticatedRailDefinition: () => true,
@@ -43,21 +51,79 @@ const SELLER = demosAgentClaimRef(DEMOS_PAYEE);
 const DEADLINE = 1_000_000;
 const REQUEST_HASH = "e".repeat(64);
 const RAIL = { railId: "demos-native:DEM", railVersion: 1 };
+const LISTING_REF = `stor-${"6".repeat(40)}`;
+const MARKER_REF = `stor-${"7".repeat(40)}`;
+const SIGNATURE = "A".repeat(86);
+
+function listing(seller = SELLER) {
+  return {
+    dacsVersion: "1", listingId: "stored-result", listingVersion: 1,
+    seller: {
+      displayName: "Seller", publicEndpoint: "https://seller.example/buy",
+      identity: {
+        bundleVersion: "1", presentedBy: seller, presentedAt: 1, claims: [{ ref: seller }],
+        presentation: { kind: "per-claim", signatures: [{ ref: seller, signature: SIGNATURE }] },
+      },
+    },
+    offering: {
+      title: "Result", description: "Stored result", category: "software.service", tags: ["dacs"],
+      deliverable: { kind: "storage-program", accessModel: "public" },
+    },
+    buyerRequirement: { requirementVersion: "1", required: [] },
+    pipeline: [
+      { kind: "negotiate-fixed-price" }, { kind: "commit-payee-bound-agreement" },
+      { kind: "pay-dem", parameters: { rail: RAIL.railId } }, { kind: "deliver-storage-program" },
+    ],
+    pricing: { kind: "fixed", price: { amount: "1", currency: "DEM" } },
+    acceptedRails: [{ ...RAIL, parameters: { network: "demos", payTo: DEMOS_PAYEE } }],
+    terms: { deadlineSecAfterCommit: 3_600 }, validity: { notBefore: 1 },
+    signature: { algorithm: "ed25519", signer: seller, value: SIGNATURE },
+  };
+}
+
+const LISTING_HASH = contentHash(listing());
+
+function publication(revoked = false) {
+  const pin = { listingId: "stored-result", listingVersion: 1, listingContentHash: LISTING_HASH };
+  const marker = { ...pin, revokedAt: 2, signature: listing().signature };
+  const revocation = {
+    ...pin, sellerPrimaryClaim: SELLER,
+    logicalAddress: `dacs1-revoked:${encodeAddressSegment(SELLER)}:stored-result:v1`,
+    markerAnchor: { kind: "storage-program", locator: MARKER_REF }, markerContentHash: contentHash(marker),
+  };
+  const index = {
+    indexVersion: "1", generatedAt: 2, seller: SELLER,
+    listings: [{
+      listingId: pin.listingId, version: 1, contentHash: LISTING_HASH,
+      anchor: { kind: "storage-program", locator: LISTING_REF },
+      ...(revoked ? { status: "revoked", revocation } : { status: "active" }),
+    }],
+  };
+  const listings = { indexUrl: "https://seller.example/index", indexHash: `sha256-${sha256Hex(canonicalize(index))}` };
+  loaded.readJson.mockImplementation((url) => url === listings.indexUrl
+    ? index : { dacs: { dacsVersion: "1", listings } });
+  return {
+    readAnchor: vi.fn(async (ref: string): Promise<Record<string, unknown> | null> =>
+      ref === LISTING_REF ? listing() : ref === MARKER_REF ? marker : null),
+    resolveDemosAnchorReceipt: vi.fn(async (anchor: unknown) => anchor),
+    verifyDemosAnchorReceipt: vi.fn(async () => true),
+  };
+}
 
 /** Resolves the payment authority of one order at this time of the buyer's database. */
-function resolveAt(readTime: number, order: Readonly<Record<string, unknown>> = {}) {
+function resolveAt(
+  readTime: number | (() => number), order: Readonly<Record<string, unknown>> = {}, adapter = publication(),
+) {
   const artifact = signedAgreement(JOB_ID, DEADLINE);
+  artifact.listingRef = { listingId: "stored-result", version: 1, contentHash: LISTING_HASH };
   loaded.agreement = { artifact, agreementHash: contentHash(artifact) };
   loaded.application = {
-    listingRef: "stor-test-listing", requestHash: REQUEST_HASH,
-    listing: {
-      pipeline: [{ kind: "vet" }, { kind: "agree" }, { kind: "pay-dem" }, { kind: "deliver" }],
-      acceptedRails: [{ ...RAIL, parameters: { network: "demos", payTo: DEMOS_PAYEE } }],
-    },
+    listingRef: LISTING_REF, requestHash: REQUEST_HASH, listing: listing(),
+    listingContentHash: LISTING_HASH, listingLogicalAddress: listingAddress(SELLER, "stored-result", 1),
   };
   const effectId = `purchase:${JOB_ID}:${REQUEST_HASH}`;
   const plan = createDacsGuardedPayDemPurchasePlanV1({
-    effectId, jobId: JOB_ID, listingRef: "stor-test-listing", requestHash: REQUEST_HASH,
+    effectId, jobId: JOB_ID, listingRef: LISTING_REF, requestHash: REQUEST_HASH,
     buyerAuthority: BUYER, sellerAuthority: SELLER, payer: DEMOS_PAYER, payee: DEMOS_PAYEE,
     railId: RAIL.railId, serviceAmount: "1", maximumServiceAmount: "1", maximumTotalDebitDem: "2",
     maximumDemosStorageWriteFeeDem: { buyer: "1", seller: "1" },
@@ -65,9 +131,9 @@ function resolveAt(readTime: number, order: Readonly<Record<string, unknown>> = 
   const { resolveAuthority } = createDacsFixedPricePayDemBuyerPaymentV1({
     context: {
       role: "buyer", authority: BUYER, peerAuthority: SELLER,
-      demos: { payDem: { rail: { address: `0x${DEMOS_PAYER}` } } },
+      demos: { adapter, payDem: { rail: { address: `0x${DEMOS_PAYER}` } } },
       database: {
-        readTime: () => readTime,
+        readTime: typeof readTime === "function" ? readTime : () => readTime,
         loadEffectInput: (_kind: string, id: string) => id === effectId ? plan : undefined,
       },
     },
@@ -89,6 +155,60 @@ function resolveAt(readTime: number, order: Readonly<Record<string, unknown>> = 
     retained: { role: "buyer", jobId: JOB_ID, localBindingHash: "8".repeat(64), application: {} },
   } as never));
 }
+
+describe("the Listing at the first DEM payment authority", () => {
+  it("requires an active Listing after the Agreement", async () => {
+    const adapter = publication(true);
+    await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+      status: "operator-action", reasonCode: "pay-dem-listing-revoked",
+    });
+    expect(adapter.readAnchor.mock.calls).toEqual([[LISTING_REF], [MARKER_REF]]);
+  });
+
+  it.each([
+    ["content", () => ({ ...listing(), listingVersion: 2 })],
+    ["price", () => ({ ...listing(), pricing: { kind: "fixed", price: { amount: "0.5", currency: "DEM" } } })],
+    ["seller", () => listing(BUYER)],
+    ["recipient", () => ({ ...listing(), acceptedRails: [{ ...RAIL, parameters: { network: "demos", payTo: DEMOS_PAYER } }] })],
+    ["network", () => ({ ...listing(), acceptedRails: [{ ...RAIL, parameters: { network: "other", payTo: DEMOS_PAYEE } }] })],
+  ] as const)("requires the agreed %s", async (_field, changed) => {
+    const adapter = publication();
+    adapter.readAnchor.mockResolvedValueOnce(changed());
+    await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+      status: "operator-action", reasonCode: "pay-dem-listing-terms-changed",
+    });
+    expect(adapter.readAnchor.mock.calls).toEqual([[LISTING_REF]]);
+  });
+
+  it.each(["read", "missing", "partial", "receipt", "verification", "index", "marker"])(
+    "waits for the Listing when the %s is unavailable and reads it again", async (part) => {
+      const adapter = publication(part === "marker");
+      if (part === "read") adapter.readAnchor.mockRejectedValueOnce(new Error("unavailable"));
+      if (part === "missing") adapter.readAnchor.mockResolvedValueOnce(null);
+      if (part === "partial") adapter.readAnchor.mockResolvedValueOnce({ ...listing(), offering: {} });
+      if (part === "receipt") adapter.resolveDemosAnchorReceipt.mockResolvedValueOnce(null);
+      if (part === "verification") adapter.verifyDemosAnchorReceipt.mockResolvedValueOnce(false);
+      if (part === "index") loaded.readJson.mockReturnValueOnce(null);
+      if (part === "marker") adapter.readAnchor.mockResolvedValueOnce(listing()).mockResolvedValueOnce(null);
+      await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+        status: "pending-retry", reasonCode: "pay-dem-listing-recheck-unavailable",
+      });
+      const reopened = publication();
+      await expect(resolveAt(DEADLINE, {}, reopened)).resolves.toMatchObject({ jobId: JOB_ID });
+      expect(reopened.readAnchor.mock.calls).toEqual([[LISTING_REF]]);
+    },
+  );
+
+  it("checks the Agreement deadline after the Listing read", async () => {
+    const adapter = publication();
+    let now = DEADLINE;
+    adapter.readAnchor.mockImplementation(async () => {
+      now += 1;
+      return listing();
+    });
+    await expect(resolveAt(() => now, {}, adapter)).rejects.toBeInstanceOf(DacsPayDemDeadlinePassedError);
+  });
+});
 
 describe("the payment authority of a DEM order at its deadline", () => {
   it("stands up to the deadline in the signed terms", async () => {
