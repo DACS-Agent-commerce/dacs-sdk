@@ -417,7 +417,6 @@ export function protocolApprovalFields(operation) {
   };
 }
 
-// Pure status projection for MCP and the portal (no network). A view marked
 // A paid buyer may name the latest undecided report to request a signed state read. The report proves no suspension.
 function pendingPaymentId(row, time) {
   const p = row?.state?.protocol;
@@ -431,6 +430,7 @@ const lateResume = (p, time) => {
   return match && time >= sellerSessionEnd(p) ? match : null;
 };
 
+// Pure status projection for MCP and the portal (no network). A view marked
 // notSaved is one check's own result that lost to newer saved progress: its
 // fields describe that check only, and it offers nothing to sign.
 export function protocolView(operation, deadlineOptions = {}) {
