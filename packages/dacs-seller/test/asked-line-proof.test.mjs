@@ -452,6 +452,21 @@ test('an asked line that names no reference block stays readable and held, and n
   assert.match(told()[0].says, /does not name the block its transaction refers to, so the chain cannot prove that it is over, and it stays held\./);
 });
 
+test('a used number on an unrecognized build leaves the reservation open', async (t) => {
+  const seller = await askedLineSeller(t), { chain } = seller;
+  chain.include(seller.otherWrite(), REFERENCE_BLOCK);
+  delete chain.forks.referenceBlockRoom10;
+  chain.build = { commit: 'a'.repeat(40), connectionGeneration: chain.connectionId };
+  const sign = t.mock.method(seller.key, 'signHex'), rpc = t.mock.method(chain.proof.source, 'fetchImpl');
+  const { released, held } = await seller.reconcile();
+  const sends = rpc.mock.calls.filter(({ arguments: [, { body }] }) => ['confirmTx', 'broadcastTx'].includes(JSON.parse(body).params[0].extra));
+  assert.deepEqual({ signatures: sign.mock.callCount(), sends: sends.length, releases: released.length },
+    { signatures: 0, sends: 0, releases: 0 });
+  assert.deepEqual(held, ['number-used']);
+  assert.equal((await seller.line()).outcome, null);
+  assert.deepEqual(await endsOf(seller), []);
+});
+
 test('a number used by another transaction of the wallet ends the line once that transaction is proven, without its window', async (t) => {
   const seller = await askedLineSeller(t), told = toldLines(t), hash = seller.chain.include(seller.otherWrite(), REFERENCE_BLOCK);
   await assertEnds(seller);
