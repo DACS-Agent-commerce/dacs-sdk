@@ -520,6 +520,17 @@ test('the saved signing status and the open order list use the same handoff inde
   await warning(w.plan(id), [otherOrder]);
 });
 
+test('a cancelled payment stays visible until its consumer is confirmed for the handoff', async t => {
+  const w = world(t, true);
+  const old = previous(w, 'TEST-awaiting-confirmation', 'payment_handoff');
+  w.ops.record(old, 'payment_nonce_used', { nonce: 7 });
+  w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { nonce: 7, nonceFence: 6, consumedBy: txHash } });
+  w.restart();
+  const { operation, openPaidOrders } = await w.prepare();
+  assert.deepEqual(openPaidOrders.map(order => [order.operationId, order.payment]), [[old, 'unknown']]);
+  await warning(w.plan(operation.id), [old]);
+});
+
 test('a saved consumer needs the cancelled transfer’s number', async t => {
   const w = world(t, true);
   const old = previous(w, 'TEST-missing-number', 'payment_handoff');

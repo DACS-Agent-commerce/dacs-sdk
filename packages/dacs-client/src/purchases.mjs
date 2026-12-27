@@ -2066,17 +2066,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return verifySettlement(current);
   }
 
-  // A native handoff whose transfer the operator's source refuses for a
-  // cancelled payment's terms sent nothing through the source
-  // (nativePaymentRefused), so a cancel that cannot end it yet leaves it
-  // payment_handoff, never readback-only for that alone. With its nonce
-  // unchanged the source's proof refused it for another retained write not
-  // yet read back. Once its nonce is used, the source's readback of the write
-  // that used it decides: one with this payment's settlement terms is
-  // verified like a reported hash (it may settle it); any other ends it
-  // cancelled, as this transfer can never be sent; one not read back yet, or
-  // with terms that cannot be read, leaves it payment_handoff. A nonce used outside the source leaves it
-  // readback-only. null when the source does not refuse this transfer.
+  // Save the confirmed transaction with the handoff it accounts for, in the cancellation itself.
+  const confirmedConsumer = ({ terms }, nonce, hash) => ({ consumedBy: hash, confirmedConsumption: {
+    txHash: hash, nonce, payer: terms.buyer.wallet, network: terms.network, chainIdentity: terms.domain?.chainIdentity,
+  } });
+
+  // When the source refuses this transfer, a confirmed write with the same terms is verified as a payment.
+  // A confirmed different write ends the handoff. Unreadable terms or a pending write keep it open.
+  // A number used outside the source leaves it readback-only. Without a refusal, return null.
   // Over a host that closes payments, `held` is the result for a payment its relay never took and whose nonce is used. Then only
   // a write the source names decides, and the end asks the relay again; without one the nonce is saved and the purchase kept.
   async function refusedHandoff(operation, coords, nonce, held = null) {
@@ -2094,7 +2091,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return continueProtocol({ ...await attachHashAndVerify(operation, by.hash, 'source-readback'), cancelled: false });
     }
     if (by?.hash) {
-      const data = { reason: 'native payment refused by the operator source (a cancelled payment\'s terms), and its nonce was used by another write the source read back; nothing was sent', consumedBy: by.hash, nonce, nonceFence: coords.nonceFence };
+      const data = { reason: 'native payment refused by the operator source (a cancelled payment\'s terms), and its nonce was used by another write the source read back; nothing was sent',
+        ...confirmedConsumer(operation, coords.payload?.content?.nonce, by.hash), nonce, nonceFence: coords.nonceFence };
       if (held) return endClosed(operation, held, data);
       const ended = move(operation, 'cancelled', data);
       return { operation: ended, cancelled: ended.status === 'cancelled' };
@@ -2189,7 +2187,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const operation = expireIfNeeded(found);
     if (!CANCELLABLE.has(operation.status)) throw new OperationError('invalid_state', `purchase is ${operation.status} and cannot be cancelled`);
     const coords = coordinates.get(operation.id);
-    let consumedBy;
+    let consumer;
     if (coords) {
       if (usesNativeAgreementPayment(operation)) {
         // Stored failed hashes cannot re-enter the pinned node's mempool.
@@ -2326,10 +2324,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return continueProtocol({ ...await attachHashAndVerify(operation, slot.hash, 'nonce-slot-readback'), cancelled: false });
       }
       if (!slotProofEnabled) return open('cancel pending: on this network another transaction at the nonce slot does not prove the payment can never land', slot.hash);
-      consumedBy = slot.hash;
+      consumer = confirmedConsumer(operation, coords.expectedNonce, slot.hash);
     }
     if (!coords && ['payment_handoff', 'payment_uncertain'].includes(operation.status) && usesNativeAgreementPayment(operation) && closesPayments(protocol)) return stillHeld(operation);
-    const next = move(operation, 'cancelled', { reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null, consumedBy });
+    const next = move(operation, 'cancelled', { reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null, ...consumer });
     return { operation: next, cancelled: next.status === 'cancelled' };
   }
 

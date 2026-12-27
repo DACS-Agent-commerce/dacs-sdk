@@ -14,11 +14,15 @@ function readStore(read) {
   }
 }
 
-// A handed-out transfer stays possible until a different transaction took
-// its number or a checked execution failed. Cancellation text is descriptive.
-function couldLand(row, events) {
+// A cancellation accounts for the handoff only with a saved confirmation for this wallet, chain and number.
+function couldLand(row, events, terms) {
   const end = events.findLast(event => event.type === 'cancelled')?.data;
-  if (Number.isSafeInteger(row.fence) && row.fence >= 0 && typeof end?.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && end.nonceFence === row.fence) return false;
+  const proof = end?.confirmedConsumption;
+  if (proof && typeof end.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && proof.txHash === end.consumedBy
+    && row.transfer === 'dem-transfer' && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
+    && Number.isSafeInteger(row.expected) && row.expected === row.fence + 1 && proof.nonce === row.expected
+    && proof.payer === row.sender && row.sender === terms.buyer.wallet && proof.network === row.network && row.network === terms.network
+    && proof.chainIdentity && proof.chainIdentity === terms.domain?.chainIdentity) return false;
   if (end?.txHash && end.txHash === row.txHash && end.nonceFence === row.fence
     && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash)
       || (row.failed === 'failed' && row.observedHash === end.txHash))) return false;
@@ -103,7 +107,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       });
       if (terms.protocol && serviceVerified(row.stage)) continue;
       if (row.status === 'cancelled') {
-        if (readStore(() => !couldLand(row, ops.history(row.id)) || settledElsewhere(row, terms)
+        if (readStore(() => !couldLand(row, ops.history(row.id), terms) || settledElsewhere(row, terms)
           || usedByAgreementCreate(db, ops, row, terms))) continue;
         if (sameNumber(operation, terms, row, nonce)) atNumber++;
       }
