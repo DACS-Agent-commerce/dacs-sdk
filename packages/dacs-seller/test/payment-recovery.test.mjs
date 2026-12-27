@@ -358,14 +358,16 @@ const recordReceiptEdit = (w, change) => {
 
 for (const [title, unfinished, reason, firstRead] of [
   ['a native payment whose transfer cannot be found ends without an outcome and recovery reruns intake', 'indeterminate', 'demos-not-found', () => null],
-  ['a native payment with a rejected transfer lets recovery authenticate the original or a corrected claim', 'rejected', 'payment-amount-mismatch', changedTransfer],
+  ['a native payment with a rejected transfer lets recovery authenticate the original or a corrected claim', 'rejected', 'payment-amount-mismatch', null],
 ]) {
   test(title, async (t) => {
     for (const restart of [false, true]) for (const corrected of [false, true]) {
       const w = await nativePaymentWorld(t), p = await w.purchase(), label = `restart ${restart}, corrected ${corrected}`;
-      const original = p.pay();
-      readTransferAs(w, original, firstRead);
-      const early = await p.claim(original);
+      // Recovery reports either the buyer's original payment or a new one made after the first claim.
+      const original = firstRead || !corrected ? p.pay() : null;
+      if (firstRead) readTransferAs(w, original, firstRead);
+      const reported = firstRead ? original : w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: '1' });
+      const early = await p.claim(reported);
       assert.deepEqual([early.status, early.reason], [unfinished, reason], label);
       assert.equal(nativeStateOf(w, p), 'ended', `${label}: no work was kept, so the attempt ends with no outcome`);
       assert.equal(w.grantedReceipts(), 0, `${label}: no receipt is granted while no work is kept`);

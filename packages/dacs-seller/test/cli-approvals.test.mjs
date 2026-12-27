@@ -23,7 +23,7 @@ const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.
 const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
 const { OPERATOR_CLOSING, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
-const { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld: assertJobWithheld, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld: assertJobWithheld, ownKeyWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
 const { abortPath, abortServer, channelWorld, jobOperation, privateDirectory, requestAbort, until, watched } = await import('./helpers/approval-channel-world.mjs');
 const { JOBS, requestFor } = await import('./helpers/d5-policy-fixtures.mjs');
@@ -665,7 +665,7 @@ test('a matching answer whose pass is refused by current authorization at the re
 // channel received.
 async function jobResumeWorld(t, suffix) {
   const cw = await channelWorld(t), route = { toChannel: false }, asked = [], world = { cw, asked, afterAnswer: null };
-  const r = await resumeHostWorld(t, { approval: 'policy', prePaymentOpen: null, manualAuthorize: async (record) => {
+  const r = await ownKeyWorld(t, { approval: 'policy', prePaymentOpen: null, manualAuthorize: async (record) => {
     if (!route.toChannel) return true;
     asked.push(record);
     const answer = await cw.channel.authorize(record);

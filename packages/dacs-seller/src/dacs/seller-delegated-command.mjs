@@ -5,12 +5,15 @@
 // signs that request once with the job's session key under that proof (seller-endpoint-proof.mjs), stores the signed request,
 // dispatches it to the Base route, and stores the signed answer before it is sent.
 // A retry with the same body reuses the stored row and never signs a second time; another body under the same request ID is refused.
-// A completed answer is sent again only after its route's replay checks pass on the current agent.
+// A completed answer is sent again only after its route's replay checks pass on the current agent. A final refusal
+// (final-command-refusal.mjs) is stored before it is signed, and a repeat gets exactly that stored text.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
+import { resumeRequired } from './explicit-resume.mjs';
+import { commandNonce, isFinalRefusal } from './final-command-refusal.mjs';
 import { isFinalPaymentAnswer, paymentTxHash } from './seller-agent.mjs';
 import { DELEGATED_COMMANDS_PATH, SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
@@ -26,7 +29,6 @@ const BODY_KEYS = ['route', 'jobId', 'payload'];
 // The members of a buyer's session delegation and of its payload, as the wire's delegation has them.
 const DELEGATION_KEYS = ['payload', 'signature'];
 const DELEGATION_PAYLOAD_KEYS = ['version', 'kind', 'buyer', 'sessionPublicKey', 'seller', 'listingPin', 'jobId', 'notBefore', 'expiresAt', 'profile'];
-const NONCE_DOMAIN = 'dacs-delegated-command-nonce:v1:';
 // The header bounds are checked before signing with a stand-in for the signature, which is always 86 base64url characters, and
 // for an Agreement hash not yet known.
 const STAND_IN_SIGNATURE = 'A'.repeat(86);
@@ -41,12 +43,11 @@ const SCHEMA_ID = 'delegated-command-requests';
 // The most characters of a suspended row's canonical resume scope: the journal id, the job's Deliverable address and a transaction hash.
 const RESUME_SCOPE_MAX_LENGTH = 8192;
 // One row per capability digest and request ID. `envelope` is the signed internal request, stored before it is dispatched; a
-// completed row keeps the exact answer `status` and `text` with its two headers. A payment whose Deliverable CREATE was withheld
-// before any broadcast is `suspended`: it keeps its signed 503 explicit_resume_required answer the same way, with `scope`, the
-// canonical `{ operationId, lane, hash }` of that CREATE, and its payment is not complete. `pointer` is the canonical scope pointer
-// a command carried (null without one): a buyer's explicit resume is a new payment command whose pointer names a suspended row's
-// scope. While it runs, every such row is `resuming` with `resumedBy` its request ID; it is `resumed` once the resume completed,
-// and `suspended` again when the resume was itself suspended.
+// completed row keeps the exact answer with its two headers. A signed suspension also keeps the withheld CREATE's scope. An
+// unsigned one stays pending with no answer or scope. A new payment command can name that CREATE with its canonical pointer.
+// It holds matching rows as resuming under its request ID. A 200 other than payment_in_progress moves them to resumed.
+// A signed suspension restores pending or suspended. Other answers, including a replay refusal, leave them resuming.
+// Only a signed answer can be replayed.
 const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilityDigest TEXT NOT NULL, requestId TEXT NOT NULL,
   jobId TEXT NOT NULL, route TEXT NOT NULL, bodyHash TEXT NOT NULL, wireBody TEXT NOT NULL, wireBodyHash TEXT NOT NULL, generation INTEGER NOT NULL,
   nonce TEXT NOT NULL, expiresAt INTEGER NOT NULL,
@@ -55,8 +56,9 @@ const SCHEMA = `CREATE TABLE IF NOT EXISTS delegated_command_requests (capabilit
   peerHeader TEXT CHECK (length(peerHeader) <= ${DACS_SELLER_HTTP_LIMITS.maxHeaderLength}), pointer TEXT,
   scope TEXT CHECK (scope IS NULL OR length(scope) <= ${RESUME_SCOPE_MAX_LENGTH}), resumedBy TEXT,
   revision INTEGER NOT NULL CHECK (revision >= 1), PRIMARY KEY (capabilityDigest, requestId))`;
-// The states of a row that holds a signed suspension, which a call under its own ID replays.
+// A held row with a signed suspension replays it under its own ID.
 const SUSPENSIONS = new Set(['suspended', 'resuming', 'resumed']);
+const signedSuspension = (row) => SUSPENSIONS.has(row?.state) && row.text !== null;
 
 /** The payment commands the store behind `handle` keeps with their signed request: `jobs()` lists their jobs, none before the first command
  * made the table, and `ofJob(jobId)` each one's `{ wireBody, envelope }` texts, the newest first. Read only. */
@@ -212,15 +214,17 @@ const PENDING_SQL = `UPDATE delegated_command_requests SET state = 'pending', en
 const finishSql = (state) => `UPDATE delegated_command_requests SET state = '${state}', status = ?, text = ?, derivedHeader = ?, peerHeader = ?, scope = ?,
   revision = revision + 1 WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND revision = ?`;
 const COMPLETE_SQL = finishSql('completed');
+// A final refusal is kept on its pending row, without a signature, before it is signed; only such a pending row has a `text`.
+const REFUSE_SQL = `UPDATE delegated_command_requests SET status = ?, text = ?, derivedHeader = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state = 'pending' AND text IS NULL AND revision = ?`;
 const SUSPEND_SQL = finishSql('suspended');
-// The suspended payment rows of a job whose scope and wire body a resume names, and the moves of the rows a resume holds.
-const RESUMABLE_SQL = `SELECT requestId FROM delegated_command_requests WHERE capabilityDigest = ? AND jobId = ? AND route = ? AND state = 'suspended'
-  AND scope = ? AND wireBody = ?`;
+const HOLD_PENDING_SQL = `UPDATE delegated_command_requests SET state = 'resuming', resumedBy = ?, revision = revision + 1
+  WHERE capabilityDigest = ? AND requestId = ? AND state IN ('pending', 'resuming') AND text IS NULL`;
 const RESUMING_SQL = `UPDATE delegated_command_requests SET state = 'resuming', resumedBy = ?, revision = revision + 1 WHERE capabilityDigest = ? AND jobId = ?
   AND route = ? AND state = 'suspended' AND scope = ? AND wireBody = ?`;
 const heldSql = (set) => `UPDATE delegated_command_requests SET ${set}, revision = revision + 1 WHERE capabilityDigest = ? AND state = 'resuming' AND resumedBy = ?`;
 const RESUMED_SQL = heldSql('state = \'resumed\'');
-const RESUSPENDED_SQL = heldSql('state = \'suspended\', resumedBy = NULL');
+const RESUSPENDED_SQL = heldSql("state = CASE WHEN text IS NULL THEN 'pending' ELSE 'suspended' END, resumedBy = NULL");
 // True for a payment answer that is the seller's signed withheld refusal (seller-effect-rows.mjs), which suspends its row.
 const suspends = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.payments && status === 503 && answer?.cause === 'explicit_resume_required';
 const pointerMismatch = () => refuse('explicit_resume_mismatch', 409);
@@ -230,22 +234,81 @@ const pointerOf = (ctx) => (ctx.explicitResumeScope == null ? null : canonicaliz
 const readCommand = (tx, { capabilityDigest, requestId }) => tx.db.prepare(ROW_SQL).get(capabilityDigest, requestId) ?? null;
 // Whether the store has the command table, which its first command makes.
 const hasCommands = (tx) => tx.db.prepare('SELECT 1 FROM sqlite_master WHERE type = \'table\' AND name = \'delegated_command_requests\'').get() !== undefined;
-// Inserts `row` as prepared unless a row of its key exists: one with the same body hash and pointer is returned, one with another body
-// is a conflict and one with another pointer a mismatch. A new row with a pointer is the buyer's explicit resume: in the same
-// transaction it holds every suspended payment row of the job with that scope and the same wire body, and with none it is refused
-// session_scope_refused, writing nothing.
-function insertCommand(tx, row) {
+// The caller holds the insertion transaction and the host lease. Only a matching
+// wire attempt can identify the unanswered report for the retained CREATE.
+const PENDING_PAYMENT_SQL = `SELECT * FROM delegated_command_requests WHERE capabilityDigest = ? AND jobId = ? AND route = ?
+  AND wireBody = ? AND state IN ('pending', 'resuming') AND envelope IS NOT NULL AND text IS NULL AND scope IS NULL AND (pointer IS NULL OR pointer = ?)`;
+const SIGNED_PARENT_SQL = `SELECT 1 FROM delegated_command_requests WHERE capabilityDigest = ? AND resumedBy = ?
+  AND state = 'resuming' AND text IS NOT NULL`;
+
+function matchesAttempt(row, hash) {
+  if (!row.envelope) return false;
+  const request = JSON.parse(row.envelope).payload;
+  return request.bodyHash === row.wireBodyHash && wireRequestHash(request) === hash;
+}
+
+function pendingPaymentId(tx, row, { wire, seller, now, inFlight }) {
+  const { capabilityDigest, jobId, route, wireBody, pointer } = row;
+  const last = inspectWireOperation(wire.journal, { seller, jobId, path: route });
+  if (last.state !== 'ended' && last.state !== 'pending') return null;
+  const time = now(), running = last.state === 'pending' && last.leaseUntil > time;
+  for (const payment of tx.db.prepare(PENDING_PAYMENT_SQL).iterate(capabilityDigest, jobId, route, wireBody, pointer)) {
+    if (payment.wireBodyHash !== row.wireBodyHash) continue;
+    const original = matchesAttempt(payment, last.requestHash);
+    if (payment.state === 'pending') {
+      if (!original) continue;
+      if (running) {
+        if (payment.pointer && tx.db.prepare(SIGNED_PARENT_SQL).get(capabilityDigest, payment.requestId)) return null;
+        uncertain();
+      }
+      return payment.requestId;
+    }
+    const holder = readCommand(tx, { capabilityDigest, requestId: payment.resumedBy });
+    if (!holder || holder.jobId !== jobId || holder.route !== route || holder.pointer !== pointer ||
+        holder.wireBody !== wireBody || holder.wireBodyHash !== row.wireBodyHash) continue;
+    const refused = holder.state === 'completed' && holder.status >= 400 && holder.text !== null;
+    if (!original && !(refused && matchesAttempt(holder, last.requestHash))) continue;
+    // A pending or prepared holder may give way only after it expires, its wire
+    // lease ends and no command call for it is active in this process.
+    const expired = ['prepared', 'pending'].includes(holder.state) && holder.text === null && holder.expiresAt <= time;
+    if (running || inFlight.has(`${capabilityDigest}:${holder.requestId}`) || !(refused || expired)) uncertain();
+    return payment.requestId;
+  }
+  return null;
+}
+
+// In the insertion transaction a new resume holds signed suspensions and the matching pending payment. A refusal rolls
+// back the insertion. A stored request keeps its original body and pointer.
+function insertCommand(tx, row, resume) {
   const stored = readCommand(tx, row);
   if (stored !== null) return stored.bodyHash !== row.bodyHash ? conflict() : stored.pointer !== row.pointer ? pointerMismatch() : stored;
   tx.db.prepare(INSERT_SQL).run(row.capabilityDigest, row.requestId, row.jobId, row.route, row.bodyHash, row.wireBody, row.wireBodyHash, row.generation,
     row.nonce, row.expiresAt, row.pointer);
   if (row.pointer !== null) {
     const held = [row.capabilityDigest, row.jobId, row.route, row.pointer, row.wireBody];
-    if (tx.db.prepare(RESUMABLE_SQL).all(...held).length === 0) scopeRefused();
-    tx.db.prepare(RESUMING_SQL).run(row.requestId, ...held);
+    const pending = pendingPaymentId(tx, row, resume);
+    const signed = tx.db.prepare(RESUMING_SQL).run(row.requestId, ...held).changes;
+    if (pending === null && signed === 0) scopeRefused();
+    if (pending !== null && tx.db.prepare(HOLD_PENDING_SQL).run(row.requestId, row.capabilityDigest, pending).changes !== 1) scopeRefused();
   }
   return readCommand(tx, row);
 }
+// Check the host's saved compensation proof in the transaction that keeps the refusal. Only the host's
+// proof of an unsigned address or a retired CREATE counts. The evidence follows buyer, seller order.
+function requireAbortedContext({ db }, { jobId, buyer, seller, agreementHash }) {
+  try {
+    const saved = db.prepare("SELECT rev, record FROM kit_context_admissions WHERE jobId = ? AND buyer = ? AND state = 'aborted'").get(jobId, buyer);
+    const row = saved && JSON.parse(saved.record);
+    if (row?.state === 'aborted' && row.jobId === jobId && row.buyer === buyer && row.seller === seller && row.contextScopeHash === agreementHash
+      && row.rev === saved.rev && row.compensation?.rev === row.rev - 1 && row.compensation.proof === 'no-effect') {
+      const { evidence } = row.compensation, addresses = [row.vetAddresses.buyer, row.vetAddresses.seller];
+      if (Array.isArray(evidence) && evidence.length === 2 && addresses[0] !== addresses[1] && addresses.every((address, i) =>
+        typeof address === 'string' && address.length && evidence[i]?.address === address && ['proven-unsigned', 'retired'].includes(evidence[i].kind))) return;
+    }
+  } catch { /* Without a readable proof the command stays open. */ }
+  uncertain();
+}
+
 // Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
 function updateCommand(tx, row, sql, values) {
   if (tx.db.prepare(sql).run(...values, row.capabilityDigest, row.requestId, row.revision).changes !== 1) uncertain();
@@ -295,10 +358,12 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   A payment is dispatched inside the agent's delegated admission of its job (`agent.withPaymentResume`). When its row answers
  *   the signed 503 seller_stopped with cause explicit_resume_required (its Deliverable CREATE was withheld before any broadcast),
  *   the row is suspended, and a repeat with the same body resolves with that stored answer with nothing dispatched, with or without
- *   a pointer. The buyer's explicit resume is a new payment command with the suspended body whose pointer names the suspended
- *   CREATE: it holds the suspended rows (resuming), then runs inside `agent.withPaymentResume({ jobId, scope })`, whose journal
- *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, and before any dispatch when no
- *   suspended row of the job has that scope and body (also while another resume holds it); a stored ID called with a pointer other
+ *   a pointer. The buyer's explicit resume is a new payment command with the same body whose pointer names the retained
+ *   CREATE. It holds the matching rows (resuming), then runs inside `agent.withPaymentResume({ jobId, scope })`, whose journal
+ *   sends the kept CREATE once. A pointer is refused session_scope_refused (403) on another route, when no eligible row of the job
+ *   matches that scope and body, when another resume already holds a signed suspension, or once the CREATE is sending or applied.
+ *   For an unanswered report whose attempt or holder can still act, a matching resume receives unsigned 503 operation_uncertain. A
+ *   stored ID called with a pointer other
  *   than the one it was first sent with is refused explicit_resume_mismatch (409), writing nothing. A stored payment row left pending
  *   (its host stopped before it answered) is dispatched again as the same signed request, without the agent's early scope
  *   comparison, so the wire answers it as a replay (peer_request_replayed 409); after the request's expiry it is refused
@@ -308,7 +373,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   needs the stored command's own ID and body and passes every capability check but expiry (`requirePaymentReadback`). It resolves
  *   with the payment's stored final answer, whichever command brought it, with the row's stored refusal, or with `{ status: 'held',
  *   reason: 'payment_in_progress' }`; `peerHeader` is null when the mount has to sign. It accepts, dispatches, signs for the chain
- *   and writes nothing. Without a stored answer it is refused operation_uncertain (503), after the session
+ *   and writes nothing. An ended attempt with a withheld, never invoked CREATE can answer with an unsigned seller_stopped.
+ *   Without a stored answer it is refused operation_uncertain (503), after the session
  *   seller_session_expired (408), and with a pointer or for another route session_scope_refused (403).
  *   A payment command without a pointer whose capability or delegation has ended is the buyer's late report, and it alone goes on after
  *   that end. It passes every other capability check, and then the chain decides: the transfer must lie in a block before the end the
@@ -316,7 +382,8 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   time; the same report made meanwhile is answered `payment_in_progress`. It
  *   resolves with `{ status, text, sessionAnswer }`: `text` is the canonical `{ request: { requestId, route, jobId, bodyHash }, result: { answer } }`
  *   and `sessionAnswer` the seller key's own proof of it (signSessionAnswer), made on every ask and never stored. A report that is not
- *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log.
+ *   taken gets the capability gate's refusal, the same for every reason, and the reason goes only to the operator's log. One whose
+ *   signature form a person has to check, or whose answer lost its authority read, is refused operation_uncertain (503), unsigned.
  *   It rejects with a SellerTransportError: bad_request (400) for a body that is not the closed canonical command (its delegation
  *   closed too) or whose headers would pass their limits, a row's own `shape`, `rebuild` and `precheck` refusals, the capability
  *   gate's own refusals, session_scope_refused (403) for a supplied scope member that is not the capability's, a capability
@@ -329,7 +396,7 @@ export function mergedCommandRows(contextRows, effectRows) {
  *   cosignature_answer_unavailable (409) when the agent names no co-signature pass for it, operation_uncertain (503) when the credit
  *   check or the pass lookup fails, and, for a payment's, payment_already_recorded (409) when the agent retains another claim's
  *   payment work for the job and the agent's own refusal on a host not assembled for authenticated payment. A Base answer of 408 or
- *   5xx other than the payment's withheld refusal is returned signed and leaves the row pending for the next retry.
+ *   5xx leaves the row pending unless the signer accepts a withheld payment refusal. The package key leaves undecided answers unsigned.
  * - `handlers`, keyed by Base path: the state and buyer-copy handlers, each running its Base route once. The host adds the
  *   handlers of its other rows beside them.
  */
@@ -369,6 +436,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // Dispatches `row`'s stored signed request, runs its row's `afterEffect` on the outcome, then signs and stores the answer before
   // returning it.
   const dispatchStored = async ({ wire, agent, dispatchSellerCommand, signCommandAnswer }, row, hookCtx, resent = false) => {
+    // A row that keeps a final refusal is never dispatched again: exactly the kept text is signed.
+    if (row.text !== null) return signRefusal(signCommandAnswer, row, hookCtx.scope);
     // No answer is signed for a payment request that has expired: a stored one is refused here before it is dispatched again, and one
     // whose payment outlasted it after its dispatch; `signCommandAnswer` refuses the same way when it expires while the signature waits.
     // The payment's own attempt keeps the outcome for the buyer's next command.
@@ -388,38 +457,54 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
     const request = { ...projectionOf(row, hookCtx.scope), ...bound }, baseAnswer = JSON.parse(outcome.text);
-    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
+    const closed = row.route === DACS_SELLER_HTTP_PATHS.context && outcome.status === 409 && baseAnswer?.error === 'context_admission_closed';
+    const result = closed ? { error: 'context_job_closed', message: 'The context job is closed.' } : withSignedCreateTexts(baseAnswer);
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: result } }),
       derivedHeader: encoded({ envelope, request }) };
+    if (isFinalRefusal(row.route, answer.status, result)) {
+      const kept = storeAnswer((tx) => {
+        if (row.route === DACS_SELLER_HTTP_PATHS.context) requireAbortedContext(tx, signed);
+        return updateCommand(tx, row, REFUSE_SQL, [answer.status, answer.text, answer.derivedHeader]);
+      });
+      return signRefusal(signCommandAnswer, kept, hookCtx.scope, dispatched.openedRequest);
+    }
     refuseExpired();
     answer.peerHeader = await signCommandAnswer({ openedRequest: dispatched.openedRequest, status: answer.status, text: answer.text });
-    // A suspended row keeps the scope of its withheld CREATE, as the payment row retained it. A resume's own answer moves the rows it
-    // holds in the same transaction: resumed by a 200, suspended again when the resume was suspended too, and left resuming (read
-    // back only) otherwise.
+    // A signed suspension keeps the scope of its withheld CREATE. In the same transaction, held rows with a signed
+    // answer return to suspended and unanswered rows return to pending.
     const suspended = suspends(row.route, answer.status, baseAnswer);
     const kept = suspended ? outcome.resumeScope ?? null : null;
     if (suspended) inStore((tx) => {
       updateCommand(tx, row, SUSPEND_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, kept === null ? null : canonicalize(kept)]);
       if (row.pointer !== null) tx.db.prepare(RESUSPENDED_SQL).run(row.capabilityDigest, row.requestId);
     });
-    // A refusal that does not settle the request (an expired request, an unresolved outcome or a Base failure) is answered, signed, and
-    // leaves the row pending for the next retry. A resume answered while its payment still runs has not resumed the rows it holds yet.
+    // The package key declines undecided refusals at signCommandAnswer. A signer that accepts a 408 or another 5xx
+    // leaves the row pending. A resume answered while its payment still runs keeps the rows it holds.
     else if (answer.status !== 408 && answer.status < 500) {
       completeCommand(row, answer, row.pointer !== null && answer.status === 200 && !isPaymentInProgress(baseAnswer) ? RESUMED_SQL : null);
     }
     return answer;
   };
-  // Stores the answer as the row's completion. A host that stopped before the write withholds the answer and leaves the row pending.
-  // A resume's 200 also moves the rows it holds in this transaction.
-  const completeCommand = (row, answer, held = null) => {
-    try {
-      inStore((tx) => {
-        tx.assertLease(hostLease);
-        updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, null]);
-        if (held !== null) tx.db.prepare(held).run(row.capabilityDigest, row.requestId);
-      });
-    } catch (error) {
+  // Writes an answer to its row through `write(tx)`. A host that stopped before the write withholds the answer and leaves the row pending.
+  const storeAnswer = (write) => {
+    try { return inStore((tx) => { tx.assertLease(hostLease); return write(tx); }); } catch (error) {
       throw error?.code === 'seller_stopped' ? new SellerTransportError('seller_command_store_unavailable', 503, { cause: error }) : error;
     }
+  };
+  // Stores the answer as the row's completion and applies the caller's transition to held rows, if any.
+  const completeCommand = (row, answer, held = null) => storeAnswer((tx) => {
+    updateCommand(tx, row, COMPLETE_SQL, [answer.status, answer.text, answer.derivedHeader, answer.peerHeader, null]);
+    if (held !== null) tx.db.prepare(held).run(row.capabilityDigest, row.requestId);
+  });
+  // Signs the final refusal `row` keeps and completes the row with it: for `openedRequest`, or, for a refusal kept earlier, for the
+  // row's own archived request. A completed row's refusal gets a new signature only once its stored one has run out. The context scope
+  // hash the text has to name is the one of `scope`, the scope the capability gate verified for this command, never the text's own.
+  const signRefusal = async (signCommandAnswer, row, { contextScopeHash }, openedRequest) => {
+    if (!openedRequest && row.route === DACS_SELLER_HTTP_PATHS.context) inStore((tx) => requireAbortedContext(tx, JSON.parse(row.envelope).payload));
+    const { status, text, derivedHeader, peerHeader } = row;
+    const answer = { status, text, derivedHeader, peerHeader: await signCommandAnswer({ openedRequest, status, text, refusal: { derivedHeader, peerHeader, contextScopeHash } }) };
+    if (row.state === 'pending') completeCommand(row, answer);
+    return answer;
   };
 
   // Prepares the row (or reuses `stored`), then, once the job has an Agreement, signs its internal request once and dispatches it.
@@ -432,15 +517,24 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     await endpointProof.current({ path: route, jobId, agreementHash, buyer: gate.scope.buyer });
     const wireText = canonicalize(wireBody);
     const fresh = { ...key, jobId, route, bodyHash, wireBody: wireText, wireBodyHash: sha256Hex(wireText), generation: gate.generation, pointer: pointerOf(ctx),
-      nonce: stored?.nonce ?? Buffer.from(sha256Hex(NONCE_DOMAIN + canonicalize({ ...key, bodyHash, generation: gate.generation })), 'hex').toString('base64url'),
+      nonce: stored?.nonce ?? commandNonce({ ...key, bodyHash, generation: gate.generation }),
       expiresAt: stored?.expiresAt ?? Math.min(now() + DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs, session.expiresAt, delegation.payload.expiresAt) };
     assertHeaderBounds(internalRequest(fresh, gate.scope, agreementHash ?? STAND_IN_HASH, ctx.wire.binding.profile), delegation, projectionOf(fresh, gate.scope));
+    if (stored === null && fresh.pointer !== null) {
+      // The journal names only the job's live, unsent CREATE (prepared or withheld). A stored retry already holds its row.
+      if (!ctx.agent.retainsPaymentClaim(jobId, wireBody)) scopeRefused();
+      const retained = await ctx.agent.retainedPaymentCreate(jobId);
+      const scope = retained === null ? null : canonicalize(retained);
+      if (scope !== fresh.pointer) scopeRefused();
+      fresh.pointer = scope;
+    }
     const row = inStore((tx) => {
       tx.assertLease(hostLease);
       if (tx.readSession(jobId)?.generation !== gate.generation) refuse('seller_session_stale', 409);
-      return insertCommand(tx, fresh);
+      return insertCommand(tx, fresh, { wire: ctx.wire, seller: gate.scope.seller, now, inFlight });
     });
     // A row another run already took past prepared is never signed again.
+    if (SUSPENSIONS.has(row.state) && row.text === null) uncertain();
     if (row.state !== 'prepared') return row.state === 'pending' ? dispatchStored(ctx, row, hookCtx) : replayCompleted(ctx.agent, row, live);
     if (agreementHash === null) refuse('peer_unknown_job', 404);
     // The handle repeats the live, generation, lease and expiry checks in the same synchronous turn as its signature.
@@ -457,9 +551,9 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // command: the capability, the wallet delegation and the scope of this job, and the exact body stored under this request ID. The
   // answer is read from what the seller stored: the payment's final outcome, whichever command brought it, after its sources read
   // back the same; else that the payment is in progress. It accepts, reserves and dispatches nothing, signs no transaction and
-  // writes no row and no table: a store that never had a command has none stored. It resolves as `command` does, with a null
+  // writes no command row or table: a store that never had a command has none stored. It resolves as `command` does, with a null
   // `peerHeader` when the mount has to sign the answer.
-  const readPayment = async ({ body: sent, wire, agent }) => {
+  const readPayment = async ({ body: sent, wire, agent, replayOnly }) => {
     const { capability, requestId, bodyHash, scope, delegation, body } = sent;
     const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
     assertSuppliedScope(sent, gate);
@@ -486,13 +580,31 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       const outcome = { status: operation.outcome.status, text: operation.outcome.text };
       const { text } = await hookRowOf(row.route)?.afterEffect?.({ jobId: row.jobId, payload: body.payload }, outcome) ?? outcome;
       answer = withSignedCreateTexts(JSON.parse(text));
-    } else if (SUSPENSIONS.has(row.state)) return stored;
+    } else if (signedSuspension(row)) return stored;
     else if (own !== null && !isPaymentInProgress(own)) answer = own;
     else {
       // Accepted and still running with nothing of the payment recorded yet: the job's live attempt is this command's own, or the
       // command was answered in progress, which checked its transaction and payer against the running one.
-      const running = operation.state === 'pending' && operation.leaseUntil > now() &&
+      const time = now(), running = operation.state === 'pending' && operation.leaseUntil > time &&
         (own !== null || operation.requestHash === wireRequestHash(JSON.parse(row.envelope).payload));
+      const ended = operation.state === 'ended' || (operation.state === 'pending' && operation.leaseUntil <= time);
+      if (ended) {
+        const stillEnded = () => {
+          hostLease.assertCurrent();
+          const latest = inspectWireOperation(wire.journal, { seller: gate.scope.seller, jobId: row.jobId, path: row.route });
+          return latest.state === 'ended' || (latest.state === 'pending' && latest.leaseUntil <= now());
+        };
+        let unsent;
+        try { unsent = await agent.paymentWithheldNeverInvoked?.(row.jobId, stillEnded); } catch { uncertain(); }
+        if (unsent === true) {
+          // A resume holding a signed suspension reports progress so the buyer can ask for a fresh decision.
+          const holdsSignedSuspension = replayOnly && row.pointer !== null && inStore((tx) => {
+            tx.assertLease(hostLease);
+            return tx.db.prepare(SIGNED_PARENT_SQL).get(row.capabilityDigest, row.requestId);
+          });
+          if (!holdsSignedSuspension) throw resumeRequired();
+        }
+      }
       answer = running || agent.retainsPaymentWork(row.jobId) ? PAYMENT_IN_PROGRESS : nothingStored();
     }
     await creditHeld(agent, row.jobId);
@@ -514,7 +626,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     let answered = false;
     lateRuns.set(jobId, run);
     const work = trackWork(async () => {
-      const answer = await agent.submitLatePayment({ ...input, claimable: () => { clearTimeout(timers[0]); return !run.givenUp; } });
+      const claimable = (observation) => {
+        if (observation?.code !== 'hash-only-signature') clearTimeout(timers[0]);
+        return !run.givenUp;
+      };
+      const answer = await agent.submitLatePayment({ ...input, claimable });
       // The place of a finished order is given back also when its command was already answered; one that fails is left to the next ask.
       if (isFinalPaymentAnswer(answer)) try { releaseUnits(jobId); } catch (error) { logLate(error); }
       return answer;
@@ -529,6 +645,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // A payment command whose capability has ended (`ended`, the gate's refusal): the buyer's late report of a payment it made in time.
   const lateReport = async (ctx, ended) => {
     const { rawBody, body: sent, wire, agent } = ctx, { capability, requestId, bodyHash, scope, delegation, body: { route, payload } } = sent;
+    const undecided = new SellerTransportError('operation_uncertain', 503);
     try {
       const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route, bodyHash, now: now(), lease: hostLease }), { jobId } = gate;
       assertSuppliedScope(sent, gate);
@@ -538,6 +655,8 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
       if (running !== undefined && (running.givenUp || running.claim !== canonicalize(input))) refuse('late_payment_busy', 408);
       const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
+      // Manual review grants no authority for a new signed answer under an expired capability.
+      if (paid?.status === 'indeterminate' && paid.reason === 'demos-hash-only-signature') throw undecided;
       // The payment row's own afterEffect adds the job's signed CREATEs, as it does for an answer in time.
       const outcome = { status: 200, text: JSON.stringify(paid) }, decorated = await hookRowOf(route)?.afterEffect?.({ jobId, payload }, outcome) ?? outcome;
       if (decorated.status !== 200) refuse('late_payment_withheld', 408);
@@ -550,7 +669,10 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
           requestBytes: Buffer.from(rawBody), status: 200, bodyBytes: Buffer.from(text, 'utf8'), jobId, buyer: gate.scope.buyer, now }) };
       } finally { parties?.end(); }
     } catch (error) {
+      if (error === undecided) throw error;
       logLate(error);
+      // The late answer's key checks authority after the payment work.
+      if (SellerTransportError.isAuthorityTimeout(error)) uncertain();
       throw ended;
     }
   };
@@ -579,13 +701,16 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const stored = inStore((tx) => readCommand(tx, key));
     if (stored !== null && stored.bodyHash !== bodyHash) conflict();
     // A stored ID keeps the pointer it was first sent with, except that a suspended payment's own ID replays its suspension either way.
-    if (stored !== null && stored.pointer !== pointer && !(stored.pointer === null && SUSPENSIONS.has(stored.state))) pointerMismatch();
+    if (stored !== null && stored.pointer !== pointer && !(stored.pointer === null && signedSuspension(stored))) pointerMismatch();
     // The live check of a replayed co-signature answer whose signature was not yet acknowledged: the capability and its session
     // must still be current when it is written.
     const live = () => { const current = requireCapability(); liveSession(current.jobId, current.generation); };
-    if (stored?.state === 'completed') return replayCompleted(ctx.agent, stored, live);
+    if (stored?.state === 'completed') {
+      return isFinalRefusal(stored.route, stored.status, JSON.parse(stored.text).result.answer) ? signRefusal(ctx.signCommandAnswer, stored, gate.scope) : replayCompleted(ctx.agent, stored, live);
+    }
     // A suspended payment is answered its stored signed refusal again, with nothing dispatched, also while it is resumed.
-    if (SUSPENSIONS.has(stored?.state)) return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
+    if (SUSPENSIONS.has(stored?.state) && stored.text === null) uncertain();
+    if (signedSuspension(stored)) return { status: stored.status, text: stored.text, derivedHeader: stored.derivedHeader, peerHeader: stored.peerHeader };
     const hookCtx = Object.freeze({ jobId: gate.jobId, scope: gate.scope, generation: gate.generation, capabilityDigest: key.capabilityDigest, session,
       lease: hostLease, payload: body.payload, agreementHash: null, request: null });
     const rebuild = rebuildOf(body.route, hookCtx) ?? scopeRefused();

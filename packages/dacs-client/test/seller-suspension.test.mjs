@@ -9,6 +9,7 @@ const { DACS_SELLER_HTTP_HEADER, DACS_SELLER_RESUME_HEADER } = await import('@ky
 const { storedWorld, PATHS, bodyFor, errorCode, reader, suspension } = await import('./helpers/stored-request-fixture.mjs');
 const { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } = await import('./helpers/wire-client-fixture.mjs');
 const { delegatedStoredWorld } = await import('./helpers/stored-request-flows.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { createPurchaseService } = await import('../src/purchases.mjs');
@@ -42,7 +43,7 @@ test('a signed seller_stopped answering a dispatched payment leaves the outcome 
   assert.equal(s.fetches.length, 1);
 });
 
-test('only a verified seller_stopped answer whose own cause is explicit_resume_required records a withheld CREATE; another cause, the message text or an unsigned answer does not', async t => {
+test('a verified payment stop records a withheld CREATE only for an explicit_resume_required cause', async t => {
   const answers = [
     [{ error: 'seller_stopped', cause: 'explicit_resume_required' }, 'explicit_resume_required'],
     [{ error: 'seller_stopped', cause: 'TEST-other-cause' }, 'seller_stopped'],
@@ -57,6 +58,37 @@ test('only a verified seller_stopped answer whose own cause is explicit_resume_r
   const unsigned = () => new Response(JSON.stringify({ error: 'seller_stopped', cause: 'explicit_resume_required' }), { status: 503, headers: { 'content-type': 'application/json' } });
   await assert.rejects(s.client({ respond: unsigned }).request(PATHS.payments, bodyFor(PATHS.payments)), error => error.answerClass === 'unknown' && error.causeCode === 'response-auth');
   assert.equal(suspension(s), undefined, 'an unsigned answer records no suspension');
+});
+
+const commitmentNotice = { error: 'seller_stopped',
+  message: "explicit_resume_required: this request's CREATE was withheld before any possible transmission; send"
+    + " an explicit resume once this attempt's lease has ended (an earlier one is answered seller_effect_pending and its proof is not used) (cause: explicit_resume_required)" };
+
+test('only the complete signed direct commitment notice identifies a withheld CREATE', async t => {
+  for (const path of [PATHS.commitments, PATHS.commitmentSignature]) {
+    for (const answer of [
+      { error: 'seller_stopped', cause: 'explicit_resume_required' },
+      { ...commitmentNotice, cause: 'explicit_resume_required' },
+      { ...commitmentNotice, message: commitmentNotice.message + ' ' },
+      { error: 'seller_stopped', message: 'explicit_resume_refused: agreement_deadline_passed: the commitment is closed to transmission (cause: agreement_deadline_passed)' },
+    ]) {
+      const s = await storedWorld(t);
+      await assert.rejects(s.client({ respond: init => s.reply(init, 503, answer) }).request(path, bodyFor(path)), isSuspended);
+      assert.deepEqual([suspension(s).cause, suspension(s).path], ['seller_stopped', path]);
+    }
+  }
+});
+
+test('either commitment notice keeps the original request and names the ordinary commitment route for resume', async t => {
+  for (const path of [PATHS.commitments, PATHS.commitmentSignature]) {
+    const s = await storedWorld(t);
+    await assert.rejects(s.client({ respond: init => s.reply(init, 503, commitmentNotice) }).request(path, bodyFor(path)), isSuspended);
+    s.restart();
+    assert.deepEqual([s.record(path).lastClass, suspension(s).cause, suspension(s).path],
+      ['suspended', 'explicit_resume_required', PATHS.commitments]);
+    if (path === PATHS.commitmentSignature) assert.equal(s.record(PATHS.commitments), undefined);
+    assert.equal(s.fetches.length, 1);
+  }
 });
 
 test('a paid payment-stage purchase stopped by KILL with no withheld CREATE resumes by a named bare seller_stopped request without a hint or proof after KILL lifts', async t => {
@@ -516,7 +548,9 @@ test('a stop that turns on while agreementSubmit waits on its network check susp
 
 test('a delegated suspended payment waits through recheck and reopen for its matching explicit resume', async (t) => {
   t.mock.restoreAll();
-  const s = await delegatedStoredWorld(t, { sendControl: true }), { w, purchase: p } = s;
+  // This case runs with a seller's own key object, which signs any answer: the key of the seller package signs no suspension, and the
+  // buyer reads one a seller's own key signed.
+  const s = await delegatedStoredWorld(t, { sendControl: { capabilities: withOwnKeyObject } }), { w, purchase: p } = s;
   await p.call('agreementSubmit', { agreementSignature: s.signature() });
   await w.handOff(p);
   w.approval.script.push('refuse');

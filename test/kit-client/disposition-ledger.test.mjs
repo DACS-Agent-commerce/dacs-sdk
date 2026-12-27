@@ -9,7 +9,7 @@ import { connect } from 'node:tls';
 import { dirname, isAbsolute, join } from 'node:path';
 import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { buildNativeTransferPayload } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
+import { heldNativeTransfer } from '../../packages/dacs-seller/test/helpers/held-native-transfer.mjs';
 import { signedTransaction } from '../../packages/dacs-client/test/helpers/seller-facade-confirm.mjs';
 import { appendApprovalLedgerLine } from '../../packages/dacs-seller/src/devnet-demo/approval-ledger-append.mjs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
@@ -77,8 +77,7 @@ function storageCreate(lane, nonce, artifactKind, { artifact = { TEST: artifactK
 
 // The buyer's signed native payment of 1 DEM to the seller at `nonce`, on the approved chain.
 function nativePayment(buyer, seller, nonce) {
-  const payload = buildNativeTransferPayload({ from: buyer.address, to: seller.address, amountOs: '1000000000', nonce, timestamp: T0, encoding: 'os-string' });
-  Object.assign(payload.content, { from_ed25519_address: buyer.address, chainIdentity: APPROVED_CHAIN });
+  const payload = heldNativeTransfer({ from: buyer.address, to: seller.address, amount: '1000000000', nonce, timestamp: T0 });
   return signedTransaction(buyer.signer, payload);
 }
 

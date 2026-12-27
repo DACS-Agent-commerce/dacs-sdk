@@ -43,11 +43,11 @@ test('refusedWithoutResult accepts signed 409 peer_request_replayed only on comm
     [COMMITMENT_SIGNATURE, 409, 'peer_request_replayed', 'stays final refusal on signature commitment'],
     ...[400, 403, 404, 422, 429].flatMap((status) => [
       [COMMITMENTS, status, 'peer_request_replayed', `stays final refusal on commitments: status ${status} is not 409`],
-      [PAYMENTS, status, 'peer_request_replayed', `stays final refusal on payments: status ${status} is not 409`],
+      [PAYMENTS, status, 'peer_request_replayed', status === 429 ? 'payment rate limit' : `stays final refusal on payments: status ${status} is not 409`],
     ]),
   ];
   for (const [route, status, error, instead] of cases) {
-    assert.equal(asked(route, status, error), false, `${route} ${status} ${error}: ${instead}`);
+    assert.equal(asked(route, status, error), route === PAYMENTS && status === 429, `${route} ${status} ${error}: ${instead}`);
   }
   assert.equal(asked(PAYMENTS, 503, 'seller_stopped', 'explicit_resume_required'), false, 'withheld payment waits for explicit resume');
   assert.equal(asked(PAYMENTS, 409, 'peer_request_replayed', 'explicit_resume_required'), false, 'explicit_resume_required waits for explicit resume');

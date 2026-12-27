@@ -1,5 +1,6 @@
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { vetDecisionHistory } from './unsigned-vet.mjs';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
 import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -161,18 +162,19 @@ export function parsePolicyLedger(text){
       header=row;continue;
     }
     if(row?.format===SIGN_FORMAT){
-      const optional=['attemptId','retained','operationId'].filter(key=>Object.hasOwn(row,key));
+      const optional=['attemptId','retained','operationId','vetAskVersion'].filter(key=>Object.hasOwn(row,key));
       if(!exact(row,['format','reservationId','approvalHash','requestBytes','totalOs','recordedAt',...optional])||(Object.hasOwn(row,'retained')&&(row.retained!==true||optional.length>1))
         ||(Object.hasOwn(row,'operationId')&&(typeof row.operationId!=='string'||!row.operationId))
         ||!ATTEMPT_ID.test(row.reservationId??'')||byReservationId.has(row.reservationId)||typeof row.requestBytes!=='string'||sha(row.requestBytes)!==row.approvalHash
         ||(typeof row.totalOs!=='string'||!OS.test(row.totalOs))||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
       const request=JSON.parse(row.requestBytes);
+      if(Object.hasOwn(row,'vetAskVersion')&&(row.vetAskVersion!==1||!row.operationId||!row.attemptId||request?.content?.artifactKind!=='CompositeVerificationRecord'))malformed();
       if(request?.content?.debit?.totalOs!==row.totalOs||(row.retained&&!isPaymentEvidence(request)))malformed();
       // A held write is sign-authorized once, while its attempt is open.
       const attempt=Object.hasOwn(row,'attemptId')?attempts.get(row.attemptId):null;
       if(attempt===undefined||(attempt&&(attempt.outcome!==null||attempt.reservation||attempt.approvalHash!==row.approvalHash)))malformed();
       const entry={decision:'approved',policy:true,held:Boolean(attempt),signAuthorized:true,retained:row.retained===true,confirmed:null,jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs:row.totalOs,recordedAt:row.recordedAt,
-        reservationId:row.reservationId,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,operationId:row.operationId??null,walletAsked:false,request,originLine:attempt?attempt.originLine:lineNumber};
+        reservationId:row.reservationId,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,operationId:row.operationId??null,walletAsked:false,...(row.vetAskVersion?{vetAskVersion:1}:{}),request,originLine:attempt?attempt.originLine:lineNumber};
       rows.push(entry);byReservationId.set(row.reservationId,entry);wrote(row,request);
       if(attempt)attempt.reservation=entry;
       continue;
@@ -261,6 +263,7 @@ export function parsePolicyLedger(text){
     if(linked){authorized.confirmed=row.decision;authorized.confirmation=row.confirmation;if(row.decision==='approved')authorized.totalOs=totalOs;continue;}
     const entry={decision:row.decision,policy:policyRow,held:Object.hasOwn(row,'policyHold'),...(answer?{retainedAnswer:true}:{}),jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs,recordedAt:row.recordedAt,
       reservationId:row.decision==='approved'?row.reservationId:null,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,request,originLine:attempt?attempt.originLine:lineNumber};
+    if(policyRow&&!attempt&&row.decision==='rejected'&&manualReason(entry.artifactKind,row.policyReason))entry.openQuestion=true;
     if(!policyRow&&!answer&&!attempt){
       const approvals=manual.get(row.approvalHash)??[];
       if(row.decision==='approved'){approvals.push(entry);manual.set(row.approvalHash,approvals);}
@@ -790,7 +793,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     try{
       const recordedAt=clock();
       decisions.set(request,decisionWindow(clock,recordedAt));
-      appendApprovalLedgerLine(evidencePath,{format:SIGN_FORMAT,...ids,...(operationId===null?{}:{operationId}),requestBytes:record.bytes,totalOs:JSON.parse(record.bytes).content.debit.totalOs,recordedAt});
+      const vet=operationId!==null&&record.attemptId&&request.content.artifactKind==='CompositeVerificationRecord';
+      appendApprovalLedgerLine(evidencePath,{format:SIGN_FORMAT,...ids,...(operationId===null?{}:{operationId}),...(vet?{vetAskVersion:1}:{}),requestBytes:record.bytes,totalOs:JSON.parse(record.bytes).content.debit.totalOs,recordedAt});
     }
     catch(error){await endRecord(request,record,'sign-authorization-failed').catch(()=>{});throw error;}
     record.reservation=ids;open.add(ids.reservationId);
@@ -1214,8 +1218,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   };
   // Address history includes expired decisions so the caller can still detect a possible signature.
   const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
-    const{rows,written}=await readPolicyLedger(evidencePath);
-    if(writesTo!==undefined)return written.length===0||(asked&&!written.some(line=>line.request?.content?.logicalAddress===writesTo))?null:written;
+    const ledger=await readPolicyLedger(evidencePath),{rows}=ledger;
+    if(writesTo!==undefined)return vetDecisionHistory(ledger,writesTo,asked,request=>requestShapeValid(request,{seller,address,sourceBinding}),()=>syncContextLedger(evidencePath),id=>open.has(id));
     return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer&&!expiredManual.has(row)))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   };

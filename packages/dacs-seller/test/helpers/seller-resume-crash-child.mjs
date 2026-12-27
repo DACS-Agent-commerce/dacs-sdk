@@ -11,6 +11,9 @@
 // - 'vet-stop': the input is `{ jobId }`; the same for a new job's first context request, with the context capability's Vet resume
 //   members and KILL written as the node answers the first confirmTx of the seller's Vet CREATE; the report also holds the accepted
 //   request's body.
+// - 'vet-die': the input is `{ jobId, at, lands }`; sends a new job's first context request and is killed as the node gets the seller Vet
+//   CREATE's `at` request: 'confirmTx' is after its signature was saved and before it was sent, 'broadcastTx' after it was sent and before
+//   its answer was saved (with `lands` the CREATE lands). The report holds the signed request and the world's snapshot;
 // - 'acknowledged-then-die': the input is `{ kept, jobId, nonce }`; sends the job's commitment request with an explicit resume
 //   proof of `nonce`, and is killed as soon as the resume pass's own acknowledged check returned true for the node's accepted
 //   reopen answer, before the boundary could record the resume. The report says so;
@@ -35,7 +38,7 @@ import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesy
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
 const RESUME_CUTS = ['acknowledged-then-die', 'resumed-write-die'];
-if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', 'withheld-then-die', 'challenge-then-die', 'policy-resume', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'vet-die', 'included-before-settlement', 'withheld-then-die', 'challenge-then-die', 'policy-resume', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -78,7 +81,7 @@ if (mode === 'resumed-write-die') {
   syncBuiltinESMExports();
 }
 
-const { resumeHostWorld } = await import('./seller-resume-host-world.mjs');
+const { ownKeyWorld, resumeHostWorld } = await import('./seller-resume-host-world.mjs');
 // The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
 const context = { after() {}, mock };
 const files = { dataDirectory, vetDirectory };
@@ -134,7 +137,7 @@ if (mode === 'challenge-then-die') {
 
 if (mode === 'policy-resume') {
   const { answerLastBlock } = await import('./seller-resume-host-world.mjs');
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, approval: 'policy' }).catch((error) => { report({ notOpened: error.code ?? error.message }); process.exit(0); });
+  const r = await ownKeyWorld(context, { files, stateFile, kept: input.kept, approval: 'policy' }).catch((error) => { report({ notOpened: error.code ?? error.message }); process.exit(0); });
   answerLastBlock(r, input);
   const answer = await r.commit(input.jobId, { resume: true });
   report({ answer: { status: answer.status, cause: answer.body.cause }, broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
@@ -146,6 +149,22 @@ if (mode === 'claim-then-die') {
   const resume = { nonce: input.nonce };
   const answer = input.payment ? await r.payment(input.jobId, { resume, address: input.payment }) : await r.commit(input.jobId, { resume });
   report({ killed: false, answer: { status: answer.status, body: answer.body }, ledger: r.ledgerFiles() });
+  process.exit(1);
+}
+
+if (mode === 'vet-die') {
+  const { DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
+  const r = await resumeHostWorld(context, { files, stateFile }), { http } = r.world.driver;
+  const address = compositeVerificationAddress(input.jobId, r.world.signer.claim), issued = await http.challenge(input.jobId);
+  const signed = await http.signContext(input.jobId, issued.body.sessionNonce);
+  r.world.addReply((row) => {
+    const call = row.body?.params?.[0], transaction = call?.extra === 'broadcastTx' ? call.data.response.data.transaction : call?.data;
+    if (call?.extra !== input.at || transaction?.content?.data?.[1]?.metadata?.logicalAddress !== address) return undefined;
+    if (input.lands) { r.node.applied.set(transaction.hash, structuredClone(transaction)); r.node.nonce = transaction.content.nonce; r.node.save(); }
+    report({ signed, kept: r.snapshot(), effects: r.effects() });
+    return killNow();
+  });
+  await http.post(PATHS.context, signed);
   process.exit(1);
 }
 

@@ -20,6 +20,7 @@ import { BOOTSTRAP_PATH, IDENTITY_PATH, beginWorld, buyer, jobOf } from './helpe
 import { withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
+import { assertClientAsksAgain, assertUnsigned, orderState } from './helpers/undecided-answer.mjs';
 import { wireBuyer } from './helpers/wire-buyer.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
@@ -115,18 +116,34 @@ const commandAnswer = (status, answer, env, peerHeader, projection = { path: env
   derivedHeader: encodeJson({ envelope: env.request, request: projection }), peerHeader });
 /**
  * A command that dispatches session `s`'s request for `path` (with `call` replacing members of the dispatch input) and signs the
- * final answer; `result` receives what it dispatched and signed.
+ * final answer; `result` receives what it dispatched and the answer, whose `peerHeader` stays 'pending' when it is not signed.
  */
 const dispatching = (w, s, path, { call = () => ({}), result = {} } = {}) => async (ctx) => {
   const env = envelope(w, s, path);
   const input = { path, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request };
   const dispatched = await ctx.dispatchSellerCommand({ ...input, ...call(input) });
   const answer = commandAnswer(dispatched.status, JSON.parse(dispatched.text), env, 'pending');
-  answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: dispatched.status, text: answer.text });
   Object.assign(result, { env, dispatched, answer });
+  answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: dispatched.status, text: answer.text });
   return answer;
 };
 const commandBody = (n = 1) => ({ requestId: `TEST-command-${n}`, body: { route: 'TEST' } });
+/**
+ * Asserts `answer`, the route's answer to a command that dispatched `path` as `result` records. The context challenge's result is
+ * signed. On every other path this world's Base refuses the request and decides nothing by it, and an undecided answer is not signed: the buyer gets
+ * no part of it and its client asks again, and session `s`'s order at the seller is as `before` (orderState).
+ */
+async function assertAnswered(w, s, { path, result, answer, before }, leg = path) {
+  if (path === CHALLENGE_PATH) {
+    assert.deepEqual([answer.status, typeof answer.peer, answer.peer], [200, 'string', result.answer.peerHeader], leg);
+    return;
+  }
+  const code = path === CONTEXT_PATH ? 'peer_job_invalid' : 'peer_delegation_agreement_required';
+  assert.deepEqual([result.dispatched.status, JSON.parse(result.dispatched.text).error, result.answer.peerHeader], [409, code, 'pending'], `${leg}: the Base's own answer`);
+  assertUnsigned(answer, leg);
+  assert.deepEqual(orderState(w.path, s.jobId), before, `${leg}: the order, what is held for it and the seller's writes stay as they are`);
+  await assertClientAsksAgain({ seller: w.seller, body: commandBody(), answer }, leg);
+}
 
 test('a delegated host refuses every direct Base path before and after identity, with no Base work', async (t) => {
   const w = await commandWorld(t);
@@ -151,11 +168,11 @@ test('a delegated host refuses every direct Base path before and after identity,
       }
     }
   }
-  // Only a dispatched command reaches Base: the same state read through the command route is answered and signed.
+  // Only a dispatched command reaches Base: the same state read through the command route runs there, and its undecided answer is not signed.
   w.reset();
-  w.hooks.command = dispatching(w, s, STATE_PATH);
-  const granted = await post(w, commandBody());
-  assert.equal(typeof granted.peer, 'string');
+  const result = {}, before = orderState(w.path, s.jobId);
+  w.hooks.command = dispatching(w, s, STATE_PATH, { result });
+  await assertAnswered(w, s, { path: STATE_PATH, result, answer: await post(w, commandBody()), before });
   assert.deepEqual([w.counts.enter >= 1, w.counts.handlers.length], [true, 1]);
 });
 
@@ -188,18 +205,16 @@ test('a handler given delegated commands needs a wire that requires delegation',
   await assert.rejects(w.start({ withoutCustody: true }), (error) => error instanceof TypeError && /requireDelegation/.test(error.message));
 });
 
-test('after a valid identity a direct state read is refused while the same read through a command is answered and signed', async (t) => {
+test('after a valid identity a direct state read is refused while the same read through a command runs, and its undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   w.reset();
   refusedIdentity(await post(w, envelope(w, s, STATE_PATH).body, { path: STATE_PATH, headers: { [DACS_SELLER_HTTP_HEADER]: headerOf(envelope(w, s, STATE_PATH).request) } }));
   assert.deepEqual(w.baseCalls(), [0, 0, 0, 0]);
-  const result = {};
+  const result = {}, before = orderState(w.path, s.jobId);
   w.hooks.command = dispatching(w, s, STATE_PATH, { result });
-  const granted = await post(w, commandBody());
-  assert.deepEqual([granted.status, granted.text, granted.peer], [result.answer.status, result.answer.text, result.answer.peerHeader]);
-  assert.equal(typeof granted.peer, 'string');
-  assert.equal(w.signatures(), 1);
+  await assertAnswered(w, s, { path: STATE_PATH, result, answer: await post(w, commandBody()), before });
+  assert.equal(w.signatures(), 1, 'the key is asked once');
 });
 
 test('the command route refuses every command while its command slot is empty, with no Base work', async (t) => {
@@ -306,16 +321,17 @@ test('the handler table refuses a malformed delegated commands option at constru
   }
 });
 
-test('with only the state and buyer-copy handlers installed, those two paths answer and the other seven are refused', async (t) => {
+test('with only the state and buyer-copy handlers installed, those two paths run, with an undecided answer that is not signed, and the other seven are refused', async (t) => {
   const w = await commandWorld(t, { fill: [STATE_PATH, BUYER_COPY_PATH] });
   const s = await session(w);
   for (const path of PATHS) {
     w.reset();
-    const result = {};
+    const result = {}, before = orderState(w.path, s.jobId);
     w.hooks.command = dispatching(w, s, path, { result });
     const answer = await post(w, commandBody());
     if ([STATE_PATH, BUYER_COPY_PATH].includes(path)) {
-      assert.deepEqual([answer.status, typeof answer.peer, w.counts.handlers.length], [result.answer.status, 'string', 1], path);
+      await assertAnswered(w, s, { path, result, answer, before });
+      assert.equal(w.counts.handlers.length, 1, path);
     } else {
       refusedIdentity(answer, path);
       assert.deepEqual(w.baseCalls(), [0, 0, 0, 0], path);
@@ -336,9 +352,13 @@ test('a command refused with session_scope_refused answers 403 and its other ref
 test('a replayed answer after a restart is written only inside its answer pass, once, and a refused or silent pass writes only a refusal', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
-  const result = {};
+  const result = {}, before = orderState(w.path, s.jobId);
+  // An undecided answer is not signed, so it leaves nothing to replay; the answer replayed below is the context challenge's signed one.
   w.hooks.command = dispatching(w, s, PROPOSALS_PATH, { result });
+  await assertAnswered(w, s, { path: PROPOSALS_PATH, result, answer: await post(w, commandBody()), before });
+  w.hooks.command = dispatching(w, s, CHALLENGE_PATH, { result });
   const first = await post(w, commandBody());
+  await assertAnswered(w, s, { path: CHALLENGE_PATH, result, answer: first, before });
   // The command's completed row is kept in a file and read back by the restarted command.
   const rowFile = join(mkdtempSync(join(tmpdir(), 'TEST-command-row-')), 'row.json');
   t.after(() => rmSync(dirname(rowFile), { recursive: true, force: true }));
@@ -398,30 +418,29 @@ test('a replayed answer after a restart is written only inside its answer pass, 
   assert.equal(readFileSync(rowFile, 'utf8'), rowBytes, 'no refusal changed the stored row');
 });
 
-test('a dispatched route reads the granted path, not the command route path', async (t) => {
+test('a dispatched route reads the granted path, not the command route path, and its undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   for (const path of [STATE_PATH, CHALLENGE_PATH]) {
     w.reset();
-    const result = {};
+    const result = {}, before = orderState(w.path, s.jobId);
     w.hooks.command = dispatching(w, s, path, { result });
     const answer = await post(w, commandBody());
     assert.equal(result.dispatched.openedRequest.path, path);
     assert.notEqual(result.dispatched.status, 404, `${path} found its route`);
-    assert.equal(answer.peer, result.answer.peerHeader);
+    await assertAnswered(w, s, { path, result, answer, before });
   }
 });
 
-test('each mapped path is dispatched once through a spent grant and its opened request is signed once', async (t) => {
+test('each mapped path is dispatched once through a spent grant and the key is asked once for its opened request, and an undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   for (const path of PATHS) {
     w.reset();
-    const result = {};
+    const result = {}, before = orderState(w.path, s.jobId);
     w.hooks.command = dispatching(w, s, path, { result });
     const answer = await post(w, commandBody());
-    assert.equal(answer.peer, result.answer.peerHeader, path);
-    assert.equal(typeof answer.peer, 'string', path);
+    await assertAnswered(w, s, { path, result, answer, before });
     // The opened request is the one the route's own opening received: the dispatched envelope's payload.
     assert.deepEqual([result.dispatched.openedRequest?.path, result.dispatched.openedRequest?.nonce], [path, result.env.request.payload.nonce], path);
     assert.deepEqual([w.counts.challengeOnWire, w.counts.handleContext, w.counts.handlers.length, w.signatures()],
@@ -473,12 +492,13 @@ test('an envelope that is over the header limit or not canonical JSON is refused
   }
 });
 
-test('a request changed after its dispatch starts changes nothing: the route gets the envelope as the dispatch read it', async (t) => {
+test('a request changed after its dispatch starts changes nothing: the route gets the envelope as the dispatch read it, and an undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   for (const path of PATHS) {
     w.reset();
     let seen = null;
+    const result = {}, before = orderState(w.path, s.jobId);
     w.hooks.handler[path] = (ctx) => { seen = ctx.header; return ctx.run(); };
     w.hooks.command = async (ctx) => {
       const env = envelope(w, s, path), original = structuredClone(env);
@@ -486,26 +506,27 @@ test('a request changed after its dispatch starts changes nothing: the route get
       Object.assign(env.request.payload, { path: otherPath(path), jobId: jobOf(9), buyer: testWallet(13).claim });
       const dispatched = await pending;
       const answer = commandAnswer(dispatched.status, JSON.parse(dispatched.text), original, 'pending');
-      answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: dispatched.status, text: answer.text });
+      Object.assign(result, { dispatched, answer });
       seen = [seen, headerOf(original.request), dispatched.openedRequest.path, dispatched.openedRequest.jobId];
+      answer.peerHeader = await ctx.signCommandAnswer({ openedRequest: dispatched.openedRequest, status: dispatched.status, text: answer.text });
       return answer;
     };
-    assert.equal(typeof (await post(w, commandBody())).peer, 'string', path);
+    await assertAnswered(w, s, { path, result, answer: await post(w, commandBody()), before });
     assert.deepEqual(seen, [seen[1], seen[1], path, s.jobId], path);
     assert.deepEqual([w.counts.handlers.length, w.signatures()], [1, 1], path);
     delete w.hooks.handler[path];
   }
 });
 
-test('a command whose outer request names another buyer in the peer header still acts for the verified delegation\'s buyer', async (t) => {
+test('a command whose outer request names another buyer in the peer header still acts for the verified delegation\'s buyer, and its undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
-  const result = {};
+  const result = {}, before = orderState(w.path, s.jobId);
   w.hooks.command = dispatching(w, s, STATE_PATH, { result });
   const own = envelope(w, s, STATE_PATH).request;
   const naming = headerOf({ ...own, payload: { ...own.payload, buyer: testWallet(13).claim } });
   const answer = await post(w, commandBody(), { headers: { [DACS_SELLER_HTTP_HEADER]: naming } });
-  assert.equal(answer.peer, result.answer.peerHeader);
+  await assertAnswered(w, s, { path: STATE_PATH, result, answer, before });
   assert.deepEqual([result.dispatched.openedRequest.buyer, result.dispatched.openedRequest.jobId], [buyer.claim, s.jobId]);
   assert.deepEqual([w.counts.handlers.length, w.signatures()], [1, 1]);
 });
@@ -545,13 +566,14 @@ test('the identity route refuses an endpoint or route list from the buyer and st
   assert.deepEqual([capability.endpoint, JSON.parse(capability.scope).allowedRoutes], [PUBLIC_ENDPOINT, [...PATHS]]);
 });
 
-test('a second run or a second dispatch in one command is refused with no further Base work', async (t) => {
+test('a second run or a second dispatch in one command is refused with no further Base work, and an undecided answer is not signed', async (t) => {
   const w = await commandWorld(t);
   const s = await session(w);
   for (const path of PATHS) {
     w.reset();
     let second = null, firstCalls = null, secondCalls = null;
-    w.hooks.command = dispatching(w, s, path);
+    const once = {}, before = orderState(w.path, s.jobId);
+    w.hooks.command = dispatching(w, s, path, { result: once });
     w.hooks.handler[path] = async (ctx) => {
       const first = await ctx.run();
       firstCalls = w.baseCalls();
@@ -559,25 +581,28 @@ test('a second run or a second dispatch in one command is refused with no furthe
       secondCalls = w.baseCalls();
       return first;
     };
-    assert.equal(typeof (await post(w, commandBody(), {})).peer, 'string', path);
+    await assertAnswered(w, s, { path, result: once, answer: await post(w, commandBody(), {}), before }, `${path} second run`);
     assert.deepEqual([second?.code, second?.status], [IDENTITY_REQUIRED, 403], `${path} second run`);
     assert.deepEqual(secondCalls, firstCalls, `${path} second run adds no Base call or signature`);
-    assert.equal(w.signatures(), 1, `${path} one signature in all`);
+    assert.equal(w.signatures(), 1, `${path} the key is asked once in all`);
     delete w.hooks.handler[path];
 
     w.reset();
     const result = {};
-    let again = null;
+    let again = null, calls = null, callsAgain = null;
     const command = dispatching(w, s, path, { result });
     w.hooks.command = async (ctx) => {
-      const answer = await command(ctx);
-      const calls = w.baseCalls();
+      let answer = null, unsigned = null;
+      try { answer = await command(ctx); } catch (error) { unsigned = error; }
+      calls = w.baseCalls();
       const env = envelope(w, s, path);
       try { await ctx.dispatchSellerCommand({ path, jobId: s.jobId, requestId: ctx.body.requestId, body: env.body, wire: ctx.wire, agent: ctx.agent, request: env.request }); } catch (error) { again = error; }
-      assert.deepEqual(w.baseCalls(), calls, `${path} second dispatch adds no Base call or signature`);
+      callsAgain = w.baseCalls();
+      if (unsigned !== null) throw unsigned;
       return answer;
     };
-    assert.equal((await post(w, commandBody())).peer, result.answer.peerHeader, path);
+    await assertAnswered(w, s, { path, result, answer: await post(w, commandBody()), before }, `${path} second dispatch`);
+    assert.deepEqual([calls?.length, callsAgain], [4, calls], `${path} second dispatch adds no Base call or signature`);
     assert.deepEqual([again?.code, w.counts.handlers.length, w.signatures()], [IDENTITY_REQUIRED, 1, 1], `${path} second dispatch`);
   }
 });

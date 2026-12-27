@@ -39,6 +39,14 @@ test('settled and mismatched purchases without a recorded wallet nonce allow the
     const before = snapshot(w, id);
     assert.equal(Boolean(before.coordinates.verifiedAt), status === 'settled_verified');
     assert.deepEqual(w.coordinates.walletConsumedSenderNonce(w.wallet.address, 'testnet', 2), []);
+    await assert.rejects(w.service.prepareHandoff(next), error => {
+      assert.equal(error.code, 'open_paid_order');
+      assert.deepEqual(error.details.openPaidOrders.map(order => [order.operationId, order.payment]),
+        [[id, status === 'settled_verified' ? 'paid' : 'mismatch']]);
+      return true;
+    });
+    assert.equal(w.coordinates.get(next.operationId), null);
+    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [id] });
     const handoff = await w.service.prepareHandoff(next);
     assert.equal(handoff.payload.content.nonce, 2, status);
     assert.equal(w.operation(next).status, 'payment_handoff');

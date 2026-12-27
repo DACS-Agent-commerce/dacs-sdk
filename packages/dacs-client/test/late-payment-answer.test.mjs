@@ -89,14 +89,16 @@ test('a late answer is used only under the seller\'s own proof over the exact co
 });
 
 test("the buyer's own program is never refused for its number of requests from a late report to the delivery, also after a restart", async (t) => {
-  const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true }), { b, p } = w, before = b.relayed(PAYMENTS).length;
+  // The saved progress pause elapses on the clock shared by the buyer and seller, including across restart.
+  const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true, world: { paidHost: { ticking: true } } });
+  const { b, p } = w, before = b.relayed(PAYMENTS).length;
   const answers = () => b.relayed(PAYMENTS).slice(before).map(({ host }) => host.status);
   w.minute(31);
   const held = w.hold(), first = ask(b, savedReport(b));
   let asking = null;
   try {
     await held.reached;
-    // The program looks up and reports again every second while the payment runs.
+    // Each progress check looks up the payment and reports it again while the seller is working.
     for (const count of [10, 20]) {
       asking = outcomeOf(() => p.call('protocolRecheck'));
       for (const end = Date.now() + 45_000; answers().length < count && !answers().includes(429) && Date.now() < end;) await new Promise((resolve) => { setTimeout(resolve, 25); });
@@ -164,12 +166,13 @@ test('a request of another kind does not leave once the approval has ended, also
   await b.handOff(p);
   b.approval.script.push('refuse');
   await outcomeOf(() => p.call('reportWalletResult', { txHash: b.buyerPays(p) }));
-  const { sellerSuspension } = protocolOf(b, p), before = b.commandSends().length;
+  const { resumeSuspensionId } = viewOf(b, p), before = b.commandSends().length;
   w.minute(9);
-  // The buyer resumes the withheld payment, which first asks for the seller's state; the approval ends before that request is written.
+  assert.equal(resumeSuspensionId, entriesOn(b, p)[0][0]);
+  // Approval ends while the buyer connects for the signed state read.
   let ended = 0;
   b.beforeConnect(() => { ended++; w.minute(31); });
-  await outcomeOf(() => p.call('protocolRecheck', { resumeSuspensionId: sellerSuspension.id }));
+  await outcomeOf(() => p.call('protocolRecheck', { resumeSuspensionId }));
   assert.deepEqual([ended, b.commandSends().slice(before)], [1, []]);
 });
 
@@ -228,7 +231,7 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     await outcomeOf(() => p.call('reportWalletResult', { txHash }));
     rmSync(kill);
     await native.restart();
-    const from = b.relayed(PAYMENTS).length;
+    const from = b.relayed(PAYMENTS).length, askedFrom = b.host.asked.length;
     if (!sellerBehind) {
       const [[firstId]] = entriesOn(b, p, PAYMENTS), key = sessionRequestKey(firstId), { sellerRequests } = protocolOf(b, p);
       b.seedProtocol(p.id, { sellerRequests: { ...sellerRequests, [key]: { ...sellerRequests[key], clearAttempts: sellerRequests[key].attempts - 1 } } });
@@ -236,7 +239,8 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     }
     minute(end + 0.05);
     await outcomeOf(() => p.call('protocolRecheck'));
-    assert.ok(b.relayed(PAYMENTS).slice(from).some((answer) => described(answer) === 'signed 409 peer_request_replayed'), 'the seller answered the command with its stored 409');
+    assert.ok(b.host.asked.slice(askedFrom).some(({ request, status, answer }) => request.route === PAYMENTS && status === 409 && answer.error === 'peer_request_replayed'), 'the seller answered the command with its stored 409');
+    assert.deepEqual([...new Set(b.relayed(PAYMENTS).slice(from).filter(({ host }) => host.status !== 200).map(described))], ['unsigned 503 operation_uncertain'], 'that answer decides nothing, so the seller does not sign it');
     if (sellerBehind) b.setSellerBehind(0);
     minute(end + 1);
     await recheck(b, p);

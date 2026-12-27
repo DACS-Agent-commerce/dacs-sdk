@@ -14,6 +14,7 @@ import { DELEGATED_COMMANDS_PATH } from '../src/dacs/seller-delegated-commands.m
 import { commandOf, commandRows, derivedOf } from './helpers/delegated-command-world.mjs';
 import { transportPath } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
+import { assertUndecided } from './helpers/undecided-answer.mjs';
 
 const { contextChallenge: CHALLENGE, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS, bundleRequest: BUNDLE_REQUEST,
   bundleCountersignature: COUNTERSIGNATURE, bundleBuyerCopy: BUYER_COPY } = DACS_SELLER_HTTP_PATHS;
@@ -72,10 +73,11 @@ const assertSigned = async (w, answer) => {
   await w.verifyPeer(answer.text, answer.peerHeader);
   assert.deepEqual(derivedOf({ derived: answer.derivedHeader }).request, answer.json.request);
 };
-// Asserts the fifteen request members of a signed answer to the command `sent` of session `s`, against its stored row.
-const assertRequest = (w, s, sent, answer) => {
-  const { request } = answer.json, row = rowOf(w, sent.requestId);
-  const { bodyHash } = commandOf(s, { ...sent, scope: { agreementHash: s.agreementHash } });
+// The body of the command `sent` of session `s`, as the world sends it.
+const bodyOf = (s, sent) => commandOf(s, { ...sent, scope: { agreementHash: s.agreementHash } });
+// Asserts the fifteen request members of an answer to the command `sent` of session `s`, against its stored row.
+const assertRequest = (w, s, sent, { json: { request } }) => {
+  const row = rowOf(w, sent.requestId), { bodyHash } = bodyOf(s, sent);
   assert.deepEqual(Object.keys(request).sort(), REQUEST_KEYS);
   assert.deepEqual(request, { requestId: sent.requestId, method: 'POST', path: sent.route, route: sent.route, bodyHash, wireBodyHash: sha256Hex(canonicalize(sent.payload)),
     jobId: s.jobId, buyer: w.native.buyerKey.claim, seller: s.scope.seller, listingPin: s.scope.listingPin, contextScopeHash: s.scope.contextScopeHash,
@@ -92,18 +94,16 @@ const heldBefore = async (held, answer, what, waitMs = HELD_WAIT_MS) => {
   } finally { clearTimeout(timer); }
 };
 // Retries the payment `sent` of session `s`, whose row is `pending` after its Base payment. The same request ID sends the stored signed
-// request again, which the wire journal refuses as a replay before any Base method runs: the signed 409 completes the row. A new
-// request ID is signed afresh and gets the payment's kept outcome from the wire journal. Neither pays again. `proofReads` is the
-// endpoint-proof reads the new request makes.
+// request again, which the wire journal refuses as a replay before any Base method runs. That answer decides nothing about the payment, and an
+// undecided answer is not signed: the row stays pending. A new request ID is signed afresh and gets the payment's kept outcome from the
+// wire journal. Neither pays again. `proofReads` is the endpoint-proof reads the new request makes.
 const retryPendingPayment = async (w, s, sent, pending, { proofReads }) => {
-  const before = tally(w);
-  const replayed = await w.command(s, sent);
-  assert.deepEqual([replayed.status, replayed.json.result.answer.error], [409, 'peer_request_replayed'], replayed.text);
-  await assertSigned(w, replayed);
-  assert.equal(canonicalize(derivedOf({ derived: replayed.derivedHeader }).envelope), pending.envelope, 'the stored signed request was sent again');
-  const { state, status } = rowOf(w, sent.requestId);
-  assert.deepEqual([state, status], ['completed', 409]);
-  assert.deepEqual(moved(before, tally(w)), only({ responseSignatures: 1 }), 'the stored request was not signed again and reached no Base method');
+  const before = tally(w), order = w.order(s.jobId);
+  for (const leg of ['the same request ID', 'the same request ID again']) {
+    await assertUndecided(w, { body: bodyOf(s, sent), answer: await w.command(s, sent), base: [409, 'peer_request_replayed'], before: order }, leg);
+    assert.deepEqual(rowOf(w, sent.requestId), pending, `${leg}: the stored signed request was sent again and stays pending`);
+    assert.deepEqual(moved(before, tally(w)), NONE, `${leg}: neither the stored request nor its answer was signed, and it reached no Base method`);
+  }
 
   const fresh = { ...sent, requestId: `${sent.requestId}-again` }, renewing = tally(w);
   const renewed = await w.command(s, fresh);
@@ -170,7 +170,7 @@ test('a paid continuation keeps its endpoint proof after the Listing window ends
 });
 
 test('a retried delegated payment after a crash never repeats the effect', async (t) => {
-  await t.test('a payment cut after its Base effect and before its answer is signed is never paid again, and a new request gets its delivered answer', async (st) => {
+  await t.test('a payment cut after its Base effect and before its answer is signed is never paid again, its own retry is an undecided answer that is not signed, and a new request gets its delivered answer', async (st) => {
     const w = await paidDelegatedHostWorld(st);
     const s = await paidReady(w);
     const sent = { route: PAYMENTS, requestId: 'TEST-payment-cut-before-completion', payload: await w.payload(s, PAYMENTS) };
@@ -219,7 +219,7 @@ test('a retried delegated payment after a crash never repeats the effect', async
 });
 
 test('delegated payment reaches its Base route with a decorated signed answer, and the world proves its own contract', async (t) => {
-  await t.test('a delivered payment is signed once with its full request and the Deliverable pointer, and the bundle routes reach the Base once each', async (st) => {
+  await t.test('a delivered payment is signed once with its full request and the Deliverable pointer, and the bundle routes reach the Base once each, with an undecided answer that is not signed', async (st) => {
     const w = await paidDelegatedHostWorld(st, { publishSignedCreates: true });
     const s = await paidReady(w);
     const deliverable = `dacs4:deliverable:${s.jobId}`, evidence = `dacs4:evidence:${s.jobId}`, lookups = [];
@@ -246,18 +246,17 @@ test('delegated payment reaches its Base route with a decorated signed answer, a
     const agreement = w.native.agreementOf(s.jobId);
     for (const [route, status, code, method] of [[BUNDLE_REQUEST, 422, 'not_delivered', 'bundleRequest'], [COUNTERSIGNATURE, 503, 'bundle_finalization_unavailable', 'countersign']]) {
       const bundleSent = { route, requestId: `TEST-${method}`, payload: await w.payload(s, route) };
-      const bundleBefore = tally(w);
-      const refused = await w.command(s, bundleSent);
-      assert.deepEqual([refused.status, refused.json.result.answer.error], [status, code], refused.text);
-      await assertSigned(w, refused);
-      assertRequest(w, s, bundleSent, refused);
-      assert.deepEqual(moved(bundleBefore, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, journalRows: 1, rows: 1 }, { [method]: 1 }), route);
+      const bundleBefore = tally(w), order = w.order(s.jobId);
+      const asked = await assertUndecided(w, { body: bodyOf(s, bundleSent), answer: await w.command(s, bundleSent), base: [status, code], before: order, first: true }, route);
+      assertRequest(w, s, bundleSent, { json: asked });
+      assert.deepEqual([rowOf(w, bundleSent.requestId).state, rowOf(w, bundleSent.requestId).text], ['pending', null], route);
+      assert.deepEqual(moved(bundleBefore, tally(w)), only({ delegatedSignatures: 1, journalRows: 1, rows: 1 }, { [method]: 1 }), route);
     }
     assert.deepEqual(paymentOnNode(w, s), ONE_PAYMENT);
     assert.deepEqual(w.native.agreementOf(s.jobId), agreement, 'the stored Agreement is unchanged');
   });
 
-  await t.test('a pointer lookup that throws after the payment leaves the row pending, no retry pays again, and a new request gets the pointer', async (st) => {
+  await t.test('a pointer lookup that throws after the payment leaves the row pending, no retry pays again or is signed while undecided, and a new request gets the pointer', async (st) => {
     const w = await paidDelegatedHostWorld(st);
     const s = await paidReady(w);
     const sent = { route: PAYMENTS, requestId: 'TEST-payment-lookup-failed', payload: await w.payload(s, PAYMENTS) };
@@ -312,21 +311,21 @@ test('delegated commitment and payment answers carry each signed CREATE as its s
   await assertSigned(w, paid);
 });
 
-test('the mounted delegated `buyerCopy` command reaches its Base route after delivery', async (t) => {
+test('the mounted delegated `buyerCopy` command reaches its Base route after delivery, and its undecided answer is not signed', async (t) => {
   const w = await paidDelegatedHostWorld(t);
   const s = await paidReady(w);
   await step(w, s, PAYMENTS);
   const payload = await w.payload(s, BUYER_COPY), answers = [];
   for (const requestId of ['TEST-buyer-copy-1', 'TEST-buyer-copy-2']) {
-    const sent = { route: BUYER_COPY, requestId, payload }, before = tally(w);
+    const sent = { route: BUYER_COPY, requestId, payload }, before = tally(w), order = w.order(s.jobId);
     const answer = await w.command(s, sent);
     // No seller copy is anchored for a native payment, so the agent refuses the buyer copy with no effect. A read route keeps no
     // wire-journal attempt.
-    assert.deepEqual([answer.status, answer.json.result.answer.error], [422, 'no_seller_copy'], answer.text);
-    await assertSigned(w, answer);
-    assertRequest(w, s, sent, answer);
-    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, responseSignatures: 1, rows: 1 }, { confirmBuyerCopy: 1 }));
-    answers.push(answer.json.request);
+    const { request } = await assertUndecided(w, { body: bodyOf(s, sent), answer, base: [422, 'no_seller_copy'], before: order }, requestId);
+    assertRequest(w, s, sent, { json: { request } });
+    assert.deepEqual([rowOf(w, requestId).state, rowOf(w, requestId).text], ['pending', null], requestId);
+    assert.deepEqual(moved(before, tally(w)), only({ delegatedSignatures: 1, rows: 1 }, { confirmBuyerCopy: 1 }));
+    answers.push(request);
   }
   const [first, second] = answers;
   assert.notEqual(first.bodyHash, second.bodyHash, 'the request ID is part of the command body');

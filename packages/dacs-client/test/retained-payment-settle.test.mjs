@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
@@ -125,7 +125,7 @@ for (const [killAt, hasRows] of [['confirm-started', false], ['dispatch-started'
     await w.recheck(p);
     assert.equal(w.operation(p).state.protocol.stage, 'payment-observed');
     await readsVerified(w, p, request.hash, 'after the recheck moved the stage');
-    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
     assert.equal(w.operation(next).status, 'payment_handoff');
     assert.equal(w.sends(), 0);
   });
@@ -222,7 +222,11 @@ for (const [stop, { arm, wait = (settling) => settling, status, rows = null }] o
   ['the process stops right after the save', { arm: (w) => new Promise((reached) => { atSettlementRead(w, () => { reached(); return new Promise(() => {}); }); }),
     wait: (_settling, reached) => reached, status: 'broadcast_reported' }],
   ['the intent row is observed and the lane row is not', { arm: failLaneWriteOnce, status: 'broadcast_reported', rows: ['observed', 'broadcast-started'] }],
-  ['the purchase is settled and its nonce work is not done', { arm: (w) => atSettlementRead(w, (read) => { w.failEntries(); return read(); }), status: 'settled_verified' }],
+  ['the purchase is settled and its nonce work is not done', { arm: (w) => atSettlementRead(w, async (read) => {
+    const observation = await read();
+    w.failEntries(); // The next journal scan reconciles the saved settlement's nonce.
+    return observation;
+  }), status: 'settled_verified' }],
 ]) {
   test(`a settling that ends when ${stop} is finished by the next call`, async (t) => {
     const { w, p, request } = await leftBeforeStop(t);
@@ -339,10 +343,11 @@ for (const [doubt, record] of [
 }
 
 test('an unused answer settles nothing and frees nothing', async (t) => {
-  const { w, p, request } = await leftBeforeStop(t, { nonceSlotProof: 'account' }), { amountOs } = coordsOf(w, p);
-  w.node.set(p, { hash: OTHER_HASH, content: { ...request.tx.content, to: OTHER_ADDRESS, data: ['native', { nativeOperation: 'send', args: [OTHER_ADDRESS, amountOs] }] } });
+  const { w, p, request } = await leftBeforeStop(t, { nonceSlotProof: 'account' });
+  const other = signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex);
+  w.node.set(p, nodeTransactionAnswer(other));
   await settlesNothing(w, p, 'unused', { status: 'unused', stage: 'payment', operationId: p.operationId,
-    evidence: { reservedNonce: p.expectedNonce, consumingTxHash: OTHER_HASH, chainIdentity: IDENTITY } });
+    evidence: { reservedNonce: p.expectedNonce, consumingTxHash: other.hash, chainIdentity: IDENTITY } });
   await walletBlocked(w);
 });
 
@@ -385,7 +390,7 @@ for (const [why, seed] of [
 test('a purchase with nothing signed stays unknown beside a settled one of the same wallet', async (t) => {
   const { w, p, request } = await leftBeforeStop(t);
   await settlesAs(w, p, request.hash);
-  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
   await settlesNothing(w, next, 'nothing signed');
 });
 

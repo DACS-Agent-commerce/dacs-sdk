@@ -10,9 +10,14 @@ import { buyer, seller, protocolFixture, NOW } from './helpers/protocol-fixture.
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
 
-async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'confirmed', respond } = {}) {
+async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'confirmed', chainId, respond } = {}) {
   const { agreement, observed: payment } = await protocolFixture();
-  const observed = { ...payment, txHash: payment.txHash.replace(/^0x/, '') };
+  const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
+    data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer };
+  const observed = { ...payment, txHash: sha256Hex(JSON.stringify(content)) };
+  const payer = content.from_ed25519_address === seller.address ? seller : buyer;
+  const message = chainId === undefined ? observed.txHash : `demos-tx:v1:${chainId}:${observed.txHash}`;
+  const signature = { type: 'ed25519', data: payer.signBytes(Buffer.from(message)).toString('hex') };
   const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId: agreement.jobId, phase: 'pay-dem', outcome: 'success', observedAt: NOW,
     paymentTxRefs: [{ kind: 'demos', ...observed }], paymentAmount: { amount: '2.5', currency: 'DEM' },
     settlementFinality: { model: 'bft-final', finalityObservedAt: NOW }, ...evidence }, ARTIFACT_SEPARATORS.SettlementEvidence,
@@ -25,9 +30,7 @@ async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'con
       const ofPayment = data?.hash?.replace(/^0x/, '') === observed.txHash.replace(/^0x/, '');
       if (message === 'getTransactionStatus' && ofPayment) return json({ result: 200, response: { state: 'included', blockNumber: observed.blockNumber } });
       if (message === 'getTxByHash' && ofPayment) return json({ result: 200, response: {
-        hash: observed.txHash, status: bodyStatus, blockNumber: observed.blockNumber,
-        content: { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
-          data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer } } });
+        hash: observed.txHash, status: bodyStatus, blockNumber: observed.blockNumber, content, signature } });
       if (message === 'getBlockByNumber' && data.blockNumber === observed.blockNumber) return json({ result: 200, response: {
         number: observed.blockNumber, status: 'confirmed', content: { timestamp: NOW / 1000, ordered_transactions: [observed.txHash] } } });
     } });
@@ -143,7 +146,7 @@ test('the confirmed transaction served by the consumer fixture carries a valid s
 });
 
 test('evidence whose CREATE is signed over the chain-bound message is present only while the node reports an active signature-domain fork', async () => {
-  const f = await consumerFixture();
+  const f = await consumerFixture({ chainId: 7 });
   f.signed.signature.data = `0x${seller.signBytes(Buffer.from(`demos-tx:v1:7:${f.signed.hash}`)).toString('hex')}`;
   Object.assign(f.tx, structuredClone(f.signed), { status: 'confirmed', blockNumber: 1 });
   assert.equal((await f.consumer.readEvidence(f.input)).disposition, 'indeterminate', 'the fork is inactive');

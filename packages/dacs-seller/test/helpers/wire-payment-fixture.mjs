@@ -3,17 +3,15 @@
 // the agent's own run and are counted here.
 import assert from 'node:assert/strict';
 import { ARTIFACT_SEPARATORS, paymentEvidenceAddress } from '@kynesyslabs/dacs';
-import { agentFixture, fixtureProposal } from './seller-agent-isolated-fixture.mjs';
+import { agentFixture, fixtureProposal, firstPayment, secondPayment, fixtureTransfer } from './seller-agent-isolated-fixture.mjs';
 import { JOBS } from './bilateral-vet-fixture.mjs';
-import { NOW, buyer, seller } from './protocol-fixture.mjs';
-import { observeConfirmedNativeTransfer } from './confirmed-native-transfer-fixture.mjs';
-import { PATHS, derive, world } from './wire-routes-world.mjs';
+import { buyer, seller } from './protocol-fixture.mjs';
+import { PATHS, world } from './wire-routes-world.mjs';
 import { deliverableAddress, deliveryEvidenceAddress } from '../../src/dacs/purchase-protocol.mjs';
 
 export const PAYMENT_LEASE_MS = 1000;
-export const PAYMENT_TX = derive('fixture-payment-transaction').toLowerCase();
-export const OTHER_TX = derive('fixture-payment-corrected-transaction').toLowerCase();
-const PRICE_OS = '2500000000';
+export const PAYMENT_TX = firstPayment;
+export const OTHER_TX = secondPayment;
 const PAYMENT_EVIDENCE_PREFIX = 'dacs4:payment:';
 const SELLER_ENDPOINT = 'https://seller.example.invalid';
 /** The text of the message the seller signs for any settlement evidence (the payment's and the delivery's), for `script.signFault`. */
@@ -24,8 +22,12 @@ export const WORK_SAVE_SIGNATURE = '"paymentWork"';
 const BINDING_SIGNATURE = '"kind":"settlement"';
 
 /** The transfer the fixture node reports for `txHash` unless a test scripts another answer. */
-export const includedTransfer = (txHash, { payer = buyer.address, amountOs = PRICE_OS } = {}) =>
-  observeConfirmedNativeTransfer({ txHash, payer, payee: seller.address, amountOs, blockNumber: 8, includedAt: NOW + 3000 });
+export const includedTransfer = async (txHash, changes = {}) => {
+  const observation = await fixtureTransfer(txHash);
+  assert.equal(observation.status, 'included');
+  // Recovery tests can give the agent a conflicting observation of the same receipt.
+  return { ...observation, ...changes };
+};
 
 // The wire accepts a commitment only with a receipt of the approved chain. The fixture anchor's receipt is the same record in the chain's shape,
 // which the wire's receipt reader (always valid here) then accepts; the agent itself keeps and verifies its own fixture receipt.

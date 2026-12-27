@@ -5,11 +5,12 @@ import assert from 'node:assert/strict';
 import { contentHash, paymentEvidenceAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
-import { commandRows } from './helpers/delegated-command-world.mjs';
+import { commandOf, commandRows } from './helpers/delegated-command-world.mjs';
 import { transportPath, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './helpers/delegated-host.mjs';
 import { BEGIN_PATH } from './helpers/delegated-session-routes-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
+import { assertUndecided } from './helpers/undecided-answer.mjs';
 
 const { state: STATE, contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 // Resolves when a POST to `url` reaches a listening host, and rejects when nothing listens there.
@@ -89,13 +90,13 @@ test('the paid world builds accepted proposal, commitment and payment bodies in 
   }
 });
 
-test('a proposal whose Agreement the world does not keep leaves the commitment refused agreement_not_anchored with no commitment record', async (t) => {
+test('a proposal whose Agreement the world does not keep leaves the commitment refused agreement_not_anchored, an undecided answer that is not signed, with no commitment record', async (t) => {
   const w = await paidDelegatedHostWorld(t, { storeAgreement: false });
   const s = await w.session();
   await step(w, s, PROPOSALS);
   assert.equal(w.native.agreementOf(s.jobId), undefined);
-  const answer = await w.command(s, { route: COMMITMENTS, requestId: 'TEST-commitment', payload: await w.payload(s, COMMITMENTS) });
-  assert.deepEqual([answer.status, JSON.parse(answer.text).result.answer.error], [422, 'agreement_not_anchored'], answer.text);
+  const sent = { route: COMMITMENTS, requestId: 'TEST-commitment', payload: await w.payload(s, COMMITMENTS) }, before = w.order(s.jobId);
+  await assertUndecided(w, { body: commandOf(s, { ...sent, scope: { agreementHash: s.agreementHash } }), answer: await w.command(s, sent), base: [422, 'agreement_not_anchored'], before, first: true }, 'the commitment');
   assert.equal(w.createsAt(`dacs3:commit:${s.jobId}`), 0);
 });
 

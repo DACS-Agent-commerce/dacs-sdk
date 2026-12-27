@@ -10,7 +10,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles, swapNextAdmission } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, ownKeyWorld, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles, swapNextAdmission } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
@@ -58,7 +58,7 @@ async function assertResumed(r, jobId, lane, { address, retained }, send = () =>
 
 test('with delivery evidence enabled, a re-hold-withheld Deliverable and SettlementEvidence each reach their payments hook only through an authorized explicit recovery, broadcast the identical retained transaction once and return a present readback; ordinary recovery never registers a resume', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(100 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects();
@@ -72,7 +72,7 @@ test('with delivery evidence enabled, a re-hold-withheld Deliverable and Settlem
 
 test('with a withheld Deliverable, and separately with withheld delivery SettlementEvidence, an ordinary freshly authenticated payments request or recovery answers exactly HTTP 503 seller_stopped with cause explicit_resume_required, classed suspended, and leaves the payments attempt open; startup reconciliation and sweeps, signed state and discovery reads, another job\'s request and a request field naming the capability give their own answers and make zero registrations or transmissions; the request-field proof is ignored', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(110 + index), otherJob = resumeJob(115 + index);
     assert.equal((await r.pay(otherJob)).status, 200, `${lane.name}: another job is paid`);
     const { address } = await withheldPayment(r, jobId, lane);
@@ -99,7 +99,7 @@ test('with a withheld Deliverable, and separately with withheld delivery Settlem
 
 test('for a withheld Deliverable and delivery SettlementEvidence, a lane-hook action minted by the real wire verifier with a signed agreementHash different from the retained delivery binding or verified session/evidence binding refuses explicit_resume_mismatch before registration, consumes the proof and sends nothing; a matching re-hold route recovery reaches the job-resume pass context and broadcasts the retained transaction once', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(120 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects(), signatures = await r.signatures(jobId, address);
@@ -122,7 +122,7 @@ test('for a withheld Deliverable and delivery SettlementEvidence, a lane-hook ac
 
 test('a payments resume whose proof the buyer signed for another Agreement than the job\'s is refused over the real host, for a withheld Deliverable and for withheld delivery SettlementEvidence: explicit_resume_mismatch before the proof is used, nothing registered or sent; a proof for the job\'s own Agreement then broadcasts the retained transaction once', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(265 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects();
@@ -146,7 +146,7 @@ test('a payments resume of a withheld Deliverable or delivery SettlementEvidence
   let jobs = 0;
   for (const lane of LANES) {
     for (const changed of CHANGED_WORK.filter((entry) => entry.lanes.includes(lane.artifactKind))) {
-      const r = await resumeHostWorld(t), jobId = resumeJob(270 + jobs++);
+      const r = await ownKeyWorld(t), jobId = resumeJob(270 + jobs++);
       const { address, retained } = await withheldPayment(r, jobId, lane), before = r.effects();
       await r.world.replaceSignedJobRevision(jobId, changed.change);
       await r.restart();
@@ -162,7 +162,7 @@ test('a payments resume of a withheld Deliverable or delivery SettlementEvidence
 });
 
 test('for a withheld Deliverable, keep the authenticated retained input and approved request unchanged but change the current work so nativeDeliveryBinding has a different payloadHash with the same agreementHash; the anchor compares the full bindings, refuses explicit_resume_mismatch before registration, consumes the proof and broadcasts nothing; an unchanged binding passes', RESUME_TEST, async (t) => {
-  const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(125);
+  const [lane] = LANES, r = await ownKeyWorld(t), jobId = resumeJob(125);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   const before = r.effects(), { expectedAgreementHash, expectedDeliveryBinding } = laneScope(r, jobId, lane, retained);
   // The binding the lane hook would hold for changed work: the retained one with another payloadHash and the same agreementHash.
@@ -185,7 +185,7 @@ test('for a withheld Deliverable, keep the authenticated retained input and appr
   // The same change of work in the live host: the sent report the job holds is another one. The delivery runner does not reach its
   // payments hook for a report other than the one it submitted, so the request is answered as a request without a resume and its
   // proof is not used; nothing is registered, confirmed or broadcast.
-  const live = await resumeHostWorld(t), liveJob = resumeJob(128);
+  const live = await ownKeyWorld(t), liveJob = resumeJob(128);
   const withheld = await withheldPayment(live, liveJob, lane), liveBefore = live.effects();
   await live.world.replaceSignedJobRevision(liveJob, (session) => { session.deliverySentReport = { ...session.deliverySentReport, canonical: canonicalize({ ...JSON.parse(session.deliverySentReport.canonical), note: 'another' }) }; });
   await live.restart();
@@ -199,7 +199,7 @@ test('for a withheld Deliverable, keep the authenticated retained input and appr
 });
 
 test('an explicit resume of a withheld Deliverable is sent only by the delivery runner\'s fenced submission reconciliation: its read-only delivery reconciliation sends nothing, so the submission\'s durable outcome is recorded before any delivery reconciliation record, and the identical retained transaction is broadcast once', RESUME_TEST, async (t) => {
-  const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(126);
+  const [lane] = LANES, r = await ownKeyWorld(t), jobId = resumeJob(126);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   await assertResumed(r, jobId, lane, { address, retained });
   const records = Object.values(JSON.parse(readFileSync(fulfilmentFile(r, jobId), 'utf8')).checkpoints)
@@ -210,7 +210,7 @@ test('an explicit resume of a withheld Deliverable is sent only by the delivery 
 test('in manual approval mode, an explicit payments resume of a withheld Deliverable, and separately of withheld delivery SettlementEvidence, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
     let operatorSays = true;
-    const r = await resumeHostWorld(t, { operator: async () => operatorSays });
+    const r = await ownKeyWorld(t, { operator: async () => operatorSays });
     const jobId = resumeJob(260 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const [first, ...others] = approvedLines(r, address);
@@ -235,7 +235,7 @@ test('in manual approval mode, an explicit payments resume of a withheld Deliver
 });
 
 test('for a withheld Deliverable, alter the recorded approved request\'s CREATE fields or debit while keeping its ledger hash valid; step 5b refuses approval_bytes_mismatch before registration, consumes the proof and broadcasts nothing; the matching approval passes', RESUME_TEST, async (t) => {
-  const [lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(130);
+  const [lane] = LANES, r = await ownKeyWorld(t), jobId = resumeJob(130);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   const before = r.effects(), ledger = deliverableApproval(r, jobId);
   const changes = [(content) => { content.contentHash = 'd'.repeat(64); }, (content) => { content.nonce += 1; }, (content) => { content.debit = { ...content.debit, networkFeeDem: '7' }; }];
@@ -250,7 +250,7 @@ test('for a withheld Deliverable, alter the recorded approved request\'s CREATE 
 
 test('for Deliverable and delivery SettlementEvidence, while the CREATE is withheld a new seller CREATE is refused indeterminate; after one authorized re-hold resume, a repeat, a fresh-proof retry after refusal and two concurrent explicit recoveries register and broadcast no second transaction and make no new signature', RESUME_TEST, async (t) => {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(135 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects(), signatures = signatureCount(r);
@@ -284,7 +284,7 @@ async function contestBeforeResume(t) {
   let jobs = 0;
   for (const [index, lane] of LANES.entries()) {
     for (const order of ['contested then restarted', 'restarted then contested']) {
-      const r = await resumeHostWorld(t);
+      const r = await ownKeyWorld(t);
       const jobId = resumeJob(145 + 4 * index + jobs++);
       const address = lane.address(jobId);
       await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
@@ -307,7 +307,7 @@ async function contestBeforeResume(t) {
 // answer stays as it was, and the explicit resume sends the retained CREATE once and delivers.
 async function claimByAnotherBeforeResume(t) {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(150 + 2 * index), secondJob = resumeJob(151 + 2 * index), address = lane.address(jobId);
     const retained = await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address, sharing: [secondJob] }), address);
     for (const restart of [false, true]) {
@@ -327,7 +327,7 @@ async function claimByAnotherBeforeResume(t) {
 // re-hold control then broadcasts once.
 async function leaseEndsInsideResume(t) {
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(155 + index);
     const { address, retained } = await withheldPayment(r, jobId, lane);
     const before = r.effects(), signatures = signatureCount(r);
@@ -348,7 +348,7 @@ async function leaseEndsInsideResume(t) {
 // The request's age alone stops no accepted payment: a delivery evidence whose request expires after the proof was used, while the
 // attempt still holds its own lease, is sent once. The expired request gets no signed answer; a new request reads the stored result.
 async function evidencePastItsRequest(t) {
-  const [, lane] = LANES, r = await resumeHostWorld(t), jobId = resumeJob(157);
+  const [, lane] = LANES, r = await ownKeyWorld(t), jobId = resumeJob(157);
   const { address, retained } = await withheldPayment(r, jobId, lane);
   const before = r.effects(), signatures = signatureCount(r);
   const expired = afterProofUsed(r, () => r.clock.advance(PAST_FULFILMENT_LEASE_MS));
@@ -370,7 +370,7 @@ async function contestInsideResume(t) {
   const observed = [];
   for (const [index, lane] of LANES.entries()) {
     for (const [at, point] of REOPEN_POINTS.entries()) {
-      const r = await resumeHostWorld(t);
+      const r = await ownKeyWorld(t);
       const jobId = resumeJob(170 + 2 * index + at), address = lane.address(jobId);
       await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
       r.clock.advance(PAST_LEASE_MS);
@@ -401,7 +401,7 @@ async function holdOrLeaseAfterDispatch(t) {
       ['lease ended after the reopen dispatch started', (r) => r.clock.advance(lane.pastLeaseMs), OUTLIVED],
     ];
     for (const [at, [name, hook, refusal]] of cases.entries()) {
-      const r = await resumeHostWorld(t);
+      const r = await ownKeyWorld(t);
       const jobId = resumeJob(180 + 2 * index + at);
       const { address } = await withheldPayment(r, jobId, lane);
       expected.push({ lane: lane.name, case: name, fired: true, answer: refusal, proofUsed: true, broadcasts: 0, eligibility: 'never-transmitted' });
@@ -424,7 +424,7 @@ async function fenceLost(t) {
   for (const [index, lane] of LANES.entries()) {
     const losses = [['owner removed', fenced], ['owner taken', fenced], ['owner removed at the payment readback', stale], ...(lane.artifactKind === 'Deliverable' ? [['generation replaced', stale]] : [])];
     for (const [at, [lose, measured]] of losses.entries()) {
-      const r = await resumeHostWorld(t);
+      const r = await ownKeyWorld(t);
       const jobId = resumeJob(191 + 4 * index + at);
       const { address } = await withheldPayment(r, jobId, lane);
       const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'));
@@ -448,7 +448,7 @@ async function fenceLost(t) {
 async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
   for (const [index, lane] of LANES.entries()) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
     expected.push({ lane: lane.name, fired: true, answer: OUTLIVED, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
@@ -482,7 +482,7 @@ test('a delivery evidence whose payments request expires inside its explicit res
 
 test('a payments resume killed between the durable claim and the registration leaves the proof consumed: replay registers nothing; a new explicit invocation with a fresh proof resumes the still-eligible Deliverable', RESUME_TEST, async (t) => {
   const [lane] = LANES, shared = sharedFiles(t), jobId = resumeJob(190), address = lane.address(jobId);
-  const first = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile });
+  const first = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile });
   const retained = await assertWithheld(first, jobId, await first.pay(jobId, { withhold: address }), address);
   first.clock.advance(PAST_LEASE_MS);
   const before = first.effects(), history = (await first.history(jobId, address)).map((record) => record.state);
@@ -492,7 +492,7 @@ test('a payments resume killed between the durable claim and the registration le
   const child = await forkResumeChild(t, 'claim-then-die', shared, { kept: first.snapshot(), jobId, nonce, payment: address });
   assert.deepEqual([child.code, child.signal], [null, 'SIGKILL'], `${child.stderr} ${JSON.stringify(child.report)}`);
 
-  const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: first.snapshot() });
+  const r = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: first.snapshot() });
   assert.equal(r.ledgerFiles().length, 1, 'the killed process left its proof used');
   assert.deepEqual(r.effects(), before, 'and confirmed and broadcast nothing');
   assert.deepEqual((await r.history(jobId, address)).map((record) => record.state), history, 'and registered nothing');

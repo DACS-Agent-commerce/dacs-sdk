@@ -39,7 +39,8 @@
 //    reached a broadcast, or null, and requireWithheldCreateScope({ ..., scope })
 //    refuses any other scope (session_scope_refused, as for another journal or job);
 //  - withheldMarkerOf({ logicalAddress, jobId }) reads synchronously, writing nothing,
-//    'withheld' while that CREATE's send stopped before its broadcast was invoked, else null;
+//    'prepared' or 'withheld' for the job's live CREATE before broadcast, else null.
+//    A refusal that cannot be recorded leaves the stored marker in force.
 //  - clearHeldWrite({ logicalAddress, txHash }) is the operator's step for a kept
 //    CREATE held above the per-write ceiling, as the payment-evidence journal's.
 // input is { logicalAddress, report, writer, jobId, receiptContentHash, deliveryBinding, expectedJournalId, paymentCreateAdmission },

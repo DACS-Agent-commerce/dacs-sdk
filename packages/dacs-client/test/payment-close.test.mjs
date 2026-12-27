@@ -12,6 +12,7 @@ import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
+import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 
@@ -102,10 +103,10 @@ for (const reported of [false, true]) {
     await assert.rejects(cancel(w, p), code('invalid_state'));
     assert.equal(await stateOf(w), saved);
     // The next purchase uses a later nonce and is paid once.
-    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }, p), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
     try { await sendPayment(sender, request); } finally { await sender.transport.close(); }
     assert.deepEqual([sender.confirms, sender.broadcasts, w.sends()], [[request.hash], [request.hash], 0]);
-    w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content });
+    w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content, signature: request.tx.signature });
     w.chainNonce = next.expectedNonce;
     assert.equal((await w.reportPortal(next, request.hash)).operation.status, 'settled_verified');
     assert.deepEqual([w.operation(p).status, asked.length], ['cancelled', 2]);
@@ -452,7 +453,7 @@ test('the confirmed close and the end are saved together or not at all', async (
   for (const [name, when] of [['the confirmed close', "INSERT ON operation_events WHEN NEW.type = 'payment_close_checked'"], ['the status', 'UPDATE OF status ON operations'], ['the event of the end', "INSERT ON operation_events WHEN NEW.type = 'cancelled'"]]) {
     await t.test(`${name} cannot be saved`, async () => {
       w.db.exec(`CREATE TRIGGER TEST_refuse BEFORE ${when} BEGIN SELECT RAISE(ABORT, 'TEST-refused'); END`);
-      await staysHeld(w, p);
+      await assert.rejects(cancel(w, p), (error) => error?.code === 'purchase_store_failed' && /saving/i.test(error.message) && /held/i.test(error.message) && /TEST-refused/.test(error.cause?.message ?? ''));
       w.db.exec('DROP TRIGGER TEST_refuse');
       assert.equal(w.rows(), rows);
     });
@@ -546,9 +547,9 @@ const endsNow = async ({ w, p, asked }, why) => {
 const onRecord = (p, options) => ('closePayment' in options ? [{ nonce: p.expectedNonce }] : []);
 
 test('a payment the relay never took ends once another write is read back at its number, as without a close, and the next purchase goes through', async (t) => {
-  const ends = [];
+  const ends = [], buyerWallet = createEphemeralWallet();
   for (const options of [{}, { closePayment: undefined }]) {
-    const world = await overtaken(t, options), { w, p, reads } = world, before = w.history(p).length;
+    const world = await overtaken(t, { ...options, buyerWallet }), { w, p, reads } = world, before = w.history(p).length;
     await blocked(w);
     await endsNow(world);
     const { type, data } = w.history(p).at(-1);
@@ -833,9 +834,9 @@ test('without its saved coordinates a purchase that was never handed over is can
     const { w, p } = await begun(t, { fileBacked: false, ...options });
     cell('operations', 'status', () => status)({ w, p });
     sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', p.operationId);
-    if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce });
+    if ('closePayment' in options) await w.handOff('TEST-meanwhile', { createNonce: p.createNonce, listingId: 'TEST-meanwhile' });
     assert.equal((await cancel(w, p)).cancelled, true, status);
-    if (!('closePayment' in options)) await w.handOff('TEST-next', { createNonce: p.createNonce });
+    if (!('closePayment' in options)) await w.handOff('TEST-next', { createNonce: p.createNonce }, p);
   }
 });
 
@@ -973,8 +974,9 @@ test('a failed transaction reported on another purchase ends nothing there, also
     await held('first');
     await w.restart();
     await held('after a restart');
-    w.node.set(p, { hash: 'd4'.repeat(32) });
-    assert.equal((await w.reportPortal(p, 'd4'.repeat(32))).verification.outcome, 'verified', name);
+    const { hash } = w.signedTransfer(p);
+    w.node.set(p, { hash });
+    assert.equal((await w.reportPortal(p, hash)).verification.outcome, 'verified', name);
     assert.deepEqual([w.operation(p).status, w.operation(failed).status], ['settled_verified', 'cancelled'], name);
   }
 });
@@ -1012,7 +1014,7 @@ test('a failed transaction ends a purchase only when it sends its price to its p
     await staysHeld(w, p, name);
     assert.deepEqual([failureChecks(w, p), w.operation(p).status], [[], 'payment_uncertain'], name);
   }
-  await w.sendRecorded(p, { hash: OTHER });
+  await w.sendRecorded(p, { hash: OTHER, content });
   assert.equal(await report('its own', content), 'execution_failed');
   world.other = await w.seedCommitted('TEST-other', { createNonce: p.createNonce });
   const reported = { ...w.db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?').get(p.operationId), operation_id: world.other.operationId, observation: null }, names = Object.keys(reported);
@@ -1165,7 +1167,7 @@ for (const [at, stop, entries] of [['closed', 'the payment is closed', 0], ['ent
       assert.equal((await cancel(w, p)).cancelled, true);
     }
     await endedOnce(w, p);
-    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }));
+    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }, p));
   });
 }
 

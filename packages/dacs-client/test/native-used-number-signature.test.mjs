@@ -99,6 +99,16 @@ const WRONG_TRANSACTIONS = {
     signature: ({ hash }) => ({ signature: ed25519(stranger.signHex(hash)), ed25519_signature: null }) },
 };
 
+test('a competing payment needs an explicit account owner to use the held number', async (t) => {
+  const world = await retained(t, 'a payment'), { c, tx, node } = world;
+  const complete = node.content;
+  node.content = { ...complete };
+  delete node.content.from_ed25519_address;
+  await assertHeld(world, node.hash, 'the signing key alone does not name the account');
+  node.content = complete;
+  await assertReleased(c, tx, node.hash, 'the signed payment names the account');
+});
+
 for (const write of Object.keys(WRITES)) {
   test(`${write} stays held until the node shows the signed content and the signature of the other transaction`, async (t) => {
     for (const [name, change] of Object.entries(WRONG_ANSWERS)) await t.test(name, async (t) => {

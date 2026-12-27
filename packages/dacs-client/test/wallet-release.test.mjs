@@ -53,12 +53,12 @@ async function canBeCancelled(w, p, why) {
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'), why);
   const ended = await cancel(w, p);
   assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled'], why);
-  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
   assert.equal(w.operation(next).status, 'payment_handoff', why);
   const nextRequest = await signPayment(w, next), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
   try { await sendPayment(relay, nextRequest); } finally { await relay.transport.close(); }
   assert.deepEqual([relay.confirms, relay.broadcasts], [[nextRequest.hash], [nextRequest.hash]], why);
-  w.node.set(next, { hash: nextRequest.hash, mode: 'executed', content: nextRequest.tx.content });
+  w.node.set(next, { ...nextRequest.tx, mode: 'executed' });
   w.chainNonce = next.expectedNonce;
   const settled = await w.reportPortal(next, nextRequest.hash);
   assert.deepEqual([settled.operation.status, settled.verification.outcome], ['settled_verified', 'verified'], why);
@@ -83,7 +83,7 @@ async function confirmedThenWithheld(t) {
   t.after(() => relay.transport.close());
   await assert.rejects(sendPayment(relay, request), code('writes_stopped'));
   assert.deepEqual([relay.confirms, relay.broadcasts], [[request.hash], []]);
-  w.node.set(p, { hash: request.hash, mode: 'not-found', content: request.tx.content });
+  w.node.set(p, { ...request.tx, mode: 'not-found' });
   return { w, p, relay, request, grants, resume: () => { stopping = stop = false; } };
 }
 
@@ -93,7 +93,7 @@ for (const reported of [false, true]) {
     if (reported) await w.reportWalletError(p);
     await staysOpen(w, p);
     // The node held the confirmed bytes and includes them after all.
-    w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
+    w.node.set(p, { ...request.tx, mode: 'executed' });
     w.chainNonce = p.expectedNonce;
     assert.equal(await recheck(w, p), 'verified');
     assert.equal(w.operation(p).status, 'settled_verified');
@@ -109,7 +109,7 @@ test('a purchase whose cancel was refused is paid once by resuming the same sign
   const { operationId, lane } = (await createEffectHistory({ journal: w.durable }).readLane({ lane: laneOf(w) }))[0];
   await relay.transport.reopenWithheldBroadcast({ capability: grants.register({ operationId, lane, hash: request.hash }), signRpc: async (message) => w.wallet.signHex(message).slice(2) });
   assert.deepEqual(relay.broadcasts, [request.hash]);
-  w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
+  w.node.set(p, { ...request.tx, mode: 'executed' });
   w.chainNonce = p.expectedNonce;
   assert.equal(await recheck(w, p), 'verified');
   assert.equal(w.operation(p).status, 'settled_verified');
@@ -394,8 +394,9 @@ for (const status of ['broadcast_reported', 'settled_verified']) {
     const { w, p } = await issued(t);
     const hold = w.holdEntries(), report = w.reportWalletError(p);
     await hold.reached;
-    w.node.set(p, { hash: OTHER, mode: status === 'settled_verified' ? 'executed' : 'pending' });
-    await w.reportPortal(p, OTHER);
+    const payment = w.signedTransfer(p);
+    w.node.set(p, { ...payment, mode: status === 'settled_verified' ? 'executed' : 'pending' });
+    await w.reportPortal(p, payment.hash);
     hold.release();
     const { operation, verification } = await report;
     assert.deepEqual([operation.status, verification], [status, null]);
@@ -407,7 +408,7 @@ for (const status of ['broadcast_reported', 'settled_verified']) {
 
 test('while the fork is not active a failed block entry of the payment is read neither as paid nor as a used nonce, and the release decision keeps the wallet blocked', async (t) => {
   const { w, p, request } = await confirmedThenWithheld(t);
-  w.node.set(p, { hash: request.hash, mode: 'failed', content: request.tx.content });
+  w.node.set(p, { ...request.tx, mode: 'failed' });
   Object.assign(w, { networkInfo: networkInfoBeforeNonceFork(), chainNonce: p.createNonce });
   assert.equal((await w.protocol.readIssuedPaymentForHandoff(w.operation(p))).status, 'issued');
   assert.deepEqual(await w.protocol.cancelNativePayment(w.operation(p), w.coordinates.get(p.operationId), w.chainNonce), { cancelled: false, claimed: null });
@@ -441,7 +442,7 @@ for (const [name, report, ends] of [
 ]) {
   test(`a failed payment that used its number saves that reading, is not paid and blocks the wallet, and ${ends ? 'ends once' : 'stays held when'} ${name}`, async (t) => {
     const { w, p, request } = await confirmedThenWithheld(t);
-    w.node.set(p, { hash: request.hash, mode: 'failed', content: request.tx.content });
+    w.node.set(p, { ...request.tx, mode: 'failed' });
     assert.equal(w.chainNonce, p.expectedNonce);
     await staysOpen(w, p, 'no hash is known');
     assert.ok(w.history(p).some(({ data }) => data?.nonce === p.expectedNonce || data?.usedNonce === p.expectedNonce), 'the used number is saved');
@@ -588,7 +589,7 @@ async function payAtCost(t, w, p, costOs) {
   assert.equal(signedGasAndFeesOs(request.tx.content.transaction_fee), costOs);
   await sendPayment(relay, request);
   await relay.transport.close();
-  w.node.set(p, { hash: request.hash, mode: 'pending', content: request.tx.content });
+  w.node.set(p, { ...request.tx, mode: 'pending' });
   await w.reportWalletError(p);
   // What the wallet signed, what reached the node, and what the service itself sent.
   const signatures = () => ({ payment: signHex.mock.calls.filter((call) => call.arguments[0] === request.hash).length, all: signHex.mock.callCount() });
@@ -617,7 +618,7 @@ test('a cancel release at the per-write limit is offered after a payment at the 
   assert.equal(release.content.nonce, request.tx.content.nonce, 'only one of the two transactions can land');
   assert.deepEqual(effects(), sent, 'the offer itself signs and sends nothing');
   // The payment is the one that lands: it settles its purchase, and no release is offered any more.
-  w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
+  w.node.set(p, { ...request.tx, mode: 'executed' });
   w.chainNonce = request.tx.content.nonce;
   assert.equal((await verifyDeal(w, p, request.hash)).operation.status, 'settled_verified');
   await assert.rejects(cancel(w, p), code('invalid_state'));

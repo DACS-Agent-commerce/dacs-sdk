@@ -159,11 +159,13 @@ function transferReads(node) {
   node.blockOf = blockAfterPayments;
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
-    const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
+    const content = { type: 'native', from: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
-      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
-    const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, blockNumber });
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: buyer.address, gcr_edits: [] };
+    const transfer = { content, blockNumber };
+    signHash(buyer, transfer);
+    const txHash = transfer.hash;
+    transfers.set(txHash, transfer);
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
@@ -304,7 +306,7 @@ function answerAsks(world) {
  * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, onInnerSign, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -317,7 +319,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
-  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
+  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned, { onInnerSign }),
     manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');

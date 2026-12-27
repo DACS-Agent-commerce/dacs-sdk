@@ -9,6 +9,7 @@ import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/src/host.mjs';
 import { JOB, NOW, buyer as walletA, testWallet } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
+import { assertUnsigned } from '../../packages/dacs-seller/test/helpers/undecided-answer.mjs';
 import { fixtureIdentityBundle, fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { beginCompletedPurchase, completedWorld, driveCompletedPurchase, reachSellerHost, recordHostRequests, savedOperation, sellerRequestsOf, sellerRoutesOf,
   submitCompletedAgreement } from './client-purchase.mjs';
@@ -22,6 +23,8 @@ const posts = (world, name) => onRoute(sellerRequestsOf(world), name);
 const hostPosts = (seen, name) => onRoute(seen, name).filter((entry) => entry.method === 'POST');
 // The seller's answer inside a command's answer body.
 const answerOf = (entry) => JSON.parse(entry.text).result.answer;
+// An answer as the buyer received it, for the check of an undecided one.
+const received = (entry) => ({ ...entry, json: JSON.parse(entry.text), peer: entry.signed || null });
 const paymentQuestions = (world) => world.approver.contents.filter((content) => content?.action === 'native DEM transfer');
 const nativeTransfers = (node) => node.broadcasts.filter((tx) => tx.content.type === 'native');
 const hostOptions = () => ({ writable: () => true, signal: new AbortController().signal });
@@ -91,12 +94,14 @@ test('the seller commitment passes the Agreement read for the completed world\'s
   for (const [label, agreementAnchor] of [['the reader removed', { source: 'TEST-native-agreement', readAgreement: async () => ({ disposition: 'absent' }) }],
     ['the CREATE not applied', agreementAnchorOver({ applied: new Map() })]]) {
     await t.test(label, async (run) => {
-      const { node, world } = await completedWorld(run, { changes: { agreementAnchor } });
+      let reads = 0;
+      const readAgreement = (query) => { reads++; return agreementAnchor.readAgreement(query); };
+      const { node, world } = await completedWorld(run, { changes: { agreementAnchor: { ...agreementAnchor, readAgreement } } });
       const purchase = await beginCompletedPurchase(world);
       await assert.rejects(submitCompletedAgreement(world, purchase).then(() => driveRest(world, purchase)));
-      const commit = posts(world, 'commitments').at(-1);
-      assert.equal(commit.status, 422);
-      assert.equal(answerOf(commit).error, 'agreement_not_anchored', 'refused at the Agreement read, after the job access passed');
+      assert.ok(reads > 0, 'refused at the Agreement read, after the job access passed');
+      assertUnsigned(received(posts(world, 'commitments').at(-1)), 'the refusal of an Agreement that is not anchored');
+      assert.deepEqual(Object.values(savedOperation(world, purchase.operationId).state.protocol.delegatedCommandHandoffs).filter((entry) => entry.route === DACS_SELLER_HTTP_PATHS.commitments && entry.refusal !== undefined), [], 'the buyer saves no refusal');
       assert.equal(node.buyerJobs.get(purchase.jobId), world.wallet.getPublicAccount().address);
       assert.notEqual(savedOperation(world, purchase.operationId).state.protocol.stage, 'seller-committed');
       assert.deepEqual(paymentQuestions(world), []);
@@ -143,10 +148,11 @@ test('a retried context request for the same job replays the stored outcome afte
     const { capability, scope, delegation, body } = JSON.parse(context.init.body);
     const unhashed = { capability, requestId: `00000000-0000-4000-8000-${String(++retries).padStart(12, '0')}`, scope, delegation, body };
     const answer = await reach(context.url, { ...context.init, body: canonicalize({ ...unhashed, bodyHash: sha256Hex(canonicalize(unhashed)) }) });
-    return { status: answer.status, signed: answer.headers.has(DACS_SELLER_HTTP_HEADER), answer: JSON.parse(await answer.text()).result.answer };
+    return { status: answer.status, signed: answer.headers.has(DACS_SELLER_HTTP_HEADER), text: await answer.text() };
   };
+  const replayed = async () => { const { text, ...answer } = await retry(); return { ...answer, answer: answerOf({ text }) }; };
 
-  const first = await retry();
+  const first = await replayed();
   assert.deepEqual(first, { status: context.status, signed: true, answer: answerOf(context) }, 'the retry replays the stored answer');
   assert.deepEqual(p.retained(), before, 'no Vet record was added');
   assert.deepEqual(hostPosts(seen, 'context').map((entry) => entry.host), [authority, authority], 'the first request and the retry reached the host');
@@ -157,15 +163,13 @@ test('a retried context request for the same job replays the stored outcome afte
   assert.equal(node.sellerProducer, p, 'the node keeps its one producer');
   assert.equal(node.sellerRoute.url, again.host.url);
   const seenAgain = recordHostRequests(created, again), seenBefore = seen.length;
-  assert.deepEqual(await retry(), first, 'the restarted host replays the same answer');
+  assert.deepEqual(await replayed(), first, 'the restarted host replays the same answer');
   assert.deepEqual(p.retained(), before);
   assert.deepEqual(hostPosts(seenAgain, 'context').map((entry) => entry.host), [authority]);
   assert.equal(seen.length, seenBefore, 'the first host got nothing more');
 
   p.forgetVetRecord(ref);
-  const refused = await retry();
-  assert.equal(refused.status, 503);
-  assert.equal(refused.answer.error, 'seller_source_unavailable');
+  assertUnsigned(received(await retry()), 'the refusal of a source that cannot be read');
   assert.deepEqual(p.retained(), before, 'nothing was written');
 
   await again.host.close();

@@ -18,6 +18,7 @@ import { addressForClaim } from '../../packages/dacs-seller/src/dacs/demos-claim
 import { verifyEnrollmentAnswer } from '../../packages/dacs-seller/src/dacs/enrollment-proof.mjs';
 import { claimPublicKeyRaw, listingPin } from '../../packages/dacs-seller/src/dacs/purchase-protocol.mjs';
 import { UNCERTAIN } from '../../packages/dacs-seller/src/dacs/seller-agent.mjs';
+import { PAYMENT_IN_PROGRESS } from '../../packages/dacs-seller/src/dacs/seller-payment-dispatch.mjs';
 import { parsePolicyLedger } from '../../packages/dacs-seller/src/devnet-demo/operator-approval.mjs';
 import { cliFixtureLoader } from '../../packages/dacs-seller/test/helpers/cli-fixture-loader.mjs';
 import { FIXTURE_ENROLLMENT_KEY } from '../../packages/dacs-seller/test/helpers/installed-cli-world.mjs';
@@ -600,13 +601,18 @@ test('Policy mode: resumed operation keeps job, Agreement and original payment h
 test('Policy mode: resumed public statuses and private ledger disclose no seller cause or payment approval', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
   const { world, before, crashTx, ids, resumedBuyer, resumed, ledgerPath, counts, ledgerRows } = await crashedPurchase();
 
-  // Every seller answer during the resume is a signed evidence answer or the fixed operation_uncertain projection, with no private member.
+  // Every seller answer during the resume is a signed evidence answer, the signed fixed answer that the payment is in progress, which
+  // the seller gives when its work takes longer than its answer wait, or the fixed operation_uncertain projection. None has a private member.
+  let evidence = 0;
   for (const answer of resumed.sellerAnswers) {
     const body = JSON.parse(Buffer.from(answer.response.body, 'base64').toString('utf8'));
     const evidenced = answer.route === PAYMENTS_PATH && answer.response.status === 200 && answer.verified === true && body.status === EVIDENCED;
-    assert.ok(evidenced || (answer.response.status === 503 && canonicalize(body) === canonicalize(UNCERTAIN)), `seller answer ${answer.index}`);
+    const inProgress = answer.route === PAYMENTS_PATH && answer.response.status === 200 && answer.verified === true && canonicalize(body) === canonicalize(PAYMENT_IN_PROGRESS);
+    if (evidenced) evidence++;
+    assert.ok(evidenced || inProgress || (answer.response.status === 503 && canonicalize(body) === canonicalize(UNCERTAIN)), `seller answer ${answer.index}: ${answer.response.status} ${body.status ?? body.error} ${body.reason ?? ''}`);
     assert.deepEqual(privateMembers(body), []);
   }
+  assert.ok(evidence > 0, 'the resume ends on signed evidence');
   assert.deepEqual(privateMembers(resumed.status), []);
 
   // Every sign decision keeps its exact request text, its hash and a reservation of its own; the ledger stays private.

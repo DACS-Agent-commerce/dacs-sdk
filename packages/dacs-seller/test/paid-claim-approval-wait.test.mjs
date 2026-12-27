@@ -11,6 +11,7 @@ const { DACS_SELLER_HTTP_PATHS: PATHS, inspectWireOperation, openWireRequestJour
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
 const { jsonResponse, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { withOwnKeyObject } = await import('./helpers/agent-signing.mjs');
 // After the host world, which puts the client's purchase admission under the test's control before the kit loads it.
 const { privateDirectory, watched } = await import('./helpers/approval-channel-world.mjs');
 const { openApprovalChannel } = await import('../src/cli/approval-channel.mjs');
@@ -65,9 +66,9 @@ function leaseRenewals(t, now) {
  * each poll of the channel; by default it moves the clock on. `asks(address)` is the time of each ask that opened for an address starting
  * with `address`. `claim(jobId, options)` is the buyer's next claim, past the lease. `operation(jobId)` is the order's payment operation
  * as the wire journal reports it, and `spent(jobId)` how many of its attempts the order used up. `restart()` closes the channel, restarts
- * the host and opens a new channel.
+ * the host and opens a new channel. `options` are the resume world's own.
  */
-async function approvalWorld(t) {
+async function approvalWorld(t, options = {}) {
   const directory = privateDirectory(t), paths = approvalPaths(directory), lifecycle = new AbortController(), opened = [];
   const now = () => w.r?.clock.now() ?? T0, renew = leaseRenewals(t, now);
   const w = { r: null, moments: null, decide: () => 'approve', wait: async () => { w.r.clock.advance(STEP_MS); await renew(); } };
@@ -97,7 +98,7 @@ async function approvalWorld(t) {
   };
   await openChannel();
   t.after(() => lifecycle.abort());
-  const r = await resumeHostWorld(t, { operator }), moments = claimMoments(r);
+  const r = await resumeHostWorld(t, { operator, ...options }), moments = claimMoments(r);
   const operation = (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
     { seller: r.world.signer.claim, jobId, path: PATHS.payments });
   return Object.assign(w, { r, moments,
@@ -161,7 +162,7 @@ test('two paid orders, neither answered: the one that claims every minute is ask
 });
 
 test('an explicit resume whose ask stays unanswered more often than there are attempts sends nothing, and the same signed CREATE is sent once after it is approved', TEST, async (t) => {
-  const w = await approvalWorld(t), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
+  const w = await approvalWorld(t, { keyed: withOwnKeyObject }), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   const withheld = await r.withholding(jobId, () => w.claim(jobId), address);
   assert.equal(withheld.body.cause, 'explicit_resume_required', brief(withheld));

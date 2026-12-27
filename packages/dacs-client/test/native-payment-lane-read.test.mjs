@@ -283,7 +283,7 @@ test('two ordinary Agreement CREATEs keep the second retained CREATE nonce disti
   // The first payment was never sent: cancelling it releases the shared wallet before the second CREATE.
   const cancelled = await w.service.cancel({ accountId: w.accountId, operationId: first.operationId });
   assert.equal(cancelled.operation.status, 'cancelled');
-  const second = await w.issue('TEST-second', { createNonce: first.createNonce + 1 });
+  const second = await w.issue('TEST-second', { createNonce: first.createNonce + 1 }, first);
   const retained = w.ops.get(w.accountId, second.operationId).state.protocol.agreement.anchorReceipt.nonce;
   assert.equal(retained, '2');
   assert.equal(second.guard.nonce, 2);

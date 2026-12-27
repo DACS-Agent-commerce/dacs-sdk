@@ -5,8 +5,10 @@
 // native delivery tests.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setTimeout as delay } from 'node:timers/promises';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { REASK_GAP_MS } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { transportPath, withDatabase } from '../../packages/dacs-seller/test/helpers/delegated-custody-fixture.mjs';
 import { fetchAsHost } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { FIRST_CLAIM_STOP_CODE } from './client-purchase.mjs';
@@ -139,16 +141,21 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
   const initialPayment = completedPayment(cut);
-  const initialNonce = derivedNonce(cut, initialPayment), command = JSON.parse(initialPayment.request.body), asked = new Set([command.requestId]);
+  const initialNonce = derivedNonce(cut, initialPayment), command = JSON.parse(initialPayment.request.body);
+  let report = null;
   await world.buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: RECHECK_TIMEOUT_MS });
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
+    // An undecided payment is asked about again only after this gap; an earlier recheck sends nothing.
+    await delay(REASK_GAP_MS);
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
     const payments = resumed.sellerAnswers.filter((entry) => entry.route === PAYMENTS_PATH);
     assert.ok(payments.length > 0, `recheck ${attempt} asks about the payment`);
     for (const payment of payments) {
       const { requestId, body } = JSON.parse(payment.request.body);
-      assert.ok(!asked.has(requestId), 'each ask has a command ID of its own');
-      asked.add(requestId);
+      // The unsigned first answer is followed by one new report. While that is in progress, each later ask looks up the same saved command.
+      if (report === null) assert.notEqual(requestId, command.requestId, 'the new report has a command ID of its own');
+      else assert.equal(payment.request.body, report, 'a later ask sends the same saved command');
+      report = payment.request.body;
       assert.deepEqual(body, command.body, 'and names the same payment');
       assert.deepEqual([payment.response.status, JSON.parse(Buffer.from(payment.response.body, 'base64').toString('utf8'))], [200, IN_PROGRESS_ANSWER]);
       assert.equal(payment.verified, true, 'the answer is authenticated');

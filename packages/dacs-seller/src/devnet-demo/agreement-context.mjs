@@ -1,4 +1,4 @@
-import { isProvenUnsignedAbsence, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
+import { isDeadRefusedCreate, isProvenUnsignedAbsence, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
 import { withNativeObservationEvidence } from '../dacs/native-observation-evidence.mjs';
 import { listingPin, protocolSupport } from '../dacs/purchase-protocol.mjs';
 import { attachIdentityPresentation, DEM_RAIL, purchaseSupport, verifyComponent } from '../dacs/listing.mjs';
@@ -710,6 +710,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(!liveJob(row,job))fail('context_released','the context job ended; no new effect is authorized');
     guard(job,'effect');return true;
   }
+  // Whether the wallet's dispatch history shows that the retained Vet CREATE at the address may have left. A history that cannot
+  // tell, a failed read and an anchor that lists none are false: only a write that may have left has an unknown outcome.
+  async function mayHaveLeft(jobId,logicalAddress) {
+    try{return (await anchor.withheldCreates({jobId,history:'earlier-possible'})).some(create=>create.artifactKind==='CompositeVerificationRecord'&&create.logicalAddress===logicalAddress);}
+    catch{return false;}
+  }
   // The SDK reports a writer failure only as "submission outcome is
   // indeterminate". The writer's cause is kept here as an allowlisted code
   // (the public log carries only its projection), and the failure starts with it. A
@@ -834,9 +840,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       operationStore:durable.operationStore,
       verifyIdentityPresentation:({bundle,signedBytes})=>{const proof=bundle.presentation?.kind==='per-claim'&&bundle.presentation.signatures.find((entry)=>entry.ref===bundle.presentedBy);return Boolean(proof&&verifyComponent({signedBytes,signature:{algorithm:'ed25519',signer:bundle.presentedBy,value:proof.signature}}));},
       componentVerifier:verifier,sessionEffectAuthority:{store:session,leaseToken:{owner:lease.owner,generation:lease.generation}},
-    }).catch((error)=>{
+    }).catch(async(error)=>{
       if(writerCause===null)throw error;
-      throw new Error(`${role} Vet record write failed (${writerCause}: ${WRITER_CAUSES[writerCause]})`,{cause:error});
+      const failure=new Error(`${role} Vet record write failed (${writerCause}: ${WRITER_CAUSES[writerCause]})`,{cause:error});
+      throw writerCause==='indeterminate'&&await mayHaveLeft(jobId,address)?Object.assign(failure,{vetWriteUnknown:true}):failure;
     });
     const strict=await verifyCompositeVerificationRecord(made.record,{jobId,evaluatedParty:identityBundle.presentedBy,bundleHash:identityBundleHash(identityBundle),requirement,verifier:wallet.claim,freshness:[],dealSpecific:[]},{nowMs:now,resolve:async()=>null,resolveRecipe:async()=>null,isRecipeSignerAuthorized:()=>false,isVerifyResultSignerAuthorized:()=>false,resolvePublicKey:verifier.resolvePublicKey,verify:verifier.verify,verifyAuthorityAttestation:()=> 'unresolved'});
     if(strict.status!=='valid')throw new Error(`party Vet closure failed: ${strict.status}:${strict.code}`);
@@ -1145,26 +1152,30 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // when its record is the retained one, a pass, strictly valid for the party's exact bundle and requirement, with
   // a finalized receipt. It is missing only on the anchor's proven unsigned absence: plain absence proves nothing.
   // Anything else answers null. Whether a retained signature is reused is decided later, by the resumed step.
-  async function resumableOrchestrator({scope,buyerIdentityBundle},row){
+  // For a kept start, whose CREATE may have left, two more proofs answer {writes:0,kept}: 'landed' when every address is done, so that
+  // resolveBuyer only finishes, and 'refused' when the chain proves that a retained CREATE can never land; nothing is written in its place.
+  async function resumableOrchestrator({scope,buyerIdentityBundle},row,keptStart){
     let writes=0;
     for(const bundle of [listing.seller.identity,buyerIdentityBundle]){
       const logicalAddress=compositeVerificationAddress(scope.jobId,bundle.presentedBy);
       const read=await anchor.readRetained({logicalAddress,artifactKind:'CompositeVerificationRecord',fresh:true,proofOfNoIntent:true},PASSIVE_RETAINED_READ);
       if(isProvenUnsignedAbsence(read)){writes++;continue;}
+      if(keptStart&&isDeadRefusedCreate(read))return{writes:0,kept:'refused'};
       const expected=checkpointRecord(row,bundle.presentedBy===wallet.claim?'seller':'buyer');
       if(read?.status!=='present'||!expected||!same(read.artifact,expected)||read.artifact.overallDecision!=='pass'
         ||(await strictRecord(read.artifact,{jobId:scope.jobId,bundle,requirement:requirementOf(bundle),authority:wallet.claim})).status!=='valid'
         ||!await validReceipt(read,logicalAddress,read.artifact,wallet.claim,{fresh:true}))return null;
     }
     const current=await state.read(scope.jobId);
-    return writes&&resumableRow(current,scope,buyerIdentityBundle)&&same(cutState(current),cutState(row))?{writes}:null;
+    if(!resumableRow(current,scope,buyerIdentityBundle)||!same(cutState(current),cutState(row)))return null;
+    return writes?{writes}:keptStart?{writes,kept:'landed'}:null;
   }
-  async function resumableBuyer({scope,buyerIdentityBundle}){
+  async function resumableBuyer({scope,buyerIdentityBundle},{keptStart=false}={}){
     requested=true;
     if(!ownTerms(scope))return null;
     validate(scope);assertAccess(buyerIdentityBundle.presentedBy);
     const row=await state.read(scope.jobId);if(!resumableRow(row,scope,buyerIdentityBundle))return null;
-    if(orchestrator)return resumableOrchestrator({scope,buyerIdentityBundle},row);
+    if(orchestrator)return resumableOrchestrator({scope,buyerIdentityBundle},row,keptStart===true);
     let writes=0,cut=false;
     for(const party of [buyerIdentityBundle.presentedBy,wallet.claim]){
       const logicalAddress=compositeVerificationAddress(scope.jobId,party);

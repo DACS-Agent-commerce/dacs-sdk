@@ -54,14 +54,21 @@ test('a signed record with no known result keeps the row and its slot across a s
   const answer = await w.request();
   assert.equal(answer.status, 503, answer.text);
   assert.equal(w.node.broadcasts.length, 1, 'the seller\'s record was signed and sent once');
-  for (const step of [() => {}, w.sweep, w.restart]) {
+  const running = ['running', null, 'live'], effects = w.effects();
+  for (const [step, expected] of [[() => {}, running], [w.sweep, running], [w.restart, KEPT]]) {
     await step();
-    assert.deepEqual(w.ended(), KEPT);
+    assert.deepEqual(w.ended(), expected);
+    assert.deepEqual(w.effects(), effects);
     assert.deepEqual(await w.ready(), OPEN);
   }
   refused.include();
   await w.sweep();
   assert.deepEqual(w.ended(), ['settled', 'none', 'released']);
+  const settled = w.row();
+  await w.sweep();
+  assert.deepEqual(w.row(), settled);
+  assert.deepEqual(w.ended(), ['settled', 'none', 'released']);
+  assert.deepEqual(w.effects(), effects);
   assert.equal(w.node.broadcasts.length, 1, 'the cleanup sends nothing');
   assert.deepEqual(await w.ready(), OPEN);
 });

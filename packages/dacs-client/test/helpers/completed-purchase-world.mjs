@@ -10,6 +10,7 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTI
 import { withSeller } from './seller-stand-in.mjs';
 import { connectorFromFetch } from './seller-https-rig.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
 
 const api = await import('../../src/index.mjs');
 const { forwardDiscovery } = await import('./discovery-connector-loader.mjs');
@@ -91,7 +92,15 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     events.payment = request;
     events.attempts++;
     if (events.losePayment) throw failure('unknown');
-    const content = { ...payload.content, from_ed25519_address: buyer.address };
+    const read = async message => {
+      const result = await node.fetch(source.pins.endpoint, { method: 'POST',
+        body: JSON.stringify({ method: 'nodeCall', params: [{ message, data: {} }] }) });
+      const answer = await result.json();
+      assert.equal(answer.result, 200);
+      return answer.response;
+    };
+    const fees = await read('getNetworkParameters');
+    const content = { ...walletPaymentContent(payload.content, fees), reference_block: await read('getLastBlockNumber') };
     const hash = sha256Hex(JSON.stringify(content));
     const signed = { content, hash, signature: { type: 'ed25519', data: '0x' + signature(hash) } };
     if (events.withholdPayment) {
@@ -365,6 +374,18 @@ async function build(options = {}) {
         Object.assign(seller, { host, dataDirectory });
         delete events.stopAt;
         stopped = null;
+      },
+      async reviewOrder(earlierId) {
+        const signatures = events.signatures.length;
+        await assert.rejects(api.driveCompletedPublicPurchase(world.inputs), error => {
+          assert.equal(error.code, 'open_paid_order');
+          assert.equal(error.details.operationId, world.operation().id);
+          assert.equal(events.signatures.length, signatures);
+          assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlierId]);
+          return true;
+        });
+        const { id } = world.operation();
+        await world.inputs.purchaseService.acknowledgePaidOrders({ operationId: id, token: world.inputs.handoffTokenFor(id), operationIds: [earlierId] });
       },
       async nextListing(version = 2) {
         await host.close();

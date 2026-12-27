@@ -113,18 +113,24 @@ const agreementNotAnchored = (route, refusal) => route === DACS_SELLER_HTTP_PATH
 
 /** The routes whose command is asked again after an answer without a result: the commitment and the payment. */
 const REASKED_ROUTES = new Set([DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.payments]);
-/** The shortest time from one send of a command the seller answered without a result to the next ask. */
+/** The shortest time from one send of a command the seller answered without a result, signed or not, to the next ask. */
 export const REASK_GAP_MS = 5_000;
+// Every ask `[requestId, entry]` of the command first saved under `firstId`, the latest saved first, and the request record of one.
+const asksOf = (p, firstId) => Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId)
+  .sort(([, a], [, b]) => b.revision - a.revision);
+const requestRecord = (p, requestId) => p.sellerRequests?.[sessionRequestKey(requestId)];
 
 /**
  * Whether the seller's signed `refusal` of a command on `route` says only that the request got no result: any status of 500 or
  * higher, whatever its code, the 408 `peer_expired` or 409 `peer_request_replayed` of a commitment or a payment (the seller
- * already took that request), a payment's 409 `context_session_terminal` or `context_job_closed`, and the 422 `agreement_not_anchored` of a commitment.
+ * already took that request), a payment's 409 `context_session_terminal` or `context_job_closed`, any payment 429, and the 422
+ * `agreement_not_anchored` of a commitment.
  * The command is then asked again under a new request ID. Any other refusal is final, and a withheld payment (cause
  * `explicit_resume_required`) waits for the buyer's own act.
  */
 export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route) && refusal !== undefined && refusal.cause !== EXPLICIT_RESUME_REQUIRED
-  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || paymentContextClosed(route, refusal) || agreementNotAnchored(route, refusal));
+  && (refusal.status >= 500 || requestExpired(refusal) || requestReplayed(refusal) || paymentContextClosed(route, refusal)
+    || agreementNotAnchored(route, refusal) || (route === DACS_SELLER_HTTP_PATHS.payments && refusal.status === 429));
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
@@ -132,19 +138,38 @@ export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route
  * any of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
  */
 export function reaskHeldBack(p, firstId, time) {
-  const asks = Object.entries(p.delegatedCommandHandoffs).filter(([requestId, entry]) => requestId === firstId || entry.reaskOf === firstId)
-    .sort(([, a], [, b]) => b.revision - a.revision);
-  const [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
-  const sinceSent = time - Math.max(...asks.map(([requestId]) => p.sellerRequests?.[sessionRequestKey(requestId)]?.sentAt ?? 0));
+  const asks = asksOf(p, firstId), [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
+  const sinceSent = time - Math.max(...asks.map(([requestId]) => requestRecord(p, requestId)?.sentAt ?? 0));
   return answered && refusedWithoutResult(answered.route, answered.refusal) && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? answered : null;
 }
+
+/**
+ * How many milliseconds the next ask of the command first saved under `firstId` still waits at `time` because the answer to the latest
+ * send of any of its asks was the seller's unsigned undecided one, or null when it was not: a lost answer is not waited for. A send
+ * later than `time` leaves nothing to wait for.
+ */
+export function undecidedWait(p, firstId, time) {
+  const sends = asksOf(p, firstId).map(([requestId]) => requestRecord(p, requestId)).filter((record) => record?.sentAt !== undefined);
+  const [last] = sends.sort((a, b) => b.sentAt - a.sentAt);
+  if (!last?.undecided) return null;
+  return time < last.sentAt ? 0 : Math.max(0, last.sentAt + REASK_GAP_MS - time);
+}
+/** Whether the command saved under `requestId` was already sent again and that answer was undecided as well, so a new request ID asks next. */
+export function undecidedAgain(p, requestId) {
+  const record = requestRecord(p, requestId);
+  if (record?.undecided !== true) return false;
+  if (p.delegatedCommandHandoffs[requestId].route === DACS_SELLER_HTTP_PATHS.proposals) return record.previousUndecided === true;
+  return record.attempts - record.clearAttempts > 2;
+}
+/** The refusal of an ask made before the wait after an undecided answer is over: that answer's own code and status, with nothing sent. */
+export const stillUndecided = () => new OperationError('seller_command_answer_invalid', 'the seller has not decided this command yet; a later check asks again and nothing was sent now', { unsignedStatus: 503 });
 
 /**
  * Whether the command saved under `requestId` on protocol state `p` may have reached the seller. Saving a command counts one attempt
  * on its request record and each send one more; a send that ended before its first byte is cleared again.
  */
 export function mayHaveReachedSeller(p, requestId) {
-  const record = p.sellerRequests?.[sessionRequestKey(requestId)];
+  const record = requestRecord(p, requestId);
   return record === undefined || record.attempts - record.clearAttempts > 1;
 }
 

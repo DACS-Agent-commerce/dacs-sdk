@@ -63,6 +63,7 @@ import {
   closeDemosNodeStubs,
   demosAuthorityClient,
   demosLaneSettings,
+  demosPolicy,
   demosNodeStub,
   fetchRoutingDemosNodeTo,
   recordedDemosState,
@@ -179,11 +180,11 @@ type At = (step: Step) => Promise<void>;
  * confirmation fails and nothing is broadcast.
  */
 function handingOverRail(input: Readonly<{
-  record: RailRecord; node: DemosNodeState; confirms: boolean; transfers: readonly Transfer[]; at: At;
+  payer: string; record: RailRecord; node: DemosNodeState; confirms: boolean; transfers: readonly Transfer[]; at: At;
 }>): PayDemRail {
-  const { record, node, at } = input;
+  const { record, node, at, payer } = input;
   return {
-    address: DEMOS_PAYER,
+    address: payer,
     async settle(payment, fence) {
       const transfer = input.transfers[record.signed.length];
       if (payment.journalPreparedTransfer === undefined || fence === undefined ||
@@ -196,7 +197,7 @@ function handingOverRail(input: Readonly<{
       record.signed.push(transfer.txHash);
       await at("after signing");
       await payment.journalPreparedTransfer({
-        ...transfer, payer: DEMOS_PAYER, payee: DEMOS_PAYEE, amountOs: CONFIRMED_AMOUNT, denomination: "os",
+        ...transfer, payer, payee: DEMOS_PAYEE, amountOs: CONFIRMED_AMOUNT, denomination: "os",
         network: "demos", maxTotalDebitOs: MAX_TOTAL, recovery: payment.recovery,
       });
       record.sent.push(transfer.txHash);
@@ -205,7 +206,7 @@ function handingOverRail(input: Readonly<{
       await at("after the broadcast");
       if (!node.records.has(transfer.txHash)) throw new Error("the node's answer was lost");
       return {
-        ok: true, execution: "executed", txHash: transfer.txHash, chainId: "demos", payer: DEMOS_PAYER,
+        ok: true, execution: "executed", txHash: transfer.txHash, chainId: "demos", payer,
         payee: DEMOS_PAYEE, finality: { model: "bft-final" }, blockNumber: CONFIRMED_BLOCK, txRefKind: "demos",
         networkFeeOs: CONFIRMED_FEE,
       };
@@ -241,6 +242,7 @@ function watchedWallet(wallet: Readonly<WalletSpendAuthorityV1>, at: At): Readon
 export type Reconcile = DacsPayDemBuyerPaymentTrackOptionsV1["reconcile"];
 
 export interface BuyerOptions {
+  payments?: { payer: string; transfers: readonly Transfer[] };
   /** The host's own wallet authority; without it the testnet wallet-spend service is started. */
   hostAuthority?: Readonly<WalletSpendAuthorityV1>;
   reconcile?: Reconcile;
@@ -255,6 +257,8 @@ export interface BuyerOptions {
 
 /** One buyer wallet with its database, wallet authority and node, which can each be restarted. */
 export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
+  const { payer, transfers } = options.payments ?? { payer: DEMOS_PAYER, transfers: SIGNED };
+  const policy = demosPolicy({ wallet: `0x${payer}` });
   const node = await demosNodeStub(recordedDemosState(TP1_APPROVED_IDENTITY_RECORD.chainIdentity));
   node.state.records.delete(CONFIRMED_HASH);
   const routed = fetchRoutingDemosNodeTo(node.url);
@@ -271,7 +275,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
 
   const settings = await serviceSettings({ rpcUrl: "https://base-sepolia.unused.example/" });
   cleanups.push(() => settings.remove());
-  const lane = await demosLaneSettings({ root: settings.root, rpcUrl: DEMOS_NODE_URL });
+  const lane = await demosLaneSettings({ root: settings.root, rpcUrl: DEMOS_NODE_URL, policy });
   const environment = { ...withoutX402Lane(settings.environment), ...lane.environment };
   let stopService: () => Promise<void> = async () => undefined;
   cleanups.push(() => stopService());
@@ -279,7 +283,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
     if (options.hostAuthority !== undefined) return options.hostAuthority;
     const authority = await startDacsWalletSpendTestnetAuthorityV1({ environment });
     stopService = () => authority.stop();
-    return demosAuthorityClient({ authority, tokenFile: settings.tokenFile });
+    return demosAuthorityClient({ authority, tokenFile: settings.tokenFile, policy });
   };
   let wallet = await connectWallet();
 
@@ -333,7 +337,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
       current = worker;
       workers += 1;
       const rail = handingOverRail({
-        record, node: node.state, confirms: options.confirms ?? true, transfers: SIGNED, at,
+        record, node: node.state, confirms: options.confirms ?? true, payer, transfers, at,
       });
       const workersDatabase = database;
       const track = createDacsPayDemBuyerPaymentTrackV1({
@@ -342,7 +346,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
         workerId: `payment-${name}-${workers}`,
         rail: options.preparedRail === false ? rail : markDacsSdkPreparedPayDemRailV1(rail),
         resolveAuthority: options.resolveAuthority ?? (({ operation }) => {
-          const authority = paymentAuthority(operation.order.jobId, deadline);
+          const authority = { ...paymentAuthority(operation.order.jobId, deadline), payer };
           if (workersDatabase.readTime() > deadline) throw new DacsPayDemDeadlinePassedError(authority);
           return authority;
         }),
@@ -417,7 +421,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
         database.putEffectIntent({
           ...effect, idempotencyKey: effect.effectId, jobId,
           input: {
-            ...paymentAuthority(jobId, deadline), paymentInputVersion: "1", orderBindingHash: order.bindingHash,
+            ...paymentAuthority(jobId, deadline), payer, paymentInputVersion: "1", orderBindingHash: order.bindingHash,
             orderLocalBindingHash: order.localBindingHash, settlementKey: settlementKey(RAIL.railId, jobId, 2),
           },
         });

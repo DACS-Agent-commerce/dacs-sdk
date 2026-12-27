@@ -71,6 +71,6 @@ test('a saved Agreement continues through delayed proposal, commitment and payme
   assert.equal(arrivals.length, 8);
   const writes = arrivals.filter(c => c.type === 'native' || c.data[1].metadata.artifactKind === 'Agreement');
   assert.deepEqual(writes.map(c => c.type), ['storageProgram', 'native']);
-  assert.deepEqual(writes.map(c => signedGasAndFeesOs(c.transaction_fee)), [2000000000n, 1000000000n]);
+  assert.deepEqual(writes.map(c => signedGasAndFeesOs(c.transaction_fee)), [2000000000n, 2000000000n]);
   assert.equal(storageFeeOs(writes[0].data[1].data), 1000000000n);
 });

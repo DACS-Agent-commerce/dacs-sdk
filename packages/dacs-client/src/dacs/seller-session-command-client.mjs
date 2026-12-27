@@ -122,6 +122,24 @@ function withheldAnswer(bytes) {
   return sameNames(answer, WITHHELD_ANSWER_MEMBERS) && answer.error === 'seller_stopped' && typeof answer.message === 'string' && answer.cause === EXPLICIT_RESUME_REQUIRED;
 }
 
+// The seller derives the signed request and keeps its expiry. Only its specific response to that
+// same scoped command can indicate expiry. An unsigned response grants no authority to broadcast.
+function expiredPeerRequest({ status, body }) {
+  if (status !== 408) return false;
+  try {
+    const value = JSON.parse(STRICT_UTF8.decode(body));
+    return value?.error === 'peer_expired' && value.message === 'peer_expired' && Object.keys(value).length === 2;
+  } catch { return false; }
+}
+
+// An unsigned wait or scope reply carries just its code and at most a message.
+function unsignedForm({ status, body }, expectedStatus, code) {
+  let value;
+  try { value = JSON.parse(STRICT_UTF8.decode(body)); } catch { return false; }
+  return status === expectedStatus && isRecord(value) && value.error === code
+    && (sameNames(value, ['error']) || (sameNames(value, ['error', 'message']) && typeof value.message === 'string'));
+}
+
 /**
  * Creates the buyer's client for a delegated seller's session routes. `endpoint` is the pinned seller origin, `seller`
  * the pinned seller claim, `connector` the pinned HTTPS connector,
@@ -140,7 +158,8 @@ function withheldAnswer(bytes) {
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
- * when the ID has a stored answer, which stays as it is. An answer the seller did not sign rejects with `details.unsignedStatus`.
+ * when the ID has a stored answer. Only a verified replacement can update progress. An unsigned answer rejects with `details.unsignedStatus`; one in
+ * the seller's undecided form (503 `operation_uncertain`) sets `details.undecided` and marks a report's attempt. A lookup keeps its original attempt.
  * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
  * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer
  * proof, which must verify over those bytes and name this command's request ID, route, job and body hash; the call resolves with these four
@@ -174,9 +193,9 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
   // Reserves `body` under its request ID and sends the stored bytes once, or takes the stored answer of a finished ID.
   // A refusal before the first byte leaves the ID reusable; any later failure leaves it unanswered for a same-bytes retry.
   // `readback` sends the stored bytes of a payment again for a lookup, and `late` for a late report, also when its ID has a stored
-  // answer, which is left as it is.
+  // answer. Only finish may store a verified lookup after its handoff changes.
   async function exchange(path, body, timeoutMs, headers = SENT_HEADERS, readback = false, late = false) {
-    const attempt = requestRecords.start(path, body);
+    const attempt = requestRecords.start(path, body, late, readback);
     const command = path === DACS_SELLER_SESSION_PATHS.commands;
     const route = command ? JSON.parse(attempt.text)?.body?.route : undefined;
     if (command && (typeof route !== 'string' || !route)) {
@@ -216,9 +235,25 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     return Object.freeze({ status: answer.status, ...members, replayed, finish });
   }
 
+  // Only a new, unscoped report may follow this unsigned lookup. It grants no resume or change of outcome.
+  function withheldLookup({ status, body }) {
+    if (status !== 503) return false;
+    let value;
+    try { value = JSON.parse(STRICT_UTF8.decode(body)); } catch { return false; }
+    return isRecord(value) && sameNames(value, ['error', 'message']) && value.error === 'seller_stopped'
+      && typeof value.message === 'string' && value.message.startsWith(`${EXPLICIT_RESUME_REQUIRED}:`);
+  }
+
+  // The mark only delays another send. No unsigned answer finishes the attempt.
+  function markUndecided({ answer, attempt }) {
+    if (!unsignedForm(answer, 503, 'operation_uncertain')) return;
+    try { attempt.undecided?.(); } catch { /* the answer still needs its proof */ }
+  }
+
   const admissionStep = (path) => async ({ body }) => {
     const sent = await exchange(path, body);
     const { answer, attempt } = sent;
+    if (answer.headers[SESSION_ANSWER_HEADER] === undefined) markUndecided(sent);
     const { bodyBytes } = verifySessionAnswer({ header: answer.headers[SESSION_ANSWER_HEADER], status: answer.status, bodyBytes: answer.body,
       requestBytes: Buffer.from(attempt.text), requestId: body.requestId, path, endpoint, seller, now });
     return verified(path, sent, { bodyBytes });
@@ -256,7 +291,16 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     const sent = await exchange(path, body, timeoutMs, headers, replayOnly, late);
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
-    if (typeof peerHeader !== 'string') throw commandRefused({ unsignedStatus: answer.status });
+    if (typeof peerHeader !== 'string') {
+      if (sent.route === DACS_SELLER_HTTP_PATHS.proposals && body.scope.agreementHash !== null
+        && peerHeader === undefined && answer.headers[DERIVED_REQUEST_HEADER] === undefined && answer.headers[SESSION_ANSWER_HEADER] === undefined
+        && unsignedForm(answer, 403, 'session_scope_refused')) {
+        try { sent.attempt.undecided?.(true); } catch { /* An unsigned reply cannot decide the proposal. */ }
+      } else if (!replayOnly) markUndecided(sent);
+      throw commandRefused({ unsignedStatus: answer.status, ...(unsignedForm(answer, 503, 'operation_uncertain') ? { undecided: true } : {}),
+        ...(explicitResumeScope && expiredPeerRequest(answer) ? { peerExpired: true } : {}),
+        ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
+    }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
     const { binding } = admission;
     const opened = await openWireEnvelope(Buffer.from(canonicalize(envelope)).toString('base64url'), 'request',
@@ -267,6 +311,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
       || request.seller !== seller || !expectedHolds(request, expected?.request, route) || !payloadMatches(opened.payload, request, expected)
       || !isRecord(expected.delegation) || !same(opened.delegation, expected.delegation) || !outerCarries(answer.body, request)) throw commandRefused();
     const result = verified(path, sent, { bodyBytes: Uint8Array.from(answer.body), request: Object.freeze({ ...request, listingPin: Object.freeze({ ...request.listingPin }) }) });
+    if (late && answer.status === 429) sent.attempt.undecided?.();
     const finishSuspended = suspendedFinish(route, sent);
     return Object.freeze({ ...result, finish: (mode) => (mode === undefined ? result.finish() : finishSuspended(mode)) });
   }

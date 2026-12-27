@@ -29,7 +29,7 @@ import { createOperationSuspensions } from '../src/dacs/operation-suspension.mjs
 import { bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { MONOTONIC_CLOCK } from './helpers/agent-signing.mjs';
 import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
-import { observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
+import { confirmedTransfer, observeConfirmedNativeTransfer } from './helpers/confirmed-native-transfer-fixture.mjs';
 import { localAnchor } from './helpers/local-anchor-fixture.mjs';
 import { seller as fixtureSeller, JOB as FIXTURE_JOB } from './helpers/protocol-fixture.mjs';
 import { buildListingDraft, buildUnsignedIdentityBundle, attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../src/dacs/listing.mjs';
@@ -370,15 +370,15 @@ test('seller agent refuses receipt save and delivery if scope closes between pro
   const effectSigner = { claim: seller.claim, sign: (bytes) => { keyCalls += 1; return seller.signBytes(bytes); } };
   const dir = makeTempDir(t);
 
-  const txHash = 'e'.repeat(64);
-  const confirmedTransfer = await observeConfirmedNativeTransfer({
-    txHash,
-    payer: buyer.address,
+  const transfer = confirmedTransfer({
+    signer: buyer,
     payee: seller.address,
     amountOs: '1000000000',
     blockNumber: 5,
     includedAt: nowSec + 1,
   });
+  const { txHash } = transfer;
+  const observation = await observeConfirmedNativeTransfer(transfer);
   let releaseObservationGate;
   let observationHit;
   const observedGate = new Promise((r) => { releaseObservationGate = r; });
@@ -427,7 +427,7 @@ test('seller agent refuses receipt save and delivery if scope closes between pro
           observationHit();
           await observedGate;
         }
-        return structuredClone(confirmedTransfer);
+        return structuredClone(observation);
       },
       jobSlotReleased: () => false,
     });

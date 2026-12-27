@@ -9,8 +9,9 @@
 import { createHash, createPrivateKey, createPublicKey, sign as signEd25519 } from 'node:crypto';
 import { dirname, isAbsolute } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, wireRequestHash, assertTp1Authority, assertTp1Binding, discoverySigningBytes, isReadRoute, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { loadDacsSecretV1 } from '@kynesyslabs/dacs-node/secrets';
+import { assertAnswerPurpose, assertClosedRefusalBody } from './dacs/answer-body-check.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from './dacs/seller-durable-state.mjs';
 import { assertKitOperationAdmitted } from './kit-operation-guard.mjs';
 import { OperationError } from './operations.mjs';
@@ -26,9 +27,9 @@ const ED25519_SEED_BYTES = 32;
 const ED25519_PUBLIC_KEY_BYTES = 32;
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const PKCS8_ED25519_BYTES = PKCS8_ED25519_PREFIX.length + ED25519_SEED_BYTES;
-const MAX_REFUSAL_BODY_BYTES = 4096;
 const SESSION_ANSWER = 'session-answer';
-const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', SESSION_ANSWER]);
+const DELEGATED_REFUSAL = 'delegated-refusal';
+const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', DELEGATED_REFUSAL, SESSION_ANSWER]);
 /** The domain of a session route answer's signing bytes: this text, then the canonical JSON of its ten signed members. */
 export const SESSION_ANSWER_DOMAIN = 'dacs-session-answer:v1:';
 // The three session routes whose answers the session-answer purpose signs, as the delegated session store records them, and the
@@ -179,44 +180,6 @@ function wireBytesFor(purpose, text) {
   });
 }
 
-function assertClosedRefusalBody(body) {
-  if (Buffer.byteLength(body) > MAX_REFUSAL_BODY_BYTES) throw refusedRole('refusal-body-too-large');
-  const parsed = refusing((cause) => refusedRole('refusal-body-invalid', cause), () => JSON.parse(body));
-  const members = isPlainRecord(parsed) ? Object.keys(parsed) : [];
-  if (typeof parsed?.error !== 'string' || members.some((name) => name !== 'error' && name !== 'message') || (members.includes('message') && typeof parsed.message !== 'string')) {
-    throw refusedRole('refusal-body-invalid');
-  }
-}
-
-// The one non-final 200 on an effect route. Rebuild the whole delegated answer, including the projection of
-// the signed request. Neither extra members nor an alternative encoding may travel under this purpose.
-function paymentProgress(payload, body) {
-  if (payload.path !== DACS_SELLER_HTTP_PATHS.payments || payload.status !== 200) return false;
-  const { request } = JSON.parse(body);
-  const { requestId, generation, contextScopeHash, bodyHash, wireBodyHash, expiresAt } = request;
-  if (typeof requestId !== 'string' || !/^[A-Za-z0-9_-]{1,128}$/.test(requestId) || !Number.isSafeInteger(generation) || generation < 0
-    || ![contextScopeHash, bodyHash].every((hash) => typeof hash === 'string' && /^[a-f0-9]{64}$/.test(hash))) return false;
-  const { method, path, jobId, buyer, seller, listingPin, agreementHash, nonce, profile } = payload;
-  const common = { method, path, jobId, buyer, seller, listingPin, agreementHash, nonce, expiresAt };
-  if (wireRequestHash({ ...common, version: '1', kind: 'request', bodyHash: wireBodyHash, profile }) !== payload.requestHash) return false;
-  return body === canonicalize({ request: { ...common, route: path, requestId, bodyHash, wireBodyHash, generation, contextScopeHash },
-    result: { answer: { status: 'held', reason: 'payment_in_progress' } } });
-}
-
-function assertAnswerPurpose(purpose, payload, body) {
-  if (payload.bodyHash !== sha256Hex(body)) throw refusedRole('body-mismatch');
-  if (purpose === 'payment-progress') {
-    if (!refusing(() => refusedRole('not-payment-progress'), () => paymentProgress(payload, body))) throw refusedRole('not-payment-progress');
-    return;
-  }
-  if (purpose === 'read-answer') {
-    if (!isReadRoute(payload.path) || payload.status < 200 || payload.status > 299) throw refusedRole('not-a-read-answer');
-    return;
-  }
-  if (payload.status < 400 || payload.status > 599) throw refusedRole('not-a-refusal');
-  assertClosedRefusalBody(body);
-}
-
 // The `requestId` member of the admitted request bytes, which must be canonical JSON.
 function admittedRequestId(requestBytes) {
   const text = strictText(requestBytes);
@@ -254,7 +217,7 @@ function assertSessionAnswer({ claim, body, evidence }, text) {
   const success = status === 200;
   if (!success && !(Number.isInteger(status) && status >= 400 && status <= 599)) throw refusedRole('status');
   if ((evidence.jobId === null) !== (evidence.buyer === null) || (success && evidence.jobId === null)) throw refusedRole('job');
-  if (!success) assertClosedRefusalBody(body);
+  if (!success) assertClosedRefusalBody(body, refusedRole);
   if (path === COMMANDS_PATH) assertPaymentAnswer(evidence, body);
   return payload;
 }
@@ -262,7 +225,7 @@ function assertSessionAnswer({ claim, body, evidence }, text) {
 // Returns the payload of `bytes` only when they are exactly the wire's signing bytes for an answer, refusal or discovery document of
 // this seller under this binding, or the session-answer signing bytes assertSessionAnswer admits.
 function assertReadOnlyBytes(scope, bytes) {
-  const { purpose, binding, claim, body } = scope;
+  const { purpose, binding, claim } = scope;
   const discovery = purpose === 'discovery', session = purpose === SESSION_ANSWER;
   const domain = discovery ? DACS_SELLER_HTTP_DOMAINS.discovery : session ? SESSION_ANSWER_DOMAIN : DACS_SELLER_HTTP_DOMAINS.response;
   if (bytes.length > (discovery ? DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes : DACS_SELLER_HTTP_LIMITS.maxHeaderLength)) throw refusedRole('bytes-too-large');
@@ -272,7 +235,7 @@ function assertReadOnlyBytes(scope, bytes) {
   const { payload, bytes: recomputed } = wireBytesFor(purpose, text.slice(domain.length));
   if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).equals(recomputed)) throw refusedRole('not-the-wire-bytes');
   if (canonicalize(payload.profile) !== canonicalize(binding.profile) || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
-  if (!discovery) assertAnswerPurpose(purpose, payload, body);
+  if (!discovery) assertAnswerPurpose(scope, payload, refusedRole);
   return payload;
 }
 
@@ -293,16 +256,20 @@ function ownedSessionEvidence(evidence) {
   return Object.freeze({ ...evidence, requestBytes: Uint8Array.from(evidence.requestBytes) });
 }
 
+// The evidence a purpose takes, copied: a session answer's, a delegated refusal's two hashes, and none for any other purpose.
+function ownedEvidence(purpose, evidence) {
+  if (purpose === SESSION_ANSWER) return ownedSessionEvidence(evidence);
+  if (purpose === DELEGATED_REFUSAL ? !hasExactMembers(evidence, ['capabilityDigest', 'contextScopeHash']) : evidence !== undefined) throw refusedRole('evidence');
+  return evidence && Object.freeze({ ...evidence });
+}
+
 // The request's inputs, read once and copied, after the wire's binding check passes for them.
 async function readOnlyScope(request) {
   const { purpose, binding, local, body, live, evidence } = isPlainRecord(request) ? request : {};
   if (!READ_ONLY_PURPOSES.includes(purpose)) throw refusedRole('purpose');
   if (purpose === 'discovery' ? body !== undefined : typeof body !== 'string' || Buffer.byteLength(body) > DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) throw refusedRole('body');
   if (purpose === 'payment-progress' && typeof live !== 'function') throw refusedRole('not-live');
-  const session = purpose === SESSION_ANSWER;
-  if (!session && evidence !== undefined) throw refusedRole('evidence');
-  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live,
-    evidence: session ? ownedSessionEvidence(evidence) : undefined });
+  const scope = Object.freeze({ purpose, binding, local: isPlainRecord(local) ? Object.freeze({ ...local }) : local, body, live, evidence: ownedEvidence(purpose, evidence) });
   await wireAuthority(() => assertTp1Binding(scope.binding, scope.local));
   return scope;
 }
@@ -406,6 +373,8 @@ function reportFailure(log, failure, loader) {
  * Purpose `session-answer` alone takes `evidence` `{ requestBytes, endpoint, path, requestId, jobId, buyer, status, issuedAt, expiresAt }`
  * and signs only `SESSION_ANSWER_DOMAIN` plus the canonical ten-member proof of exactly that request, answer body and window; for
  * the commands path only when the request is a payments command and the body its payment answer.
+ * Purpose `delegated-refusal` takes `evidence` `{ capabilityDigest, contextScopeHash }`, the SHA-256 hex of the command's capability and
+ * the context scope hash the seller holds for it, and signs only the final refusal of that delegated command (final-command-refusal.mjs).
  * Throws TypeError without the three functions, else SellerKeyError, whose fixed code and nonsecret details alone go to
  * `log`. The roles throw `seller_key_closed` after close() and `seller_key_role_refused` outside their purpose.
  */

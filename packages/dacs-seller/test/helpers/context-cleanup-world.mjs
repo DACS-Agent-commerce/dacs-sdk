@@ -92,6 +92,7 @@ export async function contextCleanupWorld(t) {
     async ready() { const answer = await get(`${host.url}/ready`), { causes } = await answer.json(); return [answer.status, causes]; },
     async restart(whileStopped = () => {}) { await host.close(); await whileStopped(); host = await world.startAnother(); },
     ended() { const { state, contextOutcome } = row(); return [state, contextOutcome, inStore((db) => db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(JOB).state)]; },
+    allocationRev: () => inStore((db) => db.prepare('SELECT rev FROM kit_allocations WHERE jobId = ?').get(JOB).rev),
     editRow(members) { const next = { ...row(), ...members }; inStore((db) => db.prepare('UPDATE kit_context_admissions SET state = ?, record = ? WHERE jobId = ?').run(next.state, JSON.stringify(next), JOB)); },
     journalRecords: () => inJournal((db) => db.prepare('SELECT key, digest FROM records ORDER BY seq').all()),
     breakJournal() { recordCount = inJournal((db) => db.prepare("SELECT value FROM meta WHERE key = 'records'").get().value); setRecordCount('99999'); },

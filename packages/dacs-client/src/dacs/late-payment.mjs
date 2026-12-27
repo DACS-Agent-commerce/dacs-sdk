@@ -1,0 +1,115 @@
+// Look up open payments first. A paused lookup can finish its late report
+// across a restart. Starting that report consumes the saved lookup.
+import { canonicalize } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
+import { refusedResumeScope } from './payment-resume-retry.mjs';
+import { sessionRequestKey } from './seller-session-records.mjs';
+
+const payments = DACS_SELLER_HTTP_PATHS.payments;
+
+function* matching(p, payload) {
+  const text = canonicalize(payload);
+  for (const [id, entry] of routeEntries(p, payments)) {
+    const body = savedCommandBody(entry);
+    if (canonicalize(body.body.payload) === text) yield { id, entry, body };
+  }
+}
+
+// A clock set back restarts the wait from now, never drops it to zero or extends it past its length.
+function remainingWait(start, duration, time) {
+  if (!Number.isSafeInteger(start)) return 0;
+  return time < start ? duration : Math.max(0, duration - (time - start));
+}
+
+// Returns the rebased pause and send times when the clock moved behind a saved wait, else null.
+export function rebaseLatePayment(p, payload, time) {
+  const pause = p.paymentProgress;
+  let paymentProgress, sellerRequests;
+  for (const { id, entry } of matching(p, payload)) {
+    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && Number.isSafeInteger(pause.received) && time < pause.received) {
+      paymentProgress = { ...pause, received: time };
+    }
+    const key = sessionRequestKey(id), record = p.sellerRequests?.[key];
+    if ((record?.undecided || entry.refusal?.status === 429) && Number.isSafeInteger(record?.sentAt) && time < record.sentAt) {
+      sellerRequests ??= { ...p.sellerRequests };
+      sellerRequests[key] = { ...record, sentAt: time };
+    }
+  }
+  if (!paymentProgress && !sellerRequests) return null;
+  return { ...(paymentProgress ? { paymentProgress } : {}), ...(sellerRequests ? { sellerRequests } : {}) };
+}
+
+// Check every ask of these bytes, including resumes and earlier request IDs.
+// Check again on the current row in the transaction recording the late send.
+export function assertLatePaymentDue(p, payload, time) {
+  const pause = p.paymentProgress;
+  for (const { id, entry } of matching(p, payload)) {
+    const record = p.sellerRequests?.[sessionRequestKey(id)];
+    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && remainingWait(pause.received, pause.pause, time) > 0) throw stillUndecided();
+    if ((record?.undecided || entry.refusal?.status === 429) && remainingWait(record?.sentAt, REASK_GAP_MS, time) > 0) throw stillUndecided();
+  }
+}
+
+export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, rebase, paymentOpen }) {
+  const { holder, client, failures } = pipe, p = holder.get().state.protocol;
+  const deadline = performance.now() + timeoutMs;
+  let firstAsk = true;
+  const exhausted = stillUndecided();
+  const pause = (lookup) => remember({ requestId: selected, received: now(), pause: REASK_GAP_MS, lookup, ...(lookup ? { lateAfterLookup: true } : {}) });
+  async function ask(entry, body, lookup) {
+    const remaining = firstAsk ? timeoutMs : Math.floor(deadline - performance.now());
+    if (remaining < minimum) throw exhausted;
+    firstAsk = false;
+    let sent;
+    try {
+      sent = await failures.send(() => client.command({ body, expected: commandExpectation(holder.get().state.protocol, body), timeoutMs: remaining,
+        ...(lookup ? { replayOnly: true } : { late: true }) }));
+    } catch (error) {
+      if (error?.details?.undecided || error?.details?.unsignedStatus === 429) pause(lookup);
+      throw error;
+    }
+    const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
+    if (answer.refusal?.status === 429) pause(lookup);
+    return answer;
+  }
+
+  const time = now(), rebased = rebaseLatePayment(p, payload, time);
+  if (rebased) {
+    rebase?.(rebased, time);
+    throw stillUndecided();
+  }
+  assertLatePaymentDue(p, payload, time);
+  if (selected !== null) {
+    const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
+    if (held) return savedAnswer(held);
+    if (!(p.paymentProgress?.lateAfterLookup && p.paymentProgress.requestId === selected)) {
+      const found = await readPaymentBack(p, payload, ask, exhausted);
+      if (found && !paymentOpen(found)) return found;
+    }
+  } else selected = admit();
+  const entry = holder.get().state.protocol.delegatedCommandHandoffs[selected];
+  return savedAnswer(await ask(entry, savedCommandBody(entry), false));
+}
+
+// A signed 409 for a replay or a closed payment context gives the lookup no payment result.
+const lookupWithoutResult = (error) => error?.code === 'peer_request_replayed'
+  || (error?.details?.status === 409 && refusedWithoutResult(payments, { status: 409, error: error.code }));
+
+// Missing commands and refusals without a result leave the search open. Invalid proofs fail it.
+async function readPaymentBack(p, payload, ask, exhausted) {
+  let unknown;
+  for (const { entry, body } of matching(p, payload)) {
+    try {
+      const read = await ask(entry, body, true);
+      if (!refusedResumeScope(p, read)) return savedAnswer(read);
+    } catch (error) {
+      if (error === exhausted) throw error;
+      if (error?.code !== 'seller_command_answer_invalid' && !lookupWithoutResult(error)) throw error;
+      if (error.details?.undecided || error.details?.unsignedStatus === 429 || error.details?.status === 429) throw error;
+      unknown = error;
+    }
+  }
+  if (unknown?.code === 'seller_command_answer_invalid' && unknown.details?.unsignedStatus === undefined) throw unknown;
+  return null;
+}

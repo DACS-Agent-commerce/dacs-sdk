@@ -615,3 +615,21 @@ test('missing or changed journal evidence and charges with attempts remain count
     assert.equal(totals(w).used, w.f.rows().length, cut);
   }
 });
+
+test('at the hour a started or unreadable proposal keeps its places and leaves no room for a new purchase', async t => {
+  // One order of 68 units fits beside the 33 other rows only while no charge of the ended order counts.
+  for (const kind of ['never started', 'started', 'unreadable']) {
+    const w = await purchase(t, { maxRecords: 101 });
+    await request(w, PATHS.proposals, kind === 'started' ? 'attempt' : 'nonce');
+    assert.equal((await w.restart()).ready, true, kind);
+    if (kind === 'unreadable') writeFileSync(join(w.f.journalDir, nonceFiles(w)[0]), '{');
+    w.control.state = id => id.jobId === JOB ? 'aborted-by-self' : null;
+    w.f.setTime(T0 + HOUR_MS);
+    for (let sweep = 0; sweep < 2; sweep++) {
+      sweepJob(w);
+      const kept = kind !== 'never started';
+      assert.equal(w.store.jobSlotReleased(JOB), !kept, kind);
+      assert.deepEqual([totals(w).used, w.capacity.fitsNewPurchase()], [kept ? 34 : 33, !kept], kind);
+    }
+  }
+});

@@ -57,7 +57,7 @@ function store(t) {
       return ops.createIdempotent({ accountId: ACCOUNT, kind: 'purchase', idempotencyKey: `TEST-${keys++}`, request: {}, status: 'agreement_pending', terms, termsHash: contentHash(terms), state: { protocol }, expiresAt: later(2 * HOUR_MS) }).operation.id;
     },
     // The service records the wallet's approval; the payment lane it needs after that refuses, which leaves the purchase approved.
-    approve: async (id) => {
+    approve: async (id, operationIds = []) => {
       ops.transition(id, 'agreement_pending', 'awaiting_approval');
       const { listing, price, seller } = ops.get(ACCOUNT, id).terms, token = ops.handoffTokenFor(id);
       const stopped = () => false, verifier = { verify: async () => ({ transactable: true, checks: [], contentHash: listing.contentHash, price, payee: seller.payee }) };
@@ -65,6 +65,7 @@ function store(t) {
       const service = createPurchaseService({ db, ops, protocol, store: adapter, coordinates: createCoordinateStore({ db }), verifier, challenges: createPurchaseChallenges({ db, store: adapter, origin: ORIGIN, purpose: PURPOSE, ttlMs: HOUR_MS }),
         accounts: { listWallets: () => [] }, purposes: { APPROVE_PURCHASE: PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN }, stopped,
         chain: { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }) } });
+      if (operationIds.length) await service.acknowledgePaidOrders({ operationId: id, token, operationIds });
       const challenge = await service.issueApprovalChallenge({ operationId: id, token, address: wallet.address });
       await assert.rejects(service.approve({ operationId: id, token, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) }), /TEST the payment lane refuses/);
       assert.equal(ops.get(ACCOUNT, id).status, 'approved');
@@ -120,15 +121,17 @@ test('another purchase, another account or a missing row answers approval_missin
 
 test('each closed status answers approval_terminal, and a paid purchase only once its delivery is final', async t => {
   const s = store(t), terminal = closed('approval_terminal');
+  const openOrderIds = [];
   assert.equal(PURCHASE_TERMINAL_STATUSES.size, 8);
   for (const status of PURCHASE_TERMINAL_STATUSES) {
     if (status === 'settled_verified') continue;
     const id = s.purchase();
     s.ops.transition(id, 'agreement_pending', status);
+    if (status === 'payment_mismatch') openOrderIds.push(id);
     assert.deepEqual(s.answers(id), [terminal, terminal], status);
   }
   const paid = s.purchase();
-  await s.approve(paid);
+  await s.approve(paid, openOrderIds);
   s.ops.transition(paid, 'approved', 'settled_verified');
   for (const [change, final] of [[{ stage: 'awaiting-claim' }, false], [{ stage: 'delivery-ready', delivery: { evidenceHold: { reason: 'TEST' } } }, false], [{ stage: 'delivery-ready', delivery: {} }, true], [{ stage: 'delivered' }, true]]) {
     s.protocol(paid, change);
