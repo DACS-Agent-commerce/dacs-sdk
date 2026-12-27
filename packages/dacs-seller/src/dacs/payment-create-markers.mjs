@@ -1,6 +1,7 @@
 // The Deliverable journal's admission check and the marker it keeps beside a delegated payment's CREATE in `journal_meta`, keyed by
 // the CREATE's logical address, `{ jobId, hash, disposition }`: `prepared` (kept, no broadcast), `withheld` (the send stopped before
 // it), `sending` (the broadcast was about to be invoked, so its fate is read back only) or `applied`; it lives as long as that row.
+import { isHostClosed } from '../host-effect-gate.mjs';
 import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmission } from './seller-payment-resume.mjs';
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
@@ -14,6 +15,7 @@ const WAIT_INTERRUPTED = new Set([
   'wallet_signature_domain_unreadable',
   'journal-busy',
   'tp1_authority_timeout',
+  'stop_check_timeout',
   'upstream_unavailable',
 ]);
 const isSqliteBusyOrLocked = (code) => typeof code === 'string' && (code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_') || code === 'SQLITE_LOCKED' || code.startsWith('SQLITE_LOCKED_'));
@@ -26,14 +28,14 @@ const isWaitInterrupted = (error) => {
   let inClosing = false;
   for (let current = error; current && typeof current === 'object' && !seen.has(current); current = current.cause) {
     seen.add(current);
-    if (isReadOrLockFailure(current)) return true;
+    if (isReadOrLockFailure(current) || (current.code === 'seller_stopped' && isHostClosed(current))) return true;
     if (current.code === 'operator_closing') {
       inClosing = true;
       if (current.cause === undefined || current.cause === null) return true;
       continue;
     }
     if (inClosing && isAbortError(current)) return true;
-    if (current.code === 'approval_required') {
+    if (current.code === 'approval_required' || current.code === 'wallet_not_authorized' || current.code === 'stop_check_failed') {
       if (current.cause === undefined || current.cause === null) return false;
       continue;
     }
