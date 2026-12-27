@@ -82,7 +82,11 @@ test('not paid yet and opened again once the session key ended, a new program pa
   const { setup, purchase, ends } = await committed(t, HOSTS.web), { world, node, time } = setup;
   await world.close();
   time.at = ENDS['the session key ended'](ends);
-  await payAndFinish(await openProgram(t, setup), purchase, node);
+  const again = await openProgram(t, setup);
+  // A seller that is still working at the end of its answer time holds the order for a pause on the purchase clock. The buyer checks again after it.
+  const beforeCheck = ({ paymentProgress: held }) => { if (held) time.at = Math.max(time.at, held.received + held.pause); };
+  await payAndFinish(again, purchase, node, { beforeCheck });
+  assert.deepEqual(askedOf(again, setup, purchase).seller, DELIVERED);
 });
 
 test('not paid yet and opened again once the approval ended, a new program asks for no approval, pays nothing and asks the seller nothing', async (t) => {
