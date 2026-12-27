@@ -9,7 +9,7 @@ import { WireError, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim, decodeSignature } from '../dacs/demos-claims.mjs';
 import { openSellerStages } from '../dacs/host-stages.mjs';
-import { attachIdentityPresentation, listingSigningMessage, verifyComponent } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, storedListingMessage, verifyComponent } from '../dacs/listing.mjs';
 import { createDevnetDemoListingPublisher } from '../devnet-demo/listing.mjs';
 import { SELLER_POLICY_DEFAULTS, composeSellerApproval, createExactOperatorApproval } from '../devnet-demo/operator-approval.mjs';
 import { recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
@@ -85,7 +85,7 @@ function storedListingSigner({ dataDirectory, listingId, key, network }) {
   return async (bytes) => {
     network.assertWrite();
     const message = Buffer.from(bytes), draft = await storedStage(dataDirectory, listingId, 3), stored = await storedStage(dataDirectory, listingId, 4);
-    if (stored !== undefined && draft !== undefined && message.equals(Buffer.from(listingSigningMessage(draft.draft)))) {
+    if (stored !== undefined && draft !== undefined && message.equals(Buffer.from(storedListingMessage(draft.draft)))) {
       if (stored.signature.signer !== key.claim) throw listingRefusal('seller_key_claim_mismatch');
       return stored.signature.value;
     }

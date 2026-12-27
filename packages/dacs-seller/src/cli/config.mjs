@@ -4,7 +4,7 @@ import { isAbsolute, join, normalize } from 'node:path';
 import { types as nodeTypes } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalBase64Url } from '@kynesyslabs/dacs';
 import { isPublicEndpoint, selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { buildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
+import { rebuildListingDraft, normalizeDemAmount } from '../dacs/listing.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../dacs/seller-capacity-defaults.mjs';
@@ -373,7 +373,7 @@ export function listingTermsFromListing(listing) {
       category: listing.offering.category, tags: listing.offering.tags, priceDem: price(listing.pricing.price.amount),
       deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit,
       ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }) };
-    const rebuilt = buildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
+    const rebuilt = rebuildListingDraft({ ...terms, identityBundle: listing.seller.identity, listingVersion: listing.listingVersion,
       notBefore: listing.validity.notBefore, notAfter: listing.validity.notAfter });
     const unsigned = { ...listing }; delete unsigned.signature;
     matchesRebuiltDraft = canonicalize(rebuilt) === canonicalize(unsigned);

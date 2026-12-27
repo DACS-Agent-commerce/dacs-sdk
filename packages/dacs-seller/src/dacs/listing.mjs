@@ -10,6 +10,7 @@
 //  - validateListingArtifact dependency wiring is adapted from
 //    agent-commerce-demo v2/live/sdk-admission.mjs (ab41d3a).
 //  - Identity bundle shape is adapted from agent-commerce-demo lib/workflow.mjs identity().
+import { assertNewText } from '../util/combining.mjs';
 import {
   canonicalize,
   contentHash,
@@ -57,6 +58,11 @@ export function utf8(bytes) {
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
+  assertNewText(draft);
+  return storedListingMessage(draft);
+}
+
+export function storedListingMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
@@ -123,7 +129,12 @@ export function normalizeDemAmount(value) {
   return { amount, amountOs: os };
 }
 
-export function buildListingDraft({
+export function buildListingDraft(input) {
+  assertNewText(input);
+  return rebuildListingDraft(input);
+}
+
+export function rebuildListingDraft({
   identityBundle,
   displayName,
   publicEndpoint,
