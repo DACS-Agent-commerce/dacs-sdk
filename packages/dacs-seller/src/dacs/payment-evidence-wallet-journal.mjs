@@ -141,8 +141,8 @@
 // both, and a Deliverable CREATE also carries (and is checked for) its delivery
 // binding. Its only wallet operation is guardedCreate: owner-bound, and
 // authorized right before each signature and broadcast. A delegated CREATE
-// commits sending under the writer lock before broadcast. Once marked sending,
-// it is read back only.
+// commits sending under the writer lock before broadcast. Only that call can restore a marker
+// if its final check stops it before broadcast. Otherwise sending is read back only.
 import { randomBytes } from 'node:crypto';
 import { closeSync, constants, lstatSync, openSync, realpathSync } from 'node:fs';
 import { dirname, isAbsolute } from 'node:path';

@@ -455,7 +455,7 @@ test('a busy sending commit leaves the signed CREATE prepared when the reader re
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
-test('authorization checked after the sending commit can leave a CREATE readback only', async (t) => {
+test('a final authorization refusal keeps the CREATE for explicit resume', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open();
   t.after(() => journal.close());
   w.grant.send = 'open';
@@ -470,9 +470,13 @@ test('authorization checked after the sending commit can leave a CREATE readback
   };
   await assert.rejects(delegated(journal, input, { authorize }), { code: 'wallet_not_authorized' });
   assert.deepEqual(checks, ['prepared', 'sending']);
+  const marker = w.marker(input.logicalAddress), scope = await scopeOf(journal, input);
+  assert.deepEqual(scope, { operationId: journal.journalId, lane: input.logicalAddress, hash: marker.hash });
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' });
+  assert.deepEqual([w.calls.broadcast, marker.disposition], [0, 'withheld']);
+  assert.deepEqual(await delegated(journal, input, { resume: true, scope }), { status: 'rebroadcast', txHash: marker.hash });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
   assert.equal(await scopeOf(journal, input), null);
-  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
-  assert.deepEqual([w.calls.broadcast, w.marker(input.logicalAddress).disposition], [0, 'sending']);
 });
 
 // Grant the send during the other signature. Observe the commit from a second connection inside broadcast.
