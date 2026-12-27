@@ -7,7 +7,7 @@ import { REASK_GAP_MS } from '../../packages/dacs-client/src/dacs/delegated-comm
 import { OFFLINE_AGREEMENT_MODE, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
-import { createRunRecord, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
+import { createRunRecord, resumePurchase, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
 
 const start = Date.parse('2026-01-01T10:00:00Z');
 const iso = (ms) => new Date(ms).toISOString();
@@ -62,10 +62,11 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
     agreementIdentityAccept({ presentationSignature }) {
       const expiresAt = start + delegation;
       Object.assign(protocol(), {
-        sessionBegin: { scope: { expiresAt }, approvalSnapshot: { purchaseId: operation.id, buyer: 'TEST', bindingDigest: 'ab'.repeat(32),
+        sessionBegin: { claim: 'TEST-claim', scope: { expiresAt }, approvalSnapshot: { purchaseId: operation.id, buyer: 'TEST', bindingDigest: 'ab'.repeat(32),
           originalDeadline: start + approval, currentDeadline: start + order, expiresAt, signedRev: null, approved: null } },
-        sessionCommandCapability: { expiresAt: start + session }, sessionDelegation: { payload: { expiresAt } },
-        buyerBundle: { presentation: { signatures: [{ signature: presentationSignature }] } }, contextChallenge: { answer: {} },
+        sessionCommandCapability: { expiresAt: start + session }, sessionDelegation: { signature: 'TEST-delegation', payload: { expiresAt } },
+        identity: { message: 'identity' }, challenge: { sessionNonce: 'TEST-nonce' },
+        buyerBundle: { sessionNonce: 'TEST-nonce', presentation: { signatures: [{ signature: presentationSignature }] } }, contextChallenge: { answer: {} },
       });
       return read();
     },
@@ -108,10 +109,19 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
   };
   const passiveReadback = { service: { status: read, verifyDeal: () => ({ verification: { outcome: 'readback_only',
     authority: 'unqualified_host', observation: { status: 'included' }, termsMatch: true } }) } };
-  function run() {
+  function driver() {
     const latch = createRunLatch(), record = createRunRecord(iso(Date.now()));
     const buyer = { ...selection, service, wallet, soleRetainedPurchase: () => ({ accountId: selection.accountId, ...auth }) };
-    return { latch, record, done: runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) };
+    return { buyer, passiveReadback, latch, record, selection, clock };
+  }
+  function run() {
+    const options = driver();
+    return { latch: options.latch, record: options.record, done: runPurchase(options) };
+  }
+  function resume(tokenWindowEnd) {
+    const options = driver();
+    const retained = { ...options.buyer.soleRetainedPurchase(), ...read() };
+    return resumePurchase({ ...options, retained, tokenWindowEnd });
   }
   function check(times, paid = false) {
     assert.deepEqual(requests.map((request) => request.at), times);
@@ -124,7 +134,7 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
     assert.deepEqual(plans, paid ? ['TEST-identity'] : []);
     assert.deepEqual(writes, paid ? ['agreement', 'sendTransaction', 'report'] : []);
   }
-  return { run, advance, check, printed, timers, protocol, service };
+  return { run, resume, advance, check, printed, timers, protocol, service };
 }
 
 test('one undecided context answer waits one client gap and the same command completes the purchase', async (t) => {
@@ -186,6 +196,25 @@ test('a restarted driver waits the remaining gap and uses the retained identity 
   w.check([0]);
   await w.advance(1);
   assert.equal((await second.done).success, true);
+  w.check([0, REASK_GAP_MS], true);
+  assert.equal(w.timers.size, 0);
+});
+
+test('resume waits the remaining context gap within the original window and reuses the saved command and presentation', async (t) => {
+  const w = purchase(t, ['undecided', 'accepted']), first = w.run();
+  await setImmediate();
+  await w.advance(1_000);
+  first.latch.stop('operator-interrupt');
+  await first.done;
+  const prepare = t.mock.method(w.service, 'prepare');
+  const done = w.resume(TOKEN_WINDOW_MS + 1_000);
+  await setImmediate();
+  assert.deepEqual([...w.timers.values()].sort((a, b) => a - b), [REASK_GAP_MS, TOKEN_WINDOW_MS]);
+  await w.advance(REASK_GAP_MS - 1_001);
+  w.check([0]);
+  await w.advance(1);
+  assert.equal((await done).success, true);
+  assert.equal(prepare.mock.callCount(), 0);
   w.check([0, REASK_GAP_MS], true);
   assert.equal(w.timers.size, 0);
 });
