@@ -1,10 +1,11 @@
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
+import { composedApprovalCalls, installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
 
 installFactoryStandIns();
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
@@ -12,12 +13,31 @@ const { approvalPaths, decisionRecord } = await import('../src/cli/approval-file
 const { publishFileExclusive } = await import('../src/devnet-demo/durable-file.mjs');
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 
+const { parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
+const { vetDecisionHistory } = await import('../src/devnet-demo/unsigned-vet.mjs');
+const { unsignedProofOf } = await import('../src/devnet-demo/retained-resume.mjs');
+const { isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+
 const cuts = {
   fence: "OLD.state = 'running' AND NEW.state = 'compensating'",
   proof: "OLD.state = 'compensating' AND json_extract(NEW.record, '$.compensation.proof') IS NOT NULL AND NEW.state = 'compensating'",
   abort: "NEW.state = 'aborted' AND OLD.state = 'compensating'",
   cleanup: "OLD.state = 'aborted' AND json_extract(NEW.record, '$.cleanup.releasePending') = 0",
 };
+
+function admissionState(w, jobId) {
+  const store = (work) => {
+    const db = new Database(join(w.dataDirectory, 'transport', 'transport.sqlite'));
+    try { return work(db); } finally { db.close(); }
+  };
+  const state = () => store((db) => {
+    const row = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record);
+    const allocation = db.prepare('SELECT state, rev FROM kit_allocations WHERE jobId = ?').get(jobId);
+    const owner = db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').get(jobId);
+    return { row, allocation, closed: owner.closed };
+  });
+  return { store, state };
+}
 
 async function refusal(t, cut = null, answer = 'declined') {
   let keys = 0;
@@ -36,16 +56,7 @@ async function refusal(t, cut = null, answer = 'declined') {
     onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
   let running = await w.start();
   const jobId = running.buyer.newJobId(), ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
-  const store = (work) => {
-    const db = new Database(join(w.dataDirectory, 'transport', 'transport.sqlite'));
-    try { return work(db); } finally { db.close(); }
-  };
-  const state = () => store((db) => {
-    const row = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record);
-    const allocation = db.prepare('SELECT state, rev FROM kit_allocations WHERE jobId = ?').get(jobId);
-    const owner = db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').get(jobId);
-    return { row, allocation, closed: owner.closed };
-  });
+  const { store, state } = admissionState(w, jobId);
   let held;
   w.manual.answer = () => {
     held = state().allocation;
@@ -213,12 +224,95 @@ test('an unanswered question alone ends the order; a saved approval beside it, o
   assert.deepEqual([effects(), w.ledger().lines.length], [[0, 0, 0, 1], question.length]);
 });
 
+test('first Vet refusals give unsigned proof only for readable Vet writes without an operator question', async () => {
+  const jobId = '01J8N4YV7YVYQ4DB7M8TWWWWWW', logicalAddress = `dacs2:composite:${jobId}:seller`;
+  const artifactKind = 'CompositeVerificationRecord', key = 'demo/artifact/first', writer = 'seller';
+  const input = { logicalAddress, artifactKind, writer };
+  const intent = { input, stage: 'intent', signatureDomain: { activated: false, chainId: null } };
+  const proofFor = async (policyReason, kind) => {
+    const requestBytes = JSON.stringify({ content: { jobId, logicalAddress, artifactKind: kind } });
+    const line = { format: 'dacs-node2-operator-approval-evidence/v1', approvalMode: 'policy', decision: 'rejected',
+      policyReason, requestBytes, approvalHash: createHash('sha256').update(requestBytes).digest('hex') };
+    const ledger = parsePolicyLedger(JSON.stringify(line) + '\n');
+    const history = vetDecisionHistory(ledger, logicalAddress, true, () => true, () => {});
+    const anchor = {
+      claim: writer, keyFor: () => key,
+      journal: { withWalletLock: (_, read) => read(), get: () => intent },
+      retainedValidInVetMode: () => true, signedNothing: () => true, hasOperationHistory: () => false,
+      approvedCreateRequests: () => history,
+      snapshot: () => ({ sourceRows: [], walletRows: [[key, intent]], classify: () => 'unsigned' }),
+    };
+    const proof = await unsignedProofOf(anchor, input, () => true);
+    if (proof === null) assert.deepEqual([history[0].pending, history[0].vetEnd], [true, null]);
+    return proof;
+  };
+  assert.equal(await proofFor('seller-record-missing', artifactKind), null);
+  for (const kind of [undefined, {}, 'unknown']) {
+    assert.equal(await proofFor('seller-record-missing', kind), null);
+    assert.equal(await proofFor('hourly-write-limit', kind), null);
+  }
+  for (const reason of ['hourly-write-limit', 'hourly-dem-limit']) {
+    assert.ok(isProvenUnsignedAbsence(await proofFor(reason, artifactKind)), reason);
+  }
+});
+
+for (const [reason, limits] of [
+  ['hourly-write-limit', { maxWritesPerHour: 2 }],
+  ['hourly-dem-limit', { maxTotalOsPerHour: '6000000000' }],
+]) test(`${reason} on the first Vet write returns the allocation once across restart`, async t => {
+  let keys = 0;
+  const w = await purchaseWorld(t, {
+    config: config => ({ ...config, sellerApproval: { mode: 'policy', maxWriteTotalOs: '3000000000', ...limits } }),
+    onInnerSign({ inTransaction }) { if (inTransaction) keys++; },
+  });
+  const ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
+  let jobId, other, state, held;
+  // Another order fills the hour as the approval is given the first Vet write, before the policy reads the ledger for its decision.
+  composedApprovalCalls().replaceResult = approve => new Proxy(approve, { apply(target, self, args) {
+    const content = args[0]?.content;
+    if (!held && content?.jobId === jobId && content.artifactKind === 'CompositeVerificationRecord') {
+      held = state().allocation;
+      appendFileSync(ledger, JSON.stringify({ format: 'dacs-node2-seller-context-admission/v1', event: 'hold', holdId: 'other hold', jobId: other,
+        effect: '0'.repeat(64), writes: 2, totalOs: '3000000000', recordedAt: T0 }) + '\n', { mode: 0o600 });
+    }
+    return Reflect.apply(target, self, args);
+  } });
+  t.after(() => { delete composedApprovalCalls().replaceResult; });
+  const running = await w.start();
+  jobId = running.buyer.newJobId(); other = running.buyer.newJobId();
+  ({ state } = admissionState(w, jobId));
+  await assert.rejects(running.buyer.admit(jobId), /context request was refused: 503/);
+  assert.equal(held?.state, 'live');
+  const check = () => {
+    const { lines } = w.ledger();
+    const refusals = lines.filter(line => line.policyReason);
+    const filled = lines.findIndex(line => line.holdId === 'other hold');
+    assert.ok(filled >= 0 && filled < lines.indexOf(refusals[0]), 'the hour is filled before the refusal');
+    assert.deepEqual(refusals.map(line => [line.policyReason, line.decision, line.attemptId]), [[reason, 'rejected', undefined]]);
+    const { content } = JSON.parse(refusals[0].requestBytes);
+    assert.deepEqual([content.jobId, content.artifactKind], [jobId, 'CompositeVerificationRecord']);
+    assert.deepEqual([keys, w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, w.manual.asked.length], [0, 0, 0, 0, 0]);
+    const { row, allocation, closed } = state();
+    assert.deepEqual([allocation, closed], [{ state: 'released', rev: held.rev + 1 }, 1]);
+    assert.equal(row.state, 'aborted');
+    assert.equal(row.compensation.proof, 'no-effect');
+    assert.equal(row.cleanup.releasePending, false);
+    // The shipped host takes no context hold, so it has none to release.
+    assert.deepEqual(['hold', 'release'].map(event => lines.filter(line => line.jobId === jobId && line.event === event).length), [0, 0]);
+  };
+  check();
+  await running.close();
+  await w.start();
+  check();
+});
+
 test('an earlier operator question keeps its allocation across restart', async t => {
   const f = await refusal(t, 'proof', 'released'), { w } = f, { lines } = w.ledger();
   const at = lines.findIndex(line => line.policyReason === 'seller-record-missing');
   const question = { ...lines[at], attemptId: undefined };
   writeFileSync(f.ledger, [...lines.slice(0, at), question].map(line => JSON.stringify(line)).join('\n') + '\n');
   f.resume();
+  await f.heldAgain();
   await f.restart();
   const { allocation } = f.state();
   assert.deepEqual([w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, Number(allocation.state === 'released')], [0, 0, 0, 0]);
