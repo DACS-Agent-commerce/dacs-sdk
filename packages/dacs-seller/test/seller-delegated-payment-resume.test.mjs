@@ -638,20 +638,20 @@ test('an early payment answer with an unavailable credit check leaves the runnin
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), id = 'TEST-early-credit';
   const approval = holdNextSendApproval(w), payment = t.mock.method(w.agent(), 'submitDelegatedPayment');
   w.wallet.grant.send = 'open';
-  const answers = pausePaymentAnswers(t);
   const first = send(w, s, PAYMENTS, id);
   try {
     assert.equal(await approval.reachedBefore(first), true);
     assert.deepEqual(wireAttempts(w, s.jobId), [null]);
-    t.mock.method(w.agent(), 'assertSettlementCredit', () => { throw new Error('TEST credit unavailable'); }, { times: 1 });
+    const credit = t.mock.method(w.agent(), 'assertSettlementCredit', () => { throw new Error('TEST credit unavailable'); }, { times: 1 });
+    // Let the dispatch timer and the wire clock both reach the answer deadline with approval still held.
     w.advance(PAYMENT_ANSWER_WAIT_MS);
-    answers.tick();
     const answer = await first, row = rowOf(w, id);
+    assert.deepEqual(credit.mock.calls.map((call) => call.arguments), [[s.jobId]]);
+    assert.deepEqual(wireAttempts(w, s.jobId), [null]);
     assertUnsigned(answer, 'credit unavailable');
     assert.deepEqual([answer.status, refusalOf(answer)], [503, 'operation_uncertain'], answer.text);
     assert.deepEqual([row.state, row.text, row.scope, w.wallet.record.broadcast], ['pending', null, null, 0]);
   } finally {
-    answers.reset();
     approval.release();
     await payment.mock.calls[0]?.result;
   }
