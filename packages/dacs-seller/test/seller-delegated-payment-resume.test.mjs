@@ -623,17 +623,6 @@ test('a seller stopped at its first send approval resumes the prepared CREATE fr
 test('a prepared CREATE resumes after an ordinary payment report following lease expiry', (t) => resumeAfterFirstApproval(t, 1));
 test('a prepared CREATE resumes after two ordinary payment reports with a restart between them', (t) => resumeAfterFirstApproval(t, 2));
 
-// Hold the ten-second payment answer while journal polling and wallet deadlines use real time.
-function pausePaymentAnswers(t) {
-  const schedule = globalThis.setTimeout;
-  let answer;
-  const timer = t.mock.method(globalThis, 'setTimeout', (run, ms, ...args) => {
-    if (ms !== PAYMENT_ANSWER_WAIT_MS) return schedule(run, ms, ...args);
-    answer = run;
-  });
-  return { tick: () => answer(), reset: () => timer.mock.restore() };
-}
-
 test('an early payment answer with an unavailable credit check leaves the running command pending', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), id = 'TEST-early-credit';
   const approval = holdNextSendApproval(w), payment = t.mock.method(w.agent(), 'submitDelegatedPayment');
@@ -665,30 +654,25 @@ test('a late report holds a prepared CREATE during unavailable readback and send
   w.advance(s.scope.expiresAt - w.native.clock() + 1);
   const report = () => payWith(w, s, null, 'TEST-late-report', body);
   const creates = () => [sign + w.wallet.record.sign, broadcast + w.wallet.record.broadcast, w.createsAt(scope.lane)];
-  const answers = pausePaymentAnswers(t);
-  try {
-    w.wallet.grant.read = 'unavailable';
-    const held = await report();
-    assert.deepEqual([held.status, held.json.result?.answer.delivery?.status], [200, 'held'], held.text);
-    assert.deepEqual(creates(), [1, 0, 0]);
-    assert.deepEqual(await w.scopeOf(s.jobId), scope);
-    assert.equal(w.wallet.journal().withheldMarkerOf({ logicalAddress: scope.lane, jobId: s.jobId }), 'prepared');
-    w.wallet.grant.read = 'open';
-    const sent = await report();
-    assert.deepEqual([sent.status, sent.json.result?.answer.delivery?.status], [200, 'held'], sent.text);
-    assert.deepEqual(creates(), [1, 1, 1]);
-    const ready = await report();
-    assert.deepEqual([ready.status, ready.json.result?.answer.delivery?.status], [200, 'delivery-ready'], ready.text);
-    assert.deepEqual(creates(), [1, 1, 1]);
-  } finally { answers.reset(); }
+  w.wallet.grant.read = 'unavailable';
+  const held = await report();
+  assert.deepEqual([held.status, held.json.result?.answer.delivery?.status], [200, 'held'], held.text);
+  assert.deepEqual(creates(), [1, 0, 0]);
+  assert.deepEqual(await w.scopeOf(s.jobId), scope);
+  assert.equal(w.wallet.journal().withheldMarkerOf({ logicalAddress: scope.lane, jobId: s.jobId }), 'prepared');
+  w.wallet.grant.read = 'open';
+  const sent = await report();
+  assert.deepEqual([sent.status, sent.json.result?.answer.delivery?.status], [200, 'held'], sent.text);
+  assert.deepEqual(creates(), [1, 1, 1]);
+  const ready = await report();
+  assert.deepEqual([ready.status, ready.json.result?.answer.delivery?.status], [200, 'delivery-ready'], ready.text);
+  assert.deepEqual(creates(), [1, 1, 1]);
 });
 
 test('a live payment attempt refuses a resume and a late first approval leaves a withheld CREATE for the resume', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t), s = await paidReady(w), body = await w.payload(s, PAYMENTS);
   const id = 'TEST-first-approval', resumeId = 'TEST-takeover', approval = holdNextSendApproval(w);
   w.wallet.grant.send = 'open';
-  // Keep the answer timer still while the wire clock crosses the lease and the resume claims the attempt.
-  const answers = pausePaymentAnswers(t);
   const first = payWith(w, s, null, id, body);
   try {
     assert.equal(await approval.reachedBefore(first), true);
@@ -716,7 +700,7 @@ test('a live payment attempt refuses a resume and a late first approval leaves a
     assert.equal(afterFirst, 'withheld');
     assert.equal(sent.status, 200, sent.text);
     assertPaidOnce(w, s);
-  } finally { answers.reset(); approval.release(); await first; }
+  } finally { approval.release(); await first; }
 });
 
 test('a resume matches the journal, payment claim and pending wire request before signing', async (t) => {
@@ -888,13 +872,13 @@ test('a second resume stays refused while the first takeover is live even when t
   const gate = new Promise((resolve) => { release = resolve; });
   const entered = new Promise((resolve) => { reached = resolve; });
   t.mock.method(agent, 'withPaymentResume', async function (input, work) {
-    reached();
+    reached(true);
     await gate;
     return run.call(this, input, work);
   }, { times: 1 });
   const take = payWith(w, s, scope, takeId, body);
   try {
-    await entered;
+    assert.equal(await Promise.race([entered, take]), true, 'the takeover reached payment dispatch');
     assert.deepEqual([rowOf(w, firstId).state, rowOf(w, firstId).resumedBy], ['resuming', takeId]);
     const before = w.rows(), rival = await payWith(w, s, scope, rivalId, body);
     assert.deepEqual([rival.status, refusalOf(rival)], [503, 'operation_uncertain'], rival.text);
@@ -1048,12 +1032,8 @@ async function finishesOnceApproved(w, { s, body }) {
 
 test('an explicit resume sends the withheld CREATE once, and the next payment command asks the operator for the new write', async (t) => {
   const w = await controlledDelegatedPaymentWorld(t, { deliveryEvidenceEnabled: true }), payment = await pendingPayment(w);
-  // The approval channel and wire advance together while the payment answer timer stays still.
-  const answers = pausePaymentAnswers(t);
-  try {
-    assert.deepEqual(await resumeWithSilentOperator(t, w, payment),
-      [{ status: 200, error: undefined, evidence: undefined, asks: 0, attempt: ENDED_WITH_NO_OUTCOME }, OUTLASTED]);
-  } finally { answers.reset(); }
+  assert.deepEqual(await resumeWithSilentOperator(t, w, payment),
+    [{ status: 200, error: undefined, evidence: undefined, asks: 0, attempt: ENDED_WITH_NO_OUTCOME }, OUTLASTED]);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
   await finishesOnceApproved(w, payment);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
