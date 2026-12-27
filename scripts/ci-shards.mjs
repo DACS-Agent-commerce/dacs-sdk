@@ -658,6 +658,7 @@ export const WEIGHTS = {
     "test/old-domain-sources.test.mjs": 1,
     "test/operator-approval-request-bytes.test.mjs": 1,
     "test/os-denomination-required.test.mjs": 35,
+    "test/own-programs-read.test.mjs": 3,
     "test/package-contents.test.mjs": 268,
     "test/packed-consumer.test.mjs": 230,
     "test/packed-sr2-receipts.test.mjs": 30,

@@ -13,7 +13,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
-import { fetchBoundedJson, observeWithDeadline, settleOnAbort } from '../util/http.mjs';
+import { fetchBoundedJson, observeWithDeadline, settleOnAbort, responseBytesOf } from '../util/http.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { failureUsesNumber } from './reference-block-window.mjs';
@@ -121,6 +121,11 @@ function checkedRead(body, answer) {
 // pinned node contract (`getStorageProof` with `{ storageAddresses }`, `getFinalizedHead` with no data).
 const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', 'getTransactionStatus', 'getAddressNonce', 'getAddressInfo', 'getTransactionHistory',
   'searchStoragePrograms', 'getLastBlockNumber', 'getNetworkInfo', 'getNetworkParameters', 'getStorageProof', 'getFinalizedHead']);
+// The one read that asks more than once: all storage programs of one wallet (ownPrograms), at most this many pages of this many entries.
+const OWN_PROGRAMS_MESSAGE = 'getStorageProgramsByOwner';
+const OWN_PROGRAMS_PAGE = 50;
+const OWN_PROGRAMS_PAGES = 20;
+const PROGRAM_ADDRESS = /^stor-[0-9a-f]{40}$/;
 // What a transaction signature covers once the node's signatureDomain fork is active: this prefix, the node's chain id and the hash.
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
 // An answer that the fork is not active is reused for this long; an active fork never goes back.
@@ -559,10 +564,50 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       await makeBinder(false,signal).bind();
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
       const message = body?.params?.[0]?.message;
-      if(body !== undefined && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(message) && !(activeRig() && message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
-      return checkedRead(body, await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes,expectedOrigin:new URL(pinned.endpoint).origin}));
+      const own = path === '/' && body?.method === 'nodeCall' && message === OWN_PROGRAMS_MESSAGE;
+      if(body !== undefined && !own && (path !== '/' || body?.method !== 'nodeCall' || (!SOURCE_READ_MESSAGES.includes(message) && !(activeRig() && message === 'getChainIdentity')))) fail('readonly_only','only source-bound preparation/inclusion reads and bounded proof/finality reads are supported');
+      const read = async (request, limit) => checkedRead(request, await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:request===undefined?'GET':'POST',body:request,fetchImpl,timeoutMs,signal,maxBytes:limit,expectedOrigin:new URL(pinned.endpoint).origin}));
+      return own ? ownPrograms(body.params[0].data, read, { maxBytes, signal }) : read(body, maxBytes);
     });
   };
+  // Every storage program the node lists for one wallet, as one node answer. `data` is `{ owner, known? }`; `known` holds the addresses of
+  // programs that must be among them. The pages are read until an empty one, `maxBytes` for all together. The node's order has no fixed place
+  // for equal times, so a program listed twice means that another one can be missing. An entry keeps the node's members: one that names no
+  // owner is not checked for it here. Rejects invalid_params before a request, with the caller's own reason at its abort, and otherwise
+  // `indeterminate` whenever the list may not be the whole one.
+  async function ownPrograms(data, read, { maxBytes, signal }) {
+    const { owner, known = [], ...rest } = data ?? {};
+    if(!ADDRESS.test(owner ?? '') || Object.keys(rest).length > 0 || !Array.isArray(known) || known.length > OWN_PROGRAMS_PAGE*OWN_PROGRAMS_PAGES
+      || !known.every((address) => PROGRAM_ADDRESS.test(address))) fail('invalid_params','the programs of one native address are read, with at most 1000 known ones');
+    const undecided = (message, cause) => { throw Object.assign(new Error(message, cause === undefined ? undefined : { cause }), { code:'indeterminate' }); };
+    const programs = new Map();
+    try {
+      const noted = await context();
+      let bytes = maxBytes;
+      for(let page = 0; page <= OWN_PROGRAMS_PAGES && bytes > 0; page++) {
+        const answer = await read({ method:'nodeCall', params:[{ message:OWN_PROGRAMS_MESSAGE, data:{ owner, limit:OWN_PROGRAMS_PAGE, offset:programs.size } }] }, bytes);
+        const rows = answer?.result === 200 ? answer.response : null;
+        if(!Array.isArray(rows) || rows.length > OWN_PROGRAMS_PAGE) undecided('the node gave no page of the wallet\'s programs');
+        if(rows.length === 0) {
+          if(!sameContext(noted, await context())) undecided('the connection changed while the wallet\'s programs were read');
+          if(known.some((address) => !programs.has(address))) undecided('a known program of the wallet is not among the listed ones');
+          return { ...answer, response:[...programs.values()] };
+        }
+        for(const row of rows) {
+          if(typeof row?.storageAddress !== 'string' || !PROGRAM_ADDRESS.test(row.storageAddress) || typeof row.programName !== 'string') undecided('a listed program is not readable');
+          if(Object.hasOwn(row,'owner') && row.owner !== owner) undecided('a listed program belongs to another owner');
+          if(programs.has(row.storageAddress)) undecided('a program is listed twice, so another one can be missing');
+          programs.set(row.storageAddress, row);
+        }
+        bytes -= responseBytesOf(answer);
+      }
+    } catch(error) {
+      signal?.throwIfAborted();
+      if(error?.code === 'indeterminate') throw error;
+      undecided('the wallet\'s programs could not be read', error);
+    }
+    undecided('the wallet has more programs than are read');
+  }
   const node = async (message, data, options) => {
     const answer = await raw({ method:'nodeCall', params:[{ message, data }] }, {}, options);
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
