@@ -64,10 +64,11 @@ import {
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { askPlannedProposal } from './proposal-retry.mjs';
-import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
+import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
 import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { isPurchaseStoreFailure, storeCall } from './purchase-store-failure.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
+import { paymentCommandRoom } from './payment-command-room.mjs';
 import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
@@ -947,7 +948,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     }));
   }
   // A lookup keeps the original attempt. A late report counts a new attempt with the same stored bytes.
-  function startSession(row, path, body, canonical, resumed, late, readback) {
+  function startSession(row, path, body, canonical, admission, late, readback) {
     const request = sessionRequest(body, canonical), { key } = request;
     const protocol = row.state.protocol, prior = protocol.sellerRequests?.[key];
     let text = request.text;
@@ -978,14 +979,17 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
         throw new OperationError('seller_session_answer_invalid', 'the seller has not answered yet; ask again after the wait');
       }
     }
-    if (!prior) admitNewSessionRequest(protocol, bodyB64);
+    if (!prior) admitNewSessionRequest(admission?.sellerRequests ? admission : protocol, bodyB64);
     // A lookup cannot supply a missing send record for a pending handoff.
     if (!prior && readback && !late && protocol.delegatedCommandHandoffs?.[body.requestId]?.stage === 'pending') return { row, attempt: attemptFor(path, text, false, () => {}, late, readback) };
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
     const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN, sentAt: now() };
     // Admission and lost replies count as attempts. Only an undecided reply counts towards the two proposal waits.
     if (route === DACS_SELLER_HTTP_PATHS.proposals && (prior?.undecided || prior?.previousUndecided)) record.previousUndecided = true;
-    const saved = resumed ? writeProtocol(row, { ...resumed, sellerRequests: { ...protocol.sellerRequests, [key]: record } }, 'seller_resumed', { requestId: body.requestId })
+    const admitted = admission && { ...admission, sellerRequests: { ...(admission.sellerRequests ?? protocol.sellerRequests), [key]: record } };
+    if (admission?.sellerRequests) checkApprovalSpace(row.state, { ...protocol, ...admitted });
+    const resume = admission && Object.hasOwn(admission, 'sellerSuspension');
+    const saved = admitted ? writeProtocol(row, admitted, resume ? 'seller_resumed' : 'protocol_seller_command_saved', { requestId: body.requestId, ...(resume ? {} : { route }) })
       : write(row, key, record, late && protocol.paymentProgress?.lateAfterLookup ? { paymentProgress: undefined } : {});
     // A withheld payment's suspension names the payment route for its resume; the record stays under its session key.
     const resumePath = outcome => (outcome === EXPLICIT_RESUME_REQUIRED && body.body?.route === DACS_SELLER_HTTP_PATHS.payments ? DACS_SELLER_HTTP_PATHS.payments : key);
@@ -1017,14 +1021,16 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
         const row = reload(), protocol = row.state.protocol, handoffs = protocol.delegatedCommandHandoffs;
         if (!id || (protocol.sellerSuspension?.id ?? (body && pendingPaymentId(row, now()))) !== id) throw new StaleProtocolCheck(row);
         if (!body && !mark) { hostStop.assert(); return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id }); }
-        const cleared = { ...row, state: { ...row.state, protocol: { ...protocol, sellerSuspension: undefined } } };
+        const room = body ? paymentCommandRoom(protocol, body, null) : undefined;
+        const cleared = { ...row, state: { ...row.state, protocol: { ...protocol, ...room, sellerSuspension: undefined } } };
         if (mark) {
           assertAuthorizes(cleared, DACS_SELLER_SESSION_PATHS.commands, savedCommandBody(handoffs[mark.requestId]));
           return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
         }
         assertAuthorizes(cleared, path, body);
         const added = { ...entry(cleared), revision: (protocol.revision ?? 0) + 1 };
-        return startSession(cleared, path, body, canonicalize(body), { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [body.requestId]: added } }).row;
+        return startSession(cleared, path, body, canonicalize(body), { ...room, sellerSuspension: undefined,
+          delegatedCommandHandoffs: { ...cleared.state.protocol.delegatedCommandHandoffs, [body.requestId]: added } }).row;
       });
       holder.set(saved);
     },
@@ -1033,7 +1039,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     /** Reads the host stop for the wire signer and records a suspension when it refuses; throws the stop's OperationError. */
     assertNotStopped: path => suspendOnHold(path, () => readBeginState && path === DACS_SELLER_SESSION_PATHS.begin
       ? checkBegin(holder.get()) : hostStop.assert()),
-    start(path, body, late = false, readback = false) {
+    start(path, body, late = false, readback = false, admission) {
       let rebased = null;
       const result = onRow(path, (row) => {
         if (readBeginState && path === DACS_SELLER_SESSION_PATHS.begin) checkBegin(row);
@@ -1042,7 +1048,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
           const patch = rebaseLatePayment(row.state.protocol, body.body.payload, now());
           if (patch) { rebased = writeProtocol(row, patch, 'protocol_payment_progress'); return null; }
         }
-        return drafted.policy.session ? startSession(row, path, body, drafted.canonical, undefined, late, readback) : record(row, path, drafted);
+        if (admission && row.state.protocol.revision !== holder.get().state.protocol.revision) throw new StaleProtocolCheck(row);
+        return drafted.policy.session ? startSession(row, path, body, drafted.canonical, admission, late, readback) : record(row, path, drafted);
       });
       if (rebased) { holder.set(rebased); throw stillUndecided(); }
       holder.set(result.row);
@@ -1495,29 +1502,28 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     return runCommand(pipe, admitCommand(pipe, body.body.route, body.body.payload, { agreementHash: p.planned.plan.agreementHash }));
   }
-  // The signed Agreement state read of a buyer's resume of suspension `resumeSuspensionId`: the one entry saved for it is reused, so
-  // an ordinary state answer never stands for it; else, once `room(body)` admits the new body, one is admitted carrying that ID.
-  // `room(null)` checks a reused entry.
+  // Reuse only the state read for this suspension. With a saved read, room(null) checks capacity without writing.
   async function resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room) {
     const payload = canonicalize({ transportIdentity }), [saved] = routeEntries(pipe.holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.state)
       .find(([, entry]) => entry.resumeOf === resumeSuspensionId && canonicalize(savedCommandBody(entry).body.payload) === payload) ?? [];
     if (saved) pipe.failures.unsent(() => room(null));
     return runCommand(pipe, saved ?? admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }, { room, members: { resumeOf: resumeSuspensionId } }));
   }
-  // Admits a new command on `route` with `payload` under a fresh request ID, with `agreementHash` in its scope (by default the saved
-  // binding's): `room(body)`, the row's handoff total and the request records admit it, then its 'pending' entry, with `members`
-  // added, is saved with `patch`. Nothing is sent.
+  // Save a pending command before sending. At capacity its request, handoff and removal of earlier progress
+  // share one revision-checked write. The state read of a resume reserves room for both commands.
   function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {}, late = false } = {}) {
     return failures.unsent(() => {
       const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
-      room(body);
-      const entry = { ...pendingHandoffEntry(holder.get().state.protocol, body), ...members };
-      requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body, late);
-      holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
+      const p = holder.get().state.protocol, space = route === DACS_SELLER_HTTP_PATHS.payments ? paymentCommandRoom(p, body) : room(body);
+      const entry = { ...pendingHandoffEntry(space ?? p, body), ...members };
+      const compact = space && { ...space, ...patch(requestId, body),
+        delegatedCommandHandoffs: { ...space.delegatedCommandHandoffs, [requestId]: { ...entry, revision: revisionOf(holder.get()) + 1 } } };
+      requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body, late, false, compact);
+      if (!compact) holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
       return requestId;
     });
   }
-  // Reuse every saved answer, including refusals, except the progress of a running payment. Only a timed out state read gets one more
+  // Reuse every saved answer, including refusals, except a payment progress answer. Only a timed out state read gets one more
   // attempt here, with the same bytes.
   // A payment lookup uses the exact saved command. Save its verified handoff before the request snapshot.
   // A withheld payment suspends the purchase, including when answered from the saved entry.
@@ -3299,7 +3305,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     let scope;
     try {
       scope = await withheldResumeScope(holder, holder.get(), suspension.path,
-        { resumeSuspensionId: suspension.id, room: (stateBody) => assertResumeRoom(holder.get().state.protocol, stateBody, body) });
+        { resumeSuspensionId: suspension.id, room: (stateBody) => paymentCommandRoom(holder.get().state.protocol, body, stateBody) });
     } catch (error) {
       // The window can close while the state read is in flight, and the seller then refuses it unsigned: the buyer is told the window closed.
       if (!(error instanceof StaleProtocolCheck) && resumeWindowClosed(holder.get())) throw closedResumeWindow(head);

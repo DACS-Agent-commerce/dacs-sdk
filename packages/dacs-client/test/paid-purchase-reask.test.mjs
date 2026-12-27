@@ -2,13 +2,14 @@
 // seller's own: the front only relays them, and only the scripted node stops answering. An answer without a result is undecided and not signed.
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { canonicalize, finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, paymentHeaders, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
-const { REASK_GAP_MS, delegatedCommandBody, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { REASK_GAP_MS, assertResumeRoom, delegatedCommandBody, pendingHandoffEntry, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { paymentCommandRoom } = await import('../src/dacs/payment-command-room.mjs');
 
 const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 /** Longer than the seller's work lease: work that a failed claim left open is free again. */
@@ -195,6 +196,119 @@ test('a paid buyer can explicitly resume one pending payment from signed Agreeme
 });
 
 const { protocolView: paidView } = await import('../src/dacs/protocol-purchases.mjs');
+
+function earlierProgress(protocol, requestId, report) {
+  const payload = savedCommandBody(report).body.payload;
+  const sellerRequests = { ...protocol.sellerRequests }, delegatedCommandHandoffs = { ...protocol.delegatedCommandHandoffs };
+  // An earlier buyer kept a separate command for each answered progress check.
+  const earlier = (id, revision, fields = {}) => {
+    const body = delegatedCommandBody(protocol, id, PAYMENTS, payload), entry = pendingHandoffEntry(protocol, body);
+    const request = { requestId: id, bodyHash: body.bodyHash, route: PAYMENTS };
+    const answer = { request, result: { answer: { status: 'held', reason: 'payment_in_progress' } } };
+    delegatedCommandHandoffs[id] = { ...entry, request, answer, stage: 'answered', revision, ...fields };
+    sellerRequests[`session:${id}`] = { path: DACS_SELLER_SESSION_PATHS.commands, bodyB64: entry.bodyB64, bodyHash: sha256Hex(canonicalize(body)) };
+  };
+  earlier('first', report.revision - 4);
+  earlier('again', report.revision - 3, { reaskOf: 'first' });
+  earlier('later', report.revision - 2, { reaskOf: 'first' });
+  earlier('waiting', report.revision - 1, { reaskOf: 'first', stage: 'pending', answer: undefined });
+  delegatedCommandHandoffs[requestId] = { ...report, reaskOf: 'first' };
+  const count = Object.keys(sellerRequests).filter((key) => key.startsWith('session:')).length;
+  for (let i = count; i < 1024; i++) sellerRequests[`session:filler-${i}`] = { bodyB64: 'e30' };
+  return { sellerRequests, delegatedCommandHandoffs };
+}
+
+test('a delivery request shares space only with answered progress checks for its own payment', () => {
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, payload = { txHash: 'ab'.repeat(32) };
+  const p = { sessionBegin: { scope }, sessionCommandCapability: { token: 'test' }, sessionDelegation: { payload: {}, signature: 'test' } };
+  const report = { ...pendingHandoffEntry(p, delegatedCommandBody(p, 'latest', PAYMENTS, payload)), revision: 5 };
+  const full = { ...p, ...earlierProgress({ ...p, sellerRequests: { 'session:latest': { bodyB64: report.bodyB64 } } }, 'latest', report) };
+  const state = delegatedCommandBody(p, 'state', DACS_SELLER_HTTP_PATHS.state, {}), payment = delegatedCommandBody(p, 'resume', PAYMENTS, payload);
+  const limit = { code: 'seller_request_limit' };
+  assert.throws(() => assertResumeRoom(full, state, payment), limit);
+  assert.throws(() => paymentCommandRoom(full, delegatedCommandBody(p, 'other', PAYMENTS, { txHash: 'cd'.repeat(32) }), state), limit);
+  assert.throws(() => paymentCommandRoom({ ...full, paymentProgress: { requestId: 'again' } }, payment, state), limit);
+  for (const partial of [{ sessionBegin: undefined }, { sessionDelegation: undefined }, { sessionDelegation: { payload: {} } }, { sessionCommandCapability: undefined }]) {
+    assert.throws(() => paymentCommandRoom({ ...full, ...partial }, payment, state), limit);
+  }
+  const suspension = { id: 'stop', path: 'session:again' };
+  assert.throws(() => paymentCommandRoom({ ...full, sellerSuspension: suspension }, payment, state), limit);
+  const resumed = { ...full.delegatedCommandHandoffs.latest, resumeSuspension: suspension };
+  assert.throws(() => paymentCommandRoom({ ...full, delegatedCommandHandoffs: { ...full.delegatedCommandHandoffs, latest: resumed } }, payment, state), limit);
+  for (const mark of [{ lastClass: 'suspended' }, { undecided: true }]) {
+    const sellerRequests = { ...full.sellerRequests, 'session:again': { ...full.sellerRequests['session:again'], ...mark } };
+    assert.throws(() => paymentCommandRoom({ ...full, sellerRequests }, payment, state), limit);
+  }
+  const handoffs = full.delegatedCommandHandoffs, again = handoffs.again;
+  const keep = (id, fields) => {
+    const delegatedCommandHandoffs = { ...handoffs, [id]: { ...handoffs[id], ...fields } };
+    assert.throws(() => paymentCommandRoom({ ...full, delegatedCommandHandoffs }, payment, state), limit);
+  };
+  for (const link of ['resumeOf', 'retryOf', 'reaskOf']) keep('waiting', { [link]: 'again' });
+  for (const fields of [
+    { revision: report.revision + 1 }, { refusal: { status: 429 } }, { inFlight: { act: 'act' } }, { resumeOf: 'first' }, { retryOf: 'first' },
+    { answer: { result: { answer: { status: 'delivered' } } } }, { request: { ...again.request, requestId: 'other' } },
+    { request: { ...again.request, bodyHash: report.bodyHash } }, { bodyHash: report.bodyHash },
+  ]) keep('again', fields);
+  for (const fields of [{ path: PAYMENTS }, { bodyB64: report.bodyB64 }, { bodyHash: report.bodyHash }]) {
+    const sellerRequests = { ...full.sellerRequests, 'session:again': { ...full.sellerRequests['session:again'], ...fields } };
+    assert.throws(() => paymentCommandRoom({ ...full, sellerRequests }, payment, state), limit);
+  }
+  const patch = paymentCommandRoom(full, payment, state);
+  assert.deepEqual(Object.keys(patch.delegatedCommandHandoffs).sort(), ['first', 'latest', 'waiting']);
+  assert.deepEqual([Object.keys(full.sellerRequests).length, Object.keys(patch.sellerRequests).length], [1024, 1022]);
+  assertResumeRoom({ ...full, ...patch }, state, payment);
+  assert.equal(paymentCommandRoom({ ...full, ...patch }, payment, state), undefined);
+  assert.equal(Object.keys(paymentCommandRoom(full, payment, null).sellerRequests).length, 1022);
+  assert.equal(Object.keys(paymentCommandRoom(full, payment).sellerRequests).length, 1022);
+});
+
+test('combining progress leaves room for both resume commands at the request and handoff byte limits', () => {
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, payload = { txHash: 'ab'.repeat(32) };
+  const p = { sessionBegin: { scope }, sessionCommandCapability: { token: 'test' }, sessionDelegation: { payload: {}, signature: 'test' } };
+  const report = { ...pendingHandoffEntry(p, delegatedCommandBody(p, 'latest', PAYMENTS, payload)), revision: 5 };
+  const full = earlierProgress({ ...p, sellerRequests: { 'session:latest': { bodyB64: report.bodyB64 } } }, 'latest', report);
+  const state = delegatedCommandBody(p, 'state', DACS_SELLER_HTTP_PATHS.state, {}), payment = delegatedCommandBody(p, 'resume', PAYMENTS, payload);
+  const reserve = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes;
+  const bodies = [state, payment].map((body) => Buffer.from(canonicalize(body)).toString('base64url').length);
+  const kept = ['first', 'waiting', 'latest'].map((id) => full.delegatedCommandHandoffs[id]);
+  const requestSpace = 16 * 1024 * 1024 - bodies[0] - bodies[1] - kept.reduce((sum, entry) => sum + entry.bodyB64.length, 0);
+  const handoffSpace = 64 * 1024 * 1024 - 4096 - bodies[0] - bodies[1] - 2 * reserve - canonicalize({}).length
+    - kept.reduce((sum, entry) => sum + entry.bodyB64.length + (entry.answer ? canonicalize(entry.answer).length : reserve), 0);
+  const check = (requests, handoffs) => {
+    const sellerRequests = { 'session:filler': { bodyB64: 'A'.repeat(requests) } };
+    for (const id of Object.keys(full.delegatedCommandHandoffs)) sellerRequests['session:' + id] = full.sellerRequests['session:' + id];
+    const delegatedCommandHandoffs = { ...full.delegatedCommandHandoffs, filler: { route: COMMITMENTS, answer: {}, bodyB64: 'A'.repeat(handoffs) } };
+    return paymentCommandRoom({ ...p, sellerRequests, delegatedCommandHandoffs }, payment, state);
+  };
+  const limit = { code: 'seller_request_limit' };
+  assert.throws(() => check(requestSpace + 1, 0), limit);
+  assert.throws(() => check(0, handoffSpace + 1), limit);
+  assert.equal(Object.keys(check(requestSpace, 0).sellerRequests).length, 4);
+  assert.equal(Object.keys(check(0, handoffSpace).delegatedCommandHandoffs).length, 4);
+});
+
+test('a paid order with earlier progress answers keeps room for its state read and explicit delivery', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true, sendControl: true }), p = await approvedPaidPurchase(b);
+  b.approval.script.push('refuse');
+  publishDeliverable(b, p);
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const [[requestId, report]] = entriesOn(b, p), scope = await b.withheldScope(p.jobId), signatures = b.signatures();
+  const { sellerRequests, delegatedCommandHandoffs } = earlierProgress(protocolOf(b, p), requestId, report);
+  b.seedProtocol(p.id, { sellerRequests, delegatedCommandHandoffs });
+  b.restart();
+  assert.equal(b.records(p.id).length, 1024);
+  assert.equal(paidView(b.stored(p.id), { now: b.now }).resumeSuspensionId, requestId);
+  await p.call('protocolRecheck', { resumeSuspensionId: requestId });
+  const saved = protocolOf(b, p);
+  assert.equal(b.records(p.id).length, 1024);
+  assert.deepEqual(entriesOn(b, p).map(([id]) => id).slice(0, -1), ['first', 'waiting', requestId]);
+  assert.equal(entriesOn(b, p).at(-1)[1].resumeOf, requestId);
+  for (const id of ['first', 'waiting', requestId]) assert.deepEqual(saved.sellerRequests[`session:${id}`], sellerRequests[`session:${id}`]);
+  for (const id of ['again', 'later']) assert.equal(saved.sellerRequests[`session:${id}`], undefined);
+  assert.equal(paymentHeaders(b).filter((h) => h['x-dacs-explicit-resume-scope']).length, 1);
+  await checkDelivery({ b, p, scope, signatures });
+});
 const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');
 const scopeHeader = 'x-dacs-explicit-resume-scope';
 const lookups = (b) => paymentHeaders(b).map((headers) => headers['x-dacs-replay-only'] === '1');
@@ -219,6 +333,60 @@ async function declinedResume(t) {
   assert.deepEqual([sellerAnswers(b, PAYMENTS), entry.unresolved, entry.answer, writes(b)], [['503 operation_uncertain', '503 operation_uncertain'], true, undefined, []]);
   return { ...order, first, id: entry.resumeSuspension.id };
 }
+
+// Stop the write that admits the replacement, then inspect the two original progress records.
+async function stopAdmission(b, p, report, match, act) {
+  const prior = protocolOf(b, p), full = earlierProgress(prior, report, prior.delegatedCommandHandoffs[report]);
+  b.seedProtocol(p.id, full);
+  let stopped = false;
+  b.failWrites((write) => {
+    if (match(write)) stopped = true;
+    return stopped;
+  });
+  try { await act().catch(() => {}); } finally { b.failWrites(null); }
+  assert.equal(stopped, true);
+  b.restart();
+  const saved = protocolOf(b, p);
+  for (const id of ['again', 'later']) {
+    assert.deepEqual(saved.delegatedCommandHandoffs[id], full.delegatedCommandHandoffs[id]);
+    assert.deepEqual(saved.sellerRequests['session:' + id], full.sellerRequests['session:' + id]);
+  }
+  assert.equal(b.records(p.id).length, 1024);
+}
+
+test('a linked payment report shares one write with the progress entries it replaces', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true, ...SHORT_CALLS }), p = await approvedPaidPurchase(b);
+  const restore = failOneRead(b, PAYMENTS, DELIVERABLE_READ);
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(restore(), true);
+  const [[id, report]] = entriesOn(b, p), signatures = b.signatures();
+  b.advanceBoth(PAST_THE_LEASE_MS);
+  await stopAdmission(b, p, id, ({ event, data }) => event === 'protocol_seller_command_saved' && data.route === PAYMENTS,
+    () => p.call('protocolRecheck'));
+  assert.equal(b.commandSends(PAYMENTS).length, 1);
+  await p.call('protocolRecheck');
+  const [, next] = entriesOn(b, p).at(-1);
+  assert.deepEqual([next.reaskOf, savedCommandBody(next).body, b.signatures()], ['first', savedCommandBody(report).body, signatures]);
+  assert.equal(b.records(p.id).length, 1023);
+  assertReceiptHeld(b, p);
+});
+
+test('a resume state read keeps earlier progress until its command is saved', async (t) => {
+  const { b, p, report, act } = await pendingReport(t);
+  await stopAdmission(b, p, report, ({ event, data }) => event === 'protocol_seller_command_saved' && data.route === DACS_SELLER_HTTP_PATHS.state,
+    () => act(report));
+  assert.equal(paidView(b.stored(p.id), { now: b.now }).resumeSuspensionId, report);
+  assert.equal(paymentHeaders(b).length, 1);
+});
+
+test('a linked resume keeps earlier progress until the new resume is saved', async (t) => {
+  const { b, p, first, report, id, act, view } = await declinedResume(t);
+  b.advanceBoth(30_001);
+  await stopAdmission(b, p, report, ({ event, state, data }) => event === 'seller_resumed'
+    && state.protocol.delegatedCommandHandoffs[data.requestId]?.retryOf === first, () => act(id));
+  assert.deepEqual([view().sellerSuspension.id, writes(b)], [id, []]);
+  assert.equal(entriesOn(b, p).at(-1)[0], first);
+});
 
 async function checkDelivery({ b, p, scope, signatures }) {
   await p.call('protocolRecheck');
