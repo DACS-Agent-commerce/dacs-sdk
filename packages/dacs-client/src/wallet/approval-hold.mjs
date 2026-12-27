@@ -4,6 +4,7 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { createHostStop } from '../host-stop.mjs';
+import { PURCHASE_STATUS_HELP } from '../purchase-status.mjs';
 
 /** The buyer's text of a refusal by the purchase approval. */
 export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
@@ -31,8 +32,6 @@ export function assertNotStoppedNow(stopped) {
 
 // The purchase steps ask for each signature in one status only: submitAgreement for the CREATE, nativePaymentLane for the payment.
 const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
-const PURCHASE_STATUSES = new Set([CREATE_STATUS, PAYMENT_STATUS, 'agreement_rejected', 'awaiting_approval', 'approved', 'broadcast_reported', 'payment_uncertain',
-  'settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'superseded', 'cancelled']);
 
 /**
  * Returns only when a purchase saved in `status` permits the signature: its payment when `payment` is true, else its Agreement CREATE.
@@ -40,7 +39,7 @@ const PURCHASE_STATUSES = new Set([CREATE_STATUS, PAYMENT_STATUS, 'agreement_rej
  */
 export function assertSigningStatus(status, payment) {
   if (status === (payment ? PAYMENT_STATUS : CREATE_STATUS)) return;
-  throw new OperationError(PURCHASE_STATUSES.has(status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
+  throw new OperationError(Object.hasOwn(PURCHASE_STATUS_HELP, status) ? 'approval_scope_changed' : 'approval_unreadable', NOT_AUTHORIZED);
 }
 
 // The ledger's revocation count, or null when it throws or answers anything but a non-negative safe integer.
