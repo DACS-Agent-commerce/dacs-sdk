@@ -6,6 +6,7 @@ import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
 import { readFileSync, statSync, truncateSync } from 'node:fs';
 import { createHash, randomUUID } from 'node:crypto';
+import { isDeepStrictEqual } from 'node:util';
 import { stopRequested, stopSignal } from './stop-request.mjs';
 import { askTerminalApproval, terminalApprovalAvailable } from './terminal-approval-prompt.mjs';
 import { admitRawJson, canonicalDemosAgentPublicKey, canonicalize, compositeVerificationAddress, contentHash, finalityCommitmentAddress, isCanonicalJobId, isCompositeVerificationRecord, isFinalityCommitmentRecord, isSettlementEvidence, paymentEvidenceAddress, sameCanonicalClaimIdentity, validateSettlementEvidenceStructure } from '@kynesyslabs/dacs';
@@ -68,6 +69,11 @@ const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason)
 // Hourly write and DEM limits defer writes in either phase; open sign lines and manual limits defer writes after payment.
 const HOURLY_LIMITS=new Set(['hourly-write-limit','hourly-dem-limit']);
 const notNow=(kind,reason)=>HOURLY_LIMITS.has(reason)||(paymentPhase(kind)==='after'&&(reason==='sign-authorization-open'||manualReason(kind,reason)));
+// Final before-payment Vet decisions from decide. A read failure or an undecided purchase stays open.
+const FINAL_VET_REFUSALS=new Set([
+  'operator-fee-budget','request-shape','debit','write-fee-cap','artifact','artifact-structure','logical-address',
+  'purchase-closed','payment-already-observed','evaluated-party','job-write-limit','request-changed',
+]);
 // Validates the optional operator config field. Absent, it is seller policy
 // with the limits above. Manual stays exactly {mode:'manual'}; policy may set
 // its limits, each defaulting as above. purchaseSource is validated on its own
@@ -146,7 +152,7 @@ export const decidedFromJournals=(row)=>row.policy&&row.decision==='approved'&&r
 // neither limit. Any other malformed line fails closed. `written` keeps every
 // line that decided a write, those included with a null request.
 // The read-only health report counts the same ledger as admission.
-export function parsePolicyLedger(text){
+export function parsePolicyLedger(text,saved=undefined){
   const malformed=()=>{throw new Error('seller approval evidence is malformed');};
   // waivers: each waivable refusal line by its waiverId, and whether the manual line that names it has been read.
   const rows=[],byReservationId=new Map(),attempts=new Map(),waivers=new Map(),written=[],manual=new Map();
@@ -157,6 +163,7 @@ export function parsePolicyLedger(text){
     lineNumber++;
     if(!line.trim())continue;
     const row=readEvidence(JSON.parse(line)),first=!seenEntry;seenEntry=true;
+    saved?.push(row);
     if(row?.format===SELLER_LEDGER_HEADER_FORMAT){
       if(header||!first||!exact(row,['format','journals','recordedAt'])||!sellerIssuanceJournalIds(row.journals)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
       header=row;continue;
@@ -263,14 +270,12 @@ export function parsePolicyLedger(text){
     if(linked){authorized.confirmed=row.decision;authorized.confirmation=row.confirmation;if(row.decision==='approved')authorized.totalOs=totalOs;continue;}
     const entry={decision:row.decision,policy:policyRow,held:Object.hasOwn(row,'policyHold'),...(answer?{retainedAnswer:true}:{}),jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs,recordedAt:row.recordedAt,
       reservationId:row.decision==='approved'?row.reservationId:null,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,request,originLine:attempt?attempt.originLine:lineNumber};
-    if(policyRow&&!attempt&&row.decision==='rejected'&&(entry.artifactKind==='CompositeVerificationRecord'
-      ?manualReason(entry.artifactKind,row.policyReason)||notNow(entry.artifactKind,row.policyReason)
-      :HELD_REASONS.has(row.policyReason)))entry.openQuestion=true;
-    // Keep a final Vet refusal distinct from a question missing its attempt and from a temporary deferral.
-    if(policyRow&&entry.artifactKind==='CompositeVerificationRecord'&&row.decision==='rejected'&&!attempt
-      &&!Object.hasOwn(row,'confirmation')&&!Object.hasOwn(row,'reservationId')&&typeof row.policyReason==='string'&&row.policyReason.trim()
-      &&!manualReason(entry.artifactKind,row.policyReason)&&!notNow(entry.artifactKind,row.policyReason)&&row.policyReason!=='sign-authorization-open')
-      entry.finalVetRefusal=true;
+    if(policyRow&&!attempt&&row.decision==='rejected'){
+      if(entry.artifactKind==='CompositeVerificationRecord'){
+        if(!Object.hasOwn(row,'confirmation')&&!Object.hasOwn(row,'reservationId')&&FINAL_VET_REFUSALS.has(row.policyReason))entry.finalVetRefusal=true;
+        else if(row.policyReason!=='sign-authorization-open')entry.openQuestion=true;
+      }else if(HELD_REASONS.has(row.policyReason))entry.openQuestion=true;
+    }
     if(!policyRow&&!answer&&!attempt){
       const approvals=manual.get(row.approvalHash)??[];
       if(row.decision==='approved'){approvals.push(entry);manual.set(row.approvalHash,approvals);}
@@ -524,7 +529,14 @@ export function composeSellerApproval({mode,policy,manual}){
   // A Listing is always the manual approval's, so in policy mode its recorded request is in the manual approval's ledger.
   const deciders=[...new Set(mode==='policy'?[policy,manual]:[manual])];
   const reading=deciders.filter(decider=>typeof decider?.approvedCreateRequests==='function');
-  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>{const lists=await Promise.all(reading.map(decider=>decider.approvedCreateRequests(scope)));return lists.includes(null)?null:lists.flat();};
+  if(reading.length>0)approve.approvedCreateRequests=async(scope)=>{
+    // Compare the saved lines before projection as well as each reader's view of pending attempts.
+    const saved=scope?.writesTo!==undefined&&reading.length>1?reading.map(()=>[]):null;
+    const lists=await Promise.all(reading.map((decider,i)=>saved?decider.approvedCreateRequests(scope,saved[i]):decider.approvedCreateRequests(scope)));
+    if(lists.includes(null))return null;
+    if(saved&&lists.every((list,i)=>isDeepStrictEqual(saved[i],saved[0])&&isDeepStrictEqual(list,lists[0])))return lists[0];
+    return lists.flat();
+  };
   const signing=mode==='policy'?policy:manual;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
@@ -1224,8 +1236,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     }));
   };
   // Address history includes expired decisions so the caller can still detect a possible signature.
-  const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
-    const ledger=await readPolicyLedger(evidencePath),{rows}=ledger;
+  const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false},saved)=>{
+    const ledger=await readPolicyLedger(evidencePath,saved),{rows}=ledger;
     if(writesTo!==undefined)return vetDecisionHistory(ledger,writesTo,asked,request=>requestShapeValid(request,{seller,address,sourceBinding}),()=>syncContextLedger(evidencePath),id=>open.has(id));
     return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer&&!expiredManual.has(row)))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
@@ -1724,10 +1736,10 @@ function confirmedEditsMatch(edits,r,metadata,[storageFee,gas],wireOs,integer,tx
 
 // The ledger, parsed. This process's wallet appends its wallet-asked line outside the lock, so a read may end inside that line;
 // a text without its last newline is read again in one synchronous run, which no append of this process can meet.
-async function readPolicyLedger(evidencePath){
+async function readPolicyLedger(evidencePath,saved){
   let text='';
   try{text=await readFile(evidencePath,'utf8');if(text&&!text.endsWith('\n'))text=readFileSync(evidencePath,'utf8');}catch(error){if(error.code!=='ENOENT')throw error;}
-  return parsePolicyLedger(text);
+  return parsePolicyLedger(text,saved);
 }
 
 /** Run work() holding the approval ledger's writer lock: after this process's earlier ledger writers, then under the

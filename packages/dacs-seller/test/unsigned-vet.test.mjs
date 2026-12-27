@@ -1,10 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { canonicalize } from '@kynesyslabs/dacs';
 import { isProvenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
+import { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 import { unsignedProofOf } from '../src/devnet-demo/retained-resume.mjs';
 import { endedVetWrite, onlyVetIntent, vetDecisionHistory } from '../src/devnet-demo/unsigned-vet.mjs';
+import { address, seller, sourceBinding, pin, requestFor } from './helpers/d5-policy-fixtures.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
 const jobId = '01J8N4YV7YVYQ4DB7M8TWWWWWW', logicalAddress = `dacs2:composite:${jobId}:seller`;
@@ -46,6 +51,52 @@ function policyHistory(...reasons) {
   })).join('\n') + '\n';
   return vetDecisionHistory(parsePolicyLedger(text), logicalAddress, true, () => true, () => {});
 }
+
+async function composedHistory(t, secondTime) {
+  const directory = await mkdtemp(join(tmpdir(), 'vet-history-'));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const request = requestFor({ artifactKind }), c = request.content, requestBytes = JSON.stringify(request);
+  const save = async (name, recordedAt) => {
+    const path = join(directory, name);
+    await writeFile(path, JSON.stringify({
+      format: 'dacs-node2-operator-approval-evidence/v1', approvalMode: 'policy', decision: 'rejected',
+      policyReason: 'write-fee-cap', requestBytes, approvalHash: hash(requestBytes), recordedAt,
+    }) + '\n');
+    return path;
+  };
+  const evidencePath = await save('policy', 1), maxTotalOs = '10000000000';
+  const policy = createExactOperatorApproval({ evidencePath, maxTotalOs, sellerApproval: { mode: 'policy' },
+    policy: { address, seller, sourceBinding, listingPin: () => pin, resolvePurchase: () => null } });
+  const manual = createExactOperatorApproval({ evidencePath: secondTime === undefined ? evidencePath : await save('manual', secondTime),
+    maxTotalOs, sellerApproval: { mode: 'manual' } });
+  t.after(() => Promise.all([policy.stop(), manual.stop()]));
+  const approval = composeSellerApproval({ mode: 'policy', policy, manual });
+  const decisions = await approval.approvedCreateRequests({ seller, address, sourceBinding, writesTo: c.logicalAddress, asked: true });
+  const op = JSON.parse(c.exactCreate);
+  const saved = { logicalAddress: c.logicalAddress, artifactKind, writer: seller, receiptContentHash: c.contentHash, artifact: op.data };
+  const retained = { ...denial, input: saved, inputHash: hash(canonicalize(saved)), transaction: { hash: '', signature: null,
+    content: { network: c.network, chainIdentity: c.chainIdentity, from: address, nonce: c.nonce, timestamp: c.timestamp, data: ['storageProgram', op] } } };
+  return { entries: decisions.length, ended: endedVetWrite(decisions, retained, key, address, canonicalize) };
+}
+
+test('policy and manual readers share one first Vet refusal', async t => {
+  assert.deepEqual(await composedHistory(t), { entries: 1, ended: true });
+});
+
+test('first Vet refusals recorded at different times stay separate', async t => {
+  assert.deepEqual(await composedHistory(t, 2), { entries: 2, ended: false });
+});
+
+test('only exact final policy reasons end a first Vet denial', () => {
+  const final = ['operator-fee-budget', 'request-shape', 'debit', 'write-fee-cap', 'artifact', 'artifact-structure',
+    'logical-address', 'purchase-closed', 'payment-already-observed', 'evaluated-party', 'job-write-limit', 'request-changed'];
+  const held = ['other-reason', ' write-fee-cap ', '', '   ', undefined, 'create-bytes', 'purchase', 'seller-record-missing',
+    'cancellation-unknown', 'hourly-write-limit', 'hourly-dem-limit', 'sign-authorization-open'];
+  for (const reason of [...final, ...held]) {
+    const history = policyHistory(reason);
+    assert.equal(proves(history, denial), final.includes(reason), JSON.stringify(reason));
+  }
+});
 
 test('a first Vet fee cap closes a denial while an hourly limit waits', () => {
   const capped = policyHistory('write-fee-cap');

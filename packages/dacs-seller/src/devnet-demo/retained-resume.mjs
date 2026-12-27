@@ -352,8 +352,8 @@ export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, 
       && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
     const vet = artifactKind === 'CompositeVerificationRecord';
     const denied = vet && retained?.stage === 'denied';
-    // Both stages require a decision, even if the ledger contains no approval at all.
-    const needsVetEnd = denied || (vet && retained?.stage === 'unsigned');
+    // A nonce change can follow approval even when the saved stage is unsigned.
+    const needsVetEnd = denied || (vet && retained?.stage === 'unsigned' && retained.error === 'nonce-lane-changed');
     if (!firstIntentAtMost || (!denied && !await anchor.signedNothing(logicalAddress, retained))) return null;
     const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: needsVetEnd || retained?.stage === 'intent' }) ?? null;
     const state = await anchor.snapshot();
