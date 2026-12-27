@@ -2,9 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { sessionRequestKey } from '../src/dacs/seller-session-records.mjs';
 
 const { driveCompletedPublicPurchase: drive } = await import('../src/index.mjs');
+const { state: STATE, commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
 
 const SELLER_LEASE_MS = 300000, CAPABILITY_MS = 600000, APPROVAL_MS = 1800000;
 const COMMITMENT = 'FinalityCommitmentRecord';
@@ -53,8 +55,9 @@ const UNREAD = told('could not be read: the answer is missing or unclear, which 
 async function undecidedCommitment(w) {
   const sent = w.events.sent.length;
   await refusedRun(w, 'commitment_unverified', UNREAD);
-  assert.equal(w.events.sent.length, sent + 1);
   const { id } = w.events.sent.at(-1), { protocol } = w.operation().state;
+  assert.deepEqual(w.events.sent.slice(sent).map((request) => protocol.delegatedCommandHandoffs[request.id]?.route),
+    [STATE, STATE, COMMITMENTS], 'a recheck reads the Agreement state twice and asks for the commitment once');
   const entry = protocol.delegatedCommandHandoffs[id];
   assert.equal(protocol.sellerRequests[sessionRequestKey(id)].undecided, true);
   assert.deepEqual([entry.stage, entry.answer, entry.refusal], ['pending', undefined, undefined]);
