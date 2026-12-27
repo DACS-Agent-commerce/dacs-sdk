@@ -1500,13 +1500,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return requestId;
     });
   }
-  // Reuse every saved answer, including refusals, except the progress of a running payment. Only a timed out state read gets one more
-  // attempt here, with the same bytes.
-  // A running payment uses the exact saved command. Save its verified handoff before the request snapshot.
-  // A withheld payment suspends the purchase, including when answered from the saved entry.
+  // Check approval before reusing Agreement state. Only a timed out state read gets one more attempt with the same bytes.
+  // A running payment reuses its command and saves the verified handoff first. A withheld answer suspends even on replay.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
+    if (entry.answer && entry.route === DACS_SELLER_HTTP_PATHS.state && !entry.resumeOf)
+      failures.unsent(() => requestRecords.assertNotStopped(DACS_SELLER_SESSION_PATHS.commands, entry.route));
     if (entry.answer && !paymentLookup(p, requestId)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
