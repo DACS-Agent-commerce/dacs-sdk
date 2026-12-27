@@ -231,7 +231,7 @@ async function resumeGroup(context) {
     return explicit.admitterFor({ header, request: signed.payload, delegation: null })();
   };
   const withheldCommitment = async () => {
-    const r = await hosts.resumeHostWorld(context), jobId = hosts.resumeJob(1);
+    const r = await hosts.ownKeyWorld(context), jobId = hosts.resumeJob(1);
     const retained = await hosts.assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
     current = { signs: () => r.world.trace.events().filter((event) => event === 'sign').length, sends: () => r.broadcasts(jobId).length };
     return { r, jobId, retained, action: await mintAction(r, jobId) };

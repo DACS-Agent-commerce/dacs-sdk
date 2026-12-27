@@ -3,6 +3,7 @@
 // needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. No network, chain or funds.
 import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook
 import { createHash } from 'node:crypto';
+import { walletPaymentContent } from './signed-transfer.mjs';
 import { networkInfo } from './network-info.mjs';
 import { IDENTITY, NOW } from './passive-native-world.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
@@ -69,13 +70,10 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
 /** The purchase's prepared payment signed by its wallet: the transaction, the transfer a lease names, and the RPC headers of a few requests. `change` replaces members of the signed content. */
 export async function signPayment(w, purchase, { clock = NOW, change = {} } = {}) {
   const { from: address, target, amountOs, expectedNonce, payload } = w.coordinates.get(purchase.operationId);
-  const edit = (type, operation, account, amount) => ({ type, operation, isRollback: false, account, txhash: '', amount });
-  const content = { ...structuredClone(payload.content), from_ed25519_address: address,
-    transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null },
-    gcr_edits: [edit('balance', 'remove', address, amountOs), edit('balance', 'add', target, amountOs), edit('nonce', 'add', address, 1)], ...change };
+  const content = { ...walletPaymentContent(payload.content), ...change };
   const hash = sha(JSON.stringify(content)), signed = (message) => w.wallet.signHex(message).slice(2), identity = `ed25519:${address}`;
   const headers = Array.from({ length: HEADER_SETS }, () => { const timestamp = String(clock + stamps++); return { identity, timestamp, signature: signed(sha(`${identity}:${timestamp}`)) }; });
-  return { address, hash, headers, tx: { content, signature: { type: 'ed25519', data: signed(hash) }, hash, status: '', blockNumber: null },
+  return { address, hash, headers, tx: { content, signature: { type: 'ed25519', data: w.wallet.signHex(hash) }, hash, status: '', blockNumber: null },
     transfer: { nonce: expectedNonce, to: target, amountOs, payloadDigest: await nativePayloadDigest(payload.content) } };
 }
 

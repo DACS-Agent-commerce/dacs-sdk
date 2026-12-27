@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { causeOf } from './helpers/refusal-body.mjs';
+import { withOwnKeyObject } from './helpers/agent-signing.mjs';
 import { spawnSync } from 'node:child_process';
 import DatabaseSync from 'better-sqlite3';
 import { NO_EFFECT_ERRORS, SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
@@ -681,7 +682,7 @@ test('every no-effect code and a plain Error on commitments and payments keep th
 
 for (const [cause, pending] of [['approval_ask_expired', false], ['operation_closed', false], ['approval_required', true], ['resume_in_progress', true]]) {
   test(`a payment's resume refused with ${cause} ${pending ? 'stays open until its lease ends' : 'ends its attempt, and the next request recovers at once'}`, async t => {
-    const w = await continuingWorld(t);
+    const w = await continuingWorld(t, { keyed: withOwnKeyObject });
     w.agent.retains = true;
     w.agent.submitPayment = async () => { throw refuseResume(Object.assign(new Error('TEST'), { code: cause })); };
     const answered = await w.request(PATHS.payments);

@@ -98,13 +98,19 @@ export async function finishAgreement(world, purchase) {
   for (let i = 0; i < RECHECKS && savedOperation(world, purchase.operationId).status === 'agreement_pending'; i++) await world.service.protocolRecheck(requestOf(purchase));
 }
 
-/** Pays `purchase` once, rechecks it until its Deliverable is verified, and compares the writes on the chain with one Agreement and one payment. With `approved` its approval is signed already. */
-export async function payAndFinish(world, purchase, node, { approved = false } = {}) {
+/**
+ * Pays `purchase` once, rechecks it until its Deliverable is verified, and compares the writes on the chain with one Agreement and one
+ * payment. With `approved` its approval is signed already. `beforeCheck(protocol)` runs before each recheck with the saved protocol state.
+ */
+export async function payAndFinish(world, purchase, node, { approved = false, beforeCheck = () => {} } = {}) {
   const { status, state } = savedOperation(world, purchase.operationId);
   assert.equal(status, approved ? 'approved' : 'awaiting_approval', JSON.stringify(state.protocol.attempts.slice(-3)));
   const { sent } = await payCompletedPurchase(world, purchase, { approved });
   let { operation } = await world.service.reportWalletResult({ ...requestOf(purchase), txHash: sent.data.hash });
-  for (let i = 0; i < RECHECKS && operation.state.protocol.stage !== 'delivery-ready'; i++) ({ operation } = await world.service.protocolRecheck(requestOf(purchase)));
+  for (let i = 0; i < RECHECKS && operation.state.protocol.stage !== 'delivery-ready'; i++) {
+    beforeCheck(savedOperation(world, purchase.operationId).state.protocol);
+    ({ operation } = await world.service.protocolRecheck(requestOf(purchase)));
+  }
   assert.deepEqual([operation.status, operation.state.protocol.stage], ['settled_verified', 'delivery-ready']);
   assert.deepEqual(writesOf(node), { agreements: 1, payments: 1 });
 }

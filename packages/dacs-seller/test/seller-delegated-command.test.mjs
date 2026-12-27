@@ -17,6 +17,7 @@ import { LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-sessi
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { seller as sellerKey, testWallet } from './helpers/protocol-fixture.mjs';
+import { assertUndecided } from './helpers/undecided-answer.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const COMMANDS_PATH = '/dacs/v1/sessions/commands';
@@ -344,7 +345,7 @@ test('a prepared row whose stored expiry has passed is refused peer_expired and 
   assert.deepEqual(commandRows(w), [prepared]);
 });
 
-test('a Base refusal of a stored request is answered signed and leaves the row pending, with no second signature', async (t) => {
+test('a Base refusal of a stored request is an undecided answer, which is not signed, and leaves the row pending, with no second signature', async (t) => {
   const w = await commandWorld(t);
   const s = await mint(w);
   const { request } = await holdThroughOrdinaryHost(w, s);
@@ -356,9 +357,10 @@ test('a Base refusal of a stored request is answered signed and leaves the row p
   const [pending] = commandRows(w);
   assert.equal(pending.state, 'pending');
   w.clock.time = pending.expiresAt + 1;
+  const before = w.order(s.jobId);
   for (const attempt of [1, 2]) {
     const answer = await send(w, body);
-    assert.deepEqual([answer.status, typeof answer.peer, typeof answer.derived], [408, 'string', 'string'], `attempt ${attempt}: ${answer.text}`);
+    await assertUndecided(w, { body, answer, base: [408, 'peer_expired'], before }, `attempt ${attempt}`);
     assert.deepEqual(commandRows(w), [pending], `attempt ${attempt}: the row stays pending`);
     assert.equal(w.spy.signer.length, 1, `attempt ${attempt}: the request is not signed again`);
   }

@@ -3,8 +3,9 @@
 // reports a payment as verified, and a verified row covers the reported payment only.
 import { OFFLINE_AGREEMENT_MODE, canonicalize } from '@kynesyslabs/dacs-client';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { refusedWithoutResult, routeEntries } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
-import { paymentPossibleUntil, sellerSessionEnd } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
+import { REASK_GAP_MS, refusedWithoutResult, routeEntries, stillUndecided } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
+import { paymentPossibleUntil, sellerSessionEnd, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
+import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
 import { HOST_STOP_SUSPENSION_CAUSES, hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
@@ -294,19 +295,52 @@ function planResumeEntry(operation) {
   return bad('unexpected_purchase_state', 'the saved purchase state cannot be resumed', true);
 }
 
+// Only the client marks an unsigned operation_uncertain answer. A status of 503 alone says nothing about the command.
+function undecidedContext(operation, operationId) {
+  const p = operation?.state?.protocol, id = p?.contextAcceptance?.requestId;
+  const entry = p?.delegatedCommandHandoffs?.[id], request = p?.sellerRequests?.[sessionRequestKey(id)];
+  if (operation?.id !== operationId || operation.status !== 'agreement_pending' || p?.stage !== 'identity'
+    || !id || p.contextAcceptance.resolved || p.sellerSuspension
+    || entry?.route !== DACS_SELLER_HTTP_PATHS.context || entry.stage !== 'pending' || entry.answer || entry.refusal
+    || request?.undecided !== true || request.answer || !request.attemptId || !Number.isSafeInteger(request.sentAt)
+    || !entry.bodyB64 || entry.bodyB64 !== request.bodyB64) return null;
+  const end = Math.min(sellerSessionEnd(p), Date.parse(operation.terms.approvalExpiresAt), Date.parse(operation.expiresAt),
+    p.sessionDelegation.payload.expiresAt - SELLER_DELEGATION_SAFETY_MARGIN_MS);
+  const { bodyB64, attemptId, sentAt } = request;
+  return Number.isSafeInteger(end) ? { id, bodyB64, attemptId, sentAt, end } : null;
+}
+
+const sameCommand = (a, b) => a.id === b.id && a.bodyB64 === b.bodyB64;
+
+async function waitForContext(clock, latch, until) {
+  while (!latch.stopped()) {
+    const ms = until - Date.now();
+    if (ms <= 0) return;
+    let timer, unsubscribe;
+    try {
+      await new Promise((resolve) => {
+        timer = clock.setTimer(resolve, ms);
+        unsubscribe = latch.subscribe(resolve);
+      });
+    } finally {
+      clock.clearTimer(timer);
+      unsubscribe?.();
+    }
+  }
+}
+
 /**
  * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
- * `prepare` through the closed `PURCHASE_STEPS` table: the delegated seller session's begin request and accept, Agreement
- * identity, delegation, the session's identity accept and context accept, plan and submit (the wallet signs the begin,
- * delegation and identity messages once each, and the plan reuses the identity signature); the approval
- * challenge and its exact-content wallet transfer; one `reportWalletResult`; a bounded active `verifyDeal` poll every
- * two seconds; then one passive readback through `passiveReadback.service`. The token comes only from
- * `buyer.soleRetainedPurchase()` after `prepare`; the 14-minute window starts at the monotonic reading before `prepare`
- * and is shared with the poll and the readback. A step runs at most once (`step_repeated`); every thrown step stops the
- * run except transient unknown errors during the commitment wait, which retry within its attempt and time limits. The record
- * is filled with closed step names and codes only. Resolves the same record; `record.success` is
- * true only for an authenticated Deliverable followed by a verified passive payment observation. Throws TypeError for a
- * missing buyer, service, wallet, selection field or clock.
+ * `prepare` through the closed `PURCHASE_STEPS` table. On the full path the wallet signs the begin, delegation
+ * and identity messages once each, and the plan reuses the identity signature. The approval challenge and its
+ * exact-content wallet transfer lead to one `reportWalletResult`, a bounded active `verifyDeal` poll if needed and
+ * one passive readback. The token comes only from `buyer.soleRetainedPurchase()` after `prepare`. The 14-minute window
+ * starts at the monotonic reading before `prepare` and is shared with the poll and the readback. A saved context can
+ * shorten it to the time left from the original preparation. Repeated steps outside polling and success stop the run
+ * (`step_repeated`). Context acceptance may ask again for the same undecided command within the session and approval
+ * limits. Commitment rechecks retry transient unknown outcomes within the attempt and time limits. Resolves the same
+ * record. `record.success` is true only for an authenticated Deliverable followed by a verified passive payment
+ * observation. Rejects with TypeError for a missing buyer, buyer service, wallet, required selection field or clock.
  */
 export function runPurchase(options) {
   return drivePurchase({ ...options, resumed: null });
@@ -343,7 +377,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   if (record === null || typeof record !== 'object' || typeof record.step !== 'function') throw new TypeError('runPurchase needs the run record');
 
   const startAt = clock.now();
-  const tokenWindowEnd = resumed ? resumed.tokenWindowEnd : startAt + TOKEN_WINDOW_MS;
+  let tokenWindowEnd = resumed ? resumed.tokenWindowEnd : startAt + TOKEN_WINDOW_MS;
   let operation = null, completed, token = null, operationId = null;
   let delegationMessage = null, identityMessage = null, agreementRequest = null, handoff = null;
   let beginMessage = null, presentationSignature = null;
@@ -454,12 +488,12 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     return record;
   }
 
-  const tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), remainingWindowMs);
+  let tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), remainingWindowMs);
   try {
     let forcePoll = false;
     let resumeAction = null;
+    let prepared;
     if (!resumed) {
-      let prepared;
       try {
         prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
           seller: selection.seller, idempotencyKey: selection.idempotencyKey, walletAddress: selection.walletAddress, protocol: selection.protocol });
@@ -555,6 +589,19 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       } catch (error) { refuseStep(currentStep, error); return await finish(); }
     }
 
+    // Only an idempotent prepare needs to restore the presentation and bound the window here.
+    const protocol = operation.state?.protocol;
+    if (!resumed && prepared.created === false && operation.status === 'agreement_pending' && protocol?.stage === 'identity' && protocol.contextAcceptance) {
+      currentStep = 'agreement-context-accept';
+      presentationSignature = protocol.buyerBundle?.presentation?.signatures?.[0]?.signature;
+      completed = 'agreementIdentityAccept';
+      const left = Date.parse(operation.terms?.preparedAt) + TOKEN_WINDOW_MS - Date.now();
+      if (!presentationSignature || !Number.isSafeInteger(left)) throw refusalError('retained_purchase_mismatch', 'the retained context cannot be continued');
+      tokenWindowEnd = Math.min(tokenWindowEnd, clock.now() + left);
+      clock.clearTimer(tokenTimer);
+      tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), Math.max(0, tokenWindowEnd - clock.now()));
+    }
+
     for (;;) {
       if (latch.stopped()) break;
       if (clock.now() >= tokenWindowEnd) {
@@ -610,7 +657,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
           stepOf('agreement-identity-accept'); completed = 'agreementIdentityAccept';
         } else if (next === 'agreementContextAccept') {
           currentStep = 'agreement-context-accept';
-          const answer = await activeCall(() => buyer.service.agreementContextAccept({ operationId, token }));
+          const answer = await acceptContext();
+          if (latch.stopped()) break;
           operation = answer.operation;
           stepOf('agreement-context-accept'); completed = 'agreementContextAccept';
         } else if (next === 'agreementPlan') {
@@ -694,6 +742,37 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     return await finish();
   } finally {
     clock.clearTimer(tokenTimer);
+  }
+
+  // The client may have sent the same command several times within one call. Count the gap from its last saved send.
+  async function acceptContext() {
+    const read = async () => (await activeCall(() => buyer.service.status(selection.accountId, operationId, token))).operation;
+    const waiting = resumed ? undecidedContext(operation, operationId) : operation.state.protocol.contextAcceptance;
+    let pending = waiting ? stillUndecided() : null;
+    let previous, until = Infinity;
+    while (!latch.stopped()) {
+      if (pending) {
+        const saved = undecidedContext(operation, operationId);
+        if (!saved || (previous && (!sameCommand(previous, saved) || previous.attemptId === saved.attemptId))) throw pending;
+        const end = Math.min(until, saved.end, Date.now() + Math.floor(tokenWindowEnd - clock.now()));
+        if (Date.now() >= end) throw pending;
+        if (end < until) process.stderr.write(`Waiting for the seller's context answer until ${new Date(end).toISOString()}\n`);
+        until = end;
+        await waitForContext(clock, latch, Math.min(until, saved.sentAt + REASK_GAP_MS));
+        if (latch.stopped()) break;
+        if (Date.now() >= until) throw pending;
+        const current = undecidedContext(await read(), operationId);
+        if (!current || !sameCommand(current, saved) || current.attemptId !== saved.attemptId
+          || current.sentAt !== saved.sentAt || Date.now() >= Math.min(until, current.end)) throw pending;
+        previous = saved;
+      }
+      try { return await activeCall(() => buyer.service.agreementContextAccept({ operationId, token })); }
+      catch (error) {
+        if (error?.code !== 'seller_command_answer_invalid' || error.details?.unsignedStatus !== 503 || latch.stopped()) throw error;
+        pending = error;
+        operation = await read();
+      }
+    }
   }
 
   // Bounded wait for the seller's commitment via protocolRecheck (may issue the single Agreement CREATE from saved signatures; requests no new signatures or payment).

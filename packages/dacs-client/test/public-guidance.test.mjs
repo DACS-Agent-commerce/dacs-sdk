@@ -9,7 +9,7 @@ import { copyWithAdmission, installPackedPair } from './helpers/packed-install.m
 
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
-const { purchaseNext, PURCHASE_STATUS_HELP, protocolView } = await import('@kynesyslabs/dacs-client');
+const { isPurchaseInProgress, purchaseNext, PURCHASE_STATUS_HELP, protocolView } = await import('@kynesyslabs/dacs-client');
 const admitted = await import('../src/purchases.mjs');
 const { protocolView: admittedProtocolView } = await import('../src/dacs/protocol-purchases.mjs');
 
@@ -49,6 +49,17 @@ test('PURCHASE_STATUS_HELP stays a frozen map with today\'s keys, each a string'
     for (const status of STATUSES) assert.equal(typeof PURCHASE_STATUS_HELP[status], 'string', `${status} while ${admission}`);
     assert.throws(() => { PURCHASE_STATUS_HELP.approved = 'changed'; }, TypeError);
   }
+});
+
+test('isPurchaseInProgress classes every status the client stores as in progress or ended, and an unknown one as in progress', () => {
+  const inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported', 'payment_uncertain',
+    'publication_handoff', 'publication_uncertain'];
+  const ended = ['agreement_rejected', 'settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'superseded', 'cancelled'];
+  // A status added to the client fails here until it is put in one of the two lists.
+  assert.deepEqual([...inProgress, ...ended].filter((status) => !status.startsWith('publication_')).sort(), Object.keys(PURCHASE_STATUS_HELP).sort());
+  assert.deepEqual([...admitted.PURCHASE_TERMINAL_STATUSES].sort(), [...ended].sort());
+  for (const status of [...inProgress, 'a_later_status']) assert.equal(isPurchaseInProgress(status), true, status);
+  for (const status of [...ended, undefined, null]) assert.equal(isPurchaseInProgress(status), false, String(status));
 });
 
 // Runs under the packed archive; argv[2] is the guidance the installed hold must give.

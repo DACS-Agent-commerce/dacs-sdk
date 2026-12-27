@@ -115,6 +115,17 @@ function holdFactory(t) {
   return { reached: reaching, release: () => release() };
 }
 
+test('the test helper routeAnswer rejects when the connection is cut after the headers and before the body ends', { timeout: 10_000 }, async (t) => {
+  const server = createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf'));
+  }).listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  await assert.rejects(routeAnswer({ url: `http://127.0.0.1:${server.address().port}`, publicOrigin: 'https://seller.example.com' }, '/ready'),
+    { code: 'ECONNRESET' });
+});
+
 test('start refuses with the guard off before the journal or listener opens, through the bin, a direct import of start and a direct import of the capability factory', async (t) => {
   const world = await purchaseWorld(t);
   const before = snapshot(world.dataDirectory);
@@ -603,8 +614,9 @@ test('through the packaged evidence loader, start hands the wallet session a ver
 // after the next start, as admissionRow answers it: by default its admission stays open.
 const WRITE_CUTS = [
   // Approved and authorized, and stopped before the ledger recorded that the wallet is asked: the key signed nothing, so the next
-  // start ends the authorization as never signed.
-  { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0, recovered: ['released:never-signed'] },
+  // start ends the authorization as never signed, and then the job with no effect.
+  { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0, recovered: ['released:never-signed'],
+    admission: ['aborted', null, ['proven-unsigned', 'proven-unsigned']] },
   // The first signature is persisted in the transport journal.
   { haltAt: 'signed', steps: [], broadcasts: 0, signatures: 1 },
   // The dispatch intent is persisted: from here the write may have been sent.

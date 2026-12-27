@@ -15,10 +15,16 @@ const BUYER_REFUSAL = { code: 'buyer_access_closed', message: 'the seller job ha
 const ROW_REFUSAL = { code: 'context_admission_closed' };
 
 test('the reader answers only for the two addresses of a row in cleanup and this seller, and stores and sends nothing', async (t) => {
-  const w = await contextCleanupWorld(t);
-  refuseBroadcast(w);
+  const w = await contextCleanupWorld(t), refused = refuseBroadcast(w);
   const answer = await w.request();
   assert.equal(answer.status, 503, answer.text);
+  const running = ['running', null, 'live'], rev = w.allocationRev(), effects = w.effects();
+  assert.deepEqual(w.ended(), running);
+  const liveReader = vetCleanupReader(w.anchor, w.row);
+  for (const logicalAddress of Object.values(w.row().vetAddresses)) await assert.rejects(liveReader.readRetained({ logicalAddress }), ROW_REFUSAL);
+  await w.sweep();
+  assert.deepEqual(w.ended(), running);
+  await w.restart();
   const row = w.row(), { buyer: buyerVet, seller: sellerVet } = row.vetAddresses, reader = vetCleanupReader(w.anchor, w.row);
   assert.deepEqual(w.ended(), KEPT);
 
@@ -51,6 +57,19 @@ test('the reader answers only for the two addresses of a row in cleanup and this
   // The anchor's own reads still ask for the job's retained buyer.
   await assert.rejects(w.anchor.readRetained({ logicalAddress: sellerVet, artifactKind: VET, fresh: true, proofOfNoIntent: true }), BUYER_REFUSAL);
   assert.equal(await w.anchor.retainedSignedCreate({ logicalAddress: sellerVet, artifactKind: VET }), null);
+
+  assert.equal(w.allocationRev(), rev);
+  assert.deepEqual(w.effects(), effects);
+  refused.include();
+  await w.sweep();
+  assert.deepEqual(w.ended(), ['settled', 'none', 'released']);
+  assert.equal(w.allocationRev(), rev + 1);
+  const settled = w.row();
+  await w.sweep();
+  assert.deepEqual(w.row(), settled);
+  assert.deepEqual(w.ended(), ['settled', 'none', 'released']);
+  assert.equal(w.allocationRev(), rev + 1);
+  assert.deepEqual(w.effects(), effects);
 });
 
 test('the reader\'s unsigned proof asks the row before the address\'s lock and under it, and an approved open intent is proven by the readback alone, which ends nothing', async (t) => {

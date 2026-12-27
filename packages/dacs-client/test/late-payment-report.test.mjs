@@ -4,6 +4,7 @@ import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
+import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, PAYMENTS, payloadOf, placeOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
   traceOf } = await import('./helpers/paid-access-world.mjs');
@@ -11,11 +12,19 @@ const { assertReceiptHeld, entriesOn, paymentHeaders } = await import('./helpers
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { REASK_GAP_MS, refusedWithoutResult } = await import('../src/dacs/delegated-commands.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
+const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 
 const OTHER = `0x${'ee'.repeat(32)}`;
 const withPayment = (report, change) => altered(report, ({ body: { payload } }) => Object.assign(payload, change));
 // One more transfer like the one purchase `p` handed to its wallet, with `change`; its hash.
 const transferLike = (b, p, change = {}) => { const { from, target, amountOs } = b.coordinates(p.id); return b.native.node.pay({ from, to: target, amountOs, ...change }); };
+// The same transfer made, signed and broadcast by another wallet, `payer`; its hash.
+function transferFrom(b, p, payer) {
+  const { target, amountOs } = b.coordinates(p.id), content = nativePaymentContent({ from: payer.address, to: target, amount: amountOs, nonce: 1, timestamp: b.now() });
+  const transfer = signedTransaction(content, (text) => `0x${payer.signBytes(Buffer.from(text)).toString('hex')}`);
+  assert.equal(b.native.node.receive(JSON.stringify(transfer)), true, 'the node took the transfer');
+  return transfer.hash;
+}
 // Asserts that each case, `[label, report, during]`, gets the one refusal and leaves everything as it was.
 async function assertRefused(b, p, cases) {
   for (const [label, report, during = (act) => act()] of cases) {
@@ -30,7 +39,10 @@ test('every late report the seller does not take gets the same refusal and leave
   const { b, p, txHash, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { stampedAt } } }), own = savedReport(b), { script } = b.native.node;
   minute(31);
   const reads = (answer) => async (act) => { script.transferRead = answer; try { return await act(); } finally { script.transferRead = null; } };
-  const { amountOs } = b.coordinates(p.id), foreign = transferLike(b, p, { from: OTHER }), larger = transferLike(b, p, { amountOs: String(BigInt(amountOs) + 1n) }), elsewhere = transferLike(b, p, { to: OTHER });
+  const { amountOs } = b.coordinates(p.id);
+  // In a block of before the end, so that the payer, the amount or the recipient is what the seller refuses.
+  block.native = protocolOf(b, p).transfer.includedAt;
+  const foreign = transferFrom(b, p, testWallet(41)), larger = transferLike(b, p, { amountOs: String(BigInt(amountOs) + 1n) }), elsewhere = transferLike(b, p, { to: OTHER });
   block.native = Number.NaN;
   const timeless = transferLike(b, p);
   block.native = null;
@@ -96,7 +108,10 @@ test('work saved for a payment included after the end stays for a person, and on
 });
 
 test('a late report with another order\'s payment is refused, and that order keeps its credit and its one delivery', async (t) => {
-  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p: first } = w, firstReport = savedReport(b), second = await w.purchaseAgain();
+  const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p: first } = w, firstReport = savedReport(b);
+  // The next order gets no Agreement to sign before the buyer acknowledged the open one.
+  await assert.rejects(w.purchaseAgain(), (error) => { assert.deepEqual([error.code, error.details.openPaidOrders.map(({ operationId }) => operationId)], ['open_paid_order', [first.id]]); return true; });
+  const second = await w.purchaseAgain({ earlier: first });
   await loseReport(w, second, { approved: 10, paid: 11 });
   const secondReport = savedReport(b), deliverables = () => [first, second].map((p) => effectsOf(b, p).deliverable);
   w.minute(41);
@@ -118,7 +133,7 @@ const ORDER_LOCKS = 'seller/seller-state.sqlite:seller_locks', PAYER_FIRST = 'th
 async function sharedPayment(t, names, options = {}) {
   const w = await committedPurchase(t, options), { b, p } = w, second = await w.purchaseAgain();
   const txHash = await loseReport(w, p, { approved: 8, paid: 9 }), report = savedReport(b);
-  await loseReport(w, second, { approved: 10, paid: 11 });
+  await loseReport(w, second, { approved: 10, paid: 11, earlier: p });
   const orders = [{ p, report }, { p: second, report: withPayment(savedReport(b), { txHash }) }];
   w.minute(41);
   return { ...w, orders: names === PAYER_FIRST ? orders : orders.reverse() };

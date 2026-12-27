@@ -474,12 +474,13 @@ test('a payment that was handed out is read while the permission lasts, and afte
     await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), code('unresolved_payment'), when);
     assert.deepEqual([w.operation(p).status, saved(), w.sends()], ['payment_handoff', before, 0], when);
     // The wallet had signed and sent it after all: the purchase is not cancelled, and its payment counts once it is read.
-    await w.sendRecorded(p, { hash: OWN });
-    w.node.set(p, { hash: OWN, mode: 'pending' });
+    const payment = w.signedTransfer(p);
+    await w.sendRecorded(p, payment);
+    w.node.set(p, { ...payment, mode: 'pending' });
     assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, false, when);
-    w.node.set(p, { hash: OWN, mode: 'executed' });
-    await w.reportPortal(p, OWN).catch(() => { /* the seller of this world answers no payment command */ });
-    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.history(p).filter(({ type }) => type === 'settled_verified').length], ['settled_verified', OWN, 1], when);
+    w.node.set(p, payment);
+    await w.reportPortal(p, payment.hash).catch(() => { /* the seller of this world answers no payment command */ });
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.history(p).filter(({ type }) => type === 'settled_verified').length], ['settled_verified', payment.hash, 1], when);
   }
 });
 test('no refusal of the recheck says that a payment which was handed out was not sent', async (t) => {
@@ -502,17 +503,18 @@ test('a recheck takes no payment from the journal of the wallet that a cancelled
     const w = await retainedLaneWorld(t, standIns), earlier = await w.handOff('TEST-earlier', { createNonce: 1 });
     w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled'); // with no record of it at the source
     if (!shared) w.chainNonce += 1;
-    const p = await w.handOff('TEST-later', { createNonce: shared ? 1 : w.chainNonce }), saved = (one) => w.coordinates.get(one.operationId);
+    const p = await w.handOff('TEST-later', { createNonce: shared ? 1 : w.chainNonce }, earlier), saved = (one) => w.coordinates.get(one.operationId);
     assert.equal(saved(p).expectedNonce === saved(earlier).expectedNonce, shared, why);
     if (lost) w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(earlier.operationId);
-    await w.sendRecorded(p, { hash: OWN });
-    w.node.set(p, { hash: OWN, mode: 'executed' });
+    const payment = w.signedTransfer(p);
+    await w.sendRecorded(p, payment);
+    w.node.set(p, payment);
     if (shared) {
       await assert.rejects(w.recheck(p), code('payment_recovery_uncertain'), why);
       assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, false, why);
       await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), code('unresolved_payment'), why);
     } else await w.recheck(p).catch(() => { /* the seller of this world answers no payment command */ });
-    assert.deepEqual([w.operation(p).status, saved(p).reportedTxHash, w.operation(earlier).status, saved(earlier)?.reportedTxHash ?? null], [...(shared ? ['payment_uncertain', null] : ['settled_verified', OWN]), 'cancelled', null], why);
+    assert.deepEqual([w.operation(p).status, saved(p).reportedTxHash, w.operation(earlier).status, saved(earlier)?.reportedTxHash ?? null], [...(shared ? ['payment_uncertain', null] : ['settled_verified', payment.hash]), 'cancelled', null], why);
   }
 });
 test('a payment needs seven minutes before every end its purchase has, and an end that cannot be read starts none', () => {

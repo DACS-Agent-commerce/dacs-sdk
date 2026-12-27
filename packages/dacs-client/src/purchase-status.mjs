@@ -13,6 +13,6 @@ export const PURCHASE_STATUS_HELP = {
   payment_mismatch: 'A transaction was found but it does not match the approved terms. Nothing was accepted as settlement.',
   expired: 'The approval window expired before approval. Prepare a new purchase.',
   terms_changed: 'The listing changed or failed re-verification after approval; nothing was sent. Prepare a new purchase.',
-  superseded: 'This wallet nonce slot was consumed by a transaction that settled another of your operations, so this purchase can never be paid. Nothing was charged for it.',
+  superseded: 'The transaction at this wallet number settled another operation. See supersededBy in the payment observation. This purchase cannot be paid and was not charged.',
   cancelled: 'Cancelled while the buyer wallet nonce proved the payment slot was not consumed, or (a payment handed to a wallet, with the nonce-slot gate on) once another transaction took the slot. A later confirmed read of the old transfer can still settle it.',
 };

@@ -220,24 +220,25 @@ function checkReportedUrls(listening, publicOrigin) {
   return { listener, origin };
 }
 
-// One readiness attempt under the controller's 2 s abort; a rejection or any answer but 200 is not readiness.
-async function readyAttempt(state, fetchImpl, readyUrl, host) {
+// One readiness attempt, aborted after `timeoutMs`; a rejection or any answer but 200 is not readiness.
+async function readyAttempt(state, fetchImpl, readyUrl, host, timeoutMs) {
   const controller = new AbortController();
-  const timer = state.clock.setTimer(() => controller.abort(refusal('seller_not_ready', 'the readiness attempt exceeded 2 s')), READY_ATTEMPT_TIMEOUT_MS);
+  const timer = state.clock.setTimer(() => controller.abort(refusal('seller_not_ready', 'the readiness attempt exceeded its time bound')), timeoutMs);
   try { return await fetchImpl(readyUrl, { method: 'GET', headers: { host }, redirect: 'error', signal: controller.signal }); }
   catch { return null; }
   finally { state.clock.clearTimer(timer); }
 }
 
-// Polls readiness until 200 or the start's 60 s deadline; an early exit stops it at once.
+// Polls readiness until 200 or the start's 60 s deadline, which also ends a running attempt or retry wait; an early exit stops it at once.
 async function waitReady(state, { fetchImpl, listener, origin, deadline }) {
   const readyUrl = new URL('/ready', listener).href, host = origin.host;
   for (;;) {
     if (state.exited) throw refusal('seller_start_failed', 'the seller exited before it answered readiness');
-    const answer = await readyAttempt(state, fetchImpl, readyUrl, host);
+    const attemptMs = deadline - state.clock.now();
+    if (attemptMs <= 0) throw refusal('seller_not_ready', 'the seller did not become ready within 60 s');
+    const answer = await readyAttempt(state, fetchImpl, readyUrl, host, Math.min(READY_ATTEMPT_TIMEOUT_MS, attemptMs));
     if (answer?.status === READY_STATUS) return;
-    if (state.clock.now() >= deadline) throw refusal('seller_not_ready', 'the seller did not become ready within 60 s');
-    await sleep(state.clock, READY_POLL_MS);
+    await sleep(state.clock, Math.max(0, Math.min(READY_POLL_MS, deadline - state.clock.now())));
   }
 }
 

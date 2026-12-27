@@ -193,6 +193,7 @@ export function createDacsWalletSpendDemosReaderV1(input: Readonly<{
   async function observeTransfer(txHash: string) {
     let record: { value: unknown } | undefined;
     const observation = await observePayDemTransferCore(txHash, {
+      getNetworkInfo: () => nodeCall("getNetworkInfo", {}, RECORD_ANSWER_BYTES),
       getTransactionStatus: (hash) => nodeCall("getTransactionStatus", { hash }, RECORD_ANSWER_BYTES),
       getTxByHash: async (hash) => {
         record = { value: await nodeCall("getTxByHash", { hash }, RECORD_ANSWER_BYTES) };

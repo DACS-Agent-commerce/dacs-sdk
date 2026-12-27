@@ -31,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 8, client: 5, unit: 2, "kit-client": 3 };
+export const SHARDS = { seller: 9, client: 5, unit: 2, "kit-client": 3 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -147,6 +147,7 @@ export const WEIGHTS = {
     "context-admission-transaction.test.mjs": 30.7,
     "context-budgets.test.mjs": 1.8,
     "context-cleanup-read.test.mjs": 24.7,
+    "context-first-write.test.mjs": 107.5,
     "context-hold-startup.test.mjs": 1.5,
     "context-provider-checkpoints.test.mjs": 17.9,
     "context-records.test.mjs": 1.4,
@@ -270,6 +271,7 @@ export const WEIGHTS = {
     "passive-listing-history.test.mjs": 0.8,
     "passive-listing-reader.test.mjs": 0.6,
     "payment-ask-turns.test.mjs": 1,
+    "payment-create-final-check.test.mjs": 2,
     "payment-evidence-pass.test.mjs": 0.5,
     "payment-evidence-replacement.test.mjs": 30,
     "payment-evidence-wallet-journal.test.mjs": 9.3,
@@ -319,6 +321,7 @@ export const WEIGHTS = {
     "seller-delegated-command.test.mjs": 60,
     "seller-delegated-context.test.mjs": 53.2,
     "seller-delegated-effects.test.mjs": 30,
+    "seller-delegated-final-refusal.test.mjs": 50,
     "seller-delegated-keys.test.mjs": 1.9,
     "seller-delegated-paid-world.test.mjs": 45.4,
     "seller-delegated-paid.test.mjs": 169,
@@ -332,6 +335,7 @@ export const WEIGHTS = {
     "seller-explicit-resume.test.mjs": 4.7,
     "seller-fee-defaults.test.mjs": 0.5,
     "seller-issuance.test.mjs": 1.1,
+    "seller-key-delegated-refusal.test.mjs": 0.5,
     "seller-key-diagnostics.test.mjs": 1.6,
     "seller-key-revoked-binding.test.mjs": 0.9,
     "seller-key-roles.test.mjs": 0.6,
@@ -409,6 +413,7 @@ export const WEIGHTS = {
     "unpaid-commitment.test.mjs": 355,
     "unpaid-history.test.mjs": 6,
     "unsigned-commitment-save.test.mjs": 3.5,
+    "unsigned-vet.test.mjs": 0.5,
     "vet-anchor-retry.test.mjs": 2.3,
     "vet-challenge-retry.test.mjs": 11.3,
     "vet-checkpoints.test.mjs": 0.9,
@@ -768,6 +773,7 @@ export const WEIGHTS = {
     "test/sweep-contracts.test.mjs": 1,
     "test/tp1-authority.test.mjs": 1,
     "test/tp1-node-recorded-reads.test.mjs": 2,
+    "test/undecided-answer-wait.test.mjs": 63,
     "test/used-number-proof-answers.test.mjs": 1,
     "test/used-transaction-number.test.mjs": 11.4,
     "test/verified-enrollment-reader-subpath.test.mjs": 1,

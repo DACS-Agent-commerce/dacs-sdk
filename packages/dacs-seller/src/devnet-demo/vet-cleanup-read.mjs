@@ -39,6 +39,7 @@ export function vetCleanupReader(anchor, rowOf) {
       || ![row.vetAddresses.buyer, row.vetAddresses.seller].includes(logicalAddress)) {
       throw new OperationError('context_admission_closed', 'no context row in cleanup names this Vet address; nothing was read, signed or sent');
     }
+    return row.failedStart;
   };
   return Object.freeze({
     async unsignedProof({ logicalAddress }) {

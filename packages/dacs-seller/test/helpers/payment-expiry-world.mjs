@@ -7,9 +7,10 @@ import { canonicalize, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/da
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
 import { testRunCreate } from './agent-signing.mjs';
-import { commandRows } from './delegated-command-world.mjs';
+import { commandOf, commandRows } from './delegated-command-world.mjs';
 import { transportPath } from './delegated-custody-fixture.mjs';
 import { paidDelegatedHostWorld } from './delegated-host.mjs';
+import { assertUndecided } from './undecided-answer.mjs';
 
 const { proposals: PROPOSALS, commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
 // Just past a signed request's life, the host's lease of an open wire attempt, and the world's session.
@@ -120,6 +121,17 @@ export const assertInProgress = async (w, answer, label) => {
   assert.deepEqual([answer.status, answer.json.result?.answer], [200, IN_PROGRESS], `${label ?? ''} ${answer.text}`);
   await w.verifyPeer(answer.text, answer.peerHeader);
 };
+// The payment command named `name` with `payload`, as the world sends it.
+export const paymentCommand = (w, name, payload = w.body) => commandOf(w.s, { requestId: `TEST-payment-${name}`, route: PAYMENTS, payload, scope: { agreementHash: w.s.agreementHash } });
+// Pays as `name` with `payload`, another claim than the job's own, which the Base refuses with 409 `code`. That refusal decides nothing about
+// the order, so it is an undecided answer, which is not signed (assertUndecided). `first` is 'completed' for another transaction once the
+// job's payment has its result, whose request the seller admits before it refuses it; otherwise it admits none. Resolves with the
+// milliseconds the answer took.
+export async function assertClaimUndecided(w, name, payload, code, first = false) {
+  const before = w.order(w.s.jobId), asked = performance.now(), answer = await w.pay(name, payload), took = performance.now() - asked;
+  await assertUndecided(w, { body: paymentCommand(w, name, payload), answer, base: [409, code], before, first }, name);
+  return took;
+}
 // The attempts of the job's payment operation in the host's wire journal: null for an open one, else its end's outcome.
 export function attempts(w) {
   const directory = join(w.native.dataDirectory, 'wire-journal'), names = readdirSync(directory), found = [];

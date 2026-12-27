@@ -25,7 +25,7 @@ import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
-import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
+import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRequired, resumeRouteKinds } from './explicit-resume.mjs';
 import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { createRequestPlaces } from './seller-request-places.mjs';
@@ -117,9 +117,10 @@ function routeEvidence(agent, path, jobId, outcome) {
     if (path === PAYMENT_PATH && work === false) work = agent.retainsPaymentWork?.(jobId);
   } catch { work = undefined; }
   const retained = work === true ? 'work' : work === false ? 'none' : 'unknown';
-  // A delegated payment whose Deliverable CREATE the journal proves was withheld before any broadcast was invoked.
+  // Settlement checks the explicit resume answer inside the job lock.
+  const stopped = outcome.status === 503 && outcome.value?.error === 'seller_stopped' && outcome.value.cause === 'explicit_resume_required';
   let withheldNeverInvoked = false;
-  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId) === true; } catch { /* not proved */ }
+  try { withheldNeverInvoked = path === PAYMENT_PATH && agent.paymentWithheldNeverInvoked?.(jobId, stopped) === true; } catch { /* not proved */ }
   return Object.freeze({ retained, workerQuiescent: retained === 'none', signatureIntent: path === PROPOSAL_PATH && retained === 'work', createIntent: commitment && retained === 'work',
     final: outcome.status === 200 && !outcome.retry && !outcome.noEffect, withheldNeverInvoked });
 }
@@ -389,6 +390,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (Buffer.byteLength(proofHeader) > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) throw new SellerTransportError('seller_response_too_large', 503);
       write(res, status, { ...headers, [SESSION_ANSWER_HEADER]: proofHeader }, bodyBytes);
     } catch (error) {
+      // A delegation read can time out directly, or inside the key's check of a staged session answer.
+      const timedOut = SellerTransportError.isAuthorityTimeout(error);
+      if (timedOut) return await refuseUnsigned(res, new SellerTransportError('operation_uncertain', 503, { cause: error }));
       const refusal = error instanceof SellerTransportError ? error : new SellerTransportError('seller_session_unavailable', 503, { cause: error });
       await refuseUnsigned(res, refusal);
     } finally {
@@ -457,7 +461,13 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       concluded = true;
       // A dispatched answer is not pointed here: its command decorates it.
-      const text = auth.encode(JSON.stringify(outcome.value));
+      // A direct commitment reports its retained suspension in the signed refusal format.
+      const { value } = outcome;
+      const commitmentStop = !(res instanceof DispatchedAnswer) && (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH)
+        && outcome.disposition === 'refused' && outcome.status === 503 && value?.error === 'seller_stopped'
+        && ((value.cause === 'explicit_resume_required' && value.message === resumeRequired().message) || (value.cause === 'agreement_deadline_passed'
+          && value.message === 'explicit_resume_refused: agreement_deadline_passed: the commitment is closed to transmission'));
+      const text = auth.encode(JSON.stringify(commitmentStop ? { error: value.error, message: refusalMessage(value.message, value.cause) } : value));
       const expired = outlived(), sent = expired || res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
       const headers = expired ? null : await unlessOutlived(signedHeaders(outcome.status, sent, signerOf(res, request)), () => null);
       if (outcome.status === 200) await creditHeld(request.jobId, res);

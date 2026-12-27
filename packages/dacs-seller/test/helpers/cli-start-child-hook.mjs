@@ -17,6 +17,8 @@
 // time passes between the start's evidence load and the write the ask is for. Each `manualAsk` record carries the clock's `nowMs`.
 // With `haltAt`, the first write to reach that point stops there for good, ignoring the stop, and a `halted` record names it:
 // - 'signature': after the operator's answer, as a signing pass enters its wallet lane, before the key signs;
+// - 'key-asked': as the key is asked, after the ledger's line for it, with no answer and no signature;
+// - 'signature-lost': after the key signed, before the wallet gets the signature;
 // - a client journal record's state or stage ('signed', 'dispatch-started', 'dispatch-unknown', ...): once that record is written;
 // - 'commitment-readback': the artifact anchor's readback of a Finality Commitment, before anything of it is written.
 // With `hold`, one write waits at a named point, and a record names it:
@@ -89,9 +91,20 @@ function failLedgerAppends() {
 }
 
 // Each transaction the seller key signs is recorded when its signature completes. With 'signature', the first transaction to sign
-// after the operator's answer halts before the key signs it.
+// after the operator's answer halts before the key signs it. With 'key-asked' it halts in the SDK crypto's own `sign`, beneath the
+// client gate, which is where the key is asked.
 const { Demos } = await (await import(new URL('./node-demos-loading.mjs', import.meta.resolve('@kynesyslabs/dacs-client/node-wallet')).href)).loadNodeDemos();
 const patched = new WeakSet(), connectWallet = Demos.prototype.connectWallet;
+let signingNonce = null, cryptoPatched = false;
+const haltAtKey = (demos) => {
+  if (cryptoPatched || !demos.crypto) return;
+  cryptoPatched = true;
+  // The session's crypto is a proxy over the SDK's crypto, so its prototype is the SDK's own.
+  const sdkCrypto = Object.getPrototypeOf(demos.crypto), sign = sdkCrypto.sign;
+  sdkCrypto.sign = function signAtKey(...args) {
+    return signingNonce !== null && asked && !halted ? halt({ step: 'key-asked', nonce: signingNonce }) : Reflect.apply(sign, this, args);
+  };
+};
 Demos.prototype.connectWallet = function connectWalletWithSigningHook(...args) {
   const prototype = Object.getPrototypeOf(this);
   if (prototype !== Demos.prototype && !patched.has(prototype)) {
@@ -99,8 +112,11 @@ Demos.prototype.connectWallet = function connectWalletWithSigningHook(...args) {
     const sign = prototype.sign;
     prototype.sign = async function signWithHook(transaction, ...rest) {
       if (haltAt === 'signature' && asked && !halted) return halt({ step: 'signature', nonce: transaction.content.nonce });
+      if (haltAt === 'key-asked') { haltAtKey(this); signingNonce = transaction.content.nonce; }
       const signed = await Reflect.apply(sign, this, [transaction, ...rest]);
+      signingNonce = null;
       record({ event: 'transactionSigned', nonce: transaction.content.nonce });
+      if (haltAt === 'signature-lost' && asked && !halted) return halt({ step: 'signature-lost', nonce: transaction.content.nonce });
       return signed;
     };
   }

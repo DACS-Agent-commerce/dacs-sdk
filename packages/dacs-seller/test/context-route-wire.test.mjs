@@ -928,6 +928,210 @@ test('a startup sweep fences a running row whose Vet writes cannot be ruled out 
   assert.deepEqual([restarted.rowOf().state, restarted.counts.releases.length, allocationState(restarted)], ['compensating', 0, 'live']);
 });
 
+// ---- a first start whose identity record write may have left ---------------------------------------------------------------
+// The seller's write of a party's record left, or may have, and its outcome is not known. The row stays open with its hold and slot, and the
+// same request goes on with the attempt it started: it looks the write up and never makes it again.
+
+/** The next record write of `role` may leave and has no known outcome: neither the recovery nor the effect evidence can tell. */
+function nextWriteUnknown(w, role = 'seller') {
+  Object.assign(w.behaviour, { unknownIntent: true, evidenceKind: 'signed' });
+  w.behaviour.provider = async (_input, { writable }) => {
+    w.behaviour.provider = null;
+    assert.equal(writable(), true);
+    w.counts.vetWrites++;
+    w.counts.writesByRole[role]++;
+    throw Object.assign(new Error('TEST the record write has no known outcome'), { vetWriteUnknown: true });
+  };
+}
+/** A first start whose seller record write may have left. `landed()` lets that write land and `refused()` proves that it never can. */
+async function unknownWriteStart(t, { world = {}, signOptions = {} } = {}) {
+  const w = await contextWireWorld(t, world);
+  w.behaviour.records = new Set();
+  nextWriteUnknown(w);
+  const request = await w.startContext({ signOptions });
+  const send = async (sent = request) => { const answer = await w.post(sent); await w.settleJob(); return [answer.status, answer.body?.error ?? null]; };
+  assert.deepEqual(await send(), [503, 'operation_uncertain']);
+  const landed = (role = 'seller') => { w.behaviour.records.add(role); Object.assign(w.behaviour, { unknownIntent: false, evidenceKind: 'executed' }); };
+  const refused = () => { Object.assign(w.behaviour, { refusedIntent: true, evidenceKind: 'retired' }); };
+  /** The writes of the seller's and of the buyer's record, the holds taken and the starts counted. */
+  const made = () => [w.counts.writesByRole.seller, w.counts.writesByRole.buyer, w.counts.holds.length, w.internals.admissionCounts().starts];
+  assert.deepEqual([heldState(w), made()], [['running', 1, 'live'], [1, 0, 1, 1]], 'the start keeps its row, hold and slot');
+  return { w, request, send, landed, refused, made };
+}
+const UNKNOWN = [503, 'operation_uncertain'];
+
+for (const [kind, signOptions] of [['direct', DIRECT], ['delegated', {}]]) {
+  test(`a ${kind} start whose record write may have left stays open: the same request goes on once the write has landed, each record is written once and the row ends as a plain start's`, async (t) => {
+    const { w, send, landed, made } = await unknownWriteStart(t, { signOptions });
+    assert.deepEqual([await send(), await send()], [UNKNOWN, UNKNOWN], 'nothing is known yet');
+    assert.deepEqual([heldState(w), made(), w.counts.resolves], [['running', 1, 'live'], [1, 0, 1, 1], 1], 'a repeat only looks the write up');
+    landed();
+    assert.deepEqual(await send(), [200, null]);
+    const plain = await contextWireWorld(t);
+    assert.equal((await plain.post(await plain.startContext({ signOptions }))).status, 200);
+    await plain.settleJob();
+    const end = (world) => { const { used, allotted, free } = world.capacity.capacityReport(); return [heldState(world), world.rowOf().contextOutcome, world.operationOf(WIRE_JOB).attempt, { used, allotted, free }]; };
+    assert.deepEqual([end(w), made()], [end(plain), [1, 1, 1, 1]]);
+    assert.deepEqual([await send(), made()], [[200, null], [1, 1, 1, 1]], 'a later repeat answers the stored outcome');
+  });
+}
+
+test('a repeat whose own write of the second record may have left stays open too, and goes on once that write has landed', async (t) => {
+  const { w, send, landed, made } = await unknownWriteStart(t);
+  landed();
+  nextWriteUnknown(w, 'buyer');
+  // The recovery sees the landed first record and the second one missing, and its write of that one has no known outcome.
+  w.behaviour.unknownIntent = false;
+  assert.deepEqual([await send(), heldState(w), made()], [UNKNOWN, ['running', 1, 'live'], [1, 1, 1, 1]]);
+  w.behaviour.unknownIntent = true;
+  assert.deepEqual([await send(), made()], [UNKNOWN, [1, 1, 1, 1]]);
+  landed('buyer');
+  assert.deepEqual([await send(), w.rowOf().contextOutcome, made()], [[200, null], 'success', [1, 1, 1, 1]]);
+});
+
+test('an open start whose answer was published before its attempt failed answers that outcome to the next repeat and does not run the provider again', async (t) => {
+  const { w, send, landed, made } = await unknownWriteStart(t);
+  landed();
+  w.behaviour.cutAfterPublish = true;
+  assert.deepEqual([await send(), heldState(w), w.operationOf(WIRE_JOB).state], [UNKNOWN, ['running', 1, 'live'], 'completed']);
+  w.behaviour.cutAfterPublish = false;
+  const resolves = w.counts.resolves;
+  assert.deepEqual([await send(), w.rowOf().state, w.rowOf().contextOutcome], [[200, null], 'settled', 'success']);
+  assert.deepEqual([made(), w.counts.resolves], [[1, 1, 1, 1], resolves]);
+});
+
+test('the proof that the write of an open start can never land ends it as a failed start: nothing more is written, its hold and slot are released and another job takes the slot', async (t) => {
+  const { w, send, refused, made } = await unknownWriteStart(t, { world: { storeOptions: { maxRecords: 100, capacityUnits: ONE_JOB_UNITS } } });
+  assert.equal(w.capacity.capacityReport().ready, false, 'the open start holds the only slot');
+  refused();
+  assert.deepEqual([await send(), heldState(w), made()], [UNKNOWN, ['aborted', 0, 'released'], [1, 0, 1, 1]]);
+  assert.deepEqual([await send(), made()], [[409, 'context_admission_closed'], [1, 0, 1, 1]]);
+  Object.assign(w.behaviour, { refusedIntent: false, unknownIntent: false, records: null });
+  assert.equal((await w.post(await w.startContext({ jobId: WIRE_JOB2 }))).status, 200);
+});
+
+test('a failed read, an absent answer and a passed lease prove nothing about the write of an open start: the row keeps its hold and slot, and a new signature of the same body goes on after the lease', async (t) => {
+  for (const [name, change] of [['a failed read', { source: async () => { throw new Error('TEST the read failed'); } }], ['an absent answer', { source: async () => null }]]) {
+    const { w, send, landed, made } = await unknownWriteStart(t);
+    Object.assign(w.behaviour, change);
+    assert.deepEqual([await send(), heldState(w), made()], [UNKNOWN, ['running', 1, 'live'], [1, 0, 1, 1]], name);
+    w.behaviour.source = null;
+    landed();
+    assert.deepEqual([await send(), made()], [[200, null], [1, 1, 1, 1]], name);
+  }
+  const lapsed = async () => {
+    const start = await unknownWriteStart(t, { signOptions: DIRECT });
+    const answer = await retryAfterLease(start.w, start.request);
+    await start.w.settleJob();
+    assert.deepEqual([summary(answer), heldState(start.w), start.made()], [UNKNOWN, ['running', 1, 'live'], [1, 0, 1, 1]], 'a clock proves nothing');
+    return start;
+  };
+  const found = await lapsed();
+  found.landed();
+  await assertRetryRecovers(found.w, found.request);
+  const dead = await lapsed();
+  dead.refused();
+  assert.deepEqual(summary(await retryAfterLease(dead.w, dead.request)), UNKNOWN);
+  await dead.w.settleJob();
+  assert.deepEqual([heldState(dead.w), dead.made()], [['aborted', 0, 'released'], [1, 0, 1, 1]]);
+});
+
+test('the sweep at the deadline ends an open start whose write is still unknown as it ends any running row: its hold and slot wait for the proof', async (t) => {
+  for (const [kind, state] of [['executed', ['settled', 0, 'released']], ['retired', ['aborted', 0, 'released']]]) {
+    for (const signOptions of [DIRECT, {}]) {
+      const { w, send } = await unknownWriteStart(t, { signOptions });
+      assert.deepEqual(await sweepAcrossFence(w), ['compensating', 1, 'live']);
+      const [status] = await send();
+      assert.ok(status >= 400, 'an ended start is not taken up again');
+      assert.deepEqual([heldState(w), w.counts.vetWrites], [['compensating', 1, 'live'], 1]);
+      assert.deepEqual([await sweepWithEvidence(w, kind), w.counts.vetWrites], [state, 1]);
+    }
+  }
+});
+
+test('a restarted seller does not take an open start up again: the startup sweep ends its row, no record is written and its hold and slot wait for the proof', async (t) => {
+  for (const [kind, state] of [['executed', ['settled', 'released']], ['retired', ['aborted', 'released']]]) {
+    const { w, request } = await unknownWriteStart(t);
+    const restarted = await w.restartHost(), ended = () => [restarted.rowOf().state, allocationState(restarted)];
+    Object.assign(restarted.behaviour, { records: new Set(), unknownIntent: true, evidenceKind: 'signed' });
+    await restarted.admission.sweep({ startup: true });
+    assert.deepEqual([ended(), restarted.counts.releases.length], [['compensating', 'live'], 0]);
+    assert.deepEqual(summary(await restarted.post(request)), [409, 'context_admission_closed']);
+    restarted.behaviour.evidenceKind = kind;
+    await restarted.admission.sweep({ startup: false });
+    await restarted.settleJob();
+    assert.deepEqual([ended(), restarted.counts.releases.map((release) => release.hold)], [state, [w.counts.holds[0].hold]]);
+    assert.deepEqual([restarted.counts.vetWrites, restarted.counts.resolves], [0, 0]);
+  }
+});
+
+/** A start left open by a held provider answer, whose attempt no request goes on with before its lease has passed. */
+async function heldAnswerStart(t, options) {
+  const w = await contextWireWorld(t, options);
+  w.behaviour.records = new Set();
+  w.behaviour.answer = NO_CONTEXT;
+  const request = await w.startContext();
+  assert.deepEqual(summary(await w.post(request)), UNKNOWN);
+  await w.settleJob();
+  w.behaviour.answer = null;
+  return { w, request };
+}
+
+test('open starts count to the limits for one buyer and for all as any open start does, and a repeat counts nothing more', async (t) => {
+  // The open start, one more start of the same buyer when 'another' says so, and then a request for another job, whose challenge was issued before.
+  const nextStart = async ({ w }, another, repeat) => {
+    for (let count = 0; count < 3; count++) await repeat?.();
+    const next = await w.startContext({ jobId: WIRE_JOB2 });
+    if (another) w.seedContextRecord({ buyer: w.buyer });
+    const { starts, buyerStarts, contextRecords } = w.internals.admissionCounts();
+    return [starts, buyerStarts(w.buyer.claim), contextRecords, w.counts.holds.length, summary(await w.post(next))];
+  };
+  const limited = (all, buyer) => ({ storeOptions: { contextStartLimits: { maxStartsPerHour: all, maxStartsPerBuyerPerHour: buyer } } });
+  for (const [name, world, another, answer] of [
+    ['at the limit for one buyer', limited(9, 2), true, [429, 'buyer_unpaid_start_limit']], ['at the limit for all', limited(2, 9), true, [429, 'unpaid_start_limit']],
+    ['one below both limits', limited(2, 2), false, [200, undefined]],
+  ]) {
+    const open = await unknownWriteStart(t, { world }), counted = await nextStart(open, another, open.send), starts = another ? 2 : 1;
+    assert.deepEqual([counted.slice(0, 2), counted.at(-1)], [[starts, starts], answer], name);
+    assert.deepEqual(counted, await nextStart(await heldAnswerStart(t, world), another), name);
+  }
+  // The slot too: with room for one job, an open start leaves none.
+  const world = { storeOptions: { maxRecords: 100, capacityUnits: ONE_JOB_UNITS } };
+  const slot = async ({ w }) => { const { used, allotted, free, ready } = w.capacity.capacityReport(); return { used, allotted, free, ready }; };
+  const open = await unknownWriteStart(t, { world });
+  await open.send();
+  assert.equal((await slot(open)).ready, false);
+  assert.deepEqual(await slot(open), await slot(await heldAnswerStart(t, world)));
+});
+
+test('a request that is not the one of an open start is refused as for any open start, reads no record and writes nothing', async (t) => {
+  const OTHERS = [
+    ['the same body under a new signature within the lease', async () => ({}), [503, 'seller_effect_pending']],
+    ['another job', async () => ({ jobId: WIRE_JOB2, bodyChange: (body) => { body.scope.jobId = WIRE_JOB2; } })],
+    ['another buyer', async (w) => ({ actor: w.other })],
+    ['another body', async () => ({ bodyChange: (body) => { body.scope.generatedAt += 1; } })],
+    ['another listing', async () => ({ bodyChange: (body) => { body.scope.listingPin = { ...body.scope.listingPin, version: 2 }; } })],
+  ];
+  const refusal = async ({ w, request }, change) => {
+    const { jobId = WIRE_JOB, actor = w.buyer, bodyChange } = await change(w);
+    const body = structuredClone(request.body);
+    bodyChange?.(body);
+    const before = [w.privateRow(), w.counts.vetWrites, w.counts.sourceReads, w.counts.resumables, w.counts.resolves];
+    const answer = await w.post({ ...(await w.sign({ jobId, actor, body, hash: sha256Hex(canonicalize(body.scope)), path: request.url })), url: request.url });
+    await w.settleJob();
+    assert.deepEqual([w.privateRow(), w.counts.vetWrites, w.counts.sourceReads, w.counts.resumables, w.counts.resolves], before);
+    return summary(answer);
+  };
+  for (const [name, change, expected] of OTHERS) {
+    const open = await unknownWriteStart(t), answered = await refusal(open, change);
+    assert.deepEqual(answered, await refusal(await heldAnswerStart(t), change), name);
+    if (expected) assert.deepEqual(answered, expected, name);
+    assert.ok(answered[0] >= 400, name);
+    open.landed();
+    assert.deepEqual([await open.send(), open.made()], [[200, null], [1, 1, 1, 1]], 'the start still goes on for its own request');
+  }
+});
+
 test('a barrier in one job\'s policy hold call does not delay another job\'s admission', async (t) => {
   const w = await contextWireWorld(t), first = await w.startContext(), second = await w.startContext({ jobId: WIRE_JOB2 });
   const entered = deferred(), release = deferred();

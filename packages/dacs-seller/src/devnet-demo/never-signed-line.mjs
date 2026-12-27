@@ -206,7 +206,8 @@ async function numberUsedBy({ reads, pins, address, nonce, knownHash }) {
   return { hash, content, blockNumber, blockHash: block.hash, blockTime: blockTime(block) };
 }
 
-async function endUsed({ line, reads, pins, address }) {
+async function endUsed({ line, reads, connection, pins, address }) {
+  await reads.onKnownBuild(connection);
   const { request } = line, { nonce } = request.content, { hash, content, blockNumber } = await numberUsedBy({ reads, pins, address, nonce });
   const own = signedContentDebitOs(content, request) !== null;
   if (!own && writesSameLogicalAddress(content, JSON.parse(request.content.exactCreate))) throw unproven(`transaction ${hash} used the number for the same record, and it is not exactly the approved write`);

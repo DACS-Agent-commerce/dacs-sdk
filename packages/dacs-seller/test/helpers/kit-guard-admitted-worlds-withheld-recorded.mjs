@@ -34,7 +34,7 @@ async function vetResumeGroup(context) {
   };
   const withheldVet = async () => {
     let provider = null;
-    r = await hosts.resumeHostWorld(context, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
+    r = await hosts.ownKeyWorld(context, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
     const jobId = hosts.resumeJob(1), address = compositeVerificationAddress(jobId, r.world.signer.claim);
     const { answer, body } = await r.firstContext(jobId, { withhold: address });
     const retained = await hosts.assertWithheld(r, jobId, answer, address);
@@ -128,7 +128,7 @@ async function recordedApprovalGroup(context) {
   const openOf = (request) => linesOf(request).filter((row) => row.outcome === null);
   const withheld = async () => {
     let session = null;
-    r = await hosts.resumeHostWorld(context, { approval: 'policy', prePaymentOpen: null, afterFinalize: (input, members) => { session = input.session; return members; } });
+    r = await hosts.ownKeyWorld(context, { approval: 'policy', prePaymentOpen: null, afterFinalize: (input, members) => { session = input.session; return members; } });
     const jobId = hosts.resumeJob(1);
     await hosts.assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
     await r.restart();

@@ -9,7 +9,7 @@ import { fixedPriceAgreementLogicalAddress, plainJson } from './purchase-protoco
 
 // The event that records a purchase's one claim on its Agreement CREATE.
 const CREATE_CLAIMED = 'protocol_wallet_anchor_claimed';
-// The event that records why a closed purchase's plan was not released. The trigger does not try that plan again; the host still can.
+// The event that records why a closed purchase's plan was not released. A later submission can check the same plan again after cancellation.
 const RELEASE_REFUSED = 'protocol_wallet_anchor_release_refused';
 // Why an Agreement is not written though its purchase is still open.
 export const TOO_LATE_FOR_AGREEMENT = "too little time is left for the seller's commitment or the payment: cancel this purchase and prepare a new one";
@@ -106,11 +106,15 @@ export function createAgreementCreateClaim({ db, ops, transaction, now, pins, is
     for (const plan of await preparedPlans(writer)) {
       if (stopped()) return;
       const row = closedPurchaseOf(plan);
-      if (!row || ops.history(row.id).some(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId)) continue;
+      if (!row) continue;
+      const refused = () => ops.history(row.id).some(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId);
+      if (row.status !== 'cancelled' && refused()) continue;
       if (stopped()) return;
       try { await retire(row, currentId); } catch (error) {
         if (!recordedRefusal(error)) throw error;
-        transaction(db, () => saveStep(latest(row), {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code }));
+        transaction(db, () => {
+          if (!refused()) saveStep(latest(row), {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code });
+        });
       }
     }
   }

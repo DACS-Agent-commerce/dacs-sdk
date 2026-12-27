@@ -315,27 +315,16 @@ test('origin matching inside a profile is exact: rejects public, unlisted privat
 
 test('payDemObserver enforces rig status reply form and committed inclusion under profile and preserves TP-1 outside', async t => {
   const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 5 });
-  const txHash = 'aa'.repeat(32);
-  const from = '0x' + '11'.repeat(32);
-  const to = '0x' + '22'.repeat(32);
+  const payer = keyPair(), from = `0x${payer.hex}`, to = '0x' + '22'.repeat(32);
+  const content = { type: 'native', from, from_ed25519_address: from, to, amount: '1000000000',
+    nonce: 1, data: ['native', { nativeOperation: 'send', args: [to, '1000000000'] }] };
+  const txHash = sha256Hex(JSON.stringify(content));
+  const signature = { type: 'ed25519', data: sign(null, Buffer.from(`demos-tx:v1:7:${txHash}`), payer.privateKey).toString('hex') };
   const makeClient = statusReply => ({
+    getNetworkInfo: async () => ({ chainId: 7, forks: { signatureDomain: { activated: true, activationHeight: 5 } } }),
     getTransactionStatus: async () => statusReply,
     getTxByHash: async () => ({
-      result: 200,
-      response: {
-        hash: txHash,
-        status: 'confirmed',
-        blockNumber: 6,
-        content: {
-          type: 'native',
-          from,
-          from_ed25519_address: from,
-          to,
-          amount: '1000000000',
-          nonce: 1,
-          data: ['native', { nativeOperation: 'send', args: [to, '1000000000'] }],
-        },
-      },
+      result: 200, response: { hash: txHash, status: 'confirmed', blockNumber: 6, content, signature },
     }),
     getBlockByNumber: async blockNumber => ({
       result: 200,
@@ -562,4 +551,26 @@ test('the core payment observer sends nothing to a node the selected profile doe
   // Without a profile the caller's node is read as before.
   await observe('https://public-node.example');
   assert.deepEqual(sent, ['https://public-node.example']);
+});
+
+test('a rig requires the domain signature even inside the hash-only review window', async t => {
+  const rig = await makeRigFixture(t, { signatureDomainActivationHeight: 5 });
+  const payer = keyPair(), from = `0x${payer.hex}`, to = '0x' + '22'.repeat(32);
+  const content = { type: 'native', from, from_ed25519_address: from, to, amount: '1', nonce: 1,
+    data: ['native', { nativeOperation: 'send', args: [to, '1'] }] };
+  const hash = sha256Hex(JSON.stringify(content));
+  const signature = { type: 'ed25519', data: sign(null, Buffer.from(hash), payer.privateKey).toString('hex') };
+  const observe = () => observePayDemTransferCore(hash, {
+    getNetworkInfo: async () => ({ chainId: 7, forks: { signatureDomain: { activated: true, activationHeight: 5 } } }),
+    getTransactionStatus: async () => ({ result: 200, extra: null, require_reply: false,
+      response: { state: 'included', blockNumber: 6, resultCommittedInBlock: 7, checkedThroughBlock: 7 } }),
+    getTxByHash: async () => ({ hash, content, signature, blockNumber: 6, status: 'confirmed' }),
+    getBlockByNumber: async () => ({ number: 6, status: 'confirmed', content: { timestamp: 5, ordered_transactions: [hash] } }),
+  });
+  assert.equal((await observe()).code, 'hash-only-signature');
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, async () => {
+    const result = await observe();
+    assert.equal(result.status, 'unavailable');
+    assert.equal(result.code, undefined);
+  }, quiet));
 });

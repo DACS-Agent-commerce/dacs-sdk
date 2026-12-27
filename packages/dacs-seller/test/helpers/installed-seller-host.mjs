@@ -21,6 +21,7 @@ import { sellerSource, signedBuyerClient } from './signed-buyer-driver.mjs';
 // The kit's own modules, which the package does not export, are read from the installed package's files for this test's
 // composition only: an installed copy of the package has no supported import of them.
 const { createSellerAgent } = await sellerSource('src/dacs/seller-agent.mjs');
+const { assertAnswerPurpose } = await sellerSource('src/dacs/answer-body-check.mjs');
 const { createEffectBoundary } = await sellerSource('src/dacs/effect-boundary.mjs');
 const { createEffectHistory } = await sellerSource('src/dacs/effect-history.mjs');
 const { createOperationSuspensions } = await sellerSource('src/dacs/operation-suspension.mjs');
@@ -236,9 +237,16 @@ const capabilities = (paymentEvidence) => ({
   receiptFeeCeilings: { payFeeCeilingOs: '7000013', anchorFeeCeilingOs: '300007' },
 });
 const dataDirectory = second ?? realpathSync(mkdtempSync(join(tmpdir(), 'dacs-seller-host-')));
+// Checks the body of a refusal with the seller key's own check, on the answer the signed `bytes` carry; a `refusal` takes no evidence.
+const checkRefusal = ({ purpose, body, evidence }, bytes) => {
+  if (purpose !== 'refusal' && purpose !== 'delegated-refusal') return;
+  if (purpose === 'refusal') assert.equal(evidence, undefined, 'a refusal takes no evidence');
+  const text = Buffer.from(bytes).toString('utf8');
+  assertAnswerPurpose({ purpose, body, evidence }, JSON.parse(text.slice(text.indexOf('{'))), (reason, cause) => new Error(`read-only role: ${reason}`, { cause }));
+};
 // The key's roles as the host takes them: the effect signer, the journal integrity role and a single-use read-only answer role.
 const rolesOf = (key) => ({ claim: key.claim, sign: key.sign, integritySigner: { claim: key.claim, sign: key.sign },
-  readOnlyAnswerSigner: async () => { let used = false; return { claim: key.claim, sign: async (bytes) => { assert.equal(used, false, 'one read-only signature'); used = true; return key.sign(bytes); } }; } });
+  readOnlyAnswerSigner: async (scope) => { let used = false; return { claim: key.claim, sign: async (bytes) => { assert.equal(used, false, 'one read-only signature'); used = true; checkRefusal(scope, bytes); return key.sign(bytes); } }; } });
 const signer = rolesOf(sellerKey);
 // Every start is in the factory form: the host calls buildCapabilities once it holds the data directory's state lock.
 const members = (lease, changes = {}) => ({ signer, listing, ...capabilities(paymentEvidenceIn(lease)), ...changes });

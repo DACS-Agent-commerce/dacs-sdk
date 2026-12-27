@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {createSellerDurableState} from '../src/dacs/seller-durable-state.mjs';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {proposalAdmissionFixture} from './helpers/proposal-admission-fixture.mjs';
 import {railSteward} from './helpers/rail-authority-fixture.mjs';
 import {seller,buyer,JOB} from './helpers/protocol-fixture.mjs';
@@ -71,7 +71,7 @@ test('read-only proposal reconciliation cannot produce a missing contribution an
 });
 // Historical rvc-r6 C-1.
 test('actual resume recovers a lost fixture evidence answer after reopen without another CREATE',async()=>{
- const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:'a'.repeat(64),payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
+ const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
 });
 test('unfinished work is read from the saved session for the route asked about',async()=>{
  const f=await agentFixture({lifecycle:true});try{
@@ -80,7 +80,7 @@ test('unfinished work is read from the saved session for the route asked about',
   f.anchors.controls.failAfterWrite=`dacs3:commit:${jobId}`;await assert.rejects(f.agent.commit({jobId}));await f.reopen();
   assert.deepEqual(kept(),[true,true],'a commitment write waits for its read-back');
   await f.agent.commit({jobId});assert.deepEqual(kept(),[false,false]);
-  f.anchors.controls.failAfterWrite=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await assert.rejects(f.agent.submitPayment({jobId,txHash:'a'.repeat(64),payerPayingKey:buyer.claim}));await f.reopen();
+  f.anchors.controls.failAfterWrite=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();
   assert.deepEqual(kept(),[false,true],'a recorded payment waits for its stored answer');
   assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.deepEqual(kept(),[false,true],'delivery alone stores no answer');
  }finally{f.close();}

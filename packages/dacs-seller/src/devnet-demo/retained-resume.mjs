@@ -2,6 +2,7 @@
 // It is the one path from the artifact anchor to the wallet's withheld-broadcast reopen, and it sends only the retained bytes.
 import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { signatureDomainFromSavedRecord } from '../dacs/signature-domain.mjs';
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -10,6 +11,7 @@ import { commitmentWindow } from './commitment-window.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
 import { operationOf } from './retained-create-recovery.mjs';
+import { endedVetWrite, onlyVetIntent } from './unsigned-vet.mjs';
 import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
 
 /**
@@ -302,15 +304,16 @@ export async function retainedApprovalIncluded(anchor, request) {
 
 /** The anchor's passive `withheldCreates({ jobId })`, over resumeRetainedCreate's parts: the job's open, unverified retained CREATEs (by their
  * signed binding) with one authenticated projection and a 'never-transmitted' history, each frozen `{ logicalAddress, artifactKind,
- * operationId, lane, hash }`. No lock, no write; rejects with the journal's or the eligibility read's own error. */
-export async function withheldCreatesOf(anchor, { jobId }) {
+ * operationId, lane, hash }`. With `history: 'earlier-possible'` it lists the ones that may have left instead. No lock, no write; rejects with the
+ * journal's or the eligibility read's own error. */
+export async function withheldCreatesOf(anchor, { jobId, history = 'never-transmitted' }) {
   const found = [];
   for (const [key, row] of await anchor.journal.entries()) {
     if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || row?.commitmentClose || anchor.createBinding(row?.transaction).jobId !== jobId || typeof row.input?.logicalAddress !== 'string') continue;
     const hash = await anchor.retainedHash(row.input, row), projection = hash ? await anchor.publicProjection(hash) : null;
     if (!projection || !anchor.projectionAuthentic(projection, { transactionRef: { value: hash } })) continue;
     const scope = { operationId: operationOf(key, row.supersedes).operationId, lane: nativeWalletLaneKey(anchor.pins, anchor.owner), hash };
-    if ((await anchor.withheldReopen.eligibility(scope)).status === 'never-transmitted') found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
+    if ((await anchor.withheldReopen.eligibility(scope)).status === history) found.push(Object.freeze({ logicalAddress: row.input.logicalAddress, artifactKind: row.input.artifactKind, ...scope }));
   }
   return found;
 }
@@ -320,14 +323,12 @@ export async function withheldCreatesOf(anchor, { jobId }) {
 // address shows that its row is gone. A ledger that cannot say (it is missing or holds no decision, it names nothing of a row still at its
 // intent, or this anchor has none) was never written only while neither journal holds a row: publish saves its intent before the write is put
 // to a decision, so beside any row the ledger may be lost.
-async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
-  const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: retained?.stage === 'intent' }) ?? null;
-  const { sourceRows, walletRows } = await anchor.snapshot(), operationId = anchor.keyFor(logicalAddress);
+function mayHaveBeenAsked(decisions, { sourceRows, walletRows }, operationId, logicalAddress, retained) {
   if (decisions === null) return sourceRows.length + walletRows.length > 0;
   if (!retained && sourceRows.some(([, record]) => record?.operationId === operationId)) return true;
-  return decisions.some(({ request, approved = true }) => {
+  return decisions.some(({ request, approved = true, pending }) => {
     const named = request?.content?.logicalAddress;
-    return named === logicalAddress ? approved || !retained : approved && typeof named !== 'string';
+    return named === logicalAddress ? approved || pending || !retained : approved && typeof named !== 'string';
   });
 }
 
@@ -336,19 +337,31 @@ async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
  * own reading of its journals and its approval ledger, for ending an order whose admission names no buyer. Resolves with the proven absence
  * (`isProvenUnsignedAbsence`) when nothing was signed or saved for the address, and with null for every other address, telling nothing of what
  * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent, and
- * that the key was not asked for (`mayHaveBeenAsked`), whatever the row says. It takes the address's lock, reads no node, writes and sends
+ * that the key was not asked for. A failed start can also prove a closed Vet decision. It takes the address's lock, reads no node, writes and sends
  * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
  * `authorize(artifactKind, jobId)`, when given, is asked before the lock and again under it and throws for a job this proof may not answer.
+ * Only its answer `true` says that the job's start failed.
  */
-export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, authorize = () => {}) {
+export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, authorize = () => false) {
   const key = anchor.keyFor(logicalAddress), jobId = logicalAddress.split(':')[2];
   authorize(artifactKind, jobId);
   return anchor.journal.withWalletLock(key, async () => {
     const retained = await anchor.journal.get(key);
-    authorize(artifactKind, jobId);
+    const failedStart = authorize(artifactKind, jobId);
     const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
       && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
-    if (!firstIntentAtMost || !await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;
+    const denied = retained?.stage === 'denied' && artifactKind === 'CompositeVerificationRecord';
+    if (!firstIntentAtMost || (!denied && !await anchor.signedNothing(logicalAddress, retained))) return null;
+    const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: denied || retained?.stage === 'intent' }) ?? null;
+    const state = await anchor.snapshot();
+    if (artifactKind === 'CompositeVerificationRecord' && !onlyVetIntent(state, key, logicalAddress, retained)) return null;
+    if (denied || mayHaveBeenAsked(decisions, state, key, logicalAddress, retained)) {
+      if (!retained || artifactKind !== 'CompositeVerificationRecord' || failedStart !== true) return null;
+      signatureDomainFromSavedRecord(retained.signatureDomain);
+      if (state.classify(logicalAddress, retained, { reaskDenied: true }) !== 'unsigned'
+        || await anchor.hasOperationHistory(key)
+        || !endedVetWrite(decisions, retained, key, anchor.owner, canonicalize)) return null;
+    }
     return provenUnsignedAbsence('nothing was signed for this address');
   });
 }

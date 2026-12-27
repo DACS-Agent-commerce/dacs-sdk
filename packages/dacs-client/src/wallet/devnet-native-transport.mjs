@@ -1932,9 +1932,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // until the lock or fence is granted or the journal gives up on the lock
   // with 'journal-busy'.
   async function observePassiveTransfer(hash, options={}) {
+    return readWithDeadline(hash,options);
+  }
+  function readWithDeadline(hash,options,issued) {
     if(typeof hash!=='string' || !HASH.test(hash)) fail('invalid_params','a canonical native transaction hash is required');
     const stop=AbortSignal.any([closing.signal,...(options.signal?[options.signal]:[])]);
-    return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
+    return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true,issued?.signedTransaction,issued),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
   }
   // The same read for the one transfer whose exact signed bytes the dispatch
   // history on `from`'s lane kept for this saved payload; no hash is given. It
@@ -1972,12 +1975,58 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     }
     return tx;
   }
-  // `original` is the signed transaction observeRetainedTransfer found; without it the retained intent holds the original.
-  async function passiveRead(hash, signal, allowUnretained, original) {
-    const issued=await journal.get(intent(hash));
+  // The saved signature selects exactly one message. The node still has to place
+  // that transaction in a committed block and give a readable signature domain.
+  async function observeKept(hash, signed, client) {
+    const unavailable={status:'unavailable',reason:'the retained payment cannot be verified'};
+    const refuse=()=>fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
+    // Keep the ordinary non-inclusion answers. No replay of a read can establish
+    // inclusion without the comparison below.
+    const notIncluded=async(facts)=>{
+      const result=await observePayDemTransferCore(hash,{...client,...facts});
+      if(result.status==='included') refuse();
+      return result;
+    };
+    let status, body, block;
+    try { status=await client.getTransactionStatus(hash); }
+    catch { return {status:'unavailable',reason:'transaction status read failed'}; }
+    try {
+      if(!verifiedInclusion(status)) return notIncluded({getTransactionStatus:async()=>status});
+      [body,block]=await Promise.all([client.getTxByHash(hash),client.getBlockByNumber(status.blockNumber)]);
+    } catch { return unavailable; }
+    const {blockNumber}=status;
+    const tx=body && Object.hasOwn(body,'response') ? body.response : body;
+    const facts={getTransactionStatus:async()=>status,getTxByHash:async()=>body,getBlockByNumber:async()=>block};
+    if(!tx?.content || tx.hash!==hash || tx.blockNumber!==blockNumber || typeof tx.status!=='string' ||
+        !['confirmed','included','finalized'].includes(tx.status.toLowerCase()) ||
+        !includedInBlock(block,hash,blockNumber) || !nativeAddress(tx.content.from_ed25519_address)) return notIncluded(facts);
+    const {content,signature}=signed;
+    if(body!==tx || signed.hash!==hash || sha(JSON.stringify(content))!==hash || signature?.type!=='ed25519' ||
+        tx.signature?.type!==signature.type || tx.signature.data!==signature.data) refuse();
+    const info=await client.getNetworkInfo().catch(()=>null);
+    if(!info || Object.hasOwn(info,'error')) return unavailable;
+    const prefix=await readTransactionSignaturePrefix(client.getNetworkInfo,blockNumber);
+    if(prefix===null) return unavailable;
+    const bare=signedBare(signed);
+    if(!bare && (!prefix || !verifyDemosSignature({address:content.from,message:prefix+hash,signature:signature.data}))) refuse();
+    if(!await nativeExecutionMatches(tx,signed,hash,client.getNetworkInfo)) refuse();
+    // In the inclusion domain the ordinary reader can also report the fee edits.
+    if(!bare || !prefix) return observePayDemTransferCore(hash,{...client,...facts,getTxByHash:async()=>({...tx,content})});
+    if(tx.status!=='confirmed') return unavailable;
+    const terms=nativeTransferTerms(content), timestamp=block.content.timestamp;
+    if(!readable(terms,content.from) || content.data.length!==2 || content.data[1].nativeOperation!=='send' ||
+        !Number.isSafeInteger(timestamp) || timestamp<0) return unavailable;
+    return {status:'included',execution:'executed',nonce:terms.nonce,txHash:hash,payer:terms.payer.slice(2),payee:terms.to.slice(2),
+      amountOs:terms.amountOs,blockNumber,includedAt:timestamp<1_000_000_000_000 ? timestamp*1000 : timestamp};
+  }
+  // Keep the signed bytes and binding selected by the reader when only the wallet lane holds the transfer.
+  async function passiveRead(hash, signal, allowUnretained, original, saved) {
+    const issued=await journal.get(intent(hash)) ?? saved;
     const retained=Boolean(issued?.hash===hash && issued.signedTransaction?.hash===hash && issued.signedTransaction.content?.type==='native' && issued.networkBinding);
+    if(original && issued && (!retained || JSON.stringify(original)!==JSON.stringify(issued.signedTransaction)))
+      fail('readback_unverified','the retained transaction changed during observation');
     const signed=original ?? (retained ? issued.signedTransaction : null);
-    const reads=[]; let body, compared, nestedEnvelope=false;
+    const reads=[]; let body, nestedEnvelope=false;
     const refuseEnvelope=()=>fail('readback_unverified','the passive observation has an additional response envelope');
     const read=(message,data)=>{ const answer=(message==='getTransactionStatus'
       ? raw({method:'nodeCall',params:[{message,data}]},{},{signal}).then(envelope=>{
@@ -1991,28 +2040,34 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(message!=='getTxByHash' && value && Object.hasOwn(value,'response')) { nestedEnvelope=true; refuseEnvelope(); }
           return value;
         })); reads.push(answer); return answer; };
-    const client={ getTransactionStatus:(h)=>read('getTransactionStatus',{hash:h}), getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
+    let domain;
+    const client={ getNetworkInfo:()=>domain??=read('getNetworkInfo',{}), getTransactionStatus:(h)=>read('getTransactionStatus',{hash:h}), getBlockByNumber:(n)=>read('getBlockByNumber',{blockNumber:n}),
       getTxByHash:async(h)=>{ const tx=await read('getTxByHash',{hash:h}); body=clone(tx); return tx; } };
     const result=await lockUnlessAborted(signal,'devnet/source-read/'+declaration.bindingId,()=>fenced(async()=>{
       signal.throwIfAborted();
       const c=await context(), binder=makeBinder(false,signal);
       await (retained ? binder.recover(issued.networkBinding) : binder.bind());
       // The core reads body and block together; the fence is held until both settle.
-      const observation=await observePayDemTransferCore(hash,client).finally(()=>Promise.allSettled(reads));
-      if(signed && observation.status==='included') compared=await comparedContent(body,body?.content,signed,hash,read);
+      const observation=await (signed ? observeKept(hash,signed,client) : observePayDemTransferCore(hash,client)).finally(()=>Promise.allSettled(reads));
       signal.throwIfAborted();
       if(!sameContext(await context(),c)) fail('connection_changed','the connection changed during passive observation');
       return observation;
     },undefined,signal));
     // The core converts read errors to observations; keep this boundary's refusal after draining reads.
     if(nestedEnvelope) refuseEnvelope();
-    if(result.status!=='included') return result;
+    if(result.status!=='included'){
+      if(!allowUnretained && !signed && result.status==='unavailable' && body?.status==='confirmed' && body.hash===hash){
+        const address=nativeAddress(body.content?.from);
+        if(address && (await journal.get(lane(address)))?.hash===hash)
+          fail('readback_unverified','the native transfer has no retained intent');
+      }
+      return result;
+    }
     if(!validInclusionHeight(result.blockNumber)) fail('readback_unverified','the transfer inclusion height is outside the signature domain');
     if(allowUnretained && issued==null) return result;
     if(!signed || body===undefined) fail('readback_unverified','the included native transfer has no retained original signed transaction');
     // node() removed the RPC envelope; the core must interpret this same body.
     if(Object.hasOwn(body,'response')) fail('readback_unverified','the included native transfer has an additional response envelope');
-    if(!executedMatches(compared,signed.content,hash)) fail('readback_unverified','the included native transfer differs from the retained original signed transaction');
     return {...result,sourceDisposition:'included'};
   }
   const capability = Object.freeze({
@@ -2131,21 +2186,23 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       chainReader:()=>{
         const reader=createDemosChainReader({rpcUrl:pinned.endpoint,network:pinned.network,pinnedIdentity:pinned.chainIdentity,fetchImpl:async(url,options={})=>new Response(JSON.stringify(await capability.readRpc(new URL(url).pathname,options.body?JSON.parse(options.body):undefined,{signal:options.signal})),{status:200,headers:{'content-type':'application/json'}})});
         async function observeTransfer(hash,purchase=false,options){
-          const result=await reader.observeTransfer(hash,options);
+          options?.signal?.throwIfAborted();
+          // A stopped write can leave just the lane, and a failed answer need not name its payer.
+          let issued=await journal.get(intent(hash));
+          if(!issued && journal.entries){
+            const rows=(await journal.entries()).filter(([key])=>isNativeWalletLaneKey(key)).map(([,row])=>row);
+            issued=rows.find((row)=>row?.hash===hash && row.networkBinding?.network===pinned.network && row.networkBinding?.chainIdentity===pinned.chainIdentity && row.networkBinding?.pinVersion===pinned.pinVersion);
+          }
+          const kept=issued?.signedTransaction;
+          const retained=issued?.hash===hash && kept?.hash===hash && kept.content?.type==='native' && issued.networkBinding;
+          const result=retained ? await readWithDeadline(hash,{signal:options?.signal},issued).then((read)=>{const facts={...read};delete facts.sourceDisposition;return facts;})
+            : await reader.observeTransfer(hash,options);
           options?.signal?.throwIfAborted();
           // A purchase also counts a placed answer that is no valid transfer, as a used nonce, and acts on one that calls the
           // payment failed. For a payment retained here, such an answer must be of the signed bytes too: otherwise it stays unread.
           const included=result.status==='included';
           if(included && !validInclusionHeight(result.blockNumber)) fail('readback_unverified','the transfer inclusion height is outside the signature domain');
           if(included || (purchase && ['invalid','failed'].includes(result.status))){
-            // A stop between the two row writes leaves only the payer's lane row; readback accepts it and finishes it. A row
-            // under another pin version, network or chain is left alone, because readback refuses it. An answer that calls the payment invalid or
-            // failed carries no payer, so its lane row is found by the hash, whatever payer the node's body names.
-            let issued=await journal.get(intent(hash));
-            if(!issued){
-              const rows=included ? [await journal.get(lane(nativeAddress(result.payer)))] : (await journal.entries()).filter(([key])=>isNativeWalletLaneKey(key)).map(([,row])=>row);
-              issued=rows.find((row)=>row?.hash===hash && row.networkBinding?.network===pinned.network && row.networkBinding?.chainIdentity===pinned.chainIdentity && row.networkBinding?.pinVersion===pinned.pinVersion);
-            }
             if(issued?.signedTransaction?.content?.type==='native'){
               if(!included && result.blockNumber===undefined){
                 if(!(await retainedBodyMatches(issued,hash,options?.signal)))fail('readback_unverified','the answer about the retained payment is not of its original signed transfer');

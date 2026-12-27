@@ -78,17 +78,18 @@ for (const [label, owner] of [['no owner', undefined], ['a null owner', null], [
   for (const reader of ['the chain reader and the service', 'the service alone']) {
     test(`a body with ${label}, read by ${reader}, leaves the payment open; the complete body then settles`, async (t) => {
       const { w, p } = await handedOff(t);
-      if (reader === 'the service alone') answers(w, p, A, { content: { from_ed25519_address: owner } });
+      const payment = w.signedTransfer(p);
+      if (reader === 'the service alone') answers(w, p, payment.hash, { content: { from_ed25519_address: owner } });
       else {
-        w.node.set(p, { hash: A });
+        w.node.set(p, payment);
         w.native.transaction.content.from_ed25519_address = owner;
         if (owner === undefined) delete w.native.transaction.content.from_ed25519_address;
       }
-      const { verification } = await verify(w, p, A);
+      const { verification } = await verify(w, p, payment.hash);
       assert.deepEqual([verification.outcome, verification.rejectedReason], reader === 'the service alone'
         ? ['transaction_unconfirmed', 'canonical transaction payer is missing or unreadable'] : ['chain_unavailable', undefined]);
-      assertOpen(w, p, A, 'broadcast_reported');
-      await assertSettles(w, p, A);
+      assertOpen(w, p, payment.hash, 'broadcast_reported');
+      await assertSettles(w, p, payment.hash);
     });
   }
 }
@@ -96,11 +97,11 @@ for (const [label, owner] of [['no owner', undefined], ['a null owner', null], [
 for (const [signer, content] of [['the wallet', {}], ['another key of the account', { from: OTHER }]]) {
   test(`a payment signed by ${signer} settles through the chain reader`, async (t) => {
     const { w, p } = await handedOff(t);
-    w.node.set(p, { hash: A });
-    Object.assign(w.native.transaction.content, content);
-    const { operation, verification } = await verify(w, p, A);
+    const payment = w.signedTransfer(p, content);
+    w.node.set(p, payment);
+    const { operation, verification } = await verify(w, p, payment.hash);
     assert.deepEqual([operation.status, verification.outcome, verification.slotBlockNumber], ['settled_verified', 'verified', BLOCK]);
-    assert.deepEqual(usedNumbers(w), signer === 'the wallet' ? [A] : []);
+    assert.deepEqual(usedNumbers(w), signer === 'the wallet' ? [payment.hash] : []);
   });
 }
 

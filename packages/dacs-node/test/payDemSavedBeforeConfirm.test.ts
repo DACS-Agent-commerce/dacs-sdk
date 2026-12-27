@@ -24,7 +24,7 @@ import {
   type FixedPricePayDemOrderInput,
   type FixedPricePayDemTrackOperation,
 } from "@kynesyslabs/dacs/commerce";
-import { contentHash } from "@kynesyslabs/dacs/canonical";
+import { contentHash, sha256Hex } from "@kynesyslabs/dacs/canonical";
 import { demosAgentClaimRef } from "@kynesyslabs/dacs/identity";
 import {
   createInMemoryDemosWriteJournal,
@@ -165,7 +165,7 @@ function fakeNode() {
     executes: false,
     confirmAnswer: confirmed,
     sign(content: Signed["content"]): Signed {
-      const hash = (signed.length + 1).toString(16).padStart(2, "0").repeat(32);
+      const hash = sha256Hex(JSON.stringify(content));
       const signature = {
         type: "ed25519" as const,
         data: `0x${ed25519Sign(null, Buffer.from(hash, "utf8"), PAYER_KEYS.privateKey).toString("hex")}`,
@@ -180,7 +180,7 @@ function fakeNode() {
     accountNonce: () => chain.size,
     status: (hash: string) => (chain.has(hash) ? { state: "included", blockNumber: BLOCK } : { state: "unknown" }),
     record: (hash: string) =>
-      chain.has(hash) ? { hash, status: "confirmed", blockNumber: BLOCK, content: chain.get(hash) } : null,
+      chain.has(hash) ? { hash, status: "confirmed", blockNumber: BLOCK, signature: signed.find((tx) => tx.hash === hash)?.signature, content: chain.get(hash) } : null,
     block: () => ({
       number: BLOCK,
       hash: "block-42",
@@ -396,6 +396,7 @@ async function startBuyer(world: World, stop?: Stop) {
     },
   });
   const observe = (txHash: string) => observePayDemTransferCore(txHash, {
+    getNetworkInfo: async () => ({ forks: { signatureDomain: { activated: false } } }),
     getTransactionStatus: async (hash) => node.status(hash),
     getTxByHash: async (hash) => node.record(hash),
     getBlockByNumber: async () => node.block(),

@@ -127,12 +127,12 @@ export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
 export const withheldPaymentError = () => new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, 'status-5xx', { answerClass: SUSPENDED, code: 'seller_stopped' });
 /** The suspension cause of an operation the seller holds suspended after it observed a stop: like a withheld CREATE, only an explicit resume with a scoped proof continues it. */
 export const OPERATION_SUSPENDED = 'operation_suspended';
-// The causes a purchase keeps from a verified `seller_stopped` answer whose own `cause` member names one; any other keeps the code.
+// A verified seller stop keeps its recognized cause, including the signed commitment notice.
 const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]);
 const stopCauses = new WeakMap();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
-function answerOrError(verdict, answer, status) {
+function answerOrError(verdict, answer, status, path) {
   const { answerClass, code } = verdict;
   if (answerClass === RESULT || answerClass === PROGRESS) return answer;
   if (answerClass === DEFINITE || answerClass === FAILED_BOOTSTRAP) {
@@ -142,7 +142,9 @@ function answerOrError(verdict, answer, status) {
     throw refusal;
   }
   const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
-  if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(answer.cause)) stopCauses.set(unavailable, answer.cause);
+  const commitment = path === DACS_SELLER_HTTP_PATHS.commitments || path === DACS_SELLER_HTTP_PATHS.commitmentSignature;
+  const cause = commitment ? verdict.cause : answer.cause;
+  if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);
   throw unavailable;
 }
 
@@ -190,9 +192,9 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * given `{retryWhileReady: true}` also asks for a capability when replaying a proposal under a ready proof.
  * `{ordinaryOnly: true}` keeps `authorizeCurrent` and leaves out `decide`, so that pass asks for no continuation capability. A
  * registered attempt writes a dispatch start row right before the first byte (a failed write sends nothing) and one end row.
- * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` or `operation_suspended` finishes its attempt
- * with that cause, so the purchase records a withheld CREATE or a seller-held suspension; any other suspended answer, a bare
- * `seller_stopped` included, finishes with its error code.
+ * On either direct commitment route the complete verified withheld notice records `explicit_resume_required`.
+ * On other routes a verified `503 seller_stopped` records its own `explicit_resume_required` or `operation_suspended`
+ * cause. Other suspended answers finish with their error code.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
  * adds the effect boundary's two callbacks after them; neither the construction options nor the named methods accept them.
@@ -368,7 +370,7 @@ export function createSellerHttpsClient(options) {
       phase = 'classified';
       // Provenance and request kind come only from the adapter's own record of this request, never from the answer or a caller.
       const verdict = classifySellerAnswer({ status: response.status, signed: true, body: answer }, { path, dispatched: true, continuation: attempt?.continuation ?? false, newPurchase: attempt?.newPurchase ?? false });
-      return { body: answerOrError(verdict, answer, response.status), answerClass: verdict.answerClass };
+      return { body: answerOrError(verdict, answer, response.status, path), answerClass: verdict.answerClass };
     } catch (error) {
       try { endDispatch(dispatched ? DISPATCH_STATE.UNKNOWN : DISPATCH_STATE.WITHHELD); } catch { /* a failed end write leaves the start row: possibly dispatched */ }
       if (recordRefusals.has(error)) throw error;

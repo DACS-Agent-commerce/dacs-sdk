@@ -34,13 +34,14 @@ async function issued(t, key, options) {
 // A purchase whose wallet sent A, reported by the portal while pending, then executed and rechecked to verified.
 async function verifiedPurchase(t, key) {
   const { w, p } = await issued(t, key);
-  await w.sendRecorded(p, { hash: A });
-  w.node.set(p, { hash: A, mode: 'pending' });
+  const payment = w.signedTransfer(p), { hash: A } = payment;
+  await w.sendRecorded(p, payment);
+  w.node.set(p, { ...payment, mode: 'pending' });
   await w.reportPortal(p, A);
-  w.node.set(p, { hash: A, mode: 'executed' });
+  w.node.set(p, payment);
   const { verification } = await w.recheck(p);
   assert.equal(verification.outcome, 'verified');
-  return { w, p };
+  return { w, p, hash: A };
 }
 
 test('a portal transition naming another hash yields neither receipt and a later attach of the same hash keeps the first source', async (t) => {
@@ -62,8 +63,9 @@ test('a portal transition naming another hash yields neither receipt and a later
 
 test('a payment attached by the journal recovery shows both receipts with the journal source after a clean restart', async (t) => {
   const { w, p } = await issued(t, 'TEST-restart-recovery', { fileBacked: true });
-  w.node.set(p, { hash: A, mode: 'executed' });
-  const sent = await w.sendRecorded(p, { hash: A, stage: 'broadcast-accepted' });
+  const payment = w.signedTransfer(p), { hash: A } = payment;
+  w.node.set(p, payment);
+  const sent = await w.sendRecorded(p, { ...payment, stage: 'broadcast-accepted' });
   const approvals = w.table('approvals'), challenges = w.table('challenges');
   await w.restart();
   assert.equal(w.operation(p).status, 'payment_handoff');
@@ -86,8 +88,9 @@ test('a payment attached by the journal recovery shows both receipts with the jo
 
 test('a saved payment pointer without a source transition is completed from the journal and yields both receipts once', async (t) => {
   const { w, p } = await issued(t, 'TEST-saved-pointer');
-  await w.sendRecorded(p, { hash: A });
-  w.node.set(p, { hash: A, mode: 'executed' });
+  const payment = w.signedTransfer(p), { hash: A } = payment;
+  await w.sendRecorded(p, payment);
+  w.node.set(p, payment);
   assert.equal(w.coordinates.reportHash(p.operationId, A), true);
   assert.equal(w.operation(p).status, 'payment_handoff');
   assert.deepEqual(reports(w, p), []);
@@ -117,8 +120,9 @@ test('a saved payment pointer without a source transition is completed from the 
 
 test('a payment verified through verify_deal shows its payment receipt and no recovery receipt', async (t) => {
   const { w, p } = await issued(t, 'TEST-verify-deal');
-  await w.sendRecorded(p, { hash: A });
-  w.node.set(p, { hash: A, mode: 'executed' });
+  const payment = w.signedTransfer(p), { hash: A } = payment;
+  await w.sendRecorded(p, payment);
+  w.node.set(p, payment);
   assert.equal((await verifyDeal(w, p, A)).verification.outcome, 'verified');
   assert.deepEqual(reports(w, p), [{ txHash: A, source: 'verify_deal' }]);
   const view = w.protocolStatus(p);
@@ -154,7 +158,7 @@ test('a native protocol purchase never reaches the nonce slot path and never sho
 });
 
 test('a verified payment without the saved transfer or without a source transition yields neither receipt', async (t) => {
-  const { w, p } = await verifiedPurchase(t, 'TEST-receipt-gates');
+  const { w, p, hash: A } = await verifiedPurchase(t, 'TEST-receipt-gates');
   const inputs = () => ({ operation: structuredClone(w.operation(p)), coordinates: structuredClone(w.coordinates.get(p.operationId)), history: structuredClone(w.history(p)) });
   assert.deepEqual({ ...paymentReceipts(inputs()) }, w.receiptsFor(p, A, 'portal'));
   const reportOf = (history) => history.find((event) => event.type === 'broadcast_reported');
@@ -177,10 +181,11 @@ test('a verified payment without the saved transfer or without a source transiti
 
 test('a recheck whose readback finishes after the saved hash was replaced records nothing and shows no receipt', async (t) => {
   const { w, p } = await issued(t, 'TEST-replaced-during-read');
-  await w.sendRecorded(p, { hash: A });
-  w.node.set(p, { hash: A, mode: 'pending' });
+  const payment = w.signedTransfer(p), { hash: A } = payment;
+  await w.sendRecorded(p, payment);
+  w.node.set(p, { ...payment, mode: 'pending' });
   await w.reportPortal(p, A);
-  w.node.set(p, { hash: A, mode: 'executed' });
+  w.node.set(p, payment);
   const history = w.history(p);
   const hold = w.holdNodeRead();
   const recheck = w.recheck(p);
@@ -199,7 +204,7 @@ test('a recheck whose readback finishes after the saved hash was replaced record
 });
 
 test('the public status shows both payment receipts from the stored history and drops them when the stored source transition is removed', async (t) => {
-  const { w, p } = await verifiedPurchase(t, 'TEST-stored-history');
+  const { w, p, hash: A } = await verifiedPurchase(t, 'TEST-stored-history');
   assert.deepEqual(receipts(w, p), w.receiptsFor(p, A, 'portal'));
   const view = w.protocolStatus(p);
   assert.ok(Object.isFrozen(view.payment));
@@ -226,7 +231,7 @@ test('a verified hash that replaced the saved pointer is rechecked without error
 });
 
 test('a stored source-readback payment source shows the payment receipt and no recovery receipt through the public status', async (t) => {
-  const { w, p } = await verifiedPurchase(t, 'TEST-source-readback');
+  const { w, p, hash: A } = await verifiedPurchase(t, 'TEST-source-readback');
   const control = receipts(w, p);
   assert.deepEqual(control, w.receiptsFor(p, A, 'portal'));
   w.db.prepare("UPDATE operation_events SET data = json_set(data, '$.source', 'source-readback') WHERE operation_id = ? AND type = 'broadcast_reported'").run(p.operationId);

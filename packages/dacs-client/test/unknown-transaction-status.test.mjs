@@ -258,7 +258,8 @@ test('passive payment readers map older and current unknown envelopes to not-fou
 
   // Chain reader standalone observeTransfer
   let chainMisses = 0, chainBodyCalls = 0;
-  const sender = '0x' + 'b'.repeat(64);
+  const transfer = passiveNativeWorld();
+  t.after(() => transfer.source.close());
   const reader = createDemosChainReader({
     rpcUrl: 'https://rpc.invalid/',
     network: 'testnet',
@@ -270,14 +271,9 @@ test('passive payment readers map older and current unknown envelopes to not-fou
       }
       if (message === 'getTxByHash') {
         chainBodyCalls += 1;
-        return jsonResponse(ok({
-          hash: HASH, status: 'confirmed', blockNumber: 7,
-          content: {
-            type: 'native', from: sender, from_ed25519_address: sender, to: PAYEE, amount: 1_000_000_000, nonce: '7',
-            data: ['native', { nativeOperation: 'send', args: [PAYEE, '1000000000'] }],
-          },
-        }));
+        return jsonResponse(ok(transfer.transaction));
       }
+      if (message === 'getNetworkInfo') return jsonResponse(ok({ forks: { signatureDomain: { activated: false } } }));
       return jsonResponse(ok({ number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } }));
     },
   });

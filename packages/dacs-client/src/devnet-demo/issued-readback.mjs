@@ -68,10 +68,25 @@ const sourceNode=(sourceCapability)=>async(message,data)=>{
   return answer.response;
 };
 
-// The SDK observation over the source's fenced read RPC only. Unlike the
-// source chainReader, it never runs the persisting binding readback of a
-// retained native intent, whoever's transfer the hash names.
+// An issued payment can be retained on its wallet lane before the intent is written.
+async function hasNativePayment({ journal, pins }, hash) {
+  const intent = await journal?.get?.(INTENT_PREFIX + hash);
+  if (intent) return intent.signedTransaction?.content?.type === 'native';
+  if (!pins || !journal?.entries) return false;
+  return (await journal.entries()).some(([key, row]) => row?.hash === hash && row.signedTransaction?.content?.type === 'native'
+    && samePins(row.networkBinding, pins) && key === nativeWalletLaneKey(pins, row.signedTransaction.content.from));
+}
+
+// An issued payment uses the source's passive reader. No observation here runs the persisting binding readback.
 export async function observeTransferReadOnly({sourceCapability,hash}) {
+  if (sourceCapability.chainReader && await hasNativePayment(sourceCapability, hash)) {
+    const reader = sourceCapability.chainReader();
+    if (reader.observePassiveTransfer) {
+      const observation = { ...await reader.observePassiveTransfer(hash) };
+      delete observation.sourceDisposition;
+      return observation;
+    }
+  }
   const node=sourceNode(sourceCapability);
   return observePayDemTransferCore(hash,{
     getTransactionStatus:async(value)=>{
@@ -80,6 +95,7 @@ export async function observeTransferReadOnly({sourceCapability,hash}) {
       if(answer?.result!==200 || answer.response?.state==='unknown')throw new Error('issued payment observation is unavailable');
       return answer.response;
     },
+    getNetworkInfo:()=>node('getNetworkInfo',{}),
     getTxByHash:(value)=>node('getTxByHash',{hash:value}),
     getBlockByNumber:(blockNumber)=>node('getBlockByNumber',{blockNumber})});
 }

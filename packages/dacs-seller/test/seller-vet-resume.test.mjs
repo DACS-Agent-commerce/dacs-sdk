@@ -7,12 +7,14 @@ import test from 'node:test';
 import { canonicalize, compositeVerificationAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, ownKeyWorld, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { sellerContextScopeHash } = await import('../src/dacs/seller-transport-auth.mjs');
+const { losingNode, spendNumber } = await import('./helpers/lost-write-node.mjs');
+const { withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
 
 const RESUME_TEST = { timeout: 300_000 };
 const PROOF_LIFETIME_MS = 30_000;
@@ -64,7 +66,7 @@ test('in the host\'s orchestrator Vet mode, a first context request whose seller
 
 test('through the context route over the real host in orchestrator Vet mode, a re-hold-withheld seller Vet and buyer Vet each keep the accepted admission running; an ordinary recovery or one with a refused proof sends nothing, and the next context request remains held or returns the stored refusal', RESUME_TEST, async (t) => {
   for (const [index, vet] of VETS.entries()) {
-    const r = await resumeHostWorld(t, { vetResume: true });
+    const r = await ownKeyWorld(t, { vetResume: true });
     const jobId = resumeJob(205 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     const before = r.effects();
@@ -95,7 +97,7 @@ test('for each seller and buyer Vet, on a live accepted recovery attempt under i
       attempts.push({ label: changed.label, writable: options.writable(), aborted: options.signal?.aborted === true });
       return provider.resumeWithheldVet(changed.body ?? given, { ...options, expectedAgreementHash: changed.expectedAgreementHash ?? options.expectedAgreementHash, admitResume });
     };
-    r = await resumeHostWorld(t, { vetResume });
+    r = await ownKeyWorld(t, { vetResume });
     jobId = resumeJob(210 + index);
     const withheld = await withheldVet(r, jobId, vet), { body, retained } = withheld;
     address = withheld.address;
@@ -135,7 +137,7 @@ test('for each seller and buyer Vet, on a live accepted recovery attempt under i
 
 test('for each seller and buyer Vet, while its CREATE is withheld a new seller CREATE is refused indeterminate; after one authorized re-hold resume, a repeat, a fresh-proof retry after refusal and two concurrent explicit recoveries register and broadcast no second transaction and make no new signature', RESUME_TEST, async (t) => {
   for (const [index, vet] of VETS.entries()) {
-    const r = await resumeHostWorld(t, { vetResume: true });
+    const r = await ownKeyWorld(t, { vetResume: true });
     const jobId = resumeJob(215 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     // The next seller CREATE, another job's Vet, is refused as indeterminate while this one is withheld.
@@ -168,7 +170,7 @@ test('for each seller and buyer Vet, while its CREATE is withheld a new seller C
 // first contact is ignored; a capability without the Vet members compensates the failed start as today; a proof for another route
 // refuses with the wire's code as its cause; none transmits.
 async function recoveryAnswers(t) {
-  const r = await resumeHostWorld(t, { vetResume: true }), jobId = resumeJob(225);
+  const r = await ownKeyWorld(t, { vetResume: true }), jobId = resumeJob(225);
   const { address, body } = await withheldVet(r, jobId, VETS[0]);
   const before = r.effects();
   await assertWithheld(r, jobId, await r.send(PATHS.context, jobId, body), address);
@@ -179,14 +181,14 @@ async function recoveryAnswers(t) {
   assert.deepEqual(r.effects(), before, 'nothing was sent');
 
   // A header on a first contact is ignored: another world, with nothing withheld, answers the context and uses no proof.
-  const fresh = await resumeHostWorld(t, { vetResume: true }), freshJob = resumeJob(226), { http } = fresh.world.driver;
+  const fresh = await ownKeyWorld(t, { vetResume: true }), freshJob = resumeJob(226), { http } = fresh.world.driver;
   const issued = await http.challenge(freshJob);
   const first = await http.context(freshJob, issued.body.sessionNonce, { headers: { [DACS_SELLER_RESUME_HEADER]: 'A'.repeat(43) } });
   assert.deepEqual([first.status, first.body.disposition], [200, 'present'], JSON.stringify(first.body));
   assert.deepEqual(fresh.ledgerFiles(), [], 'the header was not verified or used');
 
   // Without the Vet members the failed start ends its admission: a later request gets the signed refusal of a closed admission.
-  const plain = await resumeHostWorld(t), plainJob = resumeJob(227), plainAddress = vetAddress(plain, plainJob, VETS[0]);
+  const plain = await ownKeyWorld(t), plainJob = resumeJob(227), plainAddress = vetAddress(plain, plainJob, VETS[0]);
   const failed = await plain.firstContext(plainJob, { withhold: plainAddress });
   assert.notEqual(failed.answer.body.cause, 'explicit_resume_required', `no withheld answer without the members: ${JSON.stringify(failed.answer.body)}`);
   plain.clock.advance(PAST_LEASE_MS);
@@ -198,7 +200,7 @@ async function recoveryAnswers(t) {
 test('in manual approval mode, an explicit context resume of a withheld seller Vet, and separately of a withheld buyer Vet, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
   for (const [index, vet] of VETS.entries()) {
     let operatorSays = true;
-    const r = await resumeHostWorld(t, { vetResume: true, operator: async () => operatorSays });
+    const r = await ownKeyWorld(t, { vetResume: true, operator: async () => operatorSays });
     const jobId = resumeJob(250 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     const [first, ...others] = approvedLines(r, address);
@@ -228,7 +230,7 @@ test('for each seller and buyer Vet, a release of the job\'s context that begins
   for (const [index, vet] of VETS.entries()) {
     for (const [at, { point, end }] of cases.entries()) {
       let provider = null, ending = null;
-      const r = await resumeHostWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
+      const r = await ownKeyWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
       const jobId = resumeJob(270 + 3 * index + at);
       const { address, body } = await withheldVet(r, jobId, vet);
       const before = r.effects();
@@ -258,18 +260,18 @@ async function endedAdmissions(t) {
   assert.ok(Array.isArray(states) && !states.includes('broadcast-started'), `the stopped history: ${JSON.stringify(states)}`);
   // The operator clears KILL and the host starts again over the child's files.
   rmSync(join(shared.files.dataDirectory, 'KILL'));
-  const afterStop = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept, vetResume: true });
+  const afterStop = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept, vetResume: true });
   observed.push({ case: 'operator stop', ...await closedResume(afterStop, stoppedJob, stoppedBody, vetAddress(afterStop, stoppedJob, VETS[0])) });
 
   // The startup sweep of a restarted host ends the running admission of a re-hold-withheld Vet.
-  const swept = await resumeHostWorld(t, { vetResume: true }), sweptJob = resumeJob(241);
+  const swept = await ownKeyWorld(t, { vetResume: true }), sweptJob = resumeJob(241);
   const sweptVet = await withheldVet(swept, sweptJob, VETS[0]);
   await swept.restart();
   observed.push({ case: 'startup sweep', ...await closedResume(swept, sweptJob, sweptVet.body, sweptVet.address) });
 
   // The running host's sweep timer fires once the admission's attempt lease has ended; the host waits for that sweep as it closes.
   const timer = sweepTimer(t);
-  const running = await resumeHostWorld(t, { vetResume: true }), runningJob = resumeJob(242);
+  const running = await ownKeyWorld(t, { vetResume: true }), runningJob = resumeJob(242);
   const runningVet = await withheldVet(running, runningJob, VETS[0]);
   timer.fire();
   await running.restart();
@@ -284,6 +286,88 @@ async function endedAdmissions(t) {
 test('a context recovery without the header answers 503 seller_stopped with cause explicit_resume_required and sends nothing; a header on a first contact is ignored; a Vet withheld by an operator stop in a child process, an admission ended by the host\'s startup sweep and a direct request\'s admission fenced by the running sweep refuse 409 context_admission_closed after restart with the proof unconsumed; a capability without the Vet members compensates the failed start; a proof for another route refuses with the wire\'s code as its cause; none transmits', { timeout: 1_200_000 }, async (t) => {
   await recoveryAnswers(t);
   await endedAdmissions(t);
+});
+
+// ---- a Vet CREATE that may have left: the same signed request goes on with the attempt that sent it -------------------------------
+
+// The job's context row, the outcome it settled with and its slot, as the host's store keeps them.
+const rowOf = (r, jobId) => withDatabase(join(r.files.dataDirectory, 'transport', 'transport.sqlite'), (db) => {
+  const { state, contextOutcome = null } = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record);
+  return [state, contextOutcome, db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(jobId).state];
+});
+// What a job made the seller do so far: the node's confirmations and broadcasts of each Vet CREATE, the seller Vet's first, and the wallet's
+// transaction signatures since `from`.
+const madeFor = (r, jobId, from) => [...VETS.map((vet) => [r.confirms(jobId, vetAddress(r, jobId, vet)).length, r.broadcasts(jobId, vetAddress(r, jobId, vet)).length]), signatureCount(r) - from];
+const UNDECIDED = [503, 'operation_uncertain'];
+
+/**
+ * The first context request of a new job, whose CREATE of `vet` the node takes but whose broadcast answer is lost, so that nothing shows
+ * whether it landed. `send()` posts that same signed request (again), `land()` lets the CREATE land, and `spend()` has another transaction
+ * use its account number.
+ */
+async function lostVetAnswer(r, jobId, vet) {
+  const address = vetAddress(r, jobId, vet), { http } = r.world.driver, from = signatureCount(r);
+  let sent = null;
+  // A CREATE that did not land reads as unknown, and the node pages the wallet's whole history.
+  losingNode(r, { next: 'lands' });
+  const stop = r.world.addReply((row) => {
+    const call = row.body?.params?.[0], transaction = call?.extra === 'broadcastTx' ? call.data.response.data.transaction : null;
+    if (transaction?.content?.data?.[1]?.metadata?.logicalAddress !== address) return undefined;
+    sent = structuredClone(transaction);
+    return Promise.reject(new Error('TEST the broadcast answer was lost'));
+  });
+  const issued = await http.challenge(jobId), signed = await http.signContext(jobId, issued.body.sessionNonce);
+  const send = async () => { const { status, body } = await http.post(PATHS.context, signed); return [status, body.error ?? body.disposition]; };
+  assert.deepEqual(await send(), UNDECIDED);
+  stop();
+  assert.deepEqual((await r.world.port.artifactAnchor.withheldCreates({ jobId, history: 'earlier-possible' })).map((create) => create.logicalAddress), [address]);
+  const land = () => { r.node.applied.set(sent.hash, sent); r.node.nonce = sent.content.nonce; r.node.save(); };
+  const spend = () => spendNumber(r.node, sent.content.from);
+  return { address, send, land, spend, made: () => madeFor(r, jobId, from) };
+}
+
+test('a first context request whose Vet CREATE may have left keeps its row and slot: the same signed request only reads until the CREATE has landed, then goes on to its answer, with the signatures and writes of a plain start', RESUME_TEST, async (t) => {
+  for (const [index, vet] of VETS.entries()) {
+    const r = await resumeHostWorld(t), plainJob = resumeJob(250 + index), jobId = resumeJob(255 + index), from = signatureCount(r);
+    assert.equal((await r.firstContext(plainJob)).answer.status, 200);
+    const plain = madeFor(r, plainJob, from), ended = rowOf(r, plainJob);
+    const { send, land, made } = await lostVetAnswer(r, jobId, vet), first = made();
+    assert.deepEqual(rowOf(r, jobId), ['running', null, 'live'], vet.name);
+    assert.deepEqual([await send(), made()], [UNDECIDED, first], `${vet.name}: a repeat signs and sends nothing`);
+    land();
+    assert.deepEqual([await send(), made(), rowOf(r, jobId)], [[200, 'present'], plain, ended], vet.name);
+  }
+});
+
+test('the proof that another transaction used the account number of a Vet CREATE that may have left ends the start on its next repeat: nothing is signed or sent in its place, the slot is released, and a later repeat is refused as an ended job', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t), jobId = resumeJob(260), { send, spend, made } = await lostVetAnswer(r, jobId, VETS[0]);
+  spend();
+  // The seller's next write, of another job, finds that transaction as it settles the earlier CREATE.
+  const next = await r.firstContext(resumeJob(261));
+  assert.equal(next.answer.status, 200, JSON.stringify(next.answer.body));
+  const before = made();
+  assert.deepEqual([before.slice(0, 2), rowOf(r, jobId)], [[[1, 1], [0, 0]], ['running', null, 'live']]);
+  assert.deepEqual([await send(), made(), rowOf(r, jobId)], [UNDECIDED, before, ['aborted', null, 'released']]);
+  assert.deepEqual([await send(), made()], [[409, 'context_admission_closed'], before]);
+});
+
+test('a seller killed between the save of its Vet CREATE and its send, and between the send and the save of its answer, signs and sends nothing for that job after the restart: the startup sweep ends the row, whose slot is released only on proof', RESUME_TEST, async (t) => {
+  const cuts = [
+    { name: 'before the send', at: 'confirmTx', lands: false, sent: 0, row: ['compensating', null, 'live'] },
+    { name: 'sent, not landed', at: 'broadcastTx', lands: false, sent: 1, row: ['compensating', null, 'live'] },
+    { name: 'sent and landed', at: 'broadcastTx', lands: true, sent: 1, row: ['settled', 'none', 'released'] },
+  ];
+  for (const [index, { name, at, lands, sent, row }] of cuts.entries()) {
+    const shared = sharedFiles(t), jobId = resumeJob(265 + index), child = await forkResumeChild(t, 'vet-die', shared, { jobId, at, lands });
+    assert.deepEqual([child.code, child.signal], [null, 'SIGKILL'], child.stderr);
+    const { signed, kept, effects } = child.report;
+    assert.deepEqual(effects, { confirmTx: 1, broadcastTx: sent }, name);
+    const r = await resumeHostWorld(t, { files: shared.files, stateFile: shared.stateFile, kept });
+    assert.deepEqual(rowOf(r, jobId), row, name);
+    const { status, body } = await r.world.driver.http.post(PATHS.context, signed);
+    assert.deepEqual([status, body.error], [409, 'context_admission_closed'], name);
+    assert.deepEqual([r.effects(), signatureCount(r), rowOf(r, jobId)], [effects, 0, row], name);
+  }
 });
 
 // How often the running host sweeps unfinished context rows (host.mjs).

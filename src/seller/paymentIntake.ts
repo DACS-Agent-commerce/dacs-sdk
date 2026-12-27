@@ -250,8 +250,8 @@ export type DemosTransferObservation =
   | {
       status: "unavailable";
       reason?: string;
-      /** The node shows the included transfer and its two accounts, but not its amount in a readable form, so a person has to check it. */
-      code: "amount-unreadable";
+      /** The node shows both accounts of an included transfer that needs manual review. */
+      code: "amount-unreadable" | "hash-only-signature";
       payer: string;
       payee: string;
     }
@@ -1388,7 +1388,7 @@ function isDemosTransferObservationValue(
       "status", "reason", ...(placed ? ["blockNumber"] : []), ...(coded ? ["code", "payer", "payee"] : []),
     ]) &&
       (!placed || isSafeUint(value.blockNumber)) &&
-      (!coded || (value.code === "amount-unreadable" &&
+      (!coded || ((value.code === "amount-unreadable" || value.code === "hash-only-signature") &&
         typeof value.payer === "string" && typeof value.payee === "string")) &&
       (value.reason === undefined || typeof value.reason === "string");
   }
@@ -2591,7 +2591,12 @@ export async function verifySellerPaymentIntake(
       if (observed.status === "failed") return reject("demos-transfer-failed");
       if (observed.status === "invalid") return reject("demos-transfer-invalid");
       if (observed.status === "unavailable" && observed.code !== undefined) {
-        // Another account's transfer is not this order's payment, whatever its amount.
+        // A signature outside the inclusion domain cannot settle or refuse an order.
+        if (observed.code === "hash-only-signature") {
+          return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
+            normalizeDemosNativeAddress(observed.payee) === payeeAddress
+            ? indeterminate("demos-hash-only-signature") : indeterminate("demos-unavailable");
+        }
         return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
             normalizeDemosNativeAddress(observed.payee) === payeeAddress
           ? indeterminate(`demos-${observed.code}`)

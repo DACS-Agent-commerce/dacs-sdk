@@ -2573,18 +2573,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
   // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
   // A late report's own check comes first, so a refused one reaches neither.
+  const hashOnly = 'demos-hash-only-signature';
   const observeForClaim = (jobId, late) => (afterPaymentObservation === null && late === undefined ? nativeEvidence.observeDemosTransfer : async (txHash) => {
     const observation = await nativeEvidence.observeDemosTransfer(txHash);
-    if (late !== undefined) assertLateClaim(jobId, txHash, observation?.includedAt, late);
+    const review = late !== undefined && observation?.status === 'unavailable' && observation.code === 'hash-only-signature'
+      ? { status: 'unavailable', code: 'hash-only-signature', payer: observation.payer, payee: observation.payee } : null;
+    if (late !== undefined) assertLateClaim(jobId, txHash, observation?.includedAt, late, review);
     await afterPaymentObservation?.({ jobId, txHash, observation });
-    return observation;
+    if (review) assertLateClaim(jobId, txHash, undefined, late, review);
+    return review ?? observation;
   });
-  // The check of a late report, from the time of the block the node shows: the payment was included before the approval's end, it is no
-  // other order's, and the report is still waited for. Otherwise it names the reason in `late.refused` and throws.
-  function assertLateClaim(jobId, txHash, includedAt, late) {
+  // Review requires a live report and an uncontested order. A claim also requires timely inclusion.
+  function assertLateClaim(jobId, txHash, includedAt, late, review) {
     const id = canonicalSellerSettlementId({ kind: 'demos', txHash });
-    late.refused = !Number.isSafeInteger(includedAt) ? 'late_payment_unproven' : includedAt >= late.includedBefore ? 'late_payment_after_end'
-      : durable.keptSettlementClaim(id) !== null && !hasSettlementCredit(id, jobId) ? 'late_payment_other_order' : late.claimable() ? null : 'late_payment_read_timeout';
+    late.refused = !review && !Number.isSafeInteger(includedAt) ? 'late_payment_unproven' : !review && includedAt >= late.includedBefore ? 'late_payment_after_end'
+      : durable.keptSettlementClaim(id) !== null && !hasSettlementCredit(id, jobId) ? 'late_payment_other_order' : late.claimable(review) ? null : 'late_payment_read_timeout';
     if (late.refused !== null) throw new SellerAgentError(late.refused, 'the late payment report is not taken', 408);
   }
   // Changes the operator's record of this order's payments to check (payments-to-check.mjs). The record decides nothing, so a change
@@ -2601,7 +2604,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId, late) });
-      if (intake.reason === AMOUNT_UNREADABLE && late === undefined) await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now() }));
+      if (intake.disposition === 'indeterminate' && (intake.reason === hashOnly || (intake.reason === AMOUNT_UNREADABLE && late === undefined))) {
+        await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now(), code: intake.reason }));
+      }
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
       if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment)) return { answer: intake.disposition === 'rejected' ? refusedPayment(intake, hash, jobId) : { status: 'indeterminate', reason: intake.reason } };
       network.assertWrite();
@@ -2852,18 +2857,17 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const query = retainedCreateQuery(jobId);
     return query === null ? null : deliverableJournal.readWithheldCreateScope(query);
   }
-  // Whether the job's retained delegated Deliverable CREATE is withheld with its broadcast never invoked: read synchronously, and false
-  // when the journal cannot tell.
-  function paymentWithheldNeverInvoked(jobId) {
+  // A lookup checks the wire lease inside the job lock before counting a prepared CREATE.
+  function paymentWithheldNeverInvoked(jobId, includePrepared = false) {
+    if (typeof includePrepared === 'function') return durable?.withJob(jobId, () => includePrepared() && paymentWithheldNeverInvoked(jobId, true));
     const query = retainedCreateQuery(jobId);
-    try { return query !== null && query.expectedJournalId === deliverableJournal.journalId && deliverableJournal.withheldMarkerOf(query) === 'withheld'; } catch { return false; }
+    if (query === null || query.expectedJournalId !== deliverableJournal.journalId) return false;
+    try { const marker = deliverableJournal.withheldMarkerOf(query); return marker === 'withheld' || (includePrepared && marker === 'prepared'); } catch { return false; }
   }
-  // The resume answer in place of `result`, an unfinished result of the delegated payment of `jobId` running now, while its
-  // Deliverable CREATE is withheld with its broadcast never invoked; otherwise `result` unchanged.
   function delegatedWithheldAnswer(jobId, result) {
     const finished = Object.hasOwn(result, 'answer') && !isPendingPaymentAnswer(result.answer);
     if (finished || isResumeAnswer(result.error) || readDelegatedPaymentCreate()?.jobId !== jobId) return result;
-    return paymentWithheldNeverInvoked(jobId) ? { error: resumeRequired() } : result;
+    return paymentWithheldNeverInvoked(jobId, true) ? { error: resumeRequired() } : result;
   }
   // Runs `work()` as the delegated payment of `jobId`: fresh with a null `scope`, else as the buyer's explicit resume of the retained
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
@@ -2879,8 +2883,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
   // A payment that the buyer reports after its approval ended (seller-delegated-command.mjs): the ordinary payment entry, once the chain shows
   // the transfer in a block before `includedBefore`, the end the buyer's wallet signed, and `claimable()`, asked last, still answers true.
-  // Work that a stopped seller saved goes on from where it is, with a kept CREATE that was never sent as its own bytes; finished work is only
-  // read back. A CREATE withheld by a stop or by its approval stays for a person. Rejects when the payment is not taken, with nothing of it saved.
+  // A late report may send the kept bytes of a prepared CREATE after approval. It refuses a live marker of 'withheld'
+  // and only reads back finished work. A failed read can leave a prepared CREATE for another report.
   async function latePayment({ includedBefore, claimable, ...payment }) {
     const { jobId } = payment, late = { includedBefore, claimable, refused: null };
     const refuseLate = (code) => { throw new SellerAgentError(code, 'the late payment report is not taken', 408); };
@@ -2895,6 +2899,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       assertLateClaim(jobId, work.txHash, work.intake.settlementIdentity.includedAt, late);
     }
     const answer = await withPaymentResume({ jobId, scope }, () => submitPayment(payment, { late }));
+    if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
     if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
     return answer;
   }
@@ -2945,7 +2950,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           const recover = () => recoverTransport({ ...input, readOnly, transport: recovery });
           result = await withheldAnswer(path, jobId, await resumeAdmission.run(admission, scoped ? () => runWithAskLimit(() => 0, () => transportAuthority.run(recovery, recover))
             : input.ownRun === true ? () => transportAuthority.run(recovery, recover) : recover), admission);
-          if (scoped) result = delegatedWithheldAnswer(jobId, result);
+          // An ordinary report also needs an unanswered command matching the latest wire attempt.
+          if (recovery !== undefined && !readOnly) result = delegatedWithheldAnswer(jobId, result);
         }
         const outcome = transportOutcome(path, result, { retained: retainedWork(path, jobId), recovering: true, readOnly, scopedResume: scoped });
         if (outcome.settle) await transport?.settle(outcome);

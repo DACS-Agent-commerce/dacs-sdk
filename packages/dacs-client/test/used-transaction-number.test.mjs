@@ -96,6 +96,7 @@ test('a handoff that read the number before a cancelled purchase settled with it
   await assertHandoffRefused(w, next, async () => { verifying = read(w, earlier, H1); await Promise.race([settled, verifying]); });
   assert.equal((await verifying).verification.outcome, 'verified');
   w.chain.getAddressNonce = async () => USED_NONCE;
+  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] });
   const retried = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
   assert.equal(retried.payload.content.nonce, USED_NONCE + 1);
 });

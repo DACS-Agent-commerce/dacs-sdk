@@ -1362,6 +1362,16 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   buyer cannot send a Vet resume yet: the signed `state` read gives a `resumeHint` only
   once a proposal exists, which a withheld Vet precedes, so that purchase ends at the
   sweep and the buyer starts a new one.
+- A context start also keeps its admission running when the outcome of one of its Vet
+  writes is unknown after the signed CREATE may have left. The answer is the unsigned
+  `503 operation_uncertain`. The same request sent again only looks the kept write up; it
+  never signs or sends that write, or another in its place, again. Once the record reads
+  back with the kept bytes and hash, the start goes on: it writes what it has not written
+  yet and gives its normal answer. A CREATE that can never land, because another
+  transaction used its account number, ends the start. A clock, a missing record or a
+  failed read proves nothing: such a start stays open until the admission sweep at its
+  deadline or at the next startup. It counts against the same limits as any other start.
+  A start that failed before anything could have left ends at once.
 - Without the next option, a Deliverable CREATE the capability signed but did
   not broadcast (or that the node dropped) reads back as a plain absence, and the
   order stays held: only the capability's own journal could send it again.
@@ -1377,16 +1387,20 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   or sent); the agent passes its job fence and settlement-credit check. Both
   also require the agent's own admission of the payment running now
   (`paymentCreateAdmission`, else `session_scope_refused`), so only the agent
-  calls them. A delegated payment's CREATE whose send stopped before any
-  broadcast (the operator declined the send approval, for example) is kept
-  withheld: only the buyer's explicit resume sends it, and the payment command
-  answers a signed `503 seller_stopped` with cause `explicit_resume_required`.
-  The signed `state` answer's `resumeHint` then names that CREATE on the payments
-  route. The buyer, who holds no session key to sign a resume proof, resumes with
-  a new payment command carrying the suspended body and the unsigned
-  `x-dacs-explicit-resume-scope` pointer to that hint, while its delegated
-  capability is live; the seller compares the pointer with the CREATE it kept and
-  sends those bytes once (`docs/dacs-seller-http-v1.md`, "Resuming a delegated payment").
+  calls them. The journal keeps a delegated payment's signed CREATE before
+  asking for send approval. If the operator declines, the package key leaves
+  the payment command pending with an unsigned `503 operation_uncertain`.
+  A seller-supplied key object can sign a `503 seller_stopped` with cause
+  `explicit_resume_required` for replay. A stop during approval can leave
+  the buyer without an answer.
+  With either key, once the attempt ends without an outcome or its open
+  lease expires, the payments `resumeHint` in fresh signed `state` suffices
+  even without a signed suspension. While the delegated capability is live,
+  the buyer sends a new payment command with the original body and the
+  unsigned `x-dacs-explicit-resume-scope` pointer from that hint. The seller
+  checks the retained claim and the exact journal scope, then asks for
+  approval to send the same bytes. A possible broadcast permits readback
+  only. See `docs/dacs-seller-http-v1.md`, “Resuming a delegated payment”.
   `submitAuthorized` is the capability's `submitAuthorized` (and `submit`): it
   signs once, keeps the exact signed CREATE before it broadcasts it, and
   answers `{ status: "accepted", reconciliationId }`. `signCreate` is asked for
@@ -2504,6 +2518,19 @@ amount is missing or malformed. The seller answers `indeterminate` with reason
 `demos-amount-unreadable`. It delivers nothing, claims no settlement and does not call the payment
 paid, rejected or failed. A later request for the same transfer is judged on a new read.
 
+An owner can sign the transaction hash just before the signature domain activates. If a
+confirmed block from activation through 50 blocks later includes that transfer, the seller
+records `demos-hash-only-signature` for the matching accounts. The order stays open for
+manual review. Restarting the seller does not settle it. Keep the receipt and do not pay again.
+Check the confirmed transfer against the order: hash, execution, payer, payee and amount. The SDK has no
+manual acceptance or refund for this case. If the payment is confirmed for this order and nothing was
+delivered or refunded, arrange one refund to the verified payer outside the SDK and record it with the
+order and the original transfer.
+
+The seller checks a signed Deliverable once more right before it is sent. A check that has to wait leaves
+the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
+sending begins, only the chain decides, also after a restart.
+
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
 ```text
@@ -2566,7 +2593,10 @@ the state lock and the factory, and releases the lock). The host signs the disco
 document it serves at `/.well-known/dacs-seller.json`, each read answer and each refusal through
 `readOnlyAnswerSigner`, so a re-held host still answers them (its discovery document then says
 `ready: false`). A refusal body is exactly
-`{ error, message }`; a cause is at the end of the message as `(cause: <cause>)`. Every other
+`{ error, message }`; a cause is at the end of the message as `(cause: <cause>)`. The refusal of a
+delegated command is signed only when the proposal's own body makes it final, and then in one form:
+the canonical `{ request, result: { answer: { error, message } } }` of that command, whose request names
+the context scope hash the seller itself holds for the command. Every other
 answer is signed with `sign` inside a short pass of the host's effect boundary, so it waits behind
 any pass that holds the boundary's fence, for up to 10 seconds (`tp1_fence_timeout`).
 
@@ -2710,10 +2740,7 @@ the delivery, or the exact bytes of a CREATE that was signed and never sent. A f
   end), `late_payment_unproven`, `late_payment_other_order` (the transfer is another order's), `late_payment_withheld`,
   `late_payment_read_timeout`, `late_payment_busy`, or the code of the check that failed.
 
-Two cases wait for a person. For `late_payment_after_end`, look the transfer up on the chain by the hash the buyer kept, then settle the
-order with the buyer or take it through the agent's `submitPayment`, which has no such limit. For `late_payment_withheld`, a stop or
-the send approval held the order's CREATE back, and no late report sends it. Once the order is delivered, the buyer's next report reads
-the delivery.
+Two cases wait for a person. For `late_payment_after_end`, look up the transfer on the chain by the hash the buyer kept, then settle the order with the buyer or take it through the agent's `submitPayment`, which has no such limit. For `late_payment_withheld`, check the order's Deliverable journal. A late report refuses a CREATE marked `withheld`. If the CREATE is still `prepared`, a report can return `held` while readback is unavailable. A later report that passes the checks can obtain send approval and send the kept bytes once. After delivery, the buyer's next report reads the result.
 
 #### Session answers
 

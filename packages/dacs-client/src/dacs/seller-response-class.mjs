@@ -58,8 +58,16 @@ const isObject = (value) => value !== null && typeof value === 'object' && !Arra
 const isNonterminalPayment = (body) => body.status === 'payment-evidenced'
   && (!DELIVERY_FINAL_VALUES.has(body.delivery?.status) || body.delivery?.evidencePublication === 'held-readback-only');
 
+// Only the complete signed commitment notice identifies a withheld CREATE on these routes.
+const WITHHELD_COMMITMENT = "explicit_resume_required: this request's CREATE was withheld before any possible transmission; send"
+  + " an explicit resume once this attempt's lease has ended (an earlier one is answered seller_effect_pending and its proof is not used) (cause: explicit_resume_required)";
+
 function classifySigned(status, body, { path, continuation, newPurchase }) {
   const code = typeof body.error === 'string' ? body.error : undefined;
+  if (status === 503 && code === 'seller_stopped' && (path === PATHS.commitments || path === PATHS.commitmentSignature)
+    && Object.keys(body).sort().join() === 'error,message' && body.message === WITHHELD_COMMITMENT) {
+    return { answerClass: SUSPENDED, code, cause: 'explicit_resume_required' };
+  }
   if (status === 200) {
     const nonterminal = NONTERMINAL_VALUES.has(body.status) || NONTERMINAL_VALUES.has(body.disposition) || isNonterminalPayment(body);
     return answer(PROGRESS_PATHS.has(path) && nonterminal ? PROGRESS : RESULT);
@@ -76,7 +84,8 @@ function classifySigned(status, body, { path, continuation, newPurchase }) {
  * Classifies one seller answer by the seller answer table.
  * `verified` is `{status, signed: true, body}` built by the transport after the wire verified the answer, or null when no answer arrived.
  * `context` is the adapter's own record of the request: `path` (a seller route), `dispatched` (false only for a failure before the request left), `continuation` (the request carried a capability the client minted) and `newPurchase` (the adapter's durable records establish a new purchase).
- * Returns `{answerClass, code}`: `code` is the seller's `error` string when it sent one. Throws TypeError for a record whose context says nothing was dispatched.
+ * Returns the answer class, the seller's error code when present and the cause of a verified commitment notice.
+ * Throws TypeError for a record whose context says nothing was dispatched.
  */
 export function classifySellerAnswer(verified, context) {
   if (verified === null) return answer(context.dispatched ? UNKNOWN : NOT_SENT);

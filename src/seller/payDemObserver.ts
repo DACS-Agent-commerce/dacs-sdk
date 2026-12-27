@@ -1,6 +1,8 @@
 import { types as nodeTypes } from "node:util";
 
-import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { sha256Hex } from "../canonical/hash.js";
+import { snapshotCanonicalJsonRead, snapshotWireJsonRead } from "../canonical/snapshot.js";
+import { demosSignedBy, demosSignedMessage } from "../crypto/demosTransactionSignature.js";
 import {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
@@ -145,6 +147,100 @@ function recordNonce(value: unknown): number | null {
   return safeUint(value);
 }
 
+// The node projects counts to text, OS amounts to numbers and the edit hash to the
+// transaction hash. A wallet can approve a sorted send before or after the
+// reference block is attached. Only an exact digest decides.
+const SEND_ORDER = ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee"];
+const APPROVED_ORDER = [...SEND_ORDER].sort();
+const APPROVED_WITH_REFERENCE = [...SEND_ORDER, "reference_block"].sort();
+const projectedOs = (value: unknown) => safeUint(value) === null ? value : String(value);
+
+function hasTransactionHash(content: Record<string, unknown>, hash: string, attrs: unknown): boolean {
+  const matches = (value: unknown) => sha256Hex(JSON.stringify(value)) === hash;
+  if (matches(content)) return true;
+
+  const { transaction_fee: fee, gcr_edits: edits } = content;
+  if (!isRecord(fee) || !Array.isArray(edits)) return false;
+  const operation: unknown = Array.isArray(content.data) ? content.data[1] : null;
+  const amount = isRecord(operation) && operation.nativeOperation === "send" && Array.isArray(operation.args)
+    ? readNativeSendAmount(content.amount, operation.args[1])
+    : null;
+  const signed: Record<string, unknown> = {
+    ...content,
+    amount: amount?.status === "readable" ? amount.amountOs : projectedOs(content.amount),
+    nonce: recordNonce(content.nonce) ?? content.nonce,
+    timestamp: recordNonce(content.timestamp) ?? content.timestamp,
+    transaction_fee: {
+      ...fee,
+      network_fee: projectedOs(fee.network_fee),
+      rpc_fee: projectedOs(fee.rpc_fee),
+      additional_fee: projectedOs(fee.additional_fee),
+    },
+    gcr_edits: edits.map((edit: unknown) =>
+      isRecord(edit) && edit.txhash === hash ? { ...edit, txhash: "" } : edit),
+  };
+  const referenceBlock = isRecord(attrs) ? safeUint(attrs.reference_block) : null;
+  const forms: Record<string, unknown>[] = referenceBlock !== null && !Object.hasOwn(signed, "reference_block")
+    ? [signed, { ...signed, reference_block: referenceBlock }] : [signed];
+  for (const form of forms) {
+    for (const order of [SEND_ORDER, APPROVED_ORDER, APPROVED_WITH_REFERENCE]) {
+      const keys = [...order, "from_ed25519_address", "gcr_edits"];
+      if (Object.hasOwn(form, "reference_block") && !keys.includes("reference_block")) keys.push("reference_block");
+      if (Object.keys(form).length !== keys.length || !keys.every((key) => Object.hasOwn(form, key))) continue;
+      const candidate = Object.fromEntries(keys.map((key) => [key, form[key]]));
+      if (matches(candidate)) return true;
+      // A numeric send can identify the parties for review but cannot establish the amount.
+      if (amount?.status === "unreadable" && safeUint(content.amount) !== null &&
+          matches({ ...candidate, amount: content.amount })) return true;
+    }
+  }
+  return false;
+}
+
+// Only the account owner's signature authenticates the debit. With another
+// signing key, the owner's Ed25519 signature travels beside the primary one.
+async function verifiedBody(
+  hash: string,
+  tx: unknown,
+  blockNumber: number,
+  readNetwork: (() => Promise<unknown>) | undefined,
+): Promise<"verified" | "hash-only" | null> {
+  try {
+    const requested = canonicalTxHash(hash);
+    if (!readNetwork || !requested || !isRecord(tx) || canonicalTxHash(tx.hash) !== requested ||
+        safeUint(blockNumber) === null || safeUint(tx.blockNumber) !== blockNumber) return null;
+    const { content, signature } = tx;
+    if (!isRecord(content) || !isRecord(signature)) return null;
+    const owner = typeof content.from_ed25519_address === "string"
+      ? normalizeDemosNativeAddress(content.from_ed25519_address) : null;
+    if (!owner || typeof content.from !== "string" || !content.from.trim() ||
+        typeof signature.type !== "string" || !signature.type || typeof signature.data !== "string" || !signature.data ||
+        !hasTransactionHash(content, requested, tx.attrs)) return null;
+    const direct = normalizeDemosNativeAddress(content.from) === owner;
+    if (direct !== (signature.type === "ed25519")) return null;
+    const proof = direct ? signature : { type: "ed25519", data: tx.ed25519_signature };
+
+    const rig = selectedRig();
+    const info = snapshotCanonicalJsonRead(await readNetwork(), "pay-DEM signature domain");
+    const network = unwrapNodeResponse(info);
+    if (network.status !== "ok" || !isRecord(network.value) || Object.hasOwn(network.value, "error")) return null;
+    rig?.assertNetwork(network.value);
+    if (rig && blockNumber < rig.profile.signatureDomainActivationHeight) return null;
+    const message = demosSignedMessage(network.value, requested, blockNumber);
+    if (message === null) return null;
+    if (demosSignedBy(`0x${owner}`, message, proof)) return "verified";
+    // A hash-only proof in the activation window is evidence for manual review only.
+    if (rig || message === requested || tx.status !== "confirmed") return null;
+    const forks = network.value.forks;
+    const domain = isRecord(forks) ? forks.signatureDomain : null;
+    const activation = isRecord(domain) ? safeUint(domain.activationHeight) : null;
+    if (activation === null || activation === 0 || blockNumber - activation > 50) return null;
+    return demosSignedBy(`0x${owner}`, requested, proof) ? "hash-only" : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Whether `value` is an amount as a node writes it: a safe whole number, or a whole number as text. */
 function isAmount(value: unknown): value is string | number {
   return typeof value === "string" ? INTEGER_RE.test(value) : safeUint(value) !== null;
@@ -204,6 +300,8 @@ export interface PayDemObservationClient {
   getTransactionStatus(txHash: string): Promise<unknown>;
   getTxByHash(txHash: string): Promise<unknown>;
   getBlockByNumber(blockNumber: number): Promise<unknown>;
+  /** An included transaction needs the signature domain of its network. */
+  getNetworkInfo?(): Promise<unknown>;
 }
 
 export interface PayDemSellerObserver {
@@ -255,6 +353,7 @@ export async function observePayDemTransferCore(
   const requestedHash = canonicalTxHash(txHash);
   if (!requestedHash) return invalid("transaction hash is not 32-byte hex");
 
+  let getNetworkInfo: PayDemObservationClient["getNetworkInfo"];
   let getTransactionStatus: PayDemObservationClient["getTransactionStatus"];
   let getTxByHash: PayDemObservationClient["getTxByHash"];
   let getBlockByNumber: PayDemObservationClient["getBlockByNumber"];
@@ -262,6 +361,9 @@ export async function observePayDemTransferCore(
     // Capture every authority method together, before the first await. Reading
     // methods after the status response would allow a mutable client to splice
     // a fabricated transaction/body view into an otherwise trusted status read.
+    if (stableDataProperty(client, "getNetworkInfo", "pay-DEM observation getNetworkInfo").found) {
+      getNetworkInfo = stableMethod<() => Promise<unknown>>(client, "getNetworkInfo", "pay-DEM observation getNetworkInfo");
+    }
     getTransactionStatus = stableMethod(
       client,
       "getTransactionStatus",
@@ -343,7 +445,7 @@ export async function observePayDemTransferCore(
       getTxByHash(requestedHash),
       getBlockByNumber(statusBlockNumber),
     ]);
-    transactionValue = snapshotCanonicalJsonRead(
+    transactionValue = snapshotWireJsonRead(
       rawTransaction,
       "pay-DEM transaction body",
     );
@@ -398,6 +500,23 @@ export async function observePayDemTransferCore(
     (value) => canonicalTxHash(value) === requestedHash,
   )) {
     return behindStatus("block transaction list");
+  }
+  const proof = await verifiedBody(requestedHash, transaction, blockNumber, getNetworkInfo);
+  if (proof === "hash-only") {
+    const { content } = transaction;
+    const send = Array.isArray(content.data) && content.data.length === 2 && content.data[0] === "native"
+      ? content.data[1] : null;
+    const payer = typeof content.from_ed25519_address === "string"
+      ? normalizeDemosNativeAddress(content.from_ed25519_address) : null;
+    const payee = typeof content.to === "string" ? normalizeDemosNativeAddress(content.to) : null;
+    if (content.type !== "native" || !payer || !payee || !isRecord(send) || send.nativeOperation !== "send" ||
+        !Array.isArray(send.args) || (send.args.length !== 1 && send.args.length !== 2) || typeof send.args[0] !== "string" ||
+        normalizeDemosNativeAddress(send.args[0]) !== payee) return unreadable("signed transaction");
+    return { status: "unavailable", code: "hash-only-signature", payer, payee,
+      reason: "the payment signature covers only the hash after domain activation" };
+  }
+  if (!proof) {
+    return unreadable("signed transaction");
   }
   // A failed record settles the payment only in the confirmed block that lists it.
   if (bodyFailed) {
@@ -617,6 +736,7 @@ export function createPayDemSellerObserver(
   };
 
   const client: PayDemObservationClient = {
+    getNetworkInfo: () => nodeCall("getNetworkInfo", {}),
     getTransactionStatus: (hash) =>
       nodeCall("getTransactionStatus", { hash }),
     getTxByHash: (hash) => nodeCall("getTxByHash", { hash }),

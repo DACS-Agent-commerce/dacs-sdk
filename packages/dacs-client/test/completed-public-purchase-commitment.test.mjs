@@ -2,8 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
+import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { sessionRequestKey } from '../src/dacs/seller-session-records.mjs';
 
 const { driveCompletedPublicPurchase: drive } = await import('../src/index.mjs');
+const { state: STATE, commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
 
 const SELLER_LEASE_MS = 300000, CAPABILITY_MS = 600000, APPROVAL_MS = 1800000;
 const COMMITMENT = 'FinalityCommitmentRecord';
@@ -30,6 +33,9 @@ async function stoppedAt(t, point) {
   return w;
 }
 
+// The buyer's wait after an unsigned undecided answer.
+const ASK_GAP_MS = 5_000;
+
 // One run that only rechecks and refuses with `code`, naming the purchase; it has no other effect.
 async function refusedRun(w, code, message, inputs = w.inputs) {
   const before = effects(w), calls = w.events.calls.length;
@@ -46,12 +52,25 @@ async function refusedRun(w, code, message, inputs = w.inputs) {
 const ENDS = String.raw`; the seller can be asked and a payment started until \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
 const UNREAD = told('could not be read: the answer is missing or unclear, which is not a refusal by the seller; run again after five minutes');
 
+async function undecidedCommitment(w) {
+  const sent = w.events.sent.length;
+  await refusedRun(w, 'commitment_unverified', UNREAD);
+  const { id } = w.events.sent.at(-1), { protocol } = w.operation().state;
+  assert.deepEqual(w.events.sent.slice(sent).map((request) => protocol.delegatedCommandHandoffs[request.id]?.route),
+    [STATE, STATE, COMMITMENTS], 'a recheck reads the Agreement state twice and asks for the commitment once');
+  const entry = protocol.delegatedCommandHandoffs[id];
+  assert.equal(protocol.sellerRequests[sessionRequestKey(id)].undecided, true);
+  assert.deepEqual([entry.stage, entry.answer, entry.refusal], ['pending', undefined, undefined]);
+  return id;
+}
+
 test("a purchase whose seller stopped at its commitment goes on after restarts with one Agreement, one commitment and one payment", async t => {
   for (const [point, commitments] of [['before', 0], ['during', 1], ['after', 1]]) await t.test(point, async row => {
     const w = await stoppedAt(row, point);
     assert.deepEqual(effects(w), { agreements: 1, commitments, payments: 0, sellerCommitments: commitments, buyerMessages: 4, buyerWrites: 1, paymentAttempts: 0 });
     await refusedRun(w, 'commitment_unverified', UNREAD);
     await w.restartSeller();
+    w.advanceTime(ASK_GAP_MS);
     await w.reopen();
     if (point === 'after') {
       w.loseAnswer('protocolRecheck');
@@ -59,8 +78,9 @@ test("a purchase whose seller stopped at its commitment goes on after restarts w
       w.node.intercept = () => new Response('{}', { status: 503 });
       await refusedRun(w, 'commitment_unverified', UNREAD);
       w.node.intercept = null;
+      w.advanceTime(ASK_GAP_MS);
     } else {
-      await refusedRun(w, 'commitment_required', told('still has no seller commitment; the seller last answered 409 peer_request_replayed; run again after five minutes'));
+      await undecidedCommitment(w);
       w.advanceTime(SELLER_LEASE_MS + 1);
     }
     await w.reopen();
@@ -135,10 +155,11 @@ test("a purchase that goes on at the commitment keeps the Vet references it save
 test("the message of a recheck names the seller's last answer by its code and says when to run again", async t => {
   const w = await stoppedAt(t, 'during');
   await w.restartSeller();
-  await refusedRun(w, 'commitment_required', told('409 peer_request_replayed; run again after five minutes'));
+  w.advanceTime(ASK_GAP_MS);
+  const id = await undecidedCommitment(w);
   const saved = w.operation().state.protocol, attempt = saved.attempts.at(-1), end = Math.min(saved.sessionBegin.scope.expiresAt, saved.sessionCommandCapability.expiresAt);
   const answered = (status, error) => p => {
-    for (const entry of Object.values(p.delegatedCommandHandoffs)) if (entry.refusal) entry.refusal = { status, error, message: 'TEST' };
+    Object.assign(p.delegatedCommandHandoffs[id], { stage: 'answered', refusal: { status, error, message: 'TEST' } });
   };
   const attempted = change => p => { Object.assign(p.attempts.at(-1), change); };
   const at = (scope, capability, time) => p => {
@@ -148,6 +169,7 @@ test("the message of a recheck names the seller's last answer by its code and sa
   };
   const TOO_SHORT = /too little time is left for a payment of .* Nothing was paid$/;
   const permitted = (until, time) => p => { at(end, end, time)(p); p.sessionDelegation.payload.expiresAt = until; };
+  await checkMessage('commitment_required', told('still has no seller commitment; the seller last answered 409 peer_request_replayed; run again after five minutes'));
   for (const [name, code, message, edit] of [
     ['an expired request', 'commitment_required', told('the seller last answered 408 peer_expired; run again now'), answered(408, 'peer_expired')],
     ['a busy seller', 'commitment_required', told('the seller last answered 503 seller_busy; run again after five minutes'), answered(503, 'seller_busy')],
@@ -168,7 +190,10 @@ test("the message of a recheck names the seller's last answer by its code and sa
     ['just more than twelve minutes before it', 'commitment_required', new RegExp('run again after five minutes; the seller can be asked and a payment started until ' + new Date(end - 480000).toISOString() + '$'), permitted(end - 60000, end - 780001)],
     ['the end of the purchase approval', 'session_key_expired', /has ended, so/, p => { at(end + 1, end + 1, end)(p); p.sessionBegin.approvalSnapshot.currentDeadline = end; }],
     ['a suspended purchase', 'invalid_state', /is suspended, so its seller is asked nothing until it is resumed by name$/, p => { p.sellerSuspension = { id: 'TEST' }; }],
-  ]) await t.test(name, async () => {
+  ]) await t.test(name, () => checkMessage(code, message, edit));
+
+  // Only the rechecked portal view models a commitment with a saved signed refusal.
+  async function checkMessage(code, message, edit) {
     let rechecked = false;
     const read = w.inputs.purchaseService.portalOperation;
     const inputs = w.replace('protocolRecheck', async () => { w.events.calls.push('protocolRecheck'); rechecked = true; });
@@ -176,12 +201,13 @@ test("the message of a recheck names the seller's last answer by its code and sa
       const operation = structuredClone(await read(...args)), { protocol } = operation.state;
       if (rechecked) {
         protocol.attempts.push({ ...attempt });
-        edit(protocol);
+        answered(409, 'peer_request_replayed')(protocol);
+        edit?.(protocol);
       }
       return operation;
     };
     await refusedRun(w, code, message, inputs);
-  });
+  }
 });
 
 test("a purchase that has less than seven minutes of its approval left before its payment is handed out pays nothing and frees the wallet", async t => {
@@ -226,6 +252,7 @@ test("a payment that was handed out goes on in the last minute of the approval, 
     const { id } = w.operation(), { accountId, purchaseService } = w.inputs;
     assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true, 'the wallet proves that it signed nothing');
     await w.nextListing();
+    await w.reviewOrder(id);
     await drive(w.inputs);
     assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
   });

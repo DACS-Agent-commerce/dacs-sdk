@@ -148,14 +148,18 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   // The approval that keeps sign lines (composeSellerApproval in policy mode) is the one that reconciles them. It decides every write
   // by such a line but a Listing.
   const needsSignLine = (request) => typeof approve.reconcile === 'function' && request?.content?.artifactKind !== 'Listing';
-  const outcomeOf = (attempt, result) => !attempt.sent ? (attempt.left ? 'unknown' : 'released')
+  // The key was asked for a Vet write that no node was given: whether it signed is not known, so its line stays open.
+  const vetKeyAsked = (attempt, request) => attempt.signing && attempt.asked && request.content.artifactKind === 'CompositeVerificationRecord';
+  const outcomeOf = (attempt, result, request) => !attempt.sent
+    ? (attempt.left || vetKeyAsked(attempt, request) ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
   const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
-      try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
-      // Nothing of this process works on a transaction it gave to a node to confirm and did not send: its line is handed to the proof.
-      if (attempt.left && !attempt.sent) announceWalletAsk(request);
+      try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
+      // Nothing of this process works on a transaction it gave to a node to confirm and did not send, or on a Vet write its key was
+      // asked for: its line is handed to the proof, which ends it only once the chain shows that nothing signed for it can run.
+      if ((attempt.left || vetKeyAsked(attempt, request)) && !attempt.sent) announceWalletAsk(request);
     }
   }
   // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.

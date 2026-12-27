@@ -259,7 +259,7 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
  * request's tuple; `assertLive()` throws once the request or its delegation has expired), `sign` signs an answer under the tuple
  * kept for the job (`undefined` for a request that names another seller, which cannot be signed for: its refusal goes out
  * unsigned; for an admitted payment request that has expired when the key would sign it throws `peer_expired` 408 and signs
- * nothing), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
+ * nothing; a delegated command's final refusal comes with the key's `evidence` for it), `encode` admits the text a stored answer keeps, and `store` is the wire-effect adapter: it reserves through the
  * reservation coordinator and ends each attempt through the completion port. Deferred reserve rechecks expiry; an expired recovery
  * claim grants read-only work and settles no retry or null end, except a payment's: once its request is reserved, neither the
  * request's age nor its delegation's end stops the payment's work. `readbackOnly()` reads the clock each time too. Throws a TypeError
@@ -395,7 +395,7 @@ export function wireAuthenticator(wire, agent) {
       admitted.set(request, { checked: { body, reserve: async () => reserve() }, retainedWork: false });
       return { body: structuredClone(body), read: false, readbackOnly: () => false, recheck: async () => {}, delegation: null };
     },
-    sign: async (request, status, text) => {
+    sign: async (request, status, text, evidence) => {
       if (request.seller !== wire.signer.claim) return undefined;
       const signWith = (signer) => signWireResponse(request, status, text, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(request.jobId), now: wire.now() });
       // Both are asked again right before the key signs. Only a freshly opened request has admission deadlines: a replay-only lookup
@@ -411,7 +411,7 @@ export function wireAuthenticator(wire, agent) {
         return !admitted.has(request) || !expired(request);
       };
       // The read-only role refuses with what the check threw as its cause.
-      try { return await wire.answers.signAnswer({ request, status, text, live, assertUnexpired }, signWith); } catch (error) { throw error?.cause?.code === 'peer_expired' ? error.cause : error; }
+      try { return await wire.answers.signAnswer({ request, status, text, live, assertUnexpired, evidence }, signWith); } catch (error) { throw error?.cause?.code === 'peer_expired' ? error.cause : error; }
     },
   });
 }

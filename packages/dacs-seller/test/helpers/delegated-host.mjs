@@ -15,11 +15,12 @@ import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
 import { DELEGATED_COMMANDS_PATH } from '../../src/dacs/seller-delegated-commands.mjs';
 import { sellerContextScopeHash } from '../../src/dacs/seller-transport-auth.mjs';
 import { commandOf, derivedOf } from './delegated-command-world.mjs';
-import { KEY, seamedSellerHost } from './delegated-custody-fixture.mjs';
+import { KEY, seamedSellerHost, transportPath } from './delegated-custody-fixture.mjs';
 import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, PROOF_DOMAIN, jobOf } from './delegated-session-routes-world.mjs';
 import { fetchAsHost } from './listener-host.mjs';
 import { demToOs, nativePaymentWorld } from './native-payment-wire-fixture.mjs';
 import { signatureCommitmentSource, withCommitmentOnSignature } from './signature-commitment-options.mjs';
+import { askedToSign, orderState } from './undecided-answer.mjs';
 import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 const DERIVED_HEADER = 'x-dacs-derived-request';
@@ -79,7 +80,10 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * - `interceptNextBaseCall(method, replacement)`: the next call to the agent method `method` of `BASE_METHODS`, on this host or a
  *   restarted one, is counted in `counts.baseCalls` and answered by `replacement(...args)` (a throw propagates) in place of the method;
  *   every later call runs the method;
- * - `native`: the native payment world;
+ * - `native`: the native payment world, and `seller` its seller's claim;
+ * - `asked`: what the command path asked the key to sign, signed or not, in order (askedToSign), each with `state`, the job's `order` when
+ *   the key was asked;
+ * - `order(jobId)`: the state of a job's order at the seller, with the seller wallet's number and the CREATEs at the node (orderState);
  * - `agent()`: the seller agent of the host started last.
  * A session of another world is refused with a `TEST` error.
  */
@@ -88,6 +92,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
   let native = null, failing = null, pausing = null, intercepting = null, binding = null, sessionCount = 0, hostAgent = null, ordinary = false;
+  const asked = [];
   const counts = { proofReads: 0, discoveryReady: null, delegatedSignatures: 0, responseSignatures: 0, contextChallenges: 0, commandScopes: [], signatureCommitments: 0,
     baseCalls: Object.fromEntries(BASE_METHODS.map((name) => [name, 0])),
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
@@ -103,7 +108,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       return { handlers: made.handlers, command: async (ctx) => {
         counts.commandScopes.push(ctx.explicitResumeScope);
         const answer = await made.command({ ...ctx,
-          signCommandAnswer: async (input) => { const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
+          signCommandAnswer: async (input) => { const ask = askedToSign(input); asked.push({ ...ask, state: order(ask.request.jobId) }); const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
         if (pausing === null) return answer;
         const held = pausing;
         pausing = null;
@@ -292,6 +297,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     ordinary = true;
     try { await native.restart(); } finally { ordinary = false; }
   };
-  return { restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
+  const order = (jobId) => orderState(transportPath(native.dataDirectory), jobId, { number: native.node.accountNonce(native.sellerKey.address), creates: native.node.applied.length });
+  return { seller, asked, order, restart: () => native.restart(), restartOrdinary, session, payload, paymentTransfer, command, verifyPeer, lookupWith: native.lookupWith, createsAt: native.createsAt, counts,
     advance: native.advance, native, failNextStart, holdAfterCompletion, interceptNextBaseCall, agent: () => hostAgent };
 }

@@ -14,7 +14,7 @@ const { enrolled, enrollment, TP1_PROFILE } = await import('./helpers/kit-wallet
 const { buyer, seller, NOW, protocolFixture } = await import('./helpers/protocol-fixture.mjs');
 const { readbackFixture } = await import('./helpers/sr2-readback-fixture.mjs');
 const { productionObserveIdentity, registeredSource, resign, sellerWalletWorld } = await import('./helpers/sr2-live-fixture.mjs');
-const { confirmedNativeTransferNode } = await import('./helpers/confirmed-native-transfer-fixture.mjs');
+const { confirmedNativeTransferNode, confirmedTransfer } = await import('./helpers/confirmed-native-transfer-fixture.mjs');
 const { createNodeChainReaders, createReadOnlyDemosSr2Journal, revocationProofAnswers } = await import('../src/devnet-demo/node-chain-readers.mjs');
 const { createDemosSr2Adapter } = await import('../src/dacs/demos-sr2-adapter.mjs');
 const { createOperatorBuyerAccess } = await import('../src/devnet-demo/buyer-access.mjs');
@@ -39,7 +39,9 @@ const flush = async () => { for (let turn = 0; turn < 50; turn++) await new Prom
 // The purchase: the protocol fixture's signed Agreement, a commitment time and one retained payment transfer.
 const fx = await protocolFixture();
 const TERMS = agreementTerms(fx.agreement), AGREEMENT_HASH = contentHash(fx.agreement);
-const TX = 'ab'.repeat(32), BLOCK = 77, COMMITTED_AT = NOW - 60_000;
+const BLOCK = 77, COMMITTED_AT = NOW - 60_000;
+const NODE_TRANSFER = confirmedTransfer({ payee: TERMS.payee, amountOs: TERMS.price.amountOs, blockNumber: BLOCK, includedAt: NOW / 1000 });
+const TX = NODE_TRANSFER.txHash;
 const unpaidSession = (patch = {}) => ({ jobId: fx.agreement.jobId, agreement: fx.agreement, agreementHash: AGREEMENT_HASH, buyerBundle: fx.buyerBundle,
   commitment: { committedAt: COMMITTED_AT }, settlementBound: false, ...patch });
 const paidSession = (patch = {}, settlementIdentity = { txHash: TX, blockNumber: BLOCK }) => unpaidSession({ nativeEvidenceWork: { txHash: TX, intake: { settlementIdentity } }, ...patch });
@@ -92,10 +94,10 @@ async function finalizedPort(t, options = {}) {
 // The node answers the reads of one confirmed native transfer, leaving the identity reads (block 0) to the scripted node.
 const transferNode = (transferFacts) => (row) => {
   const call = row.body?.params[0], answers = confirmedNativeTransferNode(transferFacts);
-  if (!answers[call?.message] || (call.message === 'getBlockByNumber' && call.data?.blockNumber !== transferFacts.blockNumber)) return undefined;
+  if (call?.message === 'getNetworkInfo' || !answers[call?.message] || (call.message === 'getBlockByNumber' && call.data?.blockNumber !== transferFacts.blockNumber)) return undefined;
   return answers[call.message]().then(jsonResponse);
 };
-const NODE_TRANSFER = { txHash: TX, payer: buyer.address, payee: TERMS.payee, amountOs: TERMS.price.amountOs, blockNumber: BLOCK, includedAt: NOW / 1000 };
+
 
 const UNAVAILABLE = (readFailureReason) => [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason }];
 

@@ -7,7 +7,7 @@ import {seller as sellerKey,buyer as buyerKey,NOW} from './protocol-fixture.mjs'
 import {JOBS} from './bilateral-vet-fixture.mjs';
 import {fixtureListing,fixtureIdentityBundle} from '../fixtures/listings.mjs';
 import {localAnchor,signAnchorWrite} from './local-anchor-fixture.mjs';
-import {observeConfirmedNativeTransfer} from './confirmed-native-transfer-fixture.mjs';
+import {confirmedTransfer,observeConfirmedNativeTransfer} from './confirmed-native-transfer-fixture.mjs';
 import * as protocol from '../../src/dacs/purchase-protocol.mjs';
 import {agreementInput,contributionVerifier,listingPin} from '../../src/dacs/purchase-protocol.mjs';
 import {integrityRoleOf,readOnlyRoleOf,testEffectBoundary} from './agent-signing.mjs';
@@ -30,10 +30,18 @@ const listingAt=async publicEndpoint=>{const listing=fixtureListing(sellerKey,{n
 // anchor held. The agent opens over them and negotiates nothing.
 // roles: `{ effectSigner, integritySigner }` the agent signs with in place of the fixture seller (its read-only role, unless given, is
 // the fixture seller's); stopped: the boundary's stop check.
+const transfers = [1, 2, 3].map(nonce => confirmedTransfer({ nonce }));
+export const [firstPayment, secondPayment, thirdPayment] = transfers.map(transfer => transfer.txHash);
+export function fixtureTransfer(hash) {
+ const transfer=transfers.find(row=>row.txHash===hash.replace(/^0x/i,'').toLowerCase());
+ if(!transfer)throw new Error('test transfer is not on this node');
+ return observeConfirmedNativeTransfer(transfer);
+}
+
 export async function agentFixture({paid=false,collision=false,lifecycle=false,early=false,memory=false,publicEndpoint=null,directory=null,anchorRows=null,roles=null,stopped}={}){
  const seller={...sellerKey,sign:sellerKey.signBytes},buyer={...buyerKey,sign:buyerKey.signBytes},dir=directory??mkdtempSync(join(tmpdir(),'TEST-fixture-payment-')),listing=await listingAt(publicEndpoint),pin=listingPin(listing),anchors=localAnchor({now:()=>NOW+2000}),agreements=new Map(),controls={observation:null};
  for(const [address,row] of anchorRows??[])anchors.rows.set(address,row);
- const config={signer:seller,listing,anchors,...(memory?{}:{durableDirectory:dir}),commitOnSignature:early,now:()=>NOW+2000,simulatedFixture:true,observeDemosTransfer:async hash=>controls.observation??await observeConfirmedNativeTransfer({txHash:hash,payer:buyer.address,payee:seller.address,amountOs:'2500000000',blockNumber:8,includedAt:NOW+3000})};
+ const config={signer:seller,listing,anchors,...(memory?{}:{durableDirectory:dir}),commitOnSignature:early,now:()=>NOW+2000,simulatedFixture:true,observeDemosTransfer:async hash=>controls.observation??await fixtureTransfer(hash)};
  // The agent signs with `config.signer` as it is when the agent opens; its boundary's history lasts as long as the fixture.
  const {effectBoundary,dataDirectory:effectsDirectory}=testEffectBoundary({stopped});
  const signing=()=>({readOnlyAnswerSigner:readOnlyRoleOf(config.signer),...(roles??{effectSigner:config.signer,integritySigner:integrityRoleOf(config.signer)})});

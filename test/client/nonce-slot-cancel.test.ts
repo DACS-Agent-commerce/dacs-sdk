@@ -12,6 +12,9 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeTransactionAnswer } from '../helpers/node-transaction-answer.mjs';
+import { nativeSendEdits } from '../support/payDemEdits.js';
+import { getNetworkInfo, payDemSigner } from '../support/payDemSigner.js';
 
 // The purchase actions are held at this ref; the scenarios run with the hold lifted.
 vi.mock('../../packages/dacs-client/src/dacs/action-admission.mjs', async (importOriginal) => {
@@ -41,7 +44,8 @@ type Row = { name: string; transfers: number; rejected: number; doublePay: boole
 type World = ReturnType<typeof world>;
 type Scenario = (world: (o?: Opts) => World) => Promise<Row[]>;
 
-const CHAIN = 'f'.repeat(64), WALLET = '0x' + 'a'.repeat(64), PAYEE = '0x' + '7'.repeat(64), OTHER = '0x' + '5'.repeat(64), AMOUNT = '2500000000';
+const payer = payDemSigner();
+const CHAIN = 'f'.repeat(64), WALLET = '0x' + payer.address, PAYEE = '0x' + '7'.repeat(64), OTHER = '0x' + '5'.repeat(64), AMOUNT = '2500000000';
 const ALT_KEY = '0x' + 'c'.repeat(64);
 const SELLER_PROTOCOL = { jobId: 'TEST-job', transportBinding: { source: 'TEST-seller-transport' } };
 const NATIVE_PROTOCOL = { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' };
@@ -60,9 +64,21 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const hex = (n: number) => 'd'.repeat(60) + String(n).padStart(4, '0');
   const chain: any = { nonce: base, altNonce: base, pending: [] as any[], rejected: 0, reads: {} as Record<string, number>, failedOnce: o.failPayment === 'free',
     applied: Array.from({ length: base }, (_, i) => ({ hash: hex(i + 1), nonce: i + 1, from: WALLET, signer: WALLET, to: OTHER, amount: '1', type: 'native' })) as any[] };
-  const hashOf = (p: any) => createHash('sha256').update(JSON.stringify(p)).digest('hex');
   const broadcast = (payload: any) => { chain.pending.push(payload); };
   const signerOf = (c: any) => (c.from !== WALLET || variant.signer === 'wallet') ? c.from : variant.signer === 'alt' ? ALT_KEY : (c.to === WALLET ? WALLET : ALT_KEY);
+  const signedContent = ({ type, from, to, amount, nonce, timestamp }: any, signer: string) => ({
+    type, from: signer, to, amount: String(amount),
+    data: type === 'native' ? ['native', { nativeOperation: 'send', args: [to, String(amount)] }] : ['storageProgram', {}],
+    nonce, timestamp, transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null },
+    from_ed25519_address: from, gcr_edits: type === 'native' ? nativeSendEdits({ payer: from, payee: to, amount: String(amount) }) : [],
+  });
+  const hashOf = (p: any) => createHash('sha256').update(JSON.stringify(signedContent(p.content, signerOf(p.content)))).digest('hex');
+  const include = (c: any, signer: string, failed = false) => {
+    const tx = payer.payment(signedContent(c, signer));
+    const answer = view === 'node2' ? nodeTransactionAnswer(tx) : tx;
+    const body = signer === WALLET ? answer : { ...answer, signature: { type: 'falcon', data: '01' }, ed25519_signature: tx.signature.data };
+    chain.applied.push({ hash: tx.hash, nonce: c.nonce, from: c.from, signer, to: c.to, amount: String(c.amount), type: c.type, failed, body });
+  };
   const mine = () => {
     for (const p of chain.pending.splice(0)) {
       const c = p.content, signer = signerOf(c), alt = variant.nonceOwner === 'signer' && signer === ALT_KEY, at = alt ? chain.altNonce : chain.nonce;
@@ -72,10 +88,13 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
       const fails = far || (o.failPayment && c.to === PAYEE && (o.failPayment === 'consumes' || chain.failedOnce));
       if (fails && !far && o.failPayment === 'free') chain.failedOnce = false;
       if (!far && (!fails || o.failPayment === 'consumes')) { if (alt) chain.altNonce = c.nonce; else chain.nonce = c.nonce; }
-      chain.applied.push({ hash: hashOf(p), nonce: c.nonce, from: c.from, signer, to: c.to, amount: String(c.amount), type: c.type, failed: Boolean(fails) });
+      include(c, signer, Boolean(fails));
     }
   };
-  const external = (nonce = chain.nonce + 1, type = 'native') => { chain.nonce = nonce; chain.applied.push({ hash: 'e'.repeat(60) + String(nonce).padStart(4, '0'), nonce, from: WALLET, signer: WALLET, to: OTHER, amount: '5', type }); };
+  const external = (nonce = chain.nonce + 1, type = 'native') => {
+    chain.nonce = nonce;
+    include({ nonce, from: WALLET, to: OTHER, amount: '5', type, timestamp: 1761900000000 + chain.applied.length * 1000 }, WALLET);
+  };
   // Rows that only pay the wallet carry the sender's nonce; a failed row with a far nonce leaves the account's nonce where it was.
   const inbound = (...nonces: number[]) => nonces.forEach((n) => chain.applied.push({ hash: 'b'.repeat(56) + String(n).padStart(4, '0') + String(chain.applied.length).padStart(4, '0'), nonce: n, from: OTHER, signer: OTHER, to: WALLET, amount: '3', type: 'native' }));
   const farFail = (n: number) => chain.applied.push({ hash: 'f'.repeat(56) + String(n).padStart(4, '0') + String(chain.applied.length).padStart(4, '0'), nonce: n, from: WALLET, signer: WALLET, to: OTHER, amount: '1', type: 'native', failed: true });
@@ -96,18 +115,21 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
       return ok(ordered.slice(data.start, data.start + Math.min(data.limit, o.cap ?? data.limit))
         .map((a: any) => ({ hash: o.badHash && a === chain.applied.at(-1) ? 'not-a-hash' : a.hash, blockNumber: 10, status: a.failed ? 'failed' : 'confirmed', content: project(a) })));
     }
+    if (message === 'getNetworkInfo') return ok(await getNetworkInfo());
     if (message === 'getAddressNonce') return ok(chain.nonce);
     if (message === 'getTransactionStatus') { const a = byHash(data.hash); return ok(a ? { state: a.failed ? 'failed' : 'included', blockNumber: 10 } : { state: 'not-found' }); }
     if (message === 'getTxByHash') {
       const a = byHash(data.hash); if (!a) return ok(null);
-      const content = project(a); if (o.bodyNonceOff) content.nonce = view === 'node2' ? String(a.nonce + 1) : a.nonce + 1;
+      const content = a.body ? structuredClone(a.body.content) : project(a);
+      if (o.amountDem) content.amount = amountOf(a);
+      if (o.bodyNonceOff) content.nonce = view === 'node2' ? String(a.nonce + 1) : a.nonce + 1;
       // bodyStatus: the observation reads the transaction confirmed; every later read of its body (cancel's own) shows another status.
       const reads = (chain.reads[a.hash] = (chain.reads[a.hash] ?? 0) + 1);
       // bodyPayer and bodyDown: every later read answers another payer, or fails. bodyHash: only cancel's first read of the body answers
       // another transaction's hash, so a repeated cancel reads the agreeing body.
       if (o.bodyDown && reads > 1) throw new Error('body unavailable');
       if (o.bodyPayer && reads > 1) { content.from = o.bodyPayer; content.from_ed25519_address = o.bodyPayer; }
-      return ok({ hash: o.bodyHash && reads === 2 ? o.bodyHash : a.hash, status: a.failed ? 'failed' : o.bodyStatus && reads > 1 ? o.bodyStatus : 'confirmed', blockNumber: 10, content });
+      return ok({ ...a.body, hash: o.bodyHash && reads === 2 ? o.bodyHash : a.hash, status: a.failed ? 'failed' : o.bodyStatus && reads > 1 ? o.bodyStatus : 'confirmed', blockNumber: 10, content });
     }
     if (message === 'getBlockByNumber') return ok({ number: 10, status: 'confirmed', content: { ordered_transactions: chain.applied.map((a: any) => a.hash), timestamp: 1761900000 } });
     throw new Error(`unexpected ${message}`);
@@ -142,8 +164,18 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     ops.transition(op.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce } });
     return { payload };
   };
-  const handoff = (op: any): Promise<any> => op.idempotencyKey === 'one' && !coordinates.get(op.id) ? seedHandedOut(op)
-    : purchases.prepareHandoff({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
+  const auth = (op: any) => ({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
+  const prepareHandoff = (op: any) => purchases.prepareHandoff(auth(op));
+  const handoff = async (op: any): Promise<any> => {
+    if (op.idempotencyKey === 'one' && !coordinates.get(op.id)) return seedHandedOut(op);
+    try { return await prepareHandoff(op); } catch (error: any) {
+      if (error?.code !== 'open_paid_order') throw error;
+      const orders = error.details.openPaidOrders;
+      if (orders.length !== 1 || orders[0].operationId !== ops.findByKey('TEST-buyer', 'purchase', 'one').id) throw error;
+      await purchases.acknowledgePaidOrders({ ...auth(op), operationIds: [orders[0].operationId] });
+      return prepareHandoff(op);
+    }
+  };
   const cancel = (op: any) => purchases.cancel({ accountId: 'TEST-buyer', operationId: op.id });
   const verifyHash = (op: any, txHash: string) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id, txHash });
   const verifyReportedHash = (op: any) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id });
@@ -151,7 +183,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const status = (op: any) => ops.get('TEST-buyer', op.id)?.status;
   const toPayee = () => chain.applied.filter((a: any) => a.to === PAYEE && !a.failed).length;
   const landed = (p: any) => Boolean(p) && chain.applied.some((a: any) => a.hash === hashOf(p) && !a.failed);
-  return { chain, coordinates, broadcast, mine, external, inbound, farFail, buy, handoff, cancel, verify, verifyHash, verifyReportedHash, status, toPayee, landed, close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { chain, coordinates, hashOf, broadcast, mine, external, inbound, farFail, buy, prepareHandoff, handoff, cancel, verify, verifyHash, verifyReportedHash, status, toPayee, landed, close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 const attempt = async (fn: () => Promise<any>) => { try { return await fn(); } catch (e: any) { return { threw: e?.code ?? String(e.message) }; } };
@@ -459,6 +491,27 @@ describe.each(SETTINGS)('cancel of a handed-off non-native payment, signer $vari
   }, 120_000);
 });
 
+test('a second purchase waits for review of the paid order before the wallet signs', async () => {
+  const w = world('int', { signer: 'wallet', nonceOwner: 'account' }, 'account');
+  const sign = vi.spyOn(payer, 'payment');
+  try {
+    const first = w.buy('one');
+    w.broadcast((await w.handoff(first)).payload);
+    w.mine();
+    await w.cancel(first);
+    expect(w.status(first)).toBe('settled_verified');
+    expect(sign).toHaveBeenCalledTimes(1);
+    const next = w.buy('two');
+    await expect(w.prepareHandoff(next)).rejects.toMatchObject({
+      code: 'open_paid_order', details: { openPaidOrders: [{ operationId: first.id, payment: 'paid' }] },
+    });
+    expect(w.status(next)).toBe('approved');
+    expect(w.coordinates.get(next.id)).toBeNull();
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(w.toPayee()).toBe(1);
+  } finally { sign.mockRestore(); w.close(); }
+});
+
 // The slot's transaction body is read back by hash: cancel ends the purchase only when that body is the slot's own transaction.
 describe.each(['int', 'node2'] as const)('cancel reads the nonce slot body back, view %s', (view) => {
   const walletKey: Variant = { signer: 'wallet', nonceOwner: 'account' };
@@ -495,7 +548,7 @@ describe.each(['int', 'node2'] as const)('cancel of a purchase with a declared s
   const landedPayment = async (sellerRecheck: Opts['sellerRecheck']) => {
     const w = world(view, walletKey, 'account', { sellerRecheck });
     const op = w.buy('one'); const sent = await w.handoff(op); w.broadcast(sent.payload); w.mine();
-    return { w, op, paymentHash: createHash('sha256').update(JSON.stringify(sent.payload)).digest('hex') };
+    return { w, op, paymentHash: w.hashOf(sent.payload) };
   };
   test('a payment found at the slot makes one seller request for that transaction and returns the advanced purchase', async () => {
     const recheck = vi.fn(async (operation: any) => advanced(operation));

@@ -381,18 +381,20 @@ for (const [label, failure, expected] of rejectionCases) {
 
 for (const failure of ['non-native transaction', 'inconsistent amount']) {
   test(`core invalid observation (${failure}) preserves reason and consumed nonce`, async t => {
-    const tx = { hash: HASH, status: 'confirmed', blockNumber: 10, content: {
-      from: WALLET, from_ed25519_address: WALLET, nonce: 7, to: PAYEE, type: 'native', amount: '2500000000',
+    const { sender, signedTransfer } = await import('./helpers/signed-transfer.mjs');
+    const tx = { status: 'confirmed', blockNumber: 10, content: {
+      from: sender.address, from_ed25519_address: sender.address, nonce: 7, to: PAYEE, type: 'native', amount: '2500000000',
       data: ['native', { nativeOperation: 'send', args: [PAYEE, '2500000000'] }] } };
     if (failure === 'non-native transaction') tx.content.type = 'storage';
     else tx.content.data[1].args[1] = '1';
-    const replies = { getTransactionStatus: { state: 'included', blockNumber: 10 }, getTxByHash: tx,
-      getBlockByNumber: { number: 10, status: 'confirmed', content: { timestamp: 1786694557, ordered_transactions: [HASH] } } };
+    const signed = signedTransfer(tx.content);
+    const replies = { getNetworkInfo: { forks: { signatureDomain: { activated: false } } }, getTransactionStatus: { state: 'included', blockNumber: 10 }, getTxByHash: { ...tx, ...signed },
+      getBlockByNumber: { number: 10, status: 'confirmed', content: { timestamp: 1786694557, ordered_transactions: [signed.hash] } } };
     const observer = createPayDemSellerObserver({ rpc: 'https://rpc.invalid', fetchImpl: async (_url, init) => {
       const { message } = JSON.parse(init.body).params[0];
       return new Response(JSON.stringify({ result: 200, response: replies[message] }));
     } });
-    const observation = await observer.observeDemosTransfer(HASH);
+    const observation = await observer.observeDemosTransfer(signed.hash);
     assert.equal(observation.status, 'invalid');
     assert.match(observation.reason, failure === 'non-native transaction' ? /not a native/ : /amount/);
     const w = world(t, observation), result = await w.verify();

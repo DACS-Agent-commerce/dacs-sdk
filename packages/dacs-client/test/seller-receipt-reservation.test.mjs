@@ -419,11 +419,12 @@ function rehash(agreement) {
 test('another purchase of the same wallet is never counted', async (t) => {
   for (const delta of [0n, 1n]) {
     const world = await purchaseAt(t, 9n * DEM + delta);
-    const { terms, state, accountId, termsHash, expiresAt } = world.get();
+    const { id, terms, state, accountId, termsHash, expiresAt } = world.get();
     state.protocol.agreement.signedProjection.content.transaction_fee.network_fee = 15;
     rehash(state.protocol.agreement);
-    world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
+    const { operation: other } = world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
       idempotencyKey: 'TEST-ended', request: {}, status: 'cancelled' });
+    await world.service.acknowledgePaidOrders({ operationId: id, token: world.p.ops.handoffTokenFor(id), operationIds: [other.id] });
     await (delta ? assertNoOffer(world) : assertPaid(world));
   }
 });
