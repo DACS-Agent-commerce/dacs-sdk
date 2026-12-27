@@ -179,7 +179,8 @@ Active: `prepare`, `issueApprovalChallenge`, `approve`, `prepareHandoff`, `nativ
 
 
 Give `protocol` the very object that `createProtocolPurchases` returned, not a copy, a spread or a wrapper of it. With any other object,
-`approve` refuses a delegated purchase that awaits approval with `approval_scope_changed`, although its approved values are the same.
+`createPurchaseService` throws `TypeError('stop_seam_mismatch')` when it is given `stopped`. Without `stopped`, `approve` refuses a
+delegated purchase that awaits approval with `approval_scope_changed`, although its approved values are the same.
 
 After a buyer declines the Agreement CREATE page or lets it expire, call
 `await service.retireUnsentAgreementPlan({ accountId, operationId })` to free the wallet for another purchase.
