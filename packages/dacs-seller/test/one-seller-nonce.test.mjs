@@ -94,9 +94,10 @@ async function fixture(t, options = {}) {
 }
 
 
-// The host's journal open, and the stand-in these tests put in its place: an unused handle whose directory read answers usable.
+// The host's journal open, and the stand-in these tests put in its place: an unused handle that carries the host's clock, as the
+// real one does, and whose directory read answers usable.
 const JOURNAL_OPEN = 'const journalState = wireJournalState(journalDirectory, () => openWireRequestJournal(journalDirectory, { leaseMs: KIT_JOURNAL_LEASE_MS, clock: now }));';
-const FAKE_JOURNAL_STATE = 'const journalState = Object.freeze({ journal: Object.freeze({}), current: () => Object.freeze({ usable: true, cause: null }) });';
+const FAKE_JOURNAL_STATE = 'const journalState = Object.freeze({ journal: Object.freeze({ now }), current: () => Object.freeze({ usable: true, cause: null }) });';
 /** `source`, after checking that it holds `text` exactly once. */
 function foundOnce(source, text) {
   assert.equal(source.split(text).length, 2, `the host source holds ${text} once`);
