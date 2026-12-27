@@ -366,6 +366,18 @@ test('proposal guidance respects a result, a claimed CREATE, and payment evidenc
   w.counts(1, 1, 0);
 });
 
+test('an expired pending proposal distinguishes a saved Agreement from a possible payment', async t => {
+  const w = purchase(t, ['lost']);
+  await assert.rejects(w.ask(), /answer lost/);
+  const help = patch => protocolStageHelp({ ...w.row(), status: 'expired', state: { protocol: { ...w.state(), ...patch } } });
+  assert.equal(help({}), 'The approval window expired before payment approval.');
+  for (const patch of [{ nativePaymentLaneIssued: true }, { transfer: { txHash: hash } }, { claim: { txHash: hash } }]) {
+    assert.match(help(patch), /may have been sent.*do not pay again/i);
+  }
+  assert.match(help({ walletAnchorClaimed: true }), /only read back/i);
+  w.counts(1, 1, 0);
+});
+
 test('the direct protocol view treats an issued wallet guard as a possible payment', async t => {
   const w = purchase(t, ['undecided']);
   await assert.rejects(w.ask(), invalid);

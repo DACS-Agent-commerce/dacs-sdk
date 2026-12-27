@@ -352,11 +352,12 @@ function waitingForSeller(operation, paid, now) {
     if (entry?.route === proposals) return proposal?.stage === 'pending' && (entry === proposal || record.previousUndecided);
     return !entry || (entry.stage === 'pending' && routeEntries(p, entry.route)[0]?.[1] === entry);
   });
-  if (!waiting) return;
+  if (!waiting && !(operation.status === 'expired' && proposal?.stage === 'pending' && p.signatures?.agreement && !p.walletAnchor)) return;
   if (!paid && (p.nativePaymentLaneIssued || p.transfer || p.claim || p.paymentEvidence || p.nativeEvidence || p.stage === 'payment-observed'
     || routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).length)) return HANDED_OUT;
   if (!paid && p.stage === 'agreement-signing' && p.walletAnchorClaimed) return CLAIMED_CREATE_HELP;
   if (proposal && (!['agreement_pending', 'expired'].includes(operation.status) || p.proposalResult || p.agreementBinding || p.agreement || proposal.stage !== 'pending')) return;
+  if (!waiting) return 'The approval window expired before payment approval.';
   if (operation.status === 'expired') return 'The approval window expired. This purchase ended unpaid.';
   const end = paid ? p.agreement?.artifact?.terms?.deadline ?? Date.parse(operation.expiresAt) : sellerAskEnd(operation);
   if (!Number.isSafeInteger(end) || end < 0 || end > 8640000000000000) return;
@@ -388,7 +389,6 @@ export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
   if (p?.stage === 'agreement-signing' && p.signatures?.agreement && !p.walletAnchor && p.sessionBegin?.scope &&
       routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals)[0]?.[1].stage === 'pending') {
     if (operation.status === 'cancelled') return 'This purchase was cancelled before payment approval.';
-    if (operation.status === 'expired') return 'The approval window expired before payment approval.';
     if (operation.status === 'agreement_pending') return 'Your Agreement signature is saved, the seller’s answer is still pending and nothing was paid, so use “Re-check DACS steps” or call verify_deal on this purchase.';
   }
   if(operation.terms?.protocol?.transportBinding?.source==='devnet-agreement-transport/v1'){
