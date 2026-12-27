@@ -171,11 +171,11 @@ for (const step of [-1, REASK_GAP_MS - 1]) {
     assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId]);
 
     c.advance(step);
-    if (step > 0) {
-      await c.recheck();
-      assert.equal(c.commitmentSends().length, 3, 'one millisecond remains in the gap');
-      c.advance(1);
-    }
+    await c.recheck();
+    assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId]);
+    assert.deepEqual(c.entries().map(([id]) => id), [firstId, secondId]);
+    // A clock correction starts the full gap again at the time of this check.
+    c.advance(step < 0 ? REASK_GAP_MS : 1);
     await c.recheck();
     const [, , [thirdId, answered]] = c.entries();
     assert.deepEqual(c.commitmentSends().map(({ requestId }) => requestId), [firstId, firstId, secondId, thirdId]);

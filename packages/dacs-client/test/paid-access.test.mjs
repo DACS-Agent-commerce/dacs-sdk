@@ -301,7 +301,7 @@ for (const at of [9, 31]) {
     if (at === 31) {
       await b.host.restart();
       minute(at);
-    }
+    } else b.advanceBoth(REASK_GAP_MS);
     const health = await healthOf(b);
     let status;
     for (let n = 0; n <= 120 && status !== 429; n++) {

@@ -132,23 +132,35 @@ test('a lost answer after an undecided one is asked for again at once, and a sen
   assert.deepEqual([b.commandSends(COMMITMENTS).length, protocolOf(b, p).stage], [sends + 1, 'seller-committed'], 'the lost answer is asked for at once');
 });
 
-test('a payment with an undecided answer is asked about again only after the gap, and nothing is signed, written or paid twice', async (t) => {
+test('four other unsigned payment replies leave no undecided mark and allow an immediate lookup', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8 }), p = await approvedPaidPurchase(b);
   // An unsigned answer in any other form holds nothing back: each recheck asks at once.
   const others = [[{ error: 'seller_stopped', message: 'TEST' }], [undefined, 500], [{ error: 'operation_uncertain', message: 'TEST', result: {} }], [{ error: 'operation_uncertain', message: 1 }]];
-  b.changeNext(PAYMENTS, unsigned(...others[0]));
-  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
-  for (const [index, other] of [...others.slice(1), []].entries()) {
-    assert.deepEqual([b.commandSends(PAYMENTS).length, recordOf(b, p, idsOn(b, PAYMENTS).at(-1)).undecided], [index + 1, undefined], `form ${index + 1} leaves no mark`);
+  const txHash = b.buyerPays(p), before = paidAndWritten(b, p);
+  for (const [index, other] of others.entries()) {
     b.changeNext(PAYMENTS, unsigned(...other));
-    await p.call('protocolRecheck');
+    if (index === 0) await p.call('reportWalletResult', { txHash });
+    else await p.call('protocolRecheck');
+    assert.deepEqual([b.commandSends(PAYMENTS).length, recordOf(b, p, idsOn(b, PAYMENTS).at(-1)).undecided], [index + 1, undefined], `form ${index + 1} leaves no mark`);
+    assert.deepEqual(paidAndWritten(b, p), before);
   }
+  assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), [undefined, '1', '1', '1']);
+});
+
+test('a payment with an undecided answer is asked about again only after the gap, and nothing is signed, written or paid twice', async (t) => {
+  // Give the exact reply its own report, with the wait clock independent of the seller's block times.
+  const startAt = Math.floor(Date.now() / 1000) * 1000;
+  const b = await delegatedBuyerWorld(t, { paid: true, ownClocks: true, connectionWaitFactor: 8, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b);
+  b.changeNext(PAYMENTS, unsigned());
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
   const [[first]] = entriesOn(b, p), [last, { stage, refusal, answer }] = entriesOn(b, p).at(-1), before = paidAndWritten(b, p);
   assert.deepEqual([stage, refusal, answer, recordOf(b, p, last).undecided], ['pending', undefined, undefined, true], 'the request stays open and nothing is saved as its answer');
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'payment-observed'], 'the payment stands');
   const sends = b.commandSends(PAYMENTS).length;
+  assert.equal(sends, 1);
   await recheckAt(b, p, REASK_GAP_MS - 1, PAYMENTS);
   assert.equal(b.commandSends(PAYMENTS).length, sends, 'inside the gap nothing is sent');
+  assert.deepEqual(paidAndWritten(b, p), before);
   await recheckAt(b, p, REASK_GAP_MS, PAYMENTS);
   assert.ok(b.commandSends(PAYMENTS).length > sends, 'after it the payment is asked about again');
   assert.ok(entriesOn(b, p).slice(1).every(([, { reaskOf }]) => reaskOf === first), 'under a new ID that names the first');

@@ -322,6 +322,7 @@ test('stop while settled and not delivered resumes delivery without touching the
   const paymentReportsBefore = tracker.paymentReports;
 
   w.holdDelivery(false);
+  w.advanceTime(5_000);
   await w.reopen();
   const op = w.operation();
   const resumeRecord = createRunRecord(new Date().toISOString());

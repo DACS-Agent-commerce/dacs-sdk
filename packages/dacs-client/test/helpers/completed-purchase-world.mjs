@@ -318,7 +318,7 @@ async function build(options = {}) {
           const used = await forward(host.url + path, { ...init, body: canonicalize(rival) });
           assert.equal(used.status, 200);
         } else if (events.reject === route) advance += 600001;
-        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body) });
+        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body), replayOnly: init.headers?.['x-dacs-replay-only'] });
       }
       events.paths.push(path);
       const response = await forward(url.replace(sellerOrigin, host.url), init);
