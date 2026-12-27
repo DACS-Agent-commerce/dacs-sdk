@@ -132,7 +132,7 @@ const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]
 const stopCauses = new WeakMap();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
-function answerOrError(verdict, answer, status) {
+function answerOrError(verdict, answer, status, path) {
   const { answerClass, code } = verdict;
   if (answerClass === RESULT || answerClass === PROGRESS) return answer;
   if (answerClass === DEFINITE || answerClass === FAILED_BOOTSTRAP) {
@@ -142,7 +142,8 @@ function answerOrError(verdict, answer, status) {
     throw refusal;
   }
   const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
-  const cause = verdict.cause ?? answer.cause;
+  const commitment = path === DACS_SELLER_HTTP_PATHS.commitments || path === DACS_SELLER_HTTP_PATHS.commitmentSignature;
+  const cause = commitment ? verdict.cause : answer.cause;
   if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);
   throw unavailable;
 }
@@ -369,7 +370,7 @@ export function createSellerHttpsClient(options) {
       phase = 'classified';
       // Provenance and request kind come only from the adapter's own record of this request, never from the answer or a caller.
       const verdict = classifySellerAnswer({ status: response.status, signed: true, body: answer }, { path, dispatched: true, continuation: attempt?.continuation ?? false, newPurchase: attempt?.newPurchase ?? false });
-      return { body: answerOrError(verdict, answer, response.status), answerClass: verdict.answerClass };
+      return { body: answerOrError(verdict, answer, response.status, path), answerClass: verdict.answerClass };
     } catch (error) {
       try { endDispatch(dispatched ? DISPATCH_STATE.UNKNOWN : DISPATCH_STATE.WITHHELD); } catch { /* a failed end write leaves the start row: possibly dispatched */ }
       if (recordRefusals.has(error)) throw error;

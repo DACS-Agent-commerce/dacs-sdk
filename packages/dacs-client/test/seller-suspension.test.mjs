@@ -60,6 +60,25 @@ test('only a verified seller_stopped answer whose own cause is explicit_resume_r
   assert.equal(suspension(s), undefined, 'an unsigned answer records no suspension');
 });
 
+const commitmentNotice = { error: 'seller_stopped',
+  message: "explicit_resume_required: this request's CREATE was withheld before any possible transmission; send"
+    + " an explicit resume once this attempt's lease has ended (an earlier one is answered seller_effect_pending and its proof is not used) (cause: explicit_resume_required)" };
+
+test('only the complete signed direct commitment notice identifies a withheld CREATE', async t => {
+  for (const path of [PATHS.commitments, PATHS.commitmentSignature]) {
+    for (const answer of [
+      { error: 'seller_stopped', cause: 'explicit_resume_required' },
+      { ...commitmentNotice, cause: 'explicit_resume_required' },
+      { ...commitmentNotice, message: commitmentNotice.message + ' ' },
+      { error: 'seller_stopped', message: 'explicit_resume_refused: agreement_deadline_passed: the commitment is closed to transmission (cause: agreement_deadline_passed)' },
+    ]) {
+      const s = await storedWorld(t);
+      await assert.rejects(s.client({ respond: init => s.reply(init, 503, answer) }).request(path, bodyFor(path)), isSuspended);
+      assert.deepEqual([suspension(s).cause, suspension(s).path], ['seller_stopped', path]);
+    }
+  }
+});
+
 test('a paid payment-stage purchase stopped by KILL with no withheld CREATE resumes by a named bare seller_stopped request without a hint or proof after KILL lifts', async t => {
   const s = await storedWorld(t, { paid: true, status: 'settled_verified', stage: 'payment-observed' });
   // The seller under KILL answers a signed bare seller_stopped: no withheld CREATE and no narrower cause.
