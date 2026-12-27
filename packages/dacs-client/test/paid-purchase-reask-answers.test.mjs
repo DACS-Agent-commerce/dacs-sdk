@@ -613,3 +613,22 @@ test('a late report spends only the time left after lookup and waits when the bu
     assert.deepEqual(calls, spent === 1_000 ? [3_000, 2_000] : [3_000]);
   }
 });
+
+for (const recorded of [false, true]) test(`a payment lookup requesting explicit resume with a send record present = ${recorded}`, async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const [[id, entry]] = entriesOn(b, p);
+  assert.equal(entry.stage, 'pending');
+  if (!recorded) {
+    const sellerRequests = { ...protocolOf(b, p).sellerRequests };
+    delete sellerRequests[sessionRequestKey(id)];
+    b.seedProtocol(p.id, { sellerRequests });
+  }
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {},
+    body: Buffer.from('{"error":"seller_stopped","message":"explicit_resume_required: TEST"}') }));
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), entriesOn(b, p).length], recorded ? [3, 2] : [2, 1]);
+  if (!recorded) assertPaidAndOpen(b, p, 'lookup only');
+});

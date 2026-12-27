@@ -1414,10 +1414,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       try { return await runCommand(pipe, selected, timeoutMs, replayOnly); } catch (error) {
         timeoutMs = Math.floor(end - performance.now());
         if (error?.code !== 'seller_command_answer_invalid' || timeoutMs < SELLER_TIMEOUT_MIN_MS || sessionEnded(p)) throw error;
+        const record = p.sellerRequests?.[sessionRequestKey(selected)];
+        if (!record) throw error;
         if (replayOnly ? error.details?.withheldLookup : error.details?.peerExpired) return runCommand(pipe, askAnew(), timeoutMs);
         if (!replayOnly || entry.stage !== 'pending' || !error.details?.undecided) throw error;
-        const record = p.sellerRequests?.[sessionRequestKey(selected)], sent = record?.sentAt;
-        if (sent === undefined ? !record || !begunByAlpha2(p) : !Number.isSafeInteger(sent) || now() - sent < REASK_GAP_MS) throw error;
+        const sent = record.sentAt;
+        if (sent === undefined ? !begunByAlpha2(p) : !Number.isSafeInteger(sent) || now() - sent < REASK_GAP_MS) throw error;
         assertReaskDue();
       }
     }
