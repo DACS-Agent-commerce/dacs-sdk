@@ -491,7 +491,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   let tokenTimer = clock.setTimer(() => latch.stop('unknown-outcome'), remainingWindowMs);
   try {
     let forcePoll = false;
-    let resumeAction = null, prepared;
+    let resumeAction = null;
+    let prepared;
     if (!resumed) {
       try {
         prepared = await buyer.service.prepare({ accountId: selection.accountId, listingId: selection.listingId, version: selection.version,
@@ -588,14 +589,12 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       } catch (error) { refuseStep(currentStep, error); return await finish(); }
     }
 
-    // A saved context keeps the original window. Explicit resume already selected the next step and presentation.
+    // Only an idempotent prepare needs to restore the presentation and bound the window here.
     const protocol = operation.state?.protocol;
-    if ((resumed || prepared.created === false) && operation.status === 'agreement_pending' && protocol?.stage === 'identity' && protocol.contextAcceptance) {
+    if (!resumed && prepared.created === false && operation.status === 'agreement_pending' && protocol?.stage === 'identity' && protocol.contextAcceptance) {
       currentStep = 'agreement-context-accept';
-      if (!resumed) {
-        presentationSignature = protocol.buyerBundle?.presentation?.signatures?.[0]?.signature;
-        completed = 'agreementIdentityAccept';
-      }
+      presentationSignature = protocol.buyerBundle?.presentation?.signatures?.[0]?.signature;
+      completed = 'agreementIdentityAccept';
       const left = Date.parse(operation.terms?.preparedAt) + TOKEN_WINDOW_MS - Date.now();
       if (!presentationSignature || !Number.isSafeInteger(left)) throw refusalError('retained_purchase_mismatch', 'the retained context cannot be continued');
       tokenWindowEnd = Math.min(tokenWindowEnd, clock.now() + left);

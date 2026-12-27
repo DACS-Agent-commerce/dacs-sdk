@@ -7,6 +7,7 @@ import { REASK_GAP_MS } from '../../packages/dacs-client/src/dacs/delegated-comm
 import { OFFLINE_AGREEMENT_MODE, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
+import { computeTokenWindowEnd } from '../../scripts/testnet-buy/resume.mjs';
 import { createRunRecord, resumePurchase, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
 
 const start = Date.parse('2026-01-01T10:00:00Z');
@@ -118,7 +119,10 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
     const options = driver();
     return { latch: options.latch, record: options.record, done: runPurchase(options) };
   }
-  function resume(tokenWindowEnd) {
+  function windowEnd() {
+    return computeTokenWindowEnd(operation, { clock, now: Date.now }).tokenWindowEnd;
+  }
+  function resume(tokenWindowEnd = windowEnd()) {
     const options = driver();
     const retained = { ...options.buyer.soleRetainedPurchase(), ...read() };
     return resumePurchase({ ...options, retained, tokenWindowEnd });
@@ -134,7 +138,7 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
     assert.deepEqual(plans, paid ? ['TEST-identity'] : []);
     assert.deepEqual(writes, paid ? ['agreement', 'sendTransaction', 'report'] : []);
   }
-  return { run, resume, advance, check, printed, timers, protocol, service };
+  return { run, resume, windowEnd, clock, advance, check, printed, timers, protocol, service };
 }
 
 test('one undecided context answer waits one client gap and the same command completes the purchase', async (t) => {
@@ -207,8 +211,10 @@ test('resume waits the remaining context gap within the original window and reus
   first.latch.stop('operator-interrupt');
   await first.done;
   const prepare = t.mock.method(w.service, 'prepare');
-  const done = w.resume(TOKEN_WINDOW_MS + 1_000);
+  const clear = t.mock.method(w.clock, 'clearTimer');
+  const done = w.resume();
   await setImmediate();
+  assert.equal(clear.mock.callCount(), 0);
   assert.deepEqual([...w.timers.values()].sort((a, b) => a - b), [REASK_GAP_MS, TOKEN_WINDOW_MS]);
   await w.advance(REASK_GAP_MS - 1_001);
   w.check([0]);
@@ -216,6 +222,24 @@ test('resume waits the remaining context gap within the original window and reus
   assert.equal((await done).success, true);
   assert.equal(prepare.mock.callCount(), 0);
   w.check([0, REASK_GAP_MS], true);
+  assert.equal(w.timers.size, 0);
+});
+
+test('resume takes a resolved context to planning within the computed monotonic window', async (t) => {
+  const w = purchase(t, ['accepted']);
+  const accept = w.service.agreementContextAccept;
+  w.service.agreementContextAccept = (input) => {
+    const answer = accept(input);
+    first.latch.stop('operator-interrupt');
+    return answer;
+  };
+  const first = w.run();
+  await first.done;
+  w.check([0]);
+  const end = w.windowEnd();
+  Date.now.mock.mockImplementation(() => start + TOKEN_WINDOW_MS);
+  assert.equal((await w.resume(end)).success, true);
+  w.check([0], true);
   assert.equal(w.timers.size, 0);
 });
 
