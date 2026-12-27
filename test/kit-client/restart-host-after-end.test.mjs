@@ -60,6 +60,15 @@ for (const [host, hostSession] of Object.entries(HOSTS)) for (const [when, end] 
       await again.service.protocolRecheck(requestOf(purchase));
       assert.deepEqual(requests.map(replayOnly), ['1', null]);
       assert.deepEqual(requests[1].init.body, lookup.init.body);
+      // A seller that is still working at the end of its answer time says so. The order stays held, and the next check asks after the saved pause.
+      for (let checks = 0; stateOf(again, purchase)[1] !== 'delivery-ready' && checks < 6; checks++) {
+        const held = savedOperation(again, purchase.operationId).state.protocol;
+        assert.deepEqual([stateOf(again, purchase), held.attempts.at(-1).outcome], [['settled_verified', 'payment-observed'], 'held']);
+        assert.deepEqual([snapshotOf(again, purchase), again.coordinates.get(purchase.operationId), askedOf(again, setup, purchase).signatures], [approval, payment, 0]);
+        assert.ok(held.paymentProgress.pause >= SECOND, 'the next check has a saved pause to wait for');
+        time.at = held.paymentProgress.received + held.paymentProgress.pause;
+        await again.service.protocolRecheck(requestOf(purchase));
+      }
     }
     assert.deepEqual(stateOf(again, purchase), ['settled_verified', 'delivery-ready']);
     const { signatures, routes, sends, seller } = askedOf(again, setup, purchase);
