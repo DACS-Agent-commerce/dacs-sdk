@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
+import { sessionRequestKey } from '../src/dacs/seller-session-records.mjs';
 
 const { driveCompletedPublicPurchase: drive } = await import('../src/index.mjs');
 
@@ -49,6 +50,17 @@ async function refusedRun(w, code, message, inputs = w.inputs) {
 const ENDS = String.raw`; the seller can be asked and a payment started until \d{4}-\d\d-\d\dT[\d:.]+Z$`, told = text => new RegExp(text + ENDS);
 const UNREAD = told('could not be read: the answer is missing or unclear, which is not a refusal by the seller; run again after five minutes');
 
+async function undecidedCommitment(w) {
+  const sent = w.events.sent.length;
+  await refusedRun(w, 'commitment_unverified', UNREAD);
+  assert.equal(w.events.sent.length, sent + 1);
+  const { id } = w.events.sent.at(-1), { protocol } = w.operation().state;
+  const entry = protocol.delegatedCommandHandoffs[id];
+  assert.equal(protocol.sellerRequests[sessionRequestKey(id)].undecided, true);
+  assert.deepEqual([entry.stage, entry.answer, entry.refusal], ['pending', undefined, undefined]);
+  return id;
+}
+
 test("a purchase whose seller stopped at its commitment goes on after restarts with one Agreement, one commitment and one payment", async t => {
   for (const [point, commitments] of [['before', 0], ['during', 1], ['after', 1]]) await t.test(point, async row => {
     const w = await stoppedAt(row, point);
@@ -63,8 +75,9 @@ test("a purchase whose seller stopped at its commitment goes on after restarts w
       w.node.intercept = () => new Response('{}', { status: 503 });
       await refusedRun(w, 'commitment_unverified', UNREAD);
       w.node.intercept = null;
+      w.advanceTime(ASK_GAP_MS);
     } else {
-      await refusedRun(w, 'commitment_required', told('still has no seller commitment; the seller last answered 409 peer_request_replayed; run again after five minutes'));
+      await undecidedCommitment(w);
       w.advanceTime(SELLER_LEASE_MS + 1);
     }
     await w.reopen();
