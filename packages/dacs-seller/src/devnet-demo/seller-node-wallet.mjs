@@ -148,12 +148,13 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   // The approval that keeps sign lines (composeSellerApproval in policy mode) is the one that reconciles them. It decides every write
   // by such a line but a Listing.
   const needsSignLine = (request) => typeof approve.reconcile === 'function' && request?.content?.artifactKind !== 'Listing';
-  const outcomeOf = (attempt, result) => !attempt.sent ? (attempt.left ? 'unknown' : 'released')
+  const outcomeOf = (attempt, result, request) => !attempt.sent
+    ? (attempt.left || (attempt.signing && attempt.asked && request.content.artifactKind === 'CompositeVerificationRecord') ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
   const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
-      try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
+      try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
       // Nothing of this process works on a transaction it gave to a node to confirm and did not send: its line is handed to the proof.
       if (attempt.left && !attempt.sent) announceWalletAsk(request);
     }

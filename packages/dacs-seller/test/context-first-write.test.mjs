@@ -1,4 +1,4 @@
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, jsonResponse } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -19,9 +19,19 @@ const cuts = {
   cleanup: "OLD.state = 'aborted' AND json_extract(NEW.record, '$.cleanup.releasePending') = 0",
 };
 
-async function refusal(t, cut = null) {
+async function refusal(t, cut = null, answer = 'declined') {
   let keys = 0;
-  const w = await purchaseWorld(t, { onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
+  const approved = answer !== 'declined', lost = answer === 'lost';
+  const signed = Promise.withResolvers(), answerReady = Promise.withResolvers();
+  const w = await purchaseWorld(t, {
+    async onSigned() {
+      if (lost) {
+        signed.resolve();
+        await answerReady.promise;
+        throw new Error('TEST no wallet answer');
+      }
+    },
+    onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
   let running = await w.start();
   const jobId = running.buyer.newJobId(), ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
   const store = (work) => {
@@ -35,17 +45,34 @@ async function refusal(t, cut = null) {
     return { row, allocation, closed: owner.closed };
   });
   let held;
-  w.manual.answer = () => { held = state().allocation; return false; };
+  w.manual.answer = () => {
+    held = state().allocation;
+    if (approved && !lost) w.node.reply = row => {
+      if (row.body?.params?.[0]?.message === 'getNetworkInfo') return jsonResponse({ result: 500, response: null, require_reply: false, extra: '' });
+    };
+    return approved;
+  };
   if (cut) store((db) => db.exec(`CREATE TRIGGER stop_save BEFORE UPDATE ON kit_context_admissions WHEN ${cuts[cut]}
     BEGIN SELECT RAISE(ABORT, 'TEST interrupted save'); END`));
-  await assert.rejects(running.buyer.admit(jobId), /context request was refused: 503/);
+  const refused = assert.rejects(running.buyer.admit(jobId), /context request was refused: 503/);
+  if (lost) {
+    await Promise.race([signed.promise, refused]);
+    try {
+      assert.equal(state().row.state, 'running');
+      assert.deepEqual(state().allocation, held);
+      assert.equal(w.ledger().lines.at(-1).format, 'dacs-node2-seller-policy-wallet-asked/v1');
+    } finally { answerReady.resolve(); }
+  }
+  await refused;
+  w.node.reply = null;
   assert.equal(held.state, 'live');
   const counts = () => {
     const { lines } = w.ledger();
     assert.deepEqual({ keys, signatures: w.signatures.length, confirms: w.node.confirms.length, sends: w.node.broadcasts.length,
       asks: w.manual.asked.length, holds: lines.filter(line => line.policyReason === 'seller-record-missing').length,
-      ends: lines.filter(line => line.outcome === 'released' && line.reason === 'manual-declined').length },
-    { keys: 0, signatures: 0, confirms: 0, sends: 0, asks: 1, holds: 1, ends: 1 });
+      ends: lines.filter(line => line.outcome === 'released').map(line => line.reason) },
+    { keys: Number(lost), signatures: Number(lost), confirms: 0, sends: 0, asks: 1, holds: 1,
+      ends: lost ? [] : [approved ? 'wallet-released' : 'manual-declined'] });
   };
   const aborted = () => {
     const { row, allocation, closed } = state();
@@ -61,34 +88,37 @@ async function refusal(t, cut = null) {
     assert.deepEqual(await running.abortJob(jobId), { code: 'compensating' });
     assert.deepEqual(state().allocation, held);
   };
+  const refusedAgain = () => assert.rejects(running.buyer.admit(jobId), /refused/);
   const repeat = async () => {
     const [ask] = w.manual.asked;
     const path = join(approvalPaths(w.dataDirectory).decisions, `${ask.approvalId}.json`);
     await publishFileExclusive(path, JSON.stringify(decisionRecord({ ...ask, decision: 'approve', decidedAt: Date.now() })));
-    await assert.rejects(running.buyer.admit(jobId), /refused/);
+    await refusedAgain();
     assert.deepEqual(await running.abortJob(jobId), { code: 'aborted' });
     aborted();
   };
-  return { w, ledger, state, resume, restart, heldAgain, aborted, repeat, counts };
+  return { w, ledger, state, resume, restart, heldAgain, aborted, repeat, refusedAgain, counts };
 }
 
-test('a declined first Vet write closes the admission and returns its allocation once before the start answers', async t => {
-  const f = await refusal(t);
-  f.aborted();
-  await f.restart();
-  await f.repeat();
-});
+for (const answer of ['declined', 'released']) {
+  test(`a ${answer} first Vet write closes the admission and returns its allocation once before the start answers`, async t => {
+    const f = await refusal(t, null, answer);
+    f.aborted();
+    await f.restart();
+    await f.repeat();
+  });
 
-for (const cut of Object.keys(cuts)) test(`a declined first Vet write recovers across the ${cut} save`, async t => {
-  const f = await refusal(t, cut);
-  const { row } = f.state();
-  assert.equal(row.state, cut === 'fence' ? 'running' : cut === 'cleanup' ? 'aborted' : 'compensating');
-  if (cut === 'abort') assert.equal(row.compensation.proof, 'no-effect');
-  if (cut === 'cleanup') assert.equal(row.cleanup.releasePending, true);
-  await f.restart(f.resume);
-  f.aborted();
-  await f.repeat();
-});
+  for (const cut of Object.keys(cuts)) test(`a ${answer} first Vet write recovers across the ${cut} save`, async t => {
+    const f = await refusal(t, cut, answer);
+    const { row } = f.state();
+    assert.equal(row.state, cut === 'fence' ? 'running' : cut === 'cleanup' ? 'aborted' : 'compensating');
+    if (cut === 'abort') assert.equal(row.compensation.proof, 'no-effect');
+    if (cut === 'cleanup') assert.equal(row.cleanup.releasePending, true);
+    await f.restart(f.resume);
+    f.aborted();
+    await f.repeat();
+  });
+}
 
 test('cleanup reads the ledger again after saving the proof and waits for every operator question to end', async t => {
   const f = await refusal(t, 'abort');
@@ -97,7 +127,7 @@ test('cleanup reads the ledger again after saving the proof and waits for every 
   const saved = readFileSync(f.ledger), { lines } = f.w.ledger();
   rmSync(f.ledger);
   await f.heldAgain();
-  for (const text of ['TEST unreadable\n', JSON.stringify(lines[0]) + '\n', lines.slice(0, -1).map(line => JSON.stringify(line)).join('\n') + '\n']) {
+  for (const text of ['TEST unreadable\n', JSON.stringify(lines.find(line => line.policyReason === 'seller-record-missing')) + '\n', lines.slice(0, -1).map(line => JSON.stringify(line)).join('\n') + '\n']) {
     writeFileSync(f.ledger, text, { mode: 0o600 });
     await f.heldAgain();
   }
@@ -128,3 +158,36 @@ for (const [name, file] of [['second intent', ARTIFACT_JOURNAL], ['wallet signat
     f.counts();
   });
 }
+
+test('an approved Vet write needs its own closed reservation and the versioned wallet check on every read', async t => {
+  const f = await refusal(t, 'abort', 'released');
+  assert.equal(f.state().row.compensation.proof, 'no-effect');
+  f.resume();
+  const saved = readFileSync(f.ledger), { lines } = f.w.ledger();
+  const end = lines.at(-1), sign = lines.at(-2), other = '00000000-0000-4000-8000-000000000001';
+  assert.equal(sign.vetAskVersion, 1);
+  assert.equal(sign.reservationId, end.reservationId);
+  const asked = { format: 'dacs-node2-seller-policy-wallet-asked/v1', approvalHash: sign.approvalHash,
+    reservationId: sign.reservationId, recordedAt: sign.recordedAt };
+  for (const tail of [[sign], [sign, { ...end, attemptId: other }], [sign, { ...end, reservationId: other }],
+    [sign, { ...end, approvalHash: '0'.repeat(64) }], [{ ...sign, operationId: 'other' }, end],
+    [{ ...sign, vetAskVersion: undefined }, end], [sign, asked, end]]) {
+    writeFileSync(f.ledger, [...lines.slice(0, -2), ...tail].map(line => JSON.stringify(line)).join('\n') + '\n');
+    await f.heldAgain();
+  }
+  writeFileSync(f.ledger, saved);
+  await f.restart();
+  f.aborted();
+});
+
+test('a key call without a wallet answer keeps the admission and its holds through restart and replay', async t => {
+  const f = await refusal(t, null, 'lost');
+  assert.equal(f.state().row.state, 'compensating');
+  assert.equal(f.state().row.compensation.proof, null);
+  f.counts();
+  await f.heldAgain();
+  await f.restart();
+  await f.refusedAgain();
+  await f.heldAgain();
+  f.counts();
+});

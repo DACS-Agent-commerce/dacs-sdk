@@ -13,14 +13,20 @@ export function vetDecisionHistory({ rows, attempts, written }, address, asked, 
   if (typeof address !== 'string' || !address.startsWith('dacs2:composite:')) return written;
   const byRequest = new Map(rows.filter(row => !row.openAttempt).map(row => [row.request, row]));
   const history = written.map(line => {
-    if (line.request?.content?.logicalAddress !== address) return line;
     const row = byRequest.get(line.request);
+    if (line.request?.content?.logicalAddress !== address) return row?.operationId ? { ...line, operationId: row.operationId } : line;
     const attempt = attempts.get(row?.attemptId);
-    if (!row || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null };
+    if (!row || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null, pending: true };
     if (!attempt) return { ...line, vetEnd: !row.policy && row.decision === 'rejected' ? 'declined' : null };
     const closed = attempt.outcome === 'released' && attempt.approvalHash === row.approvalHash;
     const declined = closed && attempt.answered && !attempt.manual && !attempt.reservation && attempt.reason === 'manual-declined';
-    return { ...line, vetEnd: declined ? 'declined' : null, pending: attempt.outcome === null };
+    // Version 1 links the authorization to the synchronous wallet-asked save
+    // before the key. The parser binds the end to this reservation and attempt.
+    const sign = attempt.reservation;
+    const released = closed && attempt.answered && attempt.manual && ['wallet-released', 'never-signed'].includes(attempt.reason)
+      && sign?.signAuthorized === true && sign.vetAskVersion === 1 && sign.attemptId === row.attemptId
+      && sign.approvalHash === row.approvalHash && sign.outcome === 'released' && sign.confirmed === null && sign.walletAsked === false;
+    return { ...line, vetEnd: declined ? 'declined' : released ? 'released' : null, operationId: sign?.operationId, pending: attempt.outcome === null };
   });
   // An earlier append can have left a complete line whose sync still needs to finish.
   if (history.some(line => line.vetEnd)) sync();
@@ -48,14 +54,15 @@ export function onlyVetIntent({ sourceRows, walletRows }, key, address, retained
       found = true;
     } else if (row?.operationId === key || namesAddress(row, address)) return false;
   }
-  return found && !sourceRows.some(([, row]) => row?.operationId === key || namesAddress(row, address));
+  return found === Boolean(retained) && !sourceRows.some(([, row]) => row?.operationId === key || namesAddress(row, address));
 }
 
 // The last question must name the stored transaction, including its scope and
 // numbers. Every earlier question for the address needs its own closed end.
-export function endedVetWrite(decisions, retained, owner, canonicalize) {
+export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
   const { input, inputHash, transaction, stage, error } = retained;
-  if (stage !== 'denied' || error !== 'user_rejected') return false;
+  const declined = stage === 'denied' && error === 'user_rejected';
+  if (!declined && (stage !== 'intent' || Object.hasOwn(retained, 'error'))) return false;
   if (Object.keys(retained).some(name => !['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error'].includes(name))
     || !retained.signatureDomain || inputHash !== digest(canonicalize(input))
     || transaction?.signature !== null || transaction.hash !== '') return false;
@@ -64,10 +71,14 @@ export function endedVetWrite(decisions, retained, owner, canonicalize) {
     || binding.logicalAddress !== input.logicalAddress || binding.jobId !== input.logicalAddress.split(':')[2]
     || canonicalize(create.data) !== canonicalize(input.artifact)) return false;
   const { logicalAddress } = input;
-  if (!decisions || decisions.some(line => typeof line.request?.content?.logicalAddress !== 'string')) return false;
+  if (!decisions || decisions.some(line => typeof line.request?.content?.logicalAddress !== 'string'
+    || (line.operationId === key && line.request.content.logicalAddress !== logicalAddress))) return false;
   const own = decisions.filter(line => line.request.content.logicalAddress === logicalAddress);
-  if (!own.length || own.some(line => line.approved !== false || line.vetEnd !== 'declined')) return false;
+  if (own.at(-1)?.vetEnd !== (declined ? 'declined' : 'released')) return false;
+  if (!own.every(line => line.vetEnd === 'declined' ? line.approved === false
+    : line.vetEnd === 'released' && line.operationId === key)) return false;
   const c = own.at(-1).request.content;
-  return c.owner === input.writer && c.wallet === owner && c.jobId === binding.jobId && c.artifactKind === VET
+  return c.network === content.network && c.chainIdentity === content.chainIdentity && c.contentHash === input.receiptContentHash
+    && c.owner === input.writer && c.wallet === owner && c.jobId === binding.jobId && c.artifactKind === VET
     && c.nonce === content.nonce && c.timestamp === content.timestamp && c.exactCreate === canonicalize(create);
 }
