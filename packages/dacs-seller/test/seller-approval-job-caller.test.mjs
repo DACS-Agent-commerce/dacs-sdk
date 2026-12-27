@@ -30,12 +30,14 @@ const NOTHING = Object.freeze({ signatures: 0, confirmTx: 0, broadcastTx: 0 });
 // The bound on a test that waits for a product step to reach a hook; a genuine hang fails with the test's name.
 const JOB_CALLER_TEST_TIMEOUT_MS = 300_000;
 
-// Re-reads `check` after each turn of the event loop until it holds. There is no turn limit, so a loaded machine cannot
-// decide the test; the test's own timeout aborts the wait.
+const WAIT_POLL_MS = 5;
+
+// Re-reads `check` on a short timer until it holds. There is no limit on the reads, so a loaded machine cannot decide the
+// test; the test's own timeout aborts the wait.
 async function waitUntil(check, signal) {
   while (!check()) {
     if (signal?.aborted) throw new Error('TEST-the-wait-was-aborted');
-    await new Promise((resolve) => setImmediate(resolve));
+    await new Promise((resolve) => setTimeout(resolve, WAIT_POLL_MS));
   }
 }
 
@@ -146,11 +148,13 @@ test('a job hold lost or a seller wallet nonce taken while the operator decides 
 });
 
 test('payment evidence taking the released nonce lane during an anchor policy decision is contention, never an operator denial or a second charge', { timeout: JOB_CALLER_TEST_TIMEOUT_MS }, async (t) => {
+  let writing = null, endParking = null;
+  const parked = new Promise((end) => { endParking = end; });
+  // Hooks run in the order they are registered: every exit releases the held confirmation before the world's own cleanup.
+  t.after(() => endParking());
   const job = await jobWorld(t);
   const evidence = job.paidEvidence(JOBS[1]), journal = job.session.paymentEvidence;
   const openSignLines = () => job.ledgerLines().filter((line) => line.format === SIGN_FORMAT && line.reservationId && !line.outcome && !line.confirmation);
-  let writing = null, endParking = null;
-  const parked = new Promise((end) => { endParking = end; });
   // The policy serializes its decisions, so the paid job's evidence is approved ahead on the commitment's nonce before the
   // commitment's decision begins: the node's answer to the commitment's request capture is held while the evidence, through the
   // session's own journal, takes its sign line. The evidence's node confirmation is then held until the commitment has answered,

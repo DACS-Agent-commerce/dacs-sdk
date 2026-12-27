@@ -41,7 +41,7 @@ test('factory documentation names returned methods and the journal contract', ()
 });
 
 const ROOT = {
-  functions: ['createSqlitePurchaseStore', 'createPurchaseService', 'purchaseNext', 'networkIdentityLabel', 'createProtocolPurchases', 'protocolView', 'usesAgreementContext',
+  functions: ['createSqlitePurchaseStore', 'createPurchaseService', 'purchaseNext', 'networkIdentityLabel', 'isPurchaseInProgress', 'createProtocolPurchases', 'protocolView', 'usesAgreementContext',
     'usesNativeDemDelivery', 'createDeliveryDeadlineWatch', 'createCoordinateStore', 'createDirectoryClient', 'createListingVerifier',
     'deliveryEvidenceAddress', 'sellerFailureCause', 'usesNativePaymentEvidence', 'isOperatorContextAuthority', 'createAgreementContextResolver',
     'demDeliveryContextUsage', 'isDemDeliveryContextAuthority',
@@ -64,7 +64,7 @@ const GUIDANCE_NAMES = ['purchaseNext', 'PURCHASE_STATUS_HELP', 'protocolView'];
 const modules = {
   "purchase-state-schema.mjs": "PURCHASE_STATE_SCHEMA",
   "seams/purchase-store-not-wired.mjs": "createSqlitePurchaseStore",
-  "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel",
+  "purchases.mjs": "createPurchaseService purchaseNext PURCHASE_STATUS_HELP networkIdentityLabel isPurchaseInProgress",
   "dacs/protocol-purchases.mjs": "createProtocolPurchases protocolView usesAgreementContext usesNativeDemDelivery StaleProtocolCheck OFFLINE_AGREEMENT_MODE isOfflineWalletAgreement readAnchorReservedWriteId",
   "public-admission.mjs": "CREATE_STORAGE_RESERVE_OS paymentFeeCeilingOs",
   "dacs/delivery-deadline-watch.mjs": "createDeliveryDeadlineWatch",

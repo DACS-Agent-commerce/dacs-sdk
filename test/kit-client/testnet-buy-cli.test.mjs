@@ -443,17 +443,20 @@ test('the 30-minute stop before `prepare` on the injected clock stops the seller
   assert.deepEqual(record.readback, []);
 });
 
-test('when the seller controller reports `seller_not_ready`, the command records that code and calls zero `prepare`', async (t) => {
+// The rows of a run whose seller started but never answered ready: no later step, `prepare` included.
+const NOT_READY_STEPS = [{ step: 'seller-start', outcome: 'ok' }, { step: 'seller-ready', outcome: 'refused', code: 'seller_not_ready' }];
+
+test('when the seller controller reports `seller_not_ready`, the command records it under `seller-ready` after a completed `seller-start` and calls zero `prepare`', async (t) => {
   const world = await setup(t);
   cells.seller = async () => { throw refusal('seller_not_ready'); };
   cells.buyer = () => fakeBuyer();
   assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
   const record = await readRecord(world.resultPath);
   assert.equal(record.stop.code, 'seller_not_ready');
-  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+  assert.deepEqual(record.steps, NOT_READY_STEPS);
 });
 
-test('when the seller helper bounds a stalled `/ready` request, the command records refusal and calls zero `prepare`', async (t) => {
+test('when the seller helper bounds a stalled `/ready` request, the command records the refusal under `seller-ready` and calls zero `prepare`', async (t) => {
   const world = await setup(t);
   const server = createServer(() => { /* accept and never answer */ });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
@@ -464,7 +467,7 @@ test('when the seller helper bounds a stalled `/ready` request, the command reco
   assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock({ auto: [2_000, 500] }) }), 1);
   const record = await readRecord(world.resultPath);
   assert.equal(record.stop.code, 'seller_not_ready');
-  assert.equal(record.steps.some((row) => row.step === 'prepare'), false);
+  assert.deepEqual(record.steps, NOT_READY_STEPS);
 });
 
 test('seller controller refusals for oversized stdout, non-loopback listener or malformed public origin become valid command records with zero `prepare`', async (t) => {

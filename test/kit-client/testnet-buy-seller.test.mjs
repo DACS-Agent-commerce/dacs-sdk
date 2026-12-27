@@ -481,6 +481,31 @@ test('a child that exits before both lines refuses `seller_start_failed`; one th
   assert.throws(() => fstatSync(fd), { code: 'EBADF' });
 });
 
+test('no `/ready` attempt starts or runs on after the 60 s start deadline', { timeout: 30_000 }, async (t) => {
+  for (const [label, reportedAt, fetchImpl, startsAt] of [
+    ['the deadline passes during the retry wait', 59_700, async () => ({ status: 503 }), [59_700]],
+    ['the deadline passes during an attempt', 59_000, (_url, { signal }) => new Promise((_resolve, reject) => {
+      signal.addEventListener('abort', () => reject(signal.reason), { once: true });
+    }), [59_000]],
+  ]) {
+    const clock = testClock(), attempts = [];
+    let child, settledAt;
+    const { input } = processInput(t, temporary(t, 'seller-deadline'), {
+      clock, spawnImpl: () => { child = exitingChild(); return child; },
+      fetchImpl: (...args) => { attempts.push(clock.now()); return fetchImpl(...args); },
+    });
+    const settled = startSellerProcess(input).then(() => null, (error) => { settledAt = clock.now(); return error; });
+    await flush();
+    clock.advance(reportedAt);
+    child.stdout.write(`listening: http://127.0.0.1:41234\npublic origin: ${PUBLIC_ORIGIN}\n`);
+    while (attempts.length === 0) await flush();
+    for (let elapsed = 0; elapsed < 5_000; elapsed += 100) { await flush(); clock.advance(100); }
+    assertSettledRefusal(await settled, 'seller_not_ready');
+    assert.deepEqual(attempts, startsAt, label);
+    assert.ok(settledAt <= 60_100, `${label}: refused at ${settledAt}`);
+  }
+});
+
 test('a silent child that never reports both startup lines refuses `seller_start_failed` at 60 seconds, reaping it and closing the stderr fd; no readiness request is made', { timeout: 30_000 }, async (t) => {
   const clock = testClock();
   let child, fd, fetches = 0;

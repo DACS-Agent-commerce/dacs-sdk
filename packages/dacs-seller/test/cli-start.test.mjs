@@ -115,6 +115,17 @@ function holdFactory(t) {
   return { reached: reaching, release: () => release() };
 }
 
+test('the test helper routeAnswer rejects when the connection is cut after the headers and before the body ends', { timeout: 10_000 }, async (t) => {
+  const server = createServer((socket) => {
+    socket.on('error', () => {});
+    socket.once('data', () => socket.end('HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\nhalf'));
+  }).listen({ host: '127.0.0.1', port: 0 });
+  t.after(() => server.close());
+  await once(server, 'listening');
+  await assert.rejects(routeAnswer({ url: `http://127.0.0.1:${server.address().port}`, publicOrigin: 'https://seller.example.com' }, '/ready'),
+    { code: 'ECONNRESET' });
+});
+
 test('start refuses with the guard off before the journal or listener opens, through the bin, a direct import of start and a direct import of the capability factory', async (t) => {
   const world = await purchaseWorld(t);
   const before = snapshot(world.dataDirectory);
