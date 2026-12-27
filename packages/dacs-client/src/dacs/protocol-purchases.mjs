@@ -798,15 +798,18 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   }
   // A seller command whose canonical `body` only reads the Agreement state may run while the purchase is suspended, as a direct
   // state read may. A late report can use saved commands of a pending payment after approval ends.
-  function assertAuthorizes(row, path, body) {
+  function assertAuthorizes(row, path, body, lateReport, readback) {
     assertPurchaseActionsAdmitted();
     hostStop.assert();
-    const settled = row.status === 'settled_verified', stateRead = path === DACS_SELLER_SESSION_PATHS.commands && body?.body?.route === DACS_SELLER_HTTP_PATHS.state;
-    const late = settled && path === DACS_SELLER_SESSION_PATHS.commands && body?.body?.route === DACS_SELLER_HTTP_PATHS.payments
-      && lateResume(row.state.protocol, now()) && typeof body.bodyHash === 'string'
-      && row.state.protocol.delegatedCommandHandoffs[body.requestId]?.bodyHash === body.bodyHash;
+    const settled = row.status === 'settled_verified', protocol = row.state.protocol;
+    const command = path === DACS_SELLER_SESSION_PATHS.commands, route = command && body?.body?.route;
+    const payment = settled && route === DACS_SELLER_HTTP_PATHS.payments;
+    const late = payment && lateResume(protocol, now()) && typeof body.bodyHash === 'string'
+      && protocol.delegatedCommandHandoffs[body.requestId]?.bodyHash === body.bodyHash;
     if ((ENDED_STATUSES.has(row.status) && !settled) || (['agreement_pending', 'awaiting_approval'].includes(row.status) && !(Date.parse(row.expiresAt) > now()))
-      || (row.state.protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable && !stateRead && !late)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
+      || (protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable && route !== DACS_SELLER_HTTP_PATHS.state && !late)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
+    const recovery = payment && (readback || (lateReport && protocol.transfer?.txHash && body.body.payload?.txHash === protocol.transfer.txHash));
+    if (command && protocol.sessionCommandCapability && !recovery && now() >= sellerSessionEnd(protocol)) throw approvalError('session_key_expired');
   }
   // Taking a resume changes the active act. Request-only writes keep the progress generation.
   function writeProtocol(row, patch, event, data) {
@@ -873,11 +876,11 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     throw new OperationError('seller_request_readback_required', 'the last request on this seller route may have reached the seller; recheck the purchase to read its outcome back; this step signed and sent nothing',
       { path, attemptId: prior.attemptId, lastClass: prior.lastClass });
   }
-  const attemptFor = (path, text, newPurchase, finish) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
-    check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path, JSON.parse(text)); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
+  const attemptFor = (path, text, newPurchase, finish, late, readback) => ({ text, stored: SELLER_REQUEST_POLICY[path].durable, continuation: false, newPurchase,
+    check: () => suspendOnHold(path, () => { const row = reload(); assertAuthorizes(row, path, JSON.parse(text), late, readback); holder.set(row); }), refused: (error) => noteRefusal(path, error), finish });
   // The read-only part of an attempt on `row`: the purchase still authorizes the request, and the exact bytes it would store.
-  function draft(row, path, body) {
-    assertAuthorizes(row, path, body);
+  function draft(row, path, body, late, readback) {
+    assertAuthorizes(row, path, body, late, readback);
     const policy = SELLER_REQUEST_POLICY[path];
     if (!policy) throw new OperationError('seller_request_unknown_route', 'unknown seller route');
     let proposed;
@@ -946,7 +949,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       const replay = storedSessionReplay(prior, key, path);
       if (!late && (replay || readback)) {
         const finish = (kind, snapshot) => { if (kind === SELLER_ANSWER_CLASS.RESULT && !holder.get().state.protocol.sellerRequests[key].answer) finishSession(key, path, prior.attemptId, kind, snapshot); };
-        return { row, attempt: { ...attemptFor(path, text, false, finish), replay } };
+        return { row, attempt: { ...attemptFor(path, text, false, finish, late, readback), replay } };
       }
     }
     const bodyB64 = Buffer.from(text).toString('base64url');
@@ -980,7 +983,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (answerClass === SELLER_ANSWER_CLASS.UNKNOWN || UNSTARTED_CLASSES.has(answerClass)) return finishAttempt(key, attemptId, answerClass);
       return finishSession(key, path, attemptId, answerClass, outcome);
     };
-    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null, undecided: (scopeRefused) => markUndecided(key, attemptId, scopeRefused) } };
+    return { row: saved, attempt: { ...attemptFor(path, text, false, finish, late, readback), replay: null, undecided: (scopeRefused) => markUndecided(key, attemptId, scopeRefused) } };
   }
   function checkBegin(row) {
     hostStop.assert();
@@ -1002,10 +1005,12 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       const saved = transaction(db, () => {
         const row = reload(), protocol = row.state.protocol, handoffs = protocol.delegatedCommandHandoffs;
         if (!id || (protocol.sellerSuspension?.id ?? (body && pendingPaymentId(row, now()))) !== id) throw new StaleProtocolCheck(row);
-        if (!body) hostStop.assert();
-        if (mark) return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
-        if (!body) return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id });
+        if (!body && !mark) { hostStop.assert(); return writeProtocol(row, { sellerSuspension: undefined }, 'seller_resumed', { id }); }
         const cleared = { ...row, state: { ...row.state, protocol: { ...protocol, sellerSuspension: undefined } } };
+        if (mark) {
+          assertAuthorizes(cleared, DACS_SELLER_SESSION_PATHS.commands, savedCommandBody(handoffs[mark.requestId]));
+          return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
+        }
         assertAuthorizes(cleared, path, body);
         const added = { ...entry(cleared), revision: (protocol.revision ?? 0) + 1 };
         return startSession(cleared, path, body, canonicalize(body), { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [body.requestId]: added } }).row;
@@ -1021,7 +1026,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       let rebased = null;
       const result = onRow(path, (row) => {
         if (readBeginState && path === DACS_SELLER_SESSION_PATHS.begin) checkBegin(row);
-        const drafted = draft(row, path, body);
+        const drafted = draft(row, path, body, late, readback);
         if (drafted.policy.session && late && path === DACS_SELLER_SESSION_PATHS.commands && body.body?.route === DACS_SELLER_HTTP_PATHS.payments) {
           const patch = rebaseLatePayment(row.state.protocol, body.body.payload, now());
           if (patch) { rebased = writeProtocol(row, patch, 'protocol_payment_progress'); return null; }
@@ -1362,7 +1367,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (lateReports.has(id)) throw stillUndecided();
       lateReports.add(id);
       try {
-        const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload),
+        const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload, { late: true }),
           remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })),
           rebase: (_patch, time) => pipe.holder.set(save(pipe.holder.get(), (base) => rebaseLatePayment(base, payload, time), { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
@@ -1371,10 +1376,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
     const reaskOf = selected === null ? null : p.delegatedCommandHandoffs[selected].reaskOf ?? selected;
     const assertReaskDue = () => { if (reaskWait(pipe.holder.get().state.protocol, reaskOf)) throw stillUndecided(); };
-    const askAnew = () => { assertReaskDue(); return admitEffect(pipe, route, payload, { members: { reaskOf } }); };
+    const askAnew = () => { assertReaskDue(); return admitCommand(pipe, route, payload, { members: { reaskOf } }); };
     if (selected === null || !answerOpen(p, selected)) {
       if (payments || selected === null || p.delegatedCommandHandoffs[selected].stage === 'answered') {
-        return runCommand(pipe, selected ?? admitEffect(pipe, route, payload), timeoutMs);
+        return runCommand(pipe, selected ?? admitCommand(pipe, route, payload), timeoutMs);
       }
       assertReaskDue();
       if (undecidedAgain(p, selected)) return runCommand(pipe, askAnew(), timeoutMs);
@@ -1404,13 +1409,6 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return runOrAskAgain({ requestId: selectedEffectEntry(pipe.holder.get().state.protocol, route, payload) ?? admitCommand(pipe, route, payload),
       run: (requestId) => runCommand(pipe, requestId), refusalOf: (requestId) => entryOf(requestId).refusal, sentBefore: (requestId) => mayHaveReachedSeller(pipe.holder.get().state.protocol, requestId),
       admitAgain: (requestId) => admitCommand(pipe, route, payload, { members: { reaskOf: entryOf(requestId).reaskOf ?? requestId } }) });
-  }
-  // Admits an effect command. Another ask of a commitment is admitted only while the seller still takes new commands under the session.
-  function admitEffect(pipe, route, payload, options) {
-    if (options !== undefined && route !== DACS_SELLER_HTTP_PATHS.payments) pipe.failures.unsent(() => {
-      if (sessionEnded(pipe.holder.get().state.protocol)) throw approvalError('session_key_expired');
-    });
-    return admitCommand(pipe, route, payload, options);
   }
   // Refuses invalid_state unless the stored purchase row holds the seller's binding of the row's Agreement hash. The stored row is
   // read, not the caller's copy, so a binding removed or changed since that copy was taken is seen.
@@ -1490,12 +1488,12 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // Admits a new command on `route` with `payload` under a fresh request ID, with `agreementHash` in its scope (by default the saved
   // binding's): `room(body)`, the row's handoff total and the request records admit it, then its 'pending' entry, with `members`
   // added, is saved with `patch`. Nothing is sent.
-  function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {} } = {}) {
+  function admitCommand({ holder, requestRecords, failures }, route, payload, { patch = () => ({}), agreementHash, room = () => {}, members = {}, late = false } = {}) {
     return failures.unsent(() => {
       const requestId = randomUUID(), body = delegatedCommandBody(holder.get().state.protocol, requestId, route, payload, agreementHash);
       room(body);
       const entry = { ...pendingHandoffEntry(holder.get().state.protocol, body), ...members };
-      requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body);
+      requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, body, late);
       holder.set(saveHandoffEntry(holder.get(), requestId, entry, patch(requestId, body), 'protocol_seller_command_saved'));
       return requestId;
     });
