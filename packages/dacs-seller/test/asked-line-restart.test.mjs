@@ -92,3 +92,20 @@ test('a new purchase on the number of an asked line gets a commitment answer it 
   assert.deepEqual(signLines(files.directory).ended[0], { reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' });
   assert.deepEqual([signatures.length, node.broadcasts.map(({ content }) => [content.data[1].metadata.artifactKind, content.nonce])], [1, [['FinalityCommitmentRecord', 1]]], 'the purchase\'s own commitment, signed once at the freed number');
 });
+
+test('elapsed wall-clock time across restarts never frees an asked line before the chain window is proven, and the operator message names the entry', { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  const files = sellerFiles(t), told = toldLines(t), chain = { head: REFERENCE_BLOCK };
+  await killedSeller(t, files, 'after-key', 'commitment');
+  const [line] = openLines(files.directory), signatures = await spyTransactionSignatures(t.mock);
+  const clock = { now: line.recordedAt };
+  const seller = await openSignLineWorld(t, files, { open: true, now: () => clock.now, script: lastBlock(chain) });
+  for (const elapsedMs of [3_600_000, 7 * 86_400_000]) {
+    clock.now = line.recordedAt + elapsedMs;
+    await seller.world.restart();
+    assert.deepEqual([openLines(files.directory).map(({ reservationId }) => reservationId), signatures.length, seller.sent()], [[line.reservationId], 0, []]);
+  }
+  const [notice] = told();
+  assert.deepEqual([notice.state, notice.reason, notice.reservationId], ['open', 'wallet-asked', line.reservationId]);
+  assert.ok(notice.says.startsWith(`entry ${line.reservationId}, the FinalityCommitmentRecord of order ${JOBS[0]}, account number 1:`), 'the operator message names the entry');
+  assert.deepEqual(signLines(files.directory).ended, []);
+});

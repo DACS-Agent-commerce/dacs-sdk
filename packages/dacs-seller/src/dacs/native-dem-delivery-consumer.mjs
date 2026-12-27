@@ -48,11 +48,11 @@ function operations(value) {
  */
 export const PASSIVE_RETAINED_READ = Object.freeze({ resend: false });
 
-const provenUnsigned = new WeakSet();
+const provenUnsigned = new WeakMap();
 /** Mark proven unsigned shutdown absence. Only this object's identity carries proof. */
-export function provenUnsignedAbsence(reason) {
+export function provenUnsignedAbsence(reason, logicalAddress) {
   const value = { status: 'absent', reason };
-  provenUnsigned.add(value);
+  provenUnsigned.set(value, logicalAddress);
   return value;
 }
 /** Test process-local unsigned absence; serialized/copied results confer no proof. */
@@ -60,14 +60,14 @@ export function isProvenUnsignedAbsence(value) {
   return provenUnsigned.has(value) && value.status === 'absent';
 }
 
-const deadRefusedCreates = new WeakSet();
+const deadRefusedCreates = new WeakMap();
 /**
  * The `rejected` answer for a lost CREATE that can no longer be included (the chain proves that another transaction used
  * its account nonce), so publishing it again cannot make a second CREATE. Only this object's identity carries the proof.
  */
-export function deadRefusedCreate(reason) {
+export function deadRefusedCreate(reason, logicalAddress) {
   const value = { status: 'rejected', reason, noResend: true };
-  deadRefusedCreates.add(value);
+  deadRefusedCreates.set(value, logicalAddress);
   return value;
 }
 /** Test process-local dead refused CREATE; serialized/copied results confer no proof. */
@@ -76,7 +76,9 @@ export function isDeadRefusedCreate(value) {
 }
 
 /** True when a read proves nothing signed for the address can still land (never signed, or its nonce is used), so publishing it again makes no second CREATE. */
-export const mayPublishAgain = (value) => isProvenUnsignedAbsence(value) || isDeadRefusedCreate(value);
+export const mayPublishAgain = (value, logicalAddress) =>
+  (isProvenUnsignedAbsence(value) && (logicalAddress === undefined || provenUnsigned.get(value) === logicalAddress))
+  || (isDeadRefusedCreate(value) && (logicalAddress === undefined || deadRefusedCreates.get(value) === logicalAddress));
 
 // Fixed limits for the reply of a native delivery operation, and the deadline of the operations that only read.
 // They cover every Deliverable the seller can send (at most 16 KiB and 64 levels deep): a read reply holds
@@ -110,8 +112,8 @@ function boundedReply(reply, indeterminate) {
     if (!isProvenUnsignedAbsence(reply) && !isDeadRefusedCreate(reply)) return plain;
     const measured = boundedResolutionValue({ ...reply, reason: measuredProofReason(reply.reason) }, NATIVE_DEM_DELIVERY_LIMITS);
     const checked = JSON.parse(JSON.stringify(measured));
-    if (isProvenUnsignedAbsence(reply)) provenUnsigned.add(checked);
-    else deadRefusedCreates.add(checked);
+    if (isProvenUnsignedAbsence(reply)) provenUnsigned.set(checked, provenUnsigned.get(reply));
+    else deadRefusedCreates.set(checked, deadRefusedCreates.get(reply));
     return checked;
   } catch (error) {
     return indeterminate(`native delivery reply exceeds its read limits: ${String(error?.message ?? error).slice(0, 240)}`);

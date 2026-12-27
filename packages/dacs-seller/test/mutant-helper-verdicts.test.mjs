@@ -62,10 +62,10 @@ const DECISION_MUTANTS = [
     to: 'requestBytes:`${record.bytes} `,totalOs:JSON.parse(record.bytes)', caughtBy: POLICY_BYTES },
   { name: 'a policy sign line records another hash', file: APPROVAL, from: 'const ids={reservationId:randomUUID(),approvalHash:sha(record.bytes),',
     to: 'const ids={reservationId:randomUUID(),approvalHash:sha(`${record.bytes} `),', caughtBy: POLICY_BYTES },
-  { name: 'a manual decision line records other request bytes', file: APPROVAL, from: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,',
-    to: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes:`${requestBytes} `,method:copy.method,', caughtBy: MANUAL_BYTES },
-  { name: 'a manual decision line records another hash', file: APPROVAL, from: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,',
-    to: '{format:EVIDENCE_FORMAT,approvalHash:sha(`${requestBytes} `),requestBytes,method:copy.method,', caughtBy: MANUAL_BYTES },
+  { name: 'a manual decision line records other request bytes', file: APPROVAL, from: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs',
+    to: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes:`${requestBytes} `,method:copy.method,address:copy.address??null,totalOs', caughtBy: MANUAL_BYTES },
+  { name: 'a manual decision line records another hash', file: APPROVAL, from: '{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs',
+    to: '{format:EVIDENCE_FORMAT,approvalHash:sha(`${requestBytes} `),requestBytes,method:copy.method,address:copy.address??null,totalOs', caughtBy: MANUAL_BYTES },
 ];
 
 // The SHA-256 of every file under the checkout's src/ and bin/, by path.

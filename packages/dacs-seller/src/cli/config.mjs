@@ -192,6 +192,14 @@ function rigSelector(value) {
 
 /** Parses bounded closed seller.json bytes, returning validated settings and capacity defaults; throws field refusals with causes. */
 export function parseSellerConfig(bytes) {
+  const config = parseSettings(bytes);
+  if (shortDeadline(config)) fail('listing.deadlineSecAfterCommit');
+  return config;
+}
+
+const shortDeadline = ({ listing }) => listing?.deadlineSecAfterCommit != null && listing.deadlineSecAfterCommit < 61;
+
+function parseSettings(bytes) {
   if (nodeTypes.isUint8Array(bytes)) bytes = Buffer.copyBytesFrom(bytes, 0, CONFIG_MAX_BYTES + 1);
   let config;
   try { config = admitRawJson(bytes, { maxBytes: CONFIG_MAX_BYTES }); }
@@ -269,8 +277,15 @@ async function readConfigBytes(path) {
  * `keyPath`, and seller_data_directory_unavailable with the filesystem error as `cause` (ENOENT before init, ELOOP for a link).
  */
 export async function readBoundSellerConfig(dataDirectory) {
-  const config = parseSellerConfig(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
+  const config = parseSettings(await readConfigBytes(join(dataDirectory, SELLER_CONFIG_FILE)));
   assertConfigBindsDirectory(config, dataDirectory);
+  // A published Listing keeps its exact terms for existing orders. Only a matching final stage permits this read.
+  if (shortDeadline(config)) {
+    const { listingId, deadlineSecAfterCommit } = config.listing;
+    const { readListingPublication } = await import('./listing-publication-record.mjs');
+    const stages = listingId === null ? [] : await readListingPublication(dataDirectory, listingId);
+    if (!stages.some(row => row.stage === 5 && row.listing.listingId === listingId && row.listing.terms.deadlineSecAfterCommit === deadlineSecAfterCommit)) fail('listing.deadlineSecAfterCommit');
+  }
   return config;
 }
 

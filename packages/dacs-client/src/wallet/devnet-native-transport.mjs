@@ -436,6 +436,28 @@ export function createSourceObserver({ record, owner, stabilisedGenesis = null, 
   assertFallbackLayoutOptions({ fallback, blockZeroErrorEnvelope, blockOneLayout, reviewedBlockTwoHash });
   return Object.freeze({ bind, post });
 }
+// The HTTP deadline may settle before the fetch does. Report the timeout on
+// time, but keep the journal lock the seller checks before marking a close.
+function sendCommitment(journal, hash, fetchImpl, send) {
+  return new Promise((resolve, reject) => {
+    journal.withWalletLock(`devnet/commitment-send/${hash}`, async () => {
+      let pending;
+      try {
+        return await send((...args) => {
+          pending = Promise.resolve(fetchImpl(...args));
+          return pending;
+        });
+      } catch (error) {
+        if (pending) {
+          reject(error);
+          await pending.catch(() => {});
+        }
+        throw error;
+      }
+    }).then(resolve, reject);
+  });
+}
+
 function constructTransport({ expected, transportOwner, journal, fallback = null, stabilisedGenesis = null, blockZeroErrorEnvelope = null, blockOneLayout = null, reviewedBlockTwoHash = null,
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
@@ -496,7 +518,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (c?.network !== pinned?.network || c?.endpoint !== pinned?.endpoint || c?.transportAuthority !== pinned?.transportAuthority) fail('transport_mismatch', 'actual egress differs from the supplied trusted binding');
     return c;
   };
-  const post = (body, headers, signal) => fetchBoundedJson(pinned.endpoint, { method:'POST', body, headers, fetchImpl,
+  const post = (body, headers, signal, send = fetchImpl) => fetchBoundedJson(pinned.endpoint, { method:'POST', body, headers, fetchImpl:send,
     timeoutMs, signal, maxBytes:SOURCE_READ_MAX_BYTES, expectedOrigin:new URL(pinned.endpoint).origin });
   // A read: no effect boundary check, nothing it sends changes state.
   const raw = async (body, headers = {}, { signal } = {}) => {
@@ -510,7 +532,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // calls the request in the same synchronous run, so no await separates the checks from `fetchImpl`.
   const transmit = async (body, headers, { final, pass }) => {
     await context();
-    return final(() => assertCurrentAuthorization(pass), () => post(body, headers));
+    const send = (request) => final(() => assertCurrentAuthorization(pass), () => post(body, headers, undefined, request));
+    const call = body.params[0];
+    const tx = demo && (call.extra === 'confirmTx' ? call.data : confirmationTransaction(call.data.response.data, Boolean(activeRig())));
+    if (tx?.content?.data?.[1]?.metadata?.artifactKind !== 'FinalityCommitmentRecord') return send();
+
+    return sendCommitment(journal, tx.hash, fetchImpl, send);
   };
   // The node's reply as `rpc` hands it to a wallet: never with a node-supplied `writeProof`.
   const rawWithoutWriteProof = async (body, headers) => withoutNodeWriteProof(await raw(body, headers));

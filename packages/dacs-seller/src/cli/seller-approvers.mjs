@@ -100,7 +100,7 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
   const askEnd = new AbortController();
   // Every start opens the channel; an interactive one takes its asks on the terminal instead.
   const authorize = terminalApprovalAvailable({ input: process.stdin, output: process.stderr })
-    ? terminalAsks(AbortSignal.any([manualApprovalSignal, askEnd.signal])) : (record) => channel.authorize(record);
+    ? terminalAsks(AbortSignal.any([manualApprovalSignal, askEnd.signal])) : channel.authorize;
   const manual = createExactOperatorApproval({ maxTotalOs, evidencePath, sellerApproval: { mode: 'manual' }, authorize, sellerNotice, signal: manualApprovalSignal, now });
   const composed = composeSellerApproval({ mode, policy, manual });
   let bound = false, stopped = false, admissionBound = false;
@@ -129,7 +129,7 @@ function composeApprovers(channel, { config, dataDirectory, claim, listing, buye
   };
   const { retained } = composed;
   const approve = gated(fenced);
-  Object.assign(approve, { confirm: gated(composed.confirm), settle: gated(composed.settle), releaseUnsent: gated(composed.releaseUnsent),
+  Object.assign(approve, { expired: composed.expired, confirm: gated(composed.confirm), settle: gated(composed.settle), releaseUnsent: gated(composed.releaseUnsent),
     approvedCreateRequests: composed.approvedCreateRequests, reconcile: composed.reconcile,
     retained: Object.freeze({ prepare: gated(retained.prepare), open: retained.open, reopen: gated(retained.reopen), confirm: gated(retained.confirm),
       settle: retained.settle, revocationGeneration: retained.revocationGeneration }) });

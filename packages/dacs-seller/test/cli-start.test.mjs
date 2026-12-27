@@ -179,6 +179,16 @@ test('start refuses an incomplete seller.json, a missing key and a key whose cla
   assert.equal(existsSync(lockPath(world)), false, 'each refusal released the lock');
 });
 
+for (const seconds of [60, 61]) test(`start serves a published Listing at ${seconds} seconds and names a short deadline`, async t => {
+  const world = await purchaseWorld(t, { config: config => ({ ...config, listing: { ...config.listing, deadlineSecAfterCommit: seconds } }) });
+  const run = await runStartOver(t, world);
+  assert.ok(run.host);
+  assert.equal(await routeStatus(run.host, '/ready'), 200);
+  if (seconds === 60) assert.match(run.stdout.text, /deadlineSecAfterCommit set to 60 seconds.*at least 61 seconds/);
+  else assert.doesNotMatch(run.stdout.text, /deadlineSecAfterCommit/);
+  assert.deepEqual(await run.stop(), { error: null });
+});
+
 test('a second start on the same data directory refuses seller_state_locked with exit 1 before building any capability', async (t) => {
   const world = await purchaseWorld(t);
   const lock = await acquireSellerStateLock(world.dataDirectory);

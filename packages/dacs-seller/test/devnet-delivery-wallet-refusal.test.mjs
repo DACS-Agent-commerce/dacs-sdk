@@ -7,6 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
+import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {anchorFixture} from './helpers/anchor-isolated-fixture.mjs';
@@ -107,10 +108,43 @@ test('a Deliverable CREATE stopped before its signature is signed after the stop
   const submit=()=>submitNativeDemDelivery(capability(w.open()),input).then(()=>null,(error)=>error.code);
   eb.control.stopped=true;
   assert.equal(await submit(),'seller_stopped');
-  if(kept)await w.sourceJournal.put('eb/TEST-1',{operationId,state:'signed'});
+  if(kept){
+   const lane=nativeWalletLaneKey(w.source.pins,w.owner),bytes=Buffer.from(JSON.stringify({hash:'a'.repeat(64)})),artifactHash=core.sha256Hex(bytes),passId='TEST-pass';
+   await w.sourceJournal.put(`eb/${encodeURIComponent(lane)}/${artifactHash}/${passId}/signed`,{lane,artifactHash,passId,state:'signed',operationId,bytes:bytes.toString('base64')});
+  }
   eb.control.stopped=false;
   assert.equal(await submit(),kept?'seller_stopped':null);
   assert.deepEqual([(await suspensions.latest(operationId)).state,walletRequests],kept?['suspended',0]:['resumed',1],`signature kept: ${kept}`);
+ }
+});
+
+test('a Deliverable CREATE stopped before its signature refuses indeterminate and signs nothing when a history record is malformed or undecodable', async (t) => {
+ for (const [label, entry] of [
+  ['corrupt lane key', () => ['eb/TEST-1', { state: 'signed' }]],
+  ['mismatched record key', (w, operationId) => {
+   const lane=nativeWalletLaneKey(w.source.pins,w.owner),artifactHash='f'.repeat(64);
+   return [`eb/${encodeURIComponent(lane)}/${artifactHash}/TEST-pass/confirm-started`,{lane:'other-lane',artifactHash,passId:'TEST-pass',state:'confirm-started',operationId}];
+  }],
+  ['undecodable signed bytes', (w, operationId) => {
+   const lane=nativeWalletLaneKey(w.source.pins,w.owner),artifactHash='e'.repeat(64);
+   return [`eb/${encodeURIComponent(lane)}/${artifactHash}/TEST-pass/signed`,{lane,artifactHash,passId:'TEST-pass',state:'signed',operationId,bytes:'!!!not-base64!!!'}];
+  }],
+ ]) {
+  const {w,input,capability}=await composed(),eb=await ebWorld(t),{boundary,suspensions}=eb.build();
+  let operationId,walletRequests=0;
+  w.controls.runCreate=Object.assign(async(op,work)=>{
+   operationId=op.operationId;
+   return boundary.withFence(eb.op({operationId,resumesUnsigned:op.resumesUnsigned}),()=>work({guardedSigner:sign=>sign}));
+  },{recordStoppedBeforePass:()=>{}});
+  w.controls.request=async()=>{walletRequests++;return {success:false,error:{code:'internal_error'}};};
+  const submit=()=>submitNativeDemDelivery(capability(w.open()),input).then(()=>null,(error)=>error.code);
+  eb.control.stopped=true;
+  assert.equal(await submit(),'seller_stopped',label);
+  const [key,record]=entry(w,operationId);
+  await w.sourceJournal.put(key,record);
+  eb.control.stopped=false;
+  assert.equal(await submit(),'indeterminate',label);
+  assert.deepEqual([(await suspensions.latest(operationId)).state,walletRequests],['suspended',0],label);
  }
 });
 

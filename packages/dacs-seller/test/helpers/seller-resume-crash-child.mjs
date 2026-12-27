@@ -19,6 +19,9 @@
 // - 'included-before-settlement': resumes a withheld policy commitment and is killed after inclusion, before its approval completion;
 // - 'withheld-then-die': the input is `{ jobId }`; in policy mode, withholds a new job's commitment, reports the world's snapshot and
 //   the commitment's saved states, and is killed;
+// - 'challenge-then-die': the input is `{ kept, jobId, retiredJob, advanceMs, deadlineSecAfterCommit }`; opens the saved world,
+//   advances the clock by `advanceMs`, answers a challenge for `jobId`, reports the status, row counts for `retiredJob` before
+//   and after the challenge, and the world's snapshot, and is killed with the database left open;
 // - 'policy-resume': the input is `{ kept, jobId, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
 //   request with an explicit resume proof and reports the answer and the node's counts, or the code by which the directory was not opened.
 // The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
@@ -27,11 +30,12 @@ import { mock } from 'node:test';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
 
 const [mode, dataDirectory, vetDirectory, stateFile, reportFile, inputText] = process.argv.slice(2);
 const RESUME_CUTS = ['acknowledged-then-die', 'resumed-write-die'];
-if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', 'withheld-then-die', 'policy-resume', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
+if (!['claim-then-die', 'host-stop', 'vet-stop', 'included-before-settlement', 'withheld-then-die', 'challenge-then-die', 'policy-resume', ...RESUME_CUTS].includes(mode)) throw new TypeError(`unknown mode ${mode}`);
 const input = JSON.parse(inputText);
 const killNow = () => process.kill(process.pid, 'SIGKILL');
 const report = (value) => writeFileSync(reportFile, JSON.stringify(value));
@@ -107,6 +111,24 @@ if (mode === 'withheld-then-die') {
   const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy' });
   await r.commit(input.jobId, { withhold: true });
   report({ kept: r.snapshot(), states: (await r.history(input.jobId)).map((record) => record.state) });
+  killNow();
+}
+
+if (mode === 'challenge-then-die') {
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deadlineSecAfterCommit: input.deadlineSecAfterCommit });
+  const db = new Database(join(dataDirectory, 'transport', 'transport.sqlite'));
+  const jobRows = (job) => ({
+    job: db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(job),
+    retired: db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(job) ?? 0,
+    closed: db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').pluck().get(job),
+  });
+  if (input.advanceMs) r.clock.advance(input.advanceMs);
+  const before = jobRows(input.retiredJob);
+  await r.world.renewBuyer();
+  const issued = await r.world.driver.http.challenge(input.jobId);
+  const after = jobRows(input.retiredJob);
+  report({ status: issued.status, before, after, kept: r.snapshot() });
+  if (issued.status !== 200) process.exit(1);
   killNow();
 }
 

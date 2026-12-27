@@ -136,3 +136,6 @@ export function unprovedReferenceBlocks(served, referenceBlock) {
     'another edit': { content: { ...content, gcr_edits: content.gcr_edits.map((edit) => ({ ...edit, amount: 2 })) } },
   };
 }
+
+/** The hash of block `number` above zero on the scripted node: its own for each block. */
+export const testBlockHash = (number) => (Number(number) === 1 ? 'b'.repeat(64) : createHash('sha256').update(`TEST-block:${number}`).digest('hex'));

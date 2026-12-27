@@ -37,10 +37,11 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { retainedApprovalIncluded, resumeRetainedCreate, unsignedProofOf, withheldCreatesOf } from './retained-resume.mjs';
 import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
-import { artifactRowSuppression, blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
+import { artifactRowSuppression, blockingSourceRows, expiredCommitment, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
 import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
@@ -139,6 +140,7 @@ function publicationSnapshot(sourceRows,walletRows) {
     return !addresses.has(address)&&(!row||unsigned)?'unsigned':'signed';
   };
   const live=rows=>rows.filter(([,row])=>{
+    if(row?.stage==='expired'&&expiredCommitment(row)) return false;
     const address=row?.transaction?.content?.data?.[1]?.metadata?.logicalAddress;
     return row?.signedTransaction || row?.hash || classify(address,row)!=='unsigned' && row?.error!=='user_rejected' && !['closing','unsigned','rejected'].includes(row?.stage);
   });
@@ -195,7 +197,10 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   };
   // A retained intent is authorized by its own signed binding, never the caller's.
   const createBinding=(transaction)=>{const data=transaction?.content?.data?.[1];return{artifactKind:data?.metadata?.artifactKind,jobId:data?.metadata?.artifactBinding?.jobId ?? data?.data?.jobId};};
-  const authorizeRetained=(retained,authorize=authorizeJob)=>{const binding=createBinding(retained?.transaction);authorize(binding.artifactKind,binding.jobId);};
+  const authorizeRetained=(retained,authorize=authorizeJob)=>{
+    if(retained?.stage==='expired'&&retained.commitmentClose?.proven&&retained.input?.artifactKind==='FinalityCommitmentRecord') fail('agreement_deadline_passed','the commitment is closed to transmission');
+    const binding=createBinding(retained?.transaction);authorize(binding.artifactKind,binding.jobId);
+  };
   if(!journal || !['get','put','entries','withWalletLock'].every((key)=>typeof journal[key]==='function')) throw new TypeError('a durable public demo journal is required');
   if(typeof walletFactory!=='function') throw new TypeError('the packaged seller wallet factory is required');
   if(network!==sourceCapability.pins.network) throw new TypeError('demo wallet network differs from the source pin');
@@ -250,6 +255,19 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // The reader's `isKept` for a signed CREATE, answered from this seller's own two journals.
   const keptBy=keptCreates(async()=>{const {sourceRows,walletRows}=await snapshot();return [...sourceRows,...walletRows];});
   const signedNothing=async(address,row)=>(await snapshot()).classify(address,row)==='unsigned'&&!(await signedHashOf(sourceCapability.journal,{pins:sourceCapability.pins,owner,operationId:operationOf(keyFor(address),row?.supersedes).operationId}));
+  const hasOperationHistory=async(operationId)=>{
+    try {
+      const rows=await sourceCapability.journal.entries(),lanes=new Map([[nativeWalletLaneKey(sourceCapability.pins,owner),[]]]);
+      for(const row of rows){
+        const [k]=row;if(!k.startsWith('eb/'))continue;
+        const s=k.indexOf('/',3),enc=s>3?k.slice(3,s):'',lane=enc?decodeURIComponent(enc):'';
+        if(!lane||encodeURIComponent(lane)!==enc)throw new TypeError(`invalid history key ${k}`);
+        if(!lanes.has(lane))lanes.set(lane,[]);lanes.get(lane).push(row);
+      }
+      for(const [lane,batch] of lanes){const recs=await createEffectHistoryReader({entries:async()=>batch}).readOperation({lane,operationId});for(const r of recs)if(r.state==='signed'){const b=typeof r.bytes==='string'?Buffer.from(r.bytes,'base64'):null;const p=b&&b.toString('base64')===r.bytes&&sha256Hex(b)===r.artifactHash?JSON.parse(b.toString('utf8')):null;if(!p||typeof p!=='object'||Array.isArray(p))throw new TypeError('invalid signed history record');}if(recs.length>0)return true;}
+      return false;
+    } catch(cause) { throw Object.assign(new Error('it is unknown whether this operation has a dispatch history; nothing was signed',{cause}),{code:'indeterminate'}); }
+  };
   const retainedValidInVetMode=(retained)=>retained.input.artifactKind!=='CompositeVerificationRecord'||artifactValid(retained.input.artifactKind,retained.input.artifact,claim,retained.input.verifier??claim,vetMode);
 
   async function accountNonceSnapshot() {
@@ -326,6 +344,12 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // exception closed-access-resend, below): no caller check applies. A publish
   // with resend: false sends none, and still releases a CREATE whose nonce was used.
   const laneResend={resend:true,release:true,authorizeResend:()=>true};
+  async function requireLaneReadback(label,hash,projection,observed) {
+    if(observed.disposition==='included'||released(observed)) return;
+    const message=`the retained seller ${label} requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed,projection)}`;
+    const pending=observed.disposition==='pending'&&createBinding(projection).artifactKind==='FinalityCommitmentRecord';
+    throw Object.assign(new Error(message),{code:'indeterminate',...(pending?{pendingCommitment:hash}:{})});
+  }
   async function reconcilePriorSourceLane(resend) {
     const pending=blockingSourceRows(await sourceCapability.journal.entries(),await journal.entries(),{owner,includeProvenOnChainFailure:true}).map(([,value])=>value).filter((value)=>!isReleasedRow(value));
     const hashes=new Set(pending.map((value)=>value.hash).filter((value)=>typeof value==='string'&&value.length>0));
@@ -335,8 +359,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       // another job's lost write after access closed.
       // It adds no transaction signature, approval or nonce; refusing it would
       // fence this lane. The source reports it (operator.mjs logs it).
-      const hash=[...hashes][0],observed=await observeSource(hash,await publicProjection(hash),undefined,{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller source transaction requires readback (${observed.disposition})${await recovery.waitsFor(hash,observed)}`);
+      const hash=[...hashes][0],projection=await publicProjection(hash),observed=await observeSource(hash,projection,undefined,{...laneResend,resend});
+      await requireLaneReadback('source transaction',hash,projection,observed);
     }
   }
 
@@ -357,7 +381,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
       const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend});
-      if(observed.disposition!=='included'&&!released(observed)) fail('indeterminate',`the retained seller wallet CREATE requires readback (${observed.disposition})${await recovery.waitsFor(value.hash,observed)}`);
+      await requireLaneReadback('wallet CREATE',value.hash,projection,observed);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);
         if(current?.stage==='broadcast-started'&&current.hash===value.hash&&canonicalize(current.signedTransaction)===canonicalize(value.signedTransaction)) await journal.put(key,{...current,stage:'broadcast-accepted',included:observed.disposition==='included'});
@@ -400,7 +424,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(watch) included=await watch(included,hash,projection,()=>observeSource(hash,projection,writeProof,{resend:false}));
     // A replacement is never replaced again: publish asks for one new signature once.
     if(released(included)) return retained.supersedes?{status:'rejected',reason:`${CREATE_RELEASED}; a replacement is not replaced again`,noResend:true}:deadRefusedCreate(CREATE_RELEASED);
-    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included):''}`,noResend:true};
+    if(included.disposition!=='included') return {status:'indeterminate',reason:`the original demo CREATE has no authenticated inclusion readback (${included.disposition}: ${included.reason ?? included.error ?? 'no reason'})${included.tries?await recovery.waitsFor(hash,included,projection):''}`,noResend:true};
     const own={signedProjection:projection,isKept:keptBy(projection,input.logicalAddress)};
     const record=await reader.read(input.logicalAddress,{expectedWriter:claim,expectedArtifactKind:input.artifactKind,...(input.deliveryBinding?{expectedDeliveryBinding:input.deliveryBinding}:{}),...own});
     if(record.status!=='present' || canonicalize(record.artifact)!==canonicalize(input.artifact) || record.receipt.contentHash!==input.receiptContentHash) {
@@ -540,10 +564,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(made) return {answer:{status:'indeterminate',reason:`the replacement ${made} was signed and no record says that it was sent; it is not signed again, a person must decide`,noResend:true}};
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
-      // Another application seam (for example native SettlementEvidence)
-      // may have used this same seller/source nonce lane immediately before
-      // delivery. Authenticate and release that exact retained transaction;
-      // only retained accepted storage bytes can qualify for recovery.
+      // Reconcile any earlier write on this lane before preparing the next nonce.
       await reconcilePriorSourceLane(resend);
       await reconcilePriorWalletLane(supersedes?.hash,resend);
       await requireStillReleased(supersedes);
@@ -619,7 +640,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         // the wallet kept under this operation, the pass clears the suspension that says the same. Any other CREATE, and one that was
         // signed, stays suspended.
         const operation=operationOf(keyFor(logicalAddress),intent.supersedes), resumesUnsigned=resumeRouteKinds(DACS_SELLER_HTTP_PATHS.payments).includes(artifactKind)
-          &&!(await sourceCapability.journal.entries()).some(([key,row])=>key.startsWith('eb/')&&row?.operationId===operation.operationId);
+          &&!(await hasOperationHistory(operation.operationId));
         networkGuard.assertWrite();
         answer=await runCreate({...operation,lane:SELLER_WALLET_LANE,operationClass,currentAuthorization,approvalRef:ahead.approval,resumesUnsigned},
           ()=>{networkGuard.assertWrite();return wallet.request(createWalletRequest(transaction),{approval:ahead.approval});});

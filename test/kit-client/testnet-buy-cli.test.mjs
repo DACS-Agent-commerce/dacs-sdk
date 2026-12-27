@@ -38,17 +38,19 @@ const realLimits = await import(limitsUrl);
 const realResult = await import(resultUrl);
 
 // The delegates each test sets. The CLI imports these modules after the mocks are installed.
-const cells = { buyer: null, buyerError: null, seller: null, runPurchase: null, readback: null, readbackOptions: null, writer: realResult.writeResultRecord };
+const cells = { buyer: null, buyerError: null, seller: null, runPurchase: null, resumePurchase: null, buyerState: null, readback: null, readbackOptions: null, writer: realResult.writeResultRecord };
 const policyOpens = { count: 0 };
 
 const refusal = (code, message = code) => Object.assign(new Error(message), { code });
 
 mock.module(buyerUrl, { namedExports: { ...realBuyer,
   async composeTestnetBuyer(options) { if (cells.buyerError) throw cells.buyerError; return cells.buyer(options); },
+  async openBuyerState(options) { if (cells.buyerState) return cells.buyerState(options); return realBuyer.openBuyerState(options); },
+  soleRetainedPurchase: (state) => state?.retained ?? realBuyer.soleRetainedPurchase(state),
   createInRunPassiveReadback: (buyer) => ({ service: buyer.openPassiveService() }),
   async openBuyerReadback(options) { cells.readbackOptions = options; return cells.readback(options); } } });
 mock.module(sellerUrl, { namedExports: { ...realSeller, startSellerProcess: (...args) => cells.seller(...args) } });
-mock.module(stepsUrl, { namedExports: { ...realSteps, runPurchase: (...args) => cells.runPurchase(...args) } });
+mock.module(stepsUrl, { namedExports: { ...realSteps, runPurchase: (...args) => cells.runPurchase(...args), resumePurchase: (...args) => cells.resumePurchase(...args) } });
 mock.module(limitsUrl, { namedExports: { ...realLimits,
   async openPurchasePolicy(options) { policyOpens.count += 1; return realLimits.openPurchasePolicy(options); } } });
 mock.module(resultUrl, { namedExports: { ...realResult, writeResultRecord: (...args) => cells.writer(...args) } });
@@ -87,7 +89,7 @@ function terminal({ tty = true, passphrase = 'TEST-passphrase' } = {}) {
 }
 
 const verifiedListing = (overrides = {}) => ({ transactable: true, listingId: LISTING_ID, version: LISTING_VERSION, seller: SELLER.claim,
-  contentHash: LISTING_HASH, listing: { seller: { publicEndpoint: PUBLIC_ORIGIN } }, price: { amountOs: PRICE_OS }, ...overrides });
+  payee: 'TEST-payee', contentHash: LISTING_HASH, listing: { seller: { publicEndpoint: PUBLIC_ORIGIN } }, price: { amountOs: PRICE_OS }, ...overrides });
 
 function passiveService() {
   return {
@@ -379,7 +381,9 @@ test('one fresh CLI `buy` creates the state directory once, passes it to the com
 test('an existing `buy` state directory refuses `state_dir_exists`; a missing `readback` state directory refuses `state_dir_missing`; neither reaches a purchase call; each case reads its result record (`state_dir_exists` / `state_dir_missing`), and removing the early result open makes both fail', async (t) => {
   const existing = await setup(t);
   await mkdir(existing.stateDir, { mode: 0o700 });
-  assert.equal(await runTestnetBuy({ argv: buyArgv(existing), io: terminal().io, clock: cliClock() }), 1);
+  const existingTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(existing), io: existingTerm.io, clock: cliClock() }), 1);
+  assert.match(existingTerm.written(), /holds no purchase store\. This start requested and paid nothing\. Use a new state directory;.*check the wallet's payments/);
   const existingRecord = await readRecord(existing.resultPath);
   assert.equal(existingRecord.stop.code, 'state_dir_exists');
   assert.equal(existingRecord.steps.find((row) => row.step === 'seller-start').code, 'state_dir_exists');
@@ -626,6 +630,295 @@ test('an `unknown-outcome` record contains only the fixed `readback_same_state_d
   assert.match(help.written(), /same state directory/);
   assert.match(help.written(), /session-key/);
   assert.match(help.written(), /"delegatedSessions".*"encryptionKeyPath".*seller-session-key\.json/);
+  assert.match(help.written(), /same --state-dir/i);
+});
+
+test('a second `buy` on a state dir with one open purchase resumes it without starting a new purchase, refuses mismatches before any seller/request, reports ended purchases, enforces token window and busy lock', async (t) => {
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const makeState = (operation) => ({
+    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
+    ops: { get: () => operation },
+    close() {},
+  });
+  const seedDir = async (world) => {
+    await mkdir(world.stateDir, { mode: 0o700 });
+    await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+    await writeFile(join(world.stateDir, 'purchases.sqlite'), '');
+  };
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+
+  // Open purchase continues via resumePurchase with mode 'resume'.
+  const openWorld = await setup(t);
+  await seedDir(openWorld);
+  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'agreement-anchored', signatures: { agreement: 's' } } } };
+  cells.buyerState = () => makeState(openOp);
+  let composedMode = null, resumedCalls = 0, runCalls = 0;
+  cells.buyer = (options) => {
+    composedMode = options.mode;
+    return { ...fakeBuyer(), soleRetainedOperation: () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved', operation: openOp }) };
+  };
+  cells.seller = sellerStub;
+  cells.runPurchase = async () => { runCalls += 1; };
+  cells.resumePurchase = async ({ record }) => { resumedCalls += 1; record.success = true; record.stop = { reason: 'none' }; return record; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(openWorld), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(composedMode, 'resume');
+  assert.equal(resumedCalls, 1);
+  assert.equal(runCalls, 0);
+
+  // Mismatch refuses before starting seller or composing buyer, naming the differing field.
+  for (const [override, field] of [
+    [{ 'listing-id': 'other-listing' }, 'listingId'],
+    [{ 'listing-version': '9' }, 'listingVersion'],
+    [{ 'buyer-address': 'OTHER-buyer-address' }, 'buyerAddress'],
+    [{ 'fee-ceiling-os': '100' }, 'price'],
+  ]) {
+    const mismatchWorld = await setup(t);
+    await seedDir(mismatchWorld);
+    cells.buyerState = () => makeState(openOp);
+    let started = 0;
+    cells.buyer = () => { started += 1; return fakeBuyer(); };
+    cells.seller = () => { started += 1; return sellerStub(); };
+    const term = terminal();
+    assert.equal(await runTestnetBuy({ argv: buyArgv(mismatchWorld, override), io: term.io, clock: cliClock() }), 1);
+    assert.equal(started, 0);
+    assert.match(term.written(), new RegExp(field));
+    assert.match(term.written(), /This start requested and paid nothing\./);
+    assert.equal((await readRecord(mismatchWorld.resultPath)).stop.code, 'resume_selector_mismatch');
+  }
+
+  // Paid purchase mismatch notes a payment may have been sent and names readback.
+  const paidMismatchWorld = await setup(t);
+  await seedDir(paidMismatchWorld);
+  cells.buyerState = () => makeState({ ...openOp, status: 'payment_handoff', state: { protocol: { stage: 'seller-committed' } } });
+  let paidStarted = 0;
+  cells.buyer = () => { paidStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { paidStarted += 1; return sellerStub(); };
+  const paidTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(paidMismatchWorld, { 'listing-id': 'other-listing' }), io: paidTerm.io, clock: cliClock() }), 1);
+  assert.equal(paidStarted, 0);
+  assert.match(paidTerm.written(), /This start requested and paid nothing\./);
+  assert.match(paidTerm.written(), /payment may already have been sent/i);
+  assert.match(paidTerm.written(), /readback/i);
+
+  // Policy mismatch refuses before starting seller or composing buyer, naming policy.
+  const policyWorld = await setup(t);
+  await mkdir(policyWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(policyWorld.stateDir, 'purchase-policy.json'), `${canonicalize({ ...POLICY, origin: 'https://other.example.com' })}\n`, { mode: 0o600 });
+  await writeFile(join(policyWorld.stateDir, 'purchases.sqlite'), '');
+  let policyStarted = 0;
+  cells.buyer = () => { policyStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { policyStarted += 1; return sellerStub(); };
+  const policyTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(policyWorld), io: policyTerm.io, clock: cliClock() }), 1);
+  assert.equal(policyStarted, 0);
+  assert.match(policyTerm.written(), /policy/);
+  assert.equal((await readRecord(policyWorld.resultPath)).stop.code, 'purchase_policy_invalid');
+
+  // Ended purchase reports as such without starting seller or composing buyer.
+  for (const [status, stage, code] of [
+    ['settled_verified', 'delivered', 'purchase_already_delivered'],
+    ['cancelled', 'identity', 'purchase_cancelled'],
+    ['expired', 'identity', 'purchase_expired'],
+    ['agreement_rejected', 'agreement-rejected', 'purchase_refused'],
+    ['superseded', 'identity', 'purchase_refused'],
+    ['payment_failed', 'identity', 'purchase_refused'],
+    ['payment_mismatch', 'identity', 'purchase_refused'],
+  ]) {
+    const endedWorld = await setup(t);
+    await seedDir(endedWorld);
+    cells.buyerState = () => makeState({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status, terms: savedTerms, state: { protocol: { stage } } });
+    let started = 0;
+    cells.buyer = () => { started += 1; return fakeBuyer(); };
+    cells.seller = () => { started += 1; return sellerStub(); };
+    const term = terminal();
+    const expectedExit = code === 'purchase_already_delivered' ? 0 : 1;
+    assert.equal(await runTestnetBuy({ argv: buyArgv(endedWorld), io: term.io, clock: cliClock() }), expectedExit);
+    assert.equal(started, 0);
+    assert.equal((await readRecord(endedWorld.resultPath)).stop.code, code);
+    assert.match(term.written(), /new state directory/i);
+    if (code === 'purchase_cancelled') assert.match(term.written(), /transfer sent earlier can still arrive/i);
+    if (code === 'purchase_refused') assert.equal(/A payment was handed out for it; check the wallet's payments/.test(term.written()), status !== 'agreement_rejected', status);
+  }
+
+  // Elapsed token window refuses without starting seller or calling buyer.
+  const expiredWindowWorld = await setup(t);
+  await seedDir(expiredWindowWorld);
+  cells.buyerState = () => makeState({ ...openOp, terms: { ...savedTerms, preparedAt: new Date(EPOCH - 840_000).toISOString() } });
+  let windowStarted = 0;
+  cells.buyer = () => { windowStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { windowStarted += 1; return sellerStub(); };
+  const windowTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(expiredWindowWorld), io: windowTerm.io, clock: cliClock() }), 1);
+  assert.equal(windowStarted, 0);
+  assert.equal((await readRecord(expiredWindowWorld.resultPath)).stop.code, 'token_window_elapsed');
+  assert.doesNotMatch(windowTerm.written(), /readback/i);
+  assert.match(windowTerm.written(), /can no longer read/i);
+  assert.match(windowTerm.written(), /no payment was handed out/i);
+  assert.match(windowTerm.written(), /wallet's payments/i);
+
+  // Busy directory held by another run refuses state_dir_busy.
+  const busyWorld = await setup(t);
+  await seedDir(busyWorld);
+  const { acquireRunLock } = await import('../../scripts/testnet-buy/resume.mjs');
+  const held = await acquireRunLock(busyWorld.stateDir);
+  t.after(() => held.release());
+  let busyStarted = 0;
+  cells.buyer = () => { busyStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { busyStarted += 1; return sellerStub(); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(busyWorld), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(busyStarted, 0);
+  assert.equal((await readRecord(busyWorld.resultPath)).stop.code, 'state_dir_busy');
+});
+
+test('an `agreement_commit_pending` stop prints the clear continue sentence on stdout and writes the fixed code and action in the result record', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => fakeBuyer();
+  cells.seller = sellerStub;
+  cells.runPurchase = async ({ record }) => {
+    record.step('agreement-submit', 'refused', 'agreement_commit_pending');
+    record.stop = { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' };
+    return record;
+  };
+  const term = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: term.io, clock: cliClock() }), 1);
+  const record = await readRecord(world.resultPath);
+  assert.deepEqual(record.stop, { reason: 'refused', code: 'agreement_commit_pending', action: 'continue_same_command' });
+  assert.match(term.written(), /nothing was paid, and the same command continues this purchase\./i);
+  assert.equal(term.errors(), 'agreement_commit_pending\n');
+});
+
+test('a non-host suspension refuses before starting the seller with purchase_suspended and its own sentence', async (t) => {
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const world = await setup(t);
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(world.stateDir, 'purchases.sqlite'), '');
+  const prevState = cells.buyerState;
+  t.after(() => { cells.buyerState = prevState; });
+  cells.buyerState = () => ({
+    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
+    ops: { get: () => ({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms,
+      state: { protocol: { stage: 'agreement-anchored', sellerSuspension: { id: 'susp_1', cause: 'seller_stopped' } } } }) },
+    close() {},
+  });
+  let started = 0;
+  cells.buyer = () => { started += 1; return fakeBuyer(); };
+  cells.seller = () => { started += 1; return sellerStub(); };
+  const term = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: term.io, clock: cliClock() }), 1);
+  assert.equal(started, 0);
+  const record = await readRecord(world.resultPath);
+  assert.equal(record.stop.code, 'purchase_suspended');
+  assert.equal(record.stop.action, undefined);
+  assert.match(term.written(), /suspended/i);
+  assert.doesNotMatch(term.written(), /same command continues/i);
+  assert.equal(term.written().match(/suspended/gi).length, 1);
+});
+
+test('policy mismatch on a paid purchase reports saved status, listing mismatch after read omits requested, and empty-store resume runs a new purchase or enforces enrollment and journal refusal', async (t) => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const savedTerms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
+    seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    price: { amountOs: PRICE_OS },
+    preparedAt: new Date(EPOCH - 60_000).toISOString(),
+  };
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase, prevRun = cells.runPurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; cells.runPurchase = prevRun; });
+
+  // Policy mismatch reads saved payment_handoff status from SQLite and names readback.
+  const paidPolicyWorld = await setup(t);
+  await mkdir(paidPolicyWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(paidPolicyWorld.stateDir, 'purchase-policy.json'), `${canonicalize({ ...POLICY, origin: 'https://other.example.com' })}\n`, { mode: 0o600 });
+  const paidDb = new DatabaseSync(join(paidPolicyWorld.stateDir, 'purchases.sqlite'));
+  paidDb.exec("CREATE TABLE operations (id TEXT PRIMARY KEY, kind TEXT, status TEXT, terms TEXT)");
+  paidDb.prepare('INSERT INTO operations VALUES (?, ?, ?, ?)').run(RETAINED_ID, 'purchase', 'payment_handoff', JSON.stringify(savedTerms));
+  paidDb.close();
+  let started = 0;
+  cells.buyer = () => { started += 1; return fakeBuyer(); };
+  cells.seller = () => { started += 1; return sellerStub(); };
+  const paidPolicyTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(paidPolicyWorld), io: paidPolicyTerm.io, clock: cliClock() }), 1);
+  assert.equal(started, 0);
+  assert.match(paidPolicyTerm.written(), /policy/);
+  assert.match(paidPolicyTerm.written(), /payment may already have been sent/i);
+  assert.match(paidPolicyTerm.written(), /readback/i);
+
+  // Listing mismatch after listing verification prints `This start paid nothing.` without `requested`.
+  const listingMismatchWorld = await setup(t);
+  await mkdir(listingMismatchWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(listingMismatchWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(listingMismatchWorld.stateDir, 'purchases.sqlite'), '');
+  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'identity' } } };
+  cells.buyerState = () => ({ retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' }, ops: { get: () => openOp }, close() {} });
+  cells.buyer = () => fakeBuyer({ verified: verifiedListing({ contentHash: '0'.repeat(64) }) });
+  cells.seller = sellerStub;
+  const listTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(listingMismatchWorld), io: listTerm.io, clock: cliClock() }), 1);
+  assert.match(listTerm.written(), /This start paid nothing\./);
+  assert.doesNotMatch(listTerm.written(), /requested/i);
+  assert.equal((await readRecord(listingMismatchWorld.resultPath)).stop.code, 'resume_selector_mismatch');
+
+  // Empty store with enrolled seller composes in resume mode and invokes runPurchase (not resumePurchase).
+  const emptyOkWorld = await setup(t);
+  await mkdir(emptyOkWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(emptyOkWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(emptyOkWorld.stateDir, 'purchases.sqlite'), '');
+  let emptyMode = null, ranNew = 0, ranResume = 0;
+  cells.buyerState = () => ({ emptyPurchase: true, close() {} });
+  cells.buyer = (options) => { emptyMode = options.mode; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  cells.runPurchase = async ({ record }) => { ranNew += 1; return passingRunPurchase({ record }); };
+  cells.resumePurchase = async () => { ranResume += 1; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(emptyOkWorld), io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(emptyMode, 'resume');
+  assert.equal(ranNew, 1);
+  assert.equal(ranResume, 0);
+
+  // Empty store with unenrolled seller refuses seller_not_enrolled before starting buyer or seller.
+  const emptyUnenrolledWorld = await setup(t, { entries: [] });
+  await mkdir(emptyUnenrolledWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(emptyUnenrolledWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(emptyUnenrolledWorld.stateDir, 'purchases.sqlite'), '');
+  let unenrolledStarted = 0;
+  cells.buyerState = () => ({ emptyPurchase: true, close() {} });
+  cells.buyer = () => { unenrolledStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { unenrolledStarted += 1; return sellerStub(); };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(emptyUnenrolledWorld), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(unenrolledStarted, 0);
+  assert.equal((await readRecord(emptyUnenrolledWorld.resultPath)).stop.code, 'seller_not_enrolled');
+
+  // Empty store blocked by wallet journal prints that a payment may have been sent and names the wallet's payments.
+  const journalBlockedWorld = await setup(t);
+  await mkdir(journalBlockedWorld.stateDir, { mode: 0o700 });
+  await writeFile(join(journalBlockedWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(journalBlockedWorld.stateDir, 'purchases.sqlite'), '');
+  cells.buyerState = () => {
+    throw refusal('wallet_journal_not_empty', 'The wallet journal holds a signed, issued or sent transaction while the purchase database is empty; a payment may already have been sent. Check the wallet\'s payments before starting any new purchase.');
+  };
+  let journalStarted = 0;
+  cells.buyer = () => { journalStarted += 1; return fakeBuyer(); };
+  cells.seller = () => { journalStarted += 1; return sellerStub(); };
+  const journalTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(journalBlockedWorld), io: journalTerm.io, clock: cliClock() }), 1);
+  assert.equal(journalStarted, 0);
+  assert.match(journalTerm.written(), /payment may already have been sent/i);
+  assert.match(journalTerm.written(), /check the wallet's payments/i);
+  assert.equal((await readRecord(journalBlockedWorld.resultPath)).stop.code, 'wallet_journal_not_empty');
 });
 
 for (const origin of ['https://localhost', 'https://sub.localhost', 'https://example.invalid', 'https://127.0.0.1', 'https://10.1.2.3',
@@ -676,8 +969,14 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
           verifyDeal: async () => { reads += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
         } };
     };
-    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
+    const term = terminal();
+    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: term.io, clock }), 1);
     const record = await readRecord(world.resultPath), step = record.steps.find((row) => row.step === 'readback');
+    if (scenario === 'expired') {
+      assert.doesNotMatch(term.written(), /readback/i);
+      assert.match(term.written(), /can no longer read/i);
+      assert.match(term.written(), /wallet's payments/i);
+    }
     if (['unenrolled', 'revoked', 'different-seller'].includes(scenario)) {
       assert.equal(reads, 0);
       assert.equal(step.code, 'seller_not_enrolled');
@@ -693,6 +992,27 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
     }
     assert.equal(closed, scenario === 'invalid-window' ? 0 : 1);
   });
+}
+
+for (const [status, reads] of [['approved', 0], ['payment_handoff', 1], ['broadcast_reported', 1], ['payment_uncertain', 1], ['settled_verified', 1]]) {
+  for (const enrolled of ['unenrolled', 'revoked']) {
+    test(`restart readback of a purchase in ${status} with ${enrolled === 'unenrolled' ? 'an' : 'a'} ${enrolled} seller ${reads ? 'reads the chain once' : 'refuses before any chain read'}`, async (t) => {
+      const world = await setup(t, { entries: enrolled === 'unenrolled' ? [] : [{ ...ENTRY, revoked: true }] });
+      await mkdir(world.stateDir, { mode: 0o700 });
+      await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+      let read = 0;
+      cells.readback = async () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 2_000_000,
+        close: async () => {}, service: {
+          status: () => ({ operation: { status, terms: { seller: { claim: SELLER.claim } } } }),
+          verifyDeal: async () => { read += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
+        } });
+      assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
+      const step = (await readRecord(world.resultPath)).steps.find((row) => row.step === 'readback');
+      assert.equal(read, reads);
+      if (reads === 0) assert.deepEqual([step.outcome, step.code], ['refused', 'seller_not_enrolled']);
+      else assert.notEqual(step.code, 'seller_not_enrolled');
+    });
+  }
 }
 
 for (const command of ['buy', 'readback']) {
