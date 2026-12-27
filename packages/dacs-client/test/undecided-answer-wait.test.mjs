@@ -2,6 +2,8 @@
 // again. The wait only delays the next ask: the answer proves nothing, so it changes no state, ends nothing and is never saved as an answer
 // or a refusal.
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { finalityCommitmentAddress, fixedPriceAgreementLogicalAddress } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -17,6 +19,8 @@ const { sessionRequestKey } = await import('../src/dacs/seller-session-records.m
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { SELLER_DELEGATION_SAFETY_MARGIN_MS, sellerSessionEnd } = await import('../src/dacs/protocol-purchases.mjs');
 const { SELLER_REQUEST_POLICY } = await import('../src/dacs/seller-http.mjs');
+const { ACTIONABLE } = await import('../src/purchases.mjs');
+const { expectedPurchaseChargeOs } = await import('../src/public-admission.mjs');
 
 const { contextChallenge: CHALLENGE, context: CONTEXT, commitments: COMMITMENTS, payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
 /** How long before the seller's session capability the approval ends in its own case. */
@@ -256,6 +260,12 @@ async function contextStep(t, paidHost = {}) {
   return { b, p, ask: () => p.call('agreementContextAccept').then(() => 'accepted', ({ code }) => code) };
 }
 
+/** The seller's saved admission of the context job of `p`. */
+function admissionOf(b, p) {
+  const db = new DatabaseSync(join(b.native.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  try { return JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(p.jobId).record); } finally { db.close(); }
+}
+
 for (const outcome of ['decline', 'indeterminate']) {
   test(`three context repeats after a first Vet ${outcome} keep the buyer and seller holds, signatures and writes unchanged`, async (t) => {
     const { contextCapability } = await import('../../dacs-seller/test/helpers/host-context-client.mjs');
@@ -302,7 +312,9 @@ for (const outcome of ['decline', 'indeterminate']) {
 }
 
 test('while the seller cannot decide the context the purchase stays open, and nothing is signed or written for the second ask', async (t) => {
-  const { b, p, ask } = await contextStep(t), { status, state: { protocol: { stage } } } = b.stored(p.id), wallet = b.signatures();
+  // The seller has no proof that it signed nothing for the job, so its admission stays in cleanup.
+  const capabilities = (built) => ({ ...built, artifactAnchor: { ...built.artifactAnchor, unsignedProof: async () => null } });
+  const { b, p, ask } = await contextStep(t, { capabilities }), { status, state: { protocol: { stage } } } = b.stored(p.id), wallet = b.signatures();
   // The seller's own identity record write stays undecided once. Its answer to the second ask comes when the time for a third is over.
   b.native.faults.identityWrite = 1;
   let sessionKey;
@@ -325,7 +337,57 @@ test('while the seller cannot decide the context the purchase stays open, and no
   b.changeNext(CONTEXT, (answer) => { waited = process.hrtime.bigint() - started; b.advanceBoth(CONTEXT_STEP_MS); return answer; });
   assert.equal(await ask(), 'seller_command_answer_invalid');
   assert.ok(waited >= BigInt(rest) * 1_000_000n, 'the rest of the gap is waited for');
+  assert.deepEqual([b.native.faults.identityWrite, admissionOf(b, p).state], [0, 'compensating']);
 });
+
+test('a context start that ends undecided before any Vet write closes the job on the proof of the seller\'s own journals, and the purchase ends unpaid once', async (t) => {
+  const { b, p, ask } = await contextStep(t), before = b.stored(p.id), wallet = b.signatures();
+  const amounts = ({ status, terms }) => (ACTIONABLE.has(status) ? [BigInt(terms.price.amountOs), expectedPurchaseChargeOs(1n)] : [0n, 0n]);
+  // Everything the seller's wallet and anchor have saved, signed or sent, and the account number of its next write.
+  const seller = () => ({ journals: b.native.retain().journals, number: b.native.node.accountNonce(b.native.sellerKey.address), wallet: b.native.counts.walletSignatures,
+    broadcasts: b.native.counts.walletBroadcasts, applied: b.native.node.applied.length, evidence: b.native.counts.evidenceSignatures });
+  const untouched = seller();
+  assert.ok(amounts(before).every((amount) => amount > 0n));
+  b.native.faults.identityWrite = 1;
+  assert.equal(await ask(), 'context_job_closed');
+  assert.deepEqual(b.relayed(CONTEXT).map(({ host }) => [host.status, host.headers[DACS_SELLER_HTTP_HEADER] !== undefined]), [[503, false], [409, true]]);
+  const ended = () => {
+    const { state, compensation: { proof, evidence, cause }, vetAddresses } = admissionOf(b, p), { status, state: { protocol } } = b.stored(p.id);
+    assert.deepEqual([state, proof, evidence], ['aborted', 'no-effect', [vetAddresses.buyer, vetAddresses.seller].map((address) => ({ address, kind: 'proven-unsigned' }))]);
+    assert.deepEqual([status, protocol.stage, protocol.bootstrapEnd, protocol.planned, amounts(b.stored(p.id))],
+      ['agreement_rejected', 'bootstrap-failed', { kind: 'failed-bootstrap', code: 'context_job_closed', status: 409 }, undefined, [0n, 0n]]);
+    assert.equal(b.events(p.id).filter(({ data }) => data.stage === 'bootstrap-failed').length, 1);
+    assert.deepEqual(paidAndWritten(b, p), { wallet, sessionKey: undefined, agreements: 0, commitments: 0, transfers: 0 });
+    assert.deepEqual([b.native.retain().admission.made, b.host.order(p.jobId).payments, b.host.order(p.jobId).writes, seller()], [0, [], [], untouched]);
+    return { cause, order: b.host.order(p.jobId), sent: b.commandSends(CONTEXT) };
+  };
+  const first = ended();
+  assert.equal(await ask(), 'context_job_closed');
+  assert.deepEqual(ended(), first);
+  b.restart();
+  await b.native.restart();
+  assert.equal(await ask(), 'context_job_closed');
+  assert.deepEqual(ended(), first);
+});
+
+for (const store of ['approval ledger', 'wallet journal']) {
+  test(`the same undecided context start stays open while the ${store} cannot be read`, async (t) => {
+    const { b, p, ask } = await contextStep(t), wallet = b.signatures(), { anchors, faults } = b.native, unreadable = async () => { throw new Error(`TEST unreadable ${store}`); };
+    if (store === 'approval ledger') anchors.controls.approvedCreateRequests = unreadable;
+    else anchors.journal.entries = unreadable;
+    await b.native.restart();
+    faults.identityWrite = 1;
+    b.changeNext(CONTEXT, (first) => {
+      b.changeNext(CONTEXT, (second) => { b.advanceBoth(CONTEXT_STEP_MS); return second; });
+      return first;
+    });
+    assert.equal(await ask(), 'seller_command_answer_invalid');
+    assert.deepEqual(b.relayed(CONTEXT).map(({ host }) => [host.status, host.headers[DACS_SELLER_HTTP_HEADER]]), [[503, undefined], [503, undefined]]);
+    const { state, compensation } = admissionOf(b, p);
+    assert.deepEqual([faults.identityWrite, state, compensation.proof, b.stored(p.id).status, entriesOn(b, p, CONTEXT)[0][1].stage], [0, 'compensating', null, 'agreement_pending', 'pending']);
+    assert.deepEqual(paidAndWritten(b, p), { wallet, sessionKey: undefined, agreements: 0, commitments: 0, transfers: 0 });
+  });
+}
 
 test('near the end of the session a context command with an undecided answer is not waited for', async (t) => {
   const { b, p, ask } = await contextStep(t), { sessionCommandCapability, sessionDelegation, sessionBegin: { scope } } = protocolOf(b, p);

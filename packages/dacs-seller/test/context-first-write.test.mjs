@@ -186,7 +186,26 @@ test('a key call without a wallet answer keeps the admission and its holds throu
   assert.equal(f.state().row.compensation.proof, null);
   f.counts();
   await f.heldAgain();
-  await f.restart();
+  // What the seller has saved for the asked key: the admission without its retry notes, both holds and the write with its account number.
+  const kept = async () => {
+    let entries;
+    await f.restart(async () => {
+      const journal = openDurableWalletJournal({ path: join(f.w.dataDirectory, ARTIFACT_JOURNAL), mode: 'open' });
+      try { entries = await journal.entries(); } finally { journal.close(); }
+    });
+    const { row: saved, allocation, closed } = f.state(), row = { ...saved, cleanup: undefined, rev: undefined }, { lines } = f.w.ledger();
+    const writes = entries.filter(([, entry]) => entry.input?.logicalAddress === row.vetAddresses.seller);
+    assert.equal(writes.length, 1);
+    assert.equal(writes[0][1].transaction.content.nonce, f.w.signatures[0]);
+    assert.deepEqual([row.state, allocation.state, closed], ['compensating', 'live', 0]);
+    assert.equal(lines.filter(line => line.format === 'dacs-node2-seller-policy-wallet-asked/v1').length, 1);
+    return { row, allocation, writes, ledger: readFileSync(f.ledger, 'utf8') };
+  };
+  const first = await kept();
+  await f.refusedAgain();
+  await f.heldAgain();
+  f.counts();
+  assert.deepEqual(await kept(), first);
   await f.refusedAgain();
   await f.heldAgain();
   f.counts();
