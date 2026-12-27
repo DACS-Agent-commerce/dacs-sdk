@@ -9,7 +9,7 @@ import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
@@ -343,10 +343,11 @@ for (const [doubt, record] of [
 }
 
 test('an unused answer settles nothing and frees nothing', async (t) => {
-  const { w, p, request } = await leftBeforeStop(t, { nonceSlotProof: 'account' }), { amountOs } = coordsOf(w, p);
-  w.node.set(p, { hash: OTHER_HASH, content: { ...request.tx.content, to: OTHER_ADDRESS, data: ['native', { nativeOperation: 'send', args: [OTHER_ADDRESS, amountOs] }] } });
+  const { w, p, request } = await leftBeforeStop(t, { nonceSlotProof: 'account' });
+  const other = signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex);
+  w.node.set(p, nodeTransactionAnswer(other));
   await settlesNothing(w, p, 'unused', { status: 'unused', stage: 'payment', operationId: p.operationId,
-    evidence: { reservedNonce: p.expectedNonce, consumingTxHash: OTHER_HASH, chainIdentity: IDENTITY } });
+    evidence: { reservedNonce: p.expectedNonce, consumingTxHash: other.hash, chainIdentity: IDENTITY } });
   await walletBlocked(w);
 });
 
