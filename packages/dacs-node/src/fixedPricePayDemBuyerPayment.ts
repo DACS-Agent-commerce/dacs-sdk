@@ -204,17 +204,22 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
           termsHash: sha256Hex(canonicalize(artifact.terms)),
           payoutBindingHash: sha256Hex(canonicalize(binding)),
         }) satisfies Readonly<DacsPayDemBuyerPaymentAuthorityV1>;
+        const checkDeadline = () => {
+          if (context.database.readTime() > artifact.terms.deadline) {
+            throw new DacsPayDemDeadlinePassedError(authority);
+          }
+        };
+        checkDeadline();
         try {
           await recheckPayDemBuyerListing(context, rail, application, plan);
         } catch (error) {
-          if (error instanceof DacsLiveEffectInputControlError && error.status === "operator-action") {
-            throw new PayDemListingRefusal(authority, error.reasonCode);
+          checkDeadline();
+          if (error instanceof DacsLiveEffectInputControlError) {
+            throw new PayDemListingRefusal(authority, error);
           }
           throw error;
         }
-        if (context.database.readTime() > artifact.terms.deadline) {
-          throw new DacsPayDemDeadlinePassedError(authority);
-        }
+        checkDeadline();
         return authority;
       } catch (cause) {
         if (cause instanceof DacsLiveEffectInputControlError) throw cause;

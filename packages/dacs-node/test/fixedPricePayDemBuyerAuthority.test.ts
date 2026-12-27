@@ -174,7 +174,7 @@ function paymentWorker() {
   const attempt = (adapter: ReturnType<typeof publication>) => createDacsPayDemBuyerPaymentTrackV1({
     database, workerId: "buyer", walletSpendAuthority: { ...wallet, reserve, reconcile },
     rail: markDacsSdkPreparedPayDemRailV1({ address: DEMOS_PAYER, settle } as never),
-    resolveAuthority: () => resolveAt(Date.now(), {}, adapter),
+    resolveAuthority: () => resolveAt(() => Date.now(), {}, adapter),
     reconcile: vi.fn(), publishNotice: vi.fn(),
   })({
     order: {
@@ -198,6 +198,31 @@ function paymentWorker() {
 }
 
 describe("the wallet before the first payment intent", () => {
+  it("remembers a passed deadline while waiting for the wallet and the Listing", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100 });
+    try {
+      const worker = paymentWorker();
+      await worker.stopAfterHold();
+      const adapter = publication();
+      adapter.readAnchor.mockImplementation(async () => null);
+      vi.setSystemTime(DEADLINE + 1);
+      worker.reconcile.mockRejectedValueOnce(new Error("wallet unavailable"));
+      await expect(worker.attempt(adapter)).resolves.toMatchObject({
+        status: "indeterminate", reasonCode: "wallet-spend-reconciliation-required",
+      });
+      expect(adapter.readAnchor).not.toHaveBeenCalled();
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 1 });
+      vi.setSystemTime(DEADLINE - 1);
+      await expect(worker.attempt(adapter)).resolves.toMatchObject({
+        status: "operator-action", reasonCode: "pay-dem-deadline-passed-unpaid",
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 0 });
+      expect(worker.settle).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("reports the Listing refusal without reserving a new hold", async () => {
     vi.useFakeTimers({ toFake: ["Date"], now: 100 });
     try {
@@ -309,6 +334,18 @@ describe("the Listing at the first DEM payment authority", () => {
       expect(reopened.readAnchor.mock.calls).toEqual([[LISTING_REF]]);
     },
   );
+
+  it("ends at the Agreement deadline when the Listing read fails", async () => {
+    let now = DEADLINE;
+    const adapter = publication();
+    adapter.readAnchor.mockImplementation(async () => {
+      now += 1;
+      throw new Error("unavailable");
+    });
+    await expect(resolveAt(() => now, {}, adapter)).rejects.toBeInstanceOf(DacsPayDemDeadlinePassedError);
+    await expect(resolveAt(() => now, {}, adapter)).rejects.toBeInstanceOf(DacsPayDemDeadlinePassedError);
+    expect(adapter.readAnchor).toHaveBeenCalledTimes(1);
+  });
 
   it("checks the Agreement deadline after the Listing read", async () => {
     const adapter = publication();

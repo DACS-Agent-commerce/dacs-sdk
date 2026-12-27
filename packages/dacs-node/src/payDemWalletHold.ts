@@ -135,6 +135,7 @@ export function createPayDemWalletHolds(
       if (end === "ended") throw new DacsLiveEffectInputControlError("operator-action", PAY_DEM_DEADLINE_PASSED_UNPAID);
       if (end !== "not-due") throw new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
       if (stop instanceof PayDemListingRefusal) {
+        if (stop.status !== "operator-action") throw stop;
         const { reservation, deadline } = order;
         const unresolved = new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
         try {

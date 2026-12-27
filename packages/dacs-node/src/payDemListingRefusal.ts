@@ -6,8 +6,8 @@ import { DacsPayDemDeadlinePassedError } from "./payDemOrderDeadline.js";
 
 /** Identifies the hold to reconcile without granting permission to pay. */
 export class PayDemListingRefusal extends DacsLiveEffectInputControlError {
-  constructor(readonly authority: unknown, reasonCode: string) {
-    super("operator-action", reasonCode);
+  constructor(readonly authority: unknown, refusal: DacsLiveEffectInputControlError) {
+    super(refusal.status, refusal.reasonCode, refusal.retryAt);
   }
 }
 
