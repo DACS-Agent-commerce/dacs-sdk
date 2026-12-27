@@ -405,7 +405,9 @@ probe('README buyer host inputs: option refusals in order, approve, the local re
     '[]', '/', 'sessionPolicyFor(operation)', '{expiresAt}', 'listing_not_selected', 'endpointProofFor', 'endpoint_proof_unavailable', 'transportAuthority',
     'BUYER_HOST_TRANSPORT_AUTHORITY', 'dacs-client-buyer-host', 'config', "{demAmountEncoding: 'os-string', publicOrigin}", 'purposes',
     "{APPROVE_PURCHASE: 'approve-purchase'}", 'feeCeilingOs', 'TypeError', 'buyer_host_inputs_options_invalid', 'db_required', 'ops_required', 'selection_invalid',
+    'open_paid_order', 'details.openPaidOrders', 'details.operationId',
     'createDirectoryClient', 'public_origin_invalid', 'https', 'fee_ceiling_required', 'stop_seam_invalid', 'approval_required', 'enrollment_required'], async t => {
+  assert.match(contract, /`driveCompletedPublicPurchase`.*`open_paid_order`.*`details\.openPaidOrders`.*`details\.operationId`/);
   const { db } = database(t), now = () => NOW, SELLER = 'did:demos:agent:' + '5'.repeat(64);
   db.prepare('INSERT INTO accounts(id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
   const ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(), handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now });
