@@ -1490,22 +1490,24 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
 });
 
 test('an undecided answer to a delegated proposal is not signed, and the buyer reads it as "try again" and never as a refusal of the order', async (t) => {
-  const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b);
+  const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b);
   const replaced = replaceNextProposal(b, () => { throw new Error('TEST the proposal run failed'); });
   const UNDECIDED = [503, 'operation_uncertain'], UNBOUND_SCOPE = [403, 'session_scope_refused'];
   let kept = null, first = null;
-  // `run` leaves the buyer with one proposal request per member of `sent`: the seller's unsigned answers to it in this run. The seller
-  // signs the answers of the state reads and none of a proposal; the session key signs each state read, and the first request once.
+  // Each saved ID has one list of unsigned replies in this call. Empty lists keep the pending requests through a wait.
   const checkpoint = async (leg, run, sent) => {
     const before = { log: b.sent(COMMANDS).length, signatures: sellerSignatures(b), asked: b.host.asked.length };
+    const relayed = b.relayed(PROPOSALS).length;
     await run();
     const entries = handoffsOn(b, p, PROPOSALS), answers = sent.flat(), { jobId } = protocolOf(b, p).sessionBegin.scope;
     assert.deepEqual(entries.map(([, entry]) => [entry.stage, entry.refusal, entry.answer]), sent.map(() => ['pending', undefined, undefined]), `${leg}: an undecided answer is not signed, and no refusal is saved`);
     assert.deepEqual([protocolOf(b, p).agreementBinding, protocolOf(b, p).agreement], [undefined, undefined], `${leg}: no binding`);
+    const reason = answers.length ? 'the seller command answer does not match the saved command'
+      : 'the seller has not decided this command yet; a later check asks again and nothing was sent now';
     assert.deepEqual([agreementAttempt(b, p).outcome, agreementAttempt(b, p).reason, b.stored(p.id).status],
-      ['indeterminate', 'proposal-publication: the seller command answer does not match the saved command', 'agreement_pending'], `${leg}: the noted outcome, and the purchase stays open`);
+      ['indeterminate', `proposal-publication: ${reason}`, 'agreement_pending'], `${leg}: the noted outcome, and the purchase stays open`);
     assert.deepEqual(routeIds(b, PROPOSALS, before.log), sent.flatMap((got, at) => got.map(() => entries[at][0])), `${leg}: the requests sent`);
-    assert.deepEqual(b.relayed(PROPOSALS).slice(-answers.length).map(({ host }) => [host.status, json(host.body).error, host.headers[PEER]]), answers.map((answer) => [...answer, undefined]), `${leg}: the seller's answers`);
+    assert.deepEqual(b.relayed(PROPOSALS).slice(relayed).map(({ host }) => [host.status, json(host.body).error, host.headers[PEER]]), answers.map((answer) => [...answer, undefined]), `${leg}: the seller's answers`);
     const reads = routeIds(b, STATE, before.log).length;
     assert.deepEqual([commandLog(b, before.log).length, grownBy(sellerSignatures(b), before.signatures)], [reads + answers.length, [reads, reads + (kept === null ? 1 : 0)]], `${leg}: the sends, and the signatures`);
     assert.deepEqual([replaced.runs, b.host.counts.baseCalls.receiveProposal], [1, 1], `${leg}: one seller proposal run`);
@@ -1516,10 +1518,21 @@ test('an undecided answer to a delegated proposal is not signed, and the buyer r
     assert.deepEqual([b.host.order(jobId), canonicalize(entries[0][1])], [kept, first], `${leg}: the order, what is held for it and the wallet number at the seller stay as they are, as does the saved request`);
   };
   await checkpoint('the first send', () => p.call('agreementSubmit', signature), [[UNDECIDED]]);
-  // The buyer sends the same request again and then asks under a second one, which names the planned Agreement; the seller bound none, so
-  // it refuses that one before it reads it. The buyer stays with the second one.
-  await checkpoint('an immediate repeat', () => p.call('agreementSubmit'), [[UNDECIDED], [UNBOUND_SCOPE]]);
-  await checkpoint('a repeat after a restart', async () => { b.restart(); await p.call('agreementSubmit'); }, [[], [UNBOUND_SCOPE]]);
+  const repeat = () => p.call('agreementSubmit');
+  await checkpoint('an immediate repeat', repeat, [[]]);
+  b.advanceBoth(5_000);
+  await checkpoint('the saved request after the first wait', repeat, [[UNDECIDED]]);
+  b.advanceBoth(4_999);
+  await checkpoint('before the second wait ends', repeat, [[]]);
+  b.advanceBoth(1);
+  await checkpoint('the planned Agreement after the second wait', repeat, [[], [UNBOUND_SCOPE]]);
+  b.restart();
+  await checkpoint('a repeat after a restart', repeat, [[], []]);
+  b.advanceBoth(5_000);
+  await checkpoint('the first request after the scope wait', repeat, [[UNDECIDED], []]);
+  const [original, retry, plannedRequest, resumed] = commandsTo(b, PROPOSALS);
+  assert.deepEqual([retry.body, resumed.body], [original.body, original.body]);
+  assert.deepEqual([bodyOf(original).scope.agreementHash, bodyOf(plannedRequest).scope.agreementHash], [null, h]);
 });
 
 // ---- The commitment and payment of a delegated purchase ----
