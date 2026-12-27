@@ -1,12 +1,11 @@
-// A purchase that the released client 0.1.0-alpha.2 began and saved (released-purchase.mjs), opened by a program of this checkout. That
-// client saved no digest of the terms and fee limits. The purchase goes on only when its own payment reads back from the chain as paid, with
-// the result of its block recorded, over the wallet journal, buyer, network and node connection that were approved; it is then reported
-// and its delivery read, and nothing else. In every other case it is held: nothing is signed, sent or asked, and the saved approval stays.
+// A purchase saved by 0.1.0-alpha.2 has no digest of the terms and fee limits. After the transfer reads back, a new
+// report needs the approved wallet journal, buyer, network and node connection. A saved answer needs no new report.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
+import { routeEntries, savedAnswer } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { nodeInclusionForms } from '../helpers/node-transaction-answer.mjs';
 import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
@@ -51,6 +50,45 @@ test('paid: a new program gets the one delivery, and signs and sends nothing', a
   const again = await restart(t, setup, world);
   await again.service.protocolRecheck(requestOf(purchase));
   assert.deepEqual([stateOf(again, purchase), askedOf(again, setup, purchase)], [['settled_verified', 'delivery-ready'], NOTHING]);
+});
+
+test('paid: a saved answer verifies delivery after transfer readback without another report', async (t) => {
+  const setup = await releasedPurchase(t, 'paid'), { node, purchase } = setup, kinds = kindsOf(node);
+  // Take just the answered command and request records from a copy. The purchase still awaits delivery verification.
+  const first = await openProgram(t, copyFiles(setup, 'answered'));
+  await first.service.protocolRecheck(requestOf(purchase));
+  const protocol = savedOperation(first, purchase.operationId).state.protocol, [[, report]] = routeEntries(protocol, payments);
+  assert.equal(report.stage, 'answered');
+  assert.ok(['delivery-ready', 'delivered'].includes(savedAnswer(report).delivery.status));
+  await first.close();
+
+  for (const name of ['no recovery digest', 'another node address']) {
+    for (const answered of [false, true]) {
+      await t.test(`${name}, ${answered ? 'saved answer' : 'awaiting an answer'}`, async (t) => {
+        const files = copyFiles(setup, t.name), anotherNode = name === 'another node address';
+        editSaved(files, purchase, ({ state, snapshot }) => {
+          if (!anotherNode) snapshot.recoveryDigest = null;
+          if (answered) {
+            state.protocol.delegatedCommandHandoffs = protocol.delegatedCommandHandoffs;
+            state.protocol.sellerRequests = protocol.sellerRequests;
+          }
+        });
+        // A fresh journal reads this transfer from the chain at the new address.
+        if (anotherNode) files.options = { journalPath: `${files.paths.directory}/fresh.sqlite` };
+        const world = anotherNode ? (await changedProgram(t, files, purchase, 'network node')).world : await openProgram(t, files);
+        const approval = snapshotOf(world, purchase);
+        assert.deepEqual(stateOf(world, purchase), ['settled_verified', 'payment-observed']);
+        if (answered) {
+          node.holdInclusion(protocol.transfer.txHash);
+          try { await refuses(world, files, purchase, HELD); } finally { node.releaseInclusion(protocol.transfer.txHash); }
+          await world.service.protocolRecheck(requestOf(purchase));
+          assert.deepEqual(stateOf(world, purchase), ['settled_verified', 'delivery-ready']);
+        } else await refuses(world, files, purchase, HELD);
+        assert.deepEqual(askedOf(world, files, purchase), NOTHING);
+        assert.deepEqual([snapshotOf(world, purchase), writesOf(node), kindsOf(node)], [approval, { agreements: 1, payments: 1 }, kinds]);
+      });
+    }
+  }
 });
 
 test('paid: a program with other fee limits gets the delivery too, since the report and the reads cost nothing', async (t) => {
