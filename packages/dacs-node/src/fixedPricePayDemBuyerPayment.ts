@@ -21,6 +21,8 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { recheckPayDemBuyerListing } from "./payDemBuyerListing.js";
+import { PayDemListingRefusal } from "./payDemListingRefusal.js";
 import { DacsPayDemDeadlinePassedError } from "./payDemOrderDeadline.js";
 import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import type {
@@ -167,6 +169,9 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             typeof payee !== "string" || payer === null || seller === null ||
             payee !== seller || binding.payeeAddress !== payee ||
             artifact.jobId !== operation.order.jobId ||
+            artifact.listingRef.listingId !== application.listing.listingId ||
+            artifact.listingRef.version !== application.listing.listingVersion ||
+            artifact.listingRef.contentHash !== application.listingContentHash ||
             artifact.terms.price.currency !== "DEM" ||
             agreement.agreementHash !== contentHash(
               artifact as unknown as Record<string, unknown>,
@@ -199,9 +204,22 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
           termsHash: sha256Hex(canonicalize(artifact.terms)),
           payoutBindingHash: sha256Hex(canonicalize(binding)),
         }) satisfies Readonly<DacsPayDemBuyerPaymentAuthorityV1>;
-        if (context.database.readTime() > artifact.terms.deadline) {
-          throw new DacsPayDemDeadlinePassedError(authority);
+        const checkDeadline = () => {
+          if (context.database.readTime() > artifact.terms.deadline) {
+            throw new DacsPayDemDeadlinePassedError(authority);
+          }
+        };
+        checkDeadline();
+        try {
+          await recheckPayDemBuyerListing(context, rail, application, plan);
+        } catch (error) {
+          checkDeadline();
+          if (error instanceof DacsLiveEffectInputControlError) {
+            throw new PayDemListingRefusal(authority, error);
+          }
+          throw error;
         }
+        checkDeadline();
         return authority;
       } catch (cause) {
         if (cause instanceof DacsLiveEffectInputControlError) throw cause;
