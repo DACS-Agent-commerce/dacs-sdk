@@ -1988,8 +1988,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       return result;
     };
     let status, body, block;
+    try { status=await client.getTransactionStatus(hash); }
+    catch { return {status:'unavailable',reason:'transaction status read failed'}; }
     try {
-      status=await client.getTransactionStatus(hash);
       if(!verifiedInclusion(status)) return notIncluded({getTransactionStatus:async()=>status});
       [body,block]=await Promise.all([client.getTxByHash(hash),client.getBlockByNumber(status.blockNumber)]);
     } catch { return unavailable; }
