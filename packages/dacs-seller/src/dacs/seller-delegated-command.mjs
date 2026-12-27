@@ -458,7 +458,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
     const request = { ...projectionOf(row, hookCtx.scope), ...bound }, baseAnswer = JSON.parse(outcome.text);
     const closed = row.route === DACS_SELLER_HTTP_PATHS.context && outcome.status === 409 && baseAnswer?.error === 'context_admission_closed';
-    const result = closed ? { ...baseAnswer, error: 'context_job_closed', message: 'The context job is closed.' } : withSignedCreateTexts(baseAnswer);
+    const result = closed ? { error: 'context_job_closed', message: 'The context job is closed.' } : withSignedCreateTexts(baseAnswer);
     const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: result } }),
       derivedHeader: encoded({ envelope, request }) };
     if (isFinalRefusal(row.route, answer.status, result)) {

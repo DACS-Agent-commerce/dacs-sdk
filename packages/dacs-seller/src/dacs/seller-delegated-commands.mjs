@@ -173,10 +173,11 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   // `result`, the stored answer of a payment lookup or a stored final refusal (with the key's `evidence` for it), with a signature the buyer can still verify. The archived signed request, and the
   // answer's archived signature if it has one, are authenticated first. The same answer is then signed again for that request, with a
   // new life, although the request itself has run out: that is what a lookup is for. An answer the payment stored after its command
-  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again.
+  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again. The parties are
+  // read for the command's own route, so the buyer of a closed job gets its saved refusal again.
   const lookupAnswer = async (body, result, evidence) => {
     const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
-    const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header);
+    const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header, body.body.route);
     try {
       const context = { binding: wire.binding, local: wire.local(), purchaseProfile: wire.tuple(body.scope.jobId) };
       const { payload } = await openWireEnvelope(header, 'request', { ...context, principal: body.scope.buyer, requireDelegation: true });
