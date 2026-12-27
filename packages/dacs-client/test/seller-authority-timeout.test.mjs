@@ -9,7 +9,7 @@ await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { countedKeyRoles } = await import('../../dacs-seller/test/helpers/counted-key-roles.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { assertReceiptHeld, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { assertReceiptHeld, assertUndecidedAnswer, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { placeOf, recheck } = await import('./helpers/paid-access-world.mjs');
 const { protocolView } = await import('../src/dacs/protocol-purchases.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
@@ -188,6 +188,22 @@ for (const [name, route, at] of [['Agreement proposal', routes.proposals], ['com
     b.advanceBoth(1);
     await p.call('protocolRecheck');
     assert.equal(requests(b, route)[1], first);
+    if (at === 'answer') {
+      assertUndecidedAnswer(b, p, route, /^409 peer_request_replayed$/);
+      const id = JSON.parse(first).requestId, retry = protocolOf(b, p).sellerRequests[sessionRequestKey(id)];
+      assert.deepEqual([retry.undecided, retry.sentAt], [true, sent + GAP]);
+      advanceTo(b, retry.sentAt + GAP - 1);
+      await p.call('protocolRecheck');
+      assert.deepEqual(requests(b, route), [first, first]);
+      assert.deepEqual([b.stored(p.id).status, effects(b, p)], ['agreement_pending', before]);
+      b.advanceBoth(1);
+      await p.call('protocolRecheck');
+      const asks = requests(b, route), last = JSON.parse(asks[2]).requestId;
+      assert.equal(asks.length, 3);
+      assert.notEqual(last, id);
+      assert.equal(protocolOf(b, p).delegatedCommandHandoffs[last].reaskOf, id);
+      assert.deepEqual([b.stored(p.id).status, effects(b, p)], ['awaiting_approval', before]);
+    }
     await finish(b, p);
   });
 }
