@@ -89,13 +89,19 @@ test('first Vet refusals recorded at different times stay separate', async t => 
 
 test('only exact final policy reasons end a first Vet denial', () => {
   const final = ['operator-fee-budget', 'request-shape', 'debit', 'write-fee-cap', 'artifact', 'artifact-structure',
-    'logical-address', 'purchase-closed', 'payment-already-observed', 'evaluated-party', 'job-write-limit', 'request-changed'];
+    'logical-address', 'purchase-closed', 'evaluated-party', 'job-write-limit', 'request-changed'];
   const held = ['other-reason', ' write-fee-cap ', '', '   ', undefined, 'create-bytes', 'purchase', 'seller-record-missing',
     'cancellation-unknown', 'hourly-write-limit', 'hourly-dem-limit', 'sign-authorization-open'];
   for (const reason of [...final, ...held]) {
     const history = policyHistory(reason);
     assert.equal(proves(history, denial), final.includes(reason), JSON.stringify(reason));
   }
+});
+
+test('a first Vet denial stays held after payment is observed', () => {
+  const history = policyHistory('payment-already-observed');
+  assert.equal(proves(history, denial), false);
+  assert.equal(history[0].pending, true);
 });
 
 test('a first Vet fee cap closes a denial while an hourly limit records neither a question nor a refusal', () => {

@@ -69,10 +69,10 @@ const manualReason=(kind,reason)=>MANUAL_REASONS[paymentPhase(kind)].has(reason)
 // Hourly write and DEM limits defer writes in either phase; open sign lines and manual limits defer writes after payment.
 const HOURLY_LIMITS=new Set(['hourly-write-limit','hourly-dem-limit']);
 const notNow=(kind,reason)=>HOURLY_LIMITS.has(reason)||(paymentPhase(kind)==='after'&&(reason==='sign-authorization-open'||manualReason(kind,reason)));
-// Final before-payment Vet decisions from decide. A read failure or an undecided purchase stays open.
+// Final before-payment Vet decisions. Keep the order open for review if payment was observed or the purchase state is unknown.
 const FINAL_VET_REFUSALS=new Set([
   'operator-fee-budget','request-shape','debit','write-fee-cap','artifact','artifact-structure','logical-address',
-  'purchase-closed','payment-already-observed','evaluated-party','job-write-limit','request-changed',
+  'purchase-closed','evaluated-party','job-write-limit','request-changed',
 ]);
 // Validates the optional operator config field. Absent, it is seller policy
 // with the limits above. Manual stays exactly {mode:'manual'}; policy may set
