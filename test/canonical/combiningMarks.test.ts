@@ -1,0 +1,124 @@
+import { expect, it, vi } from "vitest";
+import { canonicalize } from "../../src/canonical/jcs.js";
+import { assertCombiningMarkLimit, assertNewText } from "../../src/canonical/combining.js";
+import { listingAddress } from "../../src/canonical/addressing.js";
+import { contentHash, sha256Hex } from "../../src/canonical/hash.js";
+import { ranges } from "../../src/canonical/combiningData.js";
+
+const marks = (count: number) => "\u0300".repeat(count);
+
+const cases: [string, string, string][] = [
+  ["simple", marks(30), marks(31)],
+  ["mixed classes", "\u0315\u0300".repeat(15), "\u0315\u0300".repeat(15) + "\u0323"],
+  ["double", "\u0344".repeat(15), "\u0344".repeat(16)],
+  ...["\u0f73", "\u0f75", "\u0f81"].map((ch): [string, string, string] => [
+    "Tibetan " + ch.codePointAt(0)!.toString(16), marks(14) + ch + marks(14), marks(14) + ch + marks(15),
+  ]),
+  ["precomposed", marks(30) + "é" + marks(29), marks(30) + "é" + marks(30)],
+  ["supplementary", "\u{1d165}".repeat(30), "\u{1d165}".repeat(31)],
+];
+
+it.each(cases)("counts a run after decomposition for %s", (_, allowed, refused) => {
+  assertCombiningMarkLimit(allowed);
+  const text = "!" + refused;
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    expect(() => assertCombiningMarkLimit(text)).toThrow(expect.objectContaining({
+      code: "canonical.combining_mark_limit",
+      message: expect.stringMatching(/^more than 30 combining marks in a row at offset \d+$/),
+    }));
+    expect(spy.mock.instances).not.toContain(text);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it.each([
+  ["newer", "1f600", 31],
+  ["older", "378", 1],
+] as const)("counts a character unknown on one side as one mark on a %s runtime", async (_, hex, count) => {
+  const ch = String.fromCodePoint(parseInt(hex, 16));
+  vi.resetModules();
+  vi.doMock("../../src/canonical/combiningData.js", () => ({ ranges: [...ranges, [count, hex]] }));
+  try {
+    const { assertCombiningMarkLimit } = await import("../../src/canonical/combining.js");
+    for (const prefix of ["", marks(29)]) {
+      assertCombiningMarkLimit(prefix + ch.repeat(30 - prefix.length));
+      expect(() => assertCombiningMarkLimit(prefix + ch.repeat(31 - prefix.length)))
+        .toThrow(expect.objectContaining({ code: "canonical.combining_mark_limit", message: expect.stringContaining("more than 30") }));
+    }
+    assertCombiningMarkLimit(ch);
+  } finally {
+    vi.doUnmock("../../src/canonical/combiningData.js");
+    vi.resetModules();
+  }
+});
+
+it("keeps member names verbatim and reports lone surrogates first", () => {
+  const name = marks(31);
+  expect(canonicalize({ [name]: true })).toBe(JSON.stringify({ [name]: true }));
+  expect(() => canonicalize(name + "\ud800")).toThrow(/lone high surrogate/);
+});
+
+it("reads retained content hashes and address segments verbatim", () => {
+  const name = marks(31);
+  const bytes = JSON.stringify({ [name]: name });
+  expect(canonicalize({ [name]: name })).toBe(bytes);
+  expect(contentHash({ [name]: name })).toBe(sha256Hex(bytes));
+  expect(listingAddress("seller", name, 1)).toBe(`dacs1:seller:${name}:v1`);
+});
+
+it("checks bounded runs in keys and values without normalization", () => {
+  const text = marks(131072);
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    assertNewText({ [marks(30)]: [marks(30)] });
+    for (const value of [{ [text]: 0 }, { nested: [text] }]) {
+      expect(() => assertNewText(value)).toThrow(/at offset 30$/);
+    }
+    expect(spy).not.toHaveBeenCalled();
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("matches the runtime's NFD for every code point", () => {
+  const counts = new Int8Array(0x110000);
+  for (const [count, group] of ranges) {
+    for (const item of group.split(" ")) {
+      const [a, b = a] = item.split("-").map((hex) => Number.parseInt(hex, 16));
+      counts.fill(count, a!, b! + 1);
+    }
+  }
+  for (let cp = 0; cp < counts.length; cp++) {
+    const ch = String.fromCodePoint(cp);
+    let trailing = 0;
+    let starter = false;
+    for (const part of ch.normalize("NFD")) {
+      const high = "\u0345" + part;
+      const low = part + "\u0334";
+      if (high.normalize("NFD") !== high || low.normalize("NFD") !== low) trailing++;
+      else { starter = true; trailing = 0; }
+    }
+    const expected = starter ? trailing : -trailing;
+    if (counts[cp] !== 31 && !/\p{Cn}/u.test(ch) && counts[cp] !== expected) throw new Error("NFD mismatch at U+" + cp.toString(16));
+  }
+});
+
+it("canonicalizes long retained runs with bounded normalization calls", () => {
+  const values = [
+    "e" + "\u0315\u0300\u0323".repeat(128),
+    "\u0344".repeat(40) + "\u1100\u1161\u11a8" + marks(31),
+    "Å" + "\u0301\u0345\u0334".repeat(32) + "\u034f" + "\u0f73".repeat(31),
+    "A\u030A\u0301" + marks(32) + "a\u0327\u0301",
+  ];
+  const expected = values.map(value => JSON.stringify(value.normalize("NFC")));
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    expect(values.map(canonicalize)).toEqual(expected);
+    expect(spy.mock.instances.some(value => String(value).length > 8)).toBe(false);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
