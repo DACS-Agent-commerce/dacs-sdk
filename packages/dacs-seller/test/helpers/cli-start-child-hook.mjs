@@ -17,6 +17,7 @@
 // time passes between the start's evidence load and the write the ask is for. Each `manualAsk` record carries the clock's `nowMs`.
 // With `haltAt`, the first write to reach that point stops there for good, ignoring the stop, and a `halted` record names it:
 // - 'signature': after the operator's answer, as a signing pass enters its wallet lane, before the key signs;
+// - 'signature-lost': after the key signed, before the wallet gets the signature;
 // - a client journal record's state or stage ('signed', 'dispatch-started', 'dispatch-unknown', ...): once that record is written;
 // - 'commitment-readback': the artifact anchor's readback of a Finality Commitment, before anything of it is written.
 // With `hold`, one write waits at a named point, and a record names it:
@@ -101,6 +102,7 @@ Demos.prototype.connectWallet = function connectWalletWithSigningHook(...args) {
       if (haltAt === 'signature' && asked && !halted) return halt({ step: 'signature', nonce: transaction.content.nonce });
       const signed = await Reflect.apply(sign, this, [transaction, ...rest]);
       record({ event: 'transactionSigned', nonce: transaction.content.nonce });
+      if (haltAt === 'signature-lost' && asked && !halted) return halt({ step: 'signature-lost', nonce: transaction.content.nonce });
       return signed;
     };
   }

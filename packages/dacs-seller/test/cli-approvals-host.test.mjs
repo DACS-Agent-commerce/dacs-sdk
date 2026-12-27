@@ -568,8 +568,8 @@ test('a host killed while the operator is asked about a first Vet write leaves a
 
 test('an abort request is delivered again in the awaited pre-listen pass after a restart and a raced continuation writes nothing; a compensating result keeps its file while the job stays fenced; a call that throws refuses startup as operator_abort_pending and keeps the file', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
   // A host dies once its abort pass delivered the first request and before it removed that file. The other request names a job
-  // whose admission is running, its seller Vet write approved by the operator and held just before the key signs: the recorded
-  // approval keeps its row open, since no journal proves that the key was never asked.
+  // whose admission is running, its seller Vet write approved by the operator and held just before the key is asked: its authorization
+  // has no line that the key was asked, so the next start first ends it as never signed and then ends the job.
   const world = await startChildWorld(t), dying = runStartChild(world, { failures: ['killAfterOperatorAbort'], haltAt: 'signature' });
   const buyer = await dying.buyer(), issued = await buyer.challenge(HELD_JOB);
   assert.equal(issued.status, 200, issued.text);
@@ -582,7 +582,7 @@ test('an abort request is delivered again in the awaited pre-listen pass after a
   assert.deepEqual(await dying.exited, { code: null, signal: 'SIGKILL' });
   assert.deepEqual(abortFiles(world.dataDirectory), [`${HELD_JOB}.json`, `${UNKNOWN_JOB}.json`].sort(), 'the delivered request was not removed');
 
-  // The next start delivers both again before it listens: the final one is removed, the compensating one kept, and the start goes on.
+  // The next start delivers both again before it listens: both are final and removed, and the start goes on.
   // The buyer races the start, so it does not wait for /ready.
   const restarted = runStartChild(world), racing = await restarted.buyer({ ready: false });
   const challenge = await racing.challenge(HELD_JOB);
@@ -590,14 +590,16 @@ test('an abort request is delivered again in the awaited pre-listen pass after a
   assert.notEqual(continuation, 200, 'the fenced job serves no challenge or continuation');
   const firstPass = restarted.records().filter(({ event }) => event === 'operatorAbort' || event === 'abortsInitial').slice(0, 3);
   assert.deepEqual(firstPass.map(({ event, jobId, code }) => [event, jobId ?? null, code]),
-    [['operatorAbort', UNKNOWN_JOB, 'unknown_job'], ['operatorAbort', HELD_JOB, 'compensating'], ['abortsInitial', null, null]], 'the pass before listen delivered both');
-  assert.deepEqual(abortFiles(world.dataDirectory), [`${HELD_JOB}.json`], 'a compensating result keeps its file');
+    [['operatorAbort', UNKNOWN_JOB, 'unknown_job'], ['operatorAbort', HELD_JOB, 'aborted'], ['abortsInitial', null, null]], 'the pass before listen delivered both');
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'released:never-signed'], 'the authorization ended before the key was asked');
+  assert.deepEqual(abortFiles(world.dataDirectory), [], 'a final result removes its file');
   assert.deepEqual(signingRequests(world), [], 'no write proceeds');
   restarted.signal('SIGTERM');
   assert.deepEqual(await restarted.exited, { code: 0, signal: null });
 
-  // An entry that throws on the kept request refuses the start before it listens; the server's registered stop ran, and it
+  // An entry that throws on a request refuses the start before it listens; the server's registered stop ran, and it
   // closed, while the lock was still held.
+  await publishAbort(world.dataDirectory, HELD_JOB);
   const refused = runStartChild(world, { failures: ['operatorAbortThrows'] });
   assert.deepEqual(await refused.exited, { code: 1, signal: null });
   assert.equal(refused.stderr.text.trim().split('\n').at(-1), '{"code":"operator_abort_pending"}');
@@ -624,4 +626,25 @@ test('an abort request is delivered again in the awaited pre-listen pass after a
   context.behaviour.evidenceKind = 'no-intent';
   await server.tick();
   assert.deepEqual([context.rowOf().state, existsSync(abortPath(directory, `${JOB}.json`))], ['aborted', false], 'a later pass removes it once final');
+});
+
+test('a job whose key was asked for its first Vet write and whose host died before the answer stays compensating at the next start, and its abort request, its line and its number stay', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
+  const world = await startChildWorld(t), dying = runStartChild(world, { haltAt: 'signature-lost' });
+  const buyer = await dying.buyer(), issued = await buyer.challenge(HELD_JOB);
+  buyer.context(HELD_JOB, issued.body.sessionNonce).catch(() => {});
+  await approveAsk(world, await dying.recorded('manualAsk'));
+  await dying.recorded('halted');
+  dying.signal('SIGKILL');
+  assert.deepEqual(await dying.exited, { code: null, signal: 'SIGKILL' });
+  assert.equal(dying.recordsOf('transactionSigned').length, 1);
+  await publishAbort(world.dataDirectory, HELD_JOB);
+  for (const start of ['the next start', 'the start after it']) {
+    const next = runStartChild(world);
+    assert.deepEqual(await next.recorded('operatorAbort'), { event: 'operatorAbort', jobId: HELD_JOB, code: 'compensating' }, start);
+    await next.host();
+    assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'manual:approved', 'sign', 'asked'], start);
+    assert.deepEqual([abortFiles(world.dataDirectory), signingRequests(world), next.recordsOf('transactionSigned')], [[`${HELD_JOB}.json`], [], []], start);
+    next.signal('SIGTERM');
+    assert.deepEqual(await next.exited, { code: 0, signal: null });
+  }
 });
