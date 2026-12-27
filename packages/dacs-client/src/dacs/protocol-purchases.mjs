@@ -1426,9 +1426,19 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   async function paymentCommand(pipe, route, payload) {
     const { holder } = pipe;
-    return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS, sessionEnd: sellerSessionEnd,
-      ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
-      remember: (paymentProgress, sellerRequests) => holder.set(save(holder.get(), { paymentProgress, ...(sellerRequests && { sellerRequests }) }, { event: 'protocol_payment_progress' })) });
+    const before = holder.get().state.protocol;
+    try {
+      return await pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS, sessionEnd: sellerSessionEnd,
+        ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
+        remember: (paymentProgress, sellerRequests) => holder.set(save(holder.get(), { paymentProgress, ...(sellerRequests && { sellerRequests }) }, { event: 'protocol_payment_progress' })) });
+    } catch (error) {
+      // Keep the ask and its wait intact. The saved pointer still needs a fresh chain read.
+      if (error instanceof StaleProtocolCheck) throw error;
+      const entry = paymentCandidate(before);
+      if (!entry || !heldEvidence(entry.answer.result.answer.delivery)
+        || canonicalize(savedCommandBody(entry).body.payload) !== canonicalize(payload)) throw error;
+      return savedAnswer(entry);
+    }
   }
   const sessionEnded = p => now() >= sellerSessionEnd(p);
   // A bundle request or countersignature, asked again under a new request ID when the saved one ran out without a usable answer.

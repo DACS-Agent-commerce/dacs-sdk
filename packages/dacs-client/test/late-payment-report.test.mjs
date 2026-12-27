@@ -294,3 +294,27 @@ for (const [error, offset] of [['context_session_terminal', 1], ['context_job_cl
     assert.equal(b.signatures(), signatures);
   });
 }
+
+test('a late lookup supplies the ready delivery for readback when the report is refused', async () => {
+  const { reportLate } = await import('../src/dacs/late-payment.mjs');
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report', calls = [];
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const entry = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+  const protocol = { sessionBegin: { scope }, sessionCommandCapability: { generation: 1 },
+    delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: {} };
+  const delivery = { status: 'delivery-ready', evidencePublication: 'held-readback-only' };
+  const pipe = {
+    holder: { get: () => ({ state: { protocol } }) }, failures: { send: send => send() },
+    client: { command: async ({ replayOnly }) => {
+      calls.push(replayOnly ? 'lookup' : 'report');
+      const answer = replayOnly ? { delivery, signedProjection: '{"hash":"test"}' } : { error: 'operation_uncertain', message: 'TEST' };
+      return { status: replayOnly ? 200 : 503, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+    } },
+  };
+  const result = await reportLate(pipe, payload, 10_000, requestId, { now: () => 20_000, minimum: 1_000,
+    paymentOpen: answer => answer.delivery.evidencePublication === 'held-readback-only' });
+  assert.deepEqual(result, { delivery, signedProjection: { hash: 'test' } });
+  assert.deepEqual(calls, ['lookup', 'report']);
+  assert.equal(entry.stage, 'pending');
+});

@@ -632,3 +632,26 @@ for (const recorded of [false, true]) test(`a payment lookup requesting explicit
   assert.deepEqual([sends(b), entriesOn(b, p).length], recorded ? [3, 2] : [2, 1]);
   if (!recorded) assertPaidAndOpen(b, p, 'lookup only');
 });
+
+test('a saved ready delivery reads back while the next payment report is unanswered', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  let available = false;
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    b.native.node.script.programRead = record => {
+      const address = record?.metadata.logicalAddress;
+      if (address === 'dacs4:evidence:' + p.jobId || (!available && address === 'dacs4:deliverable:' + p.jobId))
+        throw new Error('TEST awaiting readback');
+      return record;
+    };
+    return { ...answer, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(protocolOf(b, p).stage, 'payment-evidenced');
+  available = true;
+  b.advanceBoth(REASK_GAP_MS);
+  b.gate(PAYMENTS, 'lose-request');
+  await p.call('protocolRecheck');
+  const { stage, delivery } = protocolOf(b, p);
+  assert.deepEqual([sends(b), stage, delivery?.evidenceHold?.status], [2, 'delivery-ready', 'pending']);
+  assert.equal(entriesOn(b, p).at(-1)[1].stage, 'pending');
+});

@@ -92,15 +92,21 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
   const held = first && reaskHeldBack(p, first, time);
   if (held && heldEvidence(held)) return savedAnswer(held);
   assertLatePaymentDue(p, payload, time);
+  let found;
   if (selected !== null) {
     if (held) return savedAnswer(held);
     if (!(p.paymentProgress?.lateAfterLookup && p.paymentProgress.requestId === selected)) {
-      const found = await readPaymentBack(p, payload, ask, exhausted);
+      found = await readPaymentBack(p, payload, ask, exhausted);
       if (found && !paymentOpen(found)) return found;
     }
   } else selected = admit();
   const entry = holder.get().state.protocol.delegatedCommandHandoffs[selected];
-  return savedAnswer(await ask(entry, savedCommandBody(entry), false));
+  try { return savedAnswer(await ask(entry, savedCommandBody(entry), false)); }
+  catch (error) {
+    if (found?.delivery?.status === 'delivery-ready' && found.delivery.evidencePublication === 'held-readback-only'
+      && found.signedProjection) return found;
+    throw error;
+  }
 }
 
 // A signed 409 for a replay or a closed payment context gives the lookup no payment result.
