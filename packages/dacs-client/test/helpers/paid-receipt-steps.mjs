@@ -30,7 +30,31 @@ export function observationHold() {
     held.reached = new Promise((resolve) => { held.reach = resolve; });
     held.released = new Promise((resolve) => { held.release = resolve; });
     next = held;
-    return { reached: held.reached, release: held.release };
+    // End the attempt with a Deliverable awaiting readback, then allow one lookup after the lease.
+    function retainForLookup(t, b, p, progressTimer) {
+      const submit = t.mock.method(b.host.agent(), 'submitDelegatedPayment');
+      const timer = globalThis.setTimeout, lookup = Promise.withResolvers();
+      t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+        if (!progressTimer()) return timer(callback, ms, ...args);
+        if (b.relayed(PAYMENTS).length === 2) throw new Error('TEST restart after the lookup');
+        return lookup.promise.then(callback);
+      });
+      return async () => {
+        let unread = false;
+        b.native.node.script.programRead = (record) => {
+          if (record?.metadata.logicalAddress !== 'dacs4:deliverable:' + p.jobId) return record;
+          unread = true;
+          throw new Error('TEST readback unavailable');
+        };
+        held.release();
+        await submit.mock.calls[0].result.catch(() => {});
+        assert.equal(unread, true);
+        assert.equal(b.host.agent().retainsPaymentWork(p.jobId), true);
+        b.advanceBoth(301_000);
+        lookup.resolve();
+      };
+    }
+    return { reached: held.reached, release: held.release, retainForLookup };
   };
   const afterPaymentObservation = async () => {
     const held = next;

@@ -7,6 +7,8 @@ import { refusedResumeScope } from './payment-resume-retry.mjs';
 import { sessionRequestKey } from './seller-session-records.mjs';
 
 const payments = DACS_SELLER_HTTP_PATHS.payments;
+// A saved progress pause from an earlier buyer also has a thirty-second ceiling.
+const latePause = (mark) => Math.min(mark.pause, 30_000);
 
 function* matching(p, payload) {
   const text = canonicalize(payload);
@@ -29,10 +31,10 @@ export function rebaseLatePayment(p, payload, time) {
   for (const { id, entry } of matching(p, payload)) {
     if (!entry.refusedUnsent) first ??= entry.reaskOf ?? id;
     if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && Number.isSafeInteger(pause.received) && time < pause.received) {
-      paymentProgress = { ...pause, received: time };
+      paymentProgress = { ...pause, pause: latePause(pause), received: time };
     }
     const key = sessionRequestKey(id), record = p.sellerRequests?.[key];
-    if ((record?.undecided || entry.refusal?.status === 429) && Number.isSafeInteger(record?.sentAt) && time < record.sentAt) {
+    if ((record?.undecided || entry.refusal?.status === 429 || heldEvidence(entry)) && Number.isSafeInteger(record?.sentAt) && time < record.sentAt) {
       sellerRequests ??= { ...p.sellerRequests };
       sellerRequests[key] = { ...record, sentAt: time };
     }
@@ -43,14 +45,17 @@ export function rebaseLatePayment(p, payload, time) {
   return { ...(paymentProgress ? { paymentProgress } : {}), ...(sellerRequests ? { sellerRequests } : {}) };
 }
 
+const heldEvidence = entry => entry.answer?.result.answer?.delivery?.status === 'delivery-ready'
+  && entry.answer.result.answer.delivery.evidencePublication === 'held-readback-only';
+
 // Check every ask of these bytes, including resumes and earlier request IDs.
 // Check again on the current row in the transaction recording the late send.
 export function assertLatePaymentDue(p, payload, time) {
   const pause = p.paymentProgress;
   for (const { id, entry } of matching(p, payload)) {
     const record = p.sellerRequests?.[sessionRequestKey(id)];
-    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && remainingWait(pause.received, pause.pause, time) > 0) throw stillUndecided();
-    if ((record?.undecided || entry.refusal?.status === 429) && remainingWait(record?.sentAt, REASK_GAP_MS, time) > 0) throw stillUndecided();
+    if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && remainingWait(pause.received, latePause(pause), time) > 0) throw stillUndecided();
+    if ((record?.undecided || entry.refusal?.status === 429 || heldEvidence(entry)) && remainingWait(record?.sentAt, REASK_GAP_MS, time) > 0) throw stillUndecided();
   }
 }
 
@@ -73,7 +78,8 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
       throw error;
     }
     const answer = answeredHandoffEntry({ ...entry, refusal: undefined }, sent.request, sent.bodyBytes, sent.status);
-    if (answer.refusal?.status === 429) pause(lookup);
+    // A late answer may be the first evidence hold. Its command keeps the original handoff.
+    if (answer.refusal?.status === 429 || (!lookup && heldEvidence(answer) && !heldEvidence(entry))) pause(lookup);
     return answer;
   }
 
@@ -82,9 +88,11 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
     rebase?.(rebased, time);
     throw stillUndecided();
   }
+  const first = selected === null ? null : p.delegatedCommandHandoffs[selected].reaskOf ?? selected;
+  const held = first && reaskHeldBack(p, first, time);
+  if (held && heldEvidence(held)) return savedAnswer(held);
   assertLatePaymentDue(p, payload, time);
   if (selected !== null) {
-    const first = p.delegatedCommandHandoffs[selected].reaskOf ?? selected, held = reaskHeldBack(p, first, now());
     if (held) return savedAnswer(held);
     if (!(p.paymentProgress?.lateAfterLookup && p.paymentProgress.requestId === selected)) {
       const found = await readPaymentBack(p, payload, ask, exhausted);

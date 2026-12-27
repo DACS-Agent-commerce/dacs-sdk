@@ -204,6 +204,39 @@ test('a kept CREATE that was signed and never sent goes out once with its own by
   assert.deepEqual(sent(), [kept.hash], 'sent once');
 });
 
+test('a first late reply awaiting delivery evidence starts a full pause when it arrives', async () => {
+  const { reportLate, assertLatePaymentDue } = await import('../src/dacs/late-payment.mjs');
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report';
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const sentAt = 10_000, received = sentAt + REASK_GAP_MS + 1;
+  const answer = { delivery: { status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  const p = { sessionBegin: { scope }, sessionCommandCapability: { generation: 1 }, delegatedCommandHandoffs: {}, sellerRequests: {} };
+  let time = sentAt;
+  const pipe = {
+    holder: { get: () => ({ state: { protocol: p } }) }, failures: { send: send => send() },
+    client: { command: async ({ late }) => {
+      assert.equal(late, true);
+      p.sellerRequests['session:report'] = { sentAt };
+      time = received;
+      return { status: 200, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+    } },
+  };
+  const result = await reportLate(pipe, payload, 10_000, null, {
+    now: () => time, minimum: 1_000, remember: progress => { p.paymentProgress = progress; },
+    admit: () => {
+      p.delegatedCommandHandoffs[requestId] = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+      return requestId;
+    },
+  });
+  assert.deepEqual(result, answer);
+  assert.equal(p.delegatedCommandHandoffs[requestId].stage, 'pending');
+  assert.deepEqual(p.paymentProgress, { requestId, received, pause: 5_000, lookup: false });
+  const saved = structuredClone(p);
+  assert.throws(() => assertLatePaymentDue(saved, payload, received + 4_999), { code: 'seller_command_answer_invalid' });
+  assert.doesNotThrow(() => assertLatePaymentDue(saved, payload, received + 5_000));
+});
+
 test('a late delivery with its evidence frees the ended order’s place for another buyer', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9, ownReader: true, maxJobs: 1 }), { b, p } = w;
   w.ended.add(p.jobId);

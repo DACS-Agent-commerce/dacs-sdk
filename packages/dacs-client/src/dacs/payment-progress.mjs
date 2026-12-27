@@ -4,26 +4,25 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { sessionRequestKey } from './seller-session-records.mjs';
 import { REASK_GAP_MS, mayHaveReachedSeller, pendingHandoffEntry, savedCommandBody, selectedEffectEntry, stillUndecided } from './delegated-commands.mjs';
 
-const FIRST_PAUSE_MS = 1_000;
-const MAX_PAUSE_MS = 8_000;
-const running = (answer) => answer?.status === 'held' && answer.reason === 'payment_in_progress';
+const FIRST_PAUSE_MS = 1_000, MAX_PAUSE_MS = 30_000;
+const inProgress = (answer) => answer?.status === 'held' && answer.reason === 'payment_in_progress';
 
 // A lookup can read a completed payment under its original ID, but cannot run retained work.
-// After a full lease, a lookup that still sees progress or cannot reach a result allows a
-// spaced, linked report. The lookup alone never settles the payment or resumes a suspension.
+// Progress includes retained work. After one lease a lookup that still sees progress
+// permits a spaced report linked to the original payment.
 const JOURNAL_LEASE_MS = 300_000;
-function leaseElapsed(p, id, time) {
+function leaseLeft(p, id, time) {
   const sent = p.sellerRequests?.[sessionRequestKey(id)]?.sentAt;
-  return Number.isSafeInteger(sent) && time - sent >= JOURNAL_LEASE_MS;
+  return JOURNAL_LEASE_MS - (Number.isSafeInteger(sent) ? Math.max(0, time - sent) : 0);
 }
 export function paymentLookup(p, id) {
   const entry = p.delegatedCommandHandoffs[id];
   if (entry.route !== DACS_SELLER_HTTP_PATHS.payments || entry.resumeOf || entry.refusal) return false;
   // A sent report without an answer keeps its request ID. An explicit undecided reply has its own re-ask wait.
   if (entry.stage === 'pending') return mayHaveReachedSeller(p, id) && !p.sellerRequests?.[sessionRequestKey(id)]?.undecided;
-  if (!running(entry.answer?.result.answer)) return false;
+  if (!inProgress(entry.answer?.result.answer)) return false;
   const last = p.paymentProgress;
-  return !(last?.requestId === id && last.lookup && leaseElapsed(p, id, last.received));
+  return !(last?.requestId === id && last.lookup && leaseLeft(p, id, last.received) <= 0);
 }
 
 // Reserve room for the largest verified answer in place of the progress answer.
@@ -42,31 +41,40 @@ function pendingSendTimes(p, id, time) {
   }
 }
 
-export async function pollPayment({ protocol, route, payload, now, budget, minimum, ask, remember }) {
+export async function pollPayment({ protocol, route, payload, now, budget, minimum, sessionEnd, ask, remember }) {
   const end = performance.now() + budget;
   const selected = () => selectedEffectEntry(protocol(), route, payload);
   let id = selected(), answer = protocol().delegatedCommandHandoffs?.[id]?.answer?.result?.answer;
   const prior = protocol().paymentProgress, saved = prior?.requestId === id ? prior : null;
-  let pause = saved?.pause ?? (running(answer) ? FIRST_PAUSE_MS : 0);
+  let pause = Math.min(MAX_PAUSE_MS, saved?.pause ?? (inProgress(answer) ? FIRST_PAUSE_MS : 0));
   // Start one full pause on the corrected clock, even when it cannot fit in this call.
   const time = now(), records = pendingSendTimes(protocol(), id, time);
-  if (saved && time < saved.received) remember({ ...saved, received: time }, records);
+  if (saved && (time < saved.received || pause < saved.pause)) remember({ ...saved, pause, received: Math.min(time, saved.received) }, records);
   else if (records) remember(prior, records);
   let wait = saved && time >= saved.received ? Math.max(0, pause - (time - saved.received)) : pause;
   for (;;) {
     let timeoutMs = budget;
     if (wait > 0) {
-      timeoutMs = Math.floor(end - performance.now()) - wait;
+      const sessionLeft = (sessionEnd?.(protocol()) ?? Infinity) - now();
+      const remaining = Math.floor(end - performance.now());
+      const room = Math.min(remaining, sessionLeft > 0 ? sessionLeft : Infinity) - minimum;
+      // Leave time for one more lookup. The gap after an undecided answer must run in full.
+      if (inProgress(answer) && pause !== REASK_GAP_MS && room >= FIRST_PAUSE_MS && wait > room) {
+        const mark = protocol().paymentProgress;
+        if (mark?.requestId === id) remember({ ...mark, pause: pause - wait + room });
+        wait = room;
+      }
+      timeoutMs = wait > room ? 0 : remaining - wait;
       if (timeoutMs >= minimum) {
         await new Promise((resolve) => { setTimeout(resolve, wait); });
         timeoutMs = Math.min(timeoutMs, Math.floor(end - performance.now()));
       }
       if (timeoutMs < minimum) {
-        if (running(answer)) return answer;
+        if (inProgress(answer)) return answer;
         throw stillUndecided();
       }
     }
-    const lookup = running(answer) || (id !== null && paymentLookup(protocol(), id));
+    const lookup = inProgress(answer) || (id !== null && paymentLookup(protocol(), id));
     try { answer = await ask(timeoutMs); } catch (error) {
       // Only a lookup that went out can start another pause.
       if (error?.localWait) throw error;
@@ -74,19 +82,20 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
       const limited = status === 429;
       const lost = [500, 502, 504].includes(status) || error?.code === 'seller_https_failed' || error?.code === 'seller_tls_unusable';
       const received = now();
-      // For the same running payment, a generic 503 renews the current pause. An undecided or
-      // rate-limited lookup, or a failed lookup after the lease, waits at least one full re-ask gap.
+      // An undecided or rate-limited lookup, or a failed lookup after the lease, waits one full gap.
       if (lookup && !protocol().paymentProgress?.lateAfterLookup && (status === 503 || limited || lost) && id === selected() && paymentLookup(protocol(), id)) {
-        const spaced = undecided || limited || leaseElapsed(protocol(), id, received);
-        if (spaced || status === 503) remember({ requestId: id, received, pause: spaced ? Math.max(REASK_GAP_MS, pause) : pause || FIRST_PAUSE_MS, lookup: spaced },
+        const spaced = undecided || limited || leaseLeft(protocol(), id, received) <= 0;
+        if (spaced || status === 503) remember({ requestId: id, received, pause: spaced ? REASK_GAP_MS : Math.min(REASK_GAP_MS, pause || FIRST_PAUSE_MS), lookup: spaced },
           pendingSendTimes(protocol(), id, received));
       }
       throw error;
     }
-    if (!running(answer)) return answer;
-    pause = pause ? Math.min(MAX_PAUSE_MS, pause * 2) : FIRST_PAUSE_MS;
-    const requestId = selected();
-    remember({ requestId, received: now(), pause, lookup: lookup && requestId === id });
+    if (!inProgress(answer)) return answer;
+    const requestId = selected(), received = now(), left = leaseLeft(protocol(), requestId, received);
+    // Aim for the lease boundary when it comes sooner. A linked report starts a fresh pause.
+    const ceiling = left > 0 ? Math.min(MAX_PAUSE_MS, Math.max(FIRST_PAUSE_MS, left)) : MAX_PAUSE_MS;
+    pause = pause && requestId === id ? Math.min(ceiling, pause * 2) : FIRST_PAUSE_MS;
+    remember({ requestId, received, pause, lookup: lookup && requestId === id });
     id = requestId;
     wait = pause;
   }

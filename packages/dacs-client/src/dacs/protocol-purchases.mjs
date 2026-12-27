@@ -1424,7 +1424,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   }
   async function paymentCommand(pipe, route, payload) {
     const { holder } = pipe;
-    return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS,
+    return pollPayment({ protocol: () => holder.get().state.protocol, route, payload, now, budget: sellerRequestTimeoutMs, minimum: SELLER_TIMEOUT_MIN_MS, sessionEnd: sellerSessionEnd,
       ask: (timeoutMs) => effectCommand(pipe, route, payload, timeoutMs),
       remember: (paymentProgress, sellerRequests) => holder.set(save(holder.get(), { paymentProgress, ...(sellerRequests && { sellerRequests }) }, { event: 'protocol_payment_progress' })) });
   }
@@ -1466,13 +1466,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // reads it back from the chain before it relies on it, and while it is kept answered no other payment is sent.
   const paymentCandidate = (p) => routeEntries(p, DACS_SELLER_HTTP_PATHS.payments).map(([, entry]) => entry).find((entry) => entry.stage === 'answered' && !entry.refusal
     && DELIVERY_READY.has(savedAnswer(entry).delivery?.status) && isRecord(savedAnswer(entry).signedProjection));
-  // Whether `answer` leaves the payment open: the seller did not reject it and its delivery is not ready.
-  const paymentOpen = (answer) => answer.status !== 'rejected' && !DELIVERY_READY.has(answer.delivery?.status);
-  // Whether the commitment or payment saved under `requestId` still waits for its final answer, so a recheck asks the seller again: one
-  // refused without a result, a payment the seller did not reject whose delivery is not ready, a re-ask left unanswered, or an
-  // unanswered payment that may have reached the seller. Any other saved refusal, a signed rejection, a commitment's answer and a ready
-  // delivery are final, and any other unanswered command is first sent again as it is. A buyer's unanswered resume of a withheld payment is
-  // open for ordinary checks once the chain shows delivery or a late report has a final answer.
+  // The same payment claim stays open while the seller waits for delivery evidence.
+  const heldEvidence = delivery => delivery?.status === 'delivery-ready' && delivery.evidencePublication === 'held-readback-only';
+  const paymentOpen = (answer) => answer.status !== 'rejected' && (!DELIVERY_READY.has(answer.delivery?.status) || heldEvidence(answer.delivery));
+  // Recheck a refusal without a result, a pending re-ask or a payment awaiting the seller.
+  // An unanswered resume opens for ordinary checks once delivery reads back or a late report has a final answer.
   function answerOpen(p, requestId) {
     const entry = p.delegatedCommandHandoffs[requestId];
     if (entry.stage !== 'answered' && entry.resumeOf) return entry.lateReported === true || entry.resumeReadback === 'included';
@@ -1766,6 +1764,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       const resolved = build(base);
       if (resolved === null) return { saved: stored };
       const protocol = { ...base, ...resolved, ...(attempt ? { attempts: withAttempt(base, attempt) } : {}), revision: held + 1, progressGeneration: progressGenerationOf(stored) + 1 };
+      // Keep the first claim and latest evidence answer. Session request records stay intact.
+      if (event === 'protocol_seller_command_answered' && data.route === DACS_SELLER_HTTP_PATHS.payments) {
+        const current = protocol.delegatedCommandHandoffs[data.requestId];
+        if (current.reaskOf && !current.resumeOf && heldEvidence(current.answer?.result.answer?.delivery)) {
+          for (const [id, prior] of routeEntries(base, data.route)) {
+            if (id !== data.requestId && prior.reaskOf === current.reaskOf && !prior.resumeOf && heldEvidence(prior.answer?.result.answer?.delivery)
+                && canonicalize(savedCommandBody(prior).body.payload) === canonicalize(savedCommandBody(current).body.payload)) delete protocol.delegatedCommandHandoffs[id];
+          }
+        }
+      }
       // Retire the progress snapshot with its handoff. Only a verified result fills the space again.
       if (event === 'protocol_seller_command_answered' && base.delegatedCommandHandoffs?.[data.requestId]?.answer && paymentLookup(base, data.requestId)) {
         const key = sessionRequestKey(data.requestId), withheld = protocol.delegatedCommandHandoffs[data.requestId].refusal?.cause === EXPLICIT_RESUME_REQUIRED;
@@ -3199,7 +3207,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const summary = { status: read.disposition === 'present' ? 'native-evidence-read-back' : 'held', sellerStatus: answer.status,
       reason: answer.reason ?? read.reason ?? 'delivery-held', evidenceAddress: answer.evidenceAddress ?? null, evidenceHash: answer.evidenceHash ?? null,
       nativeReadback: read.disposition, ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}),
-      nativeReadReason:read.reason ?? null, ...(answer.anchorError ? { anchorError:answer.anchorError } : {}), anchorAttempt: answer.anchorAttempt ?? null,
+      nativeReadReason:read.reason ?? null, ...(answer.anchorError ? { anchorError:answer.anchorError } : {}), ...(answer.anchorRefusal ? { anchorRefusal:answer.anchorRefusal } : {}), anchorAttempt: answer.anchorAttempt ?? null,
       delivery: answer.delivery?.status ?? 'pending', finality: 'source-pinned-one-node-view-not-independent', ...(retained ? { sellerAnswerSource: RETAINED_ANSWER_SOURCE } : {}) };
     if (read.disposition === 'present' && ['delivery-ready','delivered'].includes(answer.delivery?.status)) {
       const delivered = await readDemDeliveryReady({ anchors, nativeDemDelivery, agreement: operation.state.protocol.agreement.artifact,

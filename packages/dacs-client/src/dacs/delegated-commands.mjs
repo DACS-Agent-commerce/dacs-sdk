@@ -134,13 +134,16 @@ export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
- * or null when it may be asked now. An ask is held back while the latest answer to any of them gave no result and the latest send of
+ * or null when it may be asked now. An ask is held back while the latest answer awaits evidence or gave no result and the latest send of
  * any of them is less than `REASK_GAP_MS` old. With a save callback, use the check time as the start of the gap for
  * sends in this group dated ahead of the clock. Requests without a saved time contribute no wait.
  */
 export function reaskHeldBack(p, firstId, time, remember) {
   const asks = asksOf(p, firstId), [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
-  if (!answered || !refusedWithoutResult(answered.route, answered.refusal)) return null;
+  const delivery = answered?.answer?.result.answer?.delivery;
+  const waiting = answered?.route === DACS_SELLER_HTTP_PATHS.payments && delivery?.status === 'delivery-ready'
+    && delivery.evidencePublication === 'held-readback-only';
+  if (!answered || !(waiting || refusedWithoutResult(answered.route, answered.refusal))) return null;
   const keys = asks.map(([id]) => sessionRequestKey(id));
   const latest = Math.max(...keys.map((key) => p.sellerRequests?.[key]?.sentAt ?? -Infinity));
   if (latest > time) {
