@@ -68,7 +68,7 @@ import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_
 import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { isPurchaseStoreFailure, storeCall } from './purchase-store-failure.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
-import { pendingResume, refusedResumeScope, resumeGuidance, sendPaymentResume } from './payment-resume-retry.mjs';
+import { pendingResume, refusedResumeScope, repeatsResume, resumeGuidance, savedResume, sendPaymentResume } from './payment-resume-retry.mjs';
 import { readResumeOutcome, resumeHead, sendingAt, suspensionToRestore, unanswered, withheldEntry } from './delegated-payment-resume.mjs';
 import { isAgreementContextRouteResolver } from './agreement-context-resolver.mjs';
 import { bootstrapEndPatch, bootstrapOutcomeOf } from './bootstrap-outcome.mjs';
@@ -797,7 +797,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     return stored;
   }
   // A seller command whose canonical `body` only reads the Agreement state may run while the purchase is suspended, as a direct
-  // state read may. A late report can use saved commands of a pending payment after approval ends.
+  // state read may. A late report can use saved commands of a pending payment after approval ends. So can a saved resume of a payment that
+  // the chain verified for this purchase, while the seller's capability runs: it reports that same transfer and starts no payment.
   function assertAuthorizes(row, path, body, lateReport, readback) {
     assertPurchaseActionsAdmitted();
     hostStop.assert();
@@ -808,7 +809,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       && protocol.delegatedCommandHandoffs[body.requestId]?.bodyHash === body.bodyHash;
     if ((ENDED_STATUSES.has(row.status) && !settled) || (['agreement_pending', 'awaiting_approval'].includes(row.status) && !(Date.parse(row.expiresAt) > now()))
       || (protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable && route !== DACS_SELLER_HTTP_PATHS.state && !late)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
-    const recovery = payment && (readback || (lateReport && protocol.transfer?.txHash && body.body.payload?.txHash === protocol.transfer.txHash));
+    const recovery = payment && (readback || ((lateReport || savedResume(protocol, body)) && protocol.transfer?.txHash && body.body.payload?.txHash === protocol.transfer.txHash));
     if (command && protocol.sessionCommandCapability && !recovery && now() >= sellerSessionEnd(protocol)) throw approvalError('session_key_expired');
   }
   // Taking a resume changes the active act. Request-only writes keep the progress generation.
@@ -1011,7 +1012,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
           assertAuthorizes(cleared, DACS_SELLER_SESSION_PATHS.commands, savedCommandBody(handoffs[mark.requestId]));
           return writeProtocol(row, { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [mark.requestId]: { ...handoffs[mark.requestId], inFlight: mark.inFlight } } }, 'seller_resumed', { id });
         }
-        assertAuthorizes(cleared, path, body);
+        assertAuthorizes(cleared, path, body, repeatsResume(protocol, body));
         const added = { ...entry(cleared), revision: (protocol.revision ?? 0) + 1 };
         return startSession(cleared, path, body, canonicalize(body), { sellerSuspension: undefined, delegatedCommandHandoffs: { ...handoffs, [body.requestId]: added } }).row;
       });

@@ -21,6 +21,7 @@ const { createSellerSessionCommandClient } = await import('../src/dacs/seller-se
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { commandExpectation, delegatedCommandBody, routeEntries, savedCommandBody, selectedEffectEntry } = await import('../src/dacs/delegated-commands.mjs');
 const { usesNativeAgreementPayment } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const { sellerSessionEnd } = await import('../src/dacs/protocol-purchases.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { createNativePaymentEvidenceConsumer } = await import('../../dacs-seller/src/dacs/native-payment-evidence-consumer.mjs');
 const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
@@ -1133,5 +1134,65 @@ test('a refused payment resume keeps the suspension and sends no payment', async
     await p.call('protocolRecheck');
     assert.deepEqual(effects(), before);
     assert.deepEqual(suspensionOf(w, p), suspension);
+  });
+});
+
+test('between the end of the approval and the end of the seller capability', async (t) => {
+  // The approval of this world ends after four hours, this session after six.
+  const sessionLifetimeMs = 6 * 60 * 60 * 1000;
+  /** A paid purchase whose saved resume never reached the seller, moved past its approval's end while its seller capability still runs. */
+  async function lostResume(t) {
+    const w = await ownKeyWorld(t, { sessionLifetimeMs }), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    w.gate(PAYMENTS, 'lose-request');
+    await act(p, id);
+    const { protocol } = w.stored(p.id).state, end = sellerSessionEnd(protocol);
+    assert.ok(end < protocol.sessionCommandCapability.expiresAt, 'the capability outlasts the approval');
+    w.advanceBoth(end - w.now() + 1);
+    const [[resumeId, head]] = resumeEntries(w, p);
+    assert.deepEqual([head.stage, head.unresolved, suspensionOf(w, p).id, deliverablesOn(w).length], ['pending', true, id, 0]);
+    return { w, p, id, resumeId, head, signed: () => [w.signatures(), w.approvalSignatures(), w.commandSends(STATE).length] };
+  }
+
+  await t.test('a paid order sends its saved resume again, byte for byte, and is delivered once with no wallet signature', async (t) => {
+    const { w, p, id, resumeId, head, signed } = await lostResume(t), before = signed(), transfer = w.stored(p.id).state.protocol.transfer;
+    await act(p, id);
+    assert.deepEqual(resumeEntries(w, p).map(([requestId, entry]) => [requestId, entry.bodyB64]), [[resumeId, head.bodyB64]]);
+    assert.deepEqual([signed(), w.stored(p.id).state.protocol.transfer, deliverablesOn(w).length], [before, transfer, 1]);
+    assertPaidResume(w, p);
+    await p.call('protocolRecheck');
+    assert.deepEqual([signed(), deliverablesOn(w).length], [before, 1]);
+  });
+
+  await t.test('a successor of that resume is admitted only with the same payment report', async (t) => {
+    const { w, p, id, resumeId, head } = await lostResume(t), { protocol } = w.stored(p.id).state, { payload } = savedCommandBody(head).body;
+    const link = (body) => w.requestRecords(p.id).resume(id, { path: COMMANDS, body, entry: () => ({ ...head, bodyHash: body.bodyHash,
+      bodyB64: Buffer.from(canonicalize(body)).toString('base64url'), retryOf: resumeId }) });
+    const saved = w.stored(p.id);
+    assert.throws(() => link(delegatedCommandBody(protocol, randomUUID(), PAYMENTS, { ...payload, txHash: 'ab'.repeat(32) })), refused('session_key_expired'));
+    assert.deepEqual(w.stored(p.id), saved);
+    link(delegatedCommandBody(protocol, randomUUID(), PAYMENTS, payload));
+    assert.equal(resumeEntries(w, p).length, 2);
+  });
+
+  for (const [name, change] of [
+    ['whose payment the chain never verified', (w, p) => w.writeStore("UPDATE operations SET status = 'payment_uncertain' WHERE id = ?", p.id)],
+    ['whose verified transfer is another one', (w, p) => w.seedProtocol(p.id, { transfer: { ...w.stored(p.id).state.protocol.transfer, txHash: 'ab'.repeat(32) } })],
+  ]) await t.test(`an order ${name} sends nothing and stays refused`, async (t) => {
+    const { w, p, id, signed } = await lostResume(t);
+    change(w, p);
+    const before = signed(), sends = w.sent(COMMANDS).length;
+    await assert.rejects(act(p, id), refused('session_key_expired'));
+    assert.deepEqual([signed(), w.sent(COMMANDS).length, suspensionOf(w, p).id, deliverablesOn(w).length], [before, sends, id, 0]);
+  });
+
+  await t.test('an order that was never paid sends no command', async (t) => {
+    const w = await ownKeyWorld(t, { sessionLifetimeMs }), p = await agreedPurchase(w);
+    await w.handOff(p);
+    w.advanceBoth(sellerSessionEnd(w.stored(p.id).state.protocol) - w.now() + 1);
+    const sends = w.sent(COMMANDS).length, signed = [w.signatures(), w.approvalSignatures()];
+    await assert.rejects(act(p, randomUUID()));
+    await p.call('protocolRecheck').catch(() => {});
+    assert.notEqual(w.stored(p.id).status, 'settled_verified');
+    assert.deepEqual([w.sent(COMMANDS).length, [w.signatures(), w.approvalSignatures()], deliverablesOn(w).length], [sends, signed, 0]);
   });
 });
