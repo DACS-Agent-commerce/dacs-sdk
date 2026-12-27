@@ -30,6 +30,9 @@ async function stoppedAt(t, point) {
   return w;
 }
 
+// The buyer's wait after an unsigned undecided answer.
+const ASK_GAP_MS = 5_000;
+
 // One run that only rechecks and refuses with `code`, naming the purchase; it has no other effect.
 async function refusedRun(w, code, message, inputs = w.inputs) {
   const before = effects(w), calls = w.events.calls.length;
@@ -52,6 +55,7 @@ test("a purchase whose seller stopped at its commitment goes on after restarts w
     assert.deepEqual(effects(w), { agreements: 1, commitments, payments: 0, sellerCommitments: commitments, buyerMessages: 4, buyerWrites: 1, paymentAttempts: 0 });
     await refusedRun(w, 'commitment_unverified', UNREAD);
     await w.restartSeller();
+    w.advanceTime(ASK_GAP_MS);
     await w.reopen();
     if (point === 'after') {
       w.loseAnswer('protocolRecheck');
@@ -135,6 +139,7 @@ test("a purchase that goes on at the commitment keeps the Vet references it save
 test("the message of a recheck names the seller's last answer by its code and says when to run again", async t => {
   const w = await stoppedAt(t, 'during');
   await w.restartSeller();
+  w.advanceTime(ASK_GAP_MS);
   await refusedRun(w, 'commitment_required', told('409 peer_request_replayed; run again after five minutes'));
   const saved = w.operation().state.protocol, attempt = saved.attempts.at(-1), end = Math.min(saved.sessionBegin.scope.expiresAt, saved.sessionCommandCapability.expiresAt);
   const answered = (status, error) => p => {
