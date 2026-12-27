@@ -4,6 +4,7 @@
 // chain reads, the seller endpoint and the two fresh chain readbacks (retained-native-readback-stand-ins.mjs) are
 // stand-ins. The service's chain reads transfers through the native source's own chain reader over the passive node.
 // Import it after installing those stand-ins.
+import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -226,7 +227,14 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.handOff = async (key, options, earlier) => {
     const purchase = await world.seedCommitted(key, options);
     const request = { operationId: purchase.operationId, token: purchase.token };
-    if (earlier) await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] });
+    if (earlier) {
+      await assert.rejects(world.service.issueApprovalChallenge({ ...request, address: wallet.address }), error => {
+        assert.equal(error.code, 'open_paid_order');
+        assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlier.operationId]);
+        return true;
+      });
+      await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] });
+    }
     const challenge = await world.service.issueApprovalChallenge({ ...request, address: wallet.address });
     const handoff = await world.service.approve({ ...request, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) });
     if (!handoff.payload) throw new Error(`TEST handoff refused: ${handoff.refused ?? handoff.operation.status}`);
