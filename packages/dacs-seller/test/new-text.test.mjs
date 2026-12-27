@@ -58,6 +58,25 @@ test('a producer delivers reports with more than thirty marks and retained repor
   assert.equal(saved.content.text, marks(31));
 });
 
+test('session commands apply the inner route text policy to the payload only', async () => {
+  const { DACS_SELLER_HTTP_PATHS: paths, DACS_SELLER_SESSION_PATHS: sessions } = await import('@kynesyslabs/dacs/wire');
+  const { checkRequestText } = await import('../src/dacs/request-text.mjs');
+  function check(route, count, outer = {}, inner = {}) {
+    const body = { requestId: 'cmd', capability: 'cap', ...outer,
+      body: { jobId: agreement.jobId, route, payload: { text: marks(count) }, ...inner } };
+    checkRequestText({ path: sessions.commands, body, rawBody: Buffer.from(JSON.stringify(body)) });
+  }
+  for (const route of [paths.payments, paths.bundleRequest, paths.bundleCountersignature, paths.bundleBuyerCopy]) {
+    check(route, 31);
+    assert.throws(() => check(route, 31, { requestId: marks(31) }), refused);
+    assert.throws(() => check(route, 31, {}, { jobId: marks(31) }), refused);
+  }
+  for (const route of [paths.proposals, paths.commitments, '/unknown', undefined]) {
+    check(route, 30);
+    assert.throws(() => check(route, 31), refused);
+  }
+});
+
 test('the HTTP handler checks escaped member names and values before opening a request', async t => {
   const { world, PATHS } = await import('./helpers/wire-routes-world.mjs');
   const w = await world(t);

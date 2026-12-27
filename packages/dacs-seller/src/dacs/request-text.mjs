@@ -5,6 +5,7 @@ import { assertNewText } from '../util/combining.mjs';
 import { isSavedText, savedAgreementOf } from '../util/saved-text.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
 import { signedProjectionOfText } from './commit-on-signature.mjs';
+import { isPaymentOrLaterRoute } from './kit-answer-text.mjs';
 
 const REQUEST_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const HASH_RE = /^[0-9a-f]{64}$/;
@@ -199,7 +200,14 @@ function checkBody(body) {
 }
 
 export function checkRequestText({ wire, agent, path, header, body, rawBody }) {
-  try { checkBody(body); }
+  try {
+    // Apply the inner route's text policy only to its payload.
+    if (path === sessions.commands && isPaymentOrLaterRoute(body?.body?.route)) {
+      checkBody({ ...body, body: { ...body.body, payload: undefined } });
+    } else {
+      checkBody(body);
+    }
+  }
   catch (error) {
     if (error.code !== 'canonical.combining_mark_limit') throw error;
     try {
