@@ -278,7 +278,8 @@ test('the HTTPS fixture node answers a paid purchase\'s Agreement CREATE, transf
   const observer = createPayDemSellerObserver({ rpc: node.rpcUrl, ...PURCHASE_READ_LIMITS, fetchImpl: trustingFetch(node.ca) });
   const block3 = (await nodeCall(node, 'getBlockByNumber', { blockNumber: 3 })).response;
   assert.deepEqual(await observer.observeDemosTransfer(transfer.hash), { status: 'included', execution: 'executed', nonce: 2, txHash: transfer.hash,
-    payer: buyer.address.slice(2), payee: payout.payeeAddress.slice(2), amountOs, blockNumber: 3, includedAt: block3.content.timestamp * 1000 });
+    payer: buyer.address.slice(2), payee: payout.payeeAddress.slice(2), amountOs, totalDebitOs: '3500000000', blockNumber: 3,
+    includedAt: block3.content.timestamp * 1000 }, 'the signed edits take the amount and one DEM of gas');
 
   // A seller write is recorded with its hash, logical address and exact JSON text, and included in block four, linked to block three.
   const commitment = signedCreate(otherWriter, { artifact: { record: 'TEST commitment' }, artifactKind: 'FinalityCommitmentRecord',
