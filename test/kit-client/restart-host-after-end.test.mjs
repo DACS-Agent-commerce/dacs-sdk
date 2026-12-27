@@ -30,6 +30,13 @@ async function committed(t, hostSession) {
   return { setup, purchase, ends };
 }
 
+function checkReports(world, earlier = []) {
+  const requests = sellerRequestsOf(world);
+  assert.deepEqual([...new Set(sellerRoutesOf(requests))], [payments]);
+  const [first, ...later] = [...earlier, ...requests];
+  for (const request of later) assert.deepEqual(request.init.body, first.init.body, 'each payment request carries the original report');
+}
+
 // The purchase clock sets the next check. Give the seller real time to finish its work between checks.
 async function waitForDelivery(world, setup, purchase, { operation, approval, payment, signatures }) {
   const end = performance.now() + 5 * 60 * SECOND, { node, time } = setup;
@@ -57,11 +64,15 @@ for (const [host, hostSession] of Object.entries(HOSTS)) for (const [when, end] 
       if (sellerRoutesOf([{ url, init }])[0] === payments) throw new TypeError('TEST no report reaches the seller');
       return fetchAsHost(options)(url, init);
     };
+    const before = askedOf(world, setup, purchase);
     const { sent } = await payCompletedPurchase(world, purchase);
     await world.service.reportWalletResult({ ...requestOf(purchase), txHash: sent.data.hash });
     fixture.fetchAsHost = fetchAsHost;
     const approval = snapshotOf(world, purchase), payment = world.coordinates.get(purchase.operationId);
     assert.deepEqual([stateOf(world, purchase), askedOf(world, setup, purchase).seller], [['settled_verified', 'payment-observed'], ['FinalityCommitmentRecord']], 'the seller knows of no payment');
+    const reports = sellerRequestsOf(world).filter((request) => sellerRoutesOf([request])[0] === payments);
+    assert.ok(reports.length > 0);
+    assert.equal(askedOf(world, setup, purchase).signatures, before.signatures + 2, 'one payment approval and one payment');
     await world.close();
     time.at = end(ends);
     const again = await openProgram(t, setup);
@@ -82,6 +93,7 @@ for (const [host, hostSession] of Object.entries(HOSTS)) for (const [when, end] 
     await waitForDelivery(again, setup, purchase, { operation, approval, payment, signatures: 0 });
     assert.deepEqual(requests.slice(0, 2).map(replayOnly), ['1', null]);
     assert.deepEqual(requests[1].init.body, lookup.init.body);
+    checkReports(again, reports);
     const { signatures, routes, sends, seller } = askedOf(again, setup, purchase);
     assert.deepEqual([signatures, [...new Set(routes)], sends, seller, writesOf(node)], [0, [payments], 2, DELIVERED, { agreements: 1, payments: 1 }]);
     await assert.rejects(payCompletedPurchase(again, purchase), { code: 'invalid_state' });
@@ -95,10 +107,11 @@ test('not paid yet and opened again once the session key ended, a new program pa
   const again = await openProgram(t, setup);
   assert.equal(savedOperation(again, purchase.operationId).status, 'awaiting_approval');
   const { sent } = await payCompletedPurchase(again, purchase);
-  const { signatures } = askedOf(again, setup, purchase);
   const { operation } = await again.service.reportWalletResult({ ...requestOf(purchase), txHash: sent.data.hash });
-  await waitForDelivery(again, setup, purchase, { operation, approval: snapshotOf(again, purchase), payment: again.coordinates.get(purchase.operationId), signatures });
-  assert.deepEqual(askedOf(again, setup, purchase).seller, DELIVERED);
+  await waitForDelivery(again, setup, purchase, { operation, approval: snapshotOf(again, purchase), payment: again.coordinates.get(purchase.operationId), signatures: 2 });
+  checkReports(again);
+  const { signatures, sends, seller } = askedOf(again, setup, purchase);
+  assert.deepEqual([signatures, sends, seller], [2, 2, DELIVERED], 'one approval, one payment and one delivery');
 });
 
 test('not paid yet and opened again once the approval ended, a new program asks for no approval, pays nothing and asks the seller nothing', async (t) => {
@@ -106,6 +119,7 @@ test('not paid yet and opened again once the approval ended, a new program asks 
   await world.close();
   time.at = ENDS['the session key and the approval ended'](ends);
   const again = await openProgram(t, setup);
+  assert.deepEqual([sends, seller], [1, ['FinalityCommitmentRecord']]);
   const refused = { code: 'invalid_state', message: 'purchase is expired' };
   await assert.rejects(again.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address }), refused);
   await assert.rejects(again.service.prepareHandoff(requestOf(purchase)), refused);
