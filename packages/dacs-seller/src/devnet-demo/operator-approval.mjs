@@ -1,5 +1,6 @@
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { vetDecisionHistory } from './unsigned-vet.mjs';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
 import { dirname, resolve } from 'node:path';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -1214,8 +1215,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   };
   // Address history includes expired decisions so the caller can still detect a possible signature.
   const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
-    const{rows,written}=await readPolicyLedger(evidencePath);
-    if(writesTo!==undefined)return written.length===0||(asked&&!written.some(line=>line.request?.content?.logicalAddress===writesTo))?null:written;
+    const ledger=await readPolicyLedger(evidencePath),{rows}=ledger;
+    if(writesTo!==undefined)return vetDecisionHistory(ledger,writesTo,asked,request=>requestShapeValid(request,{seller,address,sourceBinding}),()=>syncContextLedger(evidencePath));
     return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer&&!expiredManual.has(row)))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   };

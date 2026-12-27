@@ -306,7 +306,7 @@ function answerAsks(world) {
  * publishes its Listing with its own command, reads that network's evidence, and the world makes no buyer driver of its own.
  * The test file registers installFactoryStandIns() before this module loads.
  */
-export async function purchaseWorld(t, { config: change = (config) => config, onSigned, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
+export async function purchaseWorld(t, { config: change = (config) => config, onSigned, onInnerSign, dataDirectory: reopened = null, keepChain = reopened !== null, listingBinding = LISTING_BINDING, stewardTag, network = null } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const { dataDirectory, config } = reopened === null ? await (network?.initialize ?? newDataDirectory)(t, change) : { dataDirectory: reopened, config: JSON.parse(readFileSync(join(reopened, SELLER_CONFIG_FILE), 'utf8')) };
@@ -319,7 +319,7 @@ export async function purchaseWorld(t, { config: change = (config) => config, on
   const stage5 = reopened === null && !network ? await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing))
     : (await readListingPublication(dataDirectory, LISTING_ID)).find((record) => record.stage === 5);
   answerEnrollmentProofs(node);
-  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned),
+  const world = { dataDirectory, config, chainFile, node, signer, listing, stage5, listingProgram, transfers: transferReads(node), signatures: await spyTransactionSignatures(t.mock, onSigned, { onInnerSign }),
     manual: { asked: [], answer: () => true }, wall: { offsetMs: 0 } };
   world.ledger = () => {
     const text = readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8');

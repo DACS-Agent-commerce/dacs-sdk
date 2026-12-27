@@ -2,6 +2,7 @@
 // It is the one path from the artifact anchor to the wallet's withheld-broadcast reopen, and it sends only the retained bytes.
 import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { signatureDomainFromSavedRecord } from '../dacs/signature-domain.mjs';
 import { isResumeAction, resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -10,6 +11,7 @@ import { commitmentWindow } from './commitment-window.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { OPERATOR_CLOSING, signedContentDebitOs } from './operator-approval.mjs';
 import { operationOf } from './retained-create-recovery.mjs';
+import { endedVetWrite, onlyVetIntent } from './unsigned-vet.mjs';
 import { classifyStorageWriteSubmission } from './storage-write-recovery.mjs';
 
 /**
@@ -326,9 +328,9 @@ async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
   const { sourceRows, walletRows } = await anchor.snapshot(), operationId = anchor.keyFor(logicalAddress);
   if (decisions === null) return sourceRows.length + walletRows.length > 0;
   if (!retained && sourceRows.some(([, record]) => record?.operationId === operationId)) return true;
-  return decisions.some(({ request, approved = true }) => {
+  return decisions.some(({ request, approved = true, pending }) => {
     const named = request?.content?.logicalAddress;
-    return named === logicalAddress ? approved || !retained : approved && typeof named !== 'string';
+    return named === logicalAddress ? approved || pending || !retained : approved && typeof named !== 'string';
   });
 }
 
@@ -336,7 +338,7 @@ async function mayHaveBeenAsked(anchor, logicalAddress, retained) {
  * The anchor's `unsignedProof({ logicalAddress, artifactKind })`, over resumeRetainedCreate's parts and the journals' `snapshot`: the seller's
  * own reading of its journals and its approval ledger, for ending an order whose admission names no buyer. Resolves with the proven absence
  * (`isProvenUnsignedAbsence`) when nothing was signed or saved for the address, and with null for every other address, telling nothing of what
- * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent, and
+ * is kept there. Proven is an address whose journals and wallet history name no signed CREATE, that has no row or only its first intent (including a recorded decline), and
  * that the key was not asked for (`mayHaveBeenAsked`), whatever the row says. It takes the address's lock, reads no node, writes and sends
  * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
  * `authorize(artifactKind, jobId)`, when given, is asked before the lock and again under it and throws for a job this proof may not answer.
@@ -349,7 +351,15 @@ export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, 
     authorize(artifactKind, jobId);
     const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
       && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
-    if (!firstIntentAtMost || !await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;
+    if (!firstIntentAtMost) return null;
+    if (artifactKind === 'CompositeVerificationRecord' && retained?.stage === 'denied') {
+      signatureDomainFromSavedRecord(retained.signatureDomain);
+      const state = await anchor.snapshot();
+      if (state.classify(logicalAddress, retained, { reaskDenied: true }) !== 'unsigned'
+        || !onlyVetIntent(state, key, logicalAddress, retained) || await anchor.hasOperationHistory(key)) return null;
+      const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: true });
+      if (!endedVetWrite(decisions, retained, anchor.owner, canonicalize)) return null;
+    } else if (!await anchor.signedNothing(logicalAddress, retained) || await mayHaveBeenAsked(anchor, logicalAddress, retained)) return null;
     return provenUnsignedAbsence('nothing was signed for this address');
   });
 }

@@ -225,6 +225,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/seller-wallet-session.mjs': { effect: { createSellerWalletSession: ['createSellerWalletSession', 'sellerWalletSession.finalize', 'publish'] },
     pure: ['createNodeAuthorityReader', 'isSellerWalletSession', 'sellerWithheldReopen'] },
   // The cleanup's reader reads two Vet addresses back; it signs, sends and resends nothing.
+  'src/devnet-demo/unsigned-vet.mjs': { effect: {}, pure: ['endedVetWrite', 'onlyVetIntent', 'vetDecisionHistory'] },
   'src/devnet-demo/vet-cleanup-read.mjs': { effect: {}, pure: ['keepVetCleanupReads', 'keptVetCleanupReads', 'vetCleanupReader'] },
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
   // The wallet's asks link a request to its sign line and have the ledger save that the key was asked; they sign and send nothing.

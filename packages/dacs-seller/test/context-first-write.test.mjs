@@ -1,0 +1,130 @@
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
+
+installFactoryStandIns();
+const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
+const { approvalPaths, decisionRecord } = await import('../src/cli/approval-files.mjs');
+const { publishFileExclusive } = await import('../src/devnet-demo/durable-file.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+
+const cuts = {
+  fence: "OLD.state = 'running' AND NEW.state = 'compensating'",
+  proof: "OLD.state = 'compensating' AND json_extract(NEW.record, '$.compensation.proof') IS NOT NULL AND NEW.state = 'compensating'",
+  abort: "NEW.state = 'aborted' AND OLD.state = 'compensating'",
+  cleanup: "OLD.state = 'aborted' AND json_extract(NEW.record, '$.cleanup.releasePending') = 0",
+};
+
+async function refusal(t, cut = null) {
+  let keys = 0;
+  const w = await purchaseWorld(t, { onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
+  let running = await w.start();
+  const jobId = running.buyer.newJobId(), ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
+  const store = (work) => {
+    const db = new Database(join(w.dataDirectory, 'transport', 'transport.sqlite'));
+    try { return work(db); } finally { db.close(); }
+  };
+  const state = () => store((db) => {
+    const row = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(jobId).record);
+    const allocation = db.prepare('SELECT state, rev FROM kit_allocations WHERE jobId = ?').get(jobId);
+    const owner = db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').get(jobId);
+    return { row, allocation, closed: owner.closed };
+  });
+  let held;
+  w.manual.answer = () => { held = state().allocation; return false; };
+  if (cut) store((db) => db.exec(`CREATE TRIGGER stop_save BEFORE UPDATE ON kit_context_admissions WHEN ${cuts[cut]}
+    BEGIN SELECT RAISE(ABORT, 'TEST interrupted save'); END`));
+  await assert.rejects(running.buyer.admit(jobId), /context request was refused: 503/);
+  assert.equal(held.state, 'live');
+  const counts = () => {
+    const { lines } = w.ledger();
+    assert.deepEqual({ keys, signatures: w.signatures.length, confirms: w.node.confirms.length, sends: w.node.broadcasts.length,
+      asks: w.manual.asked.length, holds: lines.filter(line => line.policyReason === 'seller-record-missing').length,
+      ends: lines.filter(line => line.outcome === 'released' && line.reason === 'manual-declined').length },
+    { keys: 0, signatures: 0, confirms: 0, sends: 0, asks: 1, holds: 1, ends: 1 });
+  };
+  const aborted = () => {
+    const { row, allocation, closed } = state();
+    assert.equal(row.state, 'aborted');
+    assert.equal(row.compensation.proof, 'no-effect');
+    assert.equal(row.cleanup.releasePending, false);
+    assert.deepEqual([allocation, closed], [{ state: 'released', rev: held.rev + 1 }, 1]);
+    counts();
+  };
+  const resume = () => store((db) => db.exec('DROP TRIGGER stop_save'));
+  const restart = async (edit = () => {}) => { await running.close(); await edit(); running = await w.start(); };
+  const heldAgain = async () => {
+    assert.deepEqual(await running.abortJob(jobId), { code: 'compensating' });
+    assert.deepEqual(state().allocation, held);
+  };
+  const repeat = async () => {
+    const [ask] = w.manual.asked;
+    const path = join(approvalPaths(w.dataDirectory).decisions, `${ask.approvalId}.json`);
+    await publishFileExclusive(path, JSON.stringify(decisionRecord({ ...ask, decision: 'approve', decidedAt: Date.now() })));
+    await assert.rejects(running.buyer.admit(jobId), /refused/);
+    assert.deepEqual(await running.abortJob(jobId), { code: 'aborted' });
+    aborted();
+  };
+  return { w, ledger, state, resume, restart, heldAgain, aborted, repeat, counts };
+}
+
+test('a declined first Vet write closes the admission and returns its allocation once before the start answers', async t => {
+  const f = await refusal(t);
+  f.aborted();
+  await f.restart();
+  await f.repeat();
+});
+
+for (const cut of Object.keys(cuts)) test(`a declined first Vet write recovers across the ${cut} save`, async t => {
+  const f = await refusal(t, cut);
+  const { row } = f.state();
+  assert.equal(row.state, cut === 'fence' ? 'running' : cut === 'cleanup' ? 'aborted' : 'compensating');
+  if (cut === 'abort') assert.equal(row.compensation.proof, 'no-effect');
+  if (cut === 'cleanup') assert.equal(row.cleanup.releasePending, true);
+  await f.restart(f.resume);
+  f.aborted();
+  await f.repeat();
+});
+
+test('cleanup reads the ledger again after saving the proof and waits for every operator question to end', async t => {
+  const f = await refusal(t, 'abort');
+  assert.equal(f.state().row.compensation.proof, 'no-effect');
+  f.resume();
+  const saved = readFileSync(f.ledger), { lines } = f.w.ledger();
+  rmSync(f.ledger);
+  await f.heldAgain();
+  for (const text of ['TEST unreadable\n', JSON.stringify(lines[0]) + '\n', lines.slice(0, -1).map(line => JSON.stringify(line)).join('\n') + '\n']) {
+    writeFileSync(f.ledger, text, { mode: 0o600 });
+    await f.heldAgain();
+  }
+  writeFileSync(f.ledger, saved);
+  await f.restart();
+  f.aborted();
+});
+
+for (const [name, file] of [['second intent', ARTIFACT_JOURNAL], ['wallet signature', ARTIFACT_JOURNAL], ['source signature', COMPOSITION_JOURNAL]]) {
+  test(`a saved proof waits for fresh evidence after restart with a ${name}`, async t => {
+    const f = await refusal(t, 'abort');
+    const address = f.state().row.vetAddresses.seller;
+    assert.equal(f.state().row.compensation.proof, 'no-effect');
+    await f.restart(async () => {
+      f.resume();
+      const open = name => openDurableWalletJournal({ path: join(f.w.dataDirectory, name), mode: 'open' });
+      const artifacts = open(ARTIFACT_JOURNAL);
+      let intent;
+      try { [, intent] = (await artifacts.entries()).find(([, row]) => row.input?.logicalAddress === address); }
+      finally { artifacts.close(); }
+      const journal = open(file);
+      try {
+        if (name === 'second intent') await journal.put('demo/artifact/second', intent);
+        else await journal.put('demo/wallet/earlier', { stage: 'signed', hash: 'a'.repeat(64), signedTransaction: intent.transaction });
+      } finally { journal.close(); }
+    });
+    await f.heldAgain();
+    f.counts();
+  });
+}
