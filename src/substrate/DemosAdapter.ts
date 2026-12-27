@@ -21,7 +21,6 @@ import {
 import { DacsError, SubstrateError } from "../errors.js";
 import {
   decodeDemosCommittedInclusion,
-  isNonNegativeBlockNumber,
   readableDemosFailure,
   readableDemosUnknown,
 } from "../internal/demosTransactionStatus.js";
