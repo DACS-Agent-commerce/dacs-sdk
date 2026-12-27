@@ -604,7 +604,7 @@ test('Policy mode: resumed public statuses and private ledger disclose no seller
   for (const answer of resumed.sellerAnswers) {
     const body = JSON.parse(Buffer.from(answer.response.body, 'base64').toString('utf8'));
     const evidenced = answer.route === PAYMENTS_PATH && answer.response.status === 200 && answer.verified === true && body.status === EVIDENCED;
-    assert.ok(evidenced || (answer.response.status === 503 && canonicalize(body) === canonicalize(UNCERTAIN)), `seller answer ${answer.index}`);
+    assert.ok(evidenced || (answer.response.status === 503 && canonicalize(body) === canonicalize(UNCERTAIN)), `seller answer ${answer.index}: ${answer.response.status} ${body.status ?? body.error} ${body.reason ?? ''}`);
     assert.deepEqual(privateMembers(body), []);
   }
   assert.deepEqual(privateMembers(resumed.status), []);
