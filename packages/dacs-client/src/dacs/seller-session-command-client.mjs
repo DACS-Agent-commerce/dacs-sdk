@@ -132,11 +132,11 @@ function expiredPeerRequest({ status, body }) {
   } catch { return false; }
 }
 
-// True when the unsigned session or command answer has the form of the seller's undecided one: 503 with exactly its code and at most a message. It proves nothing.
-function undecidedForm({ status, body }) {
+// An unsigned wait or scope reply carries just its code and at most a message.
+function unsignedForm({ status, body }, expectedStatus, code) {
   let value;
   try { value = JSON.parse(STRICT_UTF8.decode(body)); } catch { return false; }
-  return status === 503 && isRecord(value) && value.error === 'operation_uncertain'
+  return status === expectedStatus && isRecord(value) && value.error === code
     && (sameNames(value, ['error']) || (sameNames(value, ['error', 'message']) && typeof value.message === 'string'));
 }
 
@@ -246,7 +246,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
 
   // The mark only delays another send. No unsigned answer finishes the attempt.
   function markUndecided({ answer, attempt }) {
-    if (!undecidedForm(answer)) return;
+    if (!unsignedForm(answer, 503, 'operation_uncertain')) return;
     try { attempt.undecided?.(); } catch { /* the answer still needs its proof */ }
   }
 
@@ -292,8 +292,12 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     const { answer } = sent, peerHeader = answer.headers[DACS_SELLER_HTTP_HEADER];
     if (late && typeof peerHeader !== 'string' && typeof answer.headers[SESSION_ANSWER_HEADER] === 'string') return lateAnswer(path, sent, body, body.body.route);
     if (typeof peerHeader !== 'string') {
-      if (!replayOnly) markUndecided(sent);
-      throw commandRefused({ unsignedStatus: answer.status, ...(undecidedForm(answer) ? { undecided: true } : {}),
+      if (sent.route === DACS_SELLER_HTTP_PATHS.proposals && body.scope.agreementHash !== null
+        && peerHeader === undefined && answer.headers[DERIVED_REQUEST_HEADER] === undefined && answer.headers[SESSION_ANSWER_HEADER] === undefined
+        && unsignedForm(answer, 403, 'session_scope_refused')) {
+        try { sent.attempt.undecided?.(true); } catch { /* An unsigned reply cannot decide the proposal. */ }
+      } else if (!replayOnly) markUndecided(sent);
+      throw commandRefused({ unsignedStatus: answer.status, ...(unsignedForm(answer, 503, 'operation_uncertain') ? { undecided: true } : {}),
         ...(explicitResumeScope && expiredPeerRequest(answer) ? { peerExpired: true } : {}),
         ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
     }

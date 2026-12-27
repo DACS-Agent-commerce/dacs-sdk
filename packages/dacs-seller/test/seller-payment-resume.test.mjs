@@ -455,7 +455,7 @@ test('a busy sending commit leaves the signed CREATE prepared when the reader re
   assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
 });
 
-test('authorization checked after the sending commit can leave a CREATE readback only', async (t) => {
+test('a final authorization refusal keeps the CREATE for explicit resume', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open();
   t.after(() => journal.close());
   w.grant.send = 'open';
@@ -470,9 +470,53 @@ test('authorization checked after the sending commit can leave a CREATE readback
   };
   await assert.rejects(delegated(journal, input, { authorize }), { code: 'wallet_not_authorized' });
   assert.deepEqual(checks, ['prepared', 'sending']);
+  const marker = w.marker(input.logicalAddress), scope = await scopeOf(journal, input);
+  assert.deepEqual(scope, { operationId: journal.journalId, lane: input.logicalAddress, hash: marker.hash });
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'explicit_resume_required' });
+  assert.deepEqual([w.calls.broadcast, marker.disposition], [0, 'withheld']);
+  assert.deepEqual(await delegated(journal, input, { resume: true, scope }), { status: 'rebroadcast', txHash: marker.hash });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
   assert.equal(await scopeOf(journal, input), null);
-  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
-  assert.deepEqual([w.calls.broadcast, w.marker(input.logicalAddress).disposition], [0, 'sending']);
+});
+
+test('an interrupted authorization keeps the signed CREATE prepared for the next eligible report', async (t) => {
+  const wait = (code, cause) => Object.assign(new Error(code, { cause }), { code });
+  for (const error of [wait('SQLITE_BUSY'), wait('journal-busy'), wait('tp1_authority_timeout'), wait('operator_closing'),
+    wait('stop_check_failed', wait('SQLITE_LOCKED')), wait('stop_check_timeout'),
+    Object.assign(wait('seller_stopped'), { reason: 'host-closed' })]) {
+    for (const stage of ['prepared', 'sending']) {
+      const w = approvingWallet(t), input = w.input(), journal = w.open();
+      t.after(() => journal.close());
+      let approved = false;
+      Object.assign(w.grant, { send: 'open', atSendApproval: () => { approved = true; } });
+      const authorize = () => {
+        if (approved && w.marker(input.logicalAddress).disposition === stage) throw error;
+        return true;
+      };
+      await assert.rejects(delegated(journal, input, { authorize }), (refusal) =>
+        refusal.code === 'wallet_not_authorized' && refusal.cause === error);
+      assert.equal(journal.withheldMarkerOf(input), 'prepared');
+      assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+      const scope = await scopeOf(journal, input);
+      assert.deepEqual(await delegated(journal, input, { scope, resume: true }), { status: 'rebroadcast', txHash: scope.hash });
+      assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+      assert.equal(await scopeOf(journal, input), null);
+    }
+  }
+});
+
+test('authorization requires a synchronous true answer before sending', async (t) => {
+  const busy = Object.assign(new Error('waiting'), { code: 'SQLITE_BUSY' });
+  for (const answer of [() => false, () => busy, () => Promise.resolve(true), () => { throw true; },
+    () => { throw Object.assign(new Error('stopped'), { code: 'seller_stopped' }); }]) {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    let approved = false;
+    Object.assign(w.grant, { send: 'open', atSendApproval: () => { approved = true; } });
+    await assert.rejects(delegated(journal, input, { authorize: () => approved ? answer() : true }), { code: 'wallet_not_authorized' });
+    assert.equal(journal.withheldMarkerOf(input), 'withheld');
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  }
 });
 
 // Grant the send during the other signature. Observe the commit from a second connection inside broadcast.

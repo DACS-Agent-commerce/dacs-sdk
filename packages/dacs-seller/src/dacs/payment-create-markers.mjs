@@ -1,11 +1,12 @@
 // The Deliverable journal's admission check and the marker it keeps beside a delegated payment's CREATE in `journal_meta`, keyed by
 // the CREATE's logical address, `{ jobId, hash, disposition }`: `prepared` (kept, no broadcast), `withheld` (the send stopped before
 // it), `sending` (the broadcast was about to be invoked, so its fate is read back only) or `applied`; it lives as long as that row.
+import { isHostClosed } from '../host-effect-gate.mjs';
 import { paymentScopeRefused, readDelegatedPaymentCreate, readPaymentCreateAdmission } from './seller-payment-resume.mjs';
 const PAYMENT_CREATE_KEY = 'payment-create:';
 const MAX_PAYMENT_CREATE_MARKER_BYTES = 4096;
 const RESUMABLE = new Set(['prepared', 'withheld']); // A CREATE in these dispositions provably never reached a broadcast.
-// Lock wait, busy commit, unreadable domain, or failed/timed-out read before `sending`: leave `prepared`.
+// Lock wait, busy commit, unreadable domain, or failed/timed-out read before broadcast: leave `prepared`.
 // `operator_closing` leaves `prepared` only when its cause chain ends at an absent cause, an abort, or one of those waits.
 // `approval_required` leaves `prepared` only when its cause chain ends at one of those waits or a closing stop; any other cause writes `withheld`.
 const WAIT_INTERRUPTED = new Set([
@@ -14,6 +15,7 @@ const WAIT_INTERRUPTED = new Set([
   'wallet_signature_domain_unreadable',
   'journal-busy',
   'tp1_authority_timeout',
+  'stop_check_timeout',
   'upstream_unavailable',
 ]);
 const isSqliteBusyOrLocked = (code) => typeof code === 'string' && (code === 'SQLITE_BUSY' || code.startsWith('SQLITE_BUSY_') || code === 'SQLITE_LOCKED' || code.startsWith('SQLITE_LOCKED_'));
@@ -26,14 +28,14 @@ const isWaitInterrupted = (error) => {
   let inClosing = false;
   for (let current = error; current && typeof current === 'object' && !seen.has(current); current = current.cause) {
     seen.add(current);
-    if (isReadOrLockFailure(current)) return true;
+    if (isReadOrLockFailure(current) || (current.code === 'seller_stopped' && isHostClosed(current))) return true;
     if (current.code === 'operator_closing') {
       inClosing = true;
       if (current.cause === undefined || current.cause === null) return true;
       continue;
     }
     if (inClosing && isAbortError(current)) return true;
-    if (current.code === 'approval_required') {
+    if (current.code === 'approval_required' || current.code === 'wallet_not_authorized' || current.code === 'stop_check_failed') {
       if (current.cause === undefined || current.cause === null) return false;
       continue;
     }
@@ -80,11 +82,13 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
     }
     return null;
   }
-  // Only a never-sent marker may enter sending or withheld. Compare the exact bytes even after approval.
-  const moveMarker = (logicalAddress, from, disposition) => {
-    if (disposition !== 'applied' && !RESUMABLE.has(from.disposition)) throw unresolvedSend(from.hash);
+  const compareMarker = (logicalAddress, from, disposition) => {
     const changed = db.prepare('UPDATE journal_meta SET value = ? WHERE key = ? AND value = ?').run(markerText(from.jobId, from.hash, disposition), PAYMENT_CREATE_KEY + logicalAddress, markerText(from.jobId, from.hash, from.disposition));
     if (changed.changes !== 1) throw Object.assign(new Error('the payment CREATE marker changed while it was sent'), { code: 'wallet_journal_conflict' });
+  };
+  const moveMarker = (logicalAddress, from, disposition) => {
+    if (disposition !== 'applied' && !RESUMABLE.has(from.disposition)) throw unresolvedSend(from.hash);
+    compareMarker(logicalAddress, from, disposition);
   };
   const scopeFor = (logicalAddress, hash) => Object.freeze({ operationId: journalId, lane: logicalAddress, hash });
   // Keeps the `prepared` marker of the CREATE `txHash` just kept for `input`, in the caller's transaction, and returns it.
@@ -101,12 +105,17 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
       : `the wait to broadcast the kept signed CREATE ${txHash} expired after ${readTimeoutMs} ms. This call did not start a broadcast`),
     { code: 'wallet_broadcast_timeout' });
     // A refusal waits at most one read budget for its own transaction, including time in the writer queue.
-    async function withhold(logicalAddress, marker, reason) {
+    async function recordStop(logicalAddress, marker, reason, committed) {
       const deadline = performance.now() + readTimeoutMs;
       try {
         await withDeadline((signal) => {
           const check = () => { if (signal.aborted || performance.now() >= deadline) throw reason; };
-          return locked(() => { check(); moveMarker(logicalAddress, marker, 'withheld'); }, check);
+          return locked(() => {
+            check();
+            if (!committed) return moveMarker(logicalAddress, marker, 'withheld');
+            assertLiveRow({ logicalAddress, txHash: marker.hash });
+            compareMarker(logicalAddress, { ...marker, disposition: 'sending' }, isWaitInterrupted(reason) ? 'prepared' : 'withheld');
+          }, check);
         }, () => reason);
       } catch { /* The stored marker still decides whether a resume is possible. */ }
     }
@@ -124,7 +133,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
         const timedOut = () => broadcastTimedOut(retained.txHash, broadcastStarted);
         return withDeadline(async (signal) => {
           const checkWait = () => {
-            if (approvalWait.aborted) throw sending ? unresolvedSend(retained.txHash) : keptUnsent(retained.txHash, approvalWait.reason);
+            if (approvalWait.aborted) throw keptUnsent(retained.txHash, approvalWait.reason);
             if (signal.aborted || performance.now() >= deadline) throw timedOut();
           };
           const check = () => {
@@ -138,7 +147,11 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
             await locked(() => { check(); moveMarker(input.logicalAddress, marker, 'sending'); }, checkWait);
             sending = true;
           }
-          check();
+          // Only the call that committed sending can attest that its final check stopped it before broadcast.
+          try { check(); } catch (error) {
+            if (sending) await recordStop(input.logicalAddress, marker, error, true);
+            throw error;
+          }
           broadcastStarted = true;
           return broadcast(retained, { signal, ...extra });
         }, timedOut);
@@ -152,7 +165,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
         try { ({ approval } = await approveSendAhead(retained, { signal: approvalWait, authorize })); }
         catch (error) { throw approvalWait.aborted ? keptUnsent(retained.txHash, error) : error; }
         try { return await sendNow({ approval, authorize, jobId: input.jobId }); } finally { await approval.release(); }
-      } catch (error) { if (marker && !sending && !isWaitInterrupted(error)) await withhold(input.logicalAddress, marker, error); throw error; }
+      } catch (error) { if (marker && !sending && !isWaitInterrupted(error)) await recordStop(input.logicalAddress, marker, error, false); throw error; }
     }
     return sendSigned;
   }

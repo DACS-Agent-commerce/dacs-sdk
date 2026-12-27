@@ -166,6 +166,48 @@ test('two undecided replies each wait five seconds across restarts before the pl
   for (const saved of Object.values(w.state().delegatedCommandHandoffs)) assert.deepEqual([saved.stage, saved.answer, saved.refusal], ['pending', undefined, undefined]);
 });
 
+for (const answer of [result, refusal]) {
+  test(`an unbound proposal waits for the first request's ${answer === result ? 'contribution' : 'final refusal'} across restart`, async (t) => {
+    const w = purchase(t, ['undecided', 'undecided', 'scope', answer]);
+    for (const ms of [0, 5_000, 10_000]) {
+      w.at(ms);
+      await assert.rejects(w.ask(), invalid);
+    }
+    w.restart();
+    w.at(14_999);
+    await assert.rejects(w.settle(), invalid);
+    w.counts(3, 2, 0);
+    w.at(15_000);
+    if (answer === result) await w.settle();
+    else await assert.rejects(w.settle(), { code: refusal.error, details: { status: 422 } });
+    assert.equal(w.requests[3], w.requests[0]);
+    assert.equal(JSON.parse(w.requests[2]).scope.agreementHash, hash);
+    w.restart();
+    if (answer === result) assert.deepEqual(await w.ask(), result);
+    else await assert.rejects(w.ask(), { code: refusal.error, details: { status: 422 } });
+    await w.settle();
+    w.counts(4, 2, 1);
+    assert.deepEqual(w.state().agreementBinding, answer === result ? { agreementHash: hash, generation: 1 } : undefined);
+    const entries = w.state().delegatedCommandHandoffs;
+    assert.deepEqual(entries[JSON.parse(w.requests[0]).requestId].answer.result.answer, answer);
+    assert.equal(entries[JSON.parse(w.requests[2]).requestId].stage, 'pending');
+  });
+}
+
+test('a proposal bound during the wait reuses the saved planned request', async (t) => {
+  const w = purchase(t, ['undecided', 'undecided', 'scope', 'scope', result]);
+  for (const ms of [0, 5_000, 10_000]) {
+    w.at(ms);
+    await assert.rejects(w.ask(), invalid);
+  }
+  w.at(15_000);
+  assert.deepEqual(await w.ask(), result);
+  assert.equal(w.requests[3], w.requests[0]);
+  assert.equal(w.requests[4], w.requests[2]);
+  assert.equal(w.state().agreementBinding.agreementHash, hash);
+  w.counts(5, 2, 1);
+});
+
 test('a lost resend allows immediate recovery and preserves the first completed wait', async (t) => {
   const w = purchase(t, ['undecided', 'lost', 'undecided', result]);
   await assert.rejects(w.ask(), invalid);
