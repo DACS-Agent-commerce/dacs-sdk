@@ -1,11 +1,11 @@
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { appendFileSync, existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
+import { composedApprovalCalls, installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
 
 installFactoryStandIns();
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
@@ -265,34 +265,40 @@ for (const [reason, limits] of [
     config: config => ({ ...config, sellerApproval: { mode: 'policy', maxWriteTotalOs: '3000000000', ...limits } }),
     onInnerSign({ inTransaction }) { if (inTransaction) keys++; },
   });
-  const running = await w.start(), jobId = running.buyer.newJobId(), other = running.buyer.newJobId();
-  const { state } = admissionState(w, jobId);
   const ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
-  let held;
-  // Fill the hourly budget after admission, while the first Vet write is being prepared.
-  w.node.reply = () => {
-    if (held || !existsSync(ledger)) return;
-    const hold = w.ledger().lines.find(line => line.jobId === jobId && line.event === 'hold');
-    if (!hold) return;
-    held = state().allocation;
-    appendFileSync(ledger, JSON.stringify({ ...hold, jobId: other, holdId: 'other hold', effect: '0'.repeat(64), writes: 2 }) + '\n');
-  };
+  let jobId, other, state, held;
+  // Another order fills the hour as the approval is given the first Vet write, before the policy reads the ledger for its decision.
+  composedApprovalCalls().replaceResult = approve => new Proxy(approve, { apply(target, self, args) {
+    const content = args[0]?.content;
+    if (!held && content?.jobId === jobId && content.artifactKind === 'CompositeVerificationRecord') {
+      held = state().allocation;
+      appendFileSync(ledger, JSON.stringify({ format: 'dacs-node2-seller-context-admission/v1', event: 'hold', holdId: 'other hold', jobId: other,
+        effect: '0'.repeat(64), writes: 2, totalOs: '3000000000', recordedAt: T0 }) + '\n', { mode: 0o600 });
+    }
+    return Reflect.apply(target, self, args);
+  } });
+  t.after(() => { delete composedApprovalCalls().replaceResult; });
+  const running = await w.start();
+  jobId = running.buyer.newJobId(); other = running.buyer.newJobId();
+  ({ state } = admissionState(w, jobId));
   await assert.rejects(running.buyer.admit(jobId), /context request was refused: 503/);
-  w.node.reply = null;
   assert.equal(held?.state, 'live');
   const check = () => {
     const { lines } = w.ledger();
     const refusals = lines.filter(line => line.policyReason);
+    const filled = lines.findIndex(line => line.holdId === 'other hold');
+    assert.ok(filled >= 0 && filled < lines.indexOf(refusals[0]), 'the hour is filled before the refusal');
     assert.deepEqual(refusals.map(line => [line.policyReason, line.decision, line.attemptId]), [[reason, 'rejected', undefined]]);
     const { content } = JSON.parse(refusals[0].requestBytes);
     assert.deepEqual([content.jobId, content.artifactKind], [jobId, 'CompositeVerificationRecord']);
     assert.deepEqual([keys, w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, w.manual.asked.length], [0, 0, 0, 0, 0]);
     const { row, allocation, closed } = state();
+    assert.deepEqual([allocation, closed], [{ state: 'released', rev: held.rev + 1 }, 1]);
     assert.equal(row.state, 'aborted');
     assert.equal(row.compensation.proof, 'no-effect');
     assert.equal(row.cleanup.releasePending, false);
-    assert.deepEqual([allocation, closed], [{ state: 'released', rev: held.rev + 1 }, 1]);
-    assert.equal(lines.filter(line => line.jobId === jobId && line.event === 'release').length, 1);
+    // The shipped host takes no context hold, so it has none to release.
+    assert.deepEqual(['hold', 'release'].map(event => lines.filter(line => line.jobId === jobId && line.event === event).length), [0, 0]);
   };
   check();
   await running.close();
