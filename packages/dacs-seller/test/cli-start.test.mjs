@@ -605,7 +605,7 @@ const WRITE_CUTS = [
   // Approved and authorized, and stopped before the ledger recorded that the wallet is asked: the key signed nothing, so the next
   // start ends the authorization as never signed, and then the job with no effect.
   { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0, recovered: ['released:never-signed'],
-    admission: ['aborted', 'none', ['proven-unsigned', 'proven-unsigned']] },
+    admission: ['aborted', null, ['proven-unsigned', 'proven-unsigned']] },
   // The first signature is persisted in the transport journal.
   { haltAt: 'signed', steps: [], broadcasts: 0, signatures: 1 },
   // The dispatch intent is persisted: from here the write may have been sent.
