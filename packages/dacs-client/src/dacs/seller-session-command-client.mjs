@@ -298,7 +298,7 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
         try { sent.attempt.undecided?.(true); } catch { /* An unsigned reply cannot decide the proposal. */ }
       } else if (!replayOnly) markUndecided(sent);
       throw commandRefused({ unsignedStatus: answer.status, ...(unsignedForm(answer, 503, 'operation_uncertain') ? { undecided: true } : {}),
-        ...(explicitResumeScope && expiredPeerRequest(answer) ? { peerExpired: true } : {}),
+        ...(!replayOnly && !late && sent.route === DACS_SELLER_HTTP_PATHS.payments && expiredPeerRequest(answer) ? { peerExpired: true } : {}),
         ...(replayOnly && withheldLookup(answer) ? { withheldLookup: true } : {}) });
     }
     const { envelope, request } = decodeDerived(answer.headers[DERIVED_REQUEST_HEADER]);
