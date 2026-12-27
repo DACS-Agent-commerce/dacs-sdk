@@ -71,7 +71,8 @@ function writableAnswer(result, freshPass) {
  * `{ admitDelegatedBasePath({ path, dispatch }), serve(res, rawBody, body, { explicitResumeScope, replayOnly }) }`: the first refuses
  * a Base path unless `dispatch` is the spent grant of that path, and the second answers one admitted command, whose frozen context is
  * `{ rawBody, body, wire, agent, dispatchSellerCommand, signCommandAnswer, explicitResumeScope }` (the request's decoded scope
- * pointer, or null). A lookup's context also has `replayOnly: true`, and this mount signs its answer again (`lookupAnswer`). `routes`
+ * pointer, or null). A lookup's context also has `replayOnly: true`. `lookupAnswer` reuses an unexpired stored proof,
+ * signing the answer again only when the proof is absent or expired. `routes`
  * (default `DELEGATED_COMMAND_ROUTES`) lists the Base paths a handler may serve and a command may dispatch to. Throws a TypeError for
  * a malformed `delegatedCommands`.
  */
@@ -170,11 +171,10 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
     try { return await auth.sign(openedRequest, status, text, evidence); } finally { scope?.end(); }
   };
 
-  // `result`, the stored answer of a payment lookup or a stored final refusal (with the key's `evidence` for it), with a signature the buyer can still verify. The archived signed request, and the
-  // answer's archived signature if it has one, are authenticated first. The same answer is then signed again for that request, with a
-  // new life, although the request itself has run out: that is what a lookup is for. An answer the payment stored after its command
-  // was answered has no archived signature (`peerHeader` is null). Neither the request nor any CREATE is signed again. The parties are
-  // read for the command's own route, so the buyer of a closed job gets its saved refusal again.
+  // Authenticate the archived request on its own route and check any stored response proof.
+  // Reuse a current proof. For a missing or expired proof, sign the same answer for that request
+  // even after the request expires, passing the key's evidence for a stored final refusal.
+  // Neither the request nor any CREATE is signed again.
   const lookupAnswer = async (body, result, evidence) => {
     const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
     const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header, body.body.route);

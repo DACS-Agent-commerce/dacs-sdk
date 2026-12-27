@@ -708,10 +708,12 @@ checks the retained delivery under the job lock. A `prepared` or `withheld`
 CREATE gives an unsigned 503 `seller_stopped` with an
 `explicit_resume_required` message prefix. If the payment is still running
 after its lease elapses and the job lock is busy, the lookup returns
-unsigned 503 `operation_uncertain`. A lookup changes no command,
-accepts no payment and sends no transaction. A signed answer uses the
-archived request, so the buyer can verify it
-although that request has expired. A command the seller has no record of is
+unsigned 503 `operation_uncertain`. A lookup accepts no payment, signs
+and sends no transaction and writes nothing. An answer with an unexpired
+stored signature proof is returned unchanged. If it has no stored proof
+or that proof has expired, the answer is signed again for the archived
+request, so the buyer can verify it although that request has expired.
+A command the seller has no record of is
 refused unsigned: 503 `operation_uncertain`, or 408 `seller_session_expired`
 after the session. A lookup on another route or beside a resume pointer is
 refused `session_scope_refused` (403), any other value of the header 400

@@ -20,6 +20,7 @@ const TAKEOVER = 'takeover';
 export const SELLER_STATE_LOCK_REFUSALS = Object.freeze({
   held: 'seller state directory is in use by another live operator process (seller-state.lock); nothing was read or written: stop that operator first, one operator per state directory',
   doubt: 'seller state directory is locked by an operator process that cannot be proven gone (seller-state.lock names another host or boot, is unreadable, or its holder lease cannot be checked); nothing was read or written: confirm that no operator uses this state directory on any host, then remove seller-state.lock by hand',
+  takeover: 'seller state directory\'s previous operator process has exited, but the takeover section (holders/takeover.sqlite) could not be entered: this error\'s cause says why (for example a damaged or unreadable file); fix that, then start again; seller-state.lock is not the problem and need not be removed',
 });
 
 const refuse = (reason, cause) => Object.assign(new Error(SELLER_STATE_LOCK_REFUSALS[reason], cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
@@ -148,7 +149,7 @@ function takeOver(directory, path, text) {
   try {
     try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) {
       const held = error?.code === 'SQLITE_BUSY' || error?.code === 'SQLITE_LOCKED';
-      throw refuse(held ? 'held' : 'doubt', error);
+      throw refuse(held ? 'held' : 'takeover', error);
     }
     const found = readLockOrRefuse(path);
     if (found === null) return false;
@@ -163,8 +164,10 @@ function takeOver(directory, path, text) {
 /**
  * Takes the lock on `directory`, or throws before anything else in it is read.
  * Rejects with code seller_state_locked and `reason` 'held' while another live
- * process (or this one) holds it, or 'doubt' when its holder can't be proven
- * gone. Returns `{ path, held(), release() }`; held() is true while the lock is
+ * process (or this one) holds it, 'doubt' when its holder can't be proven
+ * gone, or 'takeover' when its holder is proven gone but the takeover section
+ * can't be entered for a reason other than contention (the error's cause says
+ * which). Returns `{ path, held(), release() }`; held() is true while the lock is
  * not released and the lock file still holds this holder's record (a missing
  * file is false; any other read failure throws). release() is synchronous and idempotent,
  * removes the lock only while it is still this one, and throws if the lock
