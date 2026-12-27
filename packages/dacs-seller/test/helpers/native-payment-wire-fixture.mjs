@@ -125,7 +125,7 @@ let jobSequence = 0;
  *
  * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
  * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
- * hostAdvancedMs })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
+ * hostAdvancedMs, listing })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
  * the capabilities carry the port and its own artifact anchor and no payment-evidence pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  *
@@ -435,7 +435,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // factory opens a new port first, and the host requires exactly that port's anchor; the host owns the port once the factory returns it.
   const buildCapabilities = async (lease) => {
     if (walletSession === null) return capabilities();
-    const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs });
+    const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs, listing });
     let handedOff = false;
     lease.register(() => (handedOff ? undefined : port.close()));
     artifactAnchor = port.artifactAnchor;
