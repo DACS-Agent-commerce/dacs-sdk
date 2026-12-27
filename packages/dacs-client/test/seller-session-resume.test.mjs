@@ -11,8 +11,8 @@ import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-an
 
 // Seller source loads after the kit guard fixture; the buyer world installs its admission double before any client source.
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
-const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { withOwnKeyObject } = await import('../../dacs-seller/test/helpers/agent-signing.mjs');
 const { refuseResumedPayment } = await import('./helpers/approval-reader.mjs');
 const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
 const { startHttpsSeller } = await import('./helpers/seller-https-rig.mjs');
