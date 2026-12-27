@@ -177,6 +177,45 @@ for (const [name, second, headers] of [
   });
 }
 
+test('a saved payment progress time ahead of the clock counts as now and is saved once across a restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b), pauses = [], timer = globalThis.setTimeout;
+  const unsigned = () => ({ status: 503, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify({ error: 'operation_uncertain', message: 'TEST' })) });
+  const running = resignedAnswer(b, () => IN_PROGRESS);
+  b.changeNext(PAYMENTS, (first) => { b.changeNext(PAYMENTS, unsigned); return running(first); });
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!progressTimer()) return timer(callback, ms, ...args);
+    pauses.push(ms);
+    if (pauses.length === 1) {
+      b.advanceBoth(ms);
+      return setImmediate(callback);
+    }
+    if (pauses.length === 2) {
+      b.advanceBoth(1_000);
+      throw new Error('TEST stop after 1 s break');
+    }
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
+  await report(b, p);
+  const { paymentProgress } = protocolOf(b, p), signatures = b.signatures();
+  const checkedAt = b.now();
+  b.seedProtocol(p.id, { paymentProgress: { ...paymentProgress, received: checkedAt + 3_600_000 } });
+  const savedBefore = b.events(p.id).filter(({ type }) => type === 'protocol_payment_progress').length;
+  const { operation } = await p.call('protocolRecheck');
+  const { stage, attempts } = operation.state.protocol, held = attempts.at(-1);
+  assert.deepEqual([operation.status, stage, held.step, held.outcome], ['settled_verified', 'payment-observed', 'native-evidence', 'held']);
+  assert.match(held.reason, /TEST stop after 1 s break/);
+  assert.deepEqual([pauses, b.commandSends(PAYMENTS).length], [[1_000, 5_000], 2]);
+  assert.equal(protocolOf(b, p).paymentProgress.received, checkedAt);
+  assert.equal(b.events(p.id).filter(({ type }) => type === 'protocol_payment_progress').length, savedBefore + 1);
+  b.restart();
+  await p.call('protocolRecheck');
+  assert.deepEqual(pauses, [1_000, 5_000, 4_000]);
+  assert.equal(b.events(p.id).filter(({ type }) => type === 'protocol_payment_progress').length, savedBefore + 1);
+  assertReceiptHeld(b, p);
+  assert.equal(b.signatures(), signatures);
+});
+
 test('a delivery lookup overtaken by a saved payment pause returns a stale check and a later lookup verifies delivery', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
   b.changeNext(PAYMENTS, resignedAnswer(b, () => IN_PROGRESS));
@@ -241,6 +280,235 @@ test('a buyer restarted while its payment is still running gets the receipt', as
   assertLookups(b, entriesOn(b, p));
 });
 
+test('a restarted buyer looks up a paid receipt with the saved command until it receives a verified answer', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await report(b, p);
+  const [[id, entry]] = entriesOn(b, p), signatures = b.signatures(), delegated = b.host.counts.delegatedSignatures;
+  const effects = effectsOf(b, p), runs = b.host.counts.baseCalls.submitDelegatedPayment;
+  assert.equal(entry.stage, 'pending');
+  assert.equal(runs, 1);
+  b.restart();
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('protocolRecheck');
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  assertLookups(b, entriesOn(b, p));
+  assert.deepEqual(effectsOf(b, p), effects);
+  b.restart();
+  await p.call('protocolRecheck');
+  assertLookups(b, entriesOn(b, p));
+  assert.equal(entriesOn(b, p)[0][1].stage, 'answered');
+  assert.deepEqual([b.signatures(), b.host.counts.delegatedSignatures, b.host.counts.baseCalls.submitDelegatedPayment], [signatures, delegated, runs]);
+  assertReceiptHeld(b, p);
+});
+
+test('one payment signature and one report body cover a lost answer, a clock step back and a restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true, ownClocks: true }), p = await approvedPaidPurchase(b);
+  const sign = t.mock.method(b.native.buyerKey, 'signWallet'), txHash = b.buyerPays(p);
+  b.advanceBoth(10_000);
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('reportWalletResult', { txHash });
+  const [[id, entry]] = entriesOn(b, p), delegated = b.host.counts.delegatedSignatures;
+  assert.equal(entry.stage, 'pending');
+  assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, 1);
+  const corrected = b.now() - 1_000;
+  b.native.setClock(corrected);
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"operation_uncertain"}') }));
+  await p.call('protocolRecheck');
+  assert.equal(protocolOf(b, p).sellerRequests[`session:${id}`].sentAt, corrected);
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  b.restart();
+  b.advanceBoth(5_000);
+  await p.call('protocolRecheck');
+  assert.deepEqual(sign.mock.calls.map(({ arguments: args }) => args), [[txHash]]);
+  assert.deepEqual([b.host.counts.delegatedSignatures, b.host.counts.baseCalls.submitDelegatedPayment], [delegated, 1]);
+  assert.equal(sentOn(b, PAYMENTS).length, 3);
+  assertLookups(b, entriesOn(b, p));
+  assertReceiptHeld(b, p);
+});
+
+// Stop at the send record, after the new command and its first reservation are durable.
+async function restartBeforeLinkedReport(b, p, held) {
+  const [[id, first]] = entriesOn(b, p), [original] = sentOn(b, PAYMENTS);
+  assert.equal(first.stage, 'pending');
+  assert.equal(protocolOf(b, p).sellerRequests[`session:${id}`].undecided, undefined);
+  b.failWrites(({ event, state }) => event === 'seller_request_recorded'
+    && Object.values(state.protocol.delegatedCommandHandoffs).some((entry) => entry.reaskOf === id));
+  await p.call('protocolRecheck');
+  b.failWrites(null);
+  const [, { answer: lookup }, { host }] = b.relayed(PAYMENTS);
+  assert.deepEqual([lookup.status, JSON.parse(lookup.body).error], [503, 'operation_uncertain']);
+  assert.deepEqual([host.status, JSON.parse(host.body).error, host.headers['x-dacs-seller-peer']], [408, 'peer_expired', undefined]);
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
+  const saved = entriesOn(b, p);
+  assert.equal(saved.length, 2);
+  assertReasks(saved);
+  const [linked, pending] = saved[1];
+  assert.equal(pending.stage, 'pending');
+  assert.equal(protocolOf(b, p).sellerRequests[`session:${linked}`].attempts, 1);
+  b.restart();
+  if (held) b.changeNext(PAYMENTS, (answer) => { held.release(); return answer; });
+  await p.call('protocolRecheck');
+  assert.deepEqual(entriesOn(b, p).map(([key]) => key), [id, linked]);
+  assert.equal(sentOn(b, PAYMENTS)[3], Buffer.from(pending.bodyB64, 'base64url').toString('utf8'));
+  assert.equal(paymentHeaders(b)[3]['x-dacs-replay-only'], undefined);
+  assert.ok(paymentHeaders(b).slice(4).every((headers) => headers['x-dacs-replay-only'] === '1'));
+  assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
+  assertReceiptHeld(b, p);
+}
+
+for (const released of [false, true]) {
+  test(`an expired payment resend links one saved report across restart after ${released ? 'an undecided answer on a released purchase' : 'a lost answer'}`, async (t) => {
+    const observed = [];
+    const capabilities = (built) => ({ ...built, afterPaymentObservation: ({ txHash }) => observed.push(txHash) });
+    const b = await delegatedBuyerWorld(t, { paid: true, paidHost: { capabilities } }), p = await approvedPaidPurchase(b);
+    const sign = t.mock.method(b.native.buyerKey, 'signWallet'), txHash = b.buyerPays(p);
+    if (released) {
+      const { sessionBegin, sellerRequests } = protocolOf(b, p);
+      delete sessionBegin.approvalSnapshot.valuesDigest;
+      delete sessionBegin.approvalSnapshot.holder;
+      for (const record of Object.values(sellerRequests)) delete record.sentAt;
+      b.seedProtocol(p.id, { sessionBegin, sellerRequests });
+    } else b.gate(PAYMENTS, 'lose-answer');
+    b.host.interceptNextBaseCall('submitDelegatedPayment', async () => { throw new Error('TEST stop before payment observation'); });
+    await p.call('reportWalletResult', { txHash });
+    const { host } = b.relayed(PAYMENTS)[0];
+    assert.deepEqual([host.status, JSON.parse(host.body).error, host.headers['x-dacs-seller-peer']], [503, 'operation_uncertain', undefined]);
+    assert.equal(b.host.agent().retainsPaymentWork(p.jobId), false);
+    assert.deepEqual(effectsOf(b, p), ONLY_PAID);
+    b.advanceBoth(301_000);
+    await restartBeforeLinkedReport(b, p);
+    const [[first], [linked]] = entriesOn(b, p);
+    assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), [first, first, first, linked]);
+    assert.deepEqual(sign.mock.calls.map(({ arguments: args }) => args), [[txHash]]);
+    assert.deepEqual(observed, [txHash]);
+  });
+}
+
+test('a linked report waits for the running payment after the saved request expires', async (t) => {
+  const { b, p, held } = await heldPayment(t);
+  const sign = t.mock.method(b.native.buyerKey, 'signWallet'), txHash = b.buyerPays(p);
+  b.gate(PAYMENTS, 'lose-answer');
+  const first = p.call('reportWalletResult', { txHash });
+  await held.reached;
+  b.advanceBoth(PAST_REQUEST_MS);
+  await first;
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"operation_uncertain"}') }));
+  await restartBeforeLinkedReport(b, p, held);
+  assert.deepEqual(sign.mock.calls.map(({ arguments: args }) => args), [[txHash]]);
+  assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, 1);
+});
+
+test('a payment keeps its ID on a lookup expiry and on another 408 at resend', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-request');
+  await report(b, p);
+  const [[id, entry]] = entriesOn(b, p);
+  const unsigned = (error) => ({ status: 408, headers: {}, body: Buffer.from(JSON.stringify({ error, message: error })) });
+  b.advanceBoth(PAST_REQUEST_MS);
+  b.changeNext(PAYMENTS, () => unsigned('peer_expired'));
+  await p.call('protocolRecheck');
+  assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), [id, id]);
+  b.changeNext(PAYMENTS, (lookup) => { b.changeNext(PAYMENTS, () => unsigned('peer_delegation_expired')); return lookup; });
+  await p.call('protocolRecheck');
+  assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), [id, id, id, id]);
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+});
+
+test('a paid handoff keeps looking up its request across restart when its send record is unavailable', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await report(b, p);
+  const [[id, entry]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), signatures = b.signatures();
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const key = sessionRequestKey(id);
+  assert.ok(sellerRequests[key]);
+  delete sellerRequests[key];
+  b.seedProtocol(p.id, { sellerRequests });
+  b.advanceBoth(PAST_REQUEST_MS);
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"operation_uncertain"}') }));
+  await p.call('protocolRecheck');
+  assert.equal(protocolOf(b, p).sellerRequests[key], undefined);
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  assertLookups(b, entriesOn(b, p));
+  b.restart();
+  b.advanceBoth(5_000);
+  await p.call('protocolRecheck');
+  assertLookups(b, entriesOn(b, p));
+  assert.equal(b.signatures(), signatures);
+  assertReceiptHeld(b, p);
+});
+
+test('a released purchase with an untimed payment report uses the saved command after lookup', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-request');
+  await report(b, p);
+  const { sessionBegin, sellerRequests } = protocolOf(b, p), [original] = sentOn(b, PAYMENTS);
+  const [[id, entry]] = entriesOn(b, p), signatures = b.signatures();
+  assert.equal(entry.stage, 'pending');
+  delete sessionBegin.approvalSnapshot.valuesDigest;
+  delete sessionBegin.approvalSnapshot.holder;
+  for (const record of Object.values(sellerRequests)) delete record.sentAt;
+  b.seedProtocol(p.id, { sessionBegin, sellerRequests });
+  b.restart();
+  await p.call('protocolRecheck');
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
+  assert.deepEqual(entriesOn(b, p).map(([key]) => key), [id]);
+  assert.equal(b.signatures(), signatures);
+  assertReceiptHeld(b, p);
+});
+
+test('a short payment check saves the pending send and pause together and a forward step spends the gap', async () => {
+  const { pollPayment } = await import('../src/dacs/payment-progress.mjs');
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, payload = { txHash: 'ab'.repeat(32) };
+  const bodyB64 = Buffer.from(JSON.stringify({ body: { payload } })).toString('base64url');
+  const entry = { ...scope, bodyB64, route: PAYMENTS, stage: 'pending' };
+  let saved = { sessionBegin: { scope }, delegatedCommandHandoffs: { report: entry },
+    sellerRequests: { 'session:report': { sentAt: 900_000, attempts: 2, clearAttempts: 0 } },
+    paymentProgress: { requestId: 'report', received: 901_000, pause: 5_000, lookup: true } };
+  let asks = 0, writes = 0;
+  const check = (time) => pollPayment({ protocol: () => saved, route: PAYMENTS, payload, now: () => time, budget: 1_000, minimum: 1_000,
+    remember: (paymentProgress, sellerRequests = saved.sellerRequests) => {
+      writes++;
+      saved = structuredClone({ ...saved, paymentProgress, sellerRequests });
+    },
+    ask: () => { asks++; return { status: 'done' }; } });
+  await assert.rejects(check(10_000), { code: 'seller_command_answer_invalid' });
+  assert.deepEqual([saved.sellerRequests['session:report'].sentAt, saved.paymentProgress.received], [10_000, 10_000]);
+  await assert.rejects(check(14_999), { code: 'seller_command_answer_invalid' });
+  assert.deepEqual([asks, writes], [0, 1]);
+  assert.equal((await check(60_000)).status, 'done');
+  assert.deepEqual([asks, writes], [1, 1]);
+});
+
+test('a pending payment keeps one gap from the corrected clock across restart', async (t) => {
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-request');
+  await report(b, p);
+  const [[id]] = entriesOn(b, p), key = sessionRequestKey(id), { sellerRequests } = protocolOf(b, p);
+  const [original] = sentOn(b, PAYMENTS), time = b.now(), signatures = b.signatures();
+  sellerRequests[key].sentAt = time + 3_600_000;
+  b.seedProtocol(p.id, { sellerRequests });
+  await p.call('protocolRecheck');
+  const saved = protocolOf(b, p);
+  assert.equal(saved.sellerRequests[key].sentAt, time);
+  assert.deepEqual(saved.paymentProgress, { requestId: id, received: time, pause: 5_000, lookup: true });
+  assertLookups(b, entriesOn(b, p));
+  assert.deepEqual(effectsOf(b, p), ONLY_PAID);
+  b.restart();
+  b.advanceBoth(5_000);
+  await p.call('protocolRecheck');
+  assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original, original]);
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', '1', undefined]);
+  assert.equal(b.signatures(), signatures);
+  assertReceiptHeld(b, p);
+});
+
 test('a buyer restarted after its payment request or the answer was lost gets the receipt', async (t) => {
   for (const gate of ['lose-answer', 'lose-request']) {
       await t.test(gate, async (t) => {
@@ -256,6 +524,9 @@ test('a buyer restarted after its payment request or the answer was lost gets th
         assertReceiptHeld(b, p);
         assertReasks(entriesOn(b, p));
         assert.equal(entriesOn(b, p)[0][0], lostId);
+        assert.deepEqual(idsOf(b.commandSends(PAYMENTS)), gate === 'lose-answer' ? [lostId, lostId] : [lostId, lostId, lostId]);
+        assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']),
+          gate === 'lose-answer' ? [undefined, '1'] : [undefined, '1', undefined]);
       });
   }
 });
@@ -288,8 +559,9 @@ test('after its session ended a restarted buyer reads its receipt back from a re
 
 test('after its session ended a buyer whose latest request was lost looks the one before it up, and no command for another transaction', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
-  b.gate(PAYMENTS, 'lose-answer');
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {}, body: Buffer.from('{"error":"operation_uncertain"}') }));
   await report(b, p);
+  b.advanceBoth(5_000);
   b.gate(PAYMENTS, 'lose-request');
   await p.call('protocolRecheck');
   const [[firstId, first], [secondId, second], ...none] = entriesOn(b, p);
