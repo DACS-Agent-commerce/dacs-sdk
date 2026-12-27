@@ -73,6 +73,32 @@ test('an unsaved Agreement over the limit is refused before it is normalized whe
   assert.equal(normalize.mock.calls.some((call) => String(call.this).includes('\u0315'.repeat(30))), false);
 });
 
+test('the receipt reader matches a signed CREATE to a retained Agreement handoff before adoption', async t => {
+  const { createAuthenticatedReceiptReader } = await import('../src/dacs/sr2-receipts.mjs');
+  const w = agreementCreateWorld(t), writer = w.buyer.claim, journal = createInMemoryDemosSr2Journal();
+  const options = { rpcUrl: ENDPOINT, sourceCapability: w.source, journal, fetchImpl: w.node.fetch, now: () => Date.now() };
+  const adapter = createDemosSr2Adapter(options), artifact = agreementWith(marks(31));
+  const { planId } = await adapter.planWrite({ logicalAddress, artifact, writer, artifactKind: 'Agreement' });
+  const { unsignedTransaction } = await adapter.takeStorageAnchorHandoff({ planId, walletAddress: w.buyer.address, network: 'testnet' });
+  const signedProjection = w.signCreate(unsignedTransaction.content);
+  w.node.take(signedProjection);
+  const rows = await journal.records();
+  assert.equal(rows[0].stage, 'handoff-issued');
+  const read = (records, extra = {}) => createAuthenticatedReceiptReader({ ...options, journal: { records: () => structuredClone(records) } })
+    .read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: 'Agreement', signedProjection, ...extra });
+  for (const records of [[], [{ ...rows[0], artifact: agreementWith(marks(32)) }], [{ ...rows[0], artifact: undefined }]]) {
+    await assert.rejects(read(records));
+  }
+  await assert.rejects(read(rows, { savedAgreement: agreementWith(marks(32)) }));
+  await assert.rejects(read(rows, { signedProjection: { ...signedProjection, hash: '0'.repeat(64) } }));
+  const seen = await read(rows);
+  assert.equal(seen.status, 'present');
+  assert.deepEqual(seen.artifact, canonicalCopy(artifact));
+  assert.equal(seen.receipt.transactionRef.value, signedProjection.hash);
+  assert.deepEqual(await journal.records(), rows);
+  assert.equal(w.node.broadcasts, 1);
+});
+
 test('a sent Agreement CREATE is finished from the retained wallet plan after a restart whatever its text', async (t) => {
   const { w, adapter, plan, wanted, hash, artifact, writer } = await sentCreate(t, 31);
   w.reopen();

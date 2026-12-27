@@ -1,3 +1,4 @@
+import { isSavedText } from '../util/saved-text.mjs';
 import { checkStorageText } from './storage-text.mjs';
 import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
@@ -392,7 +393,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
-    const authenticatedRecord = async (native, saved) => {
+    const authenticatedRecord = async (native, saved, agreement = savedAgreement) => {
       // An explicit projection never falls back to mutable public provenance. A
       // wallet-adopted record uses its exact retained authorization message.
       // Fixture/default reads keep their historical rich-projection path.
@@ -401,7 +402,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         : embedded ? saved.authorizationMessage
         : native.createdByTx;
       const pinned = projection !== undefined || embedded;
-      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, savedAgreement);
+      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, agreement);
       // The metadata now equals the authenticated CREATE's: another kind or
       // delivery scope there is the writer's contradiction, when the caller
       // pinned that CREATE (a node-chosen one is refused unmarked).
@@ -417,7 +418,16 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (!signedCreateMatchesPlan(signed.content, plan)) reject('invalid', 'the signed CREATE differs from the retained Agreement');
       await chainIdentity();
       const native = await nativeRead(signed.content.to);
-      return authenticatedRecord(native, plan.stage === 'handoff-issued' && !plan.authorizedTransaction ? null : plan);
+      if (plan.stage === 'handoff-issued' && !plan.authorizedTransaction) {
+        // The handoff retains the Agreement text. Only the projected CREATE can prove authorization here.
+        const op = signed.content.data[1];
+        if (!object(plan.artifact) || !isSavedText(op.data, plan.artifact) || plan.envelopeHash !== exactHash(plan.artifact)
+          || plan.hash !== op.metadata?.contentHash || (savedAgreement !== undefined && !isSavedText(plan.artifact, savedAgreement))) {
+          reject('invalid', 'the Agreement differs from the retained handoff');
+        }
+        return authenticatedRecord(native, null, plan.artifact);
+      }
+      return authenticatedRecord(native, plan);
     }
     const authenticateListed = async (native) => authenticatedRecord(native, await retained(logicalAddress, expectedWriter));
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
