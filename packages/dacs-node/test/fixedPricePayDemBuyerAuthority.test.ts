@@ -5,6 +5,9 @@ import {
 } from "@kynesyslabs/dacs/canonical";
 import { demosAgentClaimRef } from "@kynesyslabs/dacs/identity";
 
+import { createDacsPayDemBuyerPaymentTrackV1 } from "../src/payDemPayment.js";
+import { markDacsSdkPreparedPayDemRailV1 } from "../src/payDemRailCapabilities.js";
+import { createAccountingTestWalletSpendAuthorityV1 } from "./helpers/walletSpend.js";
 import { createDacsGuardedPayDemPurchasePlanV1 } from "../src/guardedCommands.js";
 import { createDacsFixedPricePayDemBuyerPaymentV1 } from "../src/fixedPricePayDemBuyerPayment.js";
 import { DacsLiveEffectInputControlError } from "../src/liveEffects.js";
@@ -20,6 +23,10 @@ const loaded = vi.hoisted(() => ({
   readJson: vi.fn<(url: string) => unknown>(),
 }));
 
+vi.mock("../src/orderInput.js", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("../src/orderInput.js")>()),
+  loadDacsLiveOrderInputForTrackV1: () => ({}),
+}));
 vi.mock("../src/publicJson.js", () => ({ readDacsPublicJsonV1: loaded.readJson }));
 vi.mock("@kynesyslabs/dacs/crypto", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@kynesyslabs/dacs/crypto")>()),
@@ -155,6 +162,110 @@ function resolveAt(
     retained: { role: "buyer", jobId: JOB_ID, localBindingHash: "8".repeat(64), application: {} },
   } as never));
 }
+
+/** A new payment worker on each pass, sharing the wallet and the buyer's store. */
+function paymentWorker() {
+  const database = createMemoryEffectDatabase({ authority: BUYER, now: () => Date.now() });
+  const wallet = createAccountingTestWalletSpendAuthorityV1({ wallet: DEMOS_PAYER, asset: "DEM", chainId: "demos" });
+  const reserve = vi.fn(wallet.reserve);
+  const reconcile = vi.fn(wallet.reconcile);
+  const settle = vi.fn();
+  const localBindingHash = "8".repeat(64);
+  const attempt = (adapter: ReturnType<typeof publication>) => createDacsPayDemBuyerPaymentTrackV1({
+    database, workerId: "buyer", walletSpendAuthority: { ...wallet, reserve, reconcile },
+    rail: markDacsSdkPreparedPayDemRailV1({ address: DEMOS_PAYER, settle } as never),
+    resolveAuthority: () => resolveAt(Date.now(), {}, adapter),
+    reconcile: vi.fn(), publishNotice: vi.fn(),
+  })({
+    order: {
+      role: "buyer", jobId: JOB_ID, bindingHash: "9".repeat(64), localBindingHash,
+      protocol: { rail: { ...RAIL, railDefinitionHash: "5".repeat(64) } },
+    },
+    fence: {
+      role: "buyer", jobId: JOB_ID, track: "payment", idempotencyKey: REQUEST_HASH,
+      localBindingHash, assertCurrent: async () => undefined,
+    },
+  } as never);
+  async function stopAfterHold() {
+    vi.spyOn(database, "putEffectIntent").mockImplementationOnce(() => { throw new Error("stop"); });
+    await expect(attempt(publication())).rejects.toThrow("stop");
+    expect(database.loadEffectInput("payment", REQUEST_HASH)).toBeUndefined();
+    const claim = await reserve.mock.results[0]!.value;
+    if (claim.status !== "reserved") throw new Error("expected a hold");
+    return claim.permit;
+  }
+  return { attempt, stopAfterHold, wallet, reserve, reconcile, settle, database };
+}
+
+describe("the wallet before the first payment intent", () => {
+  it("reports the Listing refusal without reserving a new hold", async () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100 });
+    try {
+      const worker = paymentWorker();
+      await expect(worker.attempt(publication(true))).resolves.toMatchObject({
+        status: "operator-action", reasonCode: "pay-dem-listing-revoked",
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ retainedReservations: 0 });
+      expect(worker.reserve).not.toHaveBeenCalled();
+      expect(worker.settle).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["revoked", "terms-changed"])("waits for an unsigned hold to end for %s", async (reason) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100 });
+    try {
+      const worker = paymentWorker();
+      const permit = await worker.stopAfterHold();
+      const refused = () => {
+        const adapter = publication(reason === "revoked");
+        if (reason === "terms-changed") adapter.readAnchor.mockResolvedValueOnce({ ...listing(), listingVersion: 2 });
+        return worker.attempt(adapter);
+      };
+      await expect(refused()).resolves.toMatchObject({
+        status: "indeterminate", reasonCode: "wallet-spend-reconciliation-required",
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 1 });
+      vi.setSystemTime(DEADLINE);
+      worker.reconcile.mockRejectedValueOnce(new Error("wallet unavailable"));
+      await expect(refused()).resolves.toMatchObject({
+        status: "indeterminate", reasonCode: "wallet-spend-reconciliation-required",
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 1 });
+      await expect(refused()).resolves.toMatchObject({
+        status: "operator-action", reasonCode: `pay-dem-listing-${reason}`,
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 0 });
+      await expect(permit.beginEffect()).rejects.toThrow();
+      await expect(worker.wallet.reserve(worker.reserve.mock.calls[0]![0])).resolves.toMatchObject({ status: "released" });
+      expect(worker.reserve).toHaveBeenCalledTimes(1);
+      expect(worker.settle).not.toHaveBeenCalled();
+      expect(worker.database.loadEffectInput("payment", REQUEST_HASH)).toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["signing", "checkpoint", "sending"])("keeps the wallet's record of %s open", async (stage) => {
+    vi.useFakeTimers({ toFake: ["Date"], now: 100 });
+    try {
+      const worker = paymentWorker();
+      const permit = await worker.stopAfterHold();
+      await permit.recordDemPreparation!("signing");
+      if (stage !== "signing") await permit.recordDemPreparation!("checkpoint");
+      if (stage === "sending") await permit.beginEffect();
+      vi.setSystemTime(DEADLINE);
+      await expect(worker.attempt(publication(true))).resolves.toMatchObject({
+        status: "indeterminate", reasonCode: "wallet-spend-reconciliation-required",
+      });
+      await expect(worker.wallet.inspect()).resolves.toMatchObject({ activeEffects: 1 });
+      expect(worker.settle).not.toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
 
 describe("the Listing at the first DEM payment authority", () => {
   it("requires an active Listing after the Agreement", async () => {

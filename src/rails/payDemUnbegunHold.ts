@@ -18,3 +18,13 @@ export function payDemUnbegunHoldEvidenceHash(reservationId: string, end: "retak
 export function payDemUnbegunHoldEnd(reservationId: string, evidenceHash: string): "retake" | "unpaid" | null {
   return ENDS.find((end) => payDemUnbegunHoldEvidenceHash(reservationId, end) === evidenceHash) ?? null;
 }
+
+/** The wallet also accepts an unpaid claim that requires proof that signing never started. */
+export function unbegunDemHoldEnd(
+  reservation: Readonly<{ phase: string; reservationId: string }>,
+  evidenceHash: string,
+): "unsigned" | "retake" | "unpaid" | null {
+  if (reservation.phase !== "pay-dem") return null;
+  if (evidenceHash === sha256Hex(`dacs-pay-dem-unsigned-hold:v1:${reservation.reservationId}`)) return "unsigned";
+  return payDemUnbegunHoldEnd(reservation.reservationId, evidenceHash);
+}
