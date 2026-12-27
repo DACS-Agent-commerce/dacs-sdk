@@ -331,16 +331,16 @@ async function waitForContext(clock, latch, until) {
 
 /**
  * runPurchase({ buyer, passiveReadback, latch, record, selection, clock }) drives one retained TP-1 purchase from
- * `prepare` through the closed `PURCHASE_STEPS` table: the delegated seller session's begin request and accept, Agreement
- * identity, delegation, the session's identity accept and context accept, plan and submit (the wallet signs the begin,
- * delegation and identity messages once each, and the plan reuses the identity signature); the approval
- * challenge and its exact-content wallet transfer; one `reportWalletResult`; a bounded active `verifyDeal` poll every
- * two seconds; then one passive readback through `passiveReadback.service`. The token comes only from
- * `buyer.soleRetainedPurchase()` after `prepare`; the 14-minute window starts at the monotonic reading before `prepare`
- * and covers polling and readback. Each step runs at most once. Context acceptance can ask again for the same
- * undecided command within the session and approval limits. Commitment rechecks retry transient unknown outcomes
- * within the time and attempt limits. The returned record requires authenticated delivery and verified passive
- * payment observation for success. Missing inputs throw TypeError.
+ * `prepare` through the closed `PURCHASE_STEPS` table. On the full path the wallet signs the begin, delegation
+ * and identity messages once each, and the plan reuses the identity signature. The approval challenge and its
+ * exact-content wallet transfer lead to one `reportWalletResult`, a bounded active `verifyDeal` poll if needed and
+ * one passive readback. The token comes only from `buyer.soleRetainedPurchase()` after `prepare`. The 14-minute window
+ * starts at the monotonic reading before `prepare` and is shared with the poll and the readback. A saved context can
+ * shorten it to the time left from the original preparation. Repeated steps outside polling and success stop the run
+ * (`step_repeated`). Context acceptance may ask again for the same undecided command within the session and approval
+ * limits. Commitment rechecks retry transient unknown outcomes within the attempt and time limits. Resolves the same
+ * record. `record.success` is true only for an authenticated Deliverable followed by a verified passive payment
+ * observation. Rejects with TypeError for a missing buyer, buyer service, wallet, required selection field or clock.
  */
 export function runPurchase(options) {
   return drivePurchase({ ...options, resumed: null });
