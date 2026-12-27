@@ -93,6 +93,13 @@ test("the buyer's own program is never refused for its number of requests from a
   const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true, world: { paidHost: { ticking: true } } });
   const { b, p } = w, before = b.relayed(PAYMENTS).length;
   const answers = () => b.relayed(PAYMENTS).slice(before).map(({ host }) => host.status);
+  // A full progress pause is 30 s. It passes on that shared clock, and not in the time this test waits below.
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!new Error().stack.includes('at pollPayment (')) return timer(callback, ms, ...args);
+    b.advanceBoth(ms);
+    return setImmediate(callback);
+  });
   w.minute(31);
   const held = w.hold(), first = ask(b, savedReport(b));
   let asking = null;
