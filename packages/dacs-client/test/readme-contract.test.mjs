@@ -399,15 +399,36 @@ probe('README delegated approval reader: each answer over the saved row, the ses
   assert.throws(() => client.createPurchaseService({ db, ops, store, admission, purposes: { APPROVE_PURCHASE: 'TEST-APPROVE' }, config: {}, stopped: () => false, feeCeilingOs: '1', chain: { getTransactionFees() {} } }),
     { code: 'schema_migration_required' });
 });
+probe('README completed purchase reports the current purchase and the orders awaiting review before signing',
+  ['open_paid_order', 'details.openPaidOrders', 'details.operationId'], async () => {
+  assert.match(contract, /`driveCompletedPublicPurchase`.*`open_paid_order`.*`details\.openPaidOrders`.*`details\.operationId`/);
+  const sellerOrigin = 'https://seller.example.invalid', accountId = 'TEST-buyer';
+  const listing = { listingId: 'TEST-listing', version: 1, contentHash: HASH, seller: 'TEST-seller', endpoint: sellerOrigin, provenance: { verified: true } };
+  const chain = { network: 'testnet', pinnedIdentity: IDENTITY };
+  const operation = { id: 'TEST-current', accountId, status: 'awaiting_approval', state: {},
+    terms: { listing, seller: { claim: listing.seller }, buyer: { wallet: PAYER }, network: chain.network, domain: { chainIdentity: IDENTITY },
+      protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', agreementContext: 'dacs-chatgpt-plugin/operator-agreement-context/v1' } } };
+  const openPaidOrders = [{ operationId: 'TEST-earlier', payment: 'paid' }];
+  const unexpected = () => assert.fail('review precedes signing and payment');
+  const purchaseService = new Proxy({ prepare: () => ({ operation, openPaidOrders }), portalOperation: () => operation },
+    { get: (service, key) => service[key] ?? unexpected });
+  await assert.rejects(client.driveCompletedPublicPurchase({ sellerOrigin, accountId, listing, chain, purchaseService,
+    protocolPurchases: { agreementContextCapabilityAvailable: true, observeReportedPayment: unexpected },
+    wallet: { getPublicAccount: () => ({ address: PAYER }), request: unexpected }, handoffTokenFor: () => 'TEST', authorizePaidSend: unexpected,
+  }), error => {
+    assert.equal(error.code, 'open_paid_order');
+    assert.deepEqual(error.details, { operationId: operation.id, openPaidOrders });
+    return true;
+  });
+});
+
 probe('README buyer host inputs: option refusals in order, approve, the local readers, the session policy and the fixed values',
   ['createBuyerHostInputs({db, ops, selection: {listingId}, publicOrigin, feeCeilingOs, stopped, approval, enrollment})', 'approve(request)', 'approval(request)', 'approval',
     'stopped()', 'true', 'sign', 'listings.isRegistered(sellerClaim)', 'purchases.findByJobId(jobId)', 'ops.get', 'participantImplementations.entriesFor(claim)', 'enrollment',
     '[]', '/', 'sessionPolicyFor(operation)', '{expiresAt}', 'listing_not_selected', 'endpointProofFor', 'endpoint_proof_unavailable', 'transportAuthority',
     'BUYER_HOST_TRANSPORT_AUTHORITY', 'dacs-client-buyer-host', 'config', "{demAmountEncoding: 'os-string', publicOrigin}", 'purposes',
     "{APPROVE_PURCHASE: 'approve-purchase'}", 'feeCeilingOs', 'TypeError', 'buyer_host_inputs_options_invalid', 'db_required', 'ops_required', 'selection_invalid',
-    'open_paid_order', 'details.openPaidOrders', 'details.operationId',
     'createDirectoryClient', 'public_origin_invalid', 'https', 'fee_ceiling_required', 'stop_seam_invalid', 'approval_required', 'enrollment_required'], async t => {
-  assert.match(contract, /`driveCompletedPublicPurchase`.*`open_paid_order`.*`details\.openPaidOrders`.*`details\.operationId`/);
   const { db } = database(t), now = () => NOW, SELLER = 'did:demos:agent:' + '5'.repeat(64);
   db.prepare('INSERT INTO accounts(id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer', 'TEST', 'TEST-buyer', new Date(NOW).toISOString());
   const ops = client.createPurchaseOperations({ db, store: client.createSqlitePurchaseStore(), handoffSecret: 'TEST-'.repeat(8), handoffTtlMs: 60_000, now });
