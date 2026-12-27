@@ -863,7 +863,12 @@ test('a delivered order whose payment wire attempt ended without an answer repla
   assert.deepEqual([first.body.status, first.body.delivery.status, first.body.delivery.evidencePublication],
     [control.body.status, control.body.delivery.status, control.body.delivery.evidencePublication]);
   // The Deliverable is read again for the answer, so its receipt has a new reading time and proof of that reading. The rest is as saved.
-  const lasting = ({ observedAt, evidence: { value, ...kind }, ...receipt }) => ({ ...receipt, evidence: kind });
+  const lasting = receipt => {
+    const kept = structuredClone(receipt);
+    delete kept.observedAt;
+    delete kept.evidence.value;
+    return kept;
+  };
   assert.deepEqual(lasting(first.body.delivery.anchorReceipt), lasting(recorded.deliveryReady.anchorReceipt));
   assert.deepEqual([first.body.settlementId, first.body.evidenceAddress, first.body.evidenceHash],
     [recorded.nativeEvidenceWork.intake.settlementId, recorded.nativeEvidenceWork.address, recorded.nativeEvidenceWork.intake.evidenceHash]);
