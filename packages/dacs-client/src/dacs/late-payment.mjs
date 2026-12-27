@@ -2,8 +2,10 @@
 // across a restart. Starting that report consumes the saved lookup.
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { OperationError } from '../client-errors.mjs';
 import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
 import { refusedResumeScope } from './payment-resume-retry.mjs';
+import { SellerHttpsConnectorError } from './seller-https-connector.mjs';
 import { sessionRequestKey } from './seller-session-records.mjs';
 
 const payments = DACS_SELLER_HTTP_PATHS.payments;
@@ -59,6 +61,18 @@ export function assertLatePaymentDue(p, payload, time) {
   }
 }
 
+// A verified delivery has its own retained answer for readback. Otherwise only
+// a lost exchange or an undecided payment can leave the ready pointer in use.
+export function mayUseReadyAnswer(protocol, error) {
+  if (protocol.delivery) return false;
+  if (error instanceof SellerHttpsConnectorError) return ['network', 'timeout', 'tls'].includes(error.causeCode);
+  if (!(error instanceof OperationError)) return false;
+  const { status, unsignedStatus, undecided } = error.details ?? {};
+  if (status !== undefined) return status === 503 && error.code === 'operation_uncertain';
+  return error.code === 'seller_command_answer_invalid' && ([500, 502, 504].includes(unsignedStatus)
+    || (unsignedStatus === 503 && undecided === true));
+}
+
 export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, rebase, paymentOpen }) {
   const { holder, client, failures } = pipe, p = holder.get().state.protocol;
   const deadline = performance.now() + timeoutMs;
@@ -103,7 +117,7 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
   const entry = holder.get().state.protocol.delegatedCommandHandoffs[selected];
   try { return savedAnswer(await ask(entry, savedCommandBody(entry), false)); }
   catch (error) {
-    if (found?.delivery?.status === 'delivery-ready' && found.delivery.evidencePublication === 'held-readback-only'
+    if (mayUseReadyAnswer(p, error) && found?.delivery?.status === 'delivery-ready' && found.delivery.evidencePublication === 'held-readback-only'
       && found.signedProjection) return found;
     throw error;
   }

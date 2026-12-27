@@ -65,7 +65,7 @@ import {
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
 import { askPlannedProposal } from './proposal-retry.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
-import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
+import { assertLatePaymentDue, mayUseReadyAnswer, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { isPurchaseStoreFailure, storeCall } from './purchase-store-failure.mjs';
 import { lookupBody, paymentLookup, pollPayment } from './payment-progress.mjs';
 import { paymentCommandRoom } from './payment-command-room.mjs';
@@ -1433,7 +1433,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
         remember: (paymentProgress, sellerRequests) => holder.set(save(holder.get(), { paymentProgress, ...(sellerRequests && { sellerRequests }) }, { event: 'protocol_payment_progress' })) });
     } catch (error) {
       // Keep the ask and its wait intact. The saved pointer still needs a fresh chain read.
-      if (error instanceof StaleProtocolCheck) throw error;
+      if (!mayUseReadyAnswer(before, error)) throw error;
       const entry = paymentCandidate(before);
       if (!entry || !heldEvidence(entry.answer.result.answer.delivery)
         || canonicalize(savedCommandBody(entry).body.payload) !== canonicalize(payload)) throw error;

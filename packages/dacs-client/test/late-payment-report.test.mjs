@@ -318,3 +318,70 @@ test('a late lookup supplies the ready delivery for readback when the report is 
   assert.deepEqual(calls, ['lookup', 'report']);
   assert.equal(entry.stage, 'pending');
 });
+
+const { reportLate } = await import('../src/dacs/late-payment.mjs');
+const { OperationError } = await import('../src/client-errors.mjs');
+const { StaleProtocolCheck } = await import('../src/dacs/protocol-purchases.mjs');
+const { SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
+const { createHostStop } = await import('../src/host-stop.mjs');
+
+function commandReply(status, answer) {
+  return { status, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+}
+
+const ready = { status: 'delivery-ready', evidencePublication: 'held-readback-only' };
+function afterReadyLookup(report, { delivery, remember = () => {} } = {}) {
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report';
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const entry = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+  const protocol = { delivery, sessionBegin: { scope }, sessionCommandCapability: { generation: 1 },
+    delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: {} };
+  const pipe = {
+    holder: { get: () => ({ state: { protocol } }) }, failures: { send: send => send() },
+    client: { command: async ({ replayOnly }) => replayOnly
+      ? commandReply(200, { delivery: ready, signedProjection: '{"hash":"test"}' }) : report() },
+  };
+  return reportLate(pipe, payload, 10_000, requestId, { now: () => 20_000, minimum: 1_000, remember, paymentOpen: () => true });
+}
+
+for (const [status, answer] of [
+  [403, { error: 'session_scope_refused', message: 'TEST' }],
+  [503, { error: 'seller_stopped', cause: 'explicit_resume_required', message: 'TEST' }],
+  [409, { error: 'operation_uncertain', message: 'TEST' }],
+]) test(`a late report after a ready lookup keeps the signed ${status} ${answer.error} decision`, async () => {
+  await assert.rejects(afterReadyLookup(() => commandReply(status, answer)), { code: answer.error, details: { status } });
+});
+
+test('a late report after a ready lookup respects the host stop before transmission', async () => {
+  const stop = createHostStop(() => true);
+  await assert.rejects(afterReadyLookup(() => stop.assert()), { code: 'writes_stopped' });
+});
+
+const unsigned = details => new OperationError('seller_command_answer_invalid', 'TEST', details);
+test('a stale save of the late report pause reaches the caller after a ready lookup', async () => {
+  const stale = new StaleProtocolCheck({});
+  await assert.rejects(afterReadyLookup(() => { throw unsigned({ unsignedStatus: 503, undecided: true }); },
+    { remember: () => { throw stale; } }), error => error === stale);
+});
+
+test('a late report with a verified delivery passes a lost response to the retained readback', async () => {
+  const lost = new SellerHttpsConnectorError('response-body', 'network', 'TEST');
+  await assert.rejects(afterReadyLookup(() => { throw lost; }, { delivery: { status: 'delivery-ready' } }), error => error === lost);
+});
+
+test('a ready lookup remains available after transport loss or an unsigned undecided answer', async () => {
+  for (const error of [new SellerHttpsConnectorError('connect', 'network', 'TEST'),
+    new SellerHttpsConnectorError('response-body', 'timeout', 'TEST'), new SellerHttpsConnectorError('tls', 'tls', 'TEST'),
+    ...[500, 502, 504].map(unsignedStatus => unsigned({ unsignedStatus })), unsigned({ unsignedStatus: 503, undecided: true })]) {
+    const found = await afterReadyLookup(() => { throw error; });
+    assert.deepEqual(found.delivery, ready);
+  }
+});
+
+test('a late report keeps local and invalid answer errors after a ready lookup', async () => {
+  for (const error of [unsigned({ unsignedStatus: 503 }), unsigned(), new OperationError('stored_request_mismatch', 'TEST'),
+    new OperationError('seller_session_retired', 'TEST'), new SellerHttpsConnectorError('response-body', 'oversized', 'TEST')]) {
+    await assert.rejects(afterReadyLookup(() => { throw error; }), thrown => thrown === error);
+  }
+});

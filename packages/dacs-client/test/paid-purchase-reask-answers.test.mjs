@@ -655,3 +655,82 @@ test('a saved ready delivery reads back while the next payment report is unanswe
   assert.deepEqual([sends(b), stage, delivery?.evidenceHold?.status], [2, 'delivery-ready', 'pending']);
   assert.equal(entriesOn(b, p).at(-1)[1].stage, 'pending');
 });
+
+async function readyBeforeReadback(t) {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    b.native.node.script.programRead = record => {
+      if (record?.metadata.logicalAddress === 'dacs4:deliverable:' + p.jobId) throw new Error('TEST awaiting readback');
+      return record;
+    };
+    return { ...answer, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(protocolOf(b, p).stage, 'payment-evidenced');
+  b.native.node.script.programRead = record => record;
+  return { b, p };
+}
+
+test('a linked payment report stops before transmission when the host stops', async t => {
+  const { b, p } = await readyBeforeReadback(t);
+  b.advanceBoth(REASK_GAP_MS);
+  b.control.beforeTransmit = route => { if (route === PAYMENTS) b.setStopped(true); };
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 1);
+  assert.match(lastReason(b, p), /writes_stopped/);
+  assert.ok(!protocolOf(b, p).delivery);
+});
+
+test('a payment check with a ready answer propagates a stale request record save', async t => {
+  const { b, p } = await readyBeforeReadback(t);
+  const [[id]] = entriesOn(b, p), { sellerRequests, revision, progressGeneration } = protocolOf(b, p);
+  sellerRequests[sessionRequestKey(id)].sentAt = b.now() + SESSION_LIFETIME_MS;
+  b.seedProtocol(p.id, { sellerRequests, paymentProgress: { requestId: id, received: b.now() - 4_000, pause: REASK_GAP_MS, lookup: false } });
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!new Error().stack.includes('at pollPayment (')) return timer(callback, ms, ...args);
+    b.seedProtocol(p.id, { revision: revision + 1, progressGeneration });
+    return setImmediate(callback);
+  });
+  const { operation } = await p.call('protocolRecheck');
+  assert.equal(operation.state.protocol.notSaved?.savedRevision, revision + 1);
+  assert.deepEqual(protocolOf(b, p).sellerRequests, sellerRequests);
+  assert.equal(sends(b), 1);
+});
+
+for (const [status, code, cause] of [[409, 'payment_already_recorded'], [503, 'seller_stopped', 'explicit_resume_required']]) {
+  test(`a linked payment report records the signed ${code} decision before delivery readback`, async t => {
+    const { b, p } = await readyBeforeReadback(t);
+    b.advanceBoth(REASK_GAP_MS);
+    b.changeNext(PAYMENTS, refusing(b, status, code, cause ? { cause } : {}));
+    await p.call('protocolRecheck');
+    const { refusal } = entriesOn(b, p).at(-1)[1];
+    assert.deepEqual([sends(b), refusal?.error, refusal?.cause], [2, code, cause]);
+    assert.ok(!protocolOf(b, p).delivery);
+    assert.match(lastReason(b, p), cause ? /seller agent response is unavailable/ : /409 payment_already_recorded/);
+  });
+}
+
+test('a verified delivery reads evidence from the newer kept answer while the seller is unreachable', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const address = 'dacs4:evidence:' + p.jobId;
+  let evidence;
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    const { [address]: create, ...publicSignedCreates } = answer.publicSignedCreates;
+    evidence = JSON.parse(create);
+    return { ...answer, publicSignedCreates, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const first = protocolOf(b, p);
+  assert.equal(first.delivery?.evidenceHold?.status, 'pending');
+  // A later report can supply the evidence CREATE without changing the original handoff.
+  const newer = { ...first.sellerAnswer, publicSignedCreates: { ...first.sellerAnswer.publicSignedCreates, [address]: evidence } };
+  b.seedProtocol(p.id, { sellerAnswer: newer });
+  b.advanceBoth(REASK_GAP_MS);
+  b.gate(PAYMENTS, 'lose-request');
+  await p.call('protocolRecheck');
+  const saved = protocolOf(b, p);
+  assert.equal(sends(b), 2);
+  assert.equal(saved.delivery.evidencePublication, 'native-read-back');
+  assert.deepEqual(saved.sellerAnswer, newer);
+});
