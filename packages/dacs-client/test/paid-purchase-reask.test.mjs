@@ -307,6 +307,17 @@ test('a paid order with earlier progress answers keeps room for its state read a
   for (const id of ['first', 'waiting', requestId]) assert.deepEqual(saved.sellerRequests[`session:${id}`], sellerRequests[`session:${id}`]);
   for (const id of ['again', 'later']) assert.equal(saved.sellerRequests[`session:${id}`], undefined);
   assert.equal(paymentHeaders(b).filter((h) => h['x-dacs-explicit-resume-scope']).length, 1);
+  // The next report takes the slot of the state read, but only once its resume is finished.
+  const [resumeId, resume] = entriesOn(b, p).at(-1), stateReads = entriesOn(b, p, DACS_SELLER_HTTP_PATHS.state);
+  const [readId] = stateReads.find(([, entry]) => entry.resumeOf === resume.resumeSuspension.id);
+  const next = delegatedCommandBody(saved, 'next', PAYMENTS, savedCommandBody(report).body.payload);
+  const without = (record, key) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
+  assert.deepEqual(paymentCommandRoom(saved, next), { sellerRequests: without(saved.sellerRequests, `session:${readId}`), delegatedCommandHandoffs: without(saved.delegatedCommandHandoffs, readId) });
+  for (const fields of [{ stage: 'pending', answer: undefined }, { refusal: { status: 503 } }, { refusedUnsent: true }, { inFlight: { act: 'act' } }, { resumeSuspension: { id: 'other' } }]) {
+    const delegatedCommandHandoffs = { ...saved.delegatedCommandHandoffs, [resumeId]: { ...resume, ...fields } };
+    assert.throws(() => paymentCommandRoom({ ...saved, delegatedCommandHandoffs }, next), { code: 'seller_request_limit' });
+  }
+  assert.throws(() => paymentCommandRoom({ ...saved, sellerSuspension: { id: 'stop', path: PAYMENTS } }, next), { code: 'seller_request_limit' });
   await checkDelivery({ b, p, scope, signatures });
 });
 const { fetchAsHost } = await import('../../dacs-seller/test/helpers/listener-host.mjs');

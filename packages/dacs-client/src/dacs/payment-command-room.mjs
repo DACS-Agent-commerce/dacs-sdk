@@ -3,6 +3,7 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { assertResumeRoom, delegatedCommandBody, pendingHandoffEntry, routeEntries } from './delegated-commands.mjs';
+import { resumeHead } from './delegated-payment-resume.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { admitNewSessionRequest, sessionRequestKey } from './seller-session-records.mjs';
 
@@ -20,6 +21,16 @@ function answeredProgress(p, id, entry, payload) {
   const expected = delegatedCommandBody(p, id, payments, payload), text = canonicalize(expected);
   return entry.request.bodyHash === expected.bodyHash && entry.bodyHash === expected.bodyHash
     && record.bodyHash === sha256Hex(text) && entry.bodyB64 === Buffer.from(text).toString('base64url');
+}
+
+// The state read of an explicit act serves only that act's resume, which keeps the scope it named. Once the seller has
+// answered the resume without a refusal its suspension cannot return, and the next report may take the slot of the read.
+function finishedStateRead(p, id, entry, resume) {
+  if (resume?.stage !== 'answered' || resume.refusal || resume.refusedUnsent || resume.inFlight) return false;
+  if (!entry.resumeOf || entry.resumeOf !== resume.resumeSuspension?.id || entry.stage !== 'answered' || entry.refusal) return false;
+  const record = p.sellerRequests?.[sessionRequestKey(id)];
+  return record?.path === DACS_SELLER_SESSION_PATHS.commands && record.bodyB64 === entry.bodyB64
+    && record.lastClass !== SELLER_ANSWER_CLASS.SUSPENDED && !record.undecided;
 }
 
 // An ordinary report needs one slot. An explicit act also reserves its state read
@@ -41,8 +52,11 @@ export function paymentCommandRoom(p, body, stateBody) {
       paths.add(entry.resumeSuspension?.path);
     }
     const sellerRequests = { ...p.sellerRequests }, delegatedCommandHandoffs = { ...p.delegatedCommandHandoffs };
-    for (const [id, entry] of earlier) {
-      if (keep.has(id) || paths.has(sessionRequestKey(id)) || !answeredProgress(p, id, entry, body.body.payload)) continue;
+    const [, resume] = resumeHead(p) ?? [], reads = p.sellerSuspension ? [] : routeEntries(p, DACS_SELLER_HTTP_PATHS.state);
+    const spare = [...earlier.filter(([id, entry]) => answeredProgress(p, id, entry, body.body.payload)),
+      ...reads.filter(([id, entry]) => finishedStateRead(p, id, entry, resume))];
+    for (const [id] of spare) {
+      if (keep.has(id) || paths.has(sessionRequestKey(id))) continue;
       delete sellerRequests[sessionRequestKey(id)];
       delete delegatedCommandHandoffs[id];
     }

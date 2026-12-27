@@ -50,7 +50,8 @@ export function observationHold() {
         await submit.mock.calls[0].result.catch(() => {});
         assert.equal(unread, true);
         assert.equal(b.host.agent().retainsPaymentWork(p.jobId), true);
-        b.advanceBoth(301_000);
+        // Only the wall clock passes the lease. The monotonic clock spends the buyer's 240 s budget, and this lookup is in the same call.
+        b.native.setClock(b.now() + 301_000);
         lookup.resolve();
       };
     }
