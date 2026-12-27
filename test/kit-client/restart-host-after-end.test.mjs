@@ -4,11 +4,12 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
+import { NOW, payCompletedPurchase, prepareCompletedPurchase, protocolStatus, savedOperation, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
 import { HOSTS } from './host-session.mjs';
 import { askedOf, firstProgram, openProgram, payAndFinish, requestOf, run, snapshotOf, writesOf } from './restart-steps.mjs';
 
 const { payments } = DACS_SELLER_HTTP_PATHS, SECOND = 1000;
+const replayOnly = ({ init }) => new Headers(init.headers).get('x-dacs-replay-only');
 const DELIVERED = ['Deliverable', 'FinalityCommitmentRecord', 'SettlementEvidence'];
 const stateOf = (world, purchase) => { const { status, state } = savedOperation(world, purchase.operationId); return [status, state.protocol.stage]; };
 /** The time at which a program opens again: a second after the end of the session key, or after the last end of the approval. */
@@ -44,6 +45,22 @@ for (const [host, hostSession] of Object.entries(HOSTS)) for (const [when, end] 
     time.at = end(ends);
     const again = await openProgram(t, setup);
     await again.service.protocolRecheck(requestOf(purchase));
+    if (time.at < ends.approval) {
+      const requests = sellerRequestsOf(again), [lookup] = requests, view = protocolStatus(again, purchase);
+      assert.deepEqual(stateOf(again, purchase), ['settled_verified', 'payment-observed']);
+      assert.deepEqual(askedOf(again, setup, purchase), { signatures: 0, routes: [payments], sends: 2, seller: ['FinalityCommitmentRecord'] });
+      assert.deepEqual([replayOnly(lookup), lookup.status, lookup.signed, JSON.parse(lookup.text).error], ['1', 503, false, 'operation_uncertain']);
+      assert.equal(view.lastAttempt.outcome, 'held');
+      assert.equal(view.next, 'paid, delivery not confirmed yet; do not pay again (the seller has not confirmed the delivery; ask again later)');
+      const { paymentProgress } = savedOperation(again, purchase.operationId).state.protocol;
+      assert.deepEqual(paymentProgress, { requestId: JSON.parse(lookup.init.body).requestId, received: time.at, pause: 5 * SECOND, lookup: true, lateAfterLookup: true });
+      assert.deepEqual([snapshotOf(again, purchase), again.coordinates.get(purchase.operationId)], [approval, payment]);
+      time.at += 5 * SECOND;
+      assert.equal(requests.length, 1, 'the report waits for the buyer to check again');
+      await again.service.protocolRecheck(requestOf(purchase));
+      assert.deepEqual(requests.map(replayOnly), ['1', null]);
+      assert.deepEqual(requests[1].init.body, lookup.init.body);
+    }
     assert.deepEqual(stateOf(again, purchase), ['settled_verified', 'delivery-ready']);
     const { signatures, routes, sends, seller } = askedOf(again, setup, purchase);
     assert.deepEqual([signatures, [...new Set(routes)], sends, seller, writesOf(node)], [0, [payments], 2, DELIVERED, { agreements: 1, payments: 1 }]);
