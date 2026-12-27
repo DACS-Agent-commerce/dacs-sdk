@@ -12,6 +12,7 @@ import { createAuthenticatedReceiptReader } from '../src/dacs/sr2-receipts.mjs';
 import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
 import { nodeInclusionAnswer, nodeStorageAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 
 const fixture = JSON.parse(readFileSync(new URL('./fixtures/sr2-public-creates.json', import.meta.url)));
 const NOW = 1790000020000;
@@ -663,6 +664,24 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
     });
   };
 
+  async function nextPurchase(w, first) {
+    const { network, buyer, seller, price } = w.row(first).terms;
+    const nonceFence = w.node.nonce, expectedNonce = nonceFence + 1;
+    const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs,
+      nonce: expectedNonce, timestamp: Date.now(), encoding: 'os-string' });
+    w.coordinates.save({ operationId: first, kind: 'dem-transfer', network, from: buyer.wallet, nonceFence, expectedNonce,
+      target: seller.payee, amountOs: price.amountOs, payload });
+    assert.deepEqual(await w.reachGuard(first), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+
+    const next = w.purchase(), before = [w.wallet.requests, w.node.broadcasts];
+    await assert.rejects(w.submit(next), { code: 'unresolved_payment' });
+    assert.equal((await w.cancel(first)).cancelled, true);
+    assert.equal(await w.source.nativeTransferCancelled(buyer.wallet, payload), true);
+    await w.service.acknowledgePaidOrders({ operationId: next, token: w.ops.handoffTokenFor(next), operationIds: [first] });
+    assert.deepEqual([w.wallet.requests, w.node.broadcasts], before);
+    return next;
+  }
+
   // Path 1: single run without restart.
   const w1 = agreementCreateWorld(t);
   const first1 = w1.purchase();
@@ -672,10 +691,8 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   await w1.submit(first1);
   assert.equal(w1.row(first1).state.protocol.stage, 'agreement-anchored', 'purchase continues past unreadable foreign program');
   assert.equal((await w1.planOf(first1)).stage, 'verified', 'Agreement plan reaches verified');
-  assert.deepEqual(await w1.reachGuard(first1), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
-  // Wallet is free afterwards: a second purchase anchors and reaches its payment guard.
   w1.at = undefined;
-  const second1 = w1.purchase();
+  const second1 = await nextPurchase(w1, first1);
   await w1.submit(second1);
   assert.equal(w1.row(second1).state.protocol.stage, 'agreement-anchored', 'wallet is free for a later purchase');
   assert.deepEqual(await w1.reachGuard(second1), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
@@ -696,9 +713,7 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   assert.equal(w2.node.broadcasts, 1, 'no second Agreement CREATE is broadcast after restart');
   assert.equal(w2.row(first2).state.protocol.stage, 'agreement-anchored', 'resumed purchase completes after restart');
   assert.equal((await w2.planOf(first2)).stage, 'verified', 'resumed Agreement plan reaches verified');
-  assert.deepEqual(await w2.reachGuard(first2), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
-  // Wallet is free afterwards after restart too.
-  const second2 = w2.purchase();
+  const second2 = await nextPurchase(w2, first2);
   await w2.submit(second2);
   assert.equal(w2.row(second2).state.protocol.stage, 'agreement-anchored', 'wallet is free after restart');
   assert.deepEqual(await w2.reachGuard(second2), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
