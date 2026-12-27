@@ -1289,14 +1289,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (restoreResumeSuspension(holder)) throw withheldPaymentError();
     const paid = {}, { client, requestRecords } = delegatedClientOf(holder, selection, paid), pipe = { holder, client, requestRecords, failures: commandFailures() };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
-    const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
+    const { state, commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(selection.endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
       reaskContext: (prior) => contextCommand(pipe, DACS_SELLER_HTTP_PATHS.context, prior),
       propose: (body) => proposalCommand(pipe, body),
       agreementState: async (transportIdentity, { resumeSuspensionId, room } = {}) => {
         await settleProposal(pipe);
         return resumeSuspensionId ? resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room)
-          : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
+          : runCommand(pipe, selectedEffectEntry(holder.get().state.protocol, state, { transportIdentity }) ?? admitCommand(pipe, state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }), // P303B02B-AMEND-1216 A1: preserve the signed CREATE bytes.
       submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); return paymentCommand(pipe, payments, body); },

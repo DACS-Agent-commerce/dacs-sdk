@@ -92,9 +92,22 @@ export function routeEntries(p, route) {
  * entry on the route whose saved payload is canonically equal, in any stage, or null when a new ID is needed. A resume the
  * seller refused before broadcast is never taken: it stays only as the record of that refusal. Throws stored_request_mismatch,
  * with nothing sent, while an entry with another payload is still pending on the route.
+ * For Agreement state only an answered read matching the anchored proposal can serve a pending commitment.
  */
 export function selectedEffectEntry(p, route, payload) {
-  const entries = routeEntries(p, route), text = canonicalize(payload);
+  const entries = routeEntries(p, route);
+  // The coordinator still checks the proposal, contribution and anchor before asking for the commitment.
+  if (route === DACS_SELLER_HTTP_PATHS.state) {
+    const [id, entry] = entries[0] ?? [], answer = entry?.answer?.result?.answer;
+    if (p.stage !== 'agreement-anchored' || routeEntries(p, DACS_SELLER_HTTP_PATHS.commitments)[0]?.[1].stage !== 'pending'
+      || entry?.stage !== 'answered' || entry.resumeOf || entry.refusal || !answer?.proposal || !answer.contribution
+      || !p.proposalResult?.sellerContribution || canonicalize(answer.contribution) !== canonicalize(p.proposalResult.sellerContribution)) return null;
+    const body = delegatedCommandBody(p, id, route, payload);
+    return body.scope.agreementHash === p.agreement?.hash && entry.request?.bodyHash === body.bodyHash
+      && entry.bodyB64 === Buffer.from(canonicalize(body)).toString('base64url')
+      && entry.request.generation === p.sessionCommandCapability.generation && entry.request.requestId === id ? id : null;
+  }
+  const text = canonicalize(payload);
   const same = entries.find(([, entry]) => !entry.refusedUnsent && canonicalize(savedCommandBody(entry).body.payload) === text);
   if (same) return same[0];
   if (entries.some(([, entry]) => entry.stage === 'pending')) throw new OperationError('stored_request_mismatch', 'the seller request differs from the stored body for this route');
