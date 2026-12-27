@@ -97,9 +97,10 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       const view = next(b, p);
       assert.match(view, /ask again/i);
       assert.doesNotMatch(view, /refused|failed|finished/i);
-      // A proposal is asked for only while the session's command key lasts, which ends before the approval here.
+      // Before payment the buyer can ask only within both the order and seller session windows.
       const end = row.status === 'settled_verified' ? protocol.agreement.artifact.terms.deadline
-        : route === routes.proposals ? Math.min(Date.parse(row.expiresAt), protocol.sessionCommandCapability.expiresAt) : Date.parse(row.expiresAt);
+        : Math.min(Date.parse(row.expiresAt), protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability?.expiresAt ?? Infinity,
+          protocol.agreement?.artifact.terms.deadline ?? protocol.planned?.draft.terms.deadline ?? Infinity);
       assert.ok(view.includes(new Date(end).toISOString()), view);
       return attempt.sentAt;
     };
