@@ -193,7 +193,9 @@ function demosNode(now = () => NOW, payer = key(12)) {
   const accountNonce = (owner) => accountNonces.get(owner) ?? 0;
   const transactionState = (hash) => (txs.has(String(hash).toLowerCase()) ? 'applied' : 'absent');
   const submissionsOf = (hash) => submissions.get(hash) ?? 0;
-  return { fetchImpl, pay, create, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
+  // A block of somebody else's transaction.
+  const otherBlock = () => include({ hash: core.sha256Hex(`TEST-other:${blocks.length}`), content: {} });
+  return { fetchImpl, pay, create, otherBlock, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
 }
 
 // The application's Deliverable producer: a report bound to the job, its
@@ -1244,6 +1246,8 @@ for (const [name, plain] of [['prove it absent only through a block of the activ
     assert.equal((await p.claim(tx)).status, 'held');
     const signed = w.signedCreate(address);
     w.faults.plainWalletReads = plain;
+    // The buyer's transfer is in a block before the activation, where a signature over the hash alone is the valid form.
+    w.node.otherBlock();
     w.node.faults.networkInfo = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: w.node.blockHeight() } }, chainId: 7 };
     for (const restart of [false, true]) {
       if (restart) { w.restartWallet(); await w.restart(); }
