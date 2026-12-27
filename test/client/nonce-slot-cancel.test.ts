@@ -164,8 +164,18 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     ops.transition(op.id, 'approved', 'payment_handoff', { data: { nonceFence, expectedNonce } });
     return { payload };
   };
-  const handoff = (op: any): Promise<any> => op.idempotencyKey === 'one' && !coordinates.get(op.id) ? seedHandedOut(op)
-    : purchases.prepareHandoff({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
+  const auth = (op: any) => ({ operationId: op.id, token: ops.handoffTokenFor(op.id) });
+  const prepareHandoff = (op: any) => purchases.prepareHandoff(auth(op));
+  const handoff = async (op: any): Promise<any> => {
+    if (op.idempotencyKey === 'one' && !coordinates.get(op.id)) return seedHandedOut(op);
+    try { return await prepareHandoff(op); } catch (error: any) {
+      if (error?.code !== 'open_paid_order') throw error;
+      const orders = error.details.openPaidOrders;
+      if (orders.length !== 1 || orders[0].operationId !== ops.findByKey('TEST-buyer', 'purchase', 'one').id) throw error;
+      await purchases.acknowledgePaidOrders({ ...auth(op), operationIds: [orders[0].operationId] });
+      return prepareHandoff(op);
+    }
+  };
   const cancel = (op: any) => purchases.cancel({ accountId: 'TEST-buyer', operationId: op.id });
   const verifyHash = (op: any, txHash: string) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id, txHash });
   const verifyReportedHash = (op: any) => purchases.verifyDeal({ accountId: 'TEST-buyer', operationId: op.id });
@@ -173,7 +183,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const status = (op: any) => ops.get('TEST-buyer', op.id)?.status;
   const toPayee = () => chain.applied.filter((a: any) => a.to === PAYEE && !a.failed).length;
   const landed = (p: any) => Boolean(p) && chain.applied.some((a: any) => a.hash === hashOf(p) && !a.failed);
-  return { chain, coordinates, hashOf, broadcast, mine, external, inbound, farFail, buy, handoff, cancel, verify, verifyHash, verifyReportedHash, status, toPayee, landed, close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
+  return { chain, coordinates, hashOf, broadcast, mine, external, inbound, farFail, buy, prepareHandoff, handoff, cancel, verify, verifyHash, verifyReportedHash, status, toPayee, landed, close: () => { db.close(); rmSync(dir, { recursive: true, force: true }); } };
 }
 
 const attempt = async (fn: () => Promise<any>) => { try { return await fn(); } catch (e: any) { return { threw: e?.code ?? String(e.message) }; } };
@@ -479,6 +489,27 @@ describe.each(SETTINGS)('cancel of a handed-off non-native payment, signer $vari
       }
     }
   }, 120_000);
+});
+
+test('a second purchase waits for review of the paid order before the wallet signs', async () => {
+  const w = world('int', { signer: 'wallet', nonceOwner: 'account' }, 'account');
+  const sign = vi.spyOn(payer, 'payment');
+  try {
+    const first = w.buy('one');
+    w.broadcast((await w.handoff(first)).payload);
+    w.mine();
+    await w.cancel(first);
+    expect(w.status(first)).toBe('settled_verified');
+    expect(sign).toHaveBeenCalledTimes(1);
+    const next = w.buy('two');
+    await expect(w.prepareHandoff(next)).rejects.toMatchObject({
+      code: 'open_paid_order', details: { openPaidOrders: [{ operationId: first.id, payment: 'paid' }] },
+    });
+    expect(w.status(next)).toBe('approved');
+    expect(w.coordinates.get(next.id)).toBeNull();
+    expect(sign).toHaveBeenCalledTimes(1);
+    expect(w.toPayee()).toBe(1);
+  } finally { sign.mockRestore(); w.close(); }
 });
 
 // The slot's transaction body is read back by hash: cancel ends the purchase only when that body is the slot's own transaction.
