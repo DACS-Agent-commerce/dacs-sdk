@@ -455,6 +455,8 @@ test('host stop inside verifyDeal at settled_verified saves writes_stopped and t
   const suspensionId = suspendedOp.state.protocol.sellerSuspension.id;
 
   w.holdDelivery(false);
+  // The first run's report got no answer. It is sent again five seconds after that send, on the buyer's clock.
+  w.advanceTime(5_000);
   await w.reopen();
   const secondLatch = createRunLatch();
   globalThis.__testnetBuyStopped = secondLatch.stopped;
