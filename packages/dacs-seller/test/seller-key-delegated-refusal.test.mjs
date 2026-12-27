@@ -64,6 +64,24 @@ test('the key signs the final refusal of a delegated proposal in its one form, f
   }
 });
 
+test('the key signs 409 context_job_closed only for its own context request', async (t) => {
+  const { sign, refuses } = await openKey(t), { payload, request } = commandRequest({ path: PATHS.context });
+  const answer = { error: 'context_job_closed', message: 'The context job is closed.' }, body = textOf(request, answer);
+  const { bytes, signature } = await sign(body, { payload });
+  assert.ok(verifiesUnder(SELLER, bytes, signature));
+  const changed = { jobId: '01M5YKPJG0248H248H248H248J', requestId: 'TEST-context-2', generation: 2, contextScopeHash: OTHER_HASH, extra: true };
+  await refuses([
+    ...Object.entries(changed).map(([field, value]) => [field, textOf({ ...request, [field]: value }, answer), { payload }]),
+    ['extra answer member', textOf(request, { ...answer, cause: 'closed' }), { payload }],
+    ['another refusal', textOf(request, { ...answer, error: 'context_admission_closed' }), { payload }],
+    ['another status', body, { payload, status: 422 }],
+    ...Object.values(PATHS).filter((path) => path !== PATHS.context).map((path) => {
+      const other = commandRequest({ path });
+      return [path, textOf(other.request, answer), { payload: other.payload }];
+    }),
+  ]);
+});
+
 test('the key refuses the same refusal with a member more or fewer, in another order or in another encoding', async (t) => {
   const { refuses } = await openKey(t), { payload, request } = commandRequest(), signed = textOf(request);
   const without = (name) => Object.fromEntries(Object.entries(request).filter(([key]) => key !== name));
@@ -186,13 +204,13 @@ test('the refusal purpose signs a top-level error as before, and never the wrapp
   await refuses([['the wrapped form', textOf(request), { payload, purpose: 'refusal' }], ['evidence with it', canonicalize(REFUSAL), { payload, purpose: 'refusal', evidence: EVIDENCE }]]);
 });
 
-test('of every status and code on every route, only the five refusals of a proposal\'s own body are final', () => {
+test('of every status and code on every route, only the five proposal refusals and the closed context are final', () => {
   const statuses = [200, 400, 401, 403, 404, 408, 409, 413, 422, 429, 500, 502, 503, 504];
-  const codes = new Set([...NO_EFFECT_ERRORS, ...FINAL.map(([, error]) => error), 'bad_request', 'operation_uncertain', 'seller_stopped', 'seller_not_ready', 'peer_expired', 'peer_request_replayed',
+  const codes = new Set(['context_job_closed', ...NO_EFFECT_ERRORS, ...FINAL.map(([, error]) => error), 'bad_request', 'operation_uncertain', 'seller_stopped', 'seller_not_ready', 'peer_expired', 'peer_request_replayed',
     'peer_agreement_mismatch', 'peer_payment_mismatch', 'peer_context_mismatch', 'peer_unknown_job', 'session_scope_refused', 'seller_source_unavailable', undefined]);
   const final = [];
   for (const path of Object.values(PATHS)) for (const status of statuses) for (const error of codes) if (isFinalRefusal(path, status, { error })) final.push([path, status, error]);
-  assert.deepEqual(final.sort(), FINAL.map(([status, error]) => [PATHS.proposals, status, error]).sort());
+  assert.deepEqual(final.sort(), [...FINAL.map(([status, error]) => [PATHS.proposals, status, error]), [PATHS.context, 409, 'context_job_closed']].sort());
   for (const answer of [null, undefined, 'peer_job_mismatch']) assert.equal(isFinalRefusal(PATHS.proposals, 409, answer), false);
 });
 

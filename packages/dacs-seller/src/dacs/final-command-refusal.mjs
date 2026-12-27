@@ -1,7 +1,5 @@
-// The refusals of a delegated command that are final, and the one text such a refusal is signed in. A refusal is final only when it
-// follows from the body of a signed proposal alone: that body is refused at any time and under any request, and the refused request
-// wrote and paid nothing. After any other refusal the same proposal may still be accepted, or its outcome is unknown (a wait, a stop,
-// a failed read, a clock, the seller's settings or records, a later step of the purchase): it is answered unsigned and stays open.
+// A delegated refusal is final for a proposal refused on its own contents, or for a context whose admission
+// the command store has verified as aborted with proof for both Vet addresses. Other refusals stay open.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, wireRequestHash } from '@kynesyslabs/dacs/wire';
 
@@ -14,14 +12,16 @@ export const commandNonce = ({ capabilityDigest, requestId, bodyHash, generation
   Buffer.from(sha256Hex(NONCE_DOMAIN + canonicalize({ capabilityDigest, requestId, bodyHash, generation })), 'hex').toString('base64url'));
 
 /** Whether the Base answer `answer` with `status` on `route` is a final refusal. */
-export const isFinalRefusal = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.proposals && FINAL_REFUSALS.has(`${status} ${answer?.error}`);
+export const isFinalRefusal = (route, status, answer) => route === DACS_SELLER_HTTP_PATHS.context
+  ? status === 409 && answer?.error === 'context_job_closed'
+  : route === DACS_SELLER_HTTP_PATHS.proposals && FINAL_REFUSALS.has(`${status} ${answer?.error}`);
 
 /**
  * Whether `body` is, byte for byte, the final refusal of the command whose signed request the answer `payload` names: the canonical
  * `{ request, result: { answer: { error, message? } } }`, rebuilt from that request. The request hash binds its route, job, parties,
  * Listing, Agreement, expiry and profile; the nonce binds its request ID, body and generation under the capability `capabilityDigest`
  * names. Neither binds the request's context scope hash, so it is the caller's `contextScopeHash`, the one the seller holds for the
- * command. A refused proposal binds no Agreement, so the request names none. May throw for a body of another shape.
+ * command. Neither refusal binds an Agreement, so the request names none. May throw for a body of another shape.
  */
 export function isFinalRefusalText(payload, body, { capabilityDigest, contextScopeHash }) {
   const { request, result: { answer: { error, message } } } = JSON.parse(body);

@@ -293,6 +293,22 @@ function insertCommand(tx, row, resume) {
   }
   return readCommand(tx, row);
 }
+// Check the host's saved compensation proof in the transaction that keeps the refusal. Only the host's
+// proof of an unsigned address or a retired CREATE counts. The evidence follows buyer, seller order.
+function requireAbortedContext({ db }, { jobId, buyer, seller, agreementHash }) {
+  try {
+    const saved = db.prepare("SELECT rev, record FROM kit_context_admissions WHERE jobId = ? AND buyer = ? AND state = 'aborted'").get(jobId, buyer);
+    const row = saved && JSON.parse(saved.record);
+    if (row?.state === 'aborted' && row.jobId === jobId && row.buyer === buyer && row.seller === seller && row.contextScopeHash === agreementHash
+      && row.rev === saved.rev && row.compensation?.rev === row.rev - 1 && row.compensation.proof === 'no-effect') {
+      const { evidence } = row.compensation, addresses = [row.vetAddresses.buyer, row.vetAddresses.seller];
+      if (Array.isArray(evidence) && evidence.length === 2 && addresses[0] !== addresses[1] && addresses.every((address, i) =>
+        typeof address === 'string' && address.length && evidence[i]?.address === address && ['proven-unsigned', 'retired'].includes(evidence[i].kind))) return;
+    }
+  } catch { /* Without a readable proof the command stays open. */ }
+  uncertain();
+}
+
 // Moves `row` on with one compare-and-swap of its state and revision, and returns the row as stored.
 function updateCommand(tx, row, sql, values) {
   if (tx.db.prepare(sql).run(...values, row.capabilityDigest, row.requestId, row.revision).changes !== 1) uncertain();
@@ -441,10 +457,15 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
     // A proposal's answer names the Agreement its afterEffect bound, else null, never the hash its internal request signed.
     const bound = row.route === DACS_SELLER_HTTP_PATHS.proposals ? { agreementHash: outcome.agreementHash ?? null } : {};
     const request = { ...projectionOf(row, hookCtx.scope), ...bound }, baseAnswer = JSON.parse(outcome.text);
-    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: withSignedCreateTexts(baseAnswer) } }),
+    const closed = row.route === DACS_SELLER_HTTP_PATHS.context && outcome.status === 409 && baseAnswer?.error === 'context_admission_closed';
+    const result = closed ? { ...baseAnswer, error: 'context_job_closed', message: 'The context job is closed.' } : withSignedCreateTexts(baseAnswer);
+    const answer = { status: outcome.status, text: canonicalize({ request, result: { answer: result } }),
       derivedHeader: encoded({ envelope, request }) };
-    if (isFinalRefusal(row.route, answer.status, baseAnswer)) {
-      const kept = storeAnswer((tx) => updateCommand(tx, row, REFUSE_SQL, [answer.status, answer.text, answer.derivedHeader]));
+    if (isFinalRefusal(row.route, answer.status, result)) {
+      const kept = storeAnswer((tx) => {
+        if (row.route === DACS_SELLER_HTTP_PATHS.context) requireAbortedContext(tx, signed);
+        return updateCommand(tx, row, REFUSE_SQL, [answer.status, answer.text, answer.derivedHeader]);
+      });
       return signRefusal(signCommandAnswer, kept, hookCtx.scope, dispatched.openedRequest);
     }
     refuseExpired();
@@ -479,6 +500,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // row's own archived request. A completed row's refusal gets a new signature only once its stored one has run out. The context scope
   // hash the text has to name is the one of `scope`, the scope the capability gate verified for this command, never the text's own.
   const signRefusal = async (signCommandAnswer, row, { contextScopeHash }, openedRequest) => {
+    if (!openedRequest && row.route === DACS_SELLER_HTTP_PATHS.context) inStore((tx) => requireAbortedContext(tx, JSON.parse(row.envelope).payload));
     const { status, text, derivedHeader, peerHeader } = row;
     const answer = { status, text, derivedHeader, peerHeader: await signCommandAnswer({ openedRequest, status, text, refusal: { derivedHeader, peerHeader, contextScopeHash } }) };
     if (row.state === 'pending') completeCommand(row, answer);
