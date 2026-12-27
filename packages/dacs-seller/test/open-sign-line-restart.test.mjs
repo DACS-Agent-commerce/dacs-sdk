@@ -103,8 +103,9 @@ for (const [cut, where, kind, artifactKind, received] of [
   // The node shows neither the write nor a use of its number, and far more blocks than a proof reads.
   for (const head of [12, 10_000]) {
     const seller = await openSignLineWorld(t, files, { open: true, script: (node) => replyTo(node, 'getLastBlockNumber', () => jsonResponse(ok(head))) });
-    await assert.rejects(writeKind(seller, 'commitment', JOBS[1]), { code: 'indeterminate', message: /requires readback \(pending\)/ }, 'the send is not decided, so no other write is made');
+    // The seller knows its order again before any write, as a host does from its records.
     await (kind === 'delivery' ? seller.pay(JOBS[0]) : seller.agree(JOBS[0]));
+    await assert.rejects(writeKind(seller, 'commitment', JOBS[1]), { code: 'indeterminate', message: /requires readback \(pending\)/ }, 'the send is not decided, so no other write is made');
     await assert.rejects(seller.world.options.approve(line.request), { code: 'approval_refused', reason: 'sign-authorization-open' });
     assert.deepEqual([signatures.length, seller.sent().length], [0, received], 'nothing is signed or sent');
     await seller.stop();

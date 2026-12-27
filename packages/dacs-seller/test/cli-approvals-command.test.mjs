@@ -78,6 +78,7 @@ test('approvals lists live asks with approvalId, approval hash and expiry, and h
   const asks = [{ approvalId: ask.approvalId, approvalHash: summary.approvalHash, attemptId: summary.attemptId, artifactKind: 'FinalityCommitmentRecord', jobId: JOBS[0],
     totalOs: summary.totalOs, expiresAt: summary.expiresAt }, { approvalId: unreadableId, unreadable: true }].sort((left, right) => (left.approvalId < right.approvalId ? -1 : 1));
   assert.deepEqual(await listed(world.dataDirectory), { format: 'dacs-seller-approvals/v1', host: 'absent', complete: true, asks: { state: 'ok', entries: asks },
+    hourly: { before: { writes: 1, totalOs: open.totalOs }, after: { writes: 0, totalOs: '0' } },
     held: { state: 'ok', entries: [{ attemptId: open.attemptId, approvalHash: open.approvalHash, jobId: JOBS[0], artifactKind: 'FinalityCommitmentRecord', totalOs: open.totalOs,
       recordedAt: open.recordedAt }] } });
   assert.ok(Number.isSafeInteger(summary.expiresAt), 'the ask shows its expiry');

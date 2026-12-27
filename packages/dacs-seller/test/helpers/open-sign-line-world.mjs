@@ -2,6 +2,7 @@
 // same directory and an operator the test answers for. It publishes a job's records through the port's own artifact anchor and its
 // payment evidence through the session's own journal, so each sign line is the one a running seller writes. The files and the node's
 // state outlive a killed process, and a world built over them again is that seller's next start.
+import { bindCommitmentWindow } from '../../src/devnet-demo/commitment-window.mjs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { join } from 'node:path';
@@ -71,6 +72,15 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, n
   script?.(node);
   const world = await roomWorld(t, { directory: files.directory, node, ...(stopped ? { stopped } : {}),
     options: { approve, approvalMode: 'policy', journalMode: open ? 'open' : 'create' } });
+  const finalize = world.finalize;
+  world.finalize = async (...args) => {
+    const finalized = await finalize(...args);
+    bindCommitmentWindow(finalized.session.artifactJournal, (job) => {
+      const purchase = purchases.get(job);
+      return purchase && { agreementHash: purchase.agreementHash, agreement: { terms: { deadline: T0 + 86_400_000 } } };
+    }, now);
+    return finalized;
+  };
   const { session } = await world.finalize();
   inputs.sourceBinding = JSON.parse(canonicalize(session.transport.transportBinding));
   const buyerBinding = { ...buyerBindingBase, ...Object.fromEntries(SHARED_BINDING_MEMBERS.map((key) => [key, inputs.sourceBinding[key]])) };

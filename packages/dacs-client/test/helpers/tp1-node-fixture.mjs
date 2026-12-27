@@ -32,16 +32,21 @@ export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorde
  * `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain.
  */
 export function scriptedNode(own = null) {
-  // `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1,
+  // Tests copy this function's text into a child program, so it uses nothing but the answers imported above and Node itself. The hash
+  // below is that of `testBlockHash` in node-transaction-answer.mjs.
+  const { createHash } = process.getBuiltinModule('node:crypto');
+  const blockHash = number => (Number(number) === 1 ? 'b'.repeat(64) : createHash('sha256').update(`TEST-block:${number}`).digest('hex'));
+  // `blockHash(number)` is the hash of a block above zero. Each has its own and names the one before it, as every node does. A world with blocks
+  // of its own replaces it. `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1, blockHash,
     head: 1, headReads: 0, reportedHeight: 7, afterHeadRead: null, version: '0.9.8', room10: null };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
   const recordedBlock = number => {
     const answer = recordedAnswer('getBlockByNumber');
-    Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response, { number, hash: node.blockHash(number) });
+    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: Number(number) === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1), ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {

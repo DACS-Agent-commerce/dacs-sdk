@@ -6,7 +6,6 @@ import { ARTIFACT_SEPARATORS, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 
 const { jsonResponse } = await import('./seller-node-wallet-world.mjs');
 const { recordedReads } = await import('../../../dacs-client/test/helpers/tp1-node-fixture.mjs');
-const { TP1_APPROVED_IDENTITY_RECORD } = await import('@kynesyslabs/dacs/wire');
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
 
 /** Past the kit host's five-minute attempt lease, in whole seconds as block times are. */
@@ -53,8 +52,8 @@ function laterBlocks(r) {
     const [hash, block] = [...blocks].find(([, entry]) => message === 'getBlockByNumber' && entry?.number === data.blockNumber) ?? [];
     if (!block) return undefined;
     const { response } = JSON.parse(recordedReads.reads.find((read) => read.message === message).rawAnswer);
-    Object.assign(response, { number: block.number, hash: sha256Hex(`TEST-block:${block.number}`) });
-    Object.assign(response.content, { timestamp: block.seconds, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [hash] });
+    Object.assign(response, { number: block.number, hash: r.node.blockHash(block.number) });
+    Object.assign(response.content, { timestamp: block.seconds, previousHash: r.node.blockHash(block.number - 1), ordered_transactions: [hash] });
     return answer(response);
   };
 }

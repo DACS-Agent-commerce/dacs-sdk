@@ -3,6 +3,7 @@
 // holding the seller's signed Listing CREATE and answering the node's signed enrollment proofs. Fixture values prove wiring only;
 // none is a production default.
 import { readFileSync } from 'node:fs';
+import { testBlockHash } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { startCliFixtureNode } from './cli-fixture-node.mjs';
 import { entryFor, signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { LISTING_ID, adoptedStageFields, publishedCreate, sellerDataDirectory, signedListing, writeConfig } from './listing-publish-world.mjs';
@@ -10,9 +11,9 @@ import { LISTING_ID, adoptedStageFields, publishedCreate, sellerDataDirectory, s
 const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
 
 const ENROLLMENT_METHOD = 'getParticipantEnrollmentProof';
-/** The block a fixture enrollment proof is signed at; the fixture node answers every block above zero with ENROLLMENT_BLOCK_HASH. */
+/** The block a fixture enrollment proof is signed at; ENROLLMENT_BLOCK_HASH is that block's hash on the fixture node. */
 export const ENROLLMENT_HEIGHT = 120345;
-export const ENROLLMENT_BLOCK_HASH = 'b'.repeat(64);
+export const ENROLLMENT_BLOCK_HASH = testBlockHash(ENROLLMENT_HEIGHT);
 /** The published test-only enrollment attestation key `{ seedLabel, trustedNode }`. */
 export const TEST_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
 /** Hand-set receipt fee ceilings for fixture configs. */

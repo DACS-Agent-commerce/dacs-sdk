@@ -1,3 +1,4 @@
+import { bindCommitmentWindow } from '../../src/devnet-demo/commitment-window.mjs';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import { seller as fixtureSeller, buyer as fixtureBuyer } from './protocol-fixture.mjs';
@@ -50,6 +51,8 @@ export async function anchorFixture({writer,signRpc=null,artifactKinds=['Finalit
    if(approval===undefined){captured.push(structuredClone(request.params[0]));await controls.approval?.(request.params[0]);}
    if(!checked(approval===undefined?authorize:heldChecks.get(approval)))return WITHDRAWN;
    if(controls.request)return controls.request(request.params[0]);return {success:false,error:{code:'capture-without-signing'}};}}),network:pins.network,signer:writer,now,vetMode,passiveSource},{reader:controls.reader,signRpc,...(sleep?{sleep}:{})}));
+ const deadline=now()+86_400_000;
+ bindCommitmentWindow(journal,()=>({agreementHash:'a'.repeat(64),agreement:{terms:{deadline}}}),now);
  const artifact=jobId=>core.signComponentArtifact({finalityCommitmentVersion:'1',jobId,agreementHash:'a'.repeat(64),listingRef:{listingId:'TEST-publication',version:1,contentHash:'b'.repeat(64)},parties:[fixtureBuyer.claim,seller],pattern:'fixed-price',createdAt:now()},core.FINALITY_COMMITMENT_SEPARATOR,{signer:seller,algorithm:'ed25519',sign:writer.sign});
  const publish=async(anchor,jobId)=>anchor.publish({logicalAddress:core.finalityCommitmentAddress(jobId),artifact:await artifact(jobId),artifactKind:'FinalityCommitmentRecord'});
  return {owner,seller,journal,sourceJournal,captured,controls,source,open,publish,artifact};
