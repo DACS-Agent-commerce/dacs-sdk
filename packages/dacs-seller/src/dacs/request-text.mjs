@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { admitRawJson, canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, inspectWireOperation, DACS_SELLER_HTTP_PATHS as paths, DACS_SELLER_SESSION_PATHS as sessions } from '@kynesyslabs/dacs/wire';
 import { assertNewText } from '../util/combining.mjs';
-import { savedAgreementOf } from '../util/saved-text.mjs';
+import { isSavedText, savedAgreementOf } from '../util/saved-text.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
 import { signedProjectionOfText } from './commit-on-signature.mjs';
 
@@ -127,11 +127,11 @@ function stripSavedJobFields(wire, agent, path, jobId, payload) {
   const session = agent?.durableSessionOf?.(jobId) ?? null;
   let known = session?.jobId === jobId;
   if (session?.jobId === jobId) {
-    if (path === paths.proposals && isDeepStrictEqual(payload.proposal, session.proposal)) {
+    if (path === paths.proposals && isSavedText(payload.proposal, session.proposal)) {
       delete rest.proposal;
       changed = true;
     }
-    if ((path === paths.proposals || path === paths.context) && isDeepStrictEqual(payload.buyerIdentityBundle, session.buyerBundle)) {
+    if ((path === paths.proposals || path === paths.context) && isSavedText(payload.buyerIdentityBundle, session.buyerBundle)) {
       delete rest.buyerIdentityBundle;
       changed = true;
     }

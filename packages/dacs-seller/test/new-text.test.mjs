@@ -89,6 +89,25 @@ test('a retained job admits its own proposal text after restart and checks every
   assert.throws(() => ask({ jobId, signedProjectionText: '{"s":"' + '\\u0315'.repeat(31) + '"}' }), refused);
 });
 
+for (const [route, field, savedField] of [
+  ['proposals', 'proposal', 'proposal'],
+  ['proposals', 'buyerIdentityBundle', 'buyerBundle'],
+  ['context', 'buyerIdentityBundle', 'buyerBundle'],
+]) {
+  test(`compare the complete saved ${field} in canonical form on ${route}`, async () => {
+    const { checkRequestText } = await import('../src/dacs/request-text.mjs');
+    const jobId = agreement.jobId, value = { label: 'e\u0301', note: marks(31) };
+    const saved = { ...value, label: 'é' };
+    const ask = row => checkRequestText({
+      agent: { durableSessionOf: () => row }, path: '/dacs/v1/agreements/' + route, body: { jobId, [field]: value },
+    });
+    assert.throws(() => ask({ jobId }), refused);
+    assert.throws(() => ask({ jobId, get [savedField]() { throw new Error('unreadable'); } }), refused);
+    assert.throws(() => ask({ jobId, [savedField]: { ...saved, label: 'e' } }), refused);
+    ask({ jobId, [savedField]: saved });
+  });
+}
+
 test('a paid session reopens with its original report and completes from those bytes', async t => {
   const { durableFixture } = await import('./helpers/durable-state-fixture.mjs');
   const { canonicalize } = await import('@kynesyslabs/dacs');
