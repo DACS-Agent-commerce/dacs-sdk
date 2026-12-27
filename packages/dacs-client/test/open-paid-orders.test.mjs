@@ -812,3 +812,36 @@ test('a foreign order matches the buyer wallet regardless of letter case', async
   next.restart();
   await warning(next.prepare(), [held], 'unresolved_payment');
 });
+
+for (const [form, own, foreign] of [
+  ['no 0x', wallet.slice(2).toUpperCase(), other.slice(2)],
+  ['surrounding spaces', `\t${wallet} \n`, ` ${other}\n`],
+]) test(`an address saved with ${form} is read as the wallet it names`, async t => {
+  const w = world(t, true);
+  const paid = previous(w, 'TEST-form-paid', 'settled_verified', { accountId: 'TEST-other', wallet: own });
+  previous(w, 'TEST-form-other', 'settled_verified', { accountId: 'TEST-other', wallet: foreign });
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [paid]);
+  const next = world(t, true, undefined, 2), held = previous(next, 'TEST-form-held', 'payment_handoff', { accountId: 'TEST-other', wallet: own });
+  await warning(next.prepare(), [held], 'unresolved_payment');
+  // Another purchase of the same wallet at the number of the cancelled transfer accounts for it.
+  const used = world(t, true), old = cancelled(used), key = 'TEST-form-elsewhere';
+  const operationId = previous(used, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
+  const consumption = { operationId, network: domain.network, nonce: 7, txHash: hashOf(key) };
+  used.coordinates.recordWalletNonceConsumption({ ...consumption, from: foreign });
+  assert.deepEqual((await used.prepare()).openPaidOrders.map(order => order.operationId), [old]);
+  used.coordinates.recordWalletNonceConsumption({ ...consumption, from: own });
+  assert.deepEqual((await used.prepare()).openPaidOrders, []);
+});
+
+test('an unreadable wallet on an order of another account keeps the notice and the hold', async t => {
+  const unreadable = '0x' + 'g'.repeat(64), w = world(t, true);
+  const paid = previous(w, 'TEST-unread-paid', 'settled_verified', { accountId: 'TEST-other', wallet: unreadable });
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [paid]);
+  const next = world(t, true, undefined, 2), held = previous(next, 'TEST-unread-held', 'payment_handoff', { accountId: 'TEST-other', wallet: unreadable });
+  await warning(next.prepare(), [held], 'unresolved_payment');
+  const used = world(t, true), old = cancelled(used), key = 'TEST-unread-elsewhere';
+  const operationId = previous(used, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
+  used.coordinates.recordWalletNonceConsumption({ operationId, from: unreadable, network: domain.network, nonce: 7, txHash: hashOf(key) });
+  assert.deepEqual((await used.prepare()).openPaidOrders.map(order => order.operationId), [old]);
+});

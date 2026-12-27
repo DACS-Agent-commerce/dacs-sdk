@@ -29,13 +29,13 @@ export function usedByAgreementCreate(db, ops, row, terms) {
     || !Number.isSafeInteger(row.expected) || row.expected < 1 || row.expected !== row.fence + 1) return false;
   const candidates = db.prepare(`SELECT o.id, o.terms, o.state FROM operations o
     WHERE o.kind = 'purchase' AND o.id != ? AND CASE WHEN json_valid(o.terms) THEN
-      lower(json_extract(o.terms, '$.buyer.wallet')) = lower(?) AND json_extract(o.terms, '$.network') = ?
+      json_extract(o.terms, '$.network') = ?
       AND json_extract(o.terms, '$.domain.chainIdentity') = ? END
     AND EXISTS (SELECT 1 FROM operation_events e WHERE e.operation_id = o.id AND e.type = 'protocol_wallet_anchor_claimed'
       AND CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.nonce') END = ?)`);
-  for (const candidate of candidates.iterate(row.id, row.sender, row.network, chainIdentity, row.expected)) {
+  for (const candidate of candidates.iterate(row.id, row.network, chainIdentity, row.expected)) {
     const next = JSON.parse(candidate.terms);
-    if (next.domain.mode !== 'public-chain-read' || next.rail !== terms.rail || !usesNativeAgreementPayment({ terms: next })) continue;
+    if (!sameDemosAddress(next.buyer?.wallet, row.sender) || next.domain.mode !== 'public-chain-read' || next.rail !== terms.rail || !usesNativeAgreementPayment({ terms: next })) continue;
     const protocol = JSON.parse(candidate.state).protocol;
     if (!protocol?.agreement?.anchorReceipt && !protocol?.walletAnchorReceipt) continue;
     const claims = ops.history(candidate.id).filter(event => event.type === 'protocol_wallet_anchor_claimed');

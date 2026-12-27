@@ -2,7 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
 import { usedByAgreementCreate } from './paid-order-create.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
-import { sameDemosAddress } from './read-only-address.mjs';
+import { maybeSameDemosAddress, sameDemosAddress } from './read-only-address.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
 const delivered = new Set(['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'bundle-rejected']);
@@ -15,7 +15,8 @@ function readStore(read) {
   }
 }
 
-// A cancellation accounts for the handoff only with a saved confirmation for this wallet, chain and number.
+// A cancellation accounts for the handoff with a saved confirmation for this wallet, chain and number, or with a checked failed
+// execution of the reported transfer itself.
 function couldLand(row, events, terms) {
   const end = events.findLast(event => event.type === 'cancelled')?.data;
   const proof = end?.confirmedConsumption;
@@ -56,12 +57,13 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   // Read the payment and its status together. An operation may outlive its
   // coordinates, so a missing transfer cannot hide an order. With unreadable
   // terms, exclude a foreign account only when its recorded addresses identify
-  // other wallets. A matching address or no usable evidence keeps the hold.
+  // other wallets. A matching or unreadable address, or no usable evidence, keeps the hold.
   function scan({ id = '', accountId, terms }) {
     const { buyer, seller, listing } = readStore(() => orderTerms(terms));
     const hasWallet = `CASE WHEN json_valid(o.terms) THEN
       json_type(o.terms, '$.buyer.wallet') = 'text' AND json_extract(o.terms, '$.buyer.wallet') != '' END`;
-    return readStore(() => db.prepare(`SELECT o.id, o.terms, o.status, json_extract(o.state, '$.protocol.stage') AS stage,
+    const rows = readStore(() => db.prepare(`SELECT o.id, o.account_id AS account, CASE WHEN ${hasWallet} THEN json_extract(o.terms, '$.buyer.wallet') END AS wallet,
+        o.terms, o.status, json_extract(o.state, '$.protocol.stage') AS stage,
         json_extract(w.observation, '$.txStatus') AS failed, json_extract(w.observation, '$.txHash') AS observedHash,
         w.kind AS transfer, w.network, w.from_address AS sender, w.nonce_fence AS fence, w.expected_nonce AS expected,
         w.verified_at AS paidAt, w.reported_tx_hash AS txHash
@@ -69,31 +71,30 @@ export function createPaidOrderCheck({ db, ops, chain }) {
       WHERE o.kind = 'purchase' AND o.id != ? AND o.status IN
         ('settled_verified','payment_mismatch','payment_handoff','broadcast_reported','payment_uncertain','cancelled')
         AND CASE WHEN ${hasWallet} THEN
-          (o.account_id = ? OR lower(json_extract(o.terms, '$.buyer.wallet')) = lower(?))
-          AND (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
+          (json_type(o.terms, '$.seller.claim') IS NOT 'text' OR json_extract(o.terms, '$.seller.claim') IN ('', ?))
           AND (json_type(o.terms, '$.listing.listingId') IS NOT 'text' OR json_extract(o.terms, '$.listing.listingId') IN ('', ?))
-        ELSE o.account_id = ? OR coalesce((
-          SELECT max(CASE WHEN typeof(raw) = 'text'
-              AND length(lower(trim(raw))) = 66
-              AND substr(lower(trim(raw)), 1, 2) = '0x'
-              AND substr(lower(trim(raw)), 3) NOT GLOB '*[^0-9a-f]*'
-            THEN lower(trim(raw)) = lower(?) ELSE 1 END) FROM (
-            SELECT w2.from_address AS raw FROM write_coordinates w2 WHERE w2.operation_id = o.id
-            UNION ALL SELECT a.signer_address AS raw FROM approvals a WHERE a.operation_id = o.id
-            UNION ALL SELECT n.from_address AS raw FROM wallet_nonce_consumptions n WHERE n.operation_id = o.id
-          )
-        ), 1) END
-      ORDER BY o.created_at, o.rowid`).all(id, accountId, buyer.wallet, seller.claim, listing.listingId, accountId, buyer.wallet));
+        ELSE 1 END
+      ORDER BY o.created_at, o.rowid`).all(id, seller.claim, listing.listingId));
+    return rows.filter(row => row.account === accountId || (row.wallet === null ? recordedWallets(row.id) : [row.wallet])
+      .some(address => maybeSameDemosAddress(address, buyer.wallet)));
+  }
+
+  // The wallets recorded for an order whose terms name none; one unreadable entry when nothing is recorded.
+  function recordedWallets(id) {
+    const recorded = readStore(() => db.prepare(`SELECT from_address AS address FROM write_coordinates WHERE operation_id = ?
+      UNION ALL SELECT signer_address FROM approvals WHERE operation_id = ?
+      UNION ALL SELECT from_address FROM wallet_nonce_consumptions WHERE operation_id = ?`).all(id, id, id));
+    return recorded.length ? recorded.map(({ address }) => address) : [null];
   }
 
   // A verified payment by this wallet at this number can also be recorded
   // through a different purchase after the cancellation.
   function settledElsewhere(row, terms) {
-    return db.prepare(`SELECT 1 FROM wallet_nonce_consumptions n JOIN operations o ON o.id = n.operation_id
+    return db.prepare(`SELECT n.from_address AS sender FROM wallet_nonce_consumptions n JOIN operations o ON o.id = n.operation_id
       JOIN write_coordinates w ON w.operation_id = o.id AND w.reported_tx_hash = n.tx_hash
-      WHERE lower(n.from_address) = lower(?) AND n.network = ? AND n.nonce = ? AND o.id != ? AND o.status = 'settled_verified'
-        AND w.verified_at IS NOT NULL AND json_extract(o.terms, '$.domain.chainIdentity') = ? LIMIT 1`)
-      .get(row.sender, row.network, row.expected, row.id, terms.domain?.chainIdentity ?? null);
+      WHERE n.network = ? AND n.nonce = ? AND o.id != ? AND o.status = 'settled_verified'
+        AND w.verified_at IS NOT NULL AND json_extract(o.terms, '$.domain.chainIdentity') = ?`)
+      .all(row.network, row.expected, row.id, terms.domain?.chainIdentity ?? null).some(({ sender }) => sameDemosAddress(sender, row.sender));
   }
 
   function list(operation, signing = false, nonce) {
@@ -112,7 +113,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
           || usedByAgreementCreate(db, ops, row, terms))) continue;
         if (sameNumber(operation, terms, row, nonce)) atNumber++;
       }
-      if (unresolved.has(row.status) && terms.buyer.wallet.toLowerCase() === operation.terms.buyer.wallet.toLowerCase()) blocking ??= row;
+      if (unresolved.has(row.status) && maybeSameDemosAddress(terms.buyer.wallet, operation.terms.buyer.wallet)) blocking ??= row;
       const paid = row.status === 'settled_verified';
       const settled = paid && !row.paidAt ? readStore(() => {
         const event = ops.history(row.id).find(entry => entry.type === 'settled_verified');

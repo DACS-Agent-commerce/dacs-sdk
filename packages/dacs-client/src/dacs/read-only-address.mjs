@@ -22,6 +22,11 @@ export function sameDemosAddress(a, b) {
   try { return normalizeDemosAddress(a) === normalizeDemosAddress(b); } catch { return false; }
 }
 
+/** Whether both values may name one wallet: they do, or one of them cannot be read. */
+export function maybeSameDemosAddress(a, b) {
+  try { return normalizeDemosAddress(a) === normalizeDemosAddress(b); } catch { return true; }
+}
+
 /** Returns the Demos address of a did:demos:agent claim. Throws WalletFormatError for any other claim. */
 export function addressForClaim(claim) {
   // Only the leading "did" scheme is read case-insensitively; the method, "agent" and the key stay case-sensitive.
