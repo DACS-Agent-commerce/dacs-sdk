@@ -222,7 +222,11 @@ for (const [stop, { arm, wait = (settling) => settling, status, rows = null }] o
   ['the process stops right after the save', { arm: (w) => new Promise((reached) => { atSettlementRead(w, () => { reached(); return new Promise(() => {}); }); }),
     wait: (_settling, reached) => reached, status: 'broadcast_reported' }],
   ['the intent row is observed and the lane row is not', { arm: failLaneWriteOnce, status: 'broadcast_reported', rows: ['observed', 'broadcast-started'] }],
-  ['the purchase is settled and its nonce work is not done', { arm: (w) => atSettlementRead(w, (read) => { w.failEntries(); return read(); }), status: 'settled_verified' }],
+  ['the purchase is settled and its nonce work is not done', { arm: (w) => atSettlementRead(w, async (read) => {
+    const observation = await read();
+    w.failEntries(); // The next journal scan reconciles the saved settlement's nonce.
+    return observation;
+  }), status: 'settled_verified' }],
 ]) {
   test(`a settling that ends when ${stop} is finished by the next call`, async (t) => {
     const { w, p, request } = await leftBeforeStop(t);
