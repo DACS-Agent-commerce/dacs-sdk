@@ -78,7 +78,7 @@ export async function pollPayment({ protocol, route, payload, now, budget, minim
       // rate-limited lookup, or a failed lookup after the lease, waits at least one full re-ask gap.
       if (lookup && !protocol().paymentProgress?.lateAfterLookup && (status === 503 || limited || lost) && id === selected() && paymentLookup(protocol(), id)) {
         const spaced = undecided || limited || leaseElapsed(protocol(), id, received);
-        if (spaced || status === 503) remember({ requestId: id, received, pause: spaced ? Math.max(REASK_GAP_MS, pause) : pause || FIRST_PAUSE_MS, lookup: spaced },
+        if (spaced || (status === 503 && running(answer))) remember({ requestId: id, received, pause: spaced ? Math.max(REASK_GAP_MS, pause) : pause || FIRST_PAUSE_MS, lookup: spaced },
           pendingSendTimes(protocol(), id, received));
       }
       throw error;
