@@ -1,6 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { isProvenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
+import { unsignedProofOf } from '../src/devnet-demo/retained-resume.mjs';
 import { endedVetWrite, onlyVetIntent, vetDecisionHistory } from '../src/devnet-demo/unsigned-vet.mjs';
 
 const hash = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -34,6 +37,27 @@ function history(...questions) {
   const written = rows.map(row => ({ request: row.request, approvalHash: row.approvalHash, approved: row.decision === 'approved' }));
   return vetDecisionHistory({ rows, attempts, written }, logicalAddress, true, () => true, () => {});
 }
+
+test('an earlier operator question keeps the first Vet intent held', async t => {
+  const { request, approvalHash } = question(null, false).rows[0];
+  const record = { format: 'dacs-node2-operator-approval-evidence/v1', approvalMode: 'policy', decision: 'rejected',
+    policyReason: 'cancellation-unknown', requestBytes: JSON.stringify(request), approvalHash };
+  const ledger = parsePolicyLedger(JSON.stringify(record) + '\n');
+  const history = vetDecisionHistory(ledger, logicalAddress, true, () => true, () => {});
+  const signRpc = t.mock.fn(), reopen = t.mock.fn();
+  const anchor = {
+    claim: writer, owner, keyFor: () => key, signRpc, withheldReopen: { reopen },
+    journal: { withWalletLock: (_, read) => read(), get: () => intent },
+    retainedValidInVetMode: () => true, signedNothing: () => true, hasOperationHistory: () => false,
+    approvedCreateRequests: () => history,
+    snapshot: () => ({ sourceRows: [], walletRows: [[key, intent]], classify: () => 'unsigned' }),
+  };
+  const proof = await unsignedProofOf(anchor, { logicalAddress, artifactKind }, () => true);
+  assert.deepEqual({ signatures: signRpc.mock.callCount(), sends: reopen.mock.callCount(), releases: Number(isProvenUnsignedAbsence(proof)) },
+    { signatures: 0, sends: 0, releases: 0 });
+  assert.equal(proof, null);
+  assert.deepEqual(history.map(({ vetEnd, pending }) => [vetEnd, pending]), [[null, true]]);
+});
 
 test('the first Vet decision belongs to the exact saved CREATE and its seller', () => {
   for (const [yes, row] of [[false, denial], [true, intent]]) {

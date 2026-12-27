@@ -18,7 +18,7 @@ export function vetDecisionHistory({ rows, attempts, written }, address, asked, 
     const row = byRequest.get(line.request);
     if (line.request?.content?.logicalAddress !== address) return row?.operationId ? { ...line, operationId: row.operationId } : line;
     const attempt = attempts.get(row?.attemptId);
-    if (!row || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null, pending: true };
+    if (!row || row.openQuestion || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null, pending: true };
     if (!attempt) return { ...line, vetEnd: !row.policy && row.decision === 'rejected' ? 'declined' : null };
     const closed = attempt.outcome === 'released' && attempt.approvalHash === row.approvalHash;
     const declined = closed && attempt.answered && !attempt.manual && !attempt.reservation && attempt.reason === 'manual-declined';

@@ -213,6 +213,18 @@ test('an unanswered question alone ends the order; a saved approval beside it, o
   assert.deepEqual([effects(), w.ledger().lines.length], [[0, 0, 0, 1], question.length]);
 });
 
+test('an earlier operator question keeps its allocation across restart', async t => {
+  const f = await refusal(t, 'proof', 'released'), { w } = f, { lines } = w.ledger();
+  const at = lines.findIndex(line => line.policyReason === 'seller-record-missing');
+  const question = { ...lines[at], attemptId: undefined };
+  writeFileSync(f.ledger, [...lines.slice(0, at), question].map(line => JSON.stringify(line)).join('\n') + '\n');
+  f.resume();
+  await f.restart();
+  const { allocation } = f.state();
+  assert.deepEqual([w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, Number(allocation.state === 'released')], [0, 0, 0, 0]);
+  await f.heldAgain();
+});
+
 test('a key call without a wallet answer keeps the admission and its holds through restart and replay', async t => {
   const f = await refusal(t, null, 'lost');
   assert.equal(f.state().row.state, 'compensating');
