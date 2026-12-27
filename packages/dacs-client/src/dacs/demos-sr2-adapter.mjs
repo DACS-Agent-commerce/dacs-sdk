@@ -1,3 +1,4 @@
+import { checkStorageText } from './storage-text.mjs';
 import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
 // OFFLINE integration adapter, not a live Demos writer. Only marked literal
 // loopback reads are permitted. The adapter has no key and never broadcasts.
@@ -276,7 +277,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // receipt or a write pointer). Otherwise the node chose it (createdByTx), and
   // a writer-signed CREATE it names is not the writer's claim about this
   // address: its content is refused unmarked, never a contradiction (the source change).
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true, savedAgreement) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -330,6 +331,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const mark = pinned ? contradict : unmarked;
     if (signed.content.from !== owner) mark('transaction lacks the exact writer authorization');
     if (c.from !== owner || c.from_ed25519_address !== owner) (executedIsSigned ? mark : unmarked)('transaction lacks the exact writer authorization');
+    try { checkStorageText(native, op, signed.content.data?.[1], savedAgreement, saved?.artifact); }
+    catch { reject('invalid', 'native record exceeds combining-mark limit'); }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     const comparison = await withSignedReferenceBlock({ hash: txHash, sender: owner, signedContent: signed.content, transaction: tx,
       content: sourceBoundStorageComparison({ sourceCapability, expectedIdentity, authenticContent: signed.content, executedContent: c, authenticated: embedded || projected }),
@@ -385,7 +388,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection } = {}) {
+  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, savedAgreement } = {}) {
     const projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
@@ -398,7 +401,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         : embedded ? saved.authorizationMessage
         : native.createdByTx;
       const pinned = projection !== undefined || embedded;
-      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned);
+      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, savedAgreement);
       // The metadata now equals the authenticated CREATE's: another kind or
       // delivery scope there is the writer's contradiction, when the caller
       // pinned that CREATE (a node-chosen one is refused unmarked).
@@ -458,7 +461,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         if (saved.envelopeHash !== requested.envelopeHash || saved.hash !== requested.hash || saved.artifactKind !== requested.artifactKind) reject('conflict', 'immutable logical address already has different content or kind');
         return descriptor(saved);
       }
-      const existing = await read(requested.logicalAddress, { expectedWriter: requested.writer });
+      const existing = await read(requested.logicalAddress, { expectedWriter: requested.writer, savedAgreement: requested.artifact });
       if (existing.status === 'present') {
         if (exactHash(existing.artifact) !== requested.envelopeHash || existing.receipt.contentHash !== requested.hash) reject('conflict', 'immutable native record already has different content');
         const complete = { ...requested, scope, planId: exactHash([scope, requested.writer, requested.logicalAddress]), nativeAddress: existing.receipt.nativeAddress,
@@ -608,7 +611,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
     if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return unestablished;
     const native = await nativeRead(receipt.nativeAddress);
-    const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection);
+    const record = await authenticate(logicalAddress, expectedWriter, native, receipt.transactionRef.value, await retained(logicalAddress, expectedWriter), projection, true, artifact);
     // Authenticated: the native metadata and data equal the signed CREATE's.
     if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
     if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');

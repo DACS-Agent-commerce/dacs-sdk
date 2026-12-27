@@ -39,9 +39,10 @@ export async function readIssuedArtifacts({sourceCapability,writer,jobId,unknown
       records.push({ hash, status: 'indeterminate', reason: 'The wallet CREATE and its observation must agree.' });
       continue;
     }
-    const metadata=projection.content.data[1].metadata;
+    // The retained signed CREATE is the saved copy of its own artifact.
+    const {metadata,data:savedAgreement}=projection.content.data[1];
     try{
-      const record=await reader.read(metadata.logicalAddress,{expectedWriter:writer,expectedArtifactKind:metadata.artifactKind,signedProjection:projection});
+      const record=await reader.read(metadata.logicalAddress,{expectedWriter:writer,expectedArtifactKind:metadata.artifactKind,signedProjection:projection,savedAgreement});
       records.push({hash,status:record.status,record});
     }catch(error){records.push({hash,status:'indeterminate',reason:String(error.message).slice(0,240)});}
   }

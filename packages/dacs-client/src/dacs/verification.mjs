@@ -1,3 +1,4 @@
+import { checkSelectedListing } from '../util/purchase-text.mjs';
 import { createImmutableReadbacks } from '../util/immutable-readbacks.mjs';
 // Independent listing verification: directory hint -> chain readback -> SDK reader.
 // A listing is transactable only when every check passes; each check is
@@ -59,7 +60,8 @@ function rigRailResolution({ railRecord: { rail } }) {
 // validity and source admission are checked on every call.
 export function createListingVerifier({ directory, chain, now = () => Date.now(), cacheImmutable = false, observeBinding = null }) {
   const immutable=createImmutableReadbacks();
-  async function verify({ listingId, version, seller, purchaseId, fresh = false }) {
+  async function verify(query) {
+    const { listingId, version, seller, purchaseId, fresh = false } = query;
     if (!directory) throw new NotConfiguredError('DACS directory (DACS_DIRECTORY_ORIGIN)');
     if (!chain) throw new NotConfiguredError('Demos chain RPC (DACS_CHAIN_RPC_URL)');
     const checkedAt = now();
@@ -78,6 +80,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
       return refusedAtDirectory('not-found', { name: 'directory-summary', ok: false, detail: 'listing not in directory catalog' });
     }
     const detail = await directory.getListingDetail({ listingId, version, seller });
+    checkSelectedListing(query, detail);
     const detailHash = contentHash(detail);
     add('directory-detail-hash-matches-summary', detailHash === summary.contentHash, detailHash === summary.contentHash ? undefined : 'directory detail differs from its own summary');
     add('directory-coordinates-match', detail.listingId === listingId && detail.listingVersion === version && detail.seller?.identity?.presentedBy === seller);
@@ -98,6 +101,7 @@ export function createListingVerifier({ directory, chain, now = () => Date.now()
     const sellerAddress = addressForClaim(seller);
     const onChain = readback.status === 'found';
     add('chain-anchor-present', onChain, onChain ? undefined : `storage program ${readback.status}`);
+    if (onChain) checkSelectedListing(query, readback.data);
     const readbackMatches = onChain && canonicalize(readback.data) === canonicalize(detail);
     add('chain-readback-equals-directory-detail', readbackMatches);
     const ownerMatches = onChain && readback.owner === sellerAddress;

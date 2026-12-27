@@ -3,6 +3,8 @@
 // connector and authenticates the answer before any of it is returned. The caller saves what it needs and only then
 // calls `finish()`, which stores the answer snapshot; a later call with the same request ID gets that snapshot back,
 // verified again, with nothing sent. The client signs nothing and holds no key or capability of its own.
+import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
+import { assertNewText } from '../util/combining.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
@@ -56,6 +58,7 @@ function decodeDerived(header) {
   let value = null;
   try {
     const text = STRICT_UTF8.decode(bytes), parsed = JSON.parse(text);
+    assertNewText(parsed);
     if (canonicalize(parsed) === text) value = parsed;
   } catch { /* refused below */ }
   if (bytes.toString('base64url') !== header || !sameNames(value, ['envelope', 'request']) || !sameNames(value.envelope, ['payload', 'signature', 'delegation'])
@@ -216,6 +219,12 @@ export function createSellerSessionCommandClient({ endpoint, seller, connector, 
     try {
       const answer = await connector.send({ origin: endpoint, path, method: policy.method, headers, body: Buffer.from(attempt.text),
         deadlineMs: timeoutMs ?? policy.timeoutMs, maxResponseBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes, maxResponseHeaderBytes: RESPONSE_HEADER_MAX_BYTES, beforeTransmit });
+      // Stored replies return above. Lookups, late reports and explicit
+      // resumes use the payment route, which also admits retained text.
+      const skipAnswerTextCheck = isPaymentOrLaterRoute(route)
+        || (route === DACS_SELLER_HTTP_PATHS.state && Boolean(requestRecords.paymentStarted?.()));
+      if (!skipAnswerTextCheck) checkSellerAnswer(answer.body, undefined, route === DACS_SELLER_HTTP_PATHS.state ? requestRecords.savedPlan?.() : null,
+        route === DACS_SELLER_HTTP_PATHS.context ? requestRecords?.savedListing?.() : null);
       return { answer, attempt, route, replayed: false, readback };
     } catch (error) {
       if (error?.dispatched === false) {

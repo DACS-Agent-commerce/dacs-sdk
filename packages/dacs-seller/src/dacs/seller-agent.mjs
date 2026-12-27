@@ -60,6 +60,7 @@ import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { assertNewText } from '../util/combining.mjs';
+import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
   constructor(code, message, status = 422, options = {}) {
@@ -1253,9 +1254,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // The buyer-anchored Agreement and the reference that names it: the
   // fixture-substrate write by default, or the buyer's authenticated native
   // SR-2 CREATE with the opt-in capability (its receipt kept as `native`).
-  async function readBuyerAgreement(agreementAddress,buyer,agreementHash,signedProjection) {
+  async function readBuyerAgreement(agreementAddress,buyer,agreementHash,signedProjection,savedAgreement) {
     const reader=agreementAnchor??anchors,method=agreementAnchor?'readAgreement':'read';let read,returnedAgreementCause;
-    const input=agreementAnchor?{logicalAddress:agreementAddress,writer:buyer,agreementHash,...signedProjection===undefined?{}:{signedProjection}}:agreementAddress;
+    const input=agreementAnchor?{logicalAddress:agreementAddress,writer:buyer,agreementHash,...(signedProjection===undefined?{}:{signedProjection}),...(savedAgreement===undefined?{}:{savedAgreement})}:agreementAddress;
     try {read=await readAdmissionCapability({read:async(query,limits)=>{
       const value=await reader[method](query,limits);returnedAgreementCause=value?.cause;
       // A reader's diagnostic Error is kept separately from its bounded JSON
@@ -1270,14 +1271,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(status==='rejected'||status==='invalid')throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor does not authenticate the buyer write',422,{cause:returnedAgreementCause??read});
     if(status!=='present')throw new SellerAgentError('substrate_unavailable','SR-2 Agreement readback is unavailable',503,{cause:returnedAgreementCause??read});
     if(agreementAnchor){
-      // The capability's present answer is caller data: hash it before any
-      // commitment effect so malformed bytes are a definite refusal, not an
-      // uncertain transport outcome after a write.
-      try{contentHash(read.artifact);}catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor artifact is malformed',422,{cause});}
+      // The capability's present answer is caller data: check combining marks and
+      // hash it before any commitment effect so malformed bytes are a definite
+      // refusal, not an uncertain transport outcome after a write.
+      try{assertUnsavedText(read.artifact,savedAgreement);contentHash(read.artifact);}catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor artifact is malformed',422,{cause});}
       return{agreement:read.artifact,ref:read.ref,native:read.native};
     }
     let verdict;
-    try{verdict=verifyFixtureRecord(read,{logicalAddress:agreementAddress,expectedWriter:buyer});}
+    try{assertUnsavedText(read.artifact,savedAgreement);verdict=verifyFixtureRecord(read,{logicalAddress:agreementAddress,expectedWriter:buyer});}
     catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor is malformed',422,{cause});}
     if(verdict!=='valid')throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor is not the buyer write');
     return{agreement:read.artifact,ref:fixtureRef(agreementAddress,contentHash(read.artifact)),native:null};
@@ -1373,7 +1374,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
     const { agreement, ref: agreementRef, native } = early
       ? { agreement: candidate, ref: fixtureRef(agreementAddress, session.agreementHash), native: null }
-      : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection);
+      : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection, savedAgreementOf(session));
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
     // A fresh publication needs time for signing and inclusion. The wallet checks retained sends. Passive reads remain available.
     let commitmentRefusal = null;

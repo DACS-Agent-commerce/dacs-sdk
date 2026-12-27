@@ -926,3 +926,25 @@ test('an order agreed with thirty-one marks in its report title commits, retries
   agent.close();
 });
 
+test('commitment refuses a chain Agreement with thirty-one marks before normalizing it unless it matches the saved Agreement', async (t) => {
+  const over = '\u0315'.repeat(31);
+  const f = await commitmentFixture(t);
+  const { agent, agreement } = await f.prepare();
+  const bad = { ...structuredClone(agreement), extra: over };
+  f.controls.read = async () => ({
+    disposition: 'present',
+    artifact: bad,
+    ref: { anchor: { kind: 'storage-program', locator: core.fixedPriceAgreementLogicalAddress(agreement.jobId) }, contentHash: '0'.repeat(64) },
+    native: { source: 'TEST-native-agreement', evidenceMode: 'TEST-writer-proof', nativeAddress: 'stor-1', txRef: { kind: 'fixture-sr2-write', value: '0'.repeat(64) } },
+  });
+  const normalize = t.mock.method(String.prototype, 'normalize');
+  await assert.rejects(
+    agent.commit({ jobId: JOB }),
+    (error) => error.code === 'agreement_anchor_invalid' && error.status === 422,
+  );
+  assert.equal(normalize.mock.calls.some((call) => String(call.this) === over), false);
+  // Restoring the exact Agreement proceeds to commit.
+  f.controls.read = null;
+  assert.equal((await agent.commit({ jobId: JOB })).status, 'committed');
+  agent.close();
+});
