@@ -25,7 +25,7 @@ import { createCompletionRecords } from './seller-completion-records.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
-import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRouteKinds } from './explicit-resume.mjs';
+import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRequired, resumeRouteKinds } from './explicit-resume.mjs';
 import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { createRequestPlaces } from './seller-request-places.mjs';
@@ -465,7 +465,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       const { value } = outcome;
       const commitmentStop = !(res instanceof DispatchedAnswer) && (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH)
         && outcome.disposition === 'refused' && outcome.status === 503 && value?.error === 'seller_stopped'
-        && (value.cause === 'explicit_resume_required' || (value.cause === 'agreement_deadline_passed'
+        && ((value.cause === 'explicit_resume_required' && value.message === resumeRequired().message) || (value.cause === 'agreement_deadline_passed'
           && value.message === 'explicit_resume_refused: agreement_deadline_passed: the commitment is closed to transmission'));
       const text = auth.encode(JSON.stringify(commitmentStop ? { error: value.error, message: refusalMessage(value.message, value.cause) } : value));
       const expired = outlived(), sent = expired || res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
