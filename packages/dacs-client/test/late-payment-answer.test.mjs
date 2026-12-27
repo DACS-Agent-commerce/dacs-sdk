@@ -89,14 +89,16 @@ test('a late answer is used only under the seller\'s own proof over the exact co
 });
 
 test("the buyer's own program is never refused for its number of requests from a late report to the delivery, also after a restart", async (t) => {
-  const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true }), { b, p } = w, before = b.relayed(PAYMENTS).length;
+  // The saved progress pause elapses on the clock shared by the buyer and seller, including across restart.
+  const w = await paidReportLost(t, { approved: 8, paid: 9, hold: true, world: { paidHost: { ticking: true } } });
+  const { b, p } = w, before = b.relayed(PAYMENTS).length;
   const answers = () => b.relayed(PAYMENTS).slice(before).map(({ host }) => host.status);
   w.minute(31);
   const held = w.hold(), first = ask(b, savedReport(b));
   let asking = null;
   try {
     await held.reached;
-    // The program looks up and reports again every second while the payment runs.
+    // Each progress check looks up the payment and reports it again while the seller is working.
     for (const count of [10, 20]) {
       asking = outcomeOf(() => p.call('protocolRecheck'));
       for (const end = Date.now() + 45_000; answers().length < count && !answers().includes(429) && Date.now() < end;) await new Promise((resolve) => { setTimeout(resolve, 25); });
