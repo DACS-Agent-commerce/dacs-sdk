@@ -118,6 +118,21 @@ test('a restart closes the saved signed context refusal without another command'
   assert.deepEqual([world.commandSends(), world.signatures()], [sent, signatures]);
 });
 
+test('planning reads a saved answered context handoff even when the context step has no resolved result', async (t) => {
+  const { world, get, accept, plan } = await resolverWorld(t);
+  world.changeNext(CONTEXT, resignedAnswer(world, closedJob, 409));
+  world.failWrites(({ data }) => data?.stage === 'bootstrap-failed');
+  await assert.rejects(accept(), /the process stops at this store write/);
+  const { savedAnswer } = await import('../src/dacs/delegated-commands.mjs');
+  const p = get().state.protocol, saved = entry(p), sent = world.commandSends();
+  assert.deepEqual([p.contextAcceptance.resolved, saved.stage, saved.answerClass], [undefined, 'answered', 'failed-bootstrap']);
+  assert.throws(() => savedAnswer(saved), { code: 'context_job_closed', details: { status: 409 } });
+  world.failWrites(null);
+  world.restart();
+  await assert.rejects(plan(), { code: 'context_job_closed' });
+  assert.deepEqual([get().status, get().state.protocol.planned, world.commandSends()], ['agreement_rejected', undefined, sent]);
+});
+
 test('an unsigned 409 context_job_closed leaves the command and purchase open', async (t) => {
   const { world, get, accept } = await resolverWorld(t);
   const held = openAmounts(get());
