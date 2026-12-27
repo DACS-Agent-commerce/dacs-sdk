@@ -469,8 +469,9 @@ below):
    ended with no outcome or run out its lease at `now`. Its `reserve()` takes the
    next attempt under a nonce derived from the request and the attempt number, so
    two continuations take one attempt, and returns a `recover` effect. Once half
-   of `MAX_EFFECT_ATTEMPTS` ran out their lease it answers null: the rest is kept
-   for the buyer's requests.
+   of `MAX_EFFECT_ATTEMPTS` have lapsed, the seller pauses. For an accepted
+   payment, the seller can continue after a full lease interval without an
+   open attempt. This can repeat through all the attempts.
 
    While an attempt's lease (60 s by default) is live, another request for
    the operation is `seller_effect_pending` (503). The refused request's nonce
@@ -500,10 +501,10 @@ below):
    once its lease has run out, by the request that recovers it. Whichever is
    published first stands, so an attempt ended that way records nothing
    (`seller_effect_superseded`), and no attempt starts after an outcome. An
-   operation stops with `seller_effect_unresolved` (500) after 16 attempts
-   have been superseded, including when clean `null` ends occur between them.
-   There is no automatic reset: operator recovery must reconcile the operation
-   against the chain or delivery store first. An entry the journal did not
+   ordinary request gets `seller_effect_unresolved` (500) after 16 attempts
+   have been superseded, even with clean `null` ends between them. The seller's
+   own pass for an accepted payment can still continue after a full lease
+   without an open attempt. This does not reset the ordinary request limit. An entry the journal did not
    write (not a file, too large, a malformed outcome, attempt or end record,
    an outcome with no first attempt)
    fails closed (`seller_replay_guard_invalid`); an unreadable attempt is
