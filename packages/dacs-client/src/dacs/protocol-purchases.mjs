@@ -825,8 +825,8 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   // With an attempt id the route's unknown outcome becomes `suspended`, under the kept suspension when there is one; the attempt
   // counts are untouched, so it stays possibly dispatched.
   // A stop for an attempt that is no longer the route's unresolved one (a newer attempt replaced or answered it) records nothing.
-  // `resumePath` is the route a new suspension names for its resume, by default `path`.
-  function recordSuspension(cause, path, { attemptId, queuedOnly = false, resumePath = path } = {}) {
+  const resumeRoute = (cause, path) => cause === EXPLICIT_RESUME_REQUIRED && path === DACS_SELLER_HTTP_PATHS.commitmentSignature ? DACS_SELLER_HTTP_PATHS.commitments : path;
+  function recordSuspension(cause, path, { attemptId, queuedOnly = false, resumePath = resumeRoute(cause, path) } = {}) {
     const saved = transaction(db, () => {
       const seen = holder.get(), row = ops.get(seen.accountId, seen.id), protocol = row?.state.protocol;
       if (!row) throw new StaleProtocolCheck(seen);

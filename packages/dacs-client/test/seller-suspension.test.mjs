@@ -79,6 +79,18 @@ test('only the complete signed direct commitment notice identifies a withheld CR
   }
 });
 
+test('either commitment notice keeps the original request and names the ordinary commitment route for resume', async t => {
+  for (const path of [PATHS.commitments, PATHS.commitmentSignature]) {
+    const s = await storedWorld(t);
+    await assert.rejects(s.client({ respond: init => s.reply(init, 503, commitmentNotice) }).request(path, bodyFor(path)), isSuspended);
+    s.restart();
+    assert.deepEqual([s.record(path).lastClass, suspension(s).cause, suspension(s).path],
+      ['suspended', 'explicit_resume_required', PATHS.commitments]);
+    if (path === PATHS.commitmentSignature) assert.equal(s.record(PATHS.commitments), undefined);
+    assert.equal(s.fetches.length, 1);
+  }
+});
+
 test('a paid payment-stage purchase stopped by KILL with no withheld CREATE resumes by a named bare seller_stopped request without a hint or proof after KILL lifts', async t => {
   const s = await storedWorld(t, { paid: true, status: 'settled_verified', stage: 'payment-observed' });
   // The seller under KILL answers a signed bare seller_stopped: no withheld CREATE and no narrower cause.
