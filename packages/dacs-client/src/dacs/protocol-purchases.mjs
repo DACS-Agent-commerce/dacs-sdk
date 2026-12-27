@@ -1289,14 +1289,14 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (restoreResumeSuspension(holder)) throw withheldPaymentError();
     const paid = {}, { client, requestRecords } = delegatedClientOf(holder, selection, paid), pipe = { holder, client, requestRecords, failures: commandFailures() };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
-    const { state, commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
+    const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(selection.endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
       reaskContext: (prior) => contextCommand(pipe, DACS_SELLER_HTTP_PATHS.context, prior),
       propose: (body) => proposalCommand(pipe, body),
       agreementState: async (transportIdentity, { resumeSuspensionId, room } = {}) => {
         await settleProposal(pipe);
         return resumeSuspensionId ? resumeStateRead(pipe, transportIdentity, resumeSuspensionId, room)
-          : runCommand(pipe, selectedEffectEntry(holder.get().state.protocol, state, { transportIdentity }) ?? admitCommand(pipe, state, { transportIdentity }));
+          : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }), // P303B02B-AMEND-1216 A1: preserve the signed CREATE bytes.
       submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); return paymentCommand(pipe, payments, body); },
@@ -1500,13 +1500,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       return requestId;
     });
   }
-  // Check approval before reusing Agreement state. Only a timed out state read gets one more attempt with the same bytes.
-  // A running payment reuses its command and saves the verified handoff first. A withheld answer suspends even on replay.
+  // Reuse every saved answer, including refusals, except the progress of a running payment. Only a timed out state read gets one more
+  // attempt here, with the same bytes.
+  // A running payment uses the exact saved command. Save its verified handoff before the request snapshot.
+  // A withheld payment suspends the purchase, including when answered from the saved entry.
   async function runCommand({ holder, client, requestRecords, failures }, requestId, timeoutMs) {
     const p = holder.get().state.protocol, entry = p.delegatedCommandHandoffs[requestId];
     if (entry.answer && entry.refusal?.cause === EXPLICIT_RESUME_REQUIRED) { requestRecords.suspend(EXPLICIT_RESUME_REQUIRED, DACS_SELLER_HTTP_PATHS.payments); throw withheldPaymentError(); }
-    if (entry.answer && entry.route === DACS_SELLER_HTTP_PATHS.state && !entry.resumeOf)
-      failures.unsent(() => requestRecords.assertNotStopped(DACS_SELLER_SESSION_PATHS.commands, entry.route));
     if (entry.answer && !paymentLookup(p, requestId)) return savedAnswer(entry);
     if (entry.resumeOf && entry.route === DACS_SELLER_HTTP_PATHS.payments) return sendResume({ holder, client, requestRecords, failures }, requestId, entry);
     const sellerWrite = BINDING_GATED_ROUTES.has(entry.route) || entry.route === DACS_SELLER_HTTP_PATHS.commitmentSignature;
