@@ -19,6 +19,7 @@ import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { nativeWalletLaneKey, registerHeldTransportFacade } from '../../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
 import { walletLane, walletLaneKey } from '../../src/wallet/wallet-lane.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
 import { releaseNetworkInfo } from './network-info.mjs';
 import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS as RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
@@ -251,13 +252,14 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   // The purchase's transfer as the wallet signs it: `{ hash, content, signature }` with its true hash. `change` replaces members of the
   // content, as another transfer of the same purchase has them. A test that counts the wallet's own signatures does not see these.
   const { signHex } = wallet;
-  world.signedTransfer = (purchase, change = {}) => signedTransaction({ ...transferContent(world.coordinates.get(purchase.operationId)), ...change }, signHex);
+  const payment = (purchase) => walletPaymentContent(world.coordinates.get(purchase.operationId).payload.content);
+  world.signedTransfer = (purchase, change = {}) => signedTransaction({ ...payment(purchase), ...change }, signHex);
   const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
 
   // The node answers one transfer under `hash`: executed, pending, not-found or failed, as version 1.0.0-rc.33 does. Its `content` is the purchase's saved tuple
   // unless a test gives another, and its signature is the wallet's over `hash` unless a test gives the one that was sent.
   const node = {
-    set(purchase, { hash, mode = 'executed', content = transferContent(world.coordinates.get(purchase.operationId)), signature = signatureOf(hash) }) {
+    set(purchase, { hash, mode = 'executed', content = payment(purchase), signature = signatureOf(hash) }) {
       const answer = NODE_MODES[mode];
       if (!answer) throw new Error(`TEST unknown node mode ${mode}`);
       applyNode = (native) => {
@@ -275,10 +277,10 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.node = node;
 
   // The rows the native transport leaves when the wallet sends the purchase's payment: the lane row, then the intent row.
-  world.sendRecorded = async (purchase, { stage = 'broadcast-accepted', hash, nonce, laneOnly = false } = {}) => {
+  world.sendRecorded = async (purchase, { stage = 'broadcast-accepted', hash, nonce, laneOnly = false, content = payment(purchase), signature = signatureOf(hash) } = {}) => {
     const coords = world.coordinates.get(purchase.operationId);
-    const content = transferContent({ ...coords, expectedNonce: nonce ?? coords.expectedNonce });
-    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content, signature: signatureOf(hash) }, networkBinding: await world.native.source.observeBinding() };
+    if (nonce !== undefined) content = { ...content, nonce };
+    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content, signature }, networkBinding: await world.native.source.observeBinding() };
     await world.durable.put(nativeWalletLaneKey(world.native.source.pins, coords.from), row);
     if (!laneOnly) await world.durable.put(`devnet/native-transfer/${hash}`, row);
     return row;
