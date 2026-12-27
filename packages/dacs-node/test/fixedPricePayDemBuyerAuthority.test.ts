@@ -335,6 +335,50 @@ describe("the Listing at the first DEM payment authority", () => {
     },
   );
 
+  it.each(["missing", "different", "unverified", "unavailable"])(
+    "waits for the receipt of changed content when it is %s", async (part) => {
+      const adapter = publication();
+      const changed = { ...listing(), listingVersion: 2 };
+      adapter.readAnchor.mockResolvedValueOnce(changed);
+      if (part === "missing") adapter.resolveDemosAnchorReceipt.mockResolvedValueOnce(null);
+      if (part === "different") adapter.resolveDemosAnchorReceipt.mockResolvedValueOnce({
+        logicalAddress: listingAddress(SELLER, "stored-result", 1), nativeAddress: LISTING_REF,
+        writer: SELLER, contentHash: LISTING_HASH,
+      });
+      if (part === "unverified") adapter.verifyDemosAnchorReceipt.mockResolvedValueOnce(false);
+      if (part === "unavailable") adapter.resolveDemosAnchorReceipt.mockRejectedValueOnce(new Error("unavailable"));
+      await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+        status: "pending-retry", reasonCode: "pay-dem-listing-recheck-unavailable",
+      });
+      expect(adapter.resolveDemosAnchorReceipt.mock.calls).toEqual([[{
+        logicalAddress: listingAddress(SELLER, "stored-result", 1), nativeAddress: LISTING_REF,
+        writer: SELLER, contentHash: contentHash(changed),
+      }]]);
+      await expect(resolveAt(DEADLINE, {}, adapter)).resolves.toMatchObject({ jobId: JOB_ID });
+    },
+  );
+
+  it.each(["signer", "signature", "changed signature", "canonical form", "marker receipt"])(
+    "waits for an authenticated Listing and %s", async (part) => {
+      const adapter = publication(part === "marker receipt");
+      if (part === "signer") adapter.readAnchor.mockResolvedValueOnce({
+        ...listing(), signature: { ...listing().signature, signer: BUYER },
+      });
+      if (part === "signature") adapter.readAnchor.mockResolvedValueOnce({
+        ...listing(), signature: { ...listing().signature, value: "AA" },
+      });
+      if (part === "changed signature") adapter.readAnchor.mockResolvedValueOnce({
+        ...listing(), listingVersion: 2, signature: { ...listing().signature, value: "AA" },
+      });
+      if (part === "canonical form") adapter.readAnchor.mockResolvedValueOnce({ ...listing(), extra: BigInt(1) });
+      if (part === "marker receipt") adapter.verifyDemosAnchorReceipt.mockResolvedValueOnce(true).mockResolvedValueOnce(false);
+      await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+        status: "pending-retry", reasonCode: "pay-dem-listing-recheck-unavailable",
+      });
+      await expect(resolveAt(DEADLINE)).resolves.toMatchObject({ jobId: JOB_ID });
+    },
+  );
+
   it("ends at the Agreement deadline when the Listing read fails", async () => {
     let now = DEADLINE;
     const adapter = publication();
