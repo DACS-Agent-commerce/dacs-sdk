@@ -1013,7 +1013,7 @@ test('a failed transaction ends a purchase only when it sends its price to its p
     await staysHeld(w, p, name);
     assert.deepEqual([failureChecks(w, p), w.operation(p).status], [[], 'payment_uncertain'], name);
   }
-  await w.sendRecorded(p, { hash: OTHER });
+  await w.sendRecorded(p, { hash: OTHER, content });
   assert.equal(await report('its own', content), 'execution_failed');
   world.other = await w.seedCommitted('TEST-other', { createNonce: p.createNonce });
   const reported = { ...w.db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?').get(p.operationId), operation_id: world.other.operationId, observation: null }, names = Object.keys(reported);

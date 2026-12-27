@@ -1,3 +1,5 @@
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
 import { fixtureApproval } from './approval-reader.mjs';
 // The client's public protocol factory and purchase service buying from the kit's composed seller host, through delivery, on one
 // loopback chain both parties write to and read back from. Nothing is fabricated for either party: the Agreement, the seller's
@@ -189,6 +191,7 @@ async function startWorldChain({ clock, directory }) {
   function transactionRead(hash) {
     const found = accepted().find((tx) => tx.hash === hash);
     if (!found) return { result: 400, response: 'error', require_reply: false, extra: null };
+    if (found.content.type === 'native') return envelope(nodeTransactionAnswer(found, { blockNumber: numberFor(hash) }));
     const tx = structuredClone(found);
     tx.status = 'confirmed'; tx.blockNumber = numberFor(hash);
     for (const k of ['amount', 'nonce', 'timestamp']) tx.content[k] = String(tx.content[k]);
@@ -373,11 +376,8 @@ function buyerWallet(world) {
   };
   /** Signs the saved handoff transfer of `operationId` with the chain's post-fork fields and sends it; returns its hash. */
   async function payTransfer(operationId) {
-    const { content: { type, from, to, amount, data, nonce, timestamp } } = world.coordinates().get(operationId).payload;
-    const content = { type, from, to, amount, data, nonce, timestamp, from_ed25519_address: from,
-      gcr_edits: [{ type: 'balance', operation: 'remove', account: from, amount, isRollback: false }, { type: 'balance', operation: 'add', account: to, amount, isRollback: false },
-        { type: 'balance', operation: 'remove', account: from, amount: String(OS_PER_DEM), isRollback: false }, { type: 'nonce', operation: 'add', account: from, amount: 1, isRollback: false }],
-      transaction_fee: { ...SIGNED_FEES } };
+    const { payload } = world.coordinates().get(operationId);
+    const content = walletPaymentContent(payload.content, CHAIN_FEES);
     const hash = sha(JSON.stringify(content));
     world.counts.buyerTransferSignatures++;
     const signed = { content, hash, signature: { type: 'ed25519', data: `0x${world.buyer.signBytes(Buffer.from(hash)).toString('hex')}` } };
