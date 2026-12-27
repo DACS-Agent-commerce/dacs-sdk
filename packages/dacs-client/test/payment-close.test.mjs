@@ -1047,16 +1047,16 @@ test('a failed transaction ends a purchase only when it sends its price to its p
 test('a failed transaction whose content cannot be read keeps the reported hash, and ends the purchase once it can', async (t) => {
   const world = await begun(t), { w, p } = world, content = transferContent(w.coordinates.get(p.operationId));
   const send = (args) => ({ ...content, data: ['native', { nativeOperation: 'send', args }] });
-  for (const [name, value] of [
-    ['no signed call', { ...content, data: undefined }],
-    ['no type', { ...content, type: undefined }],
+  for (const [name, value, expected = 'transaction_unconfirmed'] of [
+    ['no signed call', { ...content, data: undefined }, 'chain_unavailable'],
+    ['no type', { ...content, type: undefined }, 'chain_unavailable'],
     ['no call name', { ...content, data: ['native', { args: content.data[1].args }] }],
     ['no arguments', send(undefined)],
     ['an amount that is no text', send([content.to, { value: content.amount }])],
     ['a payee that is no address', { ...content, to: null }],
   ]) {
     const signed = w.signedTransfer(p, value);
-    assert.equal(await reportFailure(w, p, signed), 'transaction_unconfirmed', name);
+    assert.equal(await reportFailure(w, p, signed), expected, name);
     assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, failureChecks(w, p), eventsOf(w, p, 'pointer_rejected')], ['broadcast_reported', signed.hash, [], []], name);
     await blocked(w, name);
   }
