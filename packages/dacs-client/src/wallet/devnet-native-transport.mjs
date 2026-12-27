@@ -14,6 +14,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
 import { fetchBoundedJson, observeWithDeadline, settleOnAbort, responseBytesOf } from '../util/http.mjs';
+import { createRequestChainChecks } from './request-chain-check.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { failureUsesNumber } from './reference-block-window.mjs';
@@ -557,11 +558,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const locked = tracked(() => activeRig()?.readOnly === true ? read() : journal.withWalletLock('devnet/source-read/'+declaration?.bindingId, read));
     return signal ? settleOnAbort(locked, signal) : locked;
   };
-  const observe = async (path,body,{signal,maxBytes=SOURCE_READ_MAX_BYTES}={}) => {
+  const requestChecks = createRequestChainChecks({ context, now, monotonicNow });
+  const observe = async (path,body,{signal,maxBytes=SOURCE_READ_MAX_BYTES,chainCheck}={}) => {
     network.assertSame();
     if(!Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>SOURCE_READ_MAX_BYTES) fail('invalid_params','a read byte limit is an integer from 1 to 4 MiB');
     return sourceRead(signal,async()=>{
-      await makeBinder(false,signal).bind();
+      await requestChecks.check(chainCheck,()=>makeBinder(false,signal).bind());
       if(path !== '/' && !/^\/storage-program\/stor-[0-9a-f]{40}$/.test(path)) fail('readonly_only','only bounded native storage reads are supported');
       const message = body?.params?.[0]?.message;
       const own = path === '/' && body?.method === 'nodeCall' && message === OWN_PROGRAMS_MESSAGE;
@@ -1680,7 +1682,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     async binding(request) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
-      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.numberUsed,request.keepUsed); }
+      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();
@@ -2215,16 +2217,24 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // Server-only, read-free proof: even an acquiring lease or finishing RPC can still issue evidence.
       // An expired lease with no running confirm/broadcast can issue nothing (claimLease); fenced() frees it.
       isWalletIdle:(address)=>{ const l=byAddress.get(address); return ADDRESS.test(address??'') && !closed && (!l || (l.expiresAt<=now() && l.busy===0)) && inFlight.size===0; },
-      // observeBinding({signal, timeoutMs}) and readRpc(path, body, {signal, maxBytes}) take the
-      // journal lock and the fence (sourceRead); a deadline or reply limit above the transport's is refused.
-      observeBinding:async({signal,timeoutMs:bindTimeoutMs=timeoutMs}={})=>{
+      // Only a current binding for this request and connection lets observeBinding answer without a node read, journal lock
+      // or fence. A miss or expiry goes through sourceRead, as does each readRpc. Both enforce the transport's limits.
+      observeBinding:async({signal,timeoutMs:bindTimeoutMs=timeoutMs,chainCheck}={})=>{
         network.assertSame();
         if(!Number.isSafeInteger(bindTimeoutMs) || bindTimeoutMs<1 || bindTimeoutMs>timeoutMs) fail('invalid_params','an observation deadline is an integer from 1 to the transport timeout');
-        return sourceRead(signal,()=>makeBinder(false,signal,bindTimeoutMs).bind());
+        if(chainCheck!==undefined){
+          signal?.throwIfAborted();
+          const pending=requestChecks.kept(chainCheck);
+          const kept=await (signal ? settleOnAbort(pending,signal) : pending);
+          signal?.throwIfAborted();
+          if(kept)return kept;
+        }
+        return sourceRead(signal,()=>requestChecks.check(chainCheck,()=>makeBinder(false,signal,bindTimeoutMs).bind()));
       },
       readRpc:(path,body,options)=>observe(path,body,options),
-      chainReader:()=>{
-        const reader=createDemosChainReader({rpcUrl:pinned.endpoint,network:pinned.network,pinnedIdentity:pinned.chainIdentity,fetchImpl:async(url,options={})=>new Response(JSON.stringify(await capability.readRpc(new URL(url).pathname,options.body?JSON.parse(options.body):undefined,{signal:options.signal})),{status:200,headers:{'content-type':'application/json'}})});
+      // `chainCheck()`, asked at each read, names the request that read belongs to, or undefined.
+      chainReader:({chainCheck=()=>undefined}={})=>{
+        const reader=createDemosChainReader({rpcUrl:pinned.endpoint,network:pinned.network,pinnedIdentity:pinned.chainIdentity,fetchImpl:async(url,options={})=>new Response(JSON.stringify(await capability.readRpc(new URL(url).pathname,options.body?JSON.parse(options.body):undefined,{signal:options.signal,chainCheck:chainCheck()})),{status:200,headers:{'content-type':'application/json'}})});
         async function observeTransfer(hash,purchase=false,options){
           options?.signal?.throwIfAborted();
           // A stopped write can leave just the lane, and a failed answer need not name its payer.
