@@ -103,8 +103,10 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       }
       assert.match(view, /ask again/i);
       // Before payment the buyer can ask only within both the order and seller session windows.
+      const { approvalSnapshot } = protocol.sessionBegin;
       const end = row.status === 'settled_verified' ? protocol.agreement.artifact.terms.deadline
-        : Math.min(Date.parse(row.expiresAt), protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability?.expiresAt ?? Infinity,
+        : Math.min(Date.parse(row.expiresAt), approvalSnapshot?.originalDeadline ?? Infinity, approvalSnapshot?.currentDeadline ?? Infinity,
+          protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability?.expiresAt ?? Infinity,
           protocol.agreement?.artifact.terms.deadline ?? protocol.planned?.draft.terms.deadline ?? Infinity);
       assert.ok(view.includes(new Date(end).toISOString()), view);
       return attempt.sentAt;
