@@ -385,8 +385,13 @@ test('verifyDealPassive supports both the joined anchor stage and retained payme
   const payOp = await payWorld.issue('TEST-join-passive');
   const request = await signPayment(payWorld, payOp);
   await payWorld.recordPasses(request.tx, CONFIRMING);
-  payWorld.node.set(payOp, { hash: request.hash, mode: 'executed', content: request.tx.content });
   payWorld.chainNonce = payOp.expectedNonce;
+  payWorld.node.set(payOp, differentSignature(request.tx));
+  assert.deepEqual(
+    await payWorld.service.verifyDealPassive({ accountId: payWorld.accountId, operationId: payOp.operationId, stage: 'payment' }),
+    { status: 'unavailable', stage: 'payment', operationId: payOp.operationId },
+  );
+  payWorld.node.set(payOp, { ...request.tx, mode: 'executed' });
   const payVerified = await payWorld.service.verifyDealPassive({ accountId: payWorld.accountId, operationId: payOp.operationId, stage: 'payment' });
   assert.deepEqual(payVerified, {
     status: 'verified',
