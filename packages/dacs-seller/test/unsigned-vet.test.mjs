@@ -98,13 +98,14 @@ test('only exact final policy reasons end a first Vet denial', () => {
   }
 });
 
-test('a first Vet fee cap closes a denial while an hourly limit waits', () => {
+test('a first Vet fee cap closes a denial while an hourly limit records neither a question nor a refusal', () => {
   const capped = policyHistory('write-fee-cap');
   assert.equal(proves(capped, denial), true);
   assert.equal(proves(capped, intent), false);
   for (const reason of ['hourly-write-limit', 'hourly-dem-limit']) {
     const waiting = policyHistory(reason);
-    assert.equal(waiting[0].pending, true);
+    assert.equal(waiting[0].pending, undefined);
+    assert.equal(waiting[0].vetEnd, null);
     assert.equal(proves(waiting, denial), false);
   }
 });
