@@ -38,6 +38,33 @@ function history(...questions) {
   return vetDecisionHistory({ rows, attempts, written }, logicalAddress, true, () => true, () => {});
 }
 
+function policyHistory(...reasons) {
+  const { request, approvalHash } = question(null, false).rows[0];
+  const text = reasons.map(policyReason => JSON.stringify({
+    format: 'dacs-node2-operator-approval-evidence/v1', approvalMode: 'policy', decision: 'rejected',
+    policyReason, requestBytes: JSON.stringify(request), approvalHash,
+  })).join('\n') + '\n';
+  return vetDecisionHistory(parsePolicyLedger(text), logicalAddress, true, () => true, () => {});
+}
+
+test('a first Vet fee cap closes a denial while an hourly limit waits', () => {
+  const capped = policyHistory('write-fee-cap');
+  assert.equal(proves(capped, denial), true);
+  assert.equal(proves(capped, intent), false);
+  for (const reason of ['hourly-write-limit', 'hourly-dem-limit']) {
+    const waiting = policyHistory(reason);
+    assert.equal(waiting[0].pending, true);
+    assert.equal(proves(waiting, denial), false);
+  }
+});
+
+test('a question without an attempt stays pending before a first Vet fee cap', () => {
+  const decisions = policyHistory('seller-record-missing', 'write-fee-cap');
+  assert.equal(decisions[0].pending, true);
+  assert.equal(decisions[1].vetEnd, 'refused');
+  assert.equal(proves(decisions, denial), false);
+});
+
 test('an earlier operator question keeps the first Vet intent held', async t => {
   const { request, approvalHash } = question(null, false).rows[0];
   const record = { format: 'dacs-node2-operator-approval-evidence/v1', approvalMode: 'policy', decision: 'rejected',

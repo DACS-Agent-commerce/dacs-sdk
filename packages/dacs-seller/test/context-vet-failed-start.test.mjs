@@ -12,7 +12,7 @@ const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs')
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
 
-// Pause negative cases before cleanup saves its proof. Change just the evidence
+// Pause before cleanup saves its proof. Change just the evidence
 // under test, then let the same host read it again before returning the place.
 async function failedStart(t, kind, pause = false) {
   const nonce = kind === 'nonce';
@@ -82,12 +82,27 @@ async function failedStart(t, kind, pause = false) {
     assert.deepEqual(await running.abortJob(jobId), { code: 'aborted' });
     check(1);
   };
+  const save = edited => {
+    writeFileSync(join(w.dataDirectory, 'seller-approvals.jsonl'), edited.map(line => JSON.stringify(line)).join('\n') + '\n');
+    return w.ledger().rows; // A malformed ledger would also hold the place.
+  };
+  const limit = async earlierQuestion => {
+    const cap = { ...refusal, policyReason: 'write-fee-cap' };
+    const decisions = earlierQuestion ? [{ ...refusal, policyReason: 'seller-record-missing' }, cap] : [cap];
+    const rows = save(lines.flatMap(line => line === refusal ? decisions : [line]));
+    if (earlierQuestion) assert.equal(rows.find(row => row.approvalHash === refusal.approvalHash).openQuestion, true);
+    store(db => db.exec('DROP TRIGGER stop_proof'));
+    assert.deepEqual(await running.abortJob(jobId), { code: earlierQuestion ? 'compensating' : 'aborted' });
+    check(earlierQuestion ? 0 : 1);
+    if (!earlierQuestion) return replay();
+    await close();
+    running = await w.start();
+    assert.deepEqual(await running.abortJob(jobId), { code: 'compensating' });
+    check(0);
+  };
   const held = async (...variants) => {
     for (const [index, edited] of variants.entries()) {
-      if (edited) {
-        writeFileSync(join(w.dataDirectory, 'seller-approvals.jsonl'), edited.map(line => JSON.stringify(line)).join('\n') + '\n');
-        w.ledger(); // A malformed ledger would also hold the place.
-      }
+      if (edited) save(edited);
       if (!index) store(db => db.exec('DROP TRIGGER stop_proof'));
       assert.deepEqual(await running.abortJob(jobId), { code: 'compensating' });
       check(0);
@@ -105,12 +120,22 @@ async function failedStart(t, kind, pause = false) {
     await journal(COMPOSITION_JOURNAL, handle => handle.withOwnedOrAcquiredLane(lane, () => handle.appendUnderLock(lane, key, record)));
     running = await w.start();
   };
-  return { lines, refusal, sign, end, replay, held, addHistory };
+  return { lines, refusal, sign, end, replay, held, limit, addHistory };
 }
 
 test('a final policy refusal frees the first Vet place once across restart and replay', async t => {
   const f = await failedStart(t, 'policy');
   await f.replay();
+});
+
+test('a first Vet fee cap returns one place across restart and replay', async t => {
+  const f = await failedStart(t, 'policy', true);
+  await f.limit(false);
+});
+
+test('a first Vet fee cap after an older question without an attempt keeps the place', async t => {
+  const f = await failedStart(t, 'policy', true);
+  await f.limit(true);
 });
 
 test('a policy refusal with an earlier approval for the address keeps the place', async t => {
