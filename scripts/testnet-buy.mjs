@@ -335,7 +335,16 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
-    seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
+    try {
+      seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
+    } catch (error) {
+      // The seller had started and reported its listener; only its readiness answer is missing.
+      if (error?.code === 'seller_not_ready') {
+        record.step('seller-start', 'ok');
+        error.step = 'seller-ready';
+      }
+      throw error;
+    }
     record.step('seller-start', 'ok');
     record.step('seller-ready', 'ok');
     stopIfLatched(latch, 'seller-ready');
