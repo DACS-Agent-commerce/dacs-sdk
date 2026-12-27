@@ -188,14 +188,15 @@ test('approvals abort <jobId> makes the host compensate that admission through t
 });
 
 test('a running host delivers the abort request of a job that stays compensating again on a later pass and keeps its file, beside a final request whose file it removes', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
-  // The operator approved the held write and its host was killed just before the signature. With that approval in the ledger the next
-  // host cannot prove that the key was not asked, so the row stays open.
-  const world = await startChildWorld(t), { child: killed, context } = await heldContext(world, { haltAt: 'signature' });
+  // The operator approved the held write and its host was killed after it asked the key and before the key answered. With that line in
+  // the ledger the next host cannot prove that nothing was signed, so the row stays open.
+  const world = await startChildWorld(t), { child: killed, context } = await heldContext(world, { haltAt: 'key-asked' });
   context.catch(() => {});
   await approveAsk(world, await killed.recorded('manualAsk'));
   await killed.recorded('halted');
   killed.signal('SIGKILL');
   assert.deepEqual(await killed.exited, { code: null, signal: 'SIGKILL' });
+  assert.equal(world.ledger().lines.at(-1).format, 'dacs-node2-seller-policy-wallet-asked/v1', 'the key was asked');
   const child = runStartChild(world);
   await child.buyer();
   await requested(world.dataDirectory, UNKNOWN_JOB);

@@ -184,6 +184,34 @@ test('an approved Vet write needs its own closed reservation and the versioned w
   f.aborted();
 });
 
+test('an unanswered question alone ends the order; a saved approval beside it, or an unreadable or older ledger, keeps the order held', async t => {
+  const f = await refusal(t, 'proof', 'released'), { lines } = f.w.ledger(), { w } = f;
+  assert.deepEqual([f.state().row.state, f.state().row.compensation.proof], ['compensating', null]);
+  f.resume();
+  const at = lines.findIndex(line => line.policyReason === 'seller-record-missing'), question = lines.slice(0, at + 1);
+  const [approved, sign] = lines.slice(at + 1);
+  assert.deepEqual([approved.decision, sign.signAuthorized], ['approved', true]);
+  const save = rows => writeFileSync(f.ledger, rows.map(line => JSON.stringify(line)).join('\n') + '\n');
+  const effects = () => [w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, w.manual.asked.length];
+  for (const rows of [[...question, approved], [...question, approved, sign], [...lines.slice(0, at), { ...lines[at], attemptId: undefined }]]) {
+    save(rows);
+    await f.heldAgain();
+  }
+  writeFileSync(f.ledger, 'TEST unreadable\n');
+  await f.heldAgain();
+  save([...question, approved]);
+  for (let start = 0; start < 2; start++) {
+    await f.restart();
+    await f.heldAgain();
+  }
+  assert.deepEqual(effects(), [0, 0, 0, 1]);
+  await f.restart(() => save(question));
+  assert.equal(f.state().row.state, 'aborted');
+  assert.equal(f.state().row.compensation.proof, 'no-effect');
+  assert.equal(f.state().allocation.state, 'released');
+  assert.deepEqual([effects(), w.ledger().lines.length], [[0, 0, 0, 1], question.length]);
+});
+
 test('a key call without a wallet answer keeps the admission and its holds through restart and replay', async t => {
   const f = await refusal(t, null, 'lost');
   assert.equal(f.state().row.state, 'compensating');

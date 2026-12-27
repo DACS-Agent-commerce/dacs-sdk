@@ -554,16 +554,40 @@ test('a host killed while the operator is asked about a first Vet write leaves a
   const buyer = await dying.buyer(), issued = await buyer.challenge(HELD_JOB);
   buyer.context(HELD_JOB, issued.body.sessionNonce).catch(() => {});
   await dying.recorded('manualAsk');
+  const { pending, decisions } = approvalPaths(world.dataDirectory);
+  const [name] = await eventually(() => { const names = readdirSync(pending).filter((file) => approvalIdOfName(file)); return names.length ? names : null; }, 'the question is published');
+  const { approvalId, approvalHash } = parseAskSummary(readFileSync(join(pending, name)));
+  // While that host lives it alone holds the seller state: a second start judges nothing.
+  const second = runStartChild(world);
+  assert.deepEqual({ ...await second.exited, stderr: second.stderr.text }, { code: 1, signal: null, stderr: '{"code":"seller_state_locked"}\n' });
+  assert.deepEqual([world.ledger().lines.map(ledgerStep), second.recordsOf('operatorAbort')], [[VET_HOLD], []]);
   dying.signal('SIGKILL');
   assert.deepEqual(await dying.exited, { code: null, signal: 'SIGKILL' });
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD], 'the question is open');
   await publishAbort(world.dataDirectory, HELD_JOB);
+  // The host that ends the job dies before it removes the request: the next start repeats that removal and nothing else.
+  const ending = runStartChild(world, { failures: ['killAfterOperatorAbort'] });
+  assert.deepEqual(await ending.recorded('operatorAbort'), { event: 'operatorAbort', jobId: HELD_JOB, code: 'aborted' });
+  assert.deepEqual(await ending.exited, { code: null, signal: 'SIGKILL' });
+  assert.deepEqual([abortFiles(world.dataDirectory), world.ledger().lines.map(ledgerStep)], [[`${HELD_JOB}.json`], [VET_HOLD]]);
   const next = runStartChild(world);
   assert.deepEqual(await next.recorded('operatorAbort'), { event: 'operatorAbort', jobId: HELD_JOB, code: 'aborted' });
   await next.host();
   assert.deepEqual([world.ledger().lines.map(ledgerStep), signingRequests(world), next.recordsOf('transactionSigned')], [[VET_HOLD], [], []]);
+  assert.deepEqual(abortFiles(world.dataDirectory), []);
   next.signal('SIGTERM');
   assert.deepEqual(await next.exited, { code: 0, signal: null });
+  // An answer to the old question that comes now asks no key, also after two more starts.
+  for (const start of ['the first later start', 'the second later start']) {
+    const later = runStartChild(world);
+    await later.host();
+    await publishFileExclusive(join(decisions, `${approvalId}.json`), JSON.stringify(decisionRecord({ approvalId, approvalHash, decision: 'approve', decidedAt: Date.now() })));
+    const again = await (await later.buyer()).challenge(HELD_JOB);
+    assert.notEqual(again.status, 200, start);
+    later.signal('SIGTERM');
+    assert.deepEqual(await later.exited, { code: 0, signal: null });
+    assert.deepEqual([world.ledger().lines.map(ledgerStep), signingRequests(world), later.recordsOf('transactionSigned')], [[VET_HOLD], [], []], start);
+  }
 });
 
 test('an abort request is delivered again in the awaited pre-listen pass after a restart and a raced continuation writes nothing; a compensating result keeps its file while the job stays fenced; a call that throws refuses startup as operator_abort_pending and keeps the file', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
