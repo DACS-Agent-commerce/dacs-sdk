@@ -138,19 +138,37 @@ test('a payment with an undecided answer is asked about again only after the gap
   const others = [[{ error: 'seller_stopped', message: 'TEST' }], [undefined, 500], [{ error: 'operation_uncertain', message: 'TEST', result: {} }], [{ error: 'operation_uncertain', message: 1 }]];
   b.changeNext(PAYMENTS, unsigned(...others[0]));
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const reportTime = recordOf(b, p, idsOn(b, PAYMENTS)[0]).sentAt;
   for (const [index, other] of [...others.slice(1), []].entries()) {
     assert.deepEqual([b.commandSends(PAYMENTS).length, recordOf(b, p, idsOn(b, PAYMENTS).at(-1)).undecided], [index + 1, undefined], `form ${index + 1} leaves no mark`);
     b.changeNext(PAYMENTS, unsigned(...other));
+    b.advanceBoth(1);
     await p.call('protocolRecheck');
   }
   const [[first]] = entriesOn(b, p), [last, { stage, refusal, answer }] = entriesOn(b, p).at(-1), before = paidAndWritten(b, p);
-  assert.deepEqual([stage, refusal, answer, recordOf(b, p, last).undecided], ['pending', undefined, undefined, true], 'the request stays open and nothing is saved as its answer');
+  assert.deepEqual([stage, refusal, answer, recordOf(b, p, last).undecided], ['pending', undefined, undefined, undefined], 'the request stays open and nothing is saved as its answer');
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'payment-observed'], 'the payment stands');
+  assert.equal(paymentHeaders(b).at(-1)['x-dacs-replay-only'], '1');
+  assert.equal(recordOf(b, p, last).sentAt, reportTime);
+
+  // At the report's deadline the lookup and the identical report each receive an unsigned answer.
+  b.changeNext(PAYMENTS, () => {
+    b.changeNext(PAYMENTS, unsigned());
+    return unsigned()();
+  });
+  const prior = b.commandSends(PAYMENTS).length;
+  await recheckAt(b, p, REASK_GAP_MS, PAYMENTS);
+  assert.deepEqual(paymentHeaders(b).slice(prior).map(headers => headers['x-dacs-replay-only']), ['1', undefined]);
+  assert.deepEqual(idsOn(b, PAYMENTS).slice(prior), [last, last]);
+  const report = recordOf(b, p, last);
+  assert.deepEqual([report.sentAt, report.undecided], [reportTime + REASK_GAP_MS, true]);
+
   const sends = b.commandSends(PAYMENTS).length;
   await recheckAt(b, p, REASK_GAP_MS - 1, PAYMENTS);
   assert.equal(b.commandSends(PAYMENTS).length, sends, 'inside the gap nothing is sent');
   await recheckAt(b, p, REASK_GAP_MS, PAYMENTS);
-  assert.ok(b.commandSends(PAYMENTS).length > sends, 'after it the payment is asked about again');
+  assert.equal(b.commandSends(PAYMENTS).length, sends + 1, 'after the gap one report is sent');
+  assert.equal(paymentHeaders(b).at(-1)['x-dacs-replay-only'], undefined);
   assert.ok(entriesOn(b, p).slice(1).every(([, { reaskOf }]) => reaskOf === first), 'under a new ID that names the first');
   assertReceiptHeld(b, p);
   assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
