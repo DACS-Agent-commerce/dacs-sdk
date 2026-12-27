@@ -5,7 +5,6 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
 import { refusedResumeScope } from './payment-resume-retry.mjs';
-import { SellerHttpsConnectorError } from './seller-https-connector.mjs';
 import { sessionRequestKey } from './seller-session-records.mjs';
 
 const payments = DACS_SELLER_HTTP_PATHS.payments;
@@ -65,7 +64,7 @@ export function assertLatePaymentDue(p, payload, time) {
 // A local wait also carries an unsigned 503 even though nothing was sent.
 export function mayUseReadyAnswer(protocol, error) {
   if (protocol.delivery) return false;
-  if (error instanceof SellerHttpsConnectorError) return ['network', 'timeout', 'tls'].includes(error.causeCode);
+  if (error?.name === 'SellerHttpsConnectorError') return ['network', 'timeout', 'tls'].includes(error.causeCode);
   if (!(error instanceof OperationError)) return false;
   const { status, unsignedStatus, withheldLookup } = error.details ?? {};
   if (status !== undefined) return status === 503 && error.code === 'operation_uncertain';
