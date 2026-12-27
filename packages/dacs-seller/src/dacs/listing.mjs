@@ -153,6 +153,10 @@ export function rebuildListingDraft({
   expectedSizeBytes,
 }) {
   const { amount } = normalizeDemAmount(priceDem);
+  const tagCount = Array.isArray(tags) ? tags.length : undefined;
+  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
   const draft = {
     dacsVersion: '1',
     listingVersion,
@@ -163,7 +167,7 @@ export function rebuildListingDraft({
       title,
       description,
       category,
-      tags,
+      tags: Array.from({ length: tagCount }, (_, index) => tags[index]),
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
     buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },

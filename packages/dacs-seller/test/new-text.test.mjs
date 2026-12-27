@@ -48,6 +48,23 @@ test('new Listing titles are checked as built for each options object', () => {
   }
 });
 
+for (const [kind, wrap] of [
+  ['Proxy', text => new Proxy([text], {})],
+  ['getter', text => Object.defineProperty([], 0, { enumerable: true, get: () => text })],
+]) {
+  test(`new Listing tags from a ${kind} are checked and stored as plain values`, () => {
+    const options = { description: 'description', title: 'Title', listingId: 'item', listingVersion: 1, displayName: 'd',
+      identityBundle: fixtureIdentityBundle({ claim: producer, signBytes: () => Buffer.alloc(64) }, 0),
+      publicEndpoint: 'https://s.invalid', category: 'cat', priceDem: '1', notBefore: 0, notAfter: 1000, deadlineSecAfterCommit: 60 };
+    assert.throws(() => buildListingDraft({ ...options, tags: wrap(marks(31)) }), refused);
+    const tags = wrap(marks(30));
+    const draft = buildListingDraft({ ...options, tags });
+    assert.notEqual(draft.offering.tags, tags);
+    assert.equal(Object.getOwnPropertyDescriptor(draft.offering.tags, 0).value, marks(30));
+    assert.deepEqual(rebuildListingDraft({ ...options, tags: wrap(marks(31)) }).offering.tags, [marks(31)]);
+  });
+}
+
 test('a producer delivers reports with more than thirty marks and retained reports keep their bytes', () => {
   const report = deliver(marks(30));
   assert.equal(report.content.text, marks(30));
