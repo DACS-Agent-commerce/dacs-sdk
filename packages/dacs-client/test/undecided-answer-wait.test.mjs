@@ -8,7 +8,7 @@ import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/da
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
-const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, assertUndecidedAnswer, entriesOn, paymentHeaders, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { storedWorld } = await import('./helpers/stored-request-fixture.mjs');
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { commandExpectation, delegatedCommandBody, savedCommandBody, REASK_GAP_MS } = await import('../src/dacs/delegated-commands.mjs');
@@ -154,7 +154,8 @@ test('a payment with an undecided answer is asked about again only after the gap
 
 test('an undecided payment answer keeps its full wait across the end of the session', async (t) => {
   const startAt = Math.floor(Date.now() / 1000) * 1000;
-  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
+  // The seller can finish its writes before the answer reaches the buyer. Keep block times off the wait clock.
+  const b = await delegatedBuyerWorld(t, { paid: true, ownClocks: true, connectionWaitFactor: 8, paidHost: { nativeOptions: { startAt } } }), p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
   const end = sellerSessionEnd(protocolOf(b, p));
   b.advanceBoth(end - 2_000 - b.now());
   b.changeNext(PAYMENTS, unsigned());
@@ -163,11 +164,17 @@ test('an undecided payment answer keeps its full wait across the end of the sess
   assert.deepEqual([b.commandSends(PAYMENTS).length, recordOf(b, p, id).undecided, recordOf(b, p, id).sentAt], [1, true, end - 2_000]);
   b.advanceBoth(2_500);
   b.restart();
+  assert.equal(b.now() - recordOf(b, p, id).sentAt, 2_500);
   await p.call('protocolRecheck');
   assert.equal(b.commandSends(PAYMENTS).length, 1);
   b.advanceBoth(REASK_GAP_MS - 2_500);
+  assert.equal(b.now() - recordOf(b, p, id).sentAt, 5_000);
   await p.call('protocolRecheck');
   assert.ok(b.commandSends(PAYMENTS).length > 1);
+  assert.deepEqual(idsOn(b, PAYMENTS), [id, id]);
+  const [report, lookup] = sentOn(b, PAYMENTS);
+  assert.equal(lookup, report);
+  assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), [undefined, '1']);
   assertReceiptHeld(b, p);
   assert.deepEqual(paidAndWritten(b, p), before, 'the wallet signs nothing and one transfer stays one');
 });
