@@ -101,7 +101,7 @@ for (const [host, hostSession] of Object.entries(HOSTS)) for (const [when, end] 
 }
 
 test('not paid yet and opened again once the session key ended, a new program pays once and gets the delivery', async (t) => {
-  const { setup, purchase, ends } = await committed(t, HOSTS.web), { world, node, time } = setup;
+  const { setup, purchase, ends } = await committed(t, HOSTS.web), { world, time } = setup;
   await world.close();
   time.at = ENDS['the session key ended'](ends);
   const again = await openProgram(t, setup);
