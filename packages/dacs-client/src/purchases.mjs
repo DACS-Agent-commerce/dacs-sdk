@@ -134,6 +134,7 @@ const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot,
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
 const TERMINAL = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
 export const PURCHASE_TERMINAL_STATUSES = TERMINAL;
+export const isPurchaseInProgress = (status) => typeof status === 'string' && !TERMINAL.has(status);
 // Only these statuses have a user action in the portal; other statuses never
 // receive an approval link, so nothing invites a duplicate payment. A DACS
 // purchase after settled_verified keeps its link only for the counter-signature.

@@ -769,8 +769,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(writer!==claim || !kinds.has(artifactKind) || !artifactValid(artifactKind,artifact,claim,verifier,vetMode) || !HASH.test(receipt?.transactionRef?.value ?? '')) return 'invalid';
     // A passive check answers every read it cannot make or trust 'indeterminate', and says why.
     const passively=passive&&passiveReader!==null,leftOpen=error=>{if(!passively) throw error;onIndeterminate?.(error);return 'indeterminate';};
-    const ownProjection=await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
-    const projection=signedProjection ?? ownProjection;
+    // The journals are read for the signed CREATE only when the caller gave none.
+    const projection=signedProjection ?? await publicProjection(receipt.transactionRef.value).catch(error=>{leftOpen(error);return null;});
     const requestJob=artifact?.jobId ?? `listing:${artifact?.listingId}`;
     if(!projection) { authorizeAccess(artifactKind,requestJob); return 'indeterminate'; }
     const isKept=keptBy(projection,logicalAddress);

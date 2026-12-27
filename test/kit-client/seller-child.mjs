@@ -62,7 +62,7 @@ async function freePort() {
 }
 
 /**
- * Checks that `world` holds the retained-Listing handoff this part builds on: the same `replayNode` instance (when `expectedNode` is
+ * Checks that `world` holds the retained-Listing handoff the installed seller child needs: the same `replayNode` instance (when `expectedNode` is
  * given) with callable `fetch` and an `applied` Map, a validated stage-5 publication with its exact reference, the matching
  * applied storage CREATE and the node's fresh receipt. Resolves stage 5; throws on any member that differs or is missing.
  */

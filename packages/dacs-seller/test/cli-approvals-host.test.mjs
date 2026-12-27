@@ -479,12 +479,22 @@ test('on the live host, the operator abort of a job after the host read the deci
   assert.deepEqual(operator.ids(), [], 'the pending file is removed');
 });
 
+function savedVetStages({ world, jobId }) {
+  const address = compositeVerificationAddress(jobId, world.signer.claim);
+  const db = new Database(join(world.dataDirectory, 'seller-artifacts.sqlite'), { readonly: true });
+  try {
+    return db.prepare('SELECT value FROM records').all().map(({ value }) => JSON.parse(value))
+      .filter(row => row.input?.logicalAddress === address).map(row => [row.stage, row.error]);
+  } finally { db.close(); }
+}
+
 test('an operator abort ends an unsigned order on the same host when the manual answer has no ledger entry', async (t) => {
   const asked = await askedVetWrite(t), { world, started, operator, jobId, ask } = asked;
   let aborted;
   onceLedgerAppend(t, 0, () => { aborted = started.abortJob(jobId); }, { fail: true });
   await operator.answer(ask);
   await refusedUnsigned(asked, 'an answer without a ledger entry');
+  assert.deepEqual(savedVetStages(asked), [['unsigned', 'EIO']]);
   assert.deepEqual(await aborted, ABORTED);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:sign-authorization-failed']);
   assert.deepEqual(operator.ids(), []);
@@ -496,6 +506,7 @@ test('an answered Vet ask with no saved approval allows the running host to abor
   failLedgerAppend(t, 0);
   await operator.answer(ask);
   await refusedUnsigned(asked, 'the manual answer has no ledger line');
+  assert.deepEqual(savedVetStages(asked), [['unsigned', 'EIO']]);
   await operator.gone(ask.approvalId);
   assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD, 'released:sign-authorization-failed']);
   assert.deepEqual(await started.abortJob(jobId), ABORTED);
