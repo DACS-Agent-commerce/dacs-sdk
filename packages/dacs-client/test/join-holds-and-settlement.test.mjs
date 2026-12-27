@@ -35,6 +35,7 @@ const CURRENT_UNKNOWN = (checkedThroughBlock) => ({
 const NEAR_MISS_200 = { result: 200, response: { state: 'unknown', checkedThroughBlock: 5 }, extra: '', require_reply: false };
 const NEAR_MISS_NO_EXTRA = { result: 200, response: { state: 'unknown' } };
 const CONFIRMING = [['p1', 'signed'], ['p1', 'confirm-started']];
+const differentSignature = (tx) => ({ ...tx, signature: { ...tx.signature, data: tx.signature.data.slice(2) } });
 
 function tempJournal(t) {
   const dir = mkdtempSync(join(tmpdir(), 'dacs-join-test-'));
@@ -294,10 +295,16 @@ test('a payment found from the wallet own bytes settles once and never under the
     const p = await w.issue('TEST-join-settle');
     const request = await signPayment(w, p);
     await w.recordPasses(request.tx, CONFIRMING);
-    w.node.set(p, { hash: request.hash, mode: 'executed', content: request.tx.content });
     w.chainNonce = p.expectedNonce;
     const saved = async () => JSON.stringify([w.rows(), await w.durable.entries()]);
     const before = await saved();
+
+    // The node must return the exact signature kept with the payment.
+    w.node.set(p, differentSignature(request.tx));
+    const unproven = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
+    assert.deepEqual([unproven.operation.status, unproven.verification], ['payment_handoff', { outcome: 'chain_unavailable' }]);
+    assert.equal(await saved(), before, 'a different signature saves nothing');
+    w.node.set(p, { ...request.tx, mode: 'executed' });
 
     // Hold lands mid-flight during passivePaymentRead.
     const hold1 = w.holdNodeRead();
