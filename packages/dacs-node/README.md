@@ -419,6 +419,19 @@ absence proof permits another perform attempt with the original effect and
 idempotency identities. The native DEM buyer payment accepts no absence proof:
 once sending began, it stays held until the payment is found.
 
+Before the first DEM payment, the buyer checks the agreed Listing. It waits with
+`pay-dem-listing-recheck-unavailable` while the read is inconclusive, including
+when the Listing is outside its validity window. An authenticated revocation
+gives `pay-dem-listing-revoked`. An authenticated change to the agreed terms
+gives `pay-dem-listing-terms-changed`.
+
+If a hold exists before the payment is saved, the wallet must confirm it is
+unsigned and unbegun before ending it for a Listing refusal. An unresolved
+hold keeps the order open with `wallet-spend-reconciliation-required`.
+The Agreement deadline still applies while waiting. The buyer reports
+`pay-dem-deadline-passed-unpaid` only after the wallet records the unpaid end.
+A saved payment resumes with its original authority.
+
 `createSqliteRatingPublicationEffectStore(database)` narrows that generic
 generation-fenced effect API to the SDK's DACS-5 RatingRecord publisher. It
 stores the complete public signed record as canonical effect input, rejects a
