@@ -809,7 +809,15 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     if ((ENDED_STATUSES.has(row.status) && !settled) || (['agreement_pending', 'awaiting_approval'].includes(row.status) && !(Date.parse(row.expiresAt) > now()))
       || (protocol.sellerSuspension && SELLER_REQUEST_POLICY[path]?.durable && route !== DACS_SELLER_HTTP_PATHS.state && !late)) throw new OperationError('invalid_state', 'the purchase no longer authorizes this seller request');
     const recovery = payment && (readback || (lateReport && protocol.transfer?.txHash && body.body.payload?.txHash === protocol.transfer.txHash));
-    if (command && protocol.sessionCommandCapability && !recovery && now() >= sellerSessionEnd(protocol)) throw approvalError('session_key_expired');
+    if (command && protocol.sessionCommandCapability && !recovery && now() >= sellerSessionEnd(protocol)) {
+      const prior = protocol.sellerRequests?.[sessionRequestKey(body.requestId)], entry = protocol.delegatedCommandHandoffs?.[body.requestId];
+      const contextRetry = route === DACS_SELLER_HTTP_PATHS.context && row.status === 'agreement_pending' && protocol.buyerBundle
+        && protocol.challenge?.expiresAt === protocol.sessionCommandCapability.expiresAt && protocol.contextAcceptance?.requestId === body.requestId
+        && entry?.stage === 'pending' && entry.route === route && prior?.path === path && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN
+        && prior.bodyB64 === entry.bodyB64 && entry.bodyB64 === Buffer.from(canonicalize(body)).toString('base64url');
+      if (!contextRetry) throw approvalError('session_key_expired');
+      checkSessionWindow(row, approvalBaseline(protocol), now(), protocol.sessionBegin.scope);
+    }
   }
   // Taking a resume changes the active act. Request-only writes keep the progress generation.
   function writeProtocol(row, patch, event, data) {
