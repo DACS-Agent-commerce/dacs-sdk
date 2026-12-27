@@ -531,7 +531,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   // back the same; else that the payment is in progress. It accepts, reserves and dispatches nothing, signs no transaction and
   // writes no command row or table: a store that never had a command has none stored. It resolves as `command` does, with a null
   // `peerHeader` when the mount has to sign the answer.
-  const readPayment = async ({ body: sent, wire, agent }) => {
+  const readPayment = async ({ body: sent, wire, agent, replayOnly }) => {
     const { capability, requestId, bodyHash, scope, delegation, body } = sent;
     const gate = capabilities.requirePaymentReadback({ capability, delegation, requestId, route: body.route, bodyHash, now: now(), lease: hostLease });
     assertSuppliedScope(sent, gate);
@@ -574,7 +574,14 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         };
         let unsent;
         try { unsent = await agent.paymentWithheldNeverInvoked?.(row.jobId, stillEnded); } catch { uncertain(); }
-        if (unsent === true) throw resumeRequired();
+        if (unsent === true) {
+          // A resume holding a signed suspension reports progress so the buyer can ask for a fresh decision.
+          const holdsSignedSuspension = replayOnly && row.pointer !== null && inStore((tx) => {
+            tx.assertLease(hostLease);
+            return tx.db.prepare(SIGNED_PARENT_SQL).get(row.capabilityDigest, row.requestId);
+          });
+          if (!holdsSignedSuspension) throw resumeRequired();
+        }
       }
       answer = running || agent.retainsPaymentWork(row.jobId) ? PAYMENT_IN_PROGRESS : nothingStored();
     }
