@@ -94,8 +94,9 @@ function heldOperator() {
 
 // Where the evidence pass of a claim makes its last authority read before each effect, as a claim's node trace shows it: the
 // signature follows the fourth getNetworkInfo and block-0 pair after the claim's second read of its transfer's status, and the
-// confirmTx and broadcastTx follow the first and second pairs after its third.
-const EVIDENCE_CUTS = Object.freeze({ signature: { statusReads: 2, pair: 4 }, confirm: { statusReads: 3, pair: 1 }, broadcast: { statusReads: 3, pair: 2 } });
+// confirmTx and broadcastTx follow the second and third pairs after its third. The first pair after each status read belongs to
+// the observer, which reads the network once more to verify who signed the transfer.
+const EVIDENCE_CUTS = Object.freeze({ signature: { statusReads: 2, pair: 4 }, confirm: { statusReads: 3, pair: 2 }, broadcast: { statusReads: 3, pair: 3 } });
 const isBlockZero = (row) => stageOf(row) === 'getBlockByNumber' && callOf(row).data?.blockNumber === 0;
 
 /** A node request predicate matching the authority read the evidence pass of a claim for `txHash` makes last before `cut`. */
