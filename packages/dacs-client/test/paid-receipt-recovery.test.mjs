@@ -442,6 +442,28 @@ test('a paid handoff keeps looking up its request across restart when its send r
   assertReceiptHeld(b, p);
 });
 
+test('a buyer reads a saved payment after session expiry with no send record', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await report(b, p);
+  const [[id, entry]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), signatures = b.signatures();
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const key = sessionRequestKey(id);
+  assert.ok(sellerRequests[key]);
+  delete sellerRequests[key];
+  b.seedProtocol(p.id, { sellerRequests });
+  const runs = b.host.counts.baseCalls.submitDelegatedPayment;
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  assert.ok(protocolOf(b, p).sessionCommandCapability.expiresAt < b.now());
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assertLookups(b, [[id, entry]]);
+  assert.equal(protocolOf(b, p).sellerRequests[key], undefined);
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  assert.equal(b.signatures(), signatures);
+  assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, runs);
+});
+
 test('a released purchase with an untimed payment report uses the saved command after lookup', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
   b.gate(PAYMENTS, 'lose-request');

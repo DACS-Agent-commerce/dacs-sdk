@@ -980,7 +980,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     }
     if (!prior) admitNewSessionRequest(protocol, bodyB64);
     // A lookup cannot supply a missing send record for a pending handoff.
-    if (!prior && readback && !late && protocol.delegatedCommandHandoffs?.[body.requestId]?.stage === 'pending') return { row, attempt: attemptFor(path, text, false, () => {}) };
+    if (!prior && readback && !late && protocol.delegatedCommandHandoffs?.[body.requestId]?.stage === 'pending') return { row, attempt: attemptFor(path, text, false, () => {}, late, readback) };
     const { attempts = 0, clearAttempts = 0 } = prior ?? {}, attemptId = randomUUID();
     const record = { path, stage: prior?.stage ?? protocol.stage, bodyB64, bodyHash: sha256Hex(text), attemptId, attempts: attempts + 1, clearAttempts, lastClass: SELLER_ANSWER_CLASS.UNKNOWN, sentAt: now() };
     // Admission and lost replies count as attempts. Only an undecided reply counts towards the two proposal waits.
