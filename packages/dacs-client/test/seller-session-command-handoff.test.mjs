@@ -1344,6 +1344,7 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b), { counts } = b.host;
     const c0 = { log: b.sent(COMMANDS).length, runs: counts.baseCalls.receiveProposal, signatures: sellerSignatures(b) };
     // The seller's hold is armed only once the proposal reaches the front, after the state read before it was answered.
+    b.gate(PROPOSALS, 'lose-answer');
     const front = b.holdNext(PROPOSALS), run = p.call('agreementSubmit', signature);
     await front.reached;
     const lost = b.host.holdAfterCompletion();
@@ -1353,8 +1354,10 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     assert.deepEqual(log.map(([route]) => route), [STATE, PROPOSALS], 'one state read, then the held proposal');
     assert.deepEqual([log[1][1], held.stage], [x, 'pending']);
     assert.deepEqual([counts.baseCalls.receiveProposal - c0.runs, ...grownBy(sellerSignatures(b), c0.signatures)], [1, 2, 2], 'the proposal ran and its answer was signed before the hold');
-    lost.release(new Error('TEST the proposal answer was lost'));
+    lost.release();
     await run;
+    const [{ host }] = b.relayed(PROPOSALS);
+    assert.deepEqual([host.status, typeof host.headers[PEER]], [200, 'string'], 'the relay dropped a signed answer');
     assert.deepEqual([b.stored(p.id).status, agreementAttempt(b, p).outcome, handoffsOn(b, p, PROPOSALS).length, protocolOf(b, p).agreementBinding], ['agreement_pending', 'indeterminate', 1, undefined]);
     assert.equal(protocolOf(b, p).delegatedCommandHandoffs[x].stage, 'pending');
 
@@ -1364,6 +1367,8 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     await p.call('agreementSubmit');
     const [resent, y, more] = routeIds(b, PROPOSALS, c1.log), states = routeIds(b, STATE, c1.log).length, after = protocolOf(b, p);
     assert.deepEqual([resent, typeof y, more], [x, 'string', undefined], 'the old ID is sent once more, then one new ID');
+    const [original, retry] = commandsTo(b, PROPOSALS, x);
+    assert.deepEqual(retry.body, original.body, 'the saved ID carries the original bytes');
     assert.deepEqual([bodyOf(commandsTo(b, PROPOSALS, x).at(-1)).scope.agreementHash, bodyOf(commandsTo(b, PROPOSALS, y)[0]).scope.agreementHash], [null, h]);
     assert.deepEqual(savedBody(after.delegatedCommandHandoffs[y]).body.payload, savedBody(after.delegatedCommandHandoffs[x]).body.payload, 'the new ID carries the same proposal');
     assert.deepEqual(grownBy(sellerSignatures(b), c1.signatures), [states + 1, states + 1], 'the refused resend signs nothing');
