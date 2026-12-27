@@ -10,13 +10,14 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { WireError } from '@kynesyslabs/dacs/wire';
 import { createOperatorBuyerAccess } from '../src/devnet-demo/buyer-access.mjs';
 import { addressForClaim } from '../src/dacs/demos-claims.mjs';
+import { packagedDeploymentRecordEnd } from '../src/devnet-demo/deployment-qualification.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 import { challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { keyRows, withDatabase } from './helpers/delegated-custody-fixture.mjs';
 import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buyer, jobOf } from './helpers/delegated-session-routes-world.mjs';
 import { enrollment } from './helpers/kit-wallet-session.mjs';
-import { rawExchange, requestText } from './helpers/listener-host.mjs';
+import { fetchAsHost, rawExchange, requestText } from './helpers/listener-host.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
@@ -107,10 +108,26 @@ test('begin refuses an order time past the last one for new orders, also inside 
   const w = await beginWorld(t, { routeOptions: (options) => { given = options.newOrdersUntil; return { ...options, newOrdersUntil: last }; } });
   last = w.clock.time + 1000;
   await w.start();
-  assert.equal(given, Infinity, 'the host passes its own limit, none by default');
+  assert.equal(given, (await packagedDeploymentRecordEnd()) - 26 * 3_600_000 - w.listing.terms.deadlineSecAfterCommit * 1000, 'the host passes the last order time for this Listing');
   const late = w.body({ requestId: 'TEST-past-last', challengeScope: { generatedAt: last + 1 } });
   assertSignedRefusal(w, late, await w.post(late), 'context_generated_at');
   assert.equal((await w.post(w.body({ requestId: 'TEST-at-last', jobId: jobOf(2), challengeScope: { generatedAt: last } }))).status, 200, 'the last time itself');
+});
+
+test('a host uses its own last order time up to the deployment limit, and the limit itself for a later one', async (t) => {
+  let given;
+  const w = await beginWorld(t, { routeOptions: (options) => { given = options.newOrdersUntil; return options; } });
+  const limit = (await packagedDeploymentRecordEnd()) - 26 * 3_600_000 - w.listing.terms.deadlineSecAfterCommit * 1000;
+  for (const [chosen, used] of [[limit + DAY_MS, limit], [limit, limit], [limit - DAY_MS, limit - DAY_MS]]) {
+    const host = await w.start({ newOrdersUntil: chosen });
+    assert.equal(given, used);
+    const causes = async () => (await (await fetchAsHost()(host.url + '/ready')).json()).causes;
+    w.clock.time = used;
+    assert.deepEqual(await causes(), [], 'the last time itself still takes an order');
+    w.clock.time = used + 1;
+    assert.deepEqual(await causes(), ['deployment_record_ending']);
+    await host.close();
+  }
 });
 
 test('past the last time for new orders a begin with a new request ID is refused unsigned with nothing stored, and a stored one goes on', async (t) => {

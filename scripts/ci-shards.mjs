@@ -207,6 +207,7 @@ export const WEIGHTS = {
     "host-early-commitment.test.mjs": 7.2,
     "host-lifecycle-ownership.test.mjs": 144,
     "host-lifecycle.test.mjs": 11.2,
+    "host-order-limit.test.mjs": 3,
     "host-readiness.test.mjs": 18.2,
     "host-status-routes.test.mjs": 4.2,
     "host-wire-state.test.mjs": 25.5,
