@@ -10,7 +10,7 @@ const NOTHING = { signed: [], sent: [] };
 const PAID_ONCE = { signed: [CONFIRMED_HASH], sent: [CONFIRMED_HASH] };
 
 function firstReadUnavailable() {
-  return vi.fn(() => paymentAuthority(JOB_ID)).mockImplementationOnce(() => {
+  return vi.fn<() => ReturnType<typeof paymentAuthority>>().mockImplementationOnce(() => {
     throw new DacsLiveEffectInputControlError("pending-retry", UNAVAILABLE);
   });
 }
@@ -24,6 +24,7 @@ describe("the Listing and the DEM buyer's saved payment", { timeout: 60_000 }, (
         throw new DacsLiveEffectInputControlError("operator-action", reason);
       });
       const buyer = await payDemBuyer({ resolveAuthority });
+      resolveAuthority.mockReturnValue(paymentAuthority(JOB_ID, buyer.deadline));
       await buyer.start();
       expect(await buyer.paymentTrack()).toMatchObject({ state: "pending-retry", reasonCode: UNAVAILABLE });
       await buyer.restartBuyer();
@@ -43,6 +44,7 @@ describe("the Listing and the DEM buyer's saved payment", { timeout: 60_000 }, (
   it("tries an unanswered Listing read again after a reopen and pays once", async () => {
     const resolveAuthority = firstReadUnavailable();
     const buyer = await payDemBuyer({ resolveAuthority });
+    resolveAuthority.mockReturnValue(paymentAuthority(JOB_ID, buyer.deadline));
     await buyer.start();
     expect(await buyer.paymentTrack()).toMatchObject({ state: "pending-retry", reasonCode: UNAVAILABLE });
     expect(buyer.storedPayment()).toBeUndefined();
@@ -58,10 +60,13 @@ describe("the Listing and the DEM buyer's saved payment", { timeout: 60_000 }, (
 
   it.each(["after the stored input", "after signing", "after the prepared checkpoint", "after the broadcast"] as const)(
     "uses the saved authority on reopening %s", async (step) => {
-      const resolveAuthority = vi.fn(() => paymentAuthority(JOB_ID));
+      const resolveAuthority = vi.fn<() => ReturnType<typeof paymentAuthority>>();
       const buyer = await payDemBuyer({ resolveAuthority, workerLeaseMs: 700 });
+      const authority = paymentAuthority(JOB_ID, buyer.deadline);
+      resolveAuthority.mockReturnValue(authority);
       await buyer.startUntil(step);
       expect(buyer.storedPayment()).toMatchObject({ jobId: JOB_ID, authorityVersion: "1" });
+      expect(buyer.storedPayment()).toMatchObject({ agreementHash: authority.agreementHash });
       resolveAuthority.mockImplementation(() => {
         throw new DacsLiveEffectInputControlError("operator-action", REVOKED);
       });

@@ -90,8 +90,9 @@ function listing(seller = SELLER) {
 
 const LISTING_HASH = contentHash(listing());
 
-function publication(revoked = false) {
-  const pin = { listingId: "stored-result", listingVersion: 1, listingContentHash: LISTING_HASH };
+function publication(revoked = false, agreed = listing()) {
+  const hash = contentHash(agreed);
+  const pin = { listingId: "stored-result", listingVersion: 1, listingContentHash: hash };
   const marker = { ...pin, revokedAt: 2, signature: listing().signature };
   const revocation = {
     ...pin, sellerPrimaryClaim: SELLER,
@@ -101,7 +102,7 @@ function publication(revoked = false) {
   const index = {
     indexVersion: "1", generatedAt: 2, seller: SELLER,
     listings: [{
-      listingId: pin.listingId, version: 1, contentHash: LISTING_HASH,
+      listingId: pin.listingId, version: 1, contentHash: hash,
       anchor: { kind: "storage-program", locator: LISTING_REF },
       ...(revoked ? { status: "revoked", revocation } : { status: "active" }),
     }],
@@ -110,8 +111,9 @@ function publication(revoked = false) {
   loaded.readJson.mockImplementation((url) => url === listings.indexUrl
     ? index : { dacs: { dacsVersion: "1", listings } });
   return {
+    agreed,
     readAnchor: vi.fn(async (ref: string): Promise<Record<string, unknown> | null> =>
-      ref === LISTING_REF ? listing() : ref === MARKER_REF ? marker : null),
+      ref === LISTING_REF ? agreed : ref === MARKER_REF ? marker : null),
     resolveDemosAnchorReceipt: vi.fn(async (anchor: unknown) => anchor),
     verifyDemosAnchorReceipt: vi.fn(async () => true),
   };
@@ -120,13 +122,15 @@ function publication(revoked = false) {
 /** Resolves the payment authority of one order at this time of the buyer's database. */
 function resolveAt(
   readTime: number | (() => number), order: Readonly<Record<string, unknown>> = {}, adapter = publication(),
+  pin: Readonly<Record<string, unknown>> = {}, logicalAddress = listingAddress(SELLER, "stored-result", 1),
 ) {
+  const hash = contentHash(adapter.agreed);
   const artifact = signedAgreement(JOB_ID, DEADLINE);
-  artifact.listingRef = { listingId: "stored-result", version: 1, contentHash: LISTING_HASH };
+  artifact.listingRef = { listingId: "stored-result", version: 1, contentHash: hash, ...pin };
   loaded.agreement = { artifact, agreementHash: contentHash(artifact) };
   loaded.application = {
-    listingRef: LISTING_REF, requestHash: REQUEST_HASH, listing: listing(),
-    listingContentHash: LISTING_HASH, listingLogicalAddress: listingAddress(SELLER, "stored-result", 1),
+    listingRef: LISTING_REF, requestHash: REQUEST_HASH, listing: adapter.agreed,
+    listingContentHash: hash, listingLogicalAddress: logicalAddress,
   };
   const effectId = `purchase:${JOB_ID}:${REQUEST_HASH}`;
   const plan = createDacsGuardedPayDemPurchasePlanV1({
@@ -293,6 +297,37 @@ describe("the wallet before the first payment intent", () => {
 });
 
 describe("the Listing at the first DEM payment authority", () => {
+  it.each([
+    ["identifier", { listingId: "another" }], ["version", { version: 2 }],
+    ["content", { contentHash: "0".repeat(64) }],
+  ] as const)("requires the Agreement Listing %s before reading", async (_name, pin) => {
+    const adapter = publication();
+    await expect(resolveAt(DEADLINE, {}, adapter, pin)).rejects.toMatchObject({
+      status: "operator-action", reasonCode: "pay-dem-payment-authority-invalid",
+    });
+    expect(adapter.readAnchor).not.toHaveBeenCalled();
+  });
+
+  it("requires the verified admission to match the retained logical address", async () => {
+    const adapter = publication();
+    await expect(resolveAt(DEADLINE, {}, adapter, {}, listingAddress(SELLER, "another", 1))).rejects.toMatchObject({
+      status: "operator-action", reasonCode: "pay-dem-listing-terms-changed",
+    });
+    expect(adapter.verifyDemosAnchorReceipt).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["not yet valid", "expired", "missing endpoint"])("waits for the agreed Listing when %s", async (part) => {
+    const agreed = listing();
+    if (part === "not yet valid") agreed.validity.notBefore = DEADLINE + 1;
+    if (part === "expired") Object.assign(agreed.validity, { notAfter: DEADLINE - 1 });
+    if (part === "missing endpoint") Reflect.deleteProperty(agreed.seller, "publicEndpoint");
+    const adapter = publication(false, agreed);
+    await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
+      status: "pending-retry", reasonCode: "pay-dem-listing-recheck-unavailable",
+    });
+    expect(adapter.verifyDemosAnchorReceipt).toHaveBeenCalledTimes(part === "missing endpoint" ? 0 : 1);
+  });
+
   it("requires an active Listing after the Agreement", async () => {
     const adapter = publication(true);
     await expect(resolveAt(DEADLINE, {}, adapter)).rejects.toMatchObject({
