@@ -308,11 +308,17 @@ test('a failed payment stays held when another process saves a higher number whi
 test('a number that the source reads as used is on record before the source reads anything more, and nothing ends when it cannot be saved', async (t) => {
   const { w, p, number } = await failedPayment(t), saved = [], info = w.networkInfo;
   Object.assign(w, { sourceNonce: number, chainNonce: number - 1 });
-  Object.defineProperty(w, 'networkInfo', { configurable: true, get() { saved.push(w.history(p).filter(({ data }) => data?.usedNonce === number).length); return info; } });
+  const watchReads = () => {
+    let numberRead = false;
+    afterTheNumber(w, () => { numberRead = true; });
+    Object.defineProperty(w, 'networkInfo', { configurable: true, get() { if (numberRead) saved.push(w.history(p).filter(({ data }) => data?.usedNonce === number).length); return info; } });
+  };
+  watchReads();
   const stage = async () => (await w.durable.get(`devnet/native-transfer/${w.failedHash}`)).stage, sent = await stage();
   const binding = w.native.source.binding, ask = (keepUsed) => binding({ phase: 'readback', address: w.wallet.address, hash: w.failedHash, failedNonceFence: number - 1, keepUsed });
   await assert.rejects(ask(() => { throw new Error('TEST not saved'); }), { message: 'TEST not saved' });
   assert.deepEqual([await stage(), saved, w.operation(p).status], [sent, [], 'payment_uncertain']);
+  watchReads();
   await ends(w, p, 'saved first');
   assert.ok(saved.length > 0 && saved.every((count) => count === 1), 'saved before the next read');
 });
