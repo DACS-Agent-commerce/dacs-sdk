@@ -271,6 +271,7 @@ export const WEIGHTS = {
     "passive-listing-history.test.mjs": 0.8,
     "passive-listing-reader.test.mjs": 0.6,
     "payment-ask-turns.test.mjs": 1,
+    "payment-create-final-check.test.mjs": 2,
     "payment-evidence-pass.test.mjs": 0.5,
     "payment-evidence-replacement.test.mjs": 30,
     "payment-evidence-wallet-journal.test.mjs": 9.3,
