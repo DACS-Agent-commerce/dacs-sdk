@@ -350,13 +350,19 @@ export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, 
     const failedStart = authorize(artifactKind, jobId);
     const firstIntentAtMost = !retained || (retained.input?.artifactKind === artifactKind && retained.input.writer === anchor.claim
       && retained.input.logicalAddress === logicalAddress && retained.supersedes === undefined && anchor.retainedValidInVetMode(retained));
-    const denied = retained?.stage === 'denied' && artifactKind === 'CompositeVerificationRecord';
+    const vet = artifactKind === 'CompositeVerificationRecord';
+    const denied = vet && retained?.stage === 'denied';
+    // A nonce change can follow approval even when the saved stage is unsigned.
+    const needsVetEnd = denied || (vet && retained?.stage === 'unsigned' && retained.error === 'nonce-lane-changed');
     if (!firstIntentAtMost || (!denied && !await anchor.signedNothing(logicalAddress, retained))) return null;
-    const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: denied || retained?.stage === 'intent' }) ?? null;
+    const decisions = await anchor.approvedCreateRequests?.({ writesTo: logicalAddress, asked: needsVetEnd || retained?.stage === 'intent' }) ?? null;
     const state = await anchor.snapshot();
-    if (artifactKind === 'CompositeVerificationRecord' && !onlyVetIntent(state, key, logicalAddress, retained)) return null;
-    if (denied || mayHaveBeenAsked(decisions, state, key, logicalAddress, retained)) {
-      if (!retained || artifactKind !== 'CompositeVerificationRecord' || failedStart !== true) return null;
+    if (vet && !onlyVetIntent(state, key, logicalAddress, retained)) return null;
+    // A final refusal must have reached the denied save. A denial cannot explain an approval.
+    if (vet && decisions?.some(line => line.request?.content?.logicalAddress === logicalAddress
+      && (denied ? line.approved : line.vetEnd === 'refused'))) return null;
+    if (needsVetEnd || mayHaveBeenAsked(decisions, state, key, logicalAddress, retained)) {
+      if (!retained || !vet || failedStart !== true) return null;
       signatureDomainFromSavedRecord(retained.signatureDomain);
       if (state.classify(logicalAddress, retained, { reaskDenied: true }) !== 'unsigned'
         || await anchor.hasOperationHistory(key)

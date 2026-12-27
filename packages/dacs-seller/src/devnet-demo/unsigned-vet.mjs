@@ -19,6 +19,7 @@ export function vetDecisionHistory({ rows, attempts, written }, address, asked, 
     if (line.request?.content?.logicalAddress !== address) return row?.operationId ? { ...line, operationId: row.operationId } : line;
     const attempt = attempts.get(row?.attemptId);
     if (!row || row.openQuestion || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null, pending: true };
+    if (row.finalVetRefusal === true) return { ...line, vetEnd: 'refused' };
     if (!attempt) return { ...line, vetEnd: !row.policy && row.decision === 'rejected' ? 'declined' : null };
     const closed = attempt.outcome === 'released' && attempt.approvalHash === row.approvalHash;
     const declined = closed && attempt.answered && !attempt.manual && !attempt.reservation && attempt.reason === 'manual-declined';
@@ -59,12 +60,13 @@ export function onlyVetIntent({ sourceRows, walletRows }, key, address, retained
   return found === Boolean(retained) && !sourceRows.some(([, row]) => row?.operationId === key || namesAddress(row, address));
 }
 
-// The last question must name the stored transaction, including its scope and
+// The last decision must name the stored transaction, including its scope and
 // numbers. Every earlier question for the address needs its own closed end.
 export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
   const { input, inputHash, transaction, stage, error } = retained;
-  const declined = stage === 'denied' && error === 'user_rejected';
-  if (!declined && (stage !== 'intent' || Object.hasOwn(retained, 'error'))) return false;
+  const denied = stage === 'denied' && error === 'user_rejected';
+  const nonceChanged = stage === 'unsigned' && error === 'nonce-lane-changed';
+  if (!denied && !nonceChanged && (stage !== 'intent' || Object.hasOwn(retained, 'error'))) return false;
   if (Object.keys(retained).some(name => !['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error'].includes(name))
     || !retained.signatureDomain || inputHash !== digest(canonicalize(input))
     || transaction?.signature !== null || transaction.hash !== '') return false;
@@ -76,10 +78,16 @@ export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
   if (!decisions || decisions.some(line => typeof line.request?.content?.logicalAddress !== 'string'
     || (line.operationId === key && line.request.content.logicalAddress !== logicalAddress))) return false;
   const own = decisions.filter(line => line.request.content.logicalAddress === logicalAddress);
-  if (own.at(-1)?.vetEnd !== (declined ? 'declined' : 'released')) return false;
-  if (!own.every(line => line.vetEnd === 'declined' ? line.approved === false
-    : line.vetEnd === 'released' && line.operationId === key)) return false;
-  const c = own.at(-1).request.content;
+  const last = own.at(-1);
+  if (denied && last?.vetEnd === 'refused') {
+    // A policy refusal cannot account for an earlier approval, even one later released.
+    if (last.approved !== false || !own.slice(0, -1).every(line => line.vetEnd === 'declined' && line.approved === false)) return false;
+  } else {
+    if (last?.vetEnd !== (denied ? 'declined' : 'released')) return false;
+    if (!own.every(line => line.vetEnd === 'declined' ? line.approved === false
+      : line.vetEnd === 'released' && line.operationId === key)) return false;
+  }
+  const c = last.request.content;
   return c.network === content.network && c.chainIdentity === content.chainIdentity && c.contentHash === input.receiptContentHash
     && c.owner === input.writer && c.wallet === owner && c.jobId === binding.jobId && c.artifactKind === VET
     && c.nonce === content.nonce && c.timestamp === content.timestamp && c.exactCreate === canonicalize(create);
