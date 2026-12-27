@@ -266,9 +266,7 @@ function assertReleased({ report, reservations, results, retirements }, jobId, a
     open: Object.values(allocation.slots).filter((slot) => slot.state === 'open').length,
     reserving: reservations.filter((row) => row.jobId === jobId && row.state === 'reserving').length,
     job: retired?.job_retired, context: retired?.context_retired,
-  }, cutLabel === undefined
-    ? { allocation: 'released', open: 0, reserving: 0, job: 1, context: 1 }
-    : { allocation: 'released', open: 0, reserving: 1, job: undefined, context: undefined });
+  }, { allocation: 'released', open: 0, reserving: cutLabel === undefined ? 0 : 1, job: 1, context: 1 });
 }
 
 test('the continuation module is refused at load when it stops importing the wire or DEM delivery context name a stand-in serves', async () => {
@@ -574,12 +572,15 @@ for (const commitOnSignature of MODES) {
         assert.deepEqual([purchaseStatus(world, a.purchase).operation.status, purchaseStatus(world, b).operation.status], ['expired', 'expired']);
         assert.equal(world.requests.length, sent, 'expiry needs no buyer request');
         assertUnpaid(world, a, writes);
+        assert.deepEqual([capacity.report.used, capacity.releasedJobs, capacity.contextRecords], [2, [], 1]);
         const end = await sellerAtHour(world, a, capacity);
         assertUnpaid(world, a, writes);
-        // Both cuts leave the proposal reserving. A later rule returns this place and retires the context witness with it.
+        // The journal confirms the proposal never started. Its reservation stays recorded after the unpaid job retires.
         assertReleased(end, jobId, allocationId, cutLabel);
-        assert.deepEqual([end.report.used, end.report.allotted, end.report.free], [2, 0, end.report.maxRecords - 2]);
-        assert.deepEqual(await world.ready(), DRAINING);
+        assert.deepEqual(end.reservations, capacity.reservations);
+        assert.deepEqual([end.releasedJobs, end.contextRecords], [[jobId], 0]);
+        assert.deepEqual([end.report.used, end.report.allotted, end.report.free], [0, 0, end.report.maxRecords]);
+        assert.deepEqual(await world.ready(), { ready: true, causes: [] });
       });
     }
 

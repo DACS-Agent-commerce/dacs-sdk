@@ -585,7 +585,7 @@ export async function composedWorld(t, { commitOnSignature, journalRoom = null }
   };
   /** Sets the host's reservation limit and restarts it. */
   world.setUnits = async (n) => { units = n; return world.restartSeller(); };
-  /** The host's purchase capacity, `{ report, admissions, reservations, results, retirements }`, read with the host closed; it is started again after. */
+  /** The host's purchase capacity, `{ report, admissions, reservations, results, retirements, releasedJobs, contextRecords }`, read with the host closed; it is started again after. */
   world.sellerCapacity = async () => {
     await host.close();
     try { return readCapacity({ dataDirectory: f.dataDirectory, now: world.clock, maxRecords: units ?? HOST_DEFAULT_UNITS, commitOnSignature }); }
@@ -717,9 +717,12 @@ function cutCoordinator(hooks, coordinator) {
 function readCapacity({ dataDirectory, now, maxRecords, commitOnSignature }) {
   const path = join(dataDirectory, 'transport', 'transport.sqlite');
   const store = kit.createSellerTransportStore({ path, now });
-  let report;
+  let report, releasedJobs, contextRecords;
   try {
-    report = kit.createPurchaseCapacity({ store, now, maxRecords, commitOnSignature, sessionState: kit.sellerStoreInternals(store).sessionState }).capacityReport();
+    const { sessionState, admissionCounts } = kit.sellerStoreInternals(store);
+    report = kit.createPurchaseCapacity({ store, now, maxRecords, commitOnSignature, sessionState }).capacityReport();
+    releasedJobs = report.allocations.map(({ jobId }) => jobId).filter((jobId) => store.jobSlotReleased(jobId));
+    contextRecords = admissionCounts().contextRecords;
   } finally { store.close(); }
   const db = new DatabaseSync(path, { readOnly: true });
   try {
@@ -729,7 +732,7 @@ function readCapacity({ dataDirectory, now, maxRecords, commitOnSignature }) {
     const results = db.prepare('SELECT k.jobId, k.route, x.result FROM kit_reservations k LEFT JOIN kit_reservation_results x ON x.key = k.key WHERE k.state = ? ORDER BY k.rowid').all('reserving')
       .map((row) => ({ jobId: row.jobId, route: row.route, label: label(row.result === null ? null : JSON.parse(row.result)) }));
     const retirements = db.prepare('SELECT * FROM kit_slot_retirements').all().map((row) => ({ ...row }));
-    return { report, admissions, reservations, results, retirements };
+    return { report, admissions, reservations, results, retirements, releasedJobs, contextRecords };
   } finally { db.close(); }
 }
 
