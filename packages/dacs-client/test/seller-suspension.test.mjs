@@ -43,7 +43,7 @@ test('a signed seller_stopped answering a dispatched payment leaves the outcome 
   assert.equal(s.fetches.length, 1);
 });
 
-test('only a verified seller_stopped answer whose own cause is explicit_resume_required records a withheld CREATE; another cause, the message text or an unsigned answer does not', async t => {
+test('a verified payment stop records a withheld CREATE only for an explicit_resume_required cause', async t => {
   const answers = [
     [{ error: 'seller_stopped', cause: 'explicit_resume_required' }, 'explicit_resume_required'],
     [{ error: 'seller_stopped', cause: 'TEST-other-cause' }, 'seller_stopped'],

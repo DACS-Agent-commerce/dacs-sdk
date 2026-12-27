@@ -192,9 +192,9 @@ export const sellerEndpointOrigin = (publicEndpoint) => parsePublicEndpoint(publ
  * given `{retryWhileReady: true}` also asks for a capability when replaying a proposal under a ready proof.
  * `{ordinaryOnly: true}` keeps `authorizeCurrent` and leaves out `decide`, so that pass asks for no continuation capability. A
  * registered attempt writes a dispatch start row right before the first byte (a failed write sends nothing) and one end row.
- * A verified `503 seller_stopped` answer whose `cause` is `explicit_resume_required` or `operation_suspended` finishes its attempt
- * with that cause, so the purchase records a withheld CREATE or a seller-held suspension; any other suspended answer, a bare
- * `seller_stopped` included, finishes with its error code.
+ * On either direct commitment route the complete verified withheld notice records `explicit_resume_required`.
+ * On other routes a verified `503 seller_stopped` records its own `explicit_resume_required` or `operation_suspended`
+ * cause. Other suspended answers finish with their error code.
  * The authentication returns each signed request with its `transmitGuards`, the signature's own last checks. The connector runs
  * them right before the first byte, and a request they refuse is not written. `request(path, body, {prepareTransmit, beforeTransmit})`
  * adds the effect boundary's two callbacks after them; neither the construction options nor the named methods accept them.
