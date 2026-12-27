@@ -1218,7 +1218,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   // Address history includes expired decisions so the caller can still detect a possible signature.
   const approvedCreateRequests=async({seller,address,sourceBinding,writesTo,asked=false})=>{
     const ledger=await readPolicyLedger(evidencePath),{rows}=ledger;
-    if(writesTo!==undefined)return vetDecisionHistory(ledger,writesTo,asked,request=>requestShapeValid(request,{seller,address,sourceBinding}),()=>syncContextLedger(evidencePath));
+    if(writesTo!==undefined)return vetDecisionHistory(ledger,writesTo,asked,request=>requestShapeValid(request,{seller,address,sourceBinding}),()=>syncContextLedger(evidencePath),id=>open.has(id));
     return rows.filter(row=>row.decision==='approved'&&(row.signAuthorized===true||(!row.policy&&!row.retainedAnswer&&!expiredManual.has(row)))&&[{},{listing:true}].some(shape=>requestShapeValid(row.request,{seller,address,sourceBinding},shape)))
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(row.neverRuns?{neverRuns:true}:{})}));
   };

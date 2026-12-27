@@ -340,8 +340,9 @@ function mayHaveBeenAsked(decisions, { sourceRows, walletRows }, operationId, lo
  * that the key was not asked for. A failed start can also prove a closed Vet decision. It takes the address's lock, reads no node, writes and sends
  * nothing, and asks no buyer access, so nothing it answers may go to a buyer. Rejects when a journal or the ledger cannot be read.
  * `authorize(artifactKind, jobId)`, when given, is asked before the lock and again under it and throws for a job this proof may not answer.
+ * Only its answer `true` says that the job's start failed.
  */
-export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, authorize = () => true) {
+export async function unsignedProofOf(anchor, { logicalAddress, artifactKind }, authorize = () => false) {
   const key = anchor.keyFor(logicalAddress), jobId = logicalAddress.split(':')[2];
   authorize(artifactKind, jobId);
   return anchor.journal.withWalletLock(key, async () => {

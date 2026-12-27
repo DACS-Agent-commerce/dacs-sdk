@@ -8,7 +8,9 @@ const digest = bytes => createHash('sha256').update(bytes).digest('hex');
 
 // The parser shares each decoded request between its decision and its policy row.
 // Use that identity: identical request bytes can belong to distinct attempts.
-export function vetDecisionHistory({ rows, attempts, written }, address, asked, valid, sync) {
+// `answerable(attemptId)` says whether this process still waits for the operator's answer to that question. The question of a process that
+// ended can get no answer: without a saved approval and authorization its key is never asked.
+export function vetDecisionHistory({ rows, attempts, written }, address, asked, valid, sync, answerable = () => true) {
   if (!written.length || (asked && !written.some(line => line.request?.content?.logicalAddress === address))) return null;
   if (typeof address !== 'string' || !address.startsWith('dacs2:composite:')) return written;
   const byRequest = new Map(rows.filter(row => !row.openAttempt).map(row => [row.request, row]));
@@ -26,7 +28,7 @@ export function vetDecisionHistory({ rows, attempts, written }, address, asked, 
     const released = closed && attempt.answered && attempt.manual && ['wallet-released', 'never-signed'].includes(attempt.reason)
       && sign?.signAuthorized === true && sign.vetAskVersion === 1 && sign.attemptId === row.attemptId
       && sign.approvalHash === row.approvalHash && sign.outcome === 'released' && sign.confirmed === null && sign.walletAsked === false;
-    return { ...line, vetEnd: declined ? 'declined' : released ? 'released' : null, operationId: sign?.operationId, pending: attempt.outcome === null };
+    return { ...line, vetEnd: declined ? 'declined' : released ? 'released' : null, operationId: sign?.operationId, pending: attempt.outcome === null && answerable(row.attemptId) };
   });
   // An earlier append can have left a complete line whose sync still needs to finish.
   if (history.some(line => line.vetEnd)) sync();

@@ -1,4 +1,4 @@
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, jsonResponse } from './helpers/seller-node-wallet-world.mjs';
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -22,10 +22,12 @@ const cuts = {
 async function refusal(t, cut = null, answer = 'declined') {
   let keys = 0;
   const approved = answer !== 'declined', lost = answer === 'lost';
+  let losing = lost;
   const signed = Promise.withResolvers(), answerReady = Promise.withResolvers();
   const w = await purchaseWorld(t, {
     async onSigned() {
-      if (lost) {
+      if (losing) {
+        losing = false;
         signed.resolve();
         await answerReady.promise;
         throw new Error('TEST no wallet answer');
@@ -97,7 +99,9 @@ async function refusal(t, cut = null, answer = 'declined') {
     assert.deepEqual(await running.abortJob(jobId), { code: 'aborted' });
     aborted();
   };
-  return { w, ledger, state, resume, restart, heldAgain, aborted, repeat, refusedAgain, counts };
+  // Another order's start on the same running host.
+  const startAnother = () => running.buyer.admit(running.buyer.newJobId());
+  return { w, ledger, state, resume, restart, heldAgain, aborted, repeat, refusedAgain, counts, startAnother };
 }
 
 for (const answer of ['declined', 'released']) {
@@ -209,4 +213,22 @@ test('a key call without a wallet answer keeps the admission and its holds throu
   await f.refusedAgain();
   await f.heldAgain();
   f.counts();
+});
+
+test('the number of a Vet write whose key gave no answer is free for another order once the chain proves the write over, without a restart, and the first order stays held', async t => {
+  const f = await refusal(t, null, 'lost'), { node } = f.w, { intercept } = node, [number] = f.w.signatures;
+  // The key was asked at block 1, so block 12 closes the line and block 28 proves it over.
+  let head = 1;
+  node.intercept = async row => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(head)) : intercept(row));
+  const line = () => f.w.ledger().rows.find(row => row.walletAsked && row.request.content.nonce === number && row.jobId === f.state().row.jobId);
+  for (head of [1, 12, 27]) {
+    await assert.rejects(f.startAnother(), /context request was refused: 503/);
+    assert.deepEqual([line().outcome, f.w.signatures.length, node.broadcasts.length], [null, 1, 0], `block ${head}`);
+  }
+  head = 28;
+  await f.startAnother();
+  assert.equal(line().outcome, 'released');
+  assert.equal(f.w.signatures[1], number);
+  assert.ok(node.broadcasts.every(tx => tx.content.data[1].metadata.logicalAddress !== f.state().row.vetAddresses.seller), 'the first write is never sent');
+  await f.heldAgain();
 });

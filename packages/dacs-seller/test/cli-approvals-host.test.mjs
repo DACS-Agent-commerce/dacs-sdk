@@ -549,6 +549,23 @@ const publishAbort = (dataDirectory, jobId) => publishFileExclusive(abortPath(da
 // The fixture node's signing and broadcast requests.
 const signingRequests = (world) => world.https.requests.filter(({ message }) => ['confirmTx', 'broadcastTx'].includes(message));
 
+test('a host killed while the operator is asked about a first Vet write leaves a question nobody can answer: the next start ends the job as unsigned and records nothing for the question', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
+  const world = await startChildWorld(t), dying = runStartChild(world);
+  const buyer = await dying.buyer(), issued = await buyer.challenge(HELD_JOB);
+  buyer.context(HELD_JOB, issued.body.sessionNonce).catch(() => {});
+  await dying.recorded('manualAsk');
+  dying.signal('SIGKILL');
+  assert.deepEqual(await dying.exited, { code: null, signal: 'SIGKILL' });
+  assert.deepEqual(world.ledger().lines.map(ledgerStep), [VET_HOLD], 'the question is open');
+  await publishAbort(world.dataDirectory, HELD_JOB);
+  const next = runStartChild(world);
+  assert.deepEqual(await next.recorded('operatorAbort'), { event: 'operatorAbort', jobId: HELD_JOB, code: 'aborted' });
+  await next.host();
+  assert.deepEqual([world.ledger().lines.map(ledgerStep), signingRequests(world), next.recordsOf('transactionSigned')], [[VET_HOLD], [], []]);
+  next.signal('SIGTERM');
+  assert.deepEqual(await next.exited, { code: 0, signal: null });
+});
+
 test('an abort request is delivered again in the awaited pre-listen pass after a restart and a raced continuation writes nothing; a compensating result keeps its file while the job stays fenced; a call that throws refuses startup as operator_abort_pending and keeps the file', { timeout: CHILD_TIMEOUT_MS }, async (t) => {
   // A host dies once its abort pass delivered the first request and before it removed that file. The other request names a job
   // whose admission is running, its seller Vet write approved by the operator and held just before the key signs: the recorded
