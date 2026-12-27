@@ -650,6 +650,8 @@ for (const targetStatus of ['awaiting_approval', 'approved', 'payment_handoff', 
     }
 
     w.holdDelivery(false);
+    // A payment report without an answer is sent again five seconds after that send, on the buyer's clock.
+    if (targetStatus === 'broadcast_reported' || targetStatus === 'settled_verified') w.advanceTime(5_000);
     await w.reopen();
     const secondLatch = createRunLatch();
     globalThis.__testnetBuyStopped = secondLatch.stopped;
