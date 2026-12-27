@@ -1,6 +1,5 @@
 // A buyer act can repeat the saved command or link one successor. Only the seller can admit a send.
 import { randomUUID } from 'node:crypto';
-import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { answeredHandoffEntry, assertResumeRoom, commandExpectation, delegatedCommandBody, mayHaveReachedSeller, pendingHandoffEntry, requestOutlived, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
@@ -31,18 +30,6 @@ export function resumeGuidance(p, time, ended) {
   if (ended(p) <= time) return 'The approval window has closed. Call protocolRecheck without an id to check delivery. The seller may accept a late report for a prepared delivery. If delivery was withheld, contact the seller. Do not pay again.';
   const action = head.resumeReadback === 'included' ? 'ask for the receipt' : 'check the saved request and retry delivery if the seller allows it';
   return `Call protocolRecheck with resumeSuspensionId set to sellerSuspension.id to ${action}. A check without an id only reads back the delivery. Do not pay again.`;
-}
-
-/** Whether the command `body` is, by its hash, an unanswered resume that `p` keeps. */
-export function savedResume(p, body) {
-  const entry = p.delegatedCommandHandoffs?.[body.requestId];
-  return Boolean(entry?.resumeOf) && unanswered(entry) && entry.bodyHash === body.bodyHash;
-}
-
-/** Whether the new command `body` repeats the payment report of the last resume `p` keeps, which is still unanswered. */
-export function repeatsResume(p, body) {
-  const [, head] = resumeHead(p) ?? [];
-  return Boolean(head) && unanswered(head) && canonicalize(savedCommandBody(head).body) === canonicalize(body.body);
 }
 
 // The buyer still holds the same act and uses the same authenticated CREATE scope. The admission

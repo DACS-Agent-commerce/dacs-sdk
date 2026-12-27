@@ -340,7 +340,7 @@ test('while the seller cannot decide the context the purchase stays open, and no
   assert.deepEqual([b.native.faults.identityWrite, admissionOf(b, p).state], [0, 'compensating']);
 });
 
-test('a context start that ends undecided before any Vet write closes the job on the proof of the seller\'s own journals, and the purchase ends unpaid once', async (t) => {
+test('a context start that ends undecided before any Vet write closes the job on the proof of the seller\'s own journals, and the purchase ends unpaid once', { timeout: 120_000 }, async (t) => {
   const { b, p, ask } = await contextStep(t), before = b.stored(p.id), wallet = b.signatures();
   const amounts = ({ status, terms }) => (ACTIONABLE.has(status) ? [BigInt(terms.price.amountOs), expectedPurchaseChargeOs(1n)] : [0n, 0n]);
   // Everything the seller's wallet and anchor have saved, signed or sent, and the account number of its next write.

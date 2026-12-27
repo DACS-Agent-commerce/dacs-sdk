@@ -5,11 +5,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { canonicalize, finalityCommitmentAddress, logicalToStorageProgramName } from '@kynesyslabs/dacs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
 const { createPaidOrderCheck } = await import('../src/dacs/open-paid-orders.mjs');
+const { usedByAgreementCreate } = await import('../src/dacs/paid-order-create.mjs');
+const { claimForAddress } = await import('../src/signatures.mjs');
 const { assertSigningStatus } = await import('../src/wallet/approval-hold.mjs');
 const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs');
 const { createPurchaseOperations } = await import('../src/host/purchase-ops.mjs');
@@ -21,6 +24,7 @@ const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-
 const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
 
 const accountId = 'TEST-buyer', wallet = '0x' + 'a'.repeat(64), other = '0x' + 'c'.repeat(64);
+const JOB = '00000000-0000-4000-8000-0000000000a1';
 const seller = 'TEST-seller', payee = '0x' + 'b'.repeat(64), listingId = 'TEST-listing';
 const price = { amount: '1', amountOs: '1000000000', currency: 'DEM' };
 const domain = { network: 'testnet', rail: 'demos-native:DEM', chainIdentity: 'd'.repeat(64), mode: 'public-chain-read' };
@@ -665,6 +669,26 @@ test('another letter case of the same wallet keeps the number exception, and an 
   assert.equal(w.coordinates.get(id), null);
   savedAs('0x' + 'A'.repeat(64));
   assert.equal((await w.handoff(id)).expectedNonce, 7);
+});
+
+test('an Agreement create at the payment number counts for the same wallet in any letter case and for no unreadable address', t => {
+  const w = world(t, false), old = cancelled(w), create = previous(w, 'TEST-create', 'agreement_rejected', { coordinates: false });
+  const writer = claimForAddress(wallet), logicalAddress = finalityCommitmentAddress(JOB), nativeAddress = 'stor-' + 'a'.repeat(40), observedAt = Date.now();
+  const proof = { proofVersion: '1', chainIdentity: domain.chainIdentity, writer, operation: 'create', signedTransactionHash: txHash, finalityProofHash: txHash,
+    nativeRead: { programName: logicalToStorageProgramName(logicalAddress), valueHash: txHash, observedAt } };
+  const receipt = { receiptVersion: '1', substrate: 'demos', finalityProfile: 'demos-bft-confirmed-native-read', state: 'finalized', observationDisposition: 'established',
+    logicalAddress, nativeAddress, contentHash, transactionRef: { kind: 'demos-storage-program', value: txHash }, writer, nonce: '7', observedAt,
+    blockRef: { id: txHash, height: '5', timestamp: observedAt }, evidence: { kind: 'demos-bft-write-proof-v1', value: Buffer.from(canonicalize(proof)).toString('base64url') } };
+  const state = { protocol: { walletAnchorClaimed: true, walletAnchorReceipt: receipt, walletAnchor: { artifactKind: 'Agreement', writer, logicalAddress, receiptContentHash: contentHash } } };
+  w.db.prepare('UPDATE operations SET state = ? WHERE id = ?').run(JSON.stringify(state), create);
+  w.ops.record(create, 'protocol_wallet_anchor_claimed', { nonce: 7, nativeAddress, logicalAddress, agreementHash: contentHash });
+  const { terms } = w.get(old), upper = '0x' + 'A'.repeat(64), unreadable = '0x' + 'g'.repeat(64);
+  const used = (sender, createdBy) => {
+    w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.buyer.wallet', ?) WHERE id = ?").run(createdBy, create);
+    return usedByAgreementCreate(w.db, w.ops, { id: old, transfer: 'dem-transfer', network: domain.network, sender, fence: 6, expected: 7 }, terms);
+  };
+  assert.deepEqual([used(wallet, wallet), used(upper, wallet), used(wallet, upper)], [true, true, true]);
+  assert.deepEqual([used(unreadable, wallet), used(wallet, unreadable), used(other, wallet), used(wallet, other)], [false, false, false, false]);
 });
 
 test('a mixed list includes the same-number cancellation in the handoff refusal', async t => {
