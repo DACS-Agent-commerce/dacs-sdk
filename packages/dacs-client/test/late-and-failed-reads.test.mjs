@@ -229,6 +229,13 @@ test('a paid purchase keeps its delivery while a read or the seller fails, and s
     shows(`the seller offers ${label}`, 'delivery-ready', report, 'delivery', 'verified');
     assert.deepEqual(protocolOf(x).sellerAnswer, sellerAnswer, 'the saved answer stays');
   }
+  // A record the chain does not have holds the first arrival at delivered back.
+  for (const [record, address, ...attempt] of [['delivery', deliverable, 'chain-readback', 'indeterminate'], ['delivery evidence', evidence, 'delivery', 'verified']]) {
+    reads.heal();
+    reads.answer(address, FAILED_READS['is not found']);
+    await x.recheck();
+    shows(`the ${record} is not found`, 'delivery-ready', report, ...attempt);
+  }
   reads.heal();
   forgetAnswer();
   await x.recheck();
