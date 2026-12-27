@@ -92,6 +92,7 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
       }
       if (answer === 'refused') {
         entry.stage = 'answered';
+        entry.answer = {};
         entry.refusal = { status: 403, error: 'seller_refused' };
         throw Object.assign(new Error('TEST final'), { code: 'seller_refused', details: { status: 403 } });
       }
@@ -242,6 +243,31 @@ test('resume takes a resolved context to planning within the computed monotonic 
   w.check([0], true);
   assert.equal(w.timers.size, 0);
 });
+
+test('resume reports the saved context refusal from the client', async (t) => {
+  const w = purchase(t, ['refused']);
+  await w.run().done;
+  const p = w.protocol(), entry = p.delegatedCommandHandoffs[p.contextAcceptance.requestId];
+  const replay = t.mock.method(w.service, 'agreementContextAccept', () => {
+    throw Object.assign(new Error('TEST saved refusal'), { code: entry.refusal.error });
+  });
+  const record = await w.resume();
+  assert.deepEqual(record.stop, { reason: 'refused', code: 'seller_refused' });
+  assert.deepEqual(replay.mock.calls.map(call => call.arguments), [[auth]]);
+  w.check([0]);
+  assert.equal(w.timers.size, 0);
+});
+
+for (const digest of ['with', 'without']) {
+  test(`resume asks immediately for an unmarked pending context ${digest} a saved approval digest`, async (t) => {
+    const w = purchase(t, ['unmarked 503', 'accepted']);
+    await w.run().done;
+    if (digest === 'with') w.protocol().sessionBegin.approvalSnapshot.valuesDigest = 'cd'.repeat(32);
+    assert.equal((await w.resume()).success, true);
+    w.check([0, 0], true);
+    assert.equal(w.timers.size, 0);
+  });
+}
 
 for (const [answer, code] of [['refused', 'seller_refused'], ['unmarked 503', stopCode]]) {
   test(`a context answer of ${answer} ends the run after one call`, async (t) => {

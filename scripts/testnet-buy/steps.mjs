@@ -747,7 +747,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   // The client may have sent the same command several times within one call. Count the gap from its last saved send.
   async function acceptContext() {
     const read = async () => (await activeCall(() => buyer.service.status(selection.accountId, operationId, token))).operation;
-    let pending = operation.state.protocol.contextAcceptance ? stillUndecided() : null;
+    const waiting = resumed ? undecidedContext(operation, operationId) : operation.state.protocol.contextAcceptance;
+    let pending = waiting ? stillUndecided() : null;
     let previous, until = Infinity;
     while (!latch.stopped()) {
       if (pending) {
