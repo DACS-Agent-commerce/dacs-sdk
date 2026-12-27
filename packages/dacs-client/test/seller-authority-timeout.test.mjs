@@ -310,10 +310,13 @@ test('the unpaid approval expires at its deadline and a terminal observation ret
   assert.deepEqual(effects(b, p), before);
   assert.deepEqual([b.coordinates(p.id), b.host.counts.buyerTransfers], [null, 0]);
   assert.deepEqual(b.host.order(p.jobId), held, 'the clock supplies no terminal observation');
+  assert.deepEqual(placeOf(b, p.jobId), { units: 'live', retired: 0, details: true });
+  assert.equal(b.host.agent().retainsCommitmentWork(p.jobId), false);
+  assert.equal(before[4], 0);
   terminal.add(p.jobId);
   await restart(b);
   const closed = b.host.order(p.jobId);
-  assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 1, details: true });
+  assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 1, details: false });
   assert.deepEqual(closed.wallet, held.wallet);
   assert.deepEqual(closed.closures.map(({ state }) => state), ['finalised']);
   const again = await plannedPaidPurchase(b);
