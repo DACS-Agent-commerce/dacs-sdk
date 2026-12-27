@@ -226,8 +226,12 @@ test('a late payment whose session answer times out keeps its completed work for
   await p.call('reportWalletResult', { txHash });
   const sent = check(), before = effects(b, p);
   assert.equal(before[2], 1);
+  const { received, pause, lookup } = protocolOf(b, p).paymentProgress;
+  assert.ok(received >= sent);
+  assert.deepEqual([pause, lookup], [GAP, false]);
   await restart(b);
-  advanceTo(b, sent + GAP - 1);
+  // Blocks written during delivery can advance both clocks before the answer arrives.
+  advanceTo(b, received + GAP - 1);
   await p.call('protocolRecheck');
   assert.equal(requests(b, routes.payments).length, 1);
   assert.deepEqual(effects(b, p), before);
