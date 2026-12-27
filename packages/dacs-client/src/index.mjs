@@ -8,6 +8,8 @@ import { buildPublicSellerClient } from './dacs/seller-http.mjs';
 export { purchaseNext, protocolView, PURCHASE_STATUS_HELP } from './public-guidance.mjs';
 /** networkIdentityLabel(domain) returns a genesis label for a network domain; it does not write. */
 export { networkIdentityLabel } from './purchases.mjs';
+/** isPurchaseInProgress(status) returns true for a stored purchase status that has not ended, one this version does not know included, and false for an ended one or a value that is not text. */
+export { isPurchaseInProgress } from './purchases.mjs';
 /** usesAgreementContext/usesNativeDemDelivery(operation) return booleans from the operation's retained protocol terms; they do not write. */
 export { usesAgreementContext, usesNativeDemDelivery } from './dacs/protocol-purchases.mjs';
 /** createDeliveryDeadlineWatch({db,ops,coordinates,store,enabled=false,now}) returns observe/sweep/start/stop/setDeliveryCheck methods. When enabled, observe may call ops.transition and persist overdue/delivery events despite purchase actions being held; invalid/async stores throw NotWiredError. */

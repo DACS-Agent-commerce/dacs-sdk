@@ -10,7 +10,7 @@ import { randomUUID } from 'node:crypto';
 import { isAbsolute, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseDemosAgentClaimReference } from '@kynesyslabs/dacs';
-import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
+import { OFFLINE_AGREEMENT_MODE, isPurchaseInProgress } from '@kynesyslabs/dacs-client';
 import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRunLatch, armRunDeadline, openPurchasePolicy, validatePurchasePolicy, originProblem } from './testnet-buy/limits.mjs';
 import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
@@ -436,8 +436,7 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
       if (!PAID_STATUSES.has(retained?.operation?.status) && enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
         throw Object.assign(new Error('the retained seller is not enrolled'), { code: 'seller_not_enrolled' });
       }
-      inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported',
-        'payment_uncertain', 'publication_handoff', 'publication_uncertain'].includes(retained.operation.status);
+      inProgress = isPurchaseInProgress(retained.operation.status);
     } else if (!latch.stopped()) {
       const saved = readSavedPurchaseMeta(stateDir);
       io.stdout.write(`${formatTokenWindowElapsedMessage({ status: saved?.status })}\n`);
