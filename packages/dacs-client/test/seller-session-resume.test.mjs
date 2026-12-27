@@ -1141,8 +1141,7 @@ test('the seller capability ends with the approval at the latest, and a paid ord
   // The buyer starts with ten and a half of the approval's thirty minutes left and takes over a minute for the first wallet message, so
   // ten minutes of the seller's challenge would reach past the approval.
   const APPROVAL_MS = 30 * 60_000, BEGIN_AFTER_MS = 19.5 * 60_000, WALLET_MS = 1.2 * 60_000;
-  async function lateBegin(t) {
-    const w = await ownKeyWorld(t);
+  function lateBegin(w) {
     // The purchase service also reads the wall clock, so the world's clock starts from it.
     w.advanceBoth(Math.ceil((Date.now() + 60_000) / 1000) * 1000 - w.now());
     let waits = 1;
@@ -1158,7 +1157,7 @@ test('the seller capability ends with the approval at the latest, and a paid ord
   }
   /** A paid purchase whose saved resume never reached the seller, moved to `left` milliseconds before its end. */
   async function lostResume(t, left) {
-    const w = await lateBegin(t), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
+    const w = lateBegin(await ownKeyWorld(t)), { p } = await withheldPurchase(w), { id } = suspensionOf(w, p);
     w.gate(PAYMENTS, 'lose-request');
     await act(p, id);
     const { protocol } = w.stored(p.id).state, end = protocol.sessionCommandCapability.expiresAt;
@@ -1186,7 +1185,7 @@ test('the seller capability ends with the approval at the latest, and a paid ord
   });
 
   await t.test('an order that was never paid sends no command after the end', async (t) => {
-    const w = await lateBegin(t), p = await agreedPurchase(w);
+    const w = lateBegin(await delegatedBuyerWorld(t, { paid: true, sendControl: true })), p = await agreedPurchase(w);
     await w.handOff(p);
     w.advanceBoth(sellerSessionEnd(w.stored(p.id).state.protocol) - w.now());
     const sends = w.sent(COMMANDS).length, signed = [w.signatures(), w.approvalSignatures()];
