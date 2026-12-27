@@ -1,7 +1,12 @@
-// The final refusal of a delegated proposal on a real delegated host that signs with the seller's real key: saved on its command
+// The final refusal of a delegated command on a real delegated host that signs with the seller's real key: saved on its command
 // row, then signed in its one form; answered with the same bytes on every repeat, after a restart, by another process and after a stop
 // at each step. Every refusal that may still change is answered unsigned and leaves its row pending.
 import test from 'node:test';
+import Database from 'better-sqlite3';
+import { createDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { KIT_TP1_VET_MODE } from '../src/host.mjs';
+import { HOST_CONTEXT_CALLBACKS } from './helpers/host-context-callbacks.mjs';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { spawnSync } from 'node:child_process';
@@ -13,10 +18,10 @@ import { withRigProfile } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { BROKEN_PROPOSALS, openPurchase, proposalCommand, realKeyPaidWorld, realKeyWorld, refusalText } from './helpers/real-key-command-world.mjs';
 
-const { commandRows, commandOf, derivedOf, effectCommand, peerVerifies, proposeAndAnchor, mint, refused, send } = await import('./helpers/delegated-command-world.mjs');
+const { commandRows, commandOf, contextCommand, derivedOf, effectCommand, peerVerifies, proposeAndAnchor, mint, refused, send } = await import('./helpers/delegated-command-world.mjs');
 const { privateDirectory, transportPath, withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
 const { fakeNode, silentStderr } = await import('./helpers/rig-test-fixture.mjs');
-const { assertUndecided } = await import('./helpers/undecided-answer.mjs');
+const { assertUndecided, assertUnsigned } = await import('./helpers/undecided-answer.mjs');
 const { SellerAgentError } = await import('../src/dacs/seller-agent.mjs');
 const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
 
@@ -34,6 +39,78 @@ async function signedRefusal(w, answer, { status, error }, leg) {
 const sameAnswer = (again, first, leg) => assert.deepEqual([again.status, again.text, again.derived], [first.status, first.text, first.derived], leg);
 // Asserts that the row keeps `answer`'s text, `state` and, while pending, no signature.
 const keeps = (row, answer, state, leg) => assert.deepEqual([row.state, row.status, row.text, row.derivedHeader, row.peerHeader !== null], [state, answer.status, answer.text, answer.derived, state === 'completed'], leg);
+
+// Start a context with a provider that stops at its first Vet. The store decides whether the admission can end.
+async function stoppedContext(t, outcome) {
+  const w = await realKeyWorld(t), { context, contextChallenge } = DACS_SELLER_HTTP_PATHS;
+  let starts = 0;
+  const resolveBuyer = async () => {
+    starts++;
+    throw Object.assign(new Error('TEST the first Vet stopped'), { vetWriteUnknown: outcome === 'possible' });
+  };
+  const demDeliveryContext = createDemDeliveryContext({ authority: 'TEST-admission', vetMode: KIT_TP1_VET_MODE, resolveBuyer, resolveSeller: resolveBuyer,
+    ...HOST_CONTEXT_CALLBACKS, withheldVet: async () => outcome === 'withheld' });
+  const artifactAnchor = { ...w.options.artifactAnchor, unsignedProof: async () => outcome === 'decline' ? provenUnsignedAbsence('TEST declined') : null,
+    readRetained: async () => ({ status: 'indeterminate', reason: 'TEST Vet awaiting readback' }) };
+  const restart = () => w.again({ demDeliveryContext, artifactAnchor });
+  await restart();
+  const s = await mint(w), command = contextCommand(s, context, 'TEST-context');
+  assert.equal((await send(w, contextCommand(s, contextChallenge, 'TEST-challenge'))).status, 200);
+  const admission = () => withDatabase(w.path, (db) => JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(s.jobId).record));
+  assertUnsigned(await send(w, command), 'the provider stopped');
+  assert.equal(starts, 1);
+  return { w, s, command, restart, admission, starts: () => starts };
+}
+
+test('an aborted context stays closed across restart and answers its own command with a signed 409', async (t) => {
+  const { w, s, command, restart, admission, starts } = await stoppedContext(t, 'decline');
+  const aborted = admission();
+  assert.deepEqual([aborted.state, aborted.compensation.proof], ['aborted', 'no-effect']);
+  await restart();
+  const answer = await send(w, command);
+  await signedRefusal(w, answer, { status: 409, error: 'context_job_closed' }, 'the aborted context');
+  keeps(rowOf(w, command.requestId), answer, 'completed');
+  await restart();
+  const replay = await send(w, command);
+  sameAnswer(replay, answer, 'the saved refusal');
+  assert.equal(replay.peer, answer.peer);
+  const another = contextCommand(s, DACS_SELLER_HTTP_PATHS.context, 'TEST-next-context');
+  await signedRefusal(w, await send(w, another), { status: 409, error: 'context_job_closed' }, 'a new request for the same job');
+  assert.deepEqual(admission(), aborted);
+  assert.equal(starts(), 1);
+});
+
+test('the context command waits when the saved admission or either Vet proof cannot be read', async (t) => {
+  const { w, command, admission } = await stoppedContext(t, 'decline');
+  const record = admission(), prepare = Database.prototype.prepare;
+  for (const fault of ['read failed', 'missing', 'buyer', 'seller']) {
+    const read = t.mock.method(Database.prototype, 'prepare', function (sql) {
+      if (!sql.startsWith('SELECT rev, record FROM kit_context_admissions')) return prepare.call(this, sql);
+      return { get() {
+        if (fault === 'read failed') throw new Error('TEST admission unavailable');
+        if (fault === 'missing') return undefined;
+        const copy = structuredClone(record);
+        copy.compensation.evidence[fault === 'buyer' ? 0 : 1].kind = 'undetermined';
+        return { rev: copy.rev, record: JSON.stringify(copy) };
+      } };
+    });
+    try { assertUnsigned(await send(w, command), fault); } finally { read.mock.restore(); }
+    const row = rowOf(w, command.requestId);
+    assert.deepEqual([row.state, row.text, row.peerHeader], ['pending', null, null]);
+  }
+  await signedRefusal(w, await send(w, command), { status: 409, error: 'context_job_closed' }, 'both proofs');
+});
+
+for (const [outcome, state] of [['compensating', 'compensating'], ['withheld', 'running'], ['possible', 'running']]) {
+  test(`a ${outcome} Vet keeps the context command unsigned and open`, async (t) => {
+    const { w, command, admission, starts } = await stoppedContext(t, outcome);
+    assert.equal(admission().state, state);
+    assertUnsigned(await send(w, command), outcome);
+    const row = rowOf(w, command.requestId);
+    assert.deepEqual([admission().state, row.state, row.text, row.peerHeader, starts()], [state, 'pending', null, null, 1]);
+    assert.equal(w.key.asked.includes('delegated-refusal'), false);
+  });
+}
 
 for (const [name, { status, error, broken }] of Object.entries(BROKEN_PROPOSALS)) {
   test(`a proposal with ${name} is refused ${status} ${error}, signed, and every repeat gets the same bytes, also after a restart`, async (t) => {
