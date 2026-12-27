@@ -799,3 +799,130 @@ test('unavailable, timed-out, or malformed schema verifier refuses with schema-u
     agent.close();
   }
 });
+
+test('pre-signing deliverable check refuses more than thirty marks in title, content text, and extra content fields as report-invalid', async (t) => {
+  const over = '\u0315'.repeat(31);
+  const cases = [
+    ['title', (base) => ({ ...base, title: over })],
+    ['content.text', (base) => ({ ...base, content: { ...base.content, text: over } })],
+    ['content.extraKey', (base) => ({ ...base, content: { ...base.content, [over]: 'ok' } })],
+    ['content.extraValue', (base) => ({ ...base, content: { ...base.content, extra: over } })],
+  ];
+  for (const [name, mutate] of cases) {
+    const f = await proposalAdmissionFixture(t, { assembled: true });
+    f.config.deliverableProducer = ({ agreement, settlementId }) => mutate({
+      reportVersion: '1',
+      kind: 'dacs-chatgpt-plugin/devnet-purchased-report',
+      jobId: agreement.jobId,
+      agreementHash: core.contentHash(agreement),
+      listing: agreement.listingRef,
+      title: 'Title',
+      settlementId,
+      producer: SELLER_CLAIM,
+      content: { mediaType: 'text/plain; charset=utf-8', text: 'ok' },
+    });
+    const agent = await f.open();
+    const request = await f.proposal(agent, JOB);
+    await assert.rejects(
+      agent.receiveProposal(request),
+      (error) => error.code === 'deliverable_unavailable' && error.status === 503 && error.detail === 'report-invalid',
+      `${name} should refuse as report-invalid before signing`,
+    );
+    agent.close();
+  }
+});
+
+test('an order agreed with thirty-one marks in its report title commits, retries after proven unsigned absence, and resumes a withheld CREATE once across restarts', async (t) => {
+  const over = '\u0315'.repeat(31);
+  // The report with that title, padded to the exact size its Listing declares.
+  const titled = (report) => {
+    const value = { ...report, title: over }, size = (item) => Buffer.byteLength(core.canonicalize(item), 'utf8');
+    return { ...value, '': report[''].slice(size(value) - size(report)) };
+  };
+  // First commitment and retry after proven unsigned absence skip only the combining-mark check.
+  for (const mode of ['first', 'retry-unsigned']) {
+    const f = await commitmentFixture(t);
+    const { deliverableProducer } = f.config;
+    let overMarks = false;
+    let oversize = false;
+    f.config.deliverableProducer = (input) => {
+      const report = deliverableProducer(input);
+      if (oversize) return { ...report, extra: 'x'.repeat(17_000) };
+      return overMarks ? titled(report) : report;
+    };
+    let failFirst = mode === 'retry-unsigned';
+    const origPublish = f.native.publish;
+    const origRead = f.native.readRetained;
+    f.native.readRetained = async (query) => {
+      const row = await origRead(query);
+      if (row.status === 'present' || mode !== 'retry-unsigned') return row;
+      return provenUnsignedAbsence({ status: 'absent', reason: 'TEST no signed CREATE' });
+    };
+    f.native.publish = async (input) => {
+      if (failFirst) { failFirst = false; throw new Error('TEST stopped before signing CREATE'); }
+      return origPublish(input);
+    };
+    const { agent } = await f.prepare();
+    if (mode === 'retry-unsigned') {
+      await assert.rejects(agent.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
+      agent.close();
+    }
+    const active = mode === 'retry-unsigned' ? await f.open() : agent;
+    // Other deliverable checks still refuse while the report is invalid.
+    oversize = true;
+    await assert.rejects(
+      active.commit({ jobId: JOB }),
+      (error) => error.code === 'deliverable_unavailable' && error.status === 503 && error.detail === 'size-mismatch',
+      `${mode}: oversize report must still refuse`,
+    );
+    oversize = false;
+    overMarks = true;
+    const committed = await active.commit({ jobId: JOB });
+    assert.equal(committed.status, 'committed', `${mode}: agreed order with 31-mark title commits`);
+    active.close();
+  }
+
+  // Withheld commitment CREATE resumes once with a 31-mark report title across restarts.
+  const f = await commitmentFixture(t);
+  const anchor = { kept: null, withheld: true, sent: 0, taken: 0 };
+  const { deliverableProducer } = f.config;
+  const { publish } = f.native;
+  let oversize = false;
+  let agent = (await f.prepare()).agent;
+  f.config.deliverableProducer = (input) => {
+    const report = deliverableProducer(input);
+    return oversize ? { ...report, extra: 'x'.repeat(17_000) } : titled(report);
+  };
+  f.native.withheldCreates = async () => (anchor.withheld ? [{ logicalAddress: anchor.kept.logicalAddress, artifactKind: anchor.kept.artifactKind }] : []);
+  f.native.publish = async (input) => {
+    assert.equal(anchor.kept, null, 'one commitment CREATE is signed');
+    anchor.kept = input;
+    throw new Error('TEST withheld before the broadcast');
+  };
+  f.native.resumeRetained = async ({ logicalAddress, currentAuthorization }) => {
+    assert.equal(currentAuthorization(), true);
+    const listed = (await f.native.withheldCreates()).some((candidate) => candidate.logicalAddress === logicalAddress);
+    if (!listed) throw Object.assign(new Error('TEST the kept CREATE is not proven withheld'), { code: 'resume_not_eligible' });
+    anchor.sent += 1;
+    anchor.withheld = false;
+    return publish(anchor.kept);
+  };
+  const admitResume = async () => { anchor.taken += 1; return Object.freeze({ jobId: JOB }); };
+  const request = (options) => agent.commit({ jobId: JOB }, { transport: { path: PATHS.commitments, check() {} }, ...options });
+  const reopen = async () => { agent.close(); agent = await f.open(); };
+  await reopen();
+  await assert.rejects(request(), (error) => error.code === 'seller_stopped' && error.cause === 'explicit_resume_required');
+  const signatures = protocolSignatures(f);
+  oversize = true;
+  await assert.rejects(request({ admitResume }), resumeRefusedForReport);
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [0, 0, signatures]);
+  oversize = false;
+  await reopen();
+  assert.equal((await request({ admitResume })).status, 'committed');
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [1, 1, signatures]);
+  await reopen();
+  assert.equal((await request({ admitResume })).status, 'committed');
+  assert.deepEqual([anchor.sent, anchor.taken, protocolSignatures(f)], [1, 1, signatures]);
+  agent.close();
+});
+

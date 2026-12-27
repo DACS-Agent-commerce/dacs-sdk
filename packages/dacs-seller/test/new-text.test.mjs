@@ -32,3 +32,13 @@ test('operator settings and restored Listing helpers accept more than thirty mar
   assert.throws(() => listingSigningMessage({ offering: { description: marks(31) } }), refused);
 });
 
+test('a producer delivers reports with more than thirty marks and retained reports keep their bytes', () => {
+  const report = deliver(marks(30));
+  assert.equal(report.content.text, marks(30));
+  const longReport = deliver(marks(31));
+  assert.equal(longReport.content.text, marks(31));
+  const saved = { ...report, content: { ...report.content, text: marks(31) } };
+  assert.equal(isDevnetPurchasedReport(saved), true);
+  assert.equal(saved.content.text, marks(31));
+});
+
