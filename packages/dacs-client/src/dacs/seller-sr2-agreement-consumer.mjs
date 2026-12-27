@@ -13,6 +13,7 @@
 // here writes, signs or broadcasts. Evidence mode is an explicit source-pinned
 // single-node observation; independent finality is not established.
 import { contentHash } from '@kynesyslabs/dacs';
+import { assertUnsavedText } from '../util/saved-text.mjs';
 import { demosSr2LookupCause, demosSr2TxRef, DEMOS_SR2_EVIDENCE_MODE, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 
 export const SELLER_SR2_AGREEMENT_SOURCE = 'demos-sr2-storage-create';
@@ -34,16 +35,17 @@ export function createSellerSr2AgreementAnchor({ reader } = {}) {
   const adapter = reader;
   if (typeof adapter?.read !== 'function' || typeof adapter.verifyReceipt !== 'function') throw new TypeError('an SR-2 reader with read and verifyReceipt is required');
 
-  async function readAgreement({ logicalAddress, writer, agreementHash, signedProjection }) {
+  async function readAgreement({ logicalAddress, writer, agreementHash, signedProjection, savedAgreement }) {
     let record;
     try {
-      record = await adapter.read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: ARTIFACT_KIND, ...(signedProjection === undefined ? {} : { signedProjection }) });
+      record = await adapter.read(logicalAddress, { expectedWriter: writer, expectedArtifactKind: ARTIFACT_KIND, ...(signedProjection === undefined ? {} : { signedProjection }), ...(savedAgreement === undefined ? {} : { savedAgreement }) });
     } catch (error) {
       return readError(error, 'read', signedProjection);
     }
     if (record?.status === 'absent') return held('absent', 'no native Agreement at the canonical address for this buyer');
     if (record?.status !== 'present' || !record.receipt || !record.artifact) return held('indeterminate', 'SR-2 Agreement read returned no exact native record');
     const artifact = record.artifact;
+    try { assertUnsavedText(artifact, savedAgreement); } catch (cause) { return contradicted(`SR-2 Agreement read: ${cause?.code ?? 'error'}: ${cause?.message ?? cause}`); }
     const hash = contentHash(artifact);
     if (record.artifactKind !== ARTIFACT_KIND || record.receipt.contentHash !== hash || (agreementHash !== undefined && hash !== agreementHash)) {
       return contradicted('native Agreement kind or content hash differs from the contributed Agreement');
@@ -65,12 +67,12 @@ export function createSellerSr2AgreementAnchor({ reader } = {}) {
   // Current state of an Agreement whose `receipt` this reader already
   // verified: the adapter's storage search, native GET and exact comparison,
   // without re-authenticating the pinned transaction and block.
-  async function recheckAgreement({ logicalAddress, writer, agreementHash, signedProjection, receipt }) {
+  async function recheckAgreement({ logicalAddress, writer, agreementHash, signedProjection, receipt, savedAgreement }) {
     if (typeof adapter.recheck !== 'function') return held('indeterminate', 'this SR-2 reader cannot recheck current Agreement state');
     if (receipt?.logicalAddress !== logicalAddress || receipt.contentHash !== agreementHash) return held('indeterminate', 'the supplied receipt names another Agreement');
     let record;
     try {
-      record = await adapter.recheck(receipt, { expectedWriter: writer, ...(signedProjection === undefined ? {} : { signedProjection }) });
+      record = await adapter.recheck(receipt, { expectedWriter: writer, ...(signedProjection === undefined ? {} : { signedProjection }), ...(savedAgreement === undefined ? {} : { savedAgreement }) });
     } catch (error) {
       return readError(error, 'recheck', signedProjection);
     }

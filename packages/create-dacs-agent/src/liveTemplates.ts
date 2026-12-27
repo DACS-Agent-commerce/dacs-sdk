@@ -2070,6 +2070,7 @@ async function buildPrepared(
   }
   const prepared = await prepareDacsListingSetupV1({
     draft: await publicJsonFile(draftPath),
+    retainedSetup: { databasePath: actorDatabasePath("seller"), journalDirectory: sellerConfig.dataDirectory + "/demos-write-journal" },
     buyerAuthority,
     seller,
     sellerPublicEndpoint: sellerEndpoint,

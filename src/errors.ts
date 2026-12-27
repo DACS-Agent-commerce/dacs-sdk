@@ -29,6 +29,7 @@ const codeCategory = {
   "binding.artifact_invalid": "permanent",
   "binding.logical_address_invalid": "permanent",
   "binding.storage_name_invalid": "permanent",
+  "canonical.combining_mark_limit": "permanent",
   "canonical.container_not_plain": "permanent",
   "canonical.decimal_invalid": "permanent",
   "canonical.json_unstable": "permanent",

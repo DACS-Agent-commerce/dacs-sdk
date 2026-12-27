@@ -352,6 +352,12 @@ function nestedErrorCode(error: unknown): string | undefined {
   return undefined;
 }
 
+/** Inspect the last atomic snapshot without acquiring or advancing the wallet lease. */
+export async function readFsDemosWriteJournal(dir: string, key: DemosWriteJournalKey) {
+  const path = join(dir, "wallets", keyDigest(key) + ".json");
+  return validateSnapshot(JSON.parse(await readPrivateFile(path, "utf8", "filesystem Demos write journal")), key);
+}
+
 export async function createFsDemosWriteJournal(
   options: FsDemosWriteJournalOptions,
 ): Promise<DemosWriteJournal> {

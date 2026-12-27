@@ -6,6 +6,7 @@
 // finality labels, which the core receipt converter refuses.
 // The adapter owns no key and never broadcasts.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { checkStorageText } from './storage-text.mjs';
 import {
   attestationBundleHash, canonicalize, contentHash, identityBundleHash,
   isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
@@ -421,7 +422,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     : sameSharedTuple(recorded, sourceCapability.transportBinding);
 
   // `isKept` (optional) tells whether the writer's own wallet journal keeps exactly the given `signedProjection`.
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept, savedAgreement) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -463,6 +464,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
     }
+    try { checkStorageText(native, op, signed.content.data?.[1], savedAgreement, saved?.artifact); }
+    catch { reject('invalid', 'native record exceeds combining-mark limit'); }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
     // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
@@ -538,7 +541,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return signed;
   }
 
-  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress } = {}) {
+  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement } = {}) {
     network.assertSame();
     let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
@@ -556,7 +559,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const expectedHash = currentProjection !== undefined ? currentProjection?.hash
         : saved?.authorizationProfile === 'embedded-storage-anchor-create' ? saved.authorizationMessage
         : native.createdByTx;
-      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept);
+      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept, savedAgreement);
     };
     let authenticated = null;
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
@@ -598,11 +601,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return fresh;
   }
 
-  async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+  async function recheck(receipt, { expectedWriter, signedProjection, savedAgreement } = {}) {
     network.assertSame();
     return boundedRead(async () => {
       receiptProof(receipt, expectedWriter, signedProjection);
-      await reauthenticate(receipt, { expectedWriter, signedProjection });
+      await reauthenticate(receipt, { expectedWriter, signedProjection, ...(savedAgreement === undefined ? {} : { savedAgreement }) });
       return { status: 'present', evidenceMode: mode };
     });
   }
@@ -624,7 +627,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
         const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
+        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding, savedAgreement: artifact });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {

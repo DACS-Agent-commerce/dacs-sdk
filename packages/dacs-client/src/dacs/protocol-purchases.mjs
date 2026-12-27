@@ -95,7 +95,8 @@ import { cutText } from '../util/text.mjs';
 import { settleOnAbort } from '../util/http.mjs';
 import { isRecord, OS_INTEGER } from './chain.mjs';
 import { payloadHash } from './wallet-transactions.mjs';
-
+import { assertNewText } from '../util/combining.mjs';
+import { hasOrderPayment, savedPlanOf } from './seller-answer-text.mjs';
 // Retained native Agreement profile; consumer capabilities are bound in terms.
 export const OFFLINE_AGREEMENT_MODE = 'dacs-sr2-wallet-agreement';
 export const OFFLINE_AGREEMENT_PROFILE = 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1';
@@ -1010,6 +1011,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
   const previewOf = (row, path, body) => ({ text: draft(row, path, body).text, revision: row.state.protocol.revision ?? 0, refused: (error) => noteRefusal(path, error) });
   // One transaction on the reloaded row; a re-hold or host stop refusal records the suspension.
   const onRow = (path, work) => suspendOnHold(path, () => transaction(db, () => work(reload())));
+  const latestRow = () => { const seen = holder.get(); return (typeof ops?.get === 'function' ? ops.get(seen.accountId, seen.id) : null) ?? seen; };
   return {
     /**
      * Clears only the named suspension. A new resume with a verified scope can also name the current pending payment.
@@ -1036,6 +1038,10 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     },
     /** Records the purchase's suspension with `cause` (naming `path`) on the latest row, whether or not work is queued, and keeps one already there; throws StaleProtocolCheck when the row is gone. */
     suspend: (cause, path = null) => recordSuspension(cause, path),
+    /** True when the saved order has a signed, handed-out, suspended or reported payment. */
+    paymentStarted: () => hasOrderPayment(latestRow()),
+    savedListing: () => latestRow()?.state?.protocol?.listing ?? null,
+    savedPlan: () => savedPlanOf(latestRow()),
     /** Reads the host stop for the wire signer and records a suspension when it refuses; throws the stop's OperationError. */
     assertNotStopped: path => suspendOnHold(path, () => readBeginState && path === DACS_SELLER_SESSION_PATHS.begin
       ? checkBegin(holder.get()) : hostStop.assert()),
@@ -1650,7 +1656,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const retained = expired ? null : retainedSession(operation);
     if (retained) return retained;
     const key = sessionKey(operation);
-    const reading = expired ? expired.refresh() : obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now, readListingEligibility });
+    const reading = expired ? expired.refresh() : obtainEndpointProof({ listing: proofScope(operation), binding: admission.binding, local: admission.currentLocal(), now,
+      readListingEligibility: readListingEligibility && createListingEligibilityReader({ verifier: listingVerifier, service, storedListing: operation.state.protocol.listing }) });
     const session = await (signal ? settleOnAbort(reading, signal) : reading);
     proofSessions.set(operation.id, { session, key });
     return session;
@@ -1726,7 +1733,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // and bound the network domain). The job id is added by the create path.
   // Nothing here reaches the seller: its endpoint is the verified Listing's, read at Start.
   function prepareTerms({ verification, domain, mode = OFFLINE_AGREEMENT_MODE }) {
-    assertPurchaseOpen();
+    assertPurchaseOpen(); assertNewText(verification.listing);
     if (!supportsMode(mode)) throw unavailable();
     if(sourceCapability && (mode!==OFFLINE_AGREEMENT_MODE || domain.mode!=='public-chain-read' || domain.network!==sourceCapability.pins.network || domain.chainIdentity!==sourceCapability.pins.chainIdentity)) throw new OperationError('network_identity_mismatch','the separate source capability admits only newly bound native Agreement terms');
     if (!sourceCapability || domain.mode !== 'public-chain-read' || domain.chainIdentity !== sourceCapability.pins.chainIdentity || domain.network !== sourceCapability.pins.network) throw new OperationError('network_identity_mismatch', 'native purchase requires its source-bound chain domain');

@@ -2,6 +2,7 @@
 // exact request the buyer sent and the exact status and body it got back. The seller claim and endpoint come from the buyer's
 // already verified Listing, never from the header; nothing from an answer is kept until it passes.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { assertNewText } from '../util/combining.mjs';
 import { DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 
@@ -20,6 +21,7 @@ function parsedProof(header) {
   let proof = null;
   try {
     const parsed = JSON.parse(header);
+    assertNewText(parsed);
     if (isPlainRecord(parsed) && Object.keys(parsed).sort().join() === PROOF_MEMBERS.join() && canonicalize(parsed) === header) proof = parsed;
   } catch { /* refused below */ }
   return proof ?? refused();

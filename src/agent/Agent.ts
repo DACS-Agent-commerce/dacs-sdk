@@ -88,6 +88,7 @@ import {
 import {
   listingDraftClaimReferencesArePublishable,
 } from "./listingClaimReferences.js";
+import { assertNewListingText } from "./newListingText.js";
 import {
   computeReputation,
   type Reputation,
@@ -1919,6 +1920,7 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
       // the pure core. Pin once here so both layers see the same listing even if
       // caller-owned fields are mutated while history lookup is in flight.
       const listing = structuredClone(listingInput);
+      await assertNewListingText(listing, publicReads.scanOwnAnchorsByNamePrefix);
       if (!listingDraftClaimReferencesArePublishable(listing)) {
         throw new DacsError(
           "publishListing ClaimReferences must use exact, current-producer-valid CORE B.1 CF-2 bytes",

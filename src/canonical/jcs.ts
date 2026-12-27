@@ -1,9 +1,21 @@
 import { DacsError } from "../errors.js";
+import { assertCombiningMarkLimit } from "./combining.js";
+import { retainedNfc } from "./retainedNfc.js";
 
 const MAX_SAFE = Number.MAX_SAFE_INTEGER; // 2^53 - 1
 // CORE §B.2 CF-5: top-level container has depth 1; admit through 128.
 export const MAX_NESTING_DEPTH = 128;
 const OBJECT_CONSTRUCTOR_SOURCE = Function.prototype.toString.call(Object);
+
+function nfc(value: string): string {
+  try {
+    assertCombiningMarkLimit(value);
+  } catch (error) {
+    if (!(error instanceof DacsError) || error.code !== "canonical.combining_mark_limit") throw error;
+    return retainedNfc(value);
+  }
+  return value.normalize("NFC");
+}
 
 /**
  * RFC 8785 (JCS) string serialisation. DACS CF-1 NFC-normalises string values,
@@ -12,7 +24,7 @@ const OBJECT_CONSTRUCTOR_SOURCE = Function.prototype.toString.call(Object);
  */
 function canonString(value: string, normalizeValue: boolean): string {
   assertNoLoneSurrogates(value);
-  const input = normalizeValue ? value.normalize("NFC") : value;
+  const input = normalizeValue ? nfc(value) : value;
   let out = '"';
   for (const ch of input) {
     switch (ch) {

@@ -491,6 +491,7 @@ caseTest("a paid buyer resumes the same seller session after a clean stop before
   const session = w.seller.host.sessions.state(jobId);
   assert.ok(session);
   w.node.beforeResume = () => assert.deepEqual(w.seller.host.sessions.state(jobId), session);
+  w.node.buyerClockAheadMs = 5_000;
   const second = await w.run({}, first);
   const transcript = await completed(second);
   assert.equal(transcript.jobId, jobId);

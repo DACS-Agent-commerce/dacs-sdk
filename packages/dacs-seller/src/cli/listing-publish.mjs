@@ -15,7 +15,7 @@ import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
 import { assertListingFitsStorage, attachIdentityPresentation, attachListingSignature, buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize, isReportableTitle,
-  logicalListingAddress, normalizeDemAmount, purchaseSupport } from '../dacs/listing.mjs';
+  logicalListingAddress, normalizeDemAmount, purchaseSupport, rebuildListingDraft } from '../dacs/listing.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
@@ -135,7 +135,7 @@ async function assertSameAttempt([intent], config, claim) {
 }
 
 // The Listing draft of stage 1's `intent` with `identityBundle` as its seller's identity.
-const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
+const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBundle) => rebuildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
 
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
 // unsigned identity bundle and its presentation message are built from it. Nothing is signed. A Listing too large to store
@@ -144,7 +144,8 @@ async function publishIntent({ dataDirectory, config, claim }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
   const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
-  await assertListingFitsStorage(intentDraft(intent, identityBundleAtSignedSize(bundle)));
+  const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: version, notBefore, notAfter: intent.notAfter });
+  await assertListingFitsStorage(draft);
   earlyPublicationRunning(dataDirectory);
   await publishListingStage(dataDirectory, listingId, 1, intent);
 }
@@ -237,7 +238,8 @@ async function publishStoredStages(run, effects) {
   }
   earlyPublicationRunning(dataDirectory);
   let published;
-  try { published = await effects.publisher(draft); } catch (error) {
+  // The draft is stage 3's stored one; publishIntent checked the text of a new one.
+  try { published = await effects.publisher(draft, draft); } catch (error) {
     // The core reports a refused CREATE, as while an earlier write holds the wallet, as an indeterminate publication. No room in the
     // wallet journals is reported as itself, and once the command was asked to stop, the stop is the cause.
     if (error?.cause?.code === 'seller_wallet_journal_full') throw error.cause;
