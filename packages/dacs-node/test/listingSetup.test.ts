@@ -380,3 +380,99 @@ describe("guarded Listing setup", () => {
     expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
   });
 });
+
+it("checks new Listing text before signing and finishes a retained setup plan", async () => {
+  authenticated.value = true;
+  const { listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { ARTIFACT_SEPARATORS, signComponentArtifact } = await import("@kynesyslabs/dacs/artifacts");
+  const value = fixture();
+  const { draft, seller, adapter } = value;
+  const options = {
+    draft, seller: seller as never, buyerAuthority: value.buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: value.rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  } as const;
+  const signListing = vi.spyOn(seller, "signComponent");
+  draft.offering.title = "Report " + "\u0315".repeat(31);
+  const normalize = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(prepareDacsListingSetupV1(options)).rejects.toMatchObject({ code: "canonical.combining_mark_limit" });
+    expect(normalize.mock.instances).not.toContain(draft.offering.title);
+    expect(signListing).not.toHaveBeenCalled();
+    expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+  } finally {
+    normalize.mockRestore();
+  }
+  const listing = await signComponentArtifact(draft as unknown as ListingDraft, ARTIFACT_SEPARATORS.Listing,
+    { algorithm: "ed25519", signer: seller.authority, sign: seller.signComponent });
+  const programName = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, 1));
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [{ address: LISTING_REF, programName, value: listing } as never],
+  });
+  const prepared = await prepareDacsListingSetupV1(options);
+  expect(prepared.listing).toEqual(listing);
+  const executor = createDacsListingSetupExecutorV1({ prepared, seller: seller as never, rail: value.rail as never,
+    discovery: { publishActive: async () => ({ status: "published", indexHash: "a".repeat(64) }) } });
+  const { plan } = prepared;
+  await expect(executor({ plan, consent: {} as never, fence: { mode: "perform", effectId: plan.effectId,
+    planHash: plan.planHash, generation: 1, idempotencyKey: "setup", assertCurrent: async () => undefined } }))
+    .resolves.toMatchObject({ status: "completed" });
+  expect(adapter.anchorWriteOnce).toHaveBeenCalledTimes(1);
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({ status: "ok", anchors: [] });
+  draft.offering.title = "Report " + "\u0315".repeat(30);
+  await expect(prepareDacsListingSetupV1(options)).resolves.toMatchObject({ draft });
+});
+
+it("requires the seller's own visible version and matching content before signing a retained draft", async () => {
+  authenticated.value = true;
+  const { listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { ARTIFACT_SEPARATORS, signComponentArtifact } = await import("@kynesyslabs/dacs/artifacts");
+  const { draft, seller, buyerAuthority, adapter, rail } = fixture();
+  draft.offering.title = "Report " + "\u0315".repeat(31);
+  const listing = await signComponentArtifact(draft as unknown as ListingDraft, ARTIFACT_SEPARATORS.Listing,
+    { algorithm: "ed25519", signer: seller.authority, sign: seller.signComponent });
+  const programName = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, 1));
+  const prepare = () => prepareDacsListingSetupV1({
+    draft, seller: seller as never, buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  });
+  const refused = { code: "canonical.combining_mark_limit" };
+  const signListing = vi.spyOn(seller, "signComponent");
+  draft.seller.identity.presentedBy = buyerAuthority;
+  await expect(prepare()).rejects.toMatchObject(refused);
+  expect(adapter.scanOwnAnchorsByNamePrefix).not.toHaveBeenCalled();
+  draft.seller.identity.presentedBy = seller.authority;
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValueOnce({ status: "indeterminate", reason: "rpc-unavailable" } as never);
+  await expect(prepare()).rejects.toMatchObject({ name: "SubstrateError", cause: refused });
+  await expect(prepare()).rejects.toMatchObject(refused);
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [{ address: LISTING_REF, programName, value: listing } as never],
+  });
+  draft.offering.title = "Another report " + "\u0315".repeat(31);
+  await expect(prepare()).rejects.toMatchObject(refused);
+  expect(signListing).not.toHaveBeenCalled();
+  expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+});
+
+it("requires a valid Listing identifier even with matching history in either Unicode form", async () => {
+  authenticated.value = true;
+  const { canonicalize, listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { draft, seller, buyerAuthority, adapter, rail } = fixture();
+  draft.listingId = "service-e\u0301" + "\u0315".repeat(30);
+  const stored = JSON.parse(canonicalize(draft));
+  expect(stored.listingId).not.toBe(draft.listingId);
+  const signListing = vi.spyOn(seller, "signComponent");
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [draft.listingId, stored.listingId].map(id => ({
+      address: LISTING_REF, programName: logicalToStorageProgramName(listingAddress(seller.authority, id, 1)), value: stored,
+    } as never)),
+  });
+  await expect(prepareDacsListingSetupV1({
+    draft, seller: seller as never, buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  })).rejects.toMatchObject({ reasonCode: "listing-candidate-schema-invalid" });
+  expect(signListing).not.toHaveBeenCalled();
+  expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+});

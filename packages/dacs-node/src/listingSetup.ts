@@ -1,7 +1,9 @@
 import {
+  DacsError,
   getAuthenticatedRailProvenance,
   isAuthenticatedRailDefinition,
   publishListingCore,
+  SubstrateError,
   type AuthenticatedRailDefinition,
 } from "@kynesyslabs/dacs";
 import {
@@ -11,8 +13,9 @@ import {
   type Listing,
   type ListingDraft,
 } from "@kynesyslabs/dacs/artifacts";
-import { canonicalize, contentHash, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { canonicalize, contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } from "@kynesyslabs/dacs/canonical";
 
+import { assertNewText } from "./combining.js";
 import type { DacsDemosActorRuntimeV1 } from "./demosRuntime.js";
 import {
   createDacsGuardedSetupPlanV1,
@@ -188,6 +191,23 @@ async function preflightListingPublication(
   }
 }
 
+// A repeat needs the same owner-bound version and content. Capture the
+// candidate before awaiting history so inspection and signing see one draft.
+async function retainedDraft(input: unknown, seller: Readonly<DacsDemosActorRuntimeV1>, limit: unknown) {
+  const draft = canonicalCopy(input) as ListingDraft;
+  if (draft?.seller?.identity?.presentedBy !== seller.authority ||
+      typeof draft.listingId !== "string" || !Number.isSafeInteger(draft.listingVersion) ||
+      draft.listingVersion < 1) throw limit;
+  const name = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, draft.listingVersion));
+  const history = await seller.adapter.scanOwnAnchorsByNamePrefix(name);
+  if (history.status === "indeterminate") {
+    throw new SubstrateError(`listing version history lookup was indeterminate (${history.reason})`, { cause: limit });
+  }
+  const held = history.anchors.find(anchor => anchor.programName === name);
+  if (!held || contentHash(held.value) !== contentHash(draft as unknown as Record<string, unknown>)) throw limit;
+  return draft;
+}
+
 /** Sign and bind the exact read-only setup plan before any Demos write. */
 export async function prepareDacsListingSetupV1(
   options: Readonly<
@@ -198,9 +218,16 @@ export async function prepareDacsListingSetupV1(
       options.seller.role !== "seller") {
     throw new TypeError("Listing setup preparation options are invalid");
   }
+  let candidate = options.draft;
+  try {
+    assertNewText(candidate);
+  } catch (limit) {
+    if (!(limit instanceof DacsError) || limit.code !== "canonical.combining_mark_limit") throw limit;
+    candidate = await retainedDraft(candidate, options.seller, limit);
+  }
   const inspected = options.rail.phaseHandler === "pay-dem"
     ? inspectDacsPayDemListingDraftV1({
-        draft: options.draft,
+        draft: candidate,
         sellerAuthority: options.seller.authority,
         sellerPublicKey: options.seller.publicKey,
         sellerPublicEndpoint: options.sellerPublicEndpoint,
@@ -210,7 +237,7 @@ export async function prepareDacsListingSetupV1(
         now: options.now,
       })
     : inspectDacsX402ListingDraftV1({
-        draft: options.draft,
+        draft: candidate,
         sellerAuthority: options.seller.authority,
         sellerPublicKey: options.seller.publicKey,
         sellerPublicEndpoint: options.sellerPublicEndpoint,
@@ -223,7 +250,7 @@ export async function prepareDacsListingSetupV1(
   if (inspected.status !== "pass") {
     throw new DacsListingSetupError(inspected.reasonCode ?? "listing-candidate-invalid");
   }
-  const draft = canonicalCopy(options.draft) as ListingDraft;
+  const draft = canonicalCopy(candidate) as ListingDraft;
   const listing = await signListing(draft, options.seller);
   // Exercise the complete read-only publication path before a guarded intent is
   // created. In particular, this authenticates the owner-bound version history
