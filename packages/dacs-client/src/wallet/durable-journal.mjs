@@ -19,6 +19,7 @@
 // fencing even after a lock row is reclaimed or explicitly removed.
 // Lock order wherever more than one is needed: the actor's connection fence, then
 // the wallet lane, then the per-address claim and refusal keys.
+import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, randomBytes } from 'node:crypto';
@@ -193,9 +194,11 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   let db;
   try {
-    db = new DatabaseSync(path, { readOnly });
+    // A closed WAL journal can be read without creating shared memory or a new log.
+    const immutable = readOnly && !existsSync(`${path}-wal`);
+    db = new DatabaseSync(immutable ? `${pathToFileURL(path).href}?immutable=1` : path, { readOnly });
     db.exec(`PRAGMA busy_timeout = ${busyTimeoutMs}`);
-    if (db.prepare(readOnly ? 'PRAGMA journal_mode' : 'PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
+    if (!immutable && db.prepare(readOnly ? 'PRAGMA journal_mode' : 'PRAGMA journal_mode = WAL').get().journal_mode !== 'wal') fail('journal-error', 'WAL journal mode is unavailable for this path');
     if (!readOnly) db.exec('PRAGMA synchronous = FULL');
     if (db.prepare('PRAGMA quick_check').get().quick_check !== 'ok') fail('journal-integrity', 'the journal database failed its integrity check');
   } catch (error) { try { db?.close(); } catch { /* already failed */ } throw translate(error); }
