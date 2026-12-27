@@ -31,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 8, client: 5, unit: 2, "kit-client": 3 };
+export const SHARDS = { seller: 9, client: 5, unit: 2, "kit-client": 3 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -147,6 +147,7 @@ export const WEIGHTS = {
     "context-admission-transaction.test.mjs": 30.7,
     "context-budgets.test.mjs": 1.8,
     "context-cleanup-read.test.mjs": 24.7,
+    "context-first-write.test.mjs": 107.5,
     "context-hold-startup.test.mjs": 1.5,
     "context-provider-checkpoints.test.mjs": 17.9,
     "context-records.test.mjs": 1.4,
@@ -412,6 +413,7 @@ export const WEIGHTS = {
     "unpaid-commitment.test.mjs": 355,
     "unpaid-history.test.mjs": 6,
     "unsigned-commitment-save.test.mjs": 3.5,
+    "unsigned-vet.test.mjs": 0.5,
     "vet-anchor-retry.test.mjs": 2.3,
     "vet-challenge-retry.test.mjs": 11.3,
     "vet-checkpoints.test.mjs": 0.9,
