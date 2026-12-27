@@ -1384,6 +1384,44 @@ test('the buyer proposes the planned Agreement to a delegated seller', async (t)
     assert.deepEqual(routeIds(b, PROPOSALS, c1.log), [x, y], 'the old entry is never sent again once the new one exists');
   });
 
+  await t.test('a bound proposal with an unsigned undecided answer waits five seconds and recovers with its planned Agreement hash', async (t) => {
+    const b = await delegatedBuyerWorld(t), { p, h, signature } = await planned(b);
+    const front = b.holdNext(PROPOSALS), run = p.call('agreementSubmit', signature);
+    await front.reached;
+    const completed = b.host.holdAfterCompletion();
+    front.release();
+    await completed.reached;
+    completed.release(new Error('TEST proposal response unavailable'));
+    await run;
+    const [[id, saved]] = handoffsOn(b, p, PROPOSALS);
+    assert.deepEqual([saved.stage, saved.answer, saved.refusal], ['pending', undefined, undefined]);
+    const replies = () => b.relayed(PROPOSALS).map(({ host }) => [host.status, json(host.body).error, host.headers[PEER]]);
+    assert.deepEqual(replies(), [[503, 'operation_uncertain', undefined]]);
+    assert.deepEqual([b.stored(p.id).status, agreementAttempt(b, p).outcome, protocolOf(b, p).agreementBinding],
+      ['agreement_pending', 'indeterminate', undefined]);
+
+    await b.host.restart();
+    b.restart();
+    b.advanceBoth(4_999);
+    await p.call('agreementSubmit');
+    assert.deepEqual(routeIds(b, PROPOSALS), [id]);
+    assert.equal(canonicalize(handoffsOn(b, p, PROPOSALS)), canonicalize([[id, saved]]));
+    b.advanceBoth(1);
+    await p.call('agreementSubmit');
+    const [original, retry, plannedRequest] = commandsTo(b, PROPOSALS);
+    const next = bodyOf(plannedRequest).requestId;
+    assert.equal(typeof next, 'string');
+    assert.notEqual(next, id);
+    assert.deepEqual(routeIds(b, PROPOSALS), [id, id, next]);
+    assert.deepEqual(retry.body, original.body);
+    assert.deepEqual([bodyOf(retry).scope.agreementHash, bodyOf(plannedRequest).scope.agreementHash], [null, h]);
+    assert.deepEqual(bodyOf(plannedRequest).body.payload, bodyOf(original).body.payload);
+    assert.deepEqual(replies()[1], [403, 'session_scope_refused', undefined]);
+    assert.deepEqual([replies()[2][0], typeof replies()[2][2]], [200, 'string']);
+    const after = protocolOf(b, p);
+    assert.deepEqual([after.agreementBinding.agreementHash, after.stage, b.host.counts.buyerTransfers], [h, 'agreement-anchored', 0]);
+  });
+
   await t.test('an answered delegated proposal is replayed under its original ID after a crash before the purchase stage advances', async (t) => {
     const b = await delegatedBuyerWorld(t), { p, signature } = await planned(b), from = b.sent(COMMANDS).length, replaced = replaceNextProposal(b, () => WAITING);
     // The answer is saved; the process stops at the purchase's own note of the attempt.
