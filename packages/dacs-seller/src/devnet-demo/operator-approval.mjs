@@ -264,6 +264,11 @@ export function parsePolicyLedger(text){
     const entry={decision:row.decision,policy:policyRow,held:Object.hasOwn(row,'policyHold'),...(answer?{retainedAnswer:true}:{}),jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs,recordedAt:row.recordedAt,
       reservationId:row.decision==='approved'?row.reservationId:null,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,request,originLine:attempt?attempt.originLine:lineNumber};
     if(policyRow&&!attempt&&row.decision==='rejected'&&HELD_REASONS.has(row.policyReason))entry.openQuestion=true;
+    // Keep a final Vet refusal distinct from a question missing its attempt and from a temporary deferral.
+    if(policyRow&&entry.artifactKind==='CompositeVerificationRecord'&&row.decision==='rejected'&&!attempt
+      &&!Object.hasOwn(row,'confirmation')&&!Object.hasOwn(row,'reservationId')&&typeof row.policyReason==='string'&&row.policyReason.trim()
+      &&!manualReason(entry.artifactKind,row.policyReason)&&!notNow(entry.artifactKind,row.policyReason)&&row.policyReason!=='sign-authorization-open')
+      entry.finalVetRefusal=true;
     if(!policyRow&&!answer&&!attempt){
       const approvals=manual.get(row.approvalHash)??[];
       if(row.decision==='approved'){approvals.push(entry);manual.set(row.approvalHash,approvals);}
