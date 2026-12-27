@@ -484,10 +484,13 @@ export const WEIGHTS = {
     "testnet-buy-paid-run.test.mjs": 154,
     "testnet-buy-paid-wallet.test.mjs": 30,
     "testnet-buy-passive.test.mjs": 30,
+    "testnet-buy-resume.test.mjs": 1,
     "testnet-buy-run.test.mjs": 30,
     "testnet-buy-selection.test.mjs": 30,
     "testnet-buy-seller-world.test.mjs": 44,
     "testnet-buy-seller.test.mjs": 72,
+    // An estimate until a complete run is available: 17 purchases, some of them started twice.
+    "testnet-buy-world-resume.test.mjs": 120,
     "vet-signer.test.mjs": 30,
   },
   client: {

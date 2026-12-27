@@ -21,7 +21,7 @@ import { T0, jsonResponse, ok } from '../../packages/dacs-seller/test/helpers/se
 import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback } from '../../scripts/testnet-buy/buyer.mjs';
 import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
-import { createRunRecord, readbackPurchase, runPurchase } from '../../scripts/testnet-buy/steps.mjs';
+import { COMMIT_WAIT_INTERVAL_MS, createRunRecord, readbackPurchase, runPurchase } from '../../scripts/testnet-buy/steps.mjs';
 import { assertSellerChainHandoff, createSellerFixtureNode } from './seller-child.mjs';
 import { createScriptedTerminal } from './testnet-buy-terminal.mjs';
 
@@ -29,12 +29,13 @@ const SESSION_PATHS = new Set(['begin', 'bootstrap', 'identity', 'commands'].map
 const DIRECTORY = 'https://directory.example.com';
 const POLICY = { use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 };
 
-function scriptedClock(world) {
+export function scriptedClock(world) {
   let elapsed = 0;
   const timers = new Map();
   return { now: () => elapsed, timers, clearTimer: (id) => timers.delete(id),
     setTimer(fn, ms) {
-      if (ms === 2000 && world.prepared.length > 0) { elapsed += ms; queueMicrotask(fn); }
+      // Only after prepare are these poll delays. The earlier fee read also has a five-second timeout.
+      if (world.prepared.length > 0 && (ms === 2_000 || ms === COMMIT_WAIT_INTERVAL_MS)) { elapsed += ms; queueMicrotask(fn); }
       else timers.set(fn, elapsed + ms);
       return fn;
     },

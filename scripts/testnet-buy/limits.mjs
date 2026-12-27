@@ -12,7 +12,7 @@ export const RUN_DEADLINE_MS = 1_800_000;
 
 // The SDK's positive OS amount rule; the client entries do not export it.
 const POSITIVE_OS = /^[1-9][0-9]*$/;
-const UNKNOWN_OUTCOME_CODES = new Set(['outcome_unknown', 'eb_readback_required']);
+const UNKNOWN_OUTCOME_CODES = new Set(['outcome_unknown', 'eb_readback_required', 'payment_recovery_uncertain']);
 const POLICY_FILE = 'purchase-policy.json';
 const POLICY_FILE_MAX_BYTES = 4096;
 const POLICY_KEYS = ['use', 'origin', 'purpose', 'challengeTtlMs', 'handoffTtlMs'];
