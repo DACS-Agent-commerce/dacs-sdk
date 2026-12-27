@@ -105,6 +105,63 @@ it("matches the runtime's NFD for every code point", () => {
   }
 });
 
+it("checks the combining-mark limit before normalizing a received wire profile", async () => {
+  const wire = await import("../../src/wire/index.js");
+  const local = { endpoint: "https://unverified.example/", transportAuthority: "test", connectionId: "generation-1" };
+  const binding = await wire.bindTp1Profile({
+    record: wire.TP1_APPROVED_IDENTITY_RECORD,
+    local,
+    readAuthority: (scope: { local: typeof local; sessionId: string | null }) => ({
+      local: { ...local },
+      chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity,
+      provenance: "independent-test-attestation/generation-1",
+      sessionId: scope.sessionId,
+      participants: [],
+    }),
+  });
+  const over = marks(31);
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(wire.assertPeerProfile({ id: over, revision: over, base: "0".repeat(40), chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: "1" }, binding))
+      .rejects.toMatchObject({ code: "tp1_profile_mismatch", status: 409, cause: { code: "canonical.combining_mark_limit" } });
+    expect(spy.mock.instances).not.toContain(over);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+it("checks the combining-mark limit before normalizing a request header delegation", async () => {
+  const wire = await import("../../src/wire/index.js");
+  const local = { endpoint: "https://unverified.example/", transportAuthority: "test", connectionId: "generation-1" };
+  const binding = await wire.bindTp1Profile({
+    record: wire.TP1_APPROVED_IDENTITY_RECORD,
+    local,
+    readAuthority: (scope: { local: typeof local; sessionId: string | null }) => ({
+      local: { ...local },
+      chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity,
+      provenance: "independent-test-attestation/generation-1",
+      sessionId: scope.sessionId,
+      participants: [],
+    }),
+  });
+  const over = marks(31);
+  const raw = Buffer.from(JSON.stringify({ payload: { note: over }, signature: "sig" }), "utf8");
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(wire.verifySellerSessionDelegation(raw, {
+      binding,
+      local,
+      seller: "did:demos:agent:" + "a".repeat(64),
+      listingPin: { listingId: "item", version: 1, contentHash: "0".repeat(64) },
+      jobId: "0".repeat(26),
+      allowExpired: true,
+    })).rejects.toMatchObject({ code: "peer_delegation_invalid", status: 401, cause: { code: "canonical.combining_mark_limit" } });
+    expect(spy.mock.instances).not.toContain(over);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it("canonicalizes long retained runs with bounded normalization calls", () => {
   const values = [
     "e" + "\u0315\u0300\u0323".repeat(128),
