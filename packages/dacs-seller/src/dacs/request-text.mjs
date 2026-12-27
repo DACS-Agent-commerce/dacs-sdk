@@ -115,10 +115,11 @@ function stripSavedJobFields(wire, agent, path, jobId, payload) {
   const rest = { ...payload };
   const projections = [];
   let changed = false;
-  if (path === paths.context && payload.buyerIdentityBundle && wire?.store) {
+  if ((path === paths.context || path === paths.proposals) && payload.buyerIdentityBundle && wire?.store) {
     const { challenges } = sellerStoreInternals(wire.store);
     const row = challenges.retainedForSession(payload.buyerIdentityBundle.sessionNonce);
-    if (row?.jobId === jobId && row.accepted?.buyerBundleText === JSON.stringify(payload.buyerIdentityBundle)) {
+    const saved = row?.accepted?.buyerBundleText;
+    if (row?.jobId === jobId && typeof saved === 'string' && saved === canonicalize(payload.buyerIdentityBundle)) {
       delete rest.buyerIdentityBundle;
       changed = true;
     }

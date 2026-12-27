@@ -258,11 +258,26 @@ test('savedSessionBytes rejects non-canonical raw bytes and checkRequestText che
     assert.throws(() => cmd({ jobId: '1'.repeat(26), signedProjectionText: JSON.stringify(proj) }), refused);
 
     const nonce = 'c'.repeat(64);
-    const buyerBundle = { sessionNonce: nonce, note: marks(31) };
-    db.prepare('INSERT INTO kit_accepted_challenges VALUES (?, ?)').run(nonce, JSON.stringify({ jobId: agreement.jobId, accepted: { buyerBundleText: JSON.stringify(buyerBundle) } }));
+    const buyerBundle = { sessionNonce: nonce, note: marks(31), label: 'e\u0301' };
+    db.prepare('INSERT INTO kit_accepted_challenges VALUES (?, ?)').run(nonce, JSON.stringify({ jobId: agreement.jobId, accepted: { buyerBundleText: canonicalize(buyerBundle) } }));
     const ctxBody = { jobId: agreement.jobId, buyerIdentityBundle: buyerBundle };
+    const proposal = (payload, path = paths.proposals) => {
+      const body = path === sessions.commands
+        ? { requestId: 'cmd-bundle', capability: 'cap', body: { jobId: agreement.jobId, route: paths.proposals, payload } }
+        : payload;
+      checkRequestText({ wire, agent: {}, path, body, rawBody: Buffer.from(JSON.stringify(body)) });
+    };
+    for (const path of [paths.proposals, sessions.commands]) {
+      proposal(ctxBody, path);
+      assert.throws(() => proposal({ ...ctxBody, buyerIdentityBundle: { ...buyerBundle, note: marks(32) } }, path), refused);
+      assert.throws(() => proposal({ ...ctxBody, extra: marks(31) }, path), refused);
+      assert.throws(() => proposal({ ...ctxBody, buyerIdentityBundle: { ...buyerBundle, sessionNonce: 'd'.repeat(64) } }, path), refused);
+    }
+    assert.throws(() => proposal({ ...ctxBody, jobId: '1'.repeat(26) }), refused);
     checkRequestText({ wire, agent: knownAgent, path: paths.context, header: undefined, body: ctxBody, rawBody: Buffer.from(canonicalize(ctxBody)) });
     assert.throws(() => checkRequestText({ wire, agent: knownAgent, path: paths.context, header: undefined, body: { ...ctxBody, extra: marks(31) }, rawBody: Buffer.from(canonicalize({ ...ctxBody, extra: marks(31) })) }), refused);
+    db.prepare('UPDATE kit_accepted_challenges SET value = ? WHERE nonce = ?').run('{', nonce);
+    assert.throws(() => proposal(ctxBody), refused);
   } finally { store.close(); }
 });
 
