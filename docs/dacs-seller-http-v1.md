@@ -409,8 +409,11 @@ below):
    `checkWireRequest` writes nothing: on an effect route it returns
    `reserve()`, which re-checks current authority, then the request's expiry,
    then the delegation's (time counted from the check's start) and reserves,
-   so the host does its own accounting between the two calls. A second call is
-   `peer_request_replayed`. `authorizeWireRequest` makes the same admission and
+   so the host does its own accounting between the two calls. A second
+   reservation that reaches key publication gets `peer_request_replayed`.
+   The packaged seller keeps its reservation even when the wire journal refuses
+   a binding mismatch. A repeat with that key can get `peer_request_replayed`
+   from accounting. `authorizeWireRequest` makes the same admission and
    re-check and returns without reserving or recording a nonce key, for a host
    answering from retained state.
    Before returning a checked body on an effect route, `checkWireRequest`
@@ -429,8 +432,12 @@ below):
    `test/wire/requestJournal.test.ts` kills workers (SIGKILL) and races two
    worker processes against it.
 
-   Each request publishes its key (SHA-256 of canonical `{buyer, seller,
-   profile, nonce}`). The same signed request again is
+   The journal checks any stored outcome and the first attempt's binding
+   before publishing the key (SHA-256 of canonical
+   `{buyer, seller, profile, nonce}`). A mismatch verified at this check returns
+   `peer_operation_mismatch` (409) before publication. Other read errors are
+   reported after publication. A worker that loses the race to publish the
+   first attempt also publishes its key. Reusing a key at publication is
    `peer_request_replayed` (409), and the journal never drops a key. Each
    effect is an operation, one per job and route. Its `operationId`
    (`wireOperationId`) is SHA-256 of canonical `{seller, jobId, path}`, so a
@@ -438,7 +445,7 @@ below):
    buyer or tuple name the same operation. Its first attempt records the
    operation's binding, SHA-256 of canonical `{profile, buyer,
    agreementHash}`, and every later request for the operation must carry the
-   same one: a job whose retained Agreement, buyer or tuple changed is
+   same one. A verified change to the Agreement, buyer or tuple is
    refused (`peer_operation_mismatch`, 409) and never gets a second effect,
    before or after its outcome and across a restart.
 
