@@ -10,6 +10,7 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTI
 import { withSeller } from './seller-stand-in.mjs';
 import { connectorFromFetch } from './seller-https-rig.mjs';
 import { observeCompletedPurchase } from './completed-purchase-observer.mjs';
+import { SDK_GAS_OS, signedFeeOs } from '../../src/wallet/signed-write-fees.mjs';
 
 const api = await import('../../src/index.mjs');
 const { forwardDiscovery } = await import('./discovery-connector-loader.mjs');
@@ -91,7 +92,13 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     events.payment = request;
     events.attempts++;
     if (events.losePayment) throw failure('unknown');
-    const content = { ...payload.content, from_ed25519_address: buyer.address };
+    const { amount, to, transaction_fee: fee } = payload.content;
+    const edit = (type, operation, account, value) => ({ type, operation, isRollback: false, account, txhash: '', amount: value });
+    const content = { ...payload.content, from_ed25519_address: buyer.address,
+      transaction_fee: { ...fee, network_fee: signedFeeOs(fee.network_fee), rpc_fee: signedFeeOs(fee.rpc_fee),
+        additional_fee: signedFeeOs(fee.additional_fee) },
+      gcr_edits: [edit('balance', 'remove', buyer.address, amount), edit('balance', 'add', to, amount),
+        edit('balance', 'remove', buyer.address, String(SDK_GAS_OS)), edit('nonce', 'add', buyer.address, 1)] };
     const hash = sha256Hex(JSON.stringify(content));
     const signed = { content, hash, signature: { type: 'ed25519', data: '0x' + signature(hash) } };
     if (events.withholdPayment) {
