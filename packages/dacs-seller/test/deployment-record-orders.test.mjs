@@ -16,7 +16,7 @@ const { classifySellerAnswer } = await import('../../dacs-client/src/dacs/seller
 const { admitCapabilityNames, newOrdersUntilOption } = await import('../src/dacs/host-start-options.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
-const { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, readPackagedDeploymentRecord } = await import('../src/devnet-demo/deployment-qualification.mjs');
+const { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, packagedDeploymentRecordEnd, readPackagedDeploymentRecord } = await import('../src/devnet-demo/deployment-qualification.mjs');
 const { fetchAsHost } = await import('./helpers/listener-host.mjs');
 
 const HOUR_MS = 3_600_000, RECORD_MS = 30 * 24 * HOUR_MS, MARGIN_MS = 26 * HOUR_MS, CLOCK_AHEAD_MS = 600_000;
@@ -89,6 +89,24 @@ test('past the last time a new order is refused before anything is signed or sto
   assert.deepEqual(await ready(), [false, ['deployment_record_ending']]);
 });
 
+test('a DEM host starts before observation and reopens after expiry for its existing orders only', async t => {
+  const end = await packagedDeploymentRecordEnd();
+  let wall = end - RECORD_MS - 1;
+  t.mock.method(Date, 'now', () => wall);
+  const r = await resumeHostWorld(t);
+  assert.equal((await r.commit(A)).body.status, 'committed');
+  wall = end + 1;
+  r.clock.advance(wall - r.clock.now());
+  await r.restart();
+
+  const ready = await (await fetchAsHost()(r.world.url + '/ready')).json();
+  assert.deepEqual([ready.ready, ready.causes], [false, ['deployment_record_ending']]);
+  const refused = await r.world.driver.http.challenge(B);
+  assert.deepEqual([refused.status, refused.body.error], [503, 'seller_not_ready']);
+  const existing = await r.state(A);
+  assert.deepEqual([existing.status, existing.signed], [200, true]);
+});
+
 function challengeActivity(r, jobId) {
   const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
   try {
@@ -133,6 +151,19 @@ test('the production wallet session requires a last order time from the factory 
   }
   const fixture = { ...factory, ...session, nativePaymentEvidence: {}, reconcilePaymentEvidence: () => {} };
   assert.equal(admitCapabilityNames(fixture, { productionPort: false }), fixture);
+});
+
+test('the production host uses one reading of the order limit with or without afterFinalize', async (t) => {
+  const { createSellerSessionHostWorld } = await import('./helpers/seller-session-host-world.mjs');
+  for (const afterFinalize of [null, (input, members) => members]) {
+    let reads = 0;
+    const world = await createSellerSessionHostWorld(t, { readDeploymentEvidence: evidenceAt(T0), afterFinalize,
+      get newOrdersUntil() { reads++; return reads === 1 ? 0 : T0; } });
+    const { ready, causes } = await (await fetchAsHost()(world.url + '/ready')).json();
+    assert.equal(reads, 1);
+    assert.deepEqual([ready, causes], [false, ['deployment_record_ending']]);
+    await world.close();
+  }
 });
 
 test('the host checks the production order limit before finalization, signing and opening order stores', async (t) => {
