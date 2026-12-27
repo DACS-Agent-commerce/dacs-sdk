@@ -92,7 +92,7 @@ export function routeEntries(p, route) {
  * entry on the route whose saved payload is canonically equal, in any stage, or null when a new ID is needed. A resume the
  * seller refused before broadcast is never taken: it stays only as the record of that refusal. Throws stored_request_mismatch,
  * with nothing sent, while an entry with another payload is still pending on the route.
- * For Agreement state only an answered read matching the anchored proposal can serve a pending commitment.
+ * For a pending commitment, the latest answered state must carry a proposal and the saved seller contribution.
  */
 export function selectedEffectEntry(p, route, payload) {
   const entries = routeEntries(p, route);

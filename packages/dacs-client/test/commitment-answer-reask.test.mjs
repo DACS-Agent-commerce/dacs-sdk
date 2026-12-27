@@ -7,13 +7,67 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const { entriesOn, plannedPaidPurchase, protocolOf } = await import('./helpers/paid-receipt-steps.mjs');
-const { savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { delegatedCommandBody, pendingHandoffEntry, savedCommandBody, selectedEffectEntry } = await import('../src/dacs/delegated-commands.mjs');
 
-const { commitments: COMMITMENTS, payments: PAYMENTS } = DACS_SELLER_HTTP_PATHS;
+const { commitments: COMMITMENTS, payments: PAYMENTS, state: STATE } = DACS_SELLER_HTTP_PATHS;
 /** Beyond the 30s wire response signature lifetime, well inside the session and approval. */
 const PAST_ANSWER_LIFE_MS = 35_000;
 /** Inside the 30s wire response signature lifetime. */
 const INSIDE_ANSWER_LIFE_MS = 10_000;
+
+test('only the latest answered Agreement state for this pending commitment supplies the saved read', () => {
+  const identity = { agreementHash: 'agreement', proposalHash: 'proposal' }, payload = { transportIdentity: identity };
+  const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' };
+  const base = { stage: 'agreement-anchored', sessionBegin: { scope }, sessionDelegation: { payload: {}, signature: 'fixture' },
+    sessionCommandCapability: { token: 'capability', generation: 1 }, agreementBinding: { agreementHash: identity.agreementHash },
+    agreement: { hash: identity.agreementHash }, proposalResult: { sellerContribution: { party: 'seller' } } };
+  const body = delegatedCommandBody(base, 'read', STATE, payload);
+  const read = { ...pendingHandoffEntry(base, body), revision: 1, stage: 'answered',
+    request: { bodyHash: body.bodyHash, generation: 1, requestId: 'read' },
+    answer: { result: { answer: { proposal: { proposalHash: identity.proposalHash }, contribution: { party: 'seller' } } } } };
+  const commit = { ...pendingHandoffEntry(base, delegatedCommandBody(base, 'commit', COMMITMENTS, { jobId: scope.jobId })), revision: 2 };
+  const saved = { ...base, delegatedCommandHandoffs: { read, commit } };
+  assert.equal(selectedEffectEntry(saved, STATE, payload), 'read');
+
+  for (const [label, change] of [
+    ['other stage', p => { p.stage = 'agreement-signing'; }],
+    ['other Agreement', p => { p.agreement.hash = 'other'; }],
+    ['other generation', p => { p.sessionCommandCapability.generation++; }],
+    ['other capability', p => { p.sessionCommandCapability.token = 'other'; }],
+    ['other request', (_, row) => { row.request.requestId = 'other'; }],
+    ['other body hash', (_, row) => { row.request.bodyHash = 'other'; }],
+    ['other stored bytes', (_, row) => { row.bodyB64 = Buffer.from('{}').toString('base64url'); }],
+    ['no verified request', (_, row) => { delete row.request; }],
+    ['before binding', (p, row) => {
+      delete p.agreementBinding;
+      const unbound = delegatedCommandBody(p, 'read', STATE, payload);
+      row.request.bodyHash = unbound.bodyHash;
+      row.bodyB64 = Buffer.from(canonicalize(unbound)).toString('base64url');
+    }],
+    ['pending read', (_, row) => { row.stage = 'pending'; }],
+    ['resume read', (_, row) => { row.resumeOf = 'suspension'; }],
+    ['refused read', (_, row) => { row.refusal = { status: 404 }; }],
+    ['no proposal', (_, row) => { delete row.answer.result.answer.proposal; }],
+    ['no contribution', (_, row) => { delete row.answer.result.answer.contribution; }],
+    ['no saved result', p => { delete p.proposalResult; }],
+    ['other contribution', (_, row) => { row.answer.result.answer.contribution.party = 'other'; }],
+    ['newer pending read', (_, row, entries) => { entries.next = { ...row, revision: 3, stage: 'pending' }; }],
+    ['newer seller state', (p, _, entries) => {
+      const next = delegatedCommandBody(p, 'next', STATE, payload);
+      entries.next = { ...read, ...pendingHandoffEntry(p, next), stage: 'answered', revision: 3,
+        request: { ...read.request, requestId: 'next', bodyHash: next.bodyHash },
+        answer: { result: { answer: { proposal: {}, contribution: { party: 'other' } } } } };
+    }],
+    ['no commitment', (_, __, entries) => { delete entries.commit; }],
+    ['answered commitment', (_, __, entries) => { entries.commit.stage = 'answered'; }],
+    ['answered follow-up', (_, __, entries) => { entries.follow = { ...commit, stage: 'answered', revision: 3 }; }],
+  ]) {
+    const p = structuredClone(saved), entries = p.delegatedCommandHandoffs;
+    change(p, entries.read, entries);
+    assert.equal(selectedEffectEntry(p, STATE, payload), null, label);
+  }
+  assert.equal(selectedEffectEntry(saved, STATE, { transportIdentity: { ...identity, proposalHash: 'other' } }), null);
+});
 
 test('a lost commitment answer replayed past its signature life is asked once more under a new ID and saves the seller receipt with one commitment write', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await plannedPaidPurchase(b);
@@ -26,8 +80,11 @@ test('a lost commitment answer replayed past its signature life is asked once mo
     ['agreement_pending', 'agreement-anchored', 'pending', null]);
   assert.deepEqual([b.native.createsAt(agreementAddress), b.native.createsAt(commitmentAddress)], [1, 1]);
 
+  const reads = b.commandSends(STATE).map(({ requestId }) => requestId);
+  assert.ok(reads.length > 0);
   b.advanceBoth(PAST_ANSWER_LIFE_MS);
   await p.call('protocolRecheck');
+  assert.deepEqual(b.commandSends(STATE).map(({ requestId }) => requestId), reads);
 
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['awaiting_approval', 'seller-committed']);
   assert.equal(protocolOf(b, p).sellerReceipt?.agreementHash, protocolOf(b, p).agreement.hash, 'sellerReceipt is saved');
