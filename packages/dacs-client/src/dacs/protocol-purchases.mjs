@@ -1843,10 +1843,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   // a concurrent request can make it lose at most as many times.
   const SIGNING_STEP_RETRIES = 3;
   async function fromStoredOnStale(operation, step) {
+    // A restart can leave the authenticated handoff saved before the unpaid purchase closes.
+    const checkStored = () => {
+      const row = ops.get(operation.accountId, operation.id), p = row?.state?.protocol, id = p?.contextAcceptance?.requestId;
+      const entry = p?.delegatedCommandHandoffs?.[id], code = 'context_job_closed';
+      if (id && entry?.stage === 'answered' && entry.route === DACS_SELLER_HTTP_PATHS.context && entry.request?.requestId === id
+        && entry.request.jobId === row.terms.protocol.jobId && entry.answerClass === SELLER_ANSWER_CLASS.FAILED_BOOTSTRAP
+        && entry.refusal?.status === 409 && entry.refusal.error === code && entry.answer?.result?.answer?.error === code) {
+        const pending = row.status === 'agreement_pending' && p.stage === 'identity' && !p.planned && !p.bootstrapEnd;
+        if (pending) note(row, 'agreement-context', 'rejected', entry.refusal.message, bootstrapEndPatch({ kind: entry.answerClass, code, status: 409 }), { toStatus: 'agreement_rejected' });
+        if (pending || p.bootstrapEnd?.code === code) return savedAnswer(entry);
+      }
+      requireBootstrapOpen(row);
+    };
     for (let retries = 0; ; retries++) {
-      try { requireBootstrapOpen(ops.get(operation.accountId, operation.id)); return await step(operation); }
+      try { checkStored(); return await step(operation); }
       catch (error) {
-        if (error instanceof OperationError && error.code === 'invalid_state') requireBootstrapOpen(ops.get(operation.accountId, operation.id));
+        if (error instanceof OperationError && ['invalid_state', 'context_job_closed'].includes(error.code)) checkStored();
         if (!(error instanceof StaleProtocolCheck) || retries === SIGNING_STEP_RETRIES) throw error;
         operation = ops.get(operation.accountId, operation.id);
       }

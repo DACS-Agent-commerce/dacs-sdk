@@ -1102,7 +1102,10 @@ test('the buyer accepts a delegated seller context through two commands', async 
 
   for (const route of [CHALLENGE, CONTEXT]) {
     for (const status of [400, 403, 409, 429, 500, 503]) {
-      await t.test(`a saved ${status} answer on ${route} is replayed without sending or ending bootstrap`, async (t) => {
+      const closed = route === CONTEXT && status === 409;
+      const title = closed ? 'a saved 409 context_job_closed ends bootstrap and is replayed without sending'
+        : `a saved ${status} answer on ${route} is replayed without sending or ending bootstrap`;
+      await t.test(title, async (t) => {
         const b = await delegatedBuyerWorld(t), p = b.purchase({ agreementContext: AGREEMENT_CONTEXT_SOURCE });
         const { out } = await runSteps(b, p, 'agreementDelegation');
         const signed = STEP_ARGS.agreementIdentityAccept(b, out);
@@ -1132,7 +1135,7 @@ test('the buyer accepts a delegated seller context through two commands', async 
             sent[3] += 1;
             assert.equal(commandsTo(b, route, newest).length, 1, 'the saved command was never resent');
           } else {
-            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), 'invalid_state', 'no accepted context');
+            await refusal(p.call('agreementPlan', { signature: signed.presentationSignature }), closed ? 'context_job_closed' : 'invalid_state', 'no accepted context');
             assert.equal(rowBytes(b, p), row, 'planning neither sends nor changes the purchase');
             assert.equal(protocolOf(b, p)[field].requestId, requestId);
             assert.equal(commandsTo(b, route, requestId).length, 1, 'the saved command was never resent');
@@ -1140,7 +1143,9 @@ test('the buyer accepts a delegated seller context through two commands', async 
           }
           const current = protocolOf(b, p);
           assert.equal(canonicalize(current.delegatedCommandHandoffs[requestId]), saved);
-          assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], ['agreement_pending', 'identity', undefined, undefined]);
+          assert.deepEqual([b.stored(p.id).status, current.stage, current.bootstrapEnd, current.planned], closed
+            ? ['agreement_rejected', 'bootstrap-failed', { kind: 'failed-bootstrap', code: 'context_job_closed', status: 409 }, undefined]
+            : ['agreement_pending', 'identity', undefined, undefined]);
           assert.equal(b.signatures(), signatures, 'no wallet prompt was added');
         }
       });

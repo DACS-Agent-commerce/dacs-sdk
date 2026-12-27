@@ -9,6 +9,11 @@ const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs
 const { AGREEMENT_CONTEXT_SOURCE, DEM_DELIVERY_CONTEXT_SOURCE, OFFLINE_AGREEMENT_MODE, createDemDeliveryContext, createProtocolPurchases } = await import('@kynesyslabs/dacs-client');
 const { contextWireScope } = await import('../src/dacs/agreement-context-consumer.mjs');
 const { compositionWorld, NOW } = await import('./helpers/public-composition-world.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
+const { approvedPaidPurchase } = await import('./helpers/paid-receipt-steps.mjs');
+const { ACTIONABLE, BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
+const { expectedPurchaseChargeOs } = await import('../src/public-admission.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 const CONTEXT = wire.DACS_SELLER_HTTP_PATHS.context;
@@ -74,14 +79,70 @@ test('a seller Vet refusal is held and the purchase stays pending', async (t) =>
   assert.deepEqual([protocol.bootstrapEnd, protocol.stage], [undefined, stage]);
 });
 
-test('a definite seller refusal stops the context command and the purchase stays pending', async (t) => {
-  const { world, get, accept } = await resolverWorld(t);
-  const { stage } = get().state.protocol;
-  world.changeNext(CONTEXT, resignedAnswer(world, () => ({ error: 'context_job_closed', message: 'TEST the job is closed' }), 409));
+const closedJob = () => ({ error: 'context_job_closed', message: 'TEST the job is closed' });
+const closedEnd = { kind: 'failed-bootstrap', code: 'context_job_closed', status: 409 };
+// Price and buyer fees of this open purchase at the fixture's quoted fee of one OS.
+const openAmounts = (row) => ACTIONABLE.has(row.status) ? [BigInt(row.terms.price.amountOs), expectedPurchaseChargeOs(1n)] : [0n, 0n];
+const endings = (world, id) => world.events(id).filter(({ data }) => data.stage === 'bootstrap-failed').length;
+
+test('a signed closed context ends the purchase unpaid and frees its price and buyer fees once', async (t) => {
+  const { world, get, accept, plan } = await resolverWorld(t);
+  const row = get(), signatures = world.signatures();
+  assert.deepEqual(openAmounts(row), [BigInt(row.terms.price.amountOs), 3_000_000_002n]);
+  world.changeNext(CONTEXT, resignedAnswer(world, closedJob, 409));
   await assert.rejects(accept(), { code: 'context_job_closed' });
-  assertNothingPlanned(get);
   const protocol = get().state.protocol;
-  assert.deepEqual([protocol.bootstrapEnd, protocol.stage], [undefined, stage]);
+  assert.equal(protocol.planned, undefined);
+  assert.deepEqual([get().status, protocol.bootstrapEnd, protocol.stage], ['agreement_rejected', closedEnd, 'bootstrap-failed']);
+  assert.deepEqual([entry(protocol).stage, entry(protocol).refusal], ['answered', { status: 409, ...closedJob() }]);
+  assert.ok(Number.isSafeInteger(protocol.sellerSessionFinalAt));
+  assert.deepEqual(openAmounts(get()), [0n, 0n]);
+  const sent = world.commandSends();
+  await assert.rejects(plan(), { code: 'context_job_closed' });
+  assert.deepEqual([world.signatures(), world.commandSends(), world.commandSends(CONTEXT).length, endings(world, row.id)], [signatures, sent, 1, 1]);
+});
+
+test('a restart closes the saved signed context refusal without another command', async (t) => {
+  const { world, get, accept } = await resolverWorld(t);
+  world.changeNext(CONTEXT, resignedAnswer(world, closedJob, 409));
+  world.failWrites(({ data }) => data?.stage === 'bootstrap-failed');
+  await assert.rejects(accept(), /the process stops at this store write/);
+  const saved = get(), sent = world.commandSends(), signatures = world.signatures();
+  assertNothingPlanned(get);
+  assert.deepEqual(entry(saved.state.protocol).refusal, { status: 409, ...closedJob() });
+  assert.equal(endings(world, saved.id), 0);
+  world.failWrites(null);
+  world.restart();
+  await assert.rejects(accept(), { code: 'context_job_closed' });
+  assert.deepEqual([get().status, get().state.protocol.bootstrapEnd, openAmounts(get()), endings(world, saved.id)], ['agreement_rejected', closedEnd, [0n, 0n], 1]);
+  assert.deepEqual([world.commandSends(), world.signatures()], [sent, signatures]);
+});
+
+test('an unsigned 409 context_job_closed leaves the command and purchase open', async (t) => {
+  const { world, get, accept } = await resolverWorld(t);
+  const held = openAmounts(get());
+  world.changeNext(CONTEXT, () => ({ status: 409, headers: { 'content-type': 'application/json' }, body: Buffer.from(JSON.stringify(closedJob())) }));
+  await assert.rejects(accept(), { code: 'seller_command_answer_invalid' });
+  assertNothingPlanned(get);
+  assert.deepEqual([entry(get().state.protocol).stage, get().state.protocol.bootstrapEnd, openAmounts(get())], ['pending', undefined, held]);
+});
+
+test('a context refusal kept with a payment handoff or a sent payment leaves the wallet and the payment unchanged', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const saved = b.stored(p.id).state.protocol, id = saved.contextAcceptance.requestId, prior = entry(saved);
+  const { answeredHandoffEntry } = await import('../src/dacs/delegated-commands.mjs');
+  const bytes = Buffer.from(JSON.stringify({ request: prior.request, result: { answer: closedJob() } }));
+  const refused = answeredHandoffEntry(prior, prior.request, bytes, 409);
+  b.seedProtocol(p.id, { delegatedCommandHandoffs: { ...saved.delegatedCommandHandoffs, [id]: refused } });
+  for (const sent of [false, true]) {
+    if (sent) b.buyerPays(p);
+    const row = b.stored(p.id), coords = b.coordinates(p.id), commands = b.commandSends(), signatures = b.signatures();
+    assert.equal(row.status, 'payment_handoff');
+    await assert.rejects(p.call('agreementContextAccept'), { code: 'invalid_state' });
+    assert.deepEqual([b.stored(p.id), b.coordinates(p.id), b.commandSends(), b.signatures()], [row, coords, commands, signatures]);
+    const held = createCoordinateStore({ db: b.db, now: b.now }).unresolvedForSender(b.address, '', BLOCKS_PURCHASE);
+    assert.deepEqual(held.map(({ operationId }) => operationId), [p.id]);
+  }
 });
 
 test('two overlapping plan calls use the one accepted context', async (t) => {
