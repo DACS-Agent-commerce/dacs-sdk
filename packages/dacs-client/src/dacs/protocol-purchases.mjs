@@ -1670,13 +1670,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!matchesCommitmentSummary(readback, summary)) throw new OperationError('commitment_unverified', COMMITMENT_NOT_READ_BACK);
   }
 
-  // On a new connection, a release 0.1.0-alpha.2 report needs the approved wallet journal, buyer, network and node connection.
-  // Only then read the payment again and return its hash for the same block with the result recorded.
+  // Read the released payment before using a saved answer. The binding decides the hold reason and gates any new report.
   async function readPaidAgain(operation) {
     const { status, terms, state: { protocol } } = operation, saved = protocol.sessionBegin?.approvalSnapshot, { txHash, blockNumber } = protocol.transfer ?? {};
     if (!saved || !begunByAlpha2(protocol) || approvalDigest(admission.binding) === saved.bindingDigest) return undefined;
-    if (!recoversHere(saved, admission.binding, walletConfig?.journal)) throw approvalError('approval_scope_changed');
-    const held = (cause) => new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause });
+    const held = (cause) => recoversHere(saved, admission.binding, walletConfig?.journal)
+      ? new OperationError('approval_scope_changed', PAYMENT_NOT_READ_BACK, undefined, { cause })
+      : approvalError('approval_scope_changed', cause);
     const coords = coordinates.get(operation.id);
     if (status !== 'settled_verified' || !coords?.verifiedAt || !txHash || coords.reportedTxHash !== txHash) throw held();
     let same;
