@@ -80,6 +80,30 @@ test('an aborted context stays closed across restart and answers its own command
   assert.equal(starts(), 1);
 });
 
+for (const outcome of ['decline', 'compensating']) {
+  test(`three repeats after ${outcome} keep the same holds, signatures and writes`, async (t) => {
+    const { w, s, command, admission, starts } = await stoppedContext(t, outcome);
+    let signed = 0;
+    w.key.signed = () => { signed++; };
+    const first = await send(w, command);
+    if (outcome === 'decline') await signedRefusal(w, first, { status: 409, error: 'context_job_closed' }, outcome);
+    else assertUnsigned(first, outcome);
+    assert.equal(signed, outcome === 'decline' ? 1 : 0);
+    const counts = () => {
+      const order = w.order(s.jobId);
+      return [starts(), admission().holdId, order.hold.length, order.allocations, order.reservations.length, w.spy.signer.length,
+        signed, order.writes.length, order.payments.length];
+    };
+    const before = counts();
+    for (let repeat = 1; repeat <= 3; repeat++) {
+      const again = await send(w, command);
+      if (outcome === 'decline') assert.deepEqual([again.text, again.peer, again.derived], [first.text, first.peer, first.derived]);
+      else assertUnsigned(again, outcome);
+      assert.deepEqual(counts(), before, `repeat ${repeat}`);
+    }
+  });
+}
+
 test('the context command waits when the saved admission or either Vet proof cannot be read', async (t) => {
   const { w, command, admission } = await stoppedContext(t, 'decline');
   const record = admission(), prepare = Database.prototype.prepare;

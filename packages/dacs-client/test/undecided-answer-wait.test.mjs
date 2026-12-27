@@ -246,14 +246,59 @@ test('a context command with an undecided answer goes out again after the gap wi
 /** How long the buyer's context step takes at most. */
 const CONTEXT_STEP_MS = SELLER_REQUEST_POLICY[CONTEXT].timeoutMs;
 /** A purchase whose next buyer step is the Agreement context; `ask()` makes that step and resolves with the code it rejects with. */
-async function contextStep(t) {
-  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8 }), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
+async function contextStep(t, paidHost = {}) {
+  const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, paidHost }), p = b.purchase({ agreementContext: DEM_DELIVERY_CONTEXT_SOURCE });
   const begin = await p.call('agreementBeginRequest', { address: b.address });
   await p.call('agreementBeginAccept', { buyerProofSignature: b.walletSign(begin.message) });
   const identity = await p.call('agreementIdentity', { address: b.address });
   const delegation = await p.call('agreementDelegation', { delegationSignature: b.walletSign(identity.delegation.message) });
   await p.call('agreementIdentityAccept', { presentationSignature: b.walletSign(delegation.message) });
   return { b, p, ask: () => p.call('agreementContextAccept').then(() => 'accepted', ({ code }) => code) };
+}
+
+for (const outcome of ['decline', 'indeterminate']) {
+  test(`three context repeats after a first Vet ${outcome} keep the buyer and seller holds, signatures and writes unchanged`, async (t) => {
+    const { contextCapability } = await import('../../dacs-seller/test/helpers/host-context-client.mjs');
+    const { provenUnsignedAbsence } = await import('../../dacs-seller/src/dacs/native-dem-delivery-consumer.mjs');
+    const declined = outcome === 'decline';
+    let starts = 0;
+    const capabilities = (built) => ({ ...built,
+      demDeliveryContext: contextCapability({ bindRetainedScope: () => ({ sellerBundlePresentedBy: built.signer.claim }),
+        resolveBuyer: async () => { starts++; throw new Error(`TEST first Vet ${outcome}`); } }),
+      artifactAnchor: { ...built.artifactAnchor, unsignedProof: async () => declined ? provenUnsignedAbsence('TEST declined') : null,
+        readRetained: async () => ({ status: 'indeterminate', reason: 'TEST awaiting Vet' }) } });
+    const { b, p, ask } = await contextStep(t, { capabilities });
+    const counts = () => {
+      const { hold, reservations, allocations, writes, payments, wallet } = b.host.order(p.jobId);
+      return { ...allEffects(b, p), approvals: b.approvalSignatures(), sellerSignatures: b.native.counts.walletSignatures,
+        broadcasts: b.native.counts.walletBroadcasts, starts, holds: hold.length, reservations: reservations.length, allocations,
+        writes: writes.length, payments: payments.length, wallet, status: b.stored(p.id).status };
+    };
+    const snapshots = [];
+    function record(answer) {
+      snapshots.push(counts());
+      if (snapshots.length < 4) b.changeNext(CONTEXT, record);
+      else b.advanceBoth(CONTEXT_STEP_MS);
+      return answer;
+    }
+    b.changeNext(CONTEXT, record);
+    assert.equal(await ask(), declined ? 'context_job_closed' : 'seller_command_answer_invalid');
+    const before = counts();
+    assert.equal(starts, 1);
+    assert.deepEqual([before.status, before.agreements, before.commitments, before.transfers, before.identities],
+      [declined ? 'agreement_rejected' : 'agreement_pending', 0, 0, 0, 0]);
+    if (declined) {
+      for (let repeat = 1; repeat <= 3; repeat++) {
+        await assert.rejects(p.call('agreementContextAccept'), { code: 'context_job_closed' });
+        assert.deepEqual(counts(), before);
+      }
+    } else {
+      assert.deepEqual(snapshots, Array(4).fill(before));
+      assert.equal(entriesOn(b, p, CONTEXT)[0][1].stage, 'pending');
+    }
+    const [first, ...repeats] = sentOn(b, CONTEXT);
+    assert.deepEqual(repeats, Array(declined ? 1 : 3).fill(first));
+  });
 }
 
 test('while the seller cannot decide the context the purchase stays open, and nothing is signed or written for the second ask', async (t) => {
