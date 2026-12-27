@@ -15,15 +15,23 @@ import { assertFeeCeiling, assertListingWithinLimit, classifyStepError, createRu
 import { writeResultRecord } from './testnet-buy/result-record.mjs';
 import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-process.mjs';
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
-import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, readSellerEnrollment } from './testnet-buy/buyer.mjs';
-import { createRunRecord, readbackPurchase, runPurchase } from './testnet-buy/steps.mjs';
+import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
+import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
-/** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is the one successful buy. */
+/** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
 export const RUN_REFUSAL_EXIT = 1;
 
 const POLICY_MAX_BYTES = 65_536;
 const GAS_OS = 1_000_000_000n;
+// From handoff the transfer may have left the wallet, so the retained purchase is read whatever its seller's enrollment says now.
+const PAID_STATUSES = PAID_PURCHASE_STATUSES;
+const isWindowElapsedFor = (preparedAt, wallNow) => {
+  const ms = typeof preparedAt === 'string' ? Date.parse(preparedAt) : NaN;
+  const epoch = wallNow();
+  return Number.isSafeInteger(epoch) && !Number.isNaN(ms) && new Date(ms).toISOString() === preparedAt && epoch - ms >= TOKEN_WINDOW_MS;
+};
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
   'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
@@ -45,6 +53,9 @@ const USAGE_LINES = [
   '',
   'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
   'journal and idempotency key, so it cannot protect against a second payment.',
+  'Re-running buy with the same --state-dir continues its single open purchase from its saved stage without re-signing',
+  'saved signatures or repeating a payment. A new purchase requires a new state directory, or one whose purchase store',
+  'and wallet journal are both empty.',
 ].join('\n');
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
@@ -165,15 +176,7 @@ function readPassphrase({ input, output, latch }) {
   });
 }
 
-async function openStateRoot(command, stateDir) {
-  if (command === 'buy') {
-    try { await nodeFs.mkdir(stateDir, { mode: 0o700 }); }
-    catch (cause) {
-      if (cause?.code === 'EEXIST') throw Object.assign(new Error('the buy state directory already exists', { cause }), { code: 'state_dir_exists' });
-      throw Object.assign(new Error('the buy state directory could not be created', { cause }), { code: 'state_dir_invalid' });
-    }
-    return;
-  }
+async function openReadbackStateRoot(stateDir) {
   let info;
   try { info = await nodeFs.stat(stateDir); }
   catch (cause) {
@@ -219,17 +222,116 @@ function stopIfLatched(latch, step) {
   throw Object.assign(new Error('the run stopped before the purchase was prepared'), { code: 'run_stopped', step, stopReason: latch.reason() });
 }
 
-async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow }) {
+async function prepareBuyState(stateDir, output) {
+  try {
+    await nodeFs.mkdir(stateDir, { mode: 0o700 });
+    return { mode: 'buy', runLock: await acquireRunLock(stateDir) };
+  } catch (cause) {
+    if (cause?.code !== 'EEXIST') {
+      if (cause?.code === 'state_dir_busy' || cause?.code === 'state_dir_invalid') throw cause;
+      throw Object.assign(new Error('the buy state directory could not be created', { cause }), { code: 'state_dir_invalid' });
+    }
+  }
+  let info;
+  try { info = await nodeFs.stat(stateDir); }
+  catch (cause) { throw Object.assign(new Error('the buy state directory cannot be read', { cause }), { code: 'state_dir_invalid' }); }
+  if (!info.isDirectory()) throw Object.assign(new TypeError('the buy state path is not a directory'), { code: 'state_dir_invalid' });
+
+  let runLock = null;
+  if (await hasRunLockFile(stateDir)) runLock = await acquireRunLock(stateDir);
+  if (!(await hasSavedPurchaseDb(stateDir))) {
+    runLock?.release();
+    output.write('The state directory exists and holds no purchase store. This start requested and paid nothing. Use a new state directory; if this one holds a wallet journal, check the wallet\'s payments before starting any new purchase.\n');
+    throw Object.assign(new Error('the buy state directory already exists'), { code: 'state_dir_exists' });
+  }
+  if (runLock === null) runLock = await acquireRunLock(stateDir);
+  return { mode: 'resume', runLock };
+}
+
+async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
-  await openStateRoot('buy', stateDir);
-  const policy = await openPurchasePolicy({ stateDir, mode: 'buy', policy: values.policy });
-  const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
-  stopIfLatched(latch, 'seller-start');
-  const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
+  const { mode, runLock } = await prepareBuyState(stateDir, io.stdout);
   let buyer = null, seller = null;
   try {
-    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: values.rpc,
+    let policy;
+    try {
+      policy = await openPurchasePolicy({ stateDir, mode: mode === 'buy' ? 'buy' : 'readback', policy: values.policy });
+    } catch (error) {
+      if (mode === 'resume' && error?.code === 'purchase_policy_invalid') {
+        const saved = readSavedPurchaseMeta(stateDir);
+        io.stdout.write(`${formatMismatchMessage('policy', { status: saved?.status, windowElapsed: isWindowElapsedFor(saved?.preparedAt, wallNow) })}\n`);
+      }
+      throw error;
+    }
+    let resumeOp = null, tokenWindowEnd = null, resumingExisting = false;
+    if (mode === 'resume') {
+      let preState;
+      try {
+        preState = await openBuyerState({ stateDir, mode: 'resume', validatedPolicy: policy, now: wallNow });
+      } catch (error) {
+        if (error?.code === 'wallet_journal_not_empty' || error?.code === 'wallet_journal_unreadable') {
+          io.stdout.write(`${error.message}\n`);
+        }
+        throw error;
+      }
+      try {
+        if (preState.emptyPurchase === true) {
+          if (enrollment.entriesFor(values['seller-claim']).length === 0) {
+            throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled', step: 'seller-start' });
+          }
+        } else {
+          const retained = soleRetainedPurchase(preState);
+          resumeOp = preState.ops.get(retained.accountId, retained.operationId);
+          record.purchaseId = retained.operationId;
+          resumingExisting = true;
+        }
+      } finally {
+        preState.close();
+      }
+    }
+    if (resumingExisting) {
+      try {
+        checkResumeMatch({ operation: resumeOp, selection, buyerAddress: values['buyer-address'], feeCeilingOs: values['fee-ceiling-os'] });
+      } catch (error) {
+        if (error?.field) {
+          io.stdout.write(`${formatMismatchMessage(error.field, { status: resumeOp.status, windowElapsed: isWindowElapsedFor(resumeOp.terms?.preparedAt, wallNow) })}\n`);
+        }
+        throw error;
+      }
+      const classified = classifySavedPurchase(resumeOp);
+      if (classified.state !== 'open') {
+        if (classified.code === 'purchase_already_delivered') {
+          io.stdout.write(`${classified.message}\n`);
+          record.step('prepare', 'ok', classified.code, classified.status);
+          record.stop = { reason: 'none', code: classified.code, causeCode: classified.status };
+          record.success = true;
+          return;
+        }
+        if (classified.code !== 'purchase_suspended') io.stdout.write(`${classified.message}\n`);
+        const isEnded = classified.state === 'ended';
+        record.step('prepare', isEnded ? 'refused' : 'unknown', classified.code, classified.status);
+        record.stop = { reason: isEnded ? 'refused' : 'unknown-outcome', code: classified.code, causeCode: classified.status };
+        return;
+      }
+      if (!PAID_STATUSES.has(resumeOp.status) && enrollment.entriesFor(values['seller-claim']).length === 0) {
+        throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled', step: 'seller-start' });
+      }
+      const windowState = computeTokenWindowEnd(resumeOp, { clock, now: wallNow, tokenWindowMs: TOKEN_WINDOW_MS });
+      tokenWindowEnd = windowState.tokenWindowEnd;
+      if (windowState.remainingMs <= 0) {
+        io.stdout.write(`${formatTokenWindowElapsedMessage({ status: resumeOp.status })}\n`);
+        record.step('readback', 'incomplete', 'token_window_elapsed');
+        latch.stop('unknown-outcome');
+        record.stop = { reason: 'unknown-outcome', code: 'token_window_elapsed' };
+        return;
+      }
+    }
+
+    const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
+    stopIfLatched(latch, 'seller-start');
+    const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
+    buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
@@ -238,29 +340,58 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     record.step('seller-ready', 'ok');
     stopIfLatched(latch, 'seller-ready');
 
-    const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
-      seller: selection.seller, fresh: true }));
-    if (verified?.transactable !== true) throw Object.assign(new Error('the Listing did not verify'), { code: 'listing_verification_failed', step: 'listing-verify' });
-    if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
-      throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
+    const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
+    if (!isPaidResume) {
+      const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
+        seller: selection.seller, fresh: true }));
+      if (verified?.transactable !== true) throw Object.assign(new Error('the Listing did not verify'), { code: 'listing_verification_failed', step: 'listing-verify' });
+      if (verified.listingId !== selection.listingId || verified.version !== selection.version || verified.seller !== selection.seller) {
+        throw Object.assign(new Error('the verified Listing differs from the CLI selector'), { code: 'listing_selector_mismatch', step: 'listing-verify' });
+      }
+      if (resumingExisting) {
+        try {
+          checkResumeListingMatch({ operation: resumeOp, verified });
+        } catch (error) {
+          if (error?.field) io.stdout.write(`${formatMismatchMessage(error.field, { status: resumeOp.status, requested: true })}\n`);
+          error.step = 'listing-verify';
+          throw error;
+        }
+      }
+      record.step('listing-verify', 'ok');
+      stopIfLatched(latch, 'listing-verify');
+
+      const fee = await atStep('price-check', () => buyer.readTransactionFees());
+      if (typeof fee !== 'bigint' || fee < GAS_OS) throw Object.assign(new TypeError('the fee view is not a non-negative OS fee'), { code: 'transaction_fee_invalid', step: 'price-check' });
+      await atStep('price-check', () => assertListingWithinLimit(verified, values['fee-ceiling-os'], fee - GAS_OS));
+      record.step('price-check', 'ok');
+      stopIfLatched(latch, 'price-check');
+
+      await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
+      record.step('discovery-verify', 'ok');
+      stopIfLatched(latch, 'discovery-verify');
+    } else {
+      try {
+        const verified = await buyer.verifier.verify({ listingId: selection.listingId, version: selection.version, seller: selection.seller, fresh: true });
+        if (verified?.transactable === true) {
+          checkResumeListingMatch({ operation: resumeOp, verified });
+          await buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin });
+        }
+      } catch {
+        // Paid purchases continue recovery from the wallet journal and chain even if listing verification fails.
+      }
     }
-    record.step('listing-verify', 'ok');
-    stopIfLatched(latch, 'listing-verify');
 
-    const fee = await atStep('price-check', () => buyer.readTransactionFees());
-    if (typeof fee !== 'bigint' || fee < GAS_OS) throw Object.assign(new TypeError('the fee view is not a non-negative OS fee'), { code: 'transaction_fee_invalid', step: 'price-check' });
-    await atStep('price-check', () => assertListingWithinLimit(verified, values['fee-ceiling-os'], fee - GAS_OS));
-    record.step('price-check', 'ok');
-    stopIfLatched(latch, 'price-check');
-
-    await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
-    record.step('discovery-verify', 'ok');
-    stopIfLatched(latch, 'discovery-verify');
-
-    const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
-      publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
     const passiveReadback = createInRunPassiveReadback(buyer);
-    await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+    if (resumingExisting) {
+      const retained = buyer.soleRetainedOperation();
+      const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
+        publicEndpoint: seller.publicOrigin, idempotencyKey: 'resume', protocol: OFFLINE_AGREEMENT_MODE };
+      await resumePurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock, retained, tokenWindowEnd });
+    } else {
+      const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
+        publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
+      await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+    }
   } finally {
     try {
       if (seller !== null) {
@@ -274,12 +405,13 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     } catch (cause) { refusalRecord(record, 'seller-stop', { code: 'seller_stop_failed', cause }, latch); }
     try { if (buyer !== null) await buyer.close(); }
     catch (cause) { refusalRecord(record, 'seller-stop', { code: 'buyer_close_failed', cause }, latch); }
+    runLock.release();
   }
 }
 
 async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'];
-  await openStateRoot('readback', stateDir);
+  await openReadbackStateRoot(stateDir);
   const policy = await openPurchasePolicy({ stateDir, mode: 'readback', policy: values.policy });
   const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
   stopIfLatched(latch, 'readback');
@@ -290,13 +422,16 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
     record.purchaseId = opened.operationId;
     let inProgress = false;
     if (clock.now() < opened.tokenWindowEnd && !latch.stopped()) {
-      // status reads the retained local operation; enrollment is checked before any chain observation.
+      // status reads the retained local operation; before the payment handoff, enrollment is checked before any chain observation.
       const retained = await opened.service.status(opened.accountId, opened.operationId, opened.token);
-      if (enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
+      if (!PAID_STATUSES.has(retained?.operation?.status) && enrollment.entriesFor(retained?.operation?.terms?.seller?.claim).length === 0) {
         throw Object.assign(new Error('the retained seller is not enrolled'), { code: 'seller_not_enrolled' });
       }
       inProgress = ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'broadcast_reported',
         'payment_uncertain', 'publication_handoff', 'publication_uncertain'].includes(retained.operation.status);
+    } else if (!latch.stopped()) {
+      const saved = readSavedPurchaseMeta(stateDir);
+      io.stdout.write(`${formatTokenWindowElapsedMessage({ status: saved?.status })}\n`);
     }
     const rows = await readbackPurchase({ service: opened.service, accountId: opened.accountId, operationId: opened.operationId,
       token: opened.token, clock, tokenWindowEnd: latch.stopped() ? clock.now() : opened.tokenWindowEnd });
@@ -317,7 +452,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
 
 /**
  * runTestnetBuy({ argv, io, clock, fetchImpl, spawnImpl }) runs one command of the driver and resolves the exit code:
- * 0 only for a buy whose authenticated Deliverable and separately verified passive payment observation both hold, 1 for
+ * 0 for `--help`, a buy whose authenticated Deliverable and separately verified passive payment observation both hold, or
+ * a re-run on a state directory whose saved purchase is already delivered (`purchase_already_delivered`, from saved status
+ * without a new read); 1 for
  * any refusal, stop or unknown outcome after the startup checks (its record is written), and 2 for usage, a missing
  * wallet and every refusal before the result file opens. `io` supplies `{ stdin, stdout, stderr, now }`; `clock` is the
  * monotonic `{ now, setTimer, clearTimer }`; `fetchImpl` is the buyer's network read and `spawnImpl` the seller child.
@@ -347,7 +484,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   try {
     policy = await readPurchasePolicy(values['purchase-policy']);
     enrollment = await readSellerEnrollment({ file: values['seller-enrollment-file'] });
-    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0) {
+    if (command === 'buy' && enrollment.entriesFor(values['seller-claim']).length === 0 && !(await hasSavedPurchaseDb(values['state-dir']))) {
       throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled' });
     }
   } catch (error) {
@@ -368,7 +505,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   const runValues = { ...values, policy };
   try {
     try {
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow });
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
@@ -377,7 +514,9 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
       } else refusalRecord(record, error?.step ?? (command === 'buy' ? 'seller-start' : 'readback'), error, latch);
     }
     await finishRecord(handle, record, wallNow);
-    if (record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
+    if (record.stop?.code === 'agreement_commit_pending') output.write(`${AGREEMENT_COMMIT_PENDING_MESSAGE}\n`);
+    if (record.stop?.code === 'purchase_suspended') output.write(`${PURCHASE_SUSPENDED_MESSAGE}\n`);
+    if (!record.success && record.stop?.code !== undefined) writeErrorCode(errorOutput, record.stop.code);
     return record.success ? 0 : RUN_REFUSAL_EXIT;
   } finally {
     disarm();
