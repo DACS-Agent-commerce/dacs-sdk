@@ -12,7 +12,7 @@
 // context step when `context.handleContext` (from `createWireSellerContextRoute`) is given, and without it that path is not found.
 // The client never signs: it refuses an `authentication` adapter, and a buyer that signs its requests uses the client package.
 import { checkRequestText } from './request-text.mjs';
-import { assertKitAnswerText } from './kit-answer-text.mjs';
+import { assertKitAnswerText, isPaymentOrLaterRoute } from './kit-answer-text.mjs';
 import { completeWireEffect, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, inspectWireOperation, isReadRoute, WireError } from '@kynesyslabs/dacs/wire';
 import { transportOutcome, UNCERTAIN } from './seller-agent.mjs';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
@@ -665,7 +665,7 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       let body;
       try { body = admitRawJson(rawBody); } catch { return await send(res, 400, { error: 'bad_json' }, null); }
       if (!body || typeof body !== 'object' || Array.isArray(body)) return await send(res, 400, { error: 'bad_request' }, null);
-      try { checkRequestText({ wire, agent, path: req.url, header: req.headers[DACS_SELLER_HTTP_HEADER], body, rawBody }); }
+      try { if (!isPaymentOrLaterRoute(req.url)) checkRequestText({ wire, agent, path: req.url, header: req.headers[DACS_SELLER_HTTP_HEADER], body, rawBody }); }
       catch (error) {
         if (error.code !== 'canonical.combining_mark_limit') throw error;
         return await send(res, 400, { error: error.code }, null);

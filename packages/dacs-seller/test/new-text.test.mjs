@@ -61,9 +61,10 @@ test('a producer delivers reports with more than thirty marks and retained repor
 test('the HTTP handler checks escaped member names and values before opening a request', async t => {
   const { world, PATHS } = await import('./helpers/wire-routes-world.mjs');
   const w = await world(t);
-  const post = text => w.send(PATHS.payments, { text, header: 'invalid' });
+  const post = text => w.send(PATHS.proposals, { text, header: 'invalid' });
   const raw = n => '{"items":[{"' + '\\u0315'.repeat(n) + '":"' + '\\u0315'.repeat(n) + '"}]}';
   assert.equal((await post(raw(30))).status, 401);
+  assert.equal((await w.send(PATHS.payments, { text: raw(31), header: 'invalid' })).status, 401);
   const before = w.journalFiles();
   for (const text of [raw(31), JSON.stringify({ value: marks(31) }), JSON.stringify({ [marks(31)]: null })]) {
     const answer = await post(text);

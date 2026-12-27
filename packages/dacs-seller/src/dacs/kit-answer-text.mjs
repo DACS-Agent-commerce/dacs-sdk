@@ -10,6 +10,8 @@ const KIT_PAYMENT_OR_LATER_ROUTES = new Set([
   DACS_SELLER_HTTP_PATHS.bundleBuyerCopy,
 ]);
 
+export const isPaymentOrLaterRoute = path => KIT_PAYMENT_OR_LATER_ROUTES.has(path);
+
 // The loopback client has no purchase store. Only successful reads carry these
 // retained fields. Check everything beside them and return the original answer.
 function kitAnswerText(path, body, answer) {
@@ -37,6 +39,6 @@ function kitAnswerText(path, body, answer) {
 }
 
 export function assertKitAnswerText(path, status, body, answer) {
-  if (KIT_PAYMENT_OR_LATER_ROUTES.has(path)) return;
+  if (isPaymentOrLaterRoute(path)) return;
   assertNewText(status === 200 ? kitAnswerText(path, body, answer) : answer);
 }

@@ -1242,6 +1242,8 @@ The plugin capture does not contain the codes in the rows above from
 Outside the wire's own code table, the seller kit's HTTP handler answers
 HTTP 400 with `canonical.combining_mark_limit` when new request text for an
 order before payment contains more than 30 combining marks in a row.
+Only `payments`, `bundleRequest`, `bundleCountersignature` and `bundleBuyerCopy`
+skip this text limit. The body size limit and all other checks still apply.
 
 ## Current checks and planned compatibility evidence
 
