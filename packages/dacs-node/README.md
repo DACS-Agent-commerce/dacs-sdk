@@ -39,8 +39,10 @@ public HTTPS fetch, `createDacsPublicHttpsFetchV1`). They are the same objects
 the root exports, and none of them loads the SQLite driver.
 
 `@kynesyslabs/dacs-node/demos-loader` is the live host's bounded Node import
-hook for `@kynesyslabs/demosdk@4.0.16`. It resolves only that release's one
-published extensionless `demoswork/operations/` directory import. Generated
+hook for `@kynesyslabs/demosdk`. Older releases publish one extensionless
+`demoswork/operations/` directory import, which Node cannot resolve, and the
+hook resolves only that import. The release these packages pin has no such
+import, so the hook changes nothing for it. Generated
 compiled services use this hook instead of shipping a general TypeScript/esbuild
 transformer in production; all unrelated resolution failures remain unchanged.
 
