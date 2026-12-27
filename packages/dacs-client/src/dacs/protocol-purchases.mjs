@@ -63,6 +63,7 @@ import {
   verifyProposalResult,
 } from './purchase-protocol.mjs';
 import { exactKeys, AGREEMENT_CONTEXT_SOURCE, agreementChallengeScope, agreementContextConfig, captureAuthenticatedAgreementContextAnswer, resolveAgreementContext } from './agreement-context-consumer.mjs';
+import { askPlannedProposal } from './proposal-retry.mjs';
 import { COMMITMENT_NOT_READ_BACK, HANDED_OUT, PAYMENT_NOT_READ_BACK, REASK_GAP_MS, answeredHandoffEntry, approvalHoldText, assertResumeRoom, commandExpectation, commandFailures, delegatedCommandBody, lastHoldText, mayHaveReachedSeller, paidHeldText, paidText, paymentSoFar, pendingHandoffEntry, reaskHeldBack, refusedWithoutResult, routeEntries, runOrAskAgain, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided, undecidedAgain, undecidedWait } from './delegated-commands.mjs';
 import { assertLatePaymentDue, rebaseLatePayment, reportLate } from './late-payment.mjs';
 import { isPurchaseStoreFailure, storeCall } from './purchase-store-failure.mjs';
@@ -926,11 +927,11 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
     holder.set(saved);
   }
   // The current attempt stays open for retry and status checks. Purchases without a saved digest keep their original record format.
-  function markUndecided(key, attemptId) {
+  function markUndecided(key, attemptId, scopeRefused) {
     holder.set(transaction(db, () => {
       const row = reload(), { sellerRequests, sessionBegin } = row.state.protocol, prior = sellerRequests?.[key];
       const marks = sessionBegin?.approvalSnapshot?.valuesDigest !== undefined;
-      return marks && prior?.attemptId === attemptId && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? write(row, key, { ...prior, undecided: true }) : row;
+      return marks && prior?.attemptId === attemptId && prior.lastClass === SELLER_ANSWER_CLASS.UNKNOWN ? write(row, key, { ...prior, undecided: true, ...(scopeRefused ? { scopeRefused: true } : {}) }) : row;
     }));
   }
   // A lookup keeps the original attempt. A late report counts a new attempt with the same stored bytes.
@@ -979,7 +980,7 @@ export function createSellerRequestRecords({ db, ops, transaction, holder, now, 
       if (answerClass === SELLER_ANSWER_CLASS.UNKNOWN || UNSTARTED_CLASSES.has(answerClass)) return finishAttempt(key, attemptId, answerClass);
       return finishSession(key, path, attemptId, answerClass, outcome);
     };
-    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null, undecided: () => markUndecided(key, attemptId) } };
+    return { row: saved, attempt: { ...attemptFor(path, text, false, finish), replay: null, undecided: (scopeRefused) => markUndecided(key, attemptId, scopeRefused) } };
   }
   function checkBegin(row) {
     hostStop.assert();
@@ -1463,11 +1464,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const [latest] = routeEntries(pipe.holder.get().state.protocol, DACS_SELLER_HTTP_PATHS.proposals);
     if (latest?.[1].stage === 'pending') await resendProposal(pipe, latest[0]);
   }
-  // The first undecided reply delays a byte-identical resend. The second delays the one ask with the planned hash.
-  // A bound seller can instead refuse the unbound replay of a lost answer immediately and return its recorded result.
+  // Two undecided replies delay the first resend and the planned request. A bound seller can return its result immediately.
   async function resendProposal(pipe, requestId) {
     const p = pipe.holder.get().state.protocol, body = savedCommandBody(p.delegatedCommandHandoffs[requestId]);
-    if (body.scope.agreementHash !== null) return runCommand(pipe, requestId);
+    if (body.scope.agreementHash !== null) return askPlannedProposal(pipe, requestId, body, runCommand, reaskWait);
     if (reaskWait(p, requestId)) throw stillUndecided();
     if (!undecidedAgain(p, requestId)) {
       try { return await runCommand(pipe, requestId); }
