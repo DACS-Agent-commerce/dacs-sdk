@@ -294,6 +294,7 @@ export const WEIGHTS = {
     "readme-imports.test.mjs": 0.9,
     "refused-create-retry.test.mjs": 1,
     "refused-deliverable-republish.test.mjs": 0.9,
+    "payment-attempt-recovery.test.mjs": 30,
     "request-chain-check.test.mjs": 13,
     "request-validation.test.mjs": 1.3,
     "reservation-accounting.test.mjs": 29.3,

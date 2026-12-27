@@ -192,16 +192,23 @@ export async function acquireSellerStateLock(directory, { now = Date.now } = {})
   }
   throw refuse('doubt');
 }
+// A store opened under a state lock keeps that handle's proof, even across a later reopen of the directory.
+const currentLocks = new Map();
+export const sellerLockProof = directory => currentLocks.get(directory);
+
 function lockHandle(directory, path, text) {
   let removed = false, released = false;
   // Each step is marked done only after it returns, so a call that threw can be
   // repeated: a failed removal is tried again, a failed sync is synced again.
   // held() is the ownership proof a composition re-reads: true only while the
   // lock is not released and its file still holds this holder's text.
-  return Object.freeze({ path, held: () => !removed && !released && readLock(path) === text, release: () => {
+  const held = () => !removed && !released && readLock(path) === text;
+  currentLocks.set(directory, Object.freeze({ held, text }));
+  return Object.freeze({ path, held, release: () => {
     if (released) return;
     if (!removed) removed = unlinkOwnLock(path, text);
     if (removed) syncDirectory(directory);
     released = true;
+    if (currentLocks.get(directory)?.held === held) currentLocks.delete(directory);
   } });
 }

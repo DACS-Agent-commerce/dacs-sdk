@@ -597,7 +597,7 @@ export async function startSellerHost(options) {
       retainsUnfinishedWork });
     reservations.addPreAccountingGate(closedBootstrapGate);
     // A retry inside the lease of its operation's unfinished attempt is refused before it is charged or its nonce is published.
-    reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now }));
+    reservations.addPreAccountingGate(createLiveAttemptGate({ accounting: store.reservationAccounting, now: journal.now }));
     const completion = createOrdinaryCompletionPort({ journal, store, capacity });
     // The one context every signed route on `./wire` uses, with SQL accounting before wire reservation. Each signed request and answer reads the
     // wallet session's connection again through it, under its own bootstrap scope, and reads authority fresh through `binding` (at most 10,000 ms for each
