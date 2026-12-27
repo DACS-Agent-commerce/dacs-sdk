@@ -263,7 +263,7 @@ export function parsePolicyLedger(text){
     if(linked){authorized.confirmed=row.decision;authorized.confirmation=row.confirmation;if(row.decision==='approved')authorized.totalOs=totalOs;continue;}
     const entry={decision:row.decision,policy:policyRow,held:Object.hasOwn(row,'policyHold'),...(answer?{retainedAnswer:true}:{}),jobId:request?.content?.jobId??null,artifactKind:request?.content?.artifactKind??null,totalOs,recordedAt:row.recordedAt,
       reservationId:row.decision==='approved'?row.reservationId:null,approvalHash:row.approvalHash,outcome:null,attemptId:attempt?row.attemptId:null,request,originLine:attempt?attempt.originLine:lineNumber};
-    if(policyRow&&!attempt&&row.decision==='rejected'&&HELD_REASONS.has(row.policyReason))entry.openQuestion=true;
+    if(policyRow&&!attempt&&row.decision==='rejected'&&manualReason(entry.artifactKind,row.policyReason))entry.openQuestion=true;
     if(!policyRow&&!answer&&!attempt){
       const approvals=manual.get(row.approvalHash)??[];
       if(row.decision==='approved'){approvals.push(entry);manual.set(row.approvalHash,approvals);}
