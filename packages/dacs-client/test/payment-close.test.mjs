@@ -12,6 +12,7 @@ import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
+import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 
@@ -546,9 +547,9 @@ const endsNow = async ({ w, p, asked }, why) => {
 const onRecord = (p, options) => ('closePayment' in options ? [{ nonce: p.expectedNonce }] : []);
 
 test('a payment the relay never took ends once another write is read back at its number, as without a close, and the next purchase goes through', async (t) => {
-  const ends = [];
+  const ends = [], buyerWallet = createEphemeralWallet();
   for (const options of [{}, { closePayment: undefined }]) {
-    const world = await overtaken(t, options), { w, p, reads } = world, before = w.history(p).length;
+    const world = await overtaken(t, { ...options, buyerWallet }), { w, p, reads } = world, before = w.history(p).length;
     await blocked(w);
     await endsNow(world);
     const { type, data } = w.history(p).at(-1);
