@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
@@ -12,17 +12,18 @@ const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { openDatabase, createOperationStore } = await import('./helpers/composed-purchase-store.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { createPurchaseService, purchaseNext } = await import('../src/purchases.mjs');
+const { createHostStop } = await import('../src/host-stop.mjs');
 const { protocolStageHelp, createSellerRequestRecords } = await import('../src/dacs/protocol-purchases.mjs');
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { commandFailures, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 
-// Give this test's own factory a handle to the proposal adapter. Its store, command selection and answer handling run unchanged.
+// Give this test's own factory a handle to the command adapters. Its store, command selection and answer handling run unchanged.
 async function proposalFactory() {
   const target = new URL('../src/dacs/protocol-purchases.mjs?proposal-unit', import.meta.url).href;
   const hook = registerHooks({ load(url, context, next) {
     const loaded = next(url, context);
     if (url !== target) return loaded;
-    const source = Buffer.from(loaded.source).toString().replace('const purchases = {', 'const purchases = { proposalCommand, settleProposal,');
+    const source = Buffer.from(loaded.source).toString().replace('const purchases = {', 'const purchases = { proposalCommand, settleProposal, bundleCommand,');
     return { ...loaded, source };
   } });
   try { return (await import(target)).createProtocolPurchases; }
@@ -37,7 +38,7 @@ const refusal = { error: 'peer_proposal_invalid', message: 'invalid proposal' };
 const invalid = { code: 'seller_command_answer_invalid' };
 const iso = (ms) => new Date(ms).toISOString();
 
-function purchase(t, answers, { approval = END, deadline = END, session = END, capability = END } = {}) {
+function purchase(t, answers, { approval = END, deadline = END, session = END, capability = END, stopped, beforeTransmit } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const dir = mkdtempSync(join(tmpdir(), 'proposal-wait-'));
   const store = createSqlitePurchaseStore(), requests = [], signedAnswers = [];
@@ -75,10 +76,11 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
   function pipe() {
     let current = row();
     const holder = { get: () => current, set: (next) => { current = next; } };
-    const requestRecords = createSellerRequestRecords({ db, ops, transaction: store.transaction, holder, now });
+    const requestRecords = createSellerRequestRecords({ db, ops, transaction: store.transaction, holder, now, hostStop: createHostStop(stopped) });
     const sessionClient = createSellerSessionCommandClient({ endpoint: 'https://seller.example.invalid', seller: 'seller', requestRecords, now,
       admission: { binding: {}, currentLocal: () => ({}) }, assertNotStopped() {},
       connector: { send(request) {
+        beforeTransmit?.();
         request.beforeTransmit();
         const reply = answers[requests.length];
         requests.push(request.body.toString());
@@ -120,6 +122,7 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
   }
   return { requests, state, row, counts, restart: open, at: ms => { time = START + ms; }, handoff: () => { coordinates = { reportedTxHash: hash }; },
     ask: () => protocol.proposalCommand(pipe(), payload), settle: () => protocol.settleProposal(pipe()),
+    bundle: () => protocol.bundleCommand(pipe(), DACS_SELLER_HTTP_PATHS.bundleRequest, { jobId }),
     cancel: () => service.cancel({ accountId, operationId }), view: () => service.status(accountId, operationId) };
 }
 
@@ -236,6 +239,56 @@ test('a wait that would run past the end of the session or the approval holds no
     w.at(5_001);
     await assert.rejects(w.settle(), invalid);
     assert.equal(w.requests.length, 3, `${Object.keys(ends)[0]}: the next ask goes out before the end`);
+  }
+});
+
+for (const [name, ask] of [['proposal', 'ask'], ['bundle request', 'bundle']]) {
+  test(`an undecided ${name} waits for a live session and an open purchase`, async (t) => {
+    for (const limit of ['approval', 'session', 'capability', 'stop']) {
+      await t.test(limit, async (t) => {
+        let stopped = false;
+        const bounds = limit === 'stop' ? { stopped: () => stopped } : { [limit]: START + 5_000 };
+        const w = purchase(t, ['undecided', 'undecided'], bounds);
+        await assert.rejects(w[ask](), invalid);
+        const { delegatedCommandHandoffs, sellerRequests, signatures } = w.state();
+        assert.equal(Object.keys(delegatedCommandHandoffs).length, 1);
+        assert.equal(Object.values(sellerRequests)[0].undecided, true);
+        w.at(5_000);
+        stopped = limit === 'stop';
+        const code = stopped ? 'writes_stopped' : limit === 'approval' ? 'invalid_state' : 'session_key_expired';
+        await assert.rejects(w[ask](), { code });
+        const after = w.state();
+        assert.equal(w.requests.length, 1);
+        assert.deepEqual([after.delegatedCommandHandoffs, after.sellerRequests, after.signatures], [delegatedCommandHandoffs, sellerRequests, signatures]);
+      });
+    }
+  });
+}
+
+test('a proposal checks the capability again just before transmission', async (t) => {
+  const w = purchase(t, ['undecided', 'undecided'], { capability: START + 6_000, beforeTransmit() {
+    if (w.requests.length) w.at(6_000);
+  } });
+  await assert.rejects(w.ask(), invalid);
+  const saved = w.state().delegatedCommandHandoffs;
+  w.at(5_000);
+  await assert.rejects(w.settle(), { code: 'session_key_expired' });
+  assert.deepEqual(w.state().delegatedCommandHandoffs, saved);
+  w.counts(1, 1, 0);
+});
+
+test('admitting the planned proposal and repeating it both require a current capability', async (t) => {
+  for (const asks of [2, 3]) {
+    const w = purchase(t, ['undecided', 'undecided', 'scope', 'undecided'], { capability: START + asks * 5_000 });
+    for (let i = 0; i < asks; i++) {
+      w.at(i * 5_000);
+      await assert.rejects(w.ask(), invalid);
+    }
+    const saved = w.row();
+    w.at(asks * 5_000);
+    await assert.rejects(w.settle(), { code: 'session_key_expired' });
+    assert.deepEqual(w.row(), saved);
+    w.counts(asks, asks - 1, 0);
   }
 });
 
