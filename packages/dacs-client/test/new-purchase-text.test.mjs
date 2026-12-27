@@ -70,8 +70,10 @@ test('prepare finds a stored purchase of a Listing id with thirty-one marks agai
 
 test('a discovery answer with thirty-one marks is refused before it is normalized', async (t) => {
   const over = marks(31), body = new TextEncoder().encode(JSON.stringify({ format: over }));
-  globalThis[Symbol.for('TEST-discovery-stand-in')] = { send: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body }) };
-  t.after(() => { delete globalThis[Symbol.for('TEST-discovery-stand-in')]; });
+  const standIn = Symbol.for('TEST-discovery-stand-in');
+  Object.defineProperty(globalThis, standIn, { configurable: true, writable: true,
+    value: { send: async () => ({ status: 200, headers: { 'content-type': 'application/json' }, body }) } });
+  t.after(() => { Reflect.deleteProperty(globalThis, standIn); });
   const normalize = t.mock.method(String.prototype, 'normalize');
   const listing = { seller: 'TEST-seller', publicEndpoint: 'https://seller.example.test', listingPin: {} };
   await assert.rejects(obtainEndpointProof({ listing, binding: {}, local: {}, now: () => 0, readListingEligibility: async () => {} }), refused);
