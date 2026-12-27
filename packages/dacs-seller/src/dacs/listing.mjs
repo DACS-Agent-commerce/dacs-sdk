@@ -131,7 +131,9 @@ export function normalizeDemAmount(value) {
 
 export function buildListingDraft(input) {
   assertNewText(input);
-  return rebuildListingDraft(input);
+  const draft = rebuildListingDraft(input);
+  assertNewText(draft);
+  return draft;
 }
 
 export function rebuildListingDraft({

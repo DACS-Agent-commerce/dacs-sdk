@@ -32,6 +32,22 @@ test('operator settings and restored Listing helpers accept more than thirty mar
   assert.throws(() => listingSigningMessage({ offering: { description: marks(31) } }), refused);
 });
 
+test('new Listing titles are checked as built for each options object', () => {
+  const options = { description: 'description', tags: [], listingId: 'item', listingVersion: 1, displayName: 'd',
+    identityBundle: fixtureIdentityBundle({ claim: producer, signBytes: () => Buffer.alloc(64) }, 0),
+    publicEndpoint: 'https://s.invalid', category: 'cat', priceDem: '1', notBefore: 0, notAfter: 1000, deadlineSecAfterCommit: 60 };
+  for (const withTitle of [
+    title => new Proxy({ ...options, title }, {}),
+    title => ({ ...options, get title() { return title; } }),
+    title => Object.defineProperty({ ...options }, 'title', { value: title }),
+    title => Object.assign(Object.create({ title }), options),
+  ]) {
+    assert.equal(buildListingDraft(withTitle(marks(30))).offering.title, marks(30));
+    assert.throws(() => buildListingDraft(withTitle(marks(31))), refused);
+    assert.equal(rebuildListingDraft(withTitle(marks(31))).offering.title, marks(31));
+  }
+});
+
 test('a producer delivers reports with more than thirty marks and retained reports keep their bytes', () => {
   const report = deliver(marks(30));
   assert.equal(report.content.text, marks(30));
