@@ -27,7 +27,7 @@ import { provenUsedNumberContent } from './used-number-proof.mjs';
 import { LISTING_SIGNED_HELD } from './withheld-reopen-grants.mjs';
 import { authorityLabel } from '../dacs/tp1-authority-token.mjs';
 import { createDemosChainReader, nonceFromNode, nodeProjectedNonce } from '../dacs/chain.mjs';
-import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock, withoutDemosFailureText } from '@kynesyslabs/dacs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
@@ -102,12 +102,12 @@ const verifiedInclusion = (status) => {
   const inclusion = decodeDemosCommittedInclusion(status);
   return inclusion?.state === 'committed' && (!activeRig() || committedRigInclusion(status, inclusion.blockNumber));
 };
-// A `failed` status without extra fields, or with committed inclusion fields for its block.
-const verifiedFailure = (status) => status !== null && typeof status === 'object' && !Array.isArray(status)
-  && status.state === 'failed'
-  && (Object.keys(status).length === 1 || verifiedInclusion({ ...status, state: 'included' }));
-// The node's own answer for a transaction that a block took and that failed there. That block is judged as one that includes it.
-const failedInBlock = (status) => status?.state === 'failed' && verifiedInclusion({ ...status, state: 'included' });
+const isFailedStatus = (status) => status !== null && typeof status === 'object' && !Array.isArray(status)
+  && Object.hasOwn(status, 'state') && status.state === 'failed';
+// A failure in a named block needs the same commitment as an inclusion.
+const failedInBlock = (status) => isFailedStatus(status) && verifiedInclusion({ ...withoutDemosFailureText(status), state: 'included' });
+// A storage write can also be checked against its body and block on a bare failed status.
+const verifiedFailure = (status) => isFailedStatus(status) && (Object.keys(status).length === 1 || failedInBlock(status));
 function checkedRead(body, answer) {
   if (!activeRig() || body?.method !== 'nodeCall') return answer;
   const message = body.params?.[0]?.message;
@@ -125,12 +125,7 @@ const SOURCE_READ_MESSAGES = Object.freeze(['getBlockByNumber', 'getTxByHash', '
 const SIGNATURE_DOMAIN_PREFIX = 'demos-tx:v1:';
 // An answer that the fork is not active is reused for this long; an active fork never goes back.
 const INACTIVE_SIGNATURE_DOMAIN_REUSE_MS = 60000;
-// The longest failure code or message from the node that a failed storage
-// write's result repeats; a longer one is left out as unknown.
 const NODE_FAILURE_TEXT_MAX_LENGTH = 512;
-// Characters a repeated failure code or message must not hold: control and
-// formatting characters (line breaks, terminal escapes, direction overrides),
-// and line and paragraph separators. Text with one is left out.
 const NODE_FAILURE_TEXT_UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u;
 // A refused header set is the wallet's to fix, usually its clock. Relays answer
 // these codes with 409 (never a status the SDK resends) and this message only.

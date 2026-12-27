@@ -5,6 +5,7 @@ import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeInclusionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { createDemosChainReader } from '../src/dacs/chain.mjs';
@@ -275,11 +276,14 @@ test('passive readback rejects a corrupted retained network binding and releases
 });
 
 // Non-included results need no intent.
-for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
-  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
+for (const [name, options, status, committed] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed', status: 'failed' }, 'failed', true],
+  ['failed status and confirmed body', { state: 'failed', status: 'confirmed' }, 'unavailable'],
+  ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
   ['included status and failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
   test(`passive ${name} readback returns the core result with no intent`, async t => {
     const w = await memoryWorld(t, options, { seed: false });
+    if (committed) w.statusAnswer = nodeInclusionAnswer(w.transaction, { state: 'failed' });
     assert.equal((await passive(w)).status, status);
     await assertUnchanged(w, []);
   });

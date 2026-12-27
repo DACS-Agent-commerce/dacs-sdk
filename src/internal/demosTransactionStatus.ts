@@ -63,6 +63,36 @@ export function decodeDemosCommittedInclusion(status: unknown): DemosCommittedIn
 }
 
 /**
+ * The status without the `code` and `message` a node adds for a transaction that failed in its block.
+ *
+ * The full `failed` answer must name a positive block, its successor as the result block,
+ * and a checked height covering that successor. Only then are the two text fields omitted.
+ * A null result block leaves the answer unchanged for the caller to interpret.
+ */
+export function withoutDemosFailureText<T extends object>(status: T): T | Record<string, unknown> {
+  if (!isRecord(status) || !Object.hasOwn(status, "code") || !Object.hasOwn(status, "message")) return status;
+  const { code, message, ...rest } = status as Record<string, unknown>;
+  return rest.state === "failed" && typeof code === "string" && typeof message === "string" &&
+      hasOwnKeys(rest, ["state", "blockNumber", "checkedThroughBlock", "resultCommittedInBlock"]) &&
+      decodeDemosCommittedInclusion({ ...rest, state: "included" })?.state === "committed"
+    ? rest
+    : status;
+}
+
+/** A failed result with block evidence follows the same commitment rules as inclusion. */
+export function readableDemosFailure(status: Record<string, unknown>): boolean {
+  return isRecord(status) && Object.hasOwn(status, "state") && status.state === "failed" &&
+    (hasOwnKeys(status, ["state"]) ||
+      decodeDemosCommittedInclusion({ ...withoutDemosFailureText(status), state: "included" })?.state === "committed");
+}
+
+/** The two shapes of a node's unwrapped unknown answer. */
+export function readableDemosUnknown(status: Record<string, unknown>): boolean {
+  return status.state === "unknown" && (hasOwnKeys(status, ["state"]) ||
+    (hasOwnKeys(status, ["state", "checkedThroughBlock"]) && isNonNegativeBlockNumber(status.checkedThroughBlock)));
+}
+
+/**
  * Strictly decodes a `getTransactionStatus` RPC envelope reporting that a
  * transaction hash is unknown to the node.
  *

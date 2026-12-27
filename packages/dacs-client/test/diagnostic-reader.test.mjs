@@ -1,6 +1,7 @@
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { nodeInclusionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 // These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
@@ -117,10 +118,14 @@ for (const marked of [false,true]) test(`passive diagnostic still compares retai
   assert.deepEqual(await native.journal.entries(), journal);
   assert.deepEqual(native.writes, []); assert.deepEqual(w.snapshot(), state);
 });
-for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['not-found', { state: 'unknown' }, 'not-found'],
-  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'], ['included status with a failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
+for (const [name, options, status, committed] of [['pending', { state: 'pending' }, 'pending'], ['not-found', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed', status: 'failed' }, 'failed', true],
+  ['failed status and confirmed body', { state: 'failed', status: 'confirmed' }, 'unavailable'],
+  ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
+  ['included status with a failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
   test(`unretained non-native passive diagnostic reads ${name} as ${status}`, async t => {
     const native = passiveNativeWorld(options); t.after(() => native.source.close());
+    if (committed) native.statusAnswer = nodeInclusionAnswer(native.transaction, { state: 'failed' });
     const w = diagnostic(t, native.source.chainReader()), state = w.snapshot();
     const result = await w.verify();
     assert.equal(result.verification.observation.status, status);

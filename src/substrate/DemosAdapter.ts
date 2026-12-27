@@ -19,7 +19,12 @@ import {
   rawPublicKey,
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
-import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
+import {
+  decodeDemosCommittedInclusion,
+  isNonNegativeBlockNumber,
+  readableDemosFailure,
+  readableDemosUnknown,
+} from "../internal/demosTransactionStatus.js";
 import {
   readActiveDemosNetworkInfo,
   SIGNATURE_DOMAIN_REQUIRED,
@@ -411,16 +416,13 @@ function isDemosNodeReadError(value: unknown): boolean {
 
 /** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
 type DemosStatusAnswer =
-  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" }
+  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" | "awaiting-result" }
   | { state: "included"; blockNumber: number }
   | { state: "failed"; blockNumber: number | undefined };
 
 /**
- * The node answers `{state:"pending"}`, `{state:"unknown"}` (with optional
- * non-negative safe integer `checkedThroughBlock`, never seen),
- * `{state:"included", blockNumber}` or `{state:"failed", ...}`. The SDK's
- * transport-failure answer and the node's own read-error answer are
- * `transport-failure`; anything else is unrecognised.
+ * Read only known status shapes. An inclusion with an outstanding block
+ * result waits for that result before consulting the transaction row.
  */
 function demosStatusAnswer(value: unknown): DemosStatusAnswer {
   if (decodeDemosUnknownTransactionStatus(value) !== null) {
@@ -430,29 +432,23 @@ function demosStatusAnswer(value: unknown): DemosStatusAnswer {
     return { state: "transport-failure" };
   }
   if (!isRecord(value)) return { state: "unrecognised" };
-  const blockNumber = demosNonNegativeInteger(value.blockNumber);
   switch (value.state) {
     case "pending":
-      return { state: "pending" };
-    case "unknown": {
-      if (Array.isArray(value)) return { state: "unrecognised" };
-      const keys = Object.keys(value);
-      const isPlain = keys.length === 1 && Object.hasOwn(value, "state");
-      const isCheckedThrough =
-        keys.length === 2 &&
-        Object.hasOwn(value, "state") &&
-        Object.hasOwn(value, "checkedThroughBlock") &&
-        isNonNegativeBlockNumber(value.checkedThroughBlock);
-      return isPlain || isCheckedThrough
-        ? { state: "unknown" }
-        : { state: "unrecognised" };
+      return Object.keys(value).length === 1 && Object.hasOwn(value, "state")
+        ? { state: "pending" } : { state: "unrecognised" };
+    case "unknown":
+      return readableDemosUnknown(value) ? { state: "unknown" } : { state: "unrecognised" };
+    case "included": {
+      const inclusion = decodeDemosCommittedInclusion(value);
+      if (!inclusion) return { state: "unrecognised" };
+      return inclusion.state === "committed"
+        ? { state: "included", blockNumber: inclusion.blockNumber }
+        : { state: "awaiting-result" };
     }
-    case "included":
-      return blockNumber === undefined
-        ? { state: "unrecognised" }
-        : { state: "included", blockNumber };
     case "failed":
-      return { state: "failed", blockNumber };
+      return readableDemosFailure(value)
+        ? { state: "failed", blockNumber: demosNonNegativeInteger(value.blockNumber) }
+        : { state: "unrecognised" };
     default:
       return { state: "unrecognised" };
   }

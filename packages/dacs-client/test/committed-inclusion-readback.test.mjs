@@ -44,6 +44,9 @@ const UNVERIFIED_FAILED_STATUSES = (blockNumber) => [
   ['result in same block', { state: 'failed', blockNumber, checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber }],
   ['resultCommittedInBlock without blockNumber', { state: 'failed', resultCommittedInBlock: null }],
   ['extra member', { state: 'failed', extra: true }],
+  ['a code without a message', { state: 'failed', blockNumber, code: 'TX_FAILED', checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber + 1 }],
+  ['a code and message before the recorded result', { state: 'failed', blockNumber, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: blockNumber, resultCommittedInBlock: null }],
+  ['a code and message with no result past the next block', { state: 'failed', blockNumber, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: null }],
 ];
 
 async function nativeTransportWorld(t, { inclusionWaitMs = 0, statusResponder, blockNumber = BLOCK } = {}) {
@@ -303,6 +306,10 @@ test('a failed storage CREATE settles as failed only when the recorded result is
   const fromFailed = await world.readback(tx.hash);
   assert.equal(fromFailed.disposition, 'failed');
   assert.equal(fromFailed.failure.blockNumber, BLOCK);
+
+  // The confirmed body supplies the failure details with either form of the status.
+  answers.getTransactionStatus = () => ok({ ...forms.committed, state: 'failed', code: 'TX_STORAGE_FAILED', message: 'write failed' }, '');
+  assert.deepEqual(await world.readback(tx.hash), fromFailed);
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
 });
 
@@ -371,6 +378,7 @@ test('a payment that the node calls failed in a named block settles by its body 
   for (const [label, status] of [
     ['with its block', { state: 'failed', blockNumber: BLOCK }],
     ['with the recorded result', { state: 'failed', blockNumber: BLOCK, checkedThroughBlock: BLOCK + 1, resultCommittedInBlock: BLOCK + 1 }],
+    ['with the recorded result, a code and a message', { state: 'failed', blockNumber: BLOCK, code: 'TX_FAILED', message: 'reverted', checkedThroughBlock: BLOCK + 1, resultCommittedInBlock: BLOCK + 1 }],
   ]) {
     const { journal, answers, world, tx, hash, confirmedWith, freeNonce } = await failedTransferWorld(t), failedBody = answers.getTxByHash;
     const held = { disposition: 'pending', hash, nonce: 1, noResend: true };

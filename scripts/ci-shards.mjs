@@ -841,6 +841,8 @@ export const WEIGHTS = {
     "test/substrate/anchor-and-wait.test.ts": 2.3,
     "test/substrate/demos-adapter-os-denomination.test.ts": 0.5,
     "test/substrate/demos-adapter-write-once.test.ts": 7.7,
+    "test/substrate/demos-failed-status-form.test.ts": 0.2,
+    "test/substrate/demos-status-answers.test.ts": 0.2,
     "test/substrate/demos-write-journal-fs.test.ts": 4.8,
     "test/substrate/demos-write-outcome.test.ts": 9.1,
     "test/wire/admission.test.ts": 8.9,

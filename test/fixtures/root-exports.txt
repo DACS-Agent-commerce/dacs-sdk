@@ -1922,6 +1922,7 @@ value vetCore
 value vetPhaseFailureClass
 value withRecoveredAttempts
 value withSignedReferenceBlock
+value withoutDemosFailureText
 value x402BuyerSettlementAuthenticationHash
 value x402BuyerSettlementKey
 value x402BuyerUnsignedIntentHash
