@@ -139,7 +139,8 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
   const { jobId, intent } = await assertFencedFirstHolder(cut);
 
   const initialPayment = completedPayment(cut);
-  const initialNonce = derivedNonce(cut, initialPayment), command = JSON.parse(initialPayment.request.body), asked = new Set([command.requestId]);
+  const initialNonce = derivedNonce(cut, initialPayment), command = JSON.parse(initialPayment.request.body);
+  let report = null;
   await world.buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: RECHECK_TIMEOUT_MS });
   for (let attempt = 1; attempt <= RECHECKS; attempt++) {
     const { result: resumed, approved } = await world.approving(() => world.buyer.call({ type: 'resume', operationId: prepared.operationId, token: prepared.token }));
@@ -147,8 +148,10 @@ test('Policy mode: a same-process recheck after a lost job fence stays pending w
     assert.ok(payments.length > 0, `recheck ${attempt} asks about the payment`);
     for (const payment of payments) {
       const { requestId, body } = JSON.parse(payment.request.body);
-      assert.ok(!asked.has(requestId), 'each ask has a command ID of its own');
-      asked.add(requestId);
+      // The unsigned first answer is followed by one new report. While that is in progress, each later ask looks up the same saved command.
+      if (report === null) assert.notEqual(requestId, command.requestId, 'the new report has a command ID of its own');
+      else assert.equal(payment.request.body, report, 'a later ask sends the same saved command');
+      report = payment.request.body;
       assert.deepEqual(body, command.body, 'and names the same payment');
       assert.deepEqual([payment.response.status, JSON.parse(Buffer.from(payment.response.body, 'base64').toString('utf8'))], [200, IN_PROGRESS_ANSWER]);
       assert.equal(payment.verified, true, 'the answer is authenticated');
