@@ -274,7 +274,7 @@ export function parsePolicyLedger(text,saved=undefined){
       if(entry.artifactKind==='CompositeVerificationRecord'){
         if(!Object.hasOwn(row,'confirmation')&&!Object.hasOwn(row,'reservationId')&&FINAL_VET_REFUSALS.has(row.policyReason))entry.finalVetRefusal=true;
         else if(row.policyReason!=='sign-authorization-open')entry.openQuestion=true;
-      }else if(HELD_REASONS.has(row.policyReason))entry.openQuestion=true;
+      }else if(manualReason(entry.artifactKind,row.policyReason))entry.openQuestion=true;
     }
     if(!policyRow&&!answer&&!attempt){
       const approvals=manual.get(row.approvalHash)??[];
