@@ -1,6 +1,7 @@
 import { decodeDemosAnchorReceiptProof } from '@kynesyslabs/dacs';
 import { claimForAddress } from '../signatures.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+import { sameDemosAddress } from './read-only-address.mjs';
 
 function confirmedCreate(protocol, claim, writer, chainIdentity, nonce) {
   const intent = protocol.walletAnchor;
@@ -24,11 +25,11 @@ function confirmedCreate(protocol, claim, writer, chainIdentity, nonce) {
 export function usedByAgreementCreate(db, ops, row, terms) {
   const chainIdentity = terms.domain?.chainIdentity;
   if (!chainIdentity || terms.domain.mode !== 'public-chain-read' || row.transfer !== 'dem-transfer'
-    || row.network !== terms.network || row.sender !== terms.buyer.wallet || terms.rail !== 'demos-native:DEM'
+    || row.network !== terms.network || !sameDemosAddress(row.sender, terms.buyer.wallet) || terms.rail !== 'demos-native:DEM'
     || !Number.isSafeInteger(row.expected) || row.expected < 1 || row.expected !== row.fence + 1) return false;
   const candidates = db.prepare(`SELECT o.id, o.terms, o.state FROM operations o
     WHERE o.kind = 'purchase' AND o.id != ? AND CASE WHEN json_valid(o.terms) THEN
-      json_extract(o.terms, '$.buyer.wallet') = ? AND json_extract(o.terms, '$.network') = ?
+      lower(json_extract(o.terms, '$.buyer.wallet')) = lower(?) AND json_extract(o.terms, '$.network') = ?
       AND json_extract(o.terms, '$.domain.chainIdentity') = ? END
     AND EXISTS (SELECT 1 FROM operation_events e WHERE e.operation_id = o.id AND e.type = 'protocol_wallet_anchor_claimed'
       AND CASE WHEN json_valid(e.data) THEN json_extract(e.data, '$.nonce') END = ?)`);

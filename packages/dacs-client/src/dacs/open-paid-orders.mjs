@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
 import { usedByAgreementCreate } from './paid-order-create.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+import { sameDemosAddress } from './read-only-address.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
 const delivered = new Set(['delivery-ready', 'delivered', 'awaiting-countersignature', 'completed', 'bundle-rejected']);
@@ -21,7 +22,7 @@ function couldLand(row, events, terms) {
   if (proof && typeof end.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && proof.txHash === end.consumedBy
     && row.transfer === 'dem-transfer' && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
     && Number.isSafeInteger(row.expected) && row.expected === row.fence + 1 && proof.nonce === row.expected
-    && proof.payer === row.sender && row.sender === terms.buyer.wallet && proof.network === row.network && row.network === terms.network
+    && sameDemosAddress(proof.payer, row.sender) && sameDemosAddress(row.sender, terms.buyer.wallet) && proof.network === row.network && row.network === terms.network
     && proof.chainIdentity && proof.chainIdentity === terms.domain?.chainIdentity) return false;
   if (end?.txHash && end.txHash === row.txHash && end.nonceFence === row.fence
     && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash)
@@ -34,7 +35,7 @@ function couldLand(row, events, terms) {
 function sameNumber(operation, terms, row, nonce) {
   const current = operation.terms;
   return Number.isSafeInteger(nonce) && nonce > 0 && nonce === row.expected && nonce === row.fence + 1
-    && row.transfer === 'dem-transfer' && row.sender === current.buyer.wallet && terms.buyer.wallet === row.sender
+    && row.transfer === 'dem-transfer' && sameDemosAddress(row.sender, current.buyer.wallet) && sameDemosAddress(terms.buyer.wallet, row.sender)
     && row.network === current.network && terms.network === row.network && current.rail === 'demos-native:DEM'
     && terms.rail === current.rail && current.domain?.mode === 'public-chain-read' && terms.domain?.mode === current.domain.mode
     && current.domain.chainIdentity && current.domain.chainIdentity === terms.domain?.chainIdentity
@@ -90,7 +91,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   function settledElsewhere(row, terms) {
     return db.prepare(`SELECT 1 FROM wallet_nonce_consumptions n JOIN operations o ON o.id = n.operation_id
       JOIN write_coordinates w ON w.operation_id = o.id AND w.reported_tx_hash = n.tx_hash
-      WHERE n.from_address = ? AND n.network = ? AND n.nonce = ? AND o.id != ? AND o.status = 'settled_verified'
+      WHERE lower(n.from_address) = lower(?) AND n.network = ? AND n.nonce = ? AND o.id != ? AND o.status = 'settled_verified'
         AND w.verified_at IS NOT NULL AND json_extract(o.terms, '$.domain.chainIdentity') = ? LIMIT 1`)
       .get(row.sender, row.network, row.expected, row.id, terms.domain?.chainIdentity ?? null);
   }
@@ -130,7 +131,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
   // Recheck the reserved payment number before issuing the wallet guard.
   async function guardNonce(operation, coordinates) {
     const wallet = readStore(() => orderTerms(operation.terms).buyer.wallet);
-    if (!usesNativeAgreementPayment(operation) || !scan(operation).some(row => row.status === 'cancelled' && row.sender === wallet)) return;
+    if (!usesNativeAgreementPayment(operation) || !scan(operation).some(row => row.status === 'cancelled' && sameDemosAddress(row.sender, wallet))) return;
     let fence;
     try { fence = await chain.getAddressNonce(wallet); } catch { return; }
     if (!Number.isSafeInteger(fence) || fence < 0 || !Number.isSafeInteger(fence + 1)) return;

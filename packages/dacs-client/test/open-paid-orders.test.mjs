@@ -652,6 +652,21 @@ test('only matching native payment coordinates and chain terms allow the same nu
   assert.equal((await w.handoff(id)).expectedNonce, 7);
 });
 
+test('another letter case of the same wallet keeps the number exception, and an unreadable address keeps the notice', async t => {
+  const w = world(t, false), old = cancelled(w);
+  const { operation: { id } } = await w.prepare();
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  const savedAs = address => {
+    w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.buyer.wallet', ?) WHERE id = ?").run(address, old);
+    w.db.prepare('UPDATE write_coordinates SET from_address = ? WHERE operation_id = ?').run(address, old);
+  };
+  savedAs('0x' + 'g'.repeat(64));
+  await warning(w.handoff(id), [old]);
+  assert.equal(w.coordinates.get(id), null);
+  savedAs('0x' + 'A'.repeat(64));
+  assert.equal((await w.handoff(id)).expectedNonce, 7);
+});
+
 test('a mixed list includes the same-number cancellation in the handoff refusal', async t => {
   const w = world(t, false), old = cancelled(w);
   const { operation: { id } } = await w.prepare();

@@ -17,6 +17,11 @@ export function normalizeDemosAddress(value) {
   return `0x${hex.toLowerCase()}`;
 }
 
+/** Whether both values are readable Demos addresses of one wallet. */
+export function sameDemosAddress(a, b) {
+  try { return normalizeDemosAddress(a) === normalizeDemosAddress(b); } catch { return false; }
+}
+
 /** Returns the Demos address of a did:demos:agent claim. Throws WalletFormatError for any other claim. */
 export function addressForClaim(claim) {
   // Only the leading "did" scheme is read case-insensitively; the method, "agent" and the key stay case-sensitive.
