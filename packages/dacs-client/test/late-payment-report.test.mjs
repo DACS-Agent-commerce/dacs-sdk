@@ -10,7 +10,7 @@ const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, as
   traceOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, entriesOn, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
-const { REASK_GAP_MS, refusedWithoutResult } = await import('../src/dacs/delegated-commands.mjs');
+const { REASK_GAP_MS, refusedWithoutResult, stillUndecided } = await import('../src/dacs/delegated-commands.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 
@@ -323,6 +323,7 @@ const { reportLate } = await import('../src/dacs/late-payment.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
 const { StaleProtocolCheck } = await import('../src/dacs/protocol-purchases.mjs');
 const { SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
+const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { createHostStop } = await import('../src/host-stop.mjs');
 
 function commandReply(status, answer) {
@@ -339,17 +340,21 @@ function afterReadyLookup(report, { delivery, remember = () => {} } = {}) {
     delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: {} };
   const pipe = {
     holder: { get: () => ({ state: { protocol } }) }, failures: { send: send => send() },
-    client: { command: async ({ replayOnly }) => replayOnly
-      ? commandReply(200, { delivery: ready, signedProjection: '{"hash":"test"}' }) : report() },
+    client: { command: async (options) => options.replayOnly
+      ? commandReply(200, { delivery: ready, signedProjection: '{"hash":"test"}' }) : report(options) },
   };
   return reportLate(pipe, payload, 10_000, requestId, { now: () => 20_000, minimum: 1_000, remember, paymentOpen: () => true });
 }
 
 for (const [status, answer] of [
   [403, { error: 'session_scope_refused', message: 'TEST' }],
+  [429, { error: 'rate_limited', message: 'TEST' }],
+  [408, { error: 'peer_expired', message: 'TEST' }],
+  [409, { error: 'peer_request_replayed', message: 'TEST' }],
+  [503, { error: 'seller_stopped', message: 'TEST' }],
   [503, { error: 'seller_stopped', cause: 'explicit_resume_required', message: 'TEST' }],
   [409, { error: 'operation_uncertain', message: 'TEST' }],
-]) test(`a late report after a ready lookup keeps the signed ${status} ${answer.error} decision`, async () => {
+]) test(`a late report after a ready lookup keeps the signed ${status} ${answer.error} decision${answer.cause ? ' requiring resume' : ''}`, async () => {
   await assert.rejects(afterReadyLookup(() => commandReply(status, answer)), { code: answer.error, details: { status } });
 });
 
@@ -379,8 +384,32 @@ test('a ready lookup remains available after transport loss or an unsigned undec
   }
 });
 
+function unsignedReport(status, text) {
+  return createSellerSessionCommandClient({
+    endpoint: 'https://seller.invalid', seller: 'seller', now: () => 20_000, assertNotStopped() {},
+    admission: { binding: {}, currentLocal: () => ({}) },
+    requestRecords: { start: (path, body) => ({ text: JSON.stringify(body) }) },
+    connector: { send: async () => ({ status, headers: {}, body: Buffer.from(text) }) },
+  }).command;
+}
+
+for (const [status, text] of [
+  [REFUSED.status, REFUSED.text],
+  [503, '<html>Service unavailable</html>'],
+  [429, 'Too many requests'],
+]) test(`a ready lookup remains available after an unsigned ${status} late report response`, async () => {
+  const found = await afterReadyLookup(unsignedReport(status, text));
+  assert.deepEqual(found.delivery, ready);
+});
+
+test('a late report with a verified delivery passes on an unsigned 408', async () => {
+  await assert.rejects(afterReadyLookup(unsignedReport(REFUSED.status, REFUSED.text), { delivery: ready }),
+    { code: 'seller_command_answer_invalid', details: { unsignedStatus: 408 } });
+});
+
 test('a late report keeps local and invalid answer errors after a ready lookup', async () => {
-  for (const error of [unsigned({ unsignedStatus: 503 }), unsigned(), new OperationError('stored_request_mismatch', 'TEST'),
+  for (const error of [stillUndecided(), unsigned({ unsignedStatus: 503, withheldLookup: true }),
+    unsigned(), new OperationError('approval_withdrawn', 'TEST'), new OperationError('stored_request_mismatch', 'TEST'),
     new OperationError('seller_session_retired', 'TEST'), new SellerHttpsConnectorError('response-body', 'oversized', 'TEST')]) {
     await assert.rejects(afterReadyLookup(() => { throw error; }), thrown => thrown === error);
   }
