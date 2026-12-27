@@ -1682,7 +1682,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     async binding(request) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
-      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash); }
+      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.numberUsed,request.keepUsed); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();

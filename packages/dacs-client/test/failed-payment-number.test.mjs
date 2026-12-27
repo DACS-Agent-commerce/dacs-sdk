@@ -316,3 +316,20 @@ test('a number that the source reads as used is on record before the source read
   await ends(w, p, 'saved first');
   assert.ok(saved.length > 0 && saved.every((count) => count === 1), 'saved before the next read');
 });
+
+test('a failed payment keeps the highest number across reads from different node heights', async t => {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true }), kept = [];
+  const p = await w.handOff('TEST-heights', { createNonce: 1 });
+  await w.sendRecorded(p, { hash: HASH });
+  w.node.set(p, { hash: HASH, mode: 'failed' });
+  const number = w.coordinates.get(p.operationId).expectedNonce;
+  const stage = async () => (await w.durable.get(`devnet/native-transfer/${HASH}`)).stage;
+  const before = await stage();
+  const ask = numberUsed => w.native.source.binding({ phase: 'readback', address: w.wallet.address,
+    hash: HASH, failedNonceFence: number - 1, numberUsed, keepUsed: nonce => kept.push(nonce) });
+  w.sourceNonce = number + 1;
+  const high = await ask();
+  w.sourceNonce = number - 1;
+  const lagging = await ask(number + 1);
+  assert.deepEqual([high.resolved, kept, lagging.resolved, await stage()], [false, [number + 1], false, before]);
+});
