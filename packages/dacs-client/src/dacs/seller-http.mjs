@@ -127,7 +127,7 @@ export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
 export const withheldPaymentError = () => new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, 'status-5xx', { answerClass: SUSPENDED, code: 'seller_stopped' });
 /** The suspension cause of an operation the seller holds suspended after it observed a stop: like a withheld CREATE, only an explicit resume with a scoped proof continues it. */
 export const OPERATION_SUSPENDED = 'operation_suspended';
-// The causes a purchase keeps from a verified `seller_stopped` answer whose own `cause` member names one; any other keeps the code.
+// A verified seller stop keeps its recognized cause, including the signed commitment notice.
 const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]);
 const stopCauses = new WeakMap();
 
@@ -142,7 +142,8 @@ function answerOrError(verdict, answer, status) {
     throw refusal;
   }
   const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
-  if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(answer.cause)) stopCauses.set(unavailable, answer.cause);
+  const cause = verdict.cause ?? answer.cause;
+  if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);
   throw unavailable;
 }
 

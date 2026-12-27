@@ -461,7 +461,13 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       if (concluded) throw new SellerTransportError('peer_reconciliation_conflict', 503);
       concluded = true;
       // A dispatched answer is not pointed here: its command decorates it.
-      const text = auth.encode(JSON.stringify(outcome.value));
+      // A direct commitment reports its retained suspension in the signed refusal format.
+      const { value } = outcome;
+      const commitmentStop = !(res instanceof DispatchedAnswer) && (path === COMMITMENT_PATH || path === COMMITMENT_SIGNATURE_PATH)
+        && outcome.disposition === 'refused' && outcome.status === 503 && value?.error === 'seller_stopped'
+        && (value.cause === 'explicit_resume_required' || (value.cause === 'agreement_deadline_passed'
+          && value.message === 'explicit_resume_refused: agreement_deadline_passed: the commitment is closed to transmission'));
+      const text = auth.encode(JSON.stringify(commitmentStop ? { error: value.error, message: refusalMessage(value.message, value.cause) } : value));
       const expired = outlived(), sent = expired || res instanceof DispatchedAnswer ? text : await pointed(outcome.status, text, request.jobId, path);
       const headers = expired ? null : await unlessOutlived(signedHeaders(outcome.status, sent, signerOf(res, request)), () => null);
       if (outcome.status === 200) await creditHeld(request.jobId, res);

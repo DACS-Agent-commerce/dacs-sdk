@@ -14,6 +14,7 @@ import { fileURLToPath } from 'node:url';
 import { canonicalize, finalityCommitmentAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
 import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, jsonResponse, ok, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { buyer } from './protocol-fixture.mjs';
+import { causeOf } from './refusal-body.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { DACS_SELLER_HTTP_PATHS: PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } = await import('@kynesyslabs/dacs/wire');
@@ -296,9 +297,11 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
     amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen };
 }
 
-// The answer as the rows assert it, with the shipped buyer's class of it.
+// Project the verified commitment notice as the buyer reads it, checking its signed cause against the refusal format.
 function answerOf({ status, body, signed }, path) {
-  return { status, body, signed, buyerClass: classifySellerAnswer({ signed, status, body }, { dispatched: true, path }).answerClass };
+  const { answerClass, cause } = classifySellerAnswer({ signed, status, body }, { dispatched: true, path });
+  if (cause !== undefined) assert.equal(causeOf(body), cause);
+  return { status, body: cause === undefined ? body : { ...body, cause }, signed, buyerClass: answerClass };
 }
 
 /** The world of a seller that brings a key object of its own, which also signs the undecided answer of a withheld CREATE. */
