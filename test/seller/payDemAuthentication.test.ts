@@ -11,7 +11,8 @@ type Transaction = {
   hash: string;
   blockNumber: number;
   status: string;
-  content: { type: string; nonce: number | string; from_ed25519_address: string };
+  content: { type: string; nonce: number | string; from_ed25519_address: string; to: string };
+  attrs: { reference_block: number };
   signature?: { type: string; data: string };
 };
 type Reads = {
@@ -74,9 +75,37 @@ for (const [label, source] of [["bare hash", bare], ["chain ID", tagged]] as con
     assert.equal(observed.execution, "executed");
     assert.equal(observed.txHash, transaction.hash);
     assert.equal(observed.payer, transaction.content.from_ed25519_address.slice(2));
+    assert.equal(observed.payee, transaction.content.to.slice(2));
     assert.equal(observed.nonce, Number(transaction.content.nonce));
     assert.equal(observed.amountOs, "1000000000");
   });
+}
+
+function* changedLeaves(value: unknown, path = ""): Generator<[string, unknown]> {
+  if (value !== null && typeof value === "object") {
+    for (const [key, child] of Object.entries(value)) {
+      for (const [name, changed] of changedLeaves(child, path ? `${path}.${key}` : key)) {
+        const copy = Array.isArray(value) ? value.slice() : { ...value };
+        yield [name, Object.assign(copy, { [key]: changed })];
+      }
+    }
+  } else if (typeof value === "number") yield [path, value + 1];
+  else if (typeof value === "boolean") yield [path, !value];
+  else if (typeof value === "string" && /^\d+$/.test(value)) yield [path, String(BigInt(value) + 1n)];
+  else if (typeof value === "string" && value) yield [path, value.slice(0, -1) + (value.endsWith("0") ? "1" : "0")];
+  else yield [path, "1".repeat(64)];
+}
+
+for (const [file, source] of [["native-payment", bare], ["chain-id-signed", tagged]] as const) {
+  const { content, hash, signature, attrs } = source.getTxByHash;
+  const signed = { content, hash, signature, ...(Object.hasOwn(content, "reference_block") ? {} : { attrs }) };
+  for (const [path, patch] of changedLeaves(signed)) {
+    it(`requires the recorded ${path} for inclusion of ${file}.json`, async () => {
+      const { reads, transaction, observe } = payment(source);
+      reads.getTxByHash = Object.assign({}, transaction, patch);
+      assert.notEqual((await observe()).status, "included");
+    });
+  }
 }
 
 it("uses the bare hash before activation and the chain ID from the activation block", async () => {
