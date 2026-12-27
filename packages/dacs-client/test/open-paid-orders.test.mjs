@@ -24,7 +24,7 @@ const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-
 const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
 
 const accountId = 'TEST-buyer', wallet = '0x' + 'a'.repeat(64), other = '0x' + 'c'.repeat(64);
-const JOB = '00000000-0000-4000-8000-0000000000a1';
+const JOB = '01ARZ3NDEKTSV4RRFFQ69G5FAV';
 const seller = 'TEST-seller', payee = '0x' + 'b'.repeat(64), listingId = 'TEST-listing';
 const price = { amount: '1', amountOs: '1000000000', currency: 'DEM' };
 const domain = { network: 'testnet', rail: 'demos-native:DEM', chainIdentity: 'd'.repeat(64), mode: 'public-chain-read' };

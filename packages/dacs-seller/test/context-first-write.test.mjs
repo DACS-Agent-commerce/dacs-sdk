@@ -185,15 +185,16 @@ test('an approved Vet write needs its own closed reservation and the versioned w
 });
 
 test('an unanswered question alone ends the order; a saved approval beside it, or an unreadable or older ledger, keeps the order held', async t => {
-  const f = await refusal(t, 'proof', 'released'), { lines } = f.w.ledger(), { w } = f;
+  const f = await refusal(t, 'proof', 'released'), { lines, rows: entries } = f.w.ledger(), { w } = f;
   assert.deepEqual([f.state().row.state, f.state().row.compensation.proof], ['compensating', null]);
   f.resume();
   const at = lines.findIndex(line => line.policyReason === 'seller-record-missing'), question = lines.slice(0, at + 1);
-  const [approved, sign] = lines.slice(at + 1);
+  const [approved, authorization] = lines.slice(at + 1);
+  const sign = entries.find(row => row.reservationId === authorization.reservationId);
   assert.deepEqual([approved.decision, sign.signAuthorized], ['approved', true]);
   const save = rows => writeFileSync(f.ledger, rows.map(line => JSON.stringify(line)).join('\n') + '\n');
   const effects = () => [w.signatures.length, w.node.confirms.length, w.node.broadcasts.length, w.manual.asked.length];
-  for (const rows of [[...question, approved], [...question, approved, sign], [...lines.slice(0, at), { ...lines[at], attemptId: undefined }]]) {
+  for (const rows of [[...question, approved], [...question, approved, authorization], [...lines.slice(0, at), { ...lines[at], attemptId: undefined }]]) {
     save(rows);
     await f.heldAgain();
   }
