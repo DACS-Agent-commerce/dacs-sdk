@@ -1,0 +1,11 @@
+{
+  "kind": "r2",
+  "runner": "node-test",
+  "files": ["test/scripts/release-workflow.test.mjs", "test/scripts/release-five-package.test.mjs"],
+  "required": [
+    {"file": "test/scripts/release-workflow.test.mjs", "test": "required build CI runs the workflow contract regression"},
+    {"file": "test/scripts/release-workflow.test.mjs", "test": "strict admission is mandatory only during manual rehearsals"},
+    {"file": "test/scripts/release-five-package.test.mjs", "test": "the publisher refuses provenance missing one of the five packages before any registry read or publish"},
+    {"file": "test/scripts/release-five-package.test.mjs", "test": "the publisher publishes the five in policy order: core, dacs-node, client, seller, generator"}
+  ]
+}

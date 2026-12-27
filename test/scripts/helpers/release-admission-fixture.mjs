@@ -1,5 +1,5 @@
-// One coherent set of release admission inputs: five opaque archive byte strings with their packed names, five SBOMs that
-// name their subject by label and carry their archive's SHA-512, the strict release provenance, a canonical qualification
+// One coherent set of release admission inputs: five opaque archive byte strings with their packed names, five normalized
+// SBOMs rooted at their archive with its SHA-512, the strict release provenance, a canonical qualification
 // manifest with one passed production result per required kind, the checkout source, the measured toolchain and the
 // environment that carries the manifest. The archives are not tarballs; readPackedArchive cannot read them.
 import { createHash } from "node:crypto";
@@ -18,15 +18,16 @@ const hex = (seed, length = 64) => createHash("sha256").update(seed).digest("hex
 const sha512 = (bytes, encoding) => createHash("sha512").update(bytes).digest(encoding);
 const byRecordId = (left, right) => (left.record.id < right.record.id ? -1 : left.record.id > right.record.id ? 1 : 0);
 
+// The SBOM the release set writes for `name`: its archive is the subject, with one dependency.
 function sbomOf(name, archiveBytes) {
+  const subject = `${name}@${plannedVersion}`, dependency = "TEST-dependency@1.0.0";
   return {
     bomFormat: "CycloneDX", specVersion: "1.5",
-    metadata: { component: { type: "library", name: `sbom-${RELEASE_PACKAGE_LABELS[name]}`, version: plannedVersion } },
+    metadata: { component: { "bom-ref": subject, type: "library", name, version: plannedVersion, hashes: [{ alg: "SHA-512", content: sha512(archiveBytes, "hex") }] } },
     components: [
-      { type: "library", name, version: plannedVersion, hashes: [{ alg: "SHA-512", content: sha512(archiveBytes, "hex") }] },
-      { type: "library", name: "TEST-dependency", version: "1.0.0", hashes: [{ alg: "SHA-512", content: sha512(`TEST-dependency of ${name}`, "hex") }] },
+      { "bom-ref": dependency, type: "library", name: "TEST-dependency", version: "1.0.0", hashes: [{ alg: "SHA-512", content: sha512(`TEST-dependency of ${name}`, "hex") }] },
     ],
-    dependencies: [{ ref: name, dependsOn: ["TEST-dependency"] }],
+    dependencies: [{ ref: subject, dependsOn: [dependency] }],
   };
 }
 
@@ -37,7 +38,7 @@ function resultRecord(kind) {
   const record = { id, kind, status: "passed", authority: "production", bindings: { graphs: Object.fromEntries(graphs.map((name) => [name, null])) },
     evidence: [{ name: "log", sha256: hex(`TEST-log ${id}`) }], cause: null };
   if (TEST_RUN_KINDS.includes(kind)) record.testRun = { suiteSha256: hex(`TEST-suite ${id}`), reportSha256: hex(`TEST-report ${id}`), requiredChecks: 3, passedRequired: 3 };
-  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0 });
+  if (kind === "two-process-run") Object.assign(record, { scope: "full", skipped: 0, seller: "TEST-seller", sellerOrigin: "https://seller.test", jobId: "TEST-job", driverSha256: hex("TEST-driver") });
   if (kind === "empty-directory-install") record.nodeVersions = ["v22.22.2", "v24.15.0"];
   return record;
 }
@@ -47,7 +48,7 @@ function basePieces() {
   const toolchain = { node: "v22.22.2", npm: PINNED_ACCEPTANCE_NPM_VERSION };
   const archives = Object.fromEntries(NAMES.map((name) => [name, { bytes: Buffer.from(`TEST-archive ${name}`), packedManifest: { name, version: plannedVersion } }]));
   return {
-    source: { commit, tree, lockfileSha256, workflowCommit: commit },
+    source: { commit, tree, lockfileSha256, workflowCommit: commit, seller: "TEST-seller", sellerOrigin: "https://seller.test", driverSha256: hex("TEST-driver") },
     toolchain,
     archives,
     sboms: Object.fromEntries(NAMES.map((name) => [name, sbomOf(name, archives[name].bytes)])),
@@ -70,7 +71,7 @@ function basePieces() {
 
 // The inputs `pieces` describe, with every digest, SBOM file, result binding and hash and the canonical manifest derived.
 function assemble(pieces) {
-  const sbomFiles = Object.fromEntries(Object.entries(pieces.sboms).map(([name, sbom]) => [name, Buffer.from(`${JSON.stringify(sbom, null, 2)}\n`)]));
+  const sbomFiles = Object.fromEntries(Object.entries(pieces.sboms).map(([name, sbom]) => [name, Buffer.from(`${canonicalize(sbom)}\n`)]));
   const recorded = NAMES.map((name) => {
     const { bytes } = pieces.archives[name];
     return { name, sha256: sha256Hex(bytes), integrity: `sha512-${sha512(bytes, "base64")}`, sbomSha256: sha256Hex(sbomFiles[name]), bytes };
@@ -78,6 +79,7 @@ function assemble(pieces) {
   const provenance = { ...pieces.provenance, packages: Object.fromEntries(recorded.map(({ name, sha256, integrity, sbomSha256, bytes }) => [name, {
     filename: `${name.replace("@", "").replace("/", "-")}-${plannedVersion}.tgz`, bytes: bytes.length, sha256,
     shasum: createHash("sha1").update(bytes).digest("hex"), integrity, reproduciblePackCount: 2, sbom: `${RELEASE_PACKAGE_LABELS[name]}.cdx.json`, sbomSha256,
+    sbomSubjectSha512: sha512(bytes, "hex"),
   }])) };
   const manifest = { ...pieces.manifest, packages: recorded.map(({ name, sha256, integrity, sbomSha256 }) => ({ name, version: plannedVersion, sha256, integrity, sbomSha256 })) };
   manifest.results = pieces.records.map((base) => {

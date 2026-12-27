@@ -11,7 +11,7 @@ import { canonicalize, generateCanonicalJobId } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { challengeWorld } from './helpers/challenge-route-fixture.mjs';
-import { contextCapability, contextHostFixture, presentContextAnswer } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, holdReleaseAgain, presentContextAnswer } from './helpers/host-context-client.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
@@ -276,7 +276,8 @@ test('every ready argument the handler passes comes from readiness.current', asy
     assert.deepEqual(c.rows(), []);
   }
 
-  // The composed host: a failed compensation holds kit_admission_cleanup_pending. A challenge issued before it, and a new one after it.
+  // The composed host: a failed compensation holds back no other order, and a pending hold release holds kit_admission_cleanup_pending.
+  // A challenge issued before it, and a new one after it.
   {
     const failing = jobOf('cleanup-failed'), issuedJob = jobOf('cleanup-issued'), f = await contextHostFixture(t);
     const host = await f.start({ demDeliveryContext: contextCapability({ resolveBuyer: async (input, options) => {
@@ -288,6 +289,10 @@ test('every ready argument the handler passes comes from readiness.current', asy
     assert.equal(issued.status, 200, issued.text);
     assert.equal((await b.client.requestContext(failing)).status >= 500, true);
     assert.equal(admissionRow(f, failing).state, 'compensating');
+    const beside = jobOf('cleanup-beside'), besideAnswer = await b.client.requestContext(beside);
+    assert.equal(besideAnswer.status, 200, `another order goes on beside the compensating row: ${besideAnswer.text}`);
+    assert.equal(admissionRow(f, failing).state, 'compensating', 'whose own row stays');
+    await holdReleaseAgain(f.dataDirectory, beside);
     const newJob = jobOf('cleanup-new');
     assert.deepEqual(refusal(await b.client.challenge(newJob)), NOT_READY, 'a new buyer\'s challenge');
     assert.deepEqual(challengeStates(f, newJob), [], 'no challenge row');

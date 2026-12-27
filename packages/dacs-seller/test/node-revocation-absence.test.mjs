@@ -8,6 +8,7 @@ import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeInclusionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { jsonResponse, ok, replayNode } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, contentHash, encodeAddressSegment, logicalToStorageProgramName, sha256Hex, signComponentArtifact } = await import('@kynesyslabs/dacs');
@@ -306,6 +307,7 @@ async function markerPort(t, options, answers = answeredPair) {
     const { message, data } = row.body.params[0];
     if (message === 'searchStoragePrograms') return jsonResponse(ok(fixture.state.rows));
     if (message === 'getTxByHash') return jsonResponse(ok(fixture.tx));
+    if (message === 'getTransactionStatus') return jsonResponse(ok(nodeInclusionAnswer(fixture.tx)));
     if (message === 'getBlockByNumber' && data.blockNumber === 1) return jsonResponse(ok(fixture.block));
     return answers[message]?.(row);
   };

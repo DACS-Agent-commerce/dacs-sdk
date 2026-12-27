@@ -4,8 +4,8 @@ import { nonSynchronous } from './util/sqlite-purchase-admission.mjs';
 /** The refusal codes a host stop raises; the wallet's effect boundary raises the same four. */
 export const HOST_STOP_CODES = Object.freeze(['writes_stopped', 'stop_check_failed', 'stop_check_invalid', 'stop_check_timeout']);
 
-/** Returns whether `error` is an OperationError carrying one of the host stop codes. */
-export const isHostStopRefusal = (error) => error instanceof OperationError && HOST_STOP_CODES.includes(error.code);
+/** A host stop carries a local refusal code without a seller HTTP status. */
+export const isHostStopRefusal = (error) => error instanceof OperationError && HOST_STOP_CODES.includes(error.code) && !Number.isInteger(error.details?.status);
 
 const refusal = (code, cause) => new OperationError(code, `host stop refused: ${code}`, undefined, cause === undefined ? undefined : { cause });
 
@@ -30,6 +30,9 @@ export function createHostStop(stopped) {
     if (answer) throw refusal('writes_stopped');
   } });
 }
+
+/** Returns true when the gate refuses (its check answers true, throws or answers a non-boolean) and false when writes may go on. */
+export const stopRefuses = gate => { try { gate.assert(); return false; } catch { return true; } };
 
 /** Records the stop check a factory built `object` with, so a service can compare it with its protocol's. Returns `object`. */
 export function bindHostStop(object, stopped) {

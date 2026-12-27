@@ -349,16 +349,23 @@ export function createSellerChallengeLedger({ db, transaction, now, generation, 
     return answerOf({ nonce, expiresAt });
   }
 
-  function issueChallenge(request, challengeScopeHash, authorization) {
+  // `onIssueWithin(answer, db)`, when given, runs in the issue's transaction after the nonce is chosen, new or reused, on this
+  // ledger's own database; a throw or a promise from it rolls the issue back with whatever it wrote.
+  function issueChallenge(request, challengeScopeHash, authorization, onIssueWithin) {
     assertKitOperationAdmitted('issue');
     validateIssueRequest(request, challengeScopeHash);
     if (typeof authorization?.assertStillLive !== 'function') throw new TypeError('issue needs the final-liveness closure assertStillLive');
+    if (onIssueWithin !== undefined && typeof onIssueWithin !== 'function') throw new TypeError('onIssueWithin must be a function when given');
     // A seller that is not ready, or has no room for a whole purchase, issues nothing.
     if (ready() !== true) fail('seller_not_ready', 503);
     // K1 step 6 refuses an unusable clock before the lock is taken. The lock can be waited for: expiry,
     // reuse and the written times use the clock read again once it is held.
     readClock(SESSION_CHALLENGE_LIFETIME_MS);
-    return transaction(() => issueInTransaction(request, challengeScopeHash, authorization, readClock(SESSION_CHALLENGE_LIFETIME_MS)));
+    return transaction(() => {
+      const answer = issueInTransaction(request, challengeScopeHash, authorization, readClock(SESSION_CHALLENGE_LIFETIME_MS));
+      if (onIssueWithin !== undefined) requireSynchronous(onIssueWithin(answer, db), 'onIssueWithin');
+      return answer;
+    });
   }
 
   // A transition the lock guarantees changes exactly one row; anything else throws so the caller's transaction rolls back.

@@ -8,7 +8,12 @@ const READ_NAMES = ['readStorageProgram', 'getAddressBalance', 'getTransactionFe
 const METADATA = ['network', 'pinnedIdentity', 'rpcOrigin', 'observer', 'evidenceMode'];
 const FORBIDDEN = ['getIdentities', 'observePassiveTransfer', 'raw', 'inner', 'request', 'fetch', 'fetchImpl', 'rpc', 'readRpc', 'chainReader',
   'broadcastTransaction', 'broadcast', 'sign', 'signer', 'signTransaction', 'wallet', 'transport', 'capability', 'journal', 'reader'];
-const WALLET = '0x' + 'a'.repeat(64), HASH = '1'.repeat(64);
+import { sender, signedTransfer } from './helpers/signed-transfer.mjs';
+import { networkInfo } from './helpers/network-info.mjs';
+const WALLET = sender.address;
+const tx = signedTransfer({ type: 'native', from: WALLET, from_ed25519_address: WALLET, to: WALLET, amount: 1, nonce: 3,
+  data: ['native', { nativeOperation: 'send', args: [WALLET, '1'] }] });
+const HASH = tx.hash;
 
 test('the reader\'s own keys are exactly the nine reads and five metadata fields, with no symbols', () => {
   const reader = fakeNode().reader();
@@ -61,8 +66,7 @@ test('the values each read returns hold data only, with no function, signer or t
     if (path) return jsonResponse({ success: true, data: { title: 'TEST' }, owner: WALLET, programName: 'TEST' });
     if (message === 'getBlockByNumber' && data.blockNumber === 7) return { number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: 1_900_000_000 } };
     return { getAddressInfo: { balance: '5' }, getNetworkParameters: { networkFee: 1, rpcFee: 1 }, getAddressNonce: 3, getTransactionStatus: included,
-      getTxByHash: { hash: HASH, status: 'confirmed', blockNumber: 7, content: { type: 'native', from: WALLET, from_ed25519_address: WALLET, to: WALLET, amount: 1, nonce: 3,
-        data: ['native', { nativeOperation: 'send', args: [WALLET, '1'] }] } },
+      getTxByHash: { ...tx, status: 'confirmed', blockNumber: 7 }, getNetworkInfo: networkInfo(),
       getTransactionHistory: [] }[message];
   } });
   const reader = node.reader();

@@ -472,7 +472,13 @@ test('every context observation remains passive for a pending accepted CREATE, i
     };
     const recoveryRows = f => JSON.stringify([...f.native.journal.rows].filter(([key]) => key.startsWith('demo/recovery/')));
     const snapshot = (f, seen) => JSON.stringify([seen.recoveries, recoveryRows(f), f.controls.signatures.length, walletRequests(f)]);
-    const pending = f => { f.native.source.binding = async () => ({ disposition: 'pending' }); };
+    // A node that shows none of the CREATEs counts none of them in the account number either.
+    const pending = f => {
+        const { controls, source } = f.native, request = controls.request;
+        source.binding = async () => ({ disposition: 'pending' });
+        controls.nonce = 0;
+        controls.request = async input => { const answer = await request(input); controls.nonce = 0; return answer; };
+    };
     for (const role of ROLES) {
         await t.test(`${role}: a retained CREATE the source reports as pending is only read, by every observation caller, immediately and after a restart`, async (t) => {
             const { f, seen } = await withRecoverySpy(t);

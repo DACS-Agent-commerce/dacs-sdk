@@ -10,7 +10,7 @@ const same = (left, right) => canonicalize(left) === canonicalize(right);
 const INTAKE_RESULT_KEYS = new Set(['disposition', 'fulfilment', 'reason', 'permitId']);
 // Fixture settlement uses current authenticated job facts and one retained
 // authorization. Saved progress constrains bytes; it never grants credit.
-export function createFixtureSettlement({ listing, validation, sellerBundle, claim, anchors, observer, receiptStore, sessionFor, commit, sign, signEvidence, reportFor, persist, durable, bindSettlement, assertCredit, heldFor, now, error, unavailable }) {
+export function createFixtureSettlement({ listing, validation, sellerBundle, claim, anchors, observer, receiptStore, sessionFor, commit, sign, signEvidence, reportFor, persist, durable, bindSettlement, refusedPayment, assertCredit, heldFor, now, error, unavailable }) {
     if (observer !== undefined && typeof observer !== 'function')
         throw new TypeError('observeDemosTransfer must be a function');
     const intents = new Set(), paying = new Set(), pin ={ listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
@@ -133,7 +133,7 @@ export function createFixtureSettlement({ listing, validation, sellerBundle, cla
         const intake = await authenticate(session, txHash, payerPayingKey);
         if ((session.payment||work) && (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment))) error('payment_readback_required',intake.reason??'retained payment is not freshly authenticated');
         if (intake.disposition !== 'verified' || !['claim', 'already-claimed'].includes(intake.fulfilment))
-            return { status: intake.disposition === 'error' ? 'error' : intake.disposition === 'indeterminate' ? 'indeterminate' : 'rejected', reason: intake.reason };
+            return ['error', 'indeterminate'].includes(intake.disposition) ? { status: intake.disposition, reason: intake.reason } : refusedPayment(intake, normalizedTx, jobId);
         if (!bindSettlement(intake.settlementId, jobId))
             return { status: 'indeterminate', reason: 'settlement-collision' };
         if (work && !same([work.intake.settlementId, work.intake.evidenceHash, work.intake.evidenceInput, work.intake.permitId], [intake.settlementId, intake.evidenceHash, intake.evidenceInput, intake.permitId]))

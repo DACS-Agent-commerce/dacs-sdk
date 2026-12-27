@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { canonicalize, contentHash, createFixedPriceAgreementSignatureContribution, createFixedPriceAgreementSigningPlan, deriveFixedPriceAgreement,
   finalityCommitmentAddress, finalizeFixedPriceAgreementContributions, fixedPriceAgreementLogicalAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { T0, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import { ENDPOINT, T0, blockAfterPayments, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, sellerApproval, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
 import { RECEIPT_FEE_CEILINGS, buyer } from './protocol-fixture.mjs';
 
@@ -41,6 +41,7 @@ const { attachIdentityPresentation, attachListingSignature, buildListingDraft, b
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { contributionVerifier } = await import('../../src/dacs/purchase-protocol.mjs');
 const { SELLER_STATE_SIGNING_DOMAIN } = await import('../../src/dacs/seller-durable-state.mjs');
+const { contestSettlement } = await import('./settlement-contest.mjs');
 
 /** The receipt fee ceilings the host world's seller declares: the protocol fixture's frozen `RECEIPT_FEE_CEILINGS`. */
 export const HOST_RECEIPT_FEE_CEILINGS = RECEIPT_FEE_CEILINGS;
@@ -63,12 +64,12 @@ const HOLD_ENDINGS = Object.freeze(['broadcast', 'refusal']);
 const CLAIM_PREFIX = 'did:demos:agent:';
 
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
-function sellerListing(signer, produce) {
+function sellerListing(signer, produce, deadlineSecAfterCommit) {
   const signWallet = (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`;
   const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: 'seller-session-host-world' });
   const draft = buildListingDraft({ identityBundle: attachIdentityPresentation(unsigned, signWallet(unsigned.message)), displayName: 'Session host seller',
     publicEndpoint: FIXTURE_ENDPOINT, listingId: 'seller-session-host-world', listingVersion: 1, title: 'Session host report',
-    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, notBefore: T0 - LISTING_LEAD_MS });
+    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });
   delete draft.offering.deliverable.schemaUrl;
   const listingRef = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
   const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: draft, settlementId: `demos:${'0'.repeat(64)}` });
@@ -130,6 +131,12 @@ const mapValues = (object, change) => Object.fromEntries(Object.entries(object).
 function paymentFixture(saved = null) {
   const transfers = new Map(saved?.transfers ?? []), blocks = new Map(saved?.blocks ?? []);
   const callOf = (row) => row.body?.params?.[0] ?? {};
+  // The node's other blocks and these name each other's hashes.
+  let blockHash;
+  const joinBlocks = (node) => {
+    const others = node.blockHash;
+    node.blockHash = blockHash = (number) => (blocks.has(number) ? sha256Hex(`TEST-payment-block:${number}`) : others(number));
+  };
   const isPaymentRead = (row) => {
     const { message, data } = callOf(row);
     return message === 'getBlockByNumber' ? blocks.has(data?.blockNumber) : TRANSFER_READS.has(message) && transfers.has(data?.hash);
@@ -138,8 +145,8 @@ function paymentFixture(saved = null) {
     const { message, data } = callOf(row);
     if (message === 'getBlockByNumber') {
       const block = blocks.get(data?.blockNumber);
-      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: sha256Hex(`TEST-payment-block:${block.number}`),
-        content: { timestamp: block.includedAt / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
+      return block && jsonResponse(ok({ number: block.number, status: 'confirmed', hash: blockHash(block.number),
+        content: { timestamp: block.includedAt / 1000, previousHash: blockHash(block.number - 1), ordered_transactions: [block.txHash] }, validation_data: { simulated: true } }));
     }
     const transfer = TRANSFER_READS.has(message) ? transfers.get(data?.hash) : undefined;
     if (!transfer) return undefined;
@@ -151,11 +158,11 @@ function paymentFixture(saved = null) {
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
       data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
     const txHash = sha256Hex(JSON.stringify(content));
-    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: 'TEST-buyer-transfer' }, status: 'confirmed', blockNumber });
+    transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: buyer.signBytes(Buffer.from(txHash)).toString('hex') }, status: 'confirmed', blockNumber });
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });
     return txHash;
   };
-  return { isPaymentRead, answer, include, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
+  return { isPaymentRead, answer, include, joinBlocks, saved: () => ({ transfers: [...transfers], blocks: [...blocks] }) };
 }
 
 // Records each request of `node` before the hooks it replaces see it: `{ readIndex, message, kept, txHash, logicalAddress, row }`, where
@@ -573,6 +580,8 @@ function withSessionHook(capabilities, hook) {
  *   every job's commitment; resolves `{ txHash, settlementId, includedAt }`. Its reads are logged `pay:`;
  * - `settlementRow(settlementId)`: the verified `seller_settlements` row, `{ job, claims: [{ jobId, phaseIndex, hasClaimBody }],
  *   contested }`, or null; one read-only connection per call;
+ * - `contestSettlement(jobId)`: contests the settlement the job holds with another payment phase of its own (`settlement-contest.mjs`),
+ *   on its own connection, so also while the job's CREATE is held;
  * - `reservationCount(jobId)`: how many requests of that job the host's reservation accounting charged (its `kit_reservations`
  *   rows); one read-only connection per call;
  * - `authorityCalibration(logicalAddress)`: `{ index, length }` of the kit's final authority read in that address's completed unheld
@@ -588,6 +597,8 @@ function withSessionHook(capabilities, hook) {
  *   its removal; `driver`: the buyer's `{ http, wire, state(jobId) }`; `renewBuyer()`: starts the buyer again with a fresh
  *   discovery proof (earlier jobs' driven state is not kept); `url` (the host's own origin) and `listing` (its signed Listing), for a
  *   buyer that reaches the host by itself; `close()`: what `t.after` does, once;
+ * - `withdrawBuyer(withdrawn = true)`: the buyer lookup answers no retained buyer for any job while `withdrawn`, so the anchor's
+ *   buyer admission refuses (buyer_access_closed);
  * - `replaceJobOwner(jobId)`, `replaceSignedJobRevision(jobId, lane)` and `replaceK1Revision(jobId)`: test-only moves of the state a
  *   real caller's CREATE check reads, each one statement on its own second connection, made while that CREATE is held. The first
  *   replaces the owner of the job's seller-state lock row and resolves undefined. The second re-signs the job's `seller_jobs` row
@@ -609,18 +620,22 @@ function withSessionHook(capabilities, hook) {
  * factory once the port and the Vet store are open and registered, just before the context provider is made. `afterFinalize(input,
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
- * goes to the host in the factory's result. The host's own errors pass through unchanged.
+ * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * `keyed(built)` gives each host's capabilities their seller key object; without it they keep the roles of this package's key.
+ * `rowBuyers` (claims enrolled beside the test buyer's) opens buyer access to every buyer and reads each job's buyer from its admission
+ * row through the host's lease, as the CLI's composition does; without it every job's buyer is the test buyer.
  * `onLease({ lease, startAnother })` is awaited first inside the factory, before the port opens, and
- * `onPortOpen({ lease, port, startAnother })` right after the port is open and registered. `startAnother()` starts one more host
+ * `onPortOpen({ lease, port, startAnother, listing, buyerAccess, signer })` right after the port is open and registered (`publications`, when given,
+ * replace the port's publications; the world then leaves `nativeDemDelivery` to its `afterFinalize`). `startAnother()` starts one more host
  * over the same directory through the same factory and resolves that host, whose factory opens its own port (and which the world's
  * close() closes); `stopHost()` closes the host the world started and resolves once it has. The port and the Vet store open only inside the factory, after the host holds the state lock,
  * and are closed by the host (the port by a registered fallback until the factory returns it). `t.after` un-parks every hold
  * (failing the test when a CREATE released with a refusal was sent), closes the host and the node watch, and then holds the
  * client's purchases again.
  */
-export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
   receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, onLease = null, onPortOpen = null } = {}) {
+  deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.', keyed = (built) => built } = {}) {
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -641,19 +656,25 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
   addresses = observeAddresses(node, payments.isPaymentRead);
   replies = replyChain(node);
   replies.add(payments.answer);
-  const participantImplementations = enrollment([buyer.claim]);
-  const buyerAccess = createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => buyer.address });
+  payments.joinBlocks(node);
+  node.blockOf = blockAfterPayments;
+  const participantImplementations = enrollment([buyer.claim, ...rowBuyers ?? []]);
+  let buyerWithdrawn = false, currentLease = null;
+  const buyerAccess = rowBuyers === null
+    ? createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: buyer.claim, buyerForJob: () => (buyerWithdrawn ? null : buyer.address) })
+    : createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => currentLease?.admissionBuyerForJob(jobId) ?? null, buyerLookupReady: () => currentLease?.admissionBuyerLookupReady() === true });
   const chosen = approval?.(dataDirectory) ?? { approve: sellerApproval(), approvalMode: 'policy' };
   const portNow = now();
-  const options = await portOptions(node, async () => keyRecordBytes(), { approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
-    buyerAccess, participantImplementations, publications: publicationsWithEvidence(), journalMode });
+  const options = await portOptions(node, async () => keyRecordBytes(), { endpoint, approve: publishTrace.approval(chosen.approve), approvalMode: chosen.approvalMode, clock: movingPortClock ? { now } : { now: () => portNow }, readDeploymentEvidence,
+    buyerAccess, participantImplementations, publications: publications ?? publicationsWithEvidence(), journalMode });
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
-  const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'A report bought from the seller session host world.' });
-  const listing = sellerListing(signer, deliverableProducer);
+  const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => producedText() });
+  const listing = sellerListing(signer, deliverableProducer, deadlineSecAfterCommit);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
   const buildCapabilities = async (lease) => {
+    currentLease = lease;
     await onLease?.({ lease, startAnother });
     // Every start after the first reopens the journals the first one made.
     const opened = createSellerWalletSession(opens++ === 0 ? options : { ...options, journalMode: 'open' });
@@ -663,7 +684,7 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     port = opened;
     try {
       assert.ok(isSellerWalletSession(opened), 'the host world starts the host over the registered production port');
-      await onPortOpen?.({ lease, port: opened, startAnother });
+      await onPortOpen?.({ lease, port: opened, startAnother, listing, buyerAccess, signer });
       const vetStore = openPartyVetStore({ path: join(vetDirectory, 'party-vet.sqlite'), mode: opens === 1 ? journalMode : 'open' });
       lease.register(() => vetStore.close());
       await beforeProvider?.({ lease, port: opened, vetStore });
@@ -672,12 +693,13 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
       const demDeliveryContext = createDemDeliveryContext({ authority: CONTEXT_AUTHORITY, vetMode: provider.vetMode, resolveBuyer: provider.resolveBuyer, resolveSeller: provider.resolveSeller,
         release: provider.release, recoverBuyer: provider.recoverBuyer, resumableBuyer: provider.resumableBuyer, bindRetainedScope: provider.bindRetainedScope,
         ...(vetResume ? { withheldVet: provider.withheldVet, resumeWithheldVet: vetResume === true ? provider.resumeWithheldVet : vetResume(provider) } : {}) });
-      const capabilities = { walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
+      const capabilities = keyed({ walletSession: opened, artifactAnchor: opened.artifactAnchor, listing, listener: proxyListener(),
         signer: { ...effectRole, integritySigner, readOnlyAnswerSigner: readOnlyRoleOf(effectRole) },
         buyerAccess, agreementAnchor: agreementReadback(anchored), deliverableProducer, demDeliveryContext, deliveryEvidenceEnabled: true,
-        nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }),
+        // With `publications` given the world's caller builds nativeDemDelivery in afterFinalize: a bound anchor authority needs a token.
+        nativeDemDelivery: publications === undefined ? createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) : undefined,
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
-        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }) };
+        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }), ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
       handedOff = true;
       return afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
     } catch (error) {
@@ -702,7 +724,8 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
     secondJob: () => driver.secondJob(),
     stopHost: () => host.close(), startAnother, holdAuthority: holds.holdAuthority, authorityCalibration: holds.authorityCalibration, addReply: (reply) => replies.add(reply, { first: true }), close,
     get driver() { return driver.buyer; }, renewBuyer: async () => { driver = await jobDriver(driverInputs); }, url: host.url, listing,
+    contestSettlement: (jobId) => contestSettlement({ path: sellerStatePath(dataDirectory), sign: integrityRoleOf(effectRole).sign }, jobId),
     replaceJobOwner: async (jobId) => { replaceJobOwner(dataDirectory, jobId); },
     replaceSignedJobRevision: async (jobId, lane) => replaceSignedJobRevision({ dataDirectory, seller: signer.claim, integritySigner: integrityRoleOf(effectRole) }, jobId, lane),
-    replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId) };
+    replaceK1Revision: async (jobId) => replaceK1Revision(dataDirectory, jobId), withdrawBuyer: (withdrawn = true) => { buyerWithdrawn = withdrawn; } };
 }

@@ -2,7 +2,7 @@
 // with no resend check, the node accepts its broadcast without applying it, and every later readback of its hash reads it as
 // not yet known, so the anchor's one resend of it stays unspent.
 import assert from 'node:assert/strict';
-import { jsonResponse, ok } from './seller-node-wallet-world.mjs';
+import { jsonResponse } from './seller-node-wallet-world.mjs';
 
 // A seeded publish answers well within this many milliseconds: the first status read after the broadcast fails at once, so
 // the transport's inclusion poll ends without waiting.
@@ -38,7 +38,7 @@ export async function seedPendingCreate(world, input) {
     if (seeded && call?.message === 'getBlockByNumber' && call.data?.blockNumber === 0) return jsonResponse(identityBlock(chainIdentity));
     if (call?.extra === 'broadcastTx' && hash === null) {
       hash = call.data.response.data.transaction.hash;
-      return jsonResponse(ok({ hash }));
+      return jsonResponse({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } });
     }
     if (hash !== null && call?.data?.hash === hash && call.message === 'getTransactionStatus') {
       const answer = statusReads++ === 0 ? UNAVAILABLE : NOT_YET_KNOWN;
@@ -59,10 +59,18 @@ export async function seedPendingCreate(world, input) {
   const intents = [...await session.artifactJournal.entries()].map(([, row]) => row).filter((row) => row?.input?.logicalAddress === input.logicalAddress);
   assert.deepEqual(intents.map(({ stage, hash: issued }) => ({ stage, hash: issued })), [{ stage: 'issued', hash }], 'the anchor\'s intent is issued with the hash');
   const row = await session.transport.journal.get(`devnet/native-transfer/${hash}`);
-  assert.deepEqual({ stage: row?.stage, submission: row?.storageWriteSubmission, resends: row?.storageWriteResends ?? 0 },
-    { stage: 'broadcast-accepted', submission: 'accepted', resends: 0 }, 'the transport kept the accepted submission');
+  assert.deepEqual({ stage: row?.stage, submission: row?.storageWriteSubmission, resends: row?.storageWriteResends ?? 0, tries: row?.storageWriteTries?.count },
+    { stage: 'broadcast-accepted', submission: 'accepted', resends: 0, tries: 0 }, 'the transport kept the accepted submission');
   assert.ok(Object.hasOwn(row, 'storageWriteSubmissionProfile') && Object.hasOwn(row, 'storageWriteGas'), 'the row keeps the submission profile and gas');
   assert.equal(node.nonce, row.signedTransaction.content.nonce - 1, 'the broadcast was not applied');
   assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
+  await makeResendDue(session, hash);
   return { hash, logicalAddress: input.logicalAddress };
+}
+
+/** Saves the last send or try of the CREATE `hash` as one long ago, so its same bytes may go out again now; its count stays. */
+export async function makeResendDue(session, hash) {
+  const key = `devnet/native-transfer/${hash}`, { journal } = session.transport, row = await journal.get(key);
+  assert.ok(Number.isSafeInteger(row?.storageWriteTries?.count), 'the transport counts the tries of this CREATE');
+  await journal.put(key, { ...row, storageWriteTries: { ...row.storageWriteTries, lastAt: 0 } });
 }

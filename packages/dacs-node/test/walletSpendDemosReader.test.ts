@@ -6,6 +6,8 @@ import { TP1_APPROVED_IDENTITY_RECORD, WireError } from "@kynesyslabs/dacs/wire"
 import { createDacsWalletSpendDemosReaderV1 } from "../src/walletSpendDemosReader.js";
 import { DacsWalletSpendTestnetAuthorityError } from "../src/walletSpendTestnetSettings.js";
 import {
+  CONFIRMED_AMOUNT,
+  CONFIRMED_FEE,
   CONFIRMED_HASH,
   CONFIRMED_NONCE,
   DEMOS_WALLET,
@@ -138,12 +140,11 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
     expect(node.calls.length).toBe(before);
   });
 
-  it("reads the account nonce as the node's number or its { nonce } and plans the next one", async () => {
+  it("plans the nonce after the node's number or its { nonce }", async () => {
     const node = await demosNodeStub(recordedDemosState(APPROVED));
     const reader = readerFor(node.url);
     for (const answer of [7, "7", { nonce: 7 }, { nonce: "7" }, { nonce: 7, other: true }]) {
       node.state.accountNonce = answer;
-      await expect(reader.readAccountNonce()).resolves.toBe(7);
       await expect(reader.plannedTransferNonce()).resolves.toBe(8);
     }
     expect(node.calls.find((call) => call.message === "getAddressNonce")?.data).toEqual({ address: DEMOS_WALLET });
@@ -153,7 +154,6 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
       { nonce: 1.5 }, { nonce: 2 ** 53 }, { nonce: "07" }, { nonce: { nonce: 7 } }, { balance: 7 }, [7], [{ nonce: 7 }],
     ]) {
       node.state.accountNonce = answer;
-      expect((await refusal(reader.readAccountNonce())).message).toBe("wallet-spend-demos-rpc-response-invalid");
       expect((await refusal(reader.plannedTransferNonce())).message).toBe("wallet-spend-demos-rpc-response-invalid");
     }
   });
@@ -234,6 +234,7 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
     const seen = await readerFor(node.url).observeTransfer(CONFIRMED_HASH);
     expect(seen.observation).toMatchObject({
       status: "included", execution: "executed", nonce: CONFIRMED_NONCE, txHash: CONFIRMED_HASH,
+      totalDebitOs: (BigInt(CONFIRMED_AMOUNT) + BigInt(CONFIRMED_FEE)).toString(),
     });
     expect(seen.record).toEqual(recordedTransaction(CONFIRMED_HASH));
     expect(node.calls.filter((call) => call.message === "getTxByHash")).toHaveLength(1);
@@ -269,5 +270,49 @@ describe("Demos reader for the testnet wallet-spend authority", () => {
     const afterIncluded = await observe(recordMissing.url);
     expect(afterIncluded.observation.status).toBe("unavailable");
     expect(afterIncluded.record).toBeUndefined();
+
+    const currentUnknown = {
+      result: 404,
+      response: { state: "unknown", checkedThroughBlock: 498_446 },
+      extra: { reason: "not_found" },
+      require_reply: false,
+    };
+    const olderUnknown = { result: 200, response: { state: "unknown" }, extra: "", require_reply: false };
+    for (const body of [olderUnknown, { ...olderUnknown, extra: null }, currentUnknown]) {
+      const [notFound, stub] = await statusAnswered(body);
+      expect(notFound.observation.status).toBe("not-found");
+      expect(notFound.record).toBeUndefined();
+      expect(stub.calls.some((call) => call.message === "getTxByHash")).toBe(false);
+    }
+
+    for (const body of [
+      { ...currentUnknown, unexpected: true },
+      { ...currentUnknown, response: { state: "unknown", checkedThroughBlock: "498446" } },
+      { ...currentUnknown, response: { state: "unknown", checkedThroughBlock: -1 } },
+      { ...currentUnknown, extra: { reason: "other" } },
+      { result: 200, response: { state: "unknown", checkedThroughBlock: 498_446 }, extra: "", require_reply: false },
+      { result: 404, response: null, extra: { reason: "not_found" }, require_reply: false },
+    ]) {
+      const [unavailable] = await statusAnswered(body);
+      expect(unavailable.observation.status).toBe("unavailable");
+      expect(unavailable.record).toBeUndefined();
+    }
+
+    let misses = 0;
+    const delayed = await demosNodeStub(recordedDemosState(APPROVED), {
+      answer: (call) => {
+        if (call.message === "getTransactionStatus" && misses < 2) {
+          misses += 1;
+          return { status: 200, body: currentUnknown };
+        }
+        return undefined;
+      },
+    });
+    expect((await observe(delayed.url)).observation.status).toBe("not-found");
+    expect((await observe(delayed.url)).observation.status).toBe("not-found");
+    const found = await observe(delayed.url);
+    expect(found.observation.status).toBe("included");
+    expect(found.record).toEqual(recordedTransaction(CONFIRMED_HASH));
+    expect(delayed.calls.filter((call) => call.message === "getTxByHash")).toHaveLength(1);
   });
 });

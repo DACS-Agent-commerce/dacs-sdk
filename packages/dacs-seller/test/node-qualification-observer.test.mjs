@@ -6,12 +6,18 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
-import { createNodeTransportOwner, createQualificationObserverSource, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
-import { purchaseActionsAdmitted } from '../../dacs-client/src/public-admission.mjs';
-import { isDevnetDemoTransport, isQualificationObserverSource } from '../src/dacs/devnet-source.mjs';
-import { createConnectionAuthorityReader, SELLER_TRANSPORT_AUTHORITY } from '../src/devnet-demo/connection-authority.mjs';
-import { openDoctorNode } from '../src/devnet-demo/doctor-node.mjs';
-import { jsonResponse, scriptedNode } from './helpers/kit-wallet-session.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from '../../dacs-client/test/helpers/purchase-admission-hook.mjs';
+
+// These cases run with the purchase hold on, set through the test seam, whatever the shipped constant says. The client and kit
+// modules load after the seam is installed.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createNodeTransportOwner, createQualificationObserverSource, tp1AuthorityLabel } = await import('@kynesyslabs/dacs-client/node-wallet');
+const { purchaseActionsAdmitted } = await import('../../dacs-client/src/public-admission.mjs');
+const { isDevnetDemoTransport, isQualificationObserverSource } = await import('../src/dacs/devnet-source.mjs');
+const { createConnectionAuthorityReader, SELLER_TRANSPORT_AUTHORITY } = await import('../src/devnet-demo/connection-authority.mjs');
+const { openDoctorNode } = await import('../src/devnet-demo/doctor-node.mjs');
+const { jsonResponse, scriptedNode } = await import('./helpers/kit-wallet-session.mjs');
 
 const CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const HTTPS_ROOT = 'https://rpc.example.invalid/', HTTP_ROOT = 'http://rpc.example.invalid/';

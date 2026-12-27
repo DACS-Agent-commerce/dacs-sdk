@@ -8,7 +8,7 @@ import { createPrivateKey, sign as signWithKey } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
+import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, FIXTURE_MNEMONIC, T0, api, finalization, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval,
   sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 import { createPublishTrace } from './seller-publish-trace.mjs';
@@ -21,6 +21,21 @@ const { enrollment } = await import('./kit-wallet-session.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../../src/devnet-demo/operator-approval.mjs');
 
 export { createSellerWalletSession };
+
+/** Return the job context for a session CREATE. */
+export const jobCreate = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
+/** Time allowed for a session test pass. */
+export const PASS_WINDOW_MS = 10_000;
+/** A pass of `session` over `fence`, opened as the host's effect boundary opens one. */
+export const passOver = (session, fence) => session.effectPass({ fence, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() {}, finalStop() {}, synchronousChecks: [],
+  feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
+
+/** Sends `request` through `wallet` in one pass of `session` on a fence the session leased. */
+export async function inSessionPass(session, wallet, request) {
+  const lease = await session.acquireConnectionFence();
+  try { return await session.runInEffectPass(passOver(session, lease), () => wallet.request(request)); } finally { lease.release(); }
+}
+
 const PKCS8_ED25519_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const MANUAL_MAX_TOTAL_OS = '50000000000';
 /** The approval ledger file the world's manual approval writes, in the world's directory. */
@@ -79,7 +94,7 @@ export const allZero = (value) => (value instanceof ArrayBuffer ? new Uint8Array
 export async function portOptions(node, loadKeyRecord, overrides = {}) {
   const clock = overrides.clock ?? { now: () => T0 };
   const options = { endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: await mnemonicSigner(), loadKeyRecord, approve: sellerApproval(),
-    approvalMode: 'policy', journalMode: 'create', publications: sellerPublications(), clock, readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock }), ...overrides };
+    approvalMode: 'policy', journalMode: 'create', publications: sellerPublications(), clock, readDeploymentEvidence: shippedEvidenceReader({ endpoint: overrides.endpoint ?? ENDPOINT, clock }), ...overrides };
   for (const [name, value] of Object.entries(options)) if (value === undefined) delete options[name];
   return options;
 }
@@ -104,20 +119,21 @@ export async function portOptions(node, loadKeyRecord, overrides = {}) {
  * the signer's `sign` (`trace.wrapSigner`, so `world.signer.sign` is the wrapped one) and the stop check `finalize` passes
  * (`trace.wrapStop`), and opens the stages over `trace.delegate` of the counting delegate.
  * With `manualOperator`, the port's approval is the kit's manual approval (manualApprovalFor) in `directory`, on the port's clock,
- * in approvalMode 'manual'; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
+ * in approvalMode 'manual', with `manualSignal` as its stop signal; `world.manual` is its ledger approval and `world.ledgerLines()` reads the ledger.
  * `restart()` closes the stages (and the port), releases the lock, takes a new lock on the same directory, builds a fresh port
  * over the same node with `journalMode: 'open'`, opens the stages over it as above (the trace's connection is the port's own
  * again) and resolves `finalize()`'s `{ effectBoundary, session }`; it replaces `port`, `stages`, `lock` and `stateLock`, and
  * throws TypeError while a trace hold or stop is armed.
+ * `acquireLock(directory)` takes the first lock, in place of the seller's own, for a test of two processes on one directory.
  * `t.after` closes the world's current stages and releases its current lock.
  */
 export async function walletSessionWorld(t, { directory = privateDataDirectory(t), node = replayNode(), keyBytes = () => keyRecordBytes(), gateKeyLoad = false,
   closeInsideWalletBuild = false, nodeScript = null, options = {}, createPort = createSellerWalletSession, countAuthority = false, stopped = () => false,
-  approve = undefined, trace = false, manualOperator = null, hostGate = null } = {}) {
+  approve = undefined, trace = false, manualOperator = null, manualSignal = null, hostGate = null, acquireLock = acquireSellerStateLock } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const world = { node, directory, returnedKeys: [], keyLoads: 0, stopped, trace: null, ledgerLines: () => approvalLedgerLines(directory) };
   if (manualOperator !== null) {
-    const manual = manualApprovalFor({ t, directory, operator: manualOperator, now: () => (options.clock ?? { now: () => T0 }).now() });
+    const manual = manualApprovalFor({ t, directory, operator: manualOperator, signal: manualSignal, now: () => (options.clock ?? { now: () => T0 }).now() });
     world.manual = manual.exact;
     options = { approvalMode: 'manual', approve: manual.approve, ...options };
   }
@@ -157,7 +173,7 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
   };
   await openPort(world.options);
   if (nodeScript) node.reply = nodeScript;
-  const lock = await acquireSellerStateLock(directory);
+  const lock = await acquireLock(directory);
   // Cleanup reads the world's current stages and lock, which a restart replaces.
   t.after(async () => { setPurchaseAdmission('held'); try { await world.stages.close(); } finally { world.lock.release(); } });
   world.lock = lock;

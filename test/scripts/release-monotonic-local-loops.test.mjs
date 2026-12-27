@@ -4,6 +4,7 @@ import test from 'node:test';
 import { EventEmitter } from 'node:events';
 import { join } from 'node:path';
 import ts from 'typescript';
+import { createRequestPlaces } from '../../packages/dacs-seller/src/dacs/seller-request-places.mjs';
 
 // Execute the actual private/generated loop without adding a production export.
 function loadFunction(path, name, bindings = {}, prelude = '') {
@@ -69,11 +70,16 @@ for (const jump of [-60_000, 60_000]) {
 
   test(`dacs-seller request rate window ignores a ${jump} ms wall jump`, async () => {
     let elapsed = 0;
+    const createPaymentAskTurns = loadFunction('packages/dacs-seller/src/dacs/payment-ask-turns.mjs', 'createPaymentAskTurns', {
+      SYSTEM_CLOCK: { monotonic: () => elapsed },
+    });
     const create = loadFunction('packages/dacs-seller/src/dacs/seller-http.mjs', 'createSellerHttpHandler', {
       Date: { now: () => 1_000_000 + elapsed + (elapsed > 0 ? jump : 0) }, performance: { now: () => elapsed },
-      assertKitOperationAdmitted() {}, ROUTES: {}, SIGNATURE_ROUTES: {}, createSellerEffectRoutes: () => ({}), loopbackSocket: () => true,
+      assertKitOperationAdmitted() {}, ROUTES: {}, SIGNATURE_ROUTES: {}, PAYMENT_PATH: '/dacs/v1/payments', createSellerEffectRoutes: () => ({}), loopbackSocket: () => true,
       DACS_SELLER_HTTP_LIMITS: { maxResponseBodyBytes: 10_000 }, SELLER_HTTP_MAX_CONCURRENT: 8, wireAuthenticator: () => ({}),
-      SINGLE_VALUE_HEADERS: [], SellerTransportError: class extends Error {}, WireError: class extends Error {},
+      createPaymentAskTurns, ASK_PLACE_KEPT_MS: 300_000, createRequestPlaces,
+      createRefusalDiagnostics: () => () => null, DACS_SELLER_HTTP_PATHS: {}, DELEGATED_COMMANDS_PATH: '/commands',
+      SINGLE_VALUE_HEADERS: [], SellerTransportError: class extends Error {}, WireError: class extends Error {}, DispatchedAnswer: class {},
     });
     const claim = 'seller';
     const agent = { claim, retainsPaymentWork() {}, assertSettlementCredit() {} };

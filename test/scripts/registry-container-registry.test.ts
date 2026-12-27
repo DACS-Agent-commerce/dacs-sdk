@@ -81,6 +81,25 @@ start_registry`, { registry_network: "fixture", registry_container: "fixture", r
     expect(result.status).toBe(42);
     expect(result.stdout).not.toMatch(/unexpected/);
   });
+
+  it("pulls the builder image with the bounded retry before the builder that boots it", () => {
+    const root = scratch(), commandLog = join(root, "commands");
+    const result = runStages(`
+pull_bounded() { printf 'pull %s\\n' "$*" >> "$command_log"; }
+docker() {
+  printf 'docker %s\\n' "$*" >> "$command_log"
+  if [ "$1" = inspect ]; then echo 49152; fi
+}
+start_registry`, { command_log: commandLog, registry_log: join(root, "registry.log"), registry_config: "/fixture/config.yaml",
+      registry_network: "fixture-network", registry_container: "fixture-registry" });
+    expect(result.status, result.stderr).toBe(0);
+    const commands = readFileSync(commandLog, "utf8");
+    const pulled = commands.indexOf("pull --quiet moby/buildkit:buildx-stable-1"), created = commands.indexOf("buildx create");
+    expect(pulled).toBeGreaterThanOrEqual(0);
+    // The builder container boots from the pulled image, so the build stage fetches nothing from the registry itself.
+    expect(created).toBeGreaterThan(pulled);
+    expect(commands).toContain("--driver-opt image=moby/buildkit:buildx-stable-1");
+  });
 });
 
 describe("registry host port", () => {

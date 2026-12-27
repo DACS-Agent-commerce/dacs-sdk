@@ -7,16 +7,19 @@ import https from 'node:https';
 import { spawnSync } from 'node:child_process';
 import { access, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { chmodSync, readFileSync, readdirSync } from 'node:fs';
-import { connect as netConnect, createServer as createNetServer } from 'node:net';
+import { Server, connect as netConnect, createServer as createNetServer } from 'node:net';
 import { once } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { connect as tlsConnect } from 'node:tls';
 import { createSellerHttpHandler } from '../src/dacs/seller-http.mjs';
+import { sellerDiagnostic } from '../src/seller-diagnostics.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { LISTING_AUTHORITY, captureServers, fetchAsHost, proxyListener, rawExchange, requestText, tlsListener } from './helpers/listener-host.mjs';
 import { FIXTURE_ENDPOINT } from './helpers/wire-buyer.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
+import { holdPorts } from '../../../test/helpers/held-ports.mjs';
 
 const HEADER_DEADLINE_MS = 10_000;
 const REQUEST_DEADLINE_MS = 15_000;
@@ -35,11 +38,6 @@ const portOf = (host) => Number(new URL(host.url).port);
 const refused = (code) => ({ name: 'TypeError', code });
 const without = (record, key) => Object.fromEntries(Object.entries(record).filter(([name]) => name !== key));
 
-const freePort = () => new Promise((resolve, reject) => {
-  const probe = createNetServer();
-  probe.once('error', reject);
-  probe.listen({ host: '127.0.0.1', port: 0 }, () => { const { port } = probe.address(); probe.close(() => resolve(port)); });
-});
 const bindable = (port) => new Promise((resolve) => {
   const probe = createNetServer();
   probe.once('error', () => resolve(false));
@@ -174,7 +172,7 @@ test('no environment variable changes the mode and kit sources read only DACS_TE
 test('every listener refusal leaves no lock file and no bound port', async (t) => {
   const f = await contextHostFixture(t);
   const { listener } = tlsListener(await temporaryDirectory(t));
-  const port = await freePort();
+  const { reserved: port } = await holdPorts();
   const refusals = [
     proxyListener({ port, publicOrigin: 'https://other.example.invalid' }),
     proxyListener({ port, mode: 'plain' }),
@@ -191,12 +189,25 @@ test('every listener refusal leaves no lock file and no bound port', async (t) =
   }
 });
 
+test('a host that cannot listen refuses with listener_unavailable and the reason, keeps the system error as its cause and releases the lock', async (t) => {
+  const f = await contextHostFixture(t), listen = t.mock.method(Server.prototype, 'listen');
+  for (const [systemCode, reason] of [['EADDRINUSE', 'address-in-use'], ['EACCES', 'not-permitted'], ['EPERM', 'not-permitted'], ['EADDRNOTAVAIL', 'address-not-available'], ['EMFILE', 'other']]) {
+    const failure = Object.assign(new Error(`listen ${systemCode}: TEST system message`), { code: systemCode });
+    listen.mock.mockImplementationOnce(function listenFails() { process.nextTick(() => this.emit('error', failure)); return this; });
+    const refusal = await f.start().then(() => null, (error) => error);
+    assert.deepEqual([refusal?.code, refusal?.reason, refusal?.cause], ['listener_unavailable', reason, failure], systemCode);
+    assert.deepEqual(sellerDiagnostic(refusal.code, { reason: refusal.reason, message: refusal.message }), { code: 'listener_unavailable', reason }, `${systemCode}: the operator reads the code and the reason only`);
+    assert.equal(await lockExists(f.dataDirectory), false, `${systemCode}: the state lock was released`);
+  }
+});
+
 test('close then start again on the same port in each mode', async (t) => {
   const f = await contextHostFixture(t);
   const { listener: tlsMode } = tlsListener(await temporaryDirectory(t));
   for (const listener of [proxyListener(), tlsMode]) {
-    const first = await f.start({ listener });
-    const port = portOf(first);
+    const { reserved: port } = await holdPorts();
+    const first = await f.start({ listener: { ...listener, port } });
+    assert.equal(portOf(first), port);
     await first.close();
     assert.equal(await lockExists(f.dataDirectory), false);
     const second = await f.start({ listener: { ...listener, port } });
@@ -301,8 +312,7 @@ test('with the operation guard off each listener mode refuses kit_operation_guar
     const codes = [];
     for (const listener of listeners) { try { await startSellerHost({ dataDirectory: ${JSON.stringify(directory)}, listener }); codes.push(null); } catch (error) { codes.push(error.code); } }
     console.log(JSON.stringify({ codes, entries: readdirSync(${JSON.stringify(directory)}), servers: process.getActiveResourcesInfo().filter((name) => name === 'TCPServerWrap') }));`;
-  const options = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: options } });
+  const child = spawnSync(process.execPath, ['--experimental-vm-modules', '--input-type=module', '-e', script], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, `${child.stdout}\n${child.stderr}`);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { codes: ['kit_operation_guard_off', 'kit_operation_guard_off'], entries: [], servers: [] });
 });

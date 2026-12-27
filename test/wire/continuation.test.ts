@@ -149,7 +149,6 @@ describe("the seller checks the job's finalized commitment on every payment and 
       ["no receipt", { commitment: { ...x.commitment(), anchorReceipt: null } }, "continuation_commitment_invalid", 500],
       ["a receipt that is not a record", { commitment: { ...x.commitment(), anchorReceipt: "finalized" } }, "continuation_commitment_invalid", 500],
       ["no transaction reference", { commitment: { ...x.commitment(), anchorTxRef: "tx" } }, "continuation_commitment_invalid", 500],
-      ["a receipt time past the skew", { commitment: x.commitment({ committedAt: NOW + 30_001 }) }, "continuation_commitment_invalid", 500],
       // CA-7: a correctly anchored seller record, for an Agreement the parties did not both sign.
       ["no Agreement", { agreement: undefined }, "continuation_agreement_invalid", 500],
       ["an Agreement the buyer never signed", { agreement: neverSignedByBuyer.agreement, commitment: sellerRecordFor(neverSignedByBuyer), retained: { ...x.retained, agreementHash: neverSignedByBuyer.agreementHash } }, "continuation_agreement_invalid", 500],
@@ -192,6 +191,14 @@ describe("the seller checks the job's finalized commitment on every payment and 
       expect((await checkAndReserve(await open(), { ...await x.check(path), ...extra, requestJournal: await journals.open(), ...given } as wire.RequestCheck)).readbackOnly).toBe(false);
     }
     expect(journals.reservations()).toHaveLength(2);
+  });
+
+  it.each(CONTINUING)("%s continues a purchase whose commitment block is ahead of the seller's clock, direct and delegated", async (path) => {
+    const x = await world();
+    for (const [mode, open, extra] of modes(x, path)) {
+      expect((await checkAndReserve(await open(), { ...x.check(path), ...extra, requestJournal: testJournal(),
+        commitment: received(x.commitment({ committedAt: NOW + 300_000 })) } as wire.RequestCheck)).effect, mode).toMatchObject({ state: "new" });
+    }
   });
 
   it("asks the receipt reader every time, with an owned frozen copy of the anchored commitment", async () => {

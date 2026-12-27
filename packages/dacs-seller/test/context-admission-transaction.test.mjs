@@ -18,6 +18,7 @@ import { SELLER_PROFILE, SESSION_CHALLENGE_LIFETIME_MS } from '../src/dacs/sessi
 import { createSellerContextAdmission, parsePolicyLedger, releaseSellerContextHolds } from '../src/devnet-demo/operator-approval.mjs';
 import { createContextAttempt } from '../src/dacs/seller-context-attempt.mjs';
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const T0 = Date.UTC(2026, 9, 27, 12), HOUR = 3600000, POLICY_MS = 10000;
 const hash = text => createHash('sha256').update(String(text)).digest('hex');
@@ -50,6 +51,9 @@ try {
   ({ createSellerTransportStore, sellerStoreInternals } = await import('../src/dacs/seller-transport-auth.mjs'));
   if (typeof sellerStoreInternals !== 'function') throw new Error('sellerStoreInternals is not exported');
 } catch (error) { importFailure = error; }
+
+const PURCHASE_STEPS = new Set([DACS_SELLER_HTTP_PATHS.proposals, DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature, DACS_SELLER_HTTP_PATHS.payments]);
+const noPurchaseSteps = ({ path }) => PURCHASE_STEPS.has(path) ? { state: 'none' } : null;
 
 // A store, a policy double and a wire double on one clock. `reopen()` is a restart: the old handle closes
 // and the durable rows are all that remains. `cut(at, when)` fails the next commit for which `when()` holds,
@@ -86,8 +90,11 @@ function world(t, config = {}) {
   function reopen() {
     if (!control.killed) store?.close();
     control.killed = false;
+    // No order here gets past its proposal, so the records its seller would keep show no commitment and no payment.
+    // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
-      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: options.wireOperationView, contextStartLimits: options.contextStartLimits });
+      retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true,
+      maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
     admission = createContextAdmissionTransaction({ store, policy: options.policy ?? defaultPolicy, capacity,
@@ -1087,10 +1094,9 @@ test('P09b-T24 a definite failed bootstrap closes the job; a fresh Start on anot
   assert.equal(w.row(fresh.input.jobId).state, 'running'); assert.equal(w.row(old.input.jobId).state, 'aborted'); assert.equal(w.calls.wire, 1);
 });
 
-test('P09b-T30 with the shipped guard off, `begin` and `compensate` refuse before any write', async () => {
+test('P09b-T30 with the guard re-held, `begin` and `compensate` refuse before any write', async () => {
   const probe = fileURLToPath(new URL('./helpers/admission-guard-off-probe.mjs', import.meta.url));
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter(option => option !== '' && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept } });
+  const child = spawnSync(process.execPath, [probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout), { begin: 'kit_operation_guard_off', compensate: 'kit_operation_guard_off', written: 0, portCalls: 0 });
 });
@@ -1676,6 +1682,21 @@ for (const [name, terminal, elapsed] of [
   }
 });
 
+test('an ended order keeps its place while the store has no journal reader, also after a restart', async t => {
+  let session = null;
+  const w = world(t, { maxJobs: 1, maxContextRecords: 1, contextSessionState: () => session, wireOperationView: undefined });
+  const p = w.prepare(), next = w.prepare(0x22), capability = await running(w, p);
+  await capability.complete(outcome);
+  session = 'finalised'; w.control.clock += HOUR + 1;
+  const kept = () => {
+    assert.equal(w.internals.admissionCounts().contextRecords, 1);
+    assert.equal(w.db.prepare('SELECT job FROM kit_slot_retirements WHERE job = ?').get(p.input.jobId), undefined);
+  };
+  await w.admission.sweep({ startup: false }); kept();
+  await reject(w.admission.begin(next.input), 'peer_job_capacity', 503);
+  w.reopen(); await w.admission.sweep({ startup: true }); kept();
+});
+
 test('a stored context challenge keeps its exact answer after retirement and restart', async t => {
   let session = null;
   const w = world(t, { contextSessionState: () => session }), p = w.prepare();
@@ -2083,7 +2104,7 @@ test('failed and settled starts release both slots before a third start after re
   assert.equal(w.internals.admissionCounts().contextRecords, 1);
 });
 
-test('the readiness cleanup read leaves out a running step under its held job lease and keeps every other unfinished cleanup', async t => {
+test('the readiness cleanup read leaves out a running step under its held job lease and a compensating row without a pending policy call, and keeps every other unfinished cleanup', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const w = world(t), p = w.prepare(); await running(w, p);
   const lease = await w.admission.jobEffectMutex(p.input.jobId).acquire();
@@ -2096,9 +2117,12 @@ test('the readiness cleanup read leaves out a running step under its held job le
 
   const c = world(t), q = c.prepare(); await c.admission.begin(q.input); c.compensating(q.input.jobId);
   const held = await c.admission.jobEffectMutex(q.input.jobId).acquire();
-  assert.equal(c.admission.readinessCleanupPending(), true, 'a compensating row holds readiness, its lease held or not');
+  assert.equal(c.admission.readinessCleanupPending(), false, 'a compensating row does not hold readiness, its lease held or not');
   held.release();
-  assert.equal(c.admission.readinessCleanupPending(), true);
+  assert.equal(c.admission.readinessCleanupPending(), false);
+  assert.equal(c.admission.cleanupPending(), true, 'the base read still counts it');
+  c.db.prepare(`UPDATE kit_context_admissions SET record = json_set(record, '$.cleanup.holdCall', 'pending') WHERE jobId = ?`).run(q.input.jobId);
+  assert.equal(c.admission.readinessCleanupPending(), true, 'a compensating row whose policy call is pending holds readiness');
 
   const r = world(t), s = r.prepare(); await r.admission.begin(s.input); r.control.unavailable = new Error('TEST policy ledger unavailable');
   await r.admission.compensate(s.input.jobId, 'd');

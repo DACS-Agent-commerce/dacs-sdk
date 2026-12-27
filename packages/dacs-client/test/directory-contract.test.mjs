@@ -6,16 +6,21 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { contentHash, encodeAddressSegment, signedBytes } from '@kynesyslabs/dacs';
-import { createDirectoryClient } from '../src/dacs/directory.mjs';
-import { createListingVerifier } from '../src/dacs/verification.mjs';
-import { createBuyerChainReadback } from '../src/dacs/buyer-chain-readback.mjs';
-import { DemosSr2Error } from '../src/dacs/demos-sr2-adapter.mjs';
-import { createDevnetAgreementTransport } from '../src/wallet/devnet-native-transport.mjs';
-import { addressForClaim } from '../src/signatures.mjs';
-import { createEphemeralWallet } from './fixtures/wallet.mjs';
-import { fixtureListing, fixtureLocator } from './fixtures/listings.mjs';
-import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { readOnlyBoundary } from './helpers/read-only-boundary.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createDirectoryClient } = await import('../src/dacs/directory.mjs');
+const { createListingVerifier } = await import('../src/dacs/verification.mjs');
+const { createBuyerChainReadback } = await import('../src/dacs/buyer-chain-readback.mjs');
+const { DemosSr2Error } = await import('../src/dacs/demos-sr2-adapter.mjs');
+const { createDevnetAgreementTransport } = await import('../src/wallet/devnet-native-transport.mjs');
+const { addressForClaim } = await import('../src/signatures.mjs');
+const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
+const { fixtureListing, fixtureLocator } = await import('./fixtures/listings.mjs');
+const { bindFixture } = await import('./fixtures/tp1-authority-reader.mjs');
+const { readOnlyBoundary } = await import('./helpers/read-only-boundary.mjs');
 
 const contract = JSON.parse(readFileSync(new URL('./fixtures/directory-contract-c02.json', import.meta.url)));
 const CHECKED_AT = Date.UTC(2026, 2, 1);
@@ -105,8 +110,8 @@ const checkNamed = (result, name) => result.checks.find((check) => check.name ==
 
 // The Directory and chain checks all pass and the Standard reader gets past
 // its signature, validity and revocation steps. It then stops at step 8, the
-// rail step, because the client has no authenticated rail resolution yet, and
-// the purchase-support check holds for the same reason.
+// rail step, because purchase actions are held here, and the purchase-support
+// check holds for the same reason.
 function assertReachesRailAdmission(w, result) {
   assert.deepEqual(failedChecks(result), ['standard-reader-verified', RAIL_CHECK]);
   assert.match(checkNamed(result, 'standard-reader-verified').detail, /step 8: malformed-rail-authority/);
@@ -467,4 +472,26 @@ test('the public createListingVerifier still rejects profile_not_admitted before
   const verifier = client.createListingVerifier({ directory, chain: { readStorageProgram: async () => { throw new Error('unexpected chain read'); } }, admission: { binding, currentLocal } });
   await assert.rejects(verifier.verify({ listingId: listing.listingId, version: listing.listingVersion, seller }), { code: 'profile_not_admitted' });
   assert.equal(directoryRequests, 0);
+});
+
+test('two equal fresh active rows reach rail admission together within a page or across pages', async () => {
+  const row = activeRow(), copy = Object.fromEntries(Object.entries(row).reverse());
+  for (const w of [world({ rows: [row, copy] }), world({ pages: { '': { listings: [row], cursor: '1' }, 1: { listings: [copy] } } })]) {
+    assertReachesRailAdmission(w, await w.verify());
+  }
+});
+
+test('a different raw row or a third match still makes the directory result ambiguous', async () => {
+  const row = activeRow();
+  for (const rows of [[row, activeRow({ catalogObservedAt: row.catalogObservedAt - 1 })],
+    [row, activeRow({ extra: true })], [row, row, row], [revokedRow(), revokedRow()]]) {
+    assertRowRefused(await world({ rows }).verify(), 'directory_row_ambiguous');
+  }
+});
+
+test('two equal stale rows cannot establish a fresh catalog observation', async () => {
+  const row = activeRow({ catalogObservedAt: CHECKED_AT - DAY_MS - 1 });
+  const result = await world({ rows: [row, row] }).verify();
+  assert.equal(checkNamed(result, 'catalog-observation-fresh')?.ok, false);
+  assert.equal(result.transactable, false);
 });

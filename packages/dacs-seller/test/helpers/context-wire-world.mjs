@@ -34,8 +34,9 @@ export function presentationFor(presenter, nonce, at) {
 }
 
 // `admissionStopped` is the stop check of the world's admission transaction (never stopped by default); the route's own is `state.stop`.
-export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, admissionStopped = () => false } = {}) {
-  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles });
+export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
+  // `expectedSizeBytes: null` makes a Listing without a size.
+  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles, expectedSizeBytes: expectedSizeBytes ?? undefined });
   const { state, calls, agent, buyer, seller, other } = w;
   const now = () => state.time;
   state.mono = 0;
@@ -46,7 +47,7 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
   };
   // What a test can bend: the presentation admission, the policy hold, the provider's steps, answer and Vet readback, the reservation (`recover` answers a recovery
   // effect the journal never issued), the wire completion (`nullEndFails`, `cutAfterPublish`, and `afterPublish`, run right after an outcome is published), the acceptance (`failAcceptance`) and the kind of effect evidence compensation reads (`evidenceKind`).
-  const behaviour = { admit: null, policyReserve: null, provider: null, answer: null, source: null, readback: null, afterFirstWrite: null, beforeReserve: null, afterReserve: null, beforeWork: null, beforeAnswer: null, records: null, nonPass: null, unknownIntent: false, recover: false, nullEndFails: false, cutAfterPublish: false, afterPublish: null, failAcceptance: false, evidenceKind: 'no-intent' };
+  const behaviour = { admit: null, policyReserve: null, provider: null, answer: null, source: null, readback: null, afterFirstWrite: null, beforeReserve: null, afterReserve: null, beforeWork: null, beforeAnswer: null, records: null, nonPass: null, unknownIntent: false, refusedIntent: false, recover: false, nullEndFails: false, cutAfterPublish: false, afterPublish: null, failAcceptance: false, evidenceKind: 'no-intent' };
   const fakeEffects = new Set(), completions = [];
   // A presentation's profile admission: the agent's own, here a counting stand-in that grants unless a test says otherwise.
   agent.admitSessionPresentation = async ({ jobId, bundle, nonce }) => {
@@ -135,8 +136,9 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
     if (behaviour.records) return missingRoles().length === 0 ? finalAnswer(input) : null;
     return behaviour.answer ? behaviour.answer(input) : presentAnswer(input);
   };
-  const resumableBuyer = async () => {
+  const resumableBuyer = async (_input, { keptStart = false }) => {
     counts.resumables++;
+    if (keptStart && behaviour.refusedIntent) return { writes: 0, kept: 'refused' };
     return behaviour.records && !behaviour.unknownIntent && missingRoles().length > 0 ? { writes: missingRoles().length } : null;
   };
   const capability = createDemDeliveryContext({ authority: 'TEST-context-wire', resolveSeller: async () => null, resolveBuyer, recoverBuyer, resumableBuyer,
@@ -210,10 +212,10 @@ export async function contextWireWorld(t, { requireDelegation = false, storeOpti
    * A fresh host on this world's store and journal files, as after a restart: this host's store and journal are closed, its in-memory work is
    * gone, and the new world starts at this one's wall clock with a new store generation.
    */
-  const restartHost = async ({ admissionStopped: nextStopped } = {}) => {
+  const restartHost = async ({ admissionStopped: nextStopped, expectedSizeBytes: nextSize = expectedSizeBytes } = {}) => {
     w.store.close();
     journal.close?.();
-    const next = await contextWireWorld(t, { requireDelegation, storeOptions, resume: { directory: w.directory, generation: state.generation }, admissionStopped: nextStopped });
+    const next = await contextWireWorld(t, { requireDelegation, storeOptions, resume: { directory: w.directory, generation: state.generation }, expectedSizeBytes: nextSize, admissionStopped: nextStopped });
     next.state.time = state.time;
     return next;
   };

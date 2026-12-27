@@ -17,6 +17,8 @@ import { FIXTURE_ENDPOINT } from '../../packages/dacs-seller/test/helpers/wire-b
 import { fixtureListing } from '../../packages/dacs-seller/test/fixtures/listings.mjs';
 import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet-demo/buyer-access.mjs';
 import { verifyAgreementCreateAuthorization } from '../../packages/dacs-seller/src/dacs/commit-on-signature.mjs';
+import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, transactionSignatureMessage } from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
+import { verifyTransactionSignature } from '../../packages/dacs-seller/src/dacs/transaction-signature.mjs';
 import { createDevnetDemoDeliveryCapability } from '../../packages/dacs-seller/src/devnet-demo/native-delivery.mjs';
 import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '../../packages/dacs-seller/src/devnet-demo/deliverable.mjs';
 import { kitEndpointProof } from '../../packages/dacs-client/test/helpers/kit-endpoint-proof.mjs';
@@ -42,25 +44,56 @@ const REPORT_TEXT = 'A report bought through the completed buyer world.';
 const SAMPLE_JOB = '0'.repeat(26), SAMPLE_SETTLEMENT = `demos:${'0'.repeat(64)}`;
 const reply = (value, status = 200) => new Response(JSON.stringify(value), { status, headers: { 'content-type': 'application/json' } });
 const addressOf = (value) => String(value).replace(/^did:demos:agent:/, '0x').toLowerCase();
+const STATE_MEMBERS = 'applied,hashes,nonces';
+
+// Each signer's last applied nonce, as `[address, nonce]` entries sorted by the canonical (lower-case) address.
+function laneEntries(applied) {
+  const lanes = new Map();
+  for (const tx of applied) lanes.set(addressOf(tx.content.from), Math.max(lanes.get(addressOf(tx.content.from)) ?? 0, tx.content.nonce));
+  return [...lanes].sort(([a], [b]) => (a < b ? -1 : 1));
+}
+
+// The applied transactions of a state `exportState()` wrote, after checking its ordered hashes and nonce lanes are those transactions'.
+function appliedOf(state) {
+  const applied = state?.applied;
+  const valid = state !== null && typeof state === 'object' && Object.keys(state).sort().join() === STATE_MEMBERS && Array.isArray(applied)
+    && applied.every((tx) => typeof tx?.hash === 'string' && Number.isSafeInteger(tx.content?.nonce) && typeof tx.content.from === 'string')
+    && canonicalize(state.hashes) === canonicalize(applied.map((tx) => tx.hash)) && canonicalize(state.nonces) === canonicalize(laneEntries(applied));
+  if (!valid) throw new TypeError('initialState is not a state exportState wrote');
+  return applied;
+}
 
 /** The seller's Agreement reader over the buyer CREATEs applied on `node`: present only for the writer's own verified CREATE. */
 export function agreementAnchorOver(node) {
   const rejected = { disposition: 'rejected' };
+  const readNetworkInfo = async () => {
+    const response = await node.fetch(node.endpoint, { method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }) });
+    const parsed = await response.json();
+    if (parsed?.result !== 200) throw new Error('getNetworkInfo unavailable');
+    return parsed.response;
+  };
   const readAgreement = async ({ logicalAddress, writer, agreementHash, signedProjection }) => {
     const tx = [...node.applied.values()].find((entry) => entry.content?.data?.[1]?.metadata?.logicalAddress === logicalAddress);
     if (!tx) return { disposition: 'absent' };
     const op = tx.content.data[1];
-    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer); } catch { return rejected; }
+    let domain;
+    try { domain = signatureDomainFromNetworkInfo(await readNetworkInfo()); } catch { return { disposition: 'indeterminate' }; }
+    const blockNumber = typeof node.blockOf === 'function' ? node.blockOf(tx) : APPLIED_BLOCK;
+    // An included CREATE is judged in the one form its block asks for, as the seller's own readback judges it.
+    const form = transactionSignatureMessage(domain, tx.hash, blockNumber) === tx.hash ? BARE_HASH_DOMAIN : domain;
+    try { verifyAgreementCreateAuthorization(tx, op.data, logicalAddress, writer, { domain: form }); } catch { return rejected; }
     if (contentHash(op.data) !== agreementHash || (signedProjection != null && signedProjection.hash !== tx.hash)) return rejected;
     return { disposition: 'present', artifact: structuredClone(op.data), ref: fixtureRef(logicalAddress, contentHash(op.data)),
-      native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-node-readback', nativeAddress: op.storageAddress, txRef: { kind: 'demos', txHash: tx.hash, blockNumber: APPLIED_BLOCK } } };
+      native: { source: AGREEMENT_SOURCE, evidenceMode: 'TEST-node-readback', nativeAddress: op.storageAddress, txRef: { kind: 'demos', txHash: tx.hash, blockNumber } } };
   };
-  return { source: AGREEMENT_SOURCE, readAgreement };
+  return { source: AGREEMENT_SOURCE, readAgreement, readNetworkInfo };
 }
 
-// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes.
-async function oneSellerListing(signer, produce) {
-  const draft = fixtureListing(signer, { now: NOW });
+// The seller's Listing for `signer`, at the kit's public endpoint, declaring the exact size of the report `produce` makes. Its window
+// ends at `notAfter` when given, and otherwise the fixture Listing's own end.
+async function oneSellerListing(signer, produce, notAfter) {
+  const draft = fixtureListing(signer, { now: NOW, notAfter });
   delete draft.signature;
   draft.seller.publicEndpoint = FIXTURE_ENDPOINT;
   const pin = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
@@ -84,55 +117,85 @@ function publicationsOf(authority) {
  * `fetch`, `applied`, `mode`, `calls`, `broadcasts`, `reads` and `reply` (the one test hook); `endpoint`; `sellerAuthority`;
  * `buyerJobs` (job id to buyer address, which the seller's job access reads); `buyerEnrollment` (the host's enrollment source);
  * the read-only slots `sellerPort`, `sellerProducer`, `sellerEndpointProof` and `sellerRoute` of the latest start;
- * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
- * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `close()`, which revokes
- * everything the node gave out.
- * Throws a TypeError for any other `sellerAuthority`.
+ * `startSellerHost(t, changes?)`; `serve({ key, cert })`; `snapshot()`; `nextNonce(address)`, the nonce that signer's next write
+ * must carry; `holdInclusion(hash)` and `releaseInclusion(hash)`, which
+ * make the status and by-hash reads of `hash` answer as for a transaction never applied and lift that; `exportState()`, the ledger
+ * as `{ nonces, applied, hashes }` (each signer's last nonce by canonical address, the applied signed transactions and their hashes
+ * in order); `close()`, which revokes everything the node gave out. `initialState`, a state `exportState()` returned, is applied
+ * first.
+ * Throws a TypeError for any other `sellerAuthority`, or an `initialState` whose hashes or nonces are not its transactions'.
  */
-export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY } = {}) {
+export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority = DEFAULT_SELLER_AUTHORITY, initialState, signatureDomain, chainId = 1, enforceSignatureDomain = false } = {}) {
   if (!(typeof sellerAuthority === 'string' && TEST_RUN_LABEL.test(sellerAuthority)) && sellerAuthority !== APPROVED_TP1_SELLER_LABEL) {
     throw new TypeError('sellerAuthority must be a TEST-RUN- label or the approved TP-1 label');
   }
+  const loaded = initialState === undefined ? [] : appliedOf(initialState);
   const node = replayNode();
+  const appliedBlocks = new Map();
+  let currentFork = signatureDomain === undefined ? null : structuredClone(signatureDomain);
+  let currentChainId = chainId;
+  let currentBlock = APPLIED_BLOCK;
+  for (const tx of loaded) { node.applied.set(tx.hash, structuredClone(tx)); appliedBlocks.set(tx.hash, APPLIED_BLOCK); }
+  node.blockOf = (tx) => appliedBlocks.get(tx?.hash) ?? APPLIED_BLOCK;
   const buyerJobs = new Map(), buyerEnrollment = enrollment([]), ports = [], heldInclusions = new Set();
   let testReply = null, closed = false, closing = null, port = null, producer = null, endpointProof = null, route = null;
   const nonceOf = (address) => Math.max(0, ...[...node.applied.values()].filter((tx) => addressOf(tx.content.from) === addressOf(address)).map((tx) => tx.content.nonce));
+  const currentDomain = () => signatureDomainFromNetworkInfo({ forks: { osDenomination: { activated: true }, signatureDomain: currentFork ?? { activated: false } }, chainId: currentChainId });
+  const signatureValidForCurrentDomain = (tx) => {
+    const signerAddress = tx?.content?.from_ed25519_address ?? tx?.content?.from;
+    return typeof tx?.hash === 'string' && typeof signerAddress === 'string' && tx?.signature?.type === 'ed25519'
+      && verifyTransactionSignature({ address: signerAddress, hash: tx.hash, signature: tx.signature.data, domain: currentDomain() });
+  };
 
-  // A broadcast that does not carry its signer's next nonce is refused; only an accepted one advances that signer's lane.
+  // The nonce `address`'s next transaction must carry. A write that does not carry it is refused; only an accepted one advances the lane.
+  const nextNonce = (address) => nonceOf(address) + 1;
   const laneRefusal = (row) => {
     const call = row.body?.params[0];
+    if (enforceSignatureDomain && call?.extra === 'confirmTx' && !signatureValidForCurrentDomain(call.data)) {
+      return reply(ok({ data: { valid: false, message: 'TEST-signature-domain-mismatch', gas_operation: null, transaction: call.data } }));
+    }
     if (call?.extra !== 'broadcastTx') return undefined;
     const tx = call.data.response.data.transaction;
-    return tx.content.nonce === nonceOf(tx.content.from) + 1 ? undefined : reply({ result: 400, response: 'TEST-nonce-not-next' });
+    if (enforceSignatureDomain && !signatureValidForCurrentDomain(tx)) return reply({ result: 400, response: 'TEST-signature-domain-mismatch' });
+    if (tx.content.nonce !== nextNonce(tx.content.from)) return reply({ result: 400, response: 'TEST-nonce-not-next' });
+    appliedBlocks.set(tx.hash, currentBlock);
+    return undefined;
   };
   Object.defineProperty(node, 'reply', { enumerable: true, get: () => async (row) => (await testReply?.(row)) ?? laneRefusal(row), set: (value) => { testReply = value; } });
 
-  // The recorded testnet block, holding every applied transaction and stamped with the node's own clock.
+  // The recorded testnet block, holding every applied transaction. A block's timestamp is fixed the first time it is read: a
+  // block already created does not move when the world's clock advances, so a receipt taken at its creation still matches.
+  const blockStamps = new Map();
   const blockAt = (number) => {
     const answer = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
+    const timestamp = blockStamps.get(number) ?? Math.floor(clock.now() / 1000);
+    blockStamps.set(number, timestamp);
     Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor(clock.now() / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    const ordered = [...node.applied.values()].filter((tx) => node.blockOf(tx) === number).map((tx) => tx.hash);
+    Object.assign(answer.response.content, { timestamp, previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: ordered });
     return answer;
   };
-  // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce, a balance and the
-  // storage-program read with its provenance.
+  // The answers the replay node does not give: blocks on the node's clock, each signer's own nonce and a balance.
   const own = (row) => {
-    if (row.body === null) {
-      const address = new URL(row.url).pathname.split('/storage-program/')[1];
-      const tx = [...node.applied.values()].find((entry) => entry.content.to === address && entry.content.data?.[0] === 'storageProgram');
-      if (!tx) return undefined;
-      const op = tx.content.data[1];
-      return reply({ success: true, data: op.data, owner: tx.content.from, programName: op.programName, storageAddress: address, metadata: op.metadata,
-        createdByTx: tx.hash, interactionTxs: [tx.hash] });
-    }
+    if (row.body === null) return undefined;
     const { message, data } = row.body.params[0];
     // A held hash reads as the scripted node reads a transaction it never applied, while it stays applied.
     if (message === 'getTransactionStatus' && heldInclusions.has(data?.hash)) return reply(ok({ state: 'unknown' }));
     if (message === 'getTxByHash' && heldInclusions.has(data?.hash)) return reply({ result: 400, response: 'error' });
+    if (message === 'getNetworkInfo' && currentFork !== null) {
+      return reply(ok({ forks: { osDenomination: { activated: true }, signatureDomain: structuredClone(currentFork) }, chainId: currentChainId }));
+    }
+    if (message === 'getLastBlockNumber' && currentBlock > APPLIED_BLOCK) return reply(ok(currentBlock));
     if (message === 'getBlockByNumber' && data.blockNumber > 0) return reply(blockAt(data.blockNumber));
     if (message === 'getAddressNonce') return reply(ok(nonceOf(data.address)));
     if (message === 'getAddressInfo') return reply(ok({ balance: BALANCE_OS }));
     return undefined;
+  };
+  const setSignatureDomain = (fork, nextChainId = currentChainId, { nextBlock } = {}) => {
+    currentFork = structuredClone(fork);
+    currentChainId = nextChainId;
+    if (nextBlock !== undefined) currentBlock = nextBlock;
+    else if (fork?.activated === true && Number.isSafeInteger(fork.activationHeight) && fork.activationHeight > currentBlock) currentBlock = fork.activationHeight;
   };
   const replayed = node.intercept;
   Object.defineProperty(node, 'intercept', { value: async (row) => (await replayed(row)) ?? own(row), writable: false });
@@ -157,18 +220,18 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
 
   /**
    * Starts the seller host on a fresh production port over this node. `changes` replaces host options; its node-only keys are
-   * `journalMode` (the port's, 'create' by default) and `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
-   * capability). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
+   * `journalMode` (the port's, 'create' by default), `endpointSigner` (`{ claim, signBytes }`, or null for no endpoint-proof
+   * capability) and `listingNotAfter` (the Listing window's end in ms; seven days after NOW by default). Resolves `{ host, dataDirectory, seller: { claim, listing, listingPin } }`; the test's end closes the host.
    */
   async function startSellerHost(t, changes = {}) {
     if (closed) throw new TypeError('the shared node is closed');
-    const { journalMode = 'create', endpointSigner, ...hostChanges } = changes;
+    const { journalMode = 'create', endpointSigner, listingNotAfter, ...hostChanges } = changes;
     setPurchaseAdmission('testnet-tp1');
     t.after(() => setPurchaseAdmission('held'));
     const seller = await mnemonicSigner();
     Object.assign(seller, { integritySigner: integrityRoleOf(seller), readOnlyAnswerSigner: readOnlyRoleOf(seller) });
     const deliverableProducer = createDevnetPurchasedReportProducer({ producer: seller.claim, produce: () => REPORT_TEXT });
-    const listing = await oneSellerListing(seller, deliverableProducer);
+    const listing = await oneSellerListing(seller, deliverableProducer, listingNotAfter);
     const buyerAccess = hostChanges.buyerAccess ?? createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: (jobId) => buyerJobs.get(jobId) ?? null });
     const sellerPort = createSellerWalletSession({ endpoint: ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: node.fetch, signer: seller, loadKeyRecord: async () => keyRecordBytes(),
       approve: sellerApproval(), approvalMode: 'policy', journalMode, publications: publicationsOf(sellerAuthority), clock,
@@ -183,7 +246,7 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
     const { host, dataDirectory } = await composedKitHost(t, { walletSession: sellerPort, artifactAnchor: sellerPort.artifactAnchor, nativePaymentEvidence: undefined,
       reconcilePaymentEvidence: undefined, readCommitmentReceipt: sellerPort.readCommitmentReceipt, publishSignedCreates: true, deliverySchemaVerifier, listing, signer: seller,
       nativeDemDelivery, deliverableProducer, buyerAccess, demDeliveryContext: producer.capability, sessionAdmission: producer.sessionAdmission, agreementAnchor: agreementAnchorOver(node),
-      participantImplementations: buyerEnrollment, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, ...hostChanges });
+      participantImplementations: buyerEnrollment, receiptFeeCeilings: WORLD_RECEIPT_FEE_CEILINGS, ...hostChanges, delegatedSessions: hostChanges.delegatedSessions ?? true });
     producer.useListing(listing);
     endpointProof = endpointSigner === null ? null : proofCapability(t, endpointSigner ?? seller);
     const started = host.url.startsWith('http://127.0.0.1:') ? Object.freeze({ url: host.url, publicOrigin: host.publicOrigin }) : null;
@@ -214,15 +277,21 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   }
 
   /**
-   * The ledger now: `{ hashes, creates }`, the hashes of the applied transactions in order and, for each applied storage CREATE,
-   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata.
+   * The ledger now: `{ hashes, creates, payments }`, the hashes of the applied transactions in order; for each applied storage CREATE,
+   * `{ hash, from, nonce, artifactKind, logicalAddress }` read from the CREATE's own metadata; and the hashes of the applied native
+   * transfers.
    */
   function snapshot() {
     const applied = [...node.applied.values()];
     const creates = applied.filter((tx) => tx.content.data?.[0] === 'storageProgram' && tx.content.data[1]?.operation === 'CREATE_STORAGE_PROGRAM')
       .map((tx) => ({ hash: tx.hash, from: tx.content.from, nonce: tx.content.nonce, artifactKind: tx.content.data[1].metadata?.artifactKind ?? null,
         logicalAddress: tx.content.data[1].metadata?.logicalAddress ?? null }));
-    return { hashes: applied.map((tx) => tx.hash), creates };
+    return { hashes: applied.map((tx) => tx.hash), creates, payments: applied.filter((tx) => tx.content.type === 'native').map((tx) => tx.hash) };
+  }
+
+  function exportState() {
+    const applied = [...node.applied.values()];
+    return { nonces: laneEntries(applied), applied: structuredClone(applied), hashes: applied.map((tx) => tx.hash) };
   }
 
   const close = () => closing ??= (async () => {
@@ -241,5 +310,6 @@ export function sharedPurchaseNode({ clock = { now: () => NOW }, sellerAuthority
   // A held hash reads as not yet included, whether it is applied before or after the hold; a release lifts it.
   const holdInclusion = (hash) => { heldInclusions.add(hash); };
   const releaseInclusion = (hash) => { heldInclusions.delete(hash); };
-  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, holdInclusion, releaseInclusion, close });
+  return Object.assign(node, { endpoint: ENDPOINT, sellerAuthority, buyerJobs, buyerEnrollment, startSellerHost, serve, snapshot, exportState, nextNonce, holdInclusion, releaseInclusion,
+    setSignatureDomain, close });
 }

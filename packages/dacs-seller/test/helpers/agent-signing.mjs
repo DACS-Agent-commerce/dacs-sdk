@@ -6,6 +6,7 @@ import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile } from '@kynesyslabs/dacs/wire';
+import { assertAnswerPurpose } from '../../src/dacs/answer-body-check.mjs';
 import { WRITE_FEE_CEILING_OS, createEffectBoundary } from '../../src/dacs/effect-boundary.mjs';
 import { createEffectHistory } from '../../src/dacs/effect-history.mjs';
 import { createOperationSuspensions } from '../../src/dacs/operation-suspension.mjs';
@@ -26,19 +27,53 @@ export const MONOTONIC_CLOCK = Object.freeze({
 /** The binding every test boundary is built over: the approved TP-1 record, the test connection and an admitting reader. */
 export const TEST_BINDING = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: { ...TEST_CONNECTION }, readAuthority: authorityReader() });
 
-const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal']);
+const READ_ONLY_PURPOSES = Object.freeze(['discovery', 'read-answer', 'refusal', 'payment-progress', 'delegated-refusal']);
+// The purposes of a refusal, whose bodies the role checks with the key's own check.
+const REFUSAL_PURPOSES = Object.freeze(['refusal', 'delegated-refusal']);
+const refusedBody = (reason, cause) => new Error(`TEST read-only role: ${reason}`, { cause });
+// Runs the seller key's own body check (answer-body-check.mjs) on the answer the signed `bytes` carry; a `refusal` takes no evidence.
+function assertRefusalBody({ purpose, body, evidence }, bytes) {
+  if (purpose === 'refusal' && evidence !== undefined) throw refusedBody('evidence');
+  const text = Buffer.from(bytes).toString('utf8');
+  assertAnswerPurpose({ purpose, body, evidence }, JSON.parse(text.slice(text.indexOf('{'))), refusedBody);
+}
 
 /**
  * A read-only answer role over `signer`, in the shape of the key's `readOnlyAnswerSigner`: `({ purpose })` resolves a signer that
- * signs once. It refuses a purpose other than discovery, read-answer or refusal with a TypeError; it checks no binding.
+ * signs once. It refuses a purpose other than discovery, read-answer, payment-progress, refusal or delegated-refusal with a TypeError; it checks no binding.
+ * A `refusal` and a `delegated-refusal` are signed only for a body the seller key signs under that purpose: the closed `{ error, message? }`
+ * body, and the one text of a final refusal for the signed request, the capability digest and the context scope hash `evidence` names. So a
+ * delegated command's undecided answer is not signed.
+ * As the key's role, it asks a given `live` right before it signs: a throw, kept as the refusal's cause, or any answer but true refuses.
  */
-export function readOnlyRoleOf(signer) {
-  return async ({ purpose }) => {
+export const readOnlyRoleOf = (signer) => answerRoleOf(signer, assertRefusalBody);
+
+/**
+ * The host capabilities `built` for a seller that brings a key object of its own. A host takes any object with the key's roles; this one
+ * signs a refusal with any body, also the undecided answer of a withheld payment, which the key of this package does not sign. Everything
+ * else it leaves to the signer of `built`. Only the cases about the buyer's explicit resume after a signed suspension use it, as
+ * seller-key-delegated-refusal.test.mjs checks.
+ */
+export function withOwnKeyObject(built) {
+  const { signer } = built, signsAnyBody = answerRoleOf(signer, () => {});
+  return { ...built, signer: { ...signer, readOnlyAnswerSigner: (request) => (REFUSAL_PURPOSES.includes(request.purpose) ? signsAnyBody(request) : signer.readOnlyAnswerSigner(request)) } };
+}
+
+// The read-only answer role over `signer` whose refusals pass `assertBody` before they are signed.
+function answerRoleOf(signer, assertBody) {
+  const assertLive = (live) => {
+    let answer;
+    try { answer = live(); } catch (cause) { throw new Error('TEST no longer live', { cause }); }
+    if (answer !== true) throw new Error('TEST no longer live');
+  };
+  return async ({ purpose, live, body, evidence }) => {
     if (!READ_ONLY_PURPOSES.includes(purpose)) throw new TypeError(`TEST read-only role: purpose ${purpose}`);
     let used = false;
     return Object.freeze({ claim: signer.claim, async sign(bytes) {
       if (used) throw new TypeError('TEST read-only role: single use');
       used = true;
+      if (REFUSAL_PURPOSES.includes(purpose)) assertBody({ purpose, body, evidence }, bytes);
+      if (live !== undefined || purpose === 'payment-progress') assertLive(live);
       return signer.sign(bytes);
     } });
   };

@@ -35,9 +35,15 @@ export function purchaseCommitment(operation) {
 export const sellerCommitmentWitness = (commitment) => createHash('sha256').update(canonicalize(commitment)).digest('hex');
 
 const held = () => new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
-const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed and nothing was signed or sent`, undefined, options);
+const unverified = (what, options) => new OperationError('native_payment_lane_unverified', `the retained native payment proof does not hold (${what}); it was not refreshed. This payment was already handed out and may have been sent: do not pay again`, undefined, options);
+const MAX_DATE_MS = 8_640_000_000_000_000;
+const NUMERIC_TEXT = /^\s*[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?\s*$/;
 const text = (value) => typeof value === 'string' && value.length > 0;
 const instant = (value) => (text(value) ? Date.parse(value) : NaN);
+// Commitment timestamps are saved as Unix milliseconds (non-negative safe integers in Date range) or ISO date text.
+const commitmentTimeValid = (value) => (typeof value === 'number'
+  ? Number.isSafeInteger(value) && value >= 0 && value <= MAX_DATE_MS
+  : text(value) && !NUMERIC_TEXT.test(value) && !Number.isNaN(Date.parse(value)));
 const lastEvent = (history, type) => history.findLast((event) => event.type === type) ?? null;
 
 // The purchase's declared domain and transport binding; with the protocol's own source pins, also their exact match.
@@ -63,7 +69,7 @@ function retainedCreate(operation) {
 function assertHandoff(operation, coords, handoff) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
   if (!d) throw unverified('handoff event');
-  if (!text(commitment?.signer) || !text(commitment.contentHash) || Number.isNaN(instant(commitment.committedAt))
+  if (!text(commitment?.signer) || !text(commitment.contentHash) || !commitmentTimeValid(commitment.committedAt)
     || !(instant(commitment.verifiedAt) <= instant(handoff.at))) throw unverified('seller commitment');
   const chainMode = operation.state.preparedVerification?.evidence?.chainMode;
   if (!text(chainMode) || d.recheck !== chainMode || d.commitment !== purchaseCommitment(operation) || d.sellerCommitmentWitness !== sellerCommitmentWitness(commitment)) {
@@ -78,16 +84,17 @@ function assertHandoff(operation, coords, handoff) {
  * Reads the retained proof that this native purchase's one-time wallet guard was issued after an approved, verified
  * handoff: `approvalFor(id)` returns the approval row, and `ops` and `coordinates` are the purchase stores. With
  * `sourcePins` ({network, chainIdentity, transportBinding} of the protocol's own source) the terms must match them exactly.
+ * `statuses` are the purchase statuses it holds for, by default only payment_handoff.
  * Returns {operation, create: {hash, nonce}, snapshot}, where snapshot is the canonical text of every row and event read.
  * Throws not_found, the buyer access refusal, native_payment_lane_held (no approved native handoff, or no guard issued)
  * or native_payment_lane_unverified (a retained record is missing, stale or does not match).
  */
-export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, assertBuyerAccess, accountId, id, sourcePins = null }) {
+export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, assertBuyerAccess, accountId, id, sourcePins = null, statuses = ['payment_handoff'] }) {
   const operation = ops.get(accountId, id);
   if (!operation) throw new OperationError('not_found', 'purchase not found');
   assertBuyerAccess(operation.terms.buyer.wallet, operation);
   const approval = approvalFor(id) ?? null, coords = coordinates.get(id), history = ops.history(id);
-  if (!usesNativeAgreementPayment(operation) || operation.status !== 'payment_handoff' || !coords || !approval
+  if (!usesNativeAgreementPayment(operation) || !statuses.includes(operation.status) || !coords || !approval
     || approval.terms_hash !== operation.termsHash || approval.signer_address !== operation.terms.buyer.wallet) throw held();
   if (operation.state.protocol?.stage !== 'seller-committed') throw unverified('protocol stage');
   if (operation.state.protocol.nativePaymentLaneIssued !== true) throw held();

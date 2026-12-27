@@ -27,3 +27,18 @@ test("each published identity requires every release and publish-policy field", 
     }
   }
 });
+
+test("the closed publish policy refuses an array, inherited fields, extra keys and wrong values", () => {
+  const name = "@kynesyslabs/dacs-client";
+  const identity = { name, license: "MIT", repository: { url: "git+https://github.com/DACS-Agent-commerce/dacs-sdk.git" } };
+  const checkWith = (publishConfig: unknown) => () => validateReleaseIdentity({ ...identity, publishConfig }, name);
+  assert.doesNotThrow(checkWith({ provenance: true, access: "public" }));
+  const inherited = Object.assign(Object.create({ access: "public" }), { provenance: true });
+  for (const publishConfig of [
+    [], Object.assign(["public", true], { access: "public", provenance: true }), inherited, null, "public",
+    { access: "public", provenance: true, registry: "https://registry.example.invalid/" }, { access: "public", provenance: true, tag: "next" },
+    { access: "public", provenance: true, otp: "fixture" }, { access: "Public", provenance: true }, { access: "public", provenance: "true" },
+  ]) {
+    assert.throws(checkWith(publishConfig), error => error instanceof Error && error.message === `${name}: release identity or publish policy is invalid`);
+  }
+});

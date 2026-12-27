@@ -1,0 +1,11 @@
+{
+  "kind": "r1",
+  "runner": "node-test",
+  "files": ["test/scripts/release-checks.test.mjs", "test/scripts/release-five-package.test.mjs"],
+  "required": [
+    {"file": "test/scripts/release-checks.test.mjs", "test": "strict release requires the planned version and admits a coherent complete set"},
+    {"file": "test/scripts/release-checks.test.mjs", "test": "consumer retains locks, resolutions, artifact hashes and toolchain after scratch removal"},
+    {"file": "test/scripts/release-five-package.test.mjs", "test": "the strict release set records strict-five admission and the policy order"},
+    {"file": "test/scripts/release-five-package.test.mjs", "test": "client and kit SBOM consumers resolve internal packages from the set's own archives"}
+  ]
+}

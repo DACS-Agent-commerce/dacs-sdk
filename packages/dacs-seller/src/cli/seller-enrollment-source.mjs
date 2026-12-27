@@ -8,7 +8,7 @@ import { openVerifiedEnrollmentReader } from '../devnet-demo/seller-enrollment-r
  * seller's `claim`, its Listing's full `listingPin`, the operator's `trustedNode` pin (from `sellerEnrollmentTrustPin`) and
  * `clock` `{ now() }`, each passed to `openVerifiedEnrollmentReader` unchanged. Returns that reader's frozen
  * `{ entriesFor(claim, { sessionId, signal }), close() }` as it is: every entry the pinned node signed, revoked ones included,
- * in the reader's order, and its `enrollment_*` refusals. Throws KitOperationGuardError while the kit guard is off, before any
+ * in the reader's order, and its `enrollment_*` and `network_profile_mismatch` refusals. Throws KitOperationGuardError while the kit guard is off, before any
  * read, and the reader's own errors.
  */
 export function createSellerEnrollmentSource({ endpoint, fetchImpl, transportAuthority, claim, listingPin, trustedNode, clock }) {

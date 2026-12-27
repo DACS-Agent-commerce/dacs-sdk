@@ -174,14 +174,22 @@ it.each([
   ["content hash", (p: Purchase) => { p.anchored.anchorReceipt.contentHash = "0".repeat(64); }],
   ["logical address", (p: Purchase) => { p.anchored.anchorReceipt.logicalAddress = "other-job"; }],
   ["native address", (p: Purchase) => { p.anchored.anchorReceipt.nativeAddress = "other-anchor"; }],
-  ["before Agreement", (p: Purchase) => { p.anchored.anchorReceipt.blockRef.timestamp = NOW - 1; }],
-  ["future", (p: Purchase) => { p.anchored.anchorReceipt.blockRef.timestamp += wire.DACS_SELLER_HTTP_LIMITS.maxClockSkewMs + 1; }],
   ["before Listing validity", (p: Purchase) => { p.listing.validity.notBefore = COMMITTED_AT + 1; p.listing.signature = signature(p.listing, ARTIFACT_SEPARATORS.Listing); p.scope.listingPin.contentHash = hash(p.listing); p.agreement.listingRef = { ...p.scope.listingPin }; resignAgreement(p); }],
-  ["after deadline", (p: Purchase) => { p.anchored.anchorReceipt.blockRef.timestamp = p.agreement.terms.deadline + 1; p.scope.now = p.anchored.anchorReceipt.blockRef.timestamp; }],
+  ["after deadline", (p: Purchase) => { p.anchored.anchorReceipt.blockRef.timestamp = p.agreement.terms.deadline + 1; }],
   ["invalid time", (p: Purchase) => { p.anchored.anchorReceipt.blockRef.timestamp = -1; }],
 ] as const)("refuses receipt %s", async (_name, mutate) => {
   const purchase = await committedPurchase();
   mutate(purchase);
+  await expect(Promise.resolve().then(() => check(purchase))).rejects.toMatchObject({ code: "continuation_commitment_invalid" });
+});
+
+it("takes a receipt time before the Agreement's own time, up to the deadline limit", async () => {
+  const purchase = await committedPurchase();
+  purchase.agreement.terms.deadline = NOW - 42_000 + 600_000;
+  resignAgreement(purchase);
+  purchase.anchored.anchorReceipt.blockRef.timestamp = NOW - 42_000;
+  expect(await check(purchase)).toBe(NOW - 42_000);
+  purchase.anchored.anchorReceipt.blockRef.timestamp = NOW - 42_001;
   await expect(Promise.resolve().then(() => check(purchase))).rejects.toMatchObject({ code: "continuation_commitment_invalid" });
 });
 

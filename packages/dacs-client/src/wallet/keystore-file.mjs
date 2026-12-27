@@ -5,6 +5,9 @@ import { closeSync, constants, fstatSync, lstatSync, openSync, readSync } from '
 import { OperationError } from '../client-errors.mjs';
 
 const MAX_BYTES = 65_536;
+// The file is UTF-8 JSON as the plugin writes it: a malformed sequence throws instead of becoming U+FFFD, and a leading UTF-8 BOM is kept
+// (so JSON.parse refuses it, as before) rather than stripped.
+const UTF8_DECODER = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 const SALT_BYTES = 32, IV_BYTES = 12, TAG_BYTES = 16, KEY_BYTES = 32;
 const WORD_COUNTS = [12, 15, 18, 21, 24];
 const POSIX = process.platform !== 'win32';
@@ -29,7 +32,7 @@ function readPrivateFile(path) {
     let length = 0, read;
     while ((read = readSync(fd, bytes, length, bytes.length - length, null)) > 0) length += read;
     if (length > MAX_BYTES) refuse('keystore_unreadable');
-    return bytes.subarray(0, length).toString('utf8');
+    return UTF8_DECODER.decode(bytes.subarray(0, length));
   } catch (error) {
     throw error instanceof OperationError ? error : new OperationError('keystore_unreadable', 'the keystore file cannot be read as a version-1 keystore');
   } finally { closeSync(fd); }
@@ -77,7 +80,7 @@ function normalizedPhrase(plain) {
 /**
  * readKeystorePhrase({path, passphrase}) returns the phrase of the plugin's version-1 keystore at `path` as UTF-8 bytes in a fresh Uint8Array,
  * which the caller owns and zero-fills. Throws OperationError(keystore_unreadable) for a file that is absent, a link, not a regular file,
- * readable or writable by group or others (POSIX), over 65,536 bytes, or not the version-1 format within the plugin's scrypt bounds;
+ * readable or writable by group or others (POSIX), over 65,536 bytes, not strict UTF-8, or not the version-1 format within the plugin's scrypt bounds;
  * OperationError(keystore_unlock_failed) when the GCM tag fails (wrong passphrase or changed bytes); OperationError(invalid_mnemonic) when the
  * plaintext is not 12, 15, 18, 21 or 24 lowercase words. Messages never echo the path, the passphrase or the decipher's error.
  * The derived key and every decrypted chunk are zero-filled before it returns or throws.

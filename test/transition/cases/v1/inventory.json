@@ -1,0 +1,128 @@
+{
+  "format": "dacs-transition-cases",
+  "version": 1,
+  "pins": {"profile":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","sdk":"20d88ce8d20d74b1ea052f7c82c313b6ebee81c5"},
+  "cases": [
+    {
+      "id": "no-send", "title": "a purchase stopped before handoff stays blocked",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/no-send.json",
+      "sha256": "ac1cbe93955fcd1ff3bb556a9c40e90b696c0832bb6f0e61a471ca49326d21e0",
+      "binding": {
+        "operationId": "1001", "subject": {"accountId":"2001","jobId":"3001","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "e2809a2cee51c5b3d8cafaf4bc8930a00f6b4ff9a5cc83c470ca50f126e78521", "journalId": "01010101010101010101010101010101",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"blocked","permittedCalls":["none"]}
+    },
+    {
+      "id": "refusal", "title": "refused approval leaves the purchase blocked",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/refusal.json",
+      "sha256": "ee8b9808e4e8a4af5849e045a9fddd99442549b07634256c92519dab94244d70",
+      "binding": {
+        "operationId": "1002", "subject": {"accountId":"2002","jobId":"3002","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572", "journalId": "02020202020202020202020202020202",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"blocked","permittedCalls":["none"]}
+    },
+    {
+      "id": "lost-reply", "title": "a lost reply permits only reads of the issued transfer",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/lost-reply.json",
+      "sha256": "2f93872a3346e9d3cfd2ac23e5292c866f8a31d1f581945b05b3971463d1ef6d",
+      "binding": {
+        "operationId": "1003", "subject": {"accountId":"2003","jobId":"3003","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "e38078c4669401f57d7d52a30a1d267a4cfc7c7382e4ce8c65ee2d92b004981b", "journalId": "03030303030303030303030303030303",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["readOperation","readSourceEvent","readJournal"]}
+    },
+    {
+      "id": "saved-pointer-without-source-event", "title": "a saved pointer with an empty journal permits no calls",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/saved-pointer-without-source-event.json",
+      "sha256": "ba478a0d6983fe16c260caacf3c2a1f14b4404b9b23fbb0f7254f188fc20031b",
+      "binding": {
+        "operationId": "1004", "subject": {"accountId":"2004","jobId":"3004","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f", "journalId": "04040404040404040404040404040404",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["none"]}
+    },
+    {
+      "id": "issued-match", "title": "a matching issued transfer permits only reads pending verification",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/issued-match.json",
+      "sha256": "6d1a709151bf2fc62eba835a9ea54078947bccd96e0a5c29f10ffbe1e7b91572",
+      "binding": {
+        "operationId": "1005", "subject": {"accountId":"2005","jobId":"3005","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "c991597dc4e0542c6af0662c4af7e02bde993bd7701c3b1c767077aadd48ad42", "journalId": "05050505050505050505050505050505",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["readOperation","readSourceEvent","readJournal"]}
+    },
+    {
+      "id": "mismatch", "title": "a mismatched pointer permits no calls",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/mismatch.json",
+      "sha256": "afdd8ef8eeb5f8ee04d8ba7e202a87083a0a75cd537b3d7221c4249716442a4e",
+      "binding": {
+        "operationId": "1006", "subject": {"accountId":"2006","jobId":"3006","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "7653b0c63d964c168e07e3337699d00dc067c0a03423e7c6930c935c39a01a32", "journalId": "06060606060606060606060606060606",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["none"]}
+    },
+    {
+      "id": "rejected-hash", "title": "a rejected transfer cannot be attached again",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/rejected-hash.json",
+      "sha256": "ea238639928708731e9d805acc09952d16f93ae90a62483e6eaa043ced04b943",
+      "binding": {
+        "operationId": "1007", "subject": {"accountId":"2007","jobId":"3007","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "b4fa5de6c6f4dc794b41fed94d68a16ce9548d547e2b74d918b3b269c18467be", "journalId": "07070707070707070707070707070707",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["none"]}
+    },
+    {
+      "id": "paid-delivery-missing-countersignature", "title": "delivery without a countersignature leaves payment unresolved",
+      "provenance": "synthetic", "disclosure": "redacted",
+      "sourceNote": "Synthetic purchase history and redacted wallet projection",
+      "export": "redacted/paid-delivery-missing-countersignature.json",
+      "sha256": "8e55d8af39083a104899985c0d1a6d31606ce6e9fdc7dc065686a35153ffeb5a",
+      "binding": {
+        "operationId": "1008", "subject": {"accountId":"2008","jobId":"3008","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"},
+        "requestDigest": "383bdeced03deec3252877a5dac8808e32f2e5db3801f5ba967fc3d5cb09c29f", "journalId": "08080808080808080808080808080808",
+        "laneKey": "devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]",
+        "entryKey": "devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+        "beforeRevision": 1, "afterRevision": 2
+      },
+      "expected": {"outcome":"unresolved","permittedCalls":["none"]}
+    }
+  ],
+  "coverage": {"authentic":[],"missing":["no-send","refusal","lost-reply","saved-pointer-without-source-event","issued-match","mismatch","rejected-hash","paid-delivery-missing-countersignature"]}
+}

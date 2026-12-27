@@ -94,7 +94,7 @@ export function findErrorClasses(repoRoot) {
   return kinds;
 }
 
-const collapseSpace = (text) => text.replace(/\s+/g, " ");
+const throwKey = (path, text) => `${path}\n${text.replace(/\s+/g, " ")}`;
 
 /** The named imports of a file: the local name, the name it has in the imported file, and that file's path. */
 function namedImports(path, source) {
@@ -128,7 +128,7 @@ function ownedCodeProblem(args, position) {
   return code === undefined || (ts.isStringLiteralLike(code) && (code.text === "" || code.text === UNCLASSIFIED));
 }
 
-function checkFile(path, text, { codes, classes, retained, matched }) {
+function checkFile(path, text, { codes, classes, retained }) {
   const source = parse(path, text);
   const imports = namedImports(path, source);
   const problems = [];
@@ -163,8 +163,8 @@ function checkFile(path, text, { codes, classes, retained, matched }) {
   const checkThrow = (node) => {
     const thrown = unwrap(node.expression);
     if (!(ts.isNewExpression(thrown) || ts.isCallExpression(thrown)) || !ts.isIdentifier(thrown.expression) || !PLAIN_ERRORS.includes(thrown.expression.text)) return;
-    const key = `${path}\n${collapseSpace(thrown.getText(source))}`;
-    if (retained.has(key)) matched.add(key);
+    const entry = retained.get(throwKey(path, thrown.getText(source)));
+    if (entry) entry.matched++;
     else report(node, `plain ${thrown.expression.text} throw; throw a coded ${BASE_CLASS}, or list it in retainedPlainThrows with a reason`);
   };
 
@@ -194,14 +194,20 @@ export function findProblems(repoRoot) {
     if (found.length === 0) problems.push(`${CONFIG_FILE}: migrated path "${entry}" does not exist`);
     for (const path of found) migrated.add(path);
   }
-  const retained = new Set(config.retainedPlainThrows.map((entry) => `${entry.path}\n${collapseSpace(entry.throw)}`));
-  const matched = new Set();
+  const retained = new Map();
+  for (const { path, throw: text, reason, count = 1 } of config.retainedPlainThrows) {
+    const key = throwKey(path, text);
+    const where = `retained throw \`${text}\` in ${path}`;
+    if (!reason) problems.push(`${CONFIG_FILE}: ${where} has no reason`);
+    if (retained.has(key)) problems.push(`${CONFIG_FILE}: duplicate ${where}`);
+    else retained.set(key, { where, count, matched: 0 });
+  }
   const classes = findErrorClasses(repoRoot);
-  for (const path of migrated) problems.push(...checkFile(path, readFileSync(join(repoRoot, path), "utf8"), { codes, classes, retained, matched }));
-  for (const entry of config.retainedPlainThrows) {
-    const where = `retained throw \`${entry.throw}\` in ${entry.path}`;
-    if (!entry.reason) problems.push(`${CONFIG_FILE}: ${where} has no reason`);
-    if (!matched.has(`${entry.path}\n${collapseSpace(entry.throw)}`)) problems.push(`${CONFIG_FILE}: ${where} matches no plain throw`);
+  for (const path of migrated) problems.push(...checkFile(path, readFileSync(join(repoRoot, path), "utf8"), { codes, classes, retained }));
+  for (const { where, count, matched } of retained.values()) {
+    if (!Number.isSafeInteger(count) || count < 1) problems.push(`${CONFIG_FILE}: ${where} must have a positive safe integer count`);
+    else if (matched === 0) problems.push(`${CONFIG_FILE}: ${where} matches no plain throw`);
+    else if (matched !== count) problems.push(`${CONFIG_FILE}: ${where} count mismatch (expected ${count}, found ${matched})`);
   }
   return problems;
 }

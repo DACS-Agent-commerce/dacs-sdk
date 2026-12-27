@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -55,6 +55,14 @@ async function readState(store: DacsPostgresWalletSpendStateStoreV1): Promise<Wa
   const state = await store.read?.(LINEAGE);
   if (state === undefined || state === null) throw new Error("expected a readable state");
   return state;
+}
+
+/** Removes every witness record, leaving the witness directory with no head. */
+function removeWitnessRecords(): void {
+  const witnessDirectory = join(directory, "witness");
+  for (const name of readdirSync(witnessDirectory)) {
+    if (/^\d{16}\.json$/.test(name)) rmSync(join(witnessDirectory, name));
+  }
 }
 
 async function provisionWithHead(): Promise<void> {
@@ -115,6 +123,40 @@ describe("file-backed authority stores", () => {
       .rejects.toThrow("wallet-spend-file-store-witness-missing");
     expect(directoryContents(directory)).toEqual(emptyWitness);
     expect(Object.values(emptyWitness)).toContain(leftover);
+  });
+
+  it("provisions again after a first use stopped between the empty state file and the first witness record", async () => {
+    const first = await openTestStores(directory);
+    const genesisName = headStateName();
+    await first.close();
+    removeWitnessRecords();
+    expect(witnessReceipts(directory)).toEqual([]);
+    expect(stateFileNames(directory)).toEqual([genesisName]);
+
+    const reopened = await openTestStores(directory);
+    expect(reopened.verificationKey).toBe(first.verificationKey);
+    const [genesis, ...later] = witnessReceipts(directory);
+    expect(later).toEqual([]);
+    expect(genesis).toMatchObject({ revision: 0, lineageKey: LINEAGE });
+    expect(`${genesis?.stateHash}.json`).toBe(genesisName);
+    expect(stateFileNames(directory)).toEqual([genesisName]);
+    expect((await readState(reopened.stateStore())).generation).toBe(0);
+    await reopened.close();
+  });
+
+  it("refuses a directory with no witness head whose only state file is not the empty state", async () => {
+    const first = await openTestStores(directory);
+    const genesisName = headStateName();
+    await bump(first.stateStore());
+    await first.close();
+    rmSync(join(directory, "states", genesisName));
+    removeWitnessRecords();
+    expect(stateFileNames(directory)).toHaveLength(1);
+
+    const before = directoryContents(directory);
+    await expect(openTestStores(directory))
+      .rejects.toThrow("wallet-spend-file-store-witness-missing");
+    expect(directoryContents(directory)).toEqual(before);
   });
 
   it("refuses another authority id, epoch, seed, wallet or policy", async () => {

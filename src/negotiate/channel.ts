@@ -243,7 +243,7 @@ export function prepareChannelMessageSigningInput<TBody = unknown>(
     "unsigned channel message",
   );
   if (!isRecord(envelope)) {
-    throw new DacsError("unsigned channel message must omit signature", {
+    throw new DacsError("unsigned channel message envelope is malformed", {
       code: "channel.message_malformed",
     });
   }

@@ -24,7 +24,7 @@ const OTHER_HASH = 'e'.repeat(64);
 async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecovery = () => ({ resent: false }) } = {}) {
   let clock = T0, written = null;
   const sleeps = [], reads = [], recoveries = [], rpc = [];
-  const chain = { start: R, reference: R, listsWrite: new Set(), accountNonce: 0, status: { state: 'unknown' }, included: false, answer: null };
+  const chain = { start: R, reference: R, listsWrite: new Set(), accountNonce: 0, status: { state: 'unknown' }, included: false, answer: null, rawAnswer: null };
   const head = () => chain.start + Math.floor((clock - T0) / blockMs);
   const w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock,
     sleep: async (ms) => { sleeps.push(ms); clock += ms; onSleep(sleeps.length); } });
@@ -38,6 +38,8 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
   w.source.readRpc = async (path, body) => {
     const { message, data } = body.params[0];
     rpc.push(message === 'getBlockByNumber' ? data.blockNumber : message);
+    const rawReplaced = chain.rawAnswer?.(message, data);
+    if (rawReplaced !== undefined) return rawReplaced;
     const replaced = chain.answer?.(message, data);
     const response = replaced !== undefined ? replaced
       : message === 'getAddressNonce' ? chain.accountNonce
@@ -242,4 +244,67 @@ test('a restart after the wallet answered but before its answer was recorded rea
   assert.equal(w.sleeps.length, 0, 'no wait');
   assert.equal(w.captured.length, 1, 'no new wallet request');
   assert.equal(w.recoveries.length, 1, 'only the retained CREATE\'s one recovery check');
+});
+
+const currentUnknownStatus = (checkedThroughBlock) => ({
+  result: 404,
+  response: { state: 'unknown', checkedThroughBlock },
+  extra: { reason: 'not_found' },
+  require_reply: false,
+});
+
+test('a current 404 unknown status excludes the CREATE only when checkedThroughBlock reaches R+2', async () => {
+  const w = await lateWriteWorld();
+  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 2) : undefined);
+  const out = await w.publish();
+  assert.equal(out.status, 'indeterminate');
+  assert.match(out.reason, EXCLUDED);
+  assert.equal(w.elapsed(), 2 * BLOCK_MS);
+  assert.equal(w.captured.length, 1);
+  assert.equal(w.stage(), 'issued');
+});
+
+test('a current 404 unknown status with checkedThroughBlock below R+2 does not exclude the CREATE', async () => {
+  const w = await lateWriteWorld();
+  w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(R + 1) : undefined);
+  const out = await w.publish();
+  assert.equal(out.status, 'indeterminate');
+  assert.match(out.reason, UNRESOLVED);
+  assert.equal(w.elapsed(), WATCH_MS);
+  assert.equal(w.captured.length, 1);
+});
+
+for (const [label, badStatus] of [
+  ['extra member', { ...currentUnknownStatus(R + 2), unexpected: true }],
+  ['checkedThroughBlock as text', currentUnknownStatus(String(R + 2))],
+  ['negative checkedThroughBlock', currentUnknownStatus(-1)],
+  ['another reason', { ...currentUnknownStatus(R + 2), extra: { reason: 'other' } }],
+  ['result 200 with checkedThroughBlock', { result: 200, response: { state: 'unknown', checkedThroughBlock: R + 2 }, extra: '', require_reply: false }],
+  ['result 404 with null', { result: 404, response: null, extra: { reason: 'not_found' }, require_reply: false }],
+]) {
+  test(`a malformed unknown status (${label}) never excludes the CREATE`, async () => {
+    const w = await lateWriteWorld();
+    w.chain.rawAnswer = (message) => (message === 'getTransactionStatus' ? badStatus : undefined);
+    const out = await w.publish();
+    assert.equal(out.status, 'indeterminate');
+    assert.match(out.reason, UNRESOLVED);
+    assert.equal(w.elapsed(), WATCH_MS);
+    assert.equal(w.captured.length, 1);
+  });
+}
+
+test('a CREATE that appears after two current 404 misses below R+2 is found present once', async () => {
+  let statusMisses = 0;
+  const w = await lateWriteWorld();
+  w.chain.rawAnswer = (message) => {
+    if (message !== 'getTransactionStatus') return undefined;
+    statusMisses += 1;
+    if (statusMisses === 2) w.chain.included = true;
+    return currentUnknownStatus(R + 1);
+  };
+  const out = await w.publish();
+  assert.equal(out.status, 'present', JSON.stringify(out));
+  assert.equal(statusMisses, 2);
+  assert.equal(w.stage(), 'verified');
+  assert.equal(w.captured.length, 1);
 });

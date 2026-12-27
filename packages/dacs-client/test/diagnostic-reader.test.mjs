@@ -1,14 +1,20 @@
+import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicPurchaseService } from '../src/purchases.mjs';
-import { OperationError } from '../src/client-errors.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
-import { passiveNativeWorld, HASH, NOW, IDENTITY, PAYER, PAYEE } from './helpers/passive-native-world.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
-function diagnostic(t, chain, { native = false, chainReadTimeoutMs = 8000 } = {}) {
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPublicPurchaseService } = await import('../src/purchases.mjs');
+const { OperationError } = await import('../src/client-errors.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { passiveNativeWorld, HASH, NOW, IDENTITY, PAYER, PAYEE } = await import('./helpers/passive-native-world.mjs');
+
+function diagnostic(t, chain, { native = false, hash = HASH, chainReadTimeoutMs = 8000 } = {}) {
   t.mock.timers.enable({ apis: ['Date'], now: NOW });
   const db = openDatabase(':memory:'); t.after(() => db.close());
   const ops = createOperationStore({ db, handoffSecret: 'TEST-'.repeat(8), now: () => NOW }), coordinates = createCoordinateStore({ db });
@@ -19,10 +25,10 @@ function diagnostic(t, chain, { native = false, chainReadTimeoutMs = 8000 } = {}
       ...(native ? { protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: 'native-dem-once-after-public-agreement-and-fixture-commitment', sellerAgreementProjection: 'public-signed-create' } } : {}) },
     termsHash: IDENTITY, expiresAt: new Date(NOW + 3600000).toISOString() }).operation;
   coordinates.save({ operationId: op.id, kind: 'native-dem-transfer', network: 'testnet', from: PAYER, nonceFence: 6, expectedNonce: 7, target: PAYEE, amountOs: '1000000000', payload: {} });
-  coordinates.reportHash(op.id,HASH);
+  coordinates.reportHash(op.id,hash);
   const purchases = createPublicPurchaseService({ db, ops, coordinates, chain, chainReadTimeoutMs, now: () => NOW, config: {}, store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
   return { status: () => purchases.status(op.accountId,op.id,ops.handoffTokenFor(op.id)),
-    saveObservation: value => coordinates.recordObservation(op.id,value,false,HASH),
+    saveObservation: value => coordinates.recordObservation(op.id,value,false,hash),
     verify: options => purchases.verifyDeal({ accountId: op.accountId, operationId: op.id, token: ops.handoffTokenFor(op.id), ...options }),
     snapshot: () => ({ operation: ops.get(op.accountId,op.id), events: ops.history(op.id), coordinates: coordinates.get(op.id) }) };
 }
@@ -85,13 +91,13 @@ for (const marked of [false,true]) test(`public passive diagnostic without a ret
     assert.deepEqual(native.writes, []); assert.deepEqual(w.snapshot(), state);
   }
 });
-for (const [field, edit] of [
-  ['payer', c => { c.from = '0x' + 'e'.repeat(64); c.from_ed25519_address = c.from; }],
-  ['payee', c => { c.to = '0x' + 'e'.repeat(64); c.data[1].args[0] = c.to; }],
-  ['amount', c => { c.amount = '1000000001'; c.data[1].args[1] = c.amount; }],
+for (const [field, options] of [
+  ['payer', { signer: createEphemeralWallet() }],
+  ['payee', { payee: '0x' + 'e'.repeat(64) }],
+  ['amount', { amount: '1000000001' }],
 ]) test(`unretained non-native diagnostic compares the saved ${field}`, async t => {
-  const native = passiveNativeWorld(); t.after(() => native.source.close()); edit(native.transaction.content);
-  const w = diagnostic(t, native.source.chainReader()), state = w.snapshot();
+  const native = passiveNativeWorld(options); t.after(() => native.source.close());
+  const w = diagnostic(t, native.source.chainReader(), { hash: native.signed.hash }), state = w.snapshot();
   const result = await w.verify();
   assert.equal(result.verification.observation.status, 'included');
   assert.equal(result.verification.termsMatch, false);
@@ -111,9 +117,9 @@ for (const marked of [false,true]) test(`passive diagnostic still compares retai
   assert.deepEqual(await native.journal.entries(), journal);
   assert.deepEqual(native.writes, []); assert.deepEqual(w.snapshot(), state);
 });
-for (const [options, status] of [[{ state: 'pending' }, 'pending'], [{ state: 'unknown' }, 'not-found'],
-  [{ state: 'failed' }, 'failed'], [{ status: 'failed' }, 'invalid']]) {
-  test(`unretained non-native passive diagnostic preserves ${status}`, async t => {
+for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['not-found', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed' }, 'failed'], ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'], ['included status with a failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
+  test(`unretained non-native passive diagnostic reads ${name} as ${status}`, async t => {
     const native = passiveNativeWorld(options); t.after(() => native.source.close());
     const w = diagnostic(t, native.source.chainReader()), state = w.snapshot();
     const result = await w.verify();

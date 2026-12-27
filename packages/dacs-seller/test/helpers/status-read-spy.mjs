@@ -1,6 +1,7 @@
 // Unshipped test helper for the status tests: a snapshot of a directory tree and a spy on what this process opens, reads, lists
-// and changes on disk. Import it before any seller module: it routes `better-sqlite3` through the counting constructor, so every
-// SQLite open of a module loaded later is recorded.
+// and changes on disk. Load modules that use better-sqlite3 or node:sqlite with a later `await import`, or preload
+// count-database-opens.mjs with `--import`, so both constructors are counted (a static import of node:sqlite in the same graph
+// binds the uncounted one first, for every later ESM import too).
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
@@ -32,12 +33,14 @@ export const writesWith = (flags) => (typeof flags === 'number' ? (flags & WRITE
 /**
  * Records, until `restore()`, every file open (`{ path, flags }`), every read's byte count (`{ requested, read }` for a handle
  * read, `{ read }` for a whole-file read), every directory listing through `opendir` (`{ path, entries }`, the entries handed
- * out), every call that changes an entry (`{ call, path }`) and every SQLite open (`sqliteOpens()`, `{ path, readonly }`).
+ * out), every call that changes an entry (`{ call, path }`) and SQLite opens (`sqliteOpens()`, `{ path, readonly }`).
+ * Counts better-sqlite3 constructor calls and successful node:sqlite opens through the counting constructor, including deferred opens.
  * Returns those records and `restore()`.
  */
 export function installStatusReadSpy() {
   const records = { opens: [], reads: [], listings: [], changes: [] };
   const sqliteFrom = databaseOpens.length, saved = [];
+  let sqliteTo;
   const replace = (target, name, wrapper) => { saved.push([target, name, target[name]]); target[name] = wrapper(target[name]); };
   const opened = (path, flags) => records.opens.push({ path: String(path), flags: flags ?? 'r' });
   for (const name of CHANGES) {
@@ -61,7 +64,8 @@ export function installStatusReadSpy() {
     return result;
   });
   syncBuiltinESMExports();
-  return Object.freeze({ ...records, sqliteOpens: () => databaseOpens.slice(sqliteFrom), restore() {
+  return Object.freeze({ ...records, sqliteOpens: () => databaseOpens.slice(sqliteFrom, sqliteTo), restore() {
+    sqliteTo ??= databaseOpens.length;
     for (const [target, name, real] of saved.reverse()) target[name] = real;
     saved.length = 0;
     syncBuiltinESMExports();

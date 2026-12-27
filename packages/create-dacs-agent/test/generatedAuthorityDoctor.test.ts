@@ -5,12 +5,12 @@ import { fileURLToPath } from "node:url";
 
 import { afterAll, afterEach, beforeAll, describe, expect, test, vi } from "vitest";
 
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 import {
   TESTNET_AUTHORITY_ID,
   TESTNET_EPOCH,
   TESTNET_SEED_HEX,
   TESTNET_TOKEN,
-  freePort,
   generatedProject,
   startChainStub,
   writeModeFile,
@@ -209,7 +209,8 @@ beforeAll(async () => {
   ) as { dacsWalletSpendTestnetWitnessPublicKeyV1(seedFile: string): Promise<string> };
 
   stub = await startChainStub(5_000_000n);
-  const closed = `http://127.0.0.1:${await freePort()}/`;
+  const ports = await holdPorts();
+  const closed = `http://127.0.0.1:${ports.closed}/`;
   const secrets = join(root, "secrets");
   await mkdir(secrets, { mode: 0o700 });
   const secretFiles = {
@@ -242,7 +243,7 @@ beforeAll(async () => {
     DACS_SELLER_DEMOS_SECRET_FILE: join(secrets, "seller-demos"),
     DACS_BUYER_EVM_SECRET_FILE: join(secrets, "buyer-evm"),
     DACS_SELLER_EVM_SECRET_FILE: join(secrets, "seller-evm"),
-    DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${await freePort()}/`,
+    DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${ports.reserved}/`,
     DACS_BUYER_WALLET_AUTHORITY_TOKEN_FILE: join(secrets, "authority-token"),
     DACS_WALLET_AUTHORITY_ID: TESTNET_AUTHORITY_ID,
     DACS_WALLET_AUTHORITY_EPOCH: TESTNET_EPOCH,

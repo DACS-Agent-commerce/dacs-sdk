@@ -252,7 +252,7 @@ test('a context request whose step is reserved but not yet started when close be
   assert.equal(admissionState(f.dataDirectory), 'settled');
 });
 
-test('a context row whose compensation is unfinished keeps its own job refused and holds the host\'s readiness, so another buyer\'s challenge is refused a signed seller_not_ready', async (t) => {
+test('a context row whose compensation is unfinished keeps its own job refused and holds back no other order: a challenge for another job is answered', async (t) => {
   const f = await contextHostFixture(t);
   const host = await f.start({ demDeliveryContext: contextCapability({ resolveBuyer: async (input, options) => { options.writable(); throw new Error('TEST the Vet readback failed'); } }) });
   const buyer = await f.buyerFor(host);
@@ -260,8 +260,8 @@ test('a context row whose compensation is unfinished keeps its own job refused a
   assert.equal(failed.status >= 500, true, failed.text);
   assert.equal(admissionState(f.dataDirectory), 'compensating', 'the row keeps its cleanup open');
   const other = await buyer.challenge(OTHER_JOB);
-  assert.deepEqual([other.status, other.signed, other.body.error], [503, true, 'seller_not_ready'], other.text);
-  assert.equal(admissionState(f.dataDirectory, OTHER_JOB), null, 'the refused buyer has no admission row');
+  assert.deepEqual([other.status, other.signed, typeof other.body.sessionNonce], [200, true, 'string'], other.text);
+  assert.equal(admissionState(f.dataDirectory), 'compensating', 'the unfinished row stays as it was');
   assert.equal((await buyer.challenge(JOB)).status === 200, false, 'the unfinished job itself is not served again');
 });
 

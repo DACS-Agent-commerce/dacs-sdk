@@ -33,6 +33,12 @@ export function recordCalls({ target, from, name }) {
   return log;
 }
 
+/**
+ * The host's capabilities with their listener on port 0, so the host's own listen picks a free port. seller.json takes no port 0, and
+ * a free port chosen before the listen can be taken by another process in between.
+ */
+export const listeningOnFreePort = (capabilities) => ({ ...capabilities, listener: { ...capabilities.listener, port: 0 } });
+
 /** Hook entry: keeps each redirect a `register` call passed. */
 export async function initialize(data) {
   redirects.push(data);

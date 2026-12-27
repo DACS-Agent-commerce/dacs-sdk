@@ -7,7 +7,8 @@ import { existsSync } from 'node:fs';
 import { readdir } from 'node:fs/promises';
 import { join } from 'node:path';
 import { admitRawJson, canonicalize, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { canonicalNodeEndpoint, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { selectedNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, DEVNET_DEMO_ARTIFACT_TYPES, DEVNET_SETTLEMENT_POLICY,
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -16,10 +17,12 @@ import { attachIdentityPresentation, attachListingSignature, listingSigningMessa
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
+import { replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { isReleasedRow } from '../devnet-demo/wallet-lane-hold.mjs';
 import { createOperatorBuyerAccess } from '../devnet-demo/buyer-access.mjs';
 import { SELLER_TRANSPORT_AUTHORITY } from '../devnet-demo/connection-authority.mjs';
 import { isDevnetPurchasedReport } from '../devnet-demo/deliverable.mjs';
-import { createVerifiedDeploymentEvidenceReader, readPackagedDeploymentRecord } from '../devnet-demo/deployment-qualification.mjs';
+import { createVerifiedDeploymentEvidenceReader, lastNewOrderAt, readPackagedDeploymentRecord } from '../devnet-demo/deployment-qualification.mjs';
 import { readFileUpTo } from '../devnet-demo/durable-file.mjs';
 import { authenticatedListingReadback, signedListingValid } from '../devnet-demo/listing.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
@@ -29,10 +32,11 @@ import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteRpcSigner } from '../devn
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SELLER_KEY_FORMAT, loadKeyFile, openSellerKey } from '../seller-key.mjs';
-import { SellerConfigError, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { SellerConfigError, differingListingTerms, listingTermsFromConfig, listingTermsFromListing, sellerEnrollmentTrustPin, sellerReceiptFeeCeilings } from './config.mjs';
+import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
 import { capabilityUnavailable, createSellerApprovers } from './seller-approvers.mjs';
-import { loadServiceProducer } from './service-producer.mjs';
+import { loadServiceProducer, resolveProducerReportSize } from './service-producer.mjs';
 import { buildSessionCapabilities } from './testnet-capabilities.mjs';
 
 // The client composition's and the artifact anchor's journals, which a port opens; the third is never opened by one.
@@ -87,12 +91,12 @@ export function sellerNodeConnection(config, { fetchImpl = globalThis.fetch } = 
   if (typeof fetchImpl !== 'function') throw new TypeError('fetchImpl must be a function');
   let endpoint;
   try { endpoint = new URL(config.rpcUrl).href; } catch (cause) { throw Object.assign(new OperationError('transport_mismatch', 'rpcUrl is not a node URL'), { cause }); }
-  if (canonicalNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
+  if (selectedNodeEndpoint(endpoint) !== endpoint) throw new OperationError('transport_mismatch', 'rpcUrl must be the node\'s https root, with no path');
   return Object.freeze({ endpoint, transportAuthority: SELLER_TRANSPORT_AUTHORITY, fetchImpl });
 }
 
 /** Returns the TP-1 authority label of the approved identity record, the label every binding the seller's stages make carries. */
-export const sellerPublicationAuthority = () => tp1AuthorityLabel({ recordDigest: sha256Hex(canonicalize(TP1_APPROVED_IDENTITY_RECORD)) });
+export const sellerPublicationAuthority = () => tp1AuthorityLabel({ recordDigest: sha256Hex(canonicalize(networkIdentityRecord())) });
 
 /** Returns the frozen `{ settlementPublication, deliveryPublication, demoArtifactPublication }` the seller's port declares under `authority`. */
 export function sellerPublications(authority) {
@@ -232,18 +236,40 @@ async function readEvidenceFile(name, signal) {
  * oversized file or any rail mismatch, and deployment_unqualified as verifyPackagedListingEvidence does.
  */
 export async function readPackagedListingEvidence({ signal } = {}) {
+  const rig = activeRig();
+  if (rig) {
+    const { stewardClaim, stewardPublicKey } = rig.railRecord;
+    const railBytes = Buffer.from(canonicalize(rig.railRecord)), pinnedRailSha256 = sha256Hex(railBytes);
+    return verifyPackagedListingEvidence({ railBytes, digestBytes: Buffer.from(pinnedRailSha256 + '\n'),
+      keyBytes: Buffer.from(canonicalize({ stewardClaim, stewardPublicKey })), pinnedRailSha256, pinnedStewardPublicKey: stewardPublicKey,
+      readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() }, signal });
+  }
   const railBytes = await readEvidenceFile(RAIL_RECORD_FILE, signal), digestBytes = await readEvidenceFile(RAIL_DIGEST_FILE, signal);
   const keyBytes = await readEvidenceFile(STEWARD_KEY_FILE, signal);
   return verifyPackagedListingEvidence({ railBytes, digestBytes, keyBytes, pinnedRailSha256: PINNED_RAIL_SHA256, pinnedStewardPublicKey: PINNED_STEWARD_PUBLIC_KEY,
     readDeploymentRecord: readPackagedDeploymentRecord, clock: { now: () => Date.now() }, signal });
 }
 
-// The signed transaction a signed history record holds, with the exact bytes it was decoded from, or null.
-function signedTransactionOf(record) {
-  if (typeof record?.bytes !== 'string') return null;
+function signedBytesOf(record) {
+  if (typeof record.bytes !== 'string') return null;
   const bytes = Buffer.from(record.bytes, 'base64');
-  if (bytes.toString('base64') !== record.bytes || sha256Hex(bytes) !== record.artifactHash) return null;
-  try { return JSON.parse(bytes.toString('utf8')); } catch { return null; }
+  return bytes.toString('base64') === record.bytes && sha256Hex(bytes) === record.artifactHash ? bytes : null;
+}
+
+// Each general wallet message has its own lane and stores the Ed25519 signature as hex text.
+function isWalletMessage(record, bytes) {
+  return record.kind === 'signature' && record.paidWrite === false && record.passId === 'p1'
+    && record.pinVersion === networkIdentityRecord().pinVersion && record.operationId === record.lane
+    && /^wallet-message:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(record.lane)
+    && hasExactKeys(record, ['operationId', 'lane', 'kind', 'paidWrite', 'pinVersion', 'artifactHash', 'bytes', 'passId', 'state'])
+    && /^(?:0x)?[0-9a-f]{128}$/.test(bytes.toString('utf8'));
+}
+
+function signedTransactionOf(bytes) {
+  try {
+    const parsed = JSON.parse(bytes.toString('utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+  } catch { return null; }
 }
 
 // Whether `tx` is a Listing storage CREATE from `address` at `logicalAddress`.
@@ -268,8 +294,9 @@ function submissionOf(rows, lane, tx) {
 
 /**
  * Resolves the Listing CREATE history of `address` at `logicalAddress` from one `transport.journal.entries()` read:
- * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained, otherwise
- * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }`, where `records` are every dispatch record of that
+ * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones, otherwise
+ * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }` (with `suspensionOf: [publication]` for the
+ * replacement of a released CREATE), where `records` are every dispatch record of that
  * artifact in commit order, checked by the client's history reader, and `submission` is 'not-accepted', 'accepted' or null
  * from the transaction's lane and intent rows. Reads nothing else and writes nothing. Rejects
  * listing_publication_unresolved{history-unavailable} (cause kept) for an unreadable journal, a record the client's reader
@@ -278,21 +305,44 @@ function submissionOf(rows, lane, tx) {
 export async function readListingCreateHistory({ transport, address, logicalAddress }) {
   let rows;
   try { rows = await transport.journal.entries(); } catch (cause) { throw historyUnavailable(cause); }
-  const signed = new Map();
-  for (const [key, record] of rows) {
-    if (!key.startsWith('eb/') || record?.state !== 'signed') continue;
-    const tx = signedTransactionOf(record);
-    if (isListingCreateOf(tx, address, logicalAddress)) signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
+  const lanes = new Map(), kept = new Map(), signatures = [];
+  for (const row of rows) {
+    const [key, record] = row;
+    kept.set(key, record);
+    if (!key.startsWith('eb/')) continue;
+    const slash = key.indexOf('/', 3), encoded = slash > 3 ? key.slice(3, slash) : '';
+    let lane;
+    try { lane = encoded ? decodeURIComponent(encoded) : ''; } catch (cause) { throw historyUnavailable(cause); }
+    if (!lane || encodeURIComponent(lane) !== encoded) throw historyUnavailable(new TypeError(`the key ${key} is not a history record key`));
+    if (!lanes.has(lane)) lanes.set(lane, []);
+    lanes.get(lane).push(row);
+    if (record?.state === 'signed') signatures.push(record);
+  }
+  const reader = lane => createEffectHistoryReader({ entries: async () => lanes.get(lane) });
+  for (const lane of lanes.keys()) {
+    try { await reader(lane).readOperation({ lane, operationId: '-' }); } catch (cause) { throw historyUnavailable(cause); }
+  }
+  const signed = new Map(), publications = new Map();
+  // A CREATE whose account number another transaction used can never land: it is left out, and its replacement has its own history.
+  const released = ({ hash }) => isReleasedRow(kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`));
+  for (const record of signatures) {
+    const bytes = signedBytesOf(record);
+    if (bytes && isWalletMessage(record, bytes)) continue;
+    const tx = bytes && signedTransactionOf(bytes);
+    if (tx === null) throw historyUnavailable(new TypeError('a signed history record cannot be decoded'));
+    if (!isListingCreateOf(tx, address, logicalAddress)) continue;
+    if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);
+    else signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
   }
   if (signed.size === 0) return Object.freeze({ signed: null, records: [], submission: null });
   if (signed.size > 1) throw historyUnavailable(new TypeError('the journal holds more than one Listing CREATE for this address'));
   const [{ tx, lane, artifactHash }] = signed.values();
   let records;
-  try { records = await createEffectHistoryReader({ entries: async () => rows }).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
+  try { records = await reader(lane).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
   const operations = new Set(records.map((record) => record.operationId));
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
-  const submission = submissionOf(new Map(rows), lane, tx);
-  return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId: records[0].operationId }), records, submission });
+  const { operationId } = records[0], publication = publications.get(operationId), submission = submissionOf(kept, lane, tx);
+  return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId, ...(publication ? { suspensionOf: [publication] } : {}) }), records, submission });
 }
 
 // The records of the kit effect-history `lane`; an unreadable lane refuses retained-signature with its read error as the cause.
@@ -389,11 +439,11 @@ export async function dispatchRetainedListingCreate({ session, runCreate, histor
   const withheldReopen = sellerWithheldReopen(session);
   if (withheldReopen === null) throw new TypeError('the retained dispatch needs a session a seller wallet-session port finalized');
   if (history?.signed == null) throw historyUnavailable(new TypeError('no retained Listing CREATE was found'));
-  const { tx, lane, operationId } = history.signed, totalOs = signedDebitOs(tx);
+  const { tx, lane, operationId, suspensionOf } = history.signed, totalOs = signedDebitOs(tx);
   if ((await approve(retainedListingApproval(tx, totalOs))) !== true) throw new OperationError('not-authorized', 'the operator did not approve the retained Listing CREATE; nothing was sent');
   const { network, chainIdentity } = session.transport.pins;
   return session.transport.withWalletNonceLock({ owner: tx.content.from, network, chainIdentity }, () => runCreate(
-    { operationId, lane: SELLER_WALLET_LANE, operationClass: 'job-create', currentAuthorization, debitOs: totalOs },
+    { operationId, ...(suspensionOf ? { suspensionOf } : {}), lane: SELLER_WALLET_LANE, operationClass: 'job-create', currentAuthorization, debitOs: totalOs },
     ({ guardedSigner }) => {
       const scope = { operationId, lane, hash: tx.hash, operationClass: 'job-create', currentAuthorization };
       const capability = signedHeldListingCreate ? withheldReopen.registerListingSignedHeld(scope) : withheldReopen.register(scope);
@@ -412,16 +462,44 @@ export async function capabilityStep(name, build) {
 // The seller.json field a Listing term comes from.
 const termField = (term) => (term === 'publicEndpoint' ? 'publicOrigin' : `listing.${term}`);
 
+// Paid orders need the service their Listing was published with, so that comes before any new Listing.
+const RESTORE_SERVICE_ADVICE = 'restore the text or module this Listing was published with, so that open orders can be delivered; use a new listingId only for new sales';
+
+// The report size of the loaded `text-module`; a size refusal of a published Listing also says to restore its module.
+function publishedModuleSize(config, sellerClaim, version, produce, expectedSizeBytes) {
+  try { return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes }); } catch (error) {
+    if (['service_report_size_required', 'service_report_size_mismatch', 'service_module_async', 'service_report_invalid'].includes(error?.code)) error.hint = 'restore-published-service';
+    throw error;
+  }
+}
+
+function sizeMismatchError(listing) {
+  const missing = listing.offering.deliverable.expectedSizeBytes === undefined;
+  const error = new OperationError('listing_expected_size_mismatch', missing
+    ? 'the published Listing declares no expectedSizeBytes, so no order can be open on it; publish with a new listingId'
+    : `the published Listing expectedSizeBytes differs from the configured service report size; ${RESTORE_SERVICE_ADVICE}`);
+  if (missing) error.detail = 'missing-size';
+  error.hint = missing ? 'publish-with-new-listing-id' : 'restore-published-service';
+  return error;
+}
+
 /**
- * Checks that seller.json describes `listing`: its `publicOrigin` and every `listing` term must equal the Listing's own.
- * Throws SellerConfigError `seller_config_listing_mismatch` whose `field` lists each differing field, comma-separated, or `$`
- * (with the cause) for a Listing the kit does not build. Reads nothing else.
+ * Checks that seller.json describes `listing`: its `publicOrigin`, every `listing` term and the report size must equal the
+ * Listing's own. Throws SellerConfigError `seller_config_listing_mismatch` whose `field` lists each differing field,
+ * comma-separated, or `$` (with the cause) for a Listing the kit does not build, and OperationError
+ * `listing_expected_size_mismatch` when only `expectedSizeBytes` is missing or differs. Reads nothing else.
  */
-export function assertConfigMatchesListing(config, listing) {
+export function assertConfigMatchesListing(config, listing, resolvedSize, { deferModuleSize = false } = {}) {
   let fromListing;
   try { fromListing = listingTermsFromListing(listing); } catch (cause) { throw new SellerConfigError('seller_config_listing_mismatch', '$', cause); }
-  const fromConfig = listingTermsFromConfig(config, fromListing.seller);
-  const differing = Object.keys(fromListing).filter((term) => canonicalize(fromListing[term]) !== canonicalize(fromConfig[term]));
+  const fromConfig = listingTermsFromConfig(config, fromListing.seller, listing.listingVersion, resolvedSize);
+  const differing = differingListingTerms(fromListing, fromConfig);
+  if (differing[0] === 'expectedSizeBytes') {
+    if (fromListing.expectedSizeBytes === undefined) throw sizeMismatchError(listing);
+    if (deferModuleSize && config.service.kind === 'text-module' && resolvedSize === undefined) return;
+    if (fromConfig.expectedSizeBytes !== undefined) throw sizeMismatchError(listing);
+    return;
+  }
   if (differing.length > 0) throw new SellerConfigError('seller_config_listing_mismatch', differing.map(termField).join(','));
 }
 
@@ -441,20 +519,20 @@ export async function listenerOptions(config) {
   return { ...listener, tls: { cert, key } };
 }
 
-// The stage-5 Listing of seller.json's Listing, confirmed: stored, validly signed by its seller, described by seller.json and read
+// The stage-5 record of seller.json's Listing, confirmed: stored, validly signed by its seller, described by seller.json and read
 // back from chain through a passive reader against its stored reference and signed projection. Writes nothing and recovers nothing.
-async function confirmPublishedListing(dataDirectory, config, connection) {
+async function confirmPublishedStage(dataDirectory, config, connection) {
   const published = (await readListingPublication(dataDirectory, config.listing.listingId)).find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) throw listingRefusal('seller_listing_unpublished');
   const { listing } = published;
   if (!signedListingValid(listing, listing.seller?.identity?.presentedBy)) throw listingRefusal('seller_listing_signature_invalid');
-  assertConfigMatchesListing(config, listing);
-  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl });
+  assertConfigMatchesListing(config, listing, undefined, { deferModuleSize: true });
+  const reader = createPassiveListingReader({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl, keptBy: keptCreatesIn(dataDirectory) });
   try {
     await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing, expectedReference: published.reference,
       signedProjection: published.signedProjection });
   } finally { await reader.close(); }
-  return listing;
+  return published;
 }
 
 // The seller key at seller.json's keyPath, opened for the Listing's seller with `identity`'s derivation.
@@ -479,8 +557,9 @@ async function keyRecordBytes(keyPath) {
 }
 
 /**
- * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`. Before
- * returning it checks the kit guard, `now` and `enrollmentSourceFactory` (functions), the enrollment trust pin, the receipt fee
+ * Returns the capability factory `buildCapabilities(lease)` startSellerHost runs for the parsed, complete `config`, whose
+ * `sellerApproval` is resolved (sellerApprovalFromConfig). Before returning it checks the kit guard, `now` and
+ * `enrollmentSourceFactory` (functions), a resolved `sellerApproval`, the enrollment trust pin, the receipt fee
  * ceilings and the node connection (`fetchImpl`). The factory runs under the host's state lock and, in order:
  * 1. Confirms the Listing: stage 5 must be stored (seller_listing_unpublished), its signature valid for its seller
  *    (seller_listing_signature_invalid), seller.json must describe it (seller_config_listing_mismatch), and a passive reader must
@@ -488,54 +567,69 @@ async function keyRecordBytes(keyPath) {
  * 2. Opens the seller key for the Listing's seller with `identity` (the key's own seller_key_* refusals).
  * 3. Builds the listener, open buyer access over the lease's admission buyer reader and the deliverable producer, each in its
  *    capabilityStep.
- * 4. Builds the approvers (createSellerApprovers, with `authorizeManual`, the lease's manual approval signal and the port's payment
- *    observer), whose stop the lease calls once (seller_manual_approval_unavailable in manual mode).
+ * 4. Builds the approvers and opens their approval channel (createSellerApprovers, with the lease's manual approval signal and the
+ *    port's payment observer), whose stop the lease calls once. A channel refusal `report_limit_exceeded` refuses the start as it
+ *    is; any other failure refuses seller_capability_unavailable{approval} with it as the cause.
  * 5. Opens the enrollment source `enrollmentSourceFactory(...)` and the production wallet-session port, each in its step, with
- *    `readDeploymentEvidence` and the journal mode of sellerJournalMode.
+ *    `readDeploymentEvidence` and the journal mode of sellerJournalMode, then works out the last time a new order still fits the
+ *    deployment evidence (lastNewOrderAt), in a step of its own.
  * Everything opened is registered with the lease, which closes it on a failed start. The result holds the port, its artifact
  * anchor, the key as signer, the Listing, the listener, buyer access, producer, a delivery schema verifier for the Listing's schema
- * (valid only for the seller's own purchased report), enrollment source, maxJobs, maxRecords, `now`, the receipt fee ceilings and
- * an `afterFinalize` hook. The hook binds the approvers to the finalized session's transport binding,
+ * (valid only for the seller's own purchased report), enrollment source, maxJobs, maxRecords, `now`, the receipt fee ceilings, `newOrdersUntil` and
+ * an `afterFinalize` hook. The hook binds the approvers to the finalized session's transport binding, then binds their testnet
+ * Listing admission to that session and the confirmed stage-5 record (bindFinalizedAdmission),
  * then resolves the six session capabilities of buildSessionCapabilities (with `railAuthority`), each in its capabilityStep.
  * Throws KitOperationGuardError, TypeError, SellerConfigError seller_config_incomplete or seller_config_invalid, or
  * transport_mismatch, before anything opens.
  */
-export function createSellerCapabilityFactory(config, { identity, authorizeManual, now, railAuthority, readDeploymentEvidence, enrollmentSourceFactory,
+export function createSellerCapabilityFactory(config, { identity, now, railAuthority, readDeploymentEvidence, enrollmentSourceFactory,
   fetchImpl = globalThis.fetch }) {
   assertKitOperationAdmitted('createSellerCapabilityFactory');
   if (typeof now !== 'function' || typeof enrollmentSourceFactory !== 'function') throw new TypeError('now and enrollmentSourceFactory must be functions');
+  // The approvers and the wallet session both read this one mode.
+  if (config.sellerApproval === null) throw new TypeError('sellerApproval must be resolved with sellerApprovalFromConfig before the factory');
   const trustedNode = sellerEnrollmentTrustPin(config), receiptFeeCeilings = sellerReceiptFeeCeilings(config);
   const connection = sellerNodeConnection(config, { fetchImpl });
   return async (lease) => {
     const { dataDirectory } = lease;
-    const listing = await confirmPublishedListing(dataDirectory, config, connection);
+    const stage5 = await confirmPublishedStage(dataDirectory, config, connection), { listing } = stage5;
     const key = await openConfiguredKey(dataDirectory, config, identity, listing.seller.identity.presentedBy);
     lease.register(() => key.close());
     const listener = await capabilityStep('listener', () => listenerOptions(config));
     const buyerAccess = await capabilityStep('buyerAccess', () => createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: lease.admissionBuyerForJob,
       buyerLookupReady: lease.admissionBuyerLookupReady }));
     const deliverableProducer = await capabilityStep('deliverableProducer', () => loadServiceProducer(config.service, key.claim));
+    if (config.service.kind === 'text-module') {
+      const expectedSizeBytes = publishedModuleSize(config, key.claim, listing.listingVersion, deliverableProducer, listing.offering.deliverable.expectedSizeBytes);
+      assertConfigMatchesListing(config, listing, expectedSizeBytes);
+    }
     // The policy observes payments through the port built below; it decides nothing before the binding, after finalize.
     let port = null;
-    const approvers = createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions,
-      observePayment: (query, options) => port.observePayment(query, options), artifactAuthority: sellerPublicationAuthority(), authorizeManual,
-      manualApprovalSignal: lease.manualApprovalSignal, now });
+    // Not a capabilityStep: a channel whose pending asks are over the read bound refuses the start under its own code.
+    let approvers;
+    try {
+      approvers = await createSellerApprovers({ config, dataDirectory, claim: key.claim, listing, buyerAccess, sellerSessions: lease.sellerSessions,
+        observePayment: (query, options) => port.observePayment(query, options), artifactAuthority: sellerPublicationAuthority(),
+        manualApprovalSignal: lease.manualApprovalSignal, now });
+    } catch (cause) { throw cause?.code === 'report_limit_exceeded' ? cause : capabilityUnavailable('approval', cause); }
     lease.register(() => undefined, undefined, { stop: approvers.stop });
     const enrollmentSource = await capabilityStep('enrollmentSource', () => enrollmentSourceFactory({ endpoint: connection.endpoint, fetchImpl: connection.fetchImpl,
       transportAuthority: connection.transportAuthority, claim: key.claim, listingPin: listingPin(listing), trustedNode, clock: { now } }));
     lease.register(() => enrollmentSource.close());
     const journalMode = sellerJournalMode(dataDirectory);
     port = await capabilityStep('walletSession', () => createSellerWalletSession({ ...connection, signer: { claim: key.claim, sign: key.sign },
-      loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: 'policy', journalMode,
+      loadKeyRecord: () => keyRecordBytes(config.keyPath), approve: approvers.approve, approvalMode: config.sellerApproval.mode, journalMode,
       publications: sellerPublications(sellerPublicationAuthority()), clock: { now }, buyerAccess, participantImplementations: enrollmentSource,
       sessionOf: lease.sellerSessions.durableSessionOf, readDeploymentEvidence }));
+    const newOrdersUntil = await capabilityStep('deploymentRecord', () => lastNewOrderAt({ readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit }));
     const afterFinalize = async ({ session, binding, observeIdentity, lease: hookLease }) => {
       approvers.bindSourceBinding(session.transport.transportBinding);
+      approvers.bindFinalizedAdmission({ stage5, session, binding, observeIdentity });
       return buildSessionCapabilities({ session, binding, observeIdentity, lease: hookLease, walletSession: port, key, listing, buyerAccess, now, railAuthority },
         { step: capabilityStep });
     };
     return { walletSession: port, artifactAnchor: port.artifactAnchor, signer: key, listing, listener, buyerAccess, deliverableProducer,
       deliverySchemaVerifier: purchasedReportSchema(listing, key.claim), participantImplementations: enrollmentSource, maxJobs: config.maxJobs,
-      maxRecords: config.maxRecords, now, receiptFeeCeilings, afterFinalize };
+      maxRecords: config.maxRecords, now, receiptFeeCeilings, newOrdersUntil, afterFinalize };
   };
 }

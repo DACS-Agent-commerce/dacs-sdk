@@ -11,11 +11,19 @@ export function walletLane({ network, chainIdentity, address }) {
   return JSON.stringify([network, chainIdentity, address]);
 }
 
+/** Returns the lane of the one key-call row of the CREATE at `nativeAddress`, which already contains the nonce. */
+export function keyCallLane({ network, chainIdentity, address, nativeAddress }) {
+  return JSON.stringify([network, chainIdentity, address, nativeAddress]);
+}
+
 /** Returns the lane's journal key; throws TypeError('wallet_lane_invalid') for an empty or non-string lane. */
 export function walletLaneKey(lane) {
   if (typeof lane !== 'string' || !lane) throw new TypeError('wallet_lane_invalid');
   return WALLET_PREFIX + lane;
 }
+
+/** Returns whether `key` is the journal key of a wallet lane. */
+export const isWalletLaneKey = (key) => key.startsWith(WALLET_PREFIX);
 
 /**
  * Returns get, put and withWalletLock over the caller's journal.

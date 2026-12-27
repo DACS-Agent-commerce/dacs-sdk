@@ -95,11 +95,11 @@ describe("the store's recovery of an expired pay-dem intent", () => {
     await expect(outcomeOf(request)).resolves.toBeNull();
   });
 
-  it("a recovered success takes its fee from the node and the journal, not from the reconciler", async () => {
+  it("a recovered success takes its fee from the node, not from the reconciler", async () => {
     setConfirmedFee(DECLARED_FEE);
     const request = requestFor("expired-fees");
     await payAndLoseOutcome(request);
-    expect(journal[0]).toMatchObject({ confirmedRecordFeeOs: "2000000000" });
+    expect(journal[0]).not.toHaveProperty("confirmedRecordFeeOs");
 
     const misreporting = await restartedBridge({ reconcile: reconcileByKeyReporting({ networkFeeOs: "1" }) });
     await expect(misreporting.bridge(request)).rejects.toThrow("the reported fee differs from the debit the node record shows");
@@ -107,9 +107,11 @@ describe("the store's recovery of an expired pay-dem intent", () => {
     await expect(outcomeOf(request)).resolves.toBeNull();
 
     const silent = await restartedBridge({ reconcile: reconcileByKey, restartNumber: 2 });
-    await expect(silent.bridge(request)).resolves.toMatchObject({ ok: true, networkFeeOs: NODE_DEBIT_FEE, recordFeeOs: "2000000000" });
+    await expect(silent.bridge(request)).resolves.toMatchObject({ ok: true, networkFeeOs: NODE_DEBIT_FEE });
     expect(silent.effects()).toMatchObject({ outcomes: 1, signed: 1, broadcastCalls: 1 });
-    await expect(outcomeOf(request)).resolves.toMatchObject({ networkFeeOs: NODE_DEBIT_FEE, recordFeeOs: "2000000000" });
+    const persisted = await outcomeOf(request);
+    expect(persisted).toMatchObject({ networkFeeOs: NODE_DEBIT_FEE });
+    expect(persisted).not.toHaveProperty("recordFeeOs");
   });
 
   it("a checked recovered success whose outcome write fails is checked again on the next recovery and nothing is sent", async () => {
@@ -167,6 +169,7 @@ interface RecordedTransaction {
   hash: string;
   blockNumber: number;
   content: { from: string; to: string; data: unknown[] } & Record<string, unknown>;
+  signature: { type: string; data: string };
 }
 const RECORDED_HASH = "330dcf1dac0839ebc138d5e2a0db6db7b9567d769c8d4bd987b0d72d7d905918";
 const RECORDED_PAYER = "c0a58599ceaeba18f9c450133631cce4c45f4dc7a59c8026331504da3a913c2a";
@@ -178,12 +181,14 @@ const recorded = (): RecordedTransaction => structuredClone(node2.getTxByHash[RE
 /** The Demos stand-in signs, confirms and reads back the recorded transfer. */
 function answerWithRecordedTransfer() {
   setWalletAddress(`0x${RECORDED_PAYER}`);
-  const { content } = recorded();
+  const { content, signature } = recorded();
   // The wallet signs the post-fork wire amount as an OS string; the node's
-  // projection of the same send carries it as a number.
+  // projection of the same send carries it as a number. The signature is the
+  // recorded one, which the payer made over this hash.
   demosSdk.transfer.mockResolvedValue({
     hash: RECORDED_HASH,
     content: { type: "native", from: content.from, to: content.to, amount: "9500000000", nonce: RECORDED_NONCE, data: content.data },
+    signature,
   });
   demosSdk.confirm.mockResolvedValue({ response: { data: { transaction: { hash: RECORDED_HASH, content } } } });
   demosSdk.nodeCall.mockResolvedValue({ state: "included", blockNumber: RECORDED_BLOCK });

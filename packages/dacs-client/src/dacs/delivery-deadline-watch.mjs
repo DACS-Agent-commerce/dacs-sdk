@@ -1,3 +1,4 @@
+import { PAY_DEM_UNCONFIRMED_AFTER_DEADLINE } from '@kynesyslabs/dacs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
@@ -10,6 +11,18 @@ export const verifiedDelivery = (p) => p?.delivery && ['verified', 'delivery-rea
 const deadlineOf = (operation) => operation.state?.protocol?.agreement?.artifact?.terms?.deadline;
 const validDeadline = (deadline) => Number.isSafeInteger(deadline) && deadline >= 0 && deadline <= 8640000000000000;
 
+/** Return guidance for the current unresolved DEM hash, or null when the normal purchase guidance applies. */
+export function unconfirmedPayment(operation, coords, now) {
+  const txHash = coords?.reportedTxHash, read = coords?.observation;
+  if (operation.terms.rail !== 'demos-native:DEM' || !['broadcast_reported', 'payment_uncertain'].includes(operation.status)
+      || coords?.verifiedAt || !txHash || read?.txHash !== txHash) return null;
+  const status = read.observation?.status;
+  if (!['not-found', 'pending', 'unavailable'].includes(status) && !(status === 'included' && read.txNonce === null)) return null;
+  const deadline = deadlineOf(operation);
+  if (!validDeadline(deadline) || !(now() > deadline || read.paymentDeadlinePassed === true)) return null;
+  return { ...PAY_DEM_UNCONFIRMED_AFTER_DEADLINE, txHash };
+}
+
 export function deliveryDeadlineView(operation, { now = () => Date.now(), enabled = false } = {}) {
   const p = operation.state?.protocol, stored = p?.deliveryDeadline;
   const deadline = stored?.overdue?.deadline ?? deadlineOf(operation);
@@ -19,7 +32,7 @@ export function deliveryDeadlineView(operation, { now = () => Date.now(), enable
   const overdue = stored?.overdue, later = stored?.laterDelivery;
   let message;
   if (overdue) message = `${prefix} The host's local report at ${validDeadline(overdue.checkedAt) ? new Date(overdue.checkedAt).toISOString() : 'an unavailable historical time'} says no Deliverable from the seller was present. Demos can't prove a record is absent, so this remains a host observation, not a recorded fault. Nothing has been refunded. Do not pay again.`;
-  else if (pastDueMs > 0) message = verifiedDelivery(p) ? `${prefix} Delivery is verified.` : `${prefix} Delivery is not confirmed yet. verify_deal records the payment transfer and, while purchase actions are held, then answers profile_not_admitted; get_purchase_status shows the saved result. Delivery checking remains held.`;
+  else if (pastDueMs > 0) message = verifiedDelivery(p) ? `${prefix} Delivery is verified.` : `${prefix} Delivery is not confirmed yet. verify_deal records the payment transfer and, while purchase actions are held, then answers profile_not_admitted; get_purchase_status shows the saved result. Delivery checking is held while purchase actions are held.`;
   const deliveryMessage = later ? (!validDeadline(later.deliveredAt) ? 'The historical delivery time is unavailable.' : later.deliveredAt <= deadline
     ? `A Deliverable was verified later, and its ${later.deliveredAtSource} delivery time is within the deadline: the earlier check had not seen it yet.`
     : `A Deliverable was verified after the deadline (${later.deliveredAtSource} time ${new Date(later.deliveredAt).toISOString()}). The earlier observation stays recorded.`) : undefined;

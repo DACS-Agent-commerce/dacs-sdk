@@ -1086,7 +1086,8 @@ function validateAgreementBindingForPattern(
     !Number.isSafeInteger(deadlineSeconds) ||
     (deadlineSeconds ?? 0) <= 0 ||
     !isSafeTime(input.committedAt) ||
-    agreement.generatedAt > input.committedAt ||
+    // The commitment holds the Agreement's hash, which proves the order of the two.
+    // `generatedAt` is the buyer's clock and is not compared with the block's time.
     input.committedAt < listing.validity.notBefore ||
     (listing.validity.notAfter !== undefined &&
       input.committedAt > listing.validity.notAfter)
@@ -1454,6 +1455,9 @@ function validateAuthoritativeTime(
   if (
     !Number.isSafeInteger(finalizedLimit) ||
     selected.agreement.terms.deadline > finalizedLimit ||
+    // No payment can be in time for a commitment whose own block is after the
+    // deadline, so it is refused here, before the buyer pays.
+    committedAt > selected.agreement.terms.deadline ||
     (selected.listing.validity.notAfter !== undefined &&
       selected.listing.validity.notAfter < committedAt)
   ) {

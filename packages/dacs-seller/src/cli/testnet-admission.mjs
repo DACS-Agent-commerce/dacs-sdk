@@ -5,12 +5,12 @@
 // admission record (node endpoint, block height, the Listing's exact canonical bytes and their SHA-256) is written to stdout.
 // A present revocation marker stays revoked, every other unavailable answer stays unavailable, and any other chain is untouched.
 import { canonicalize, decodeDemosAnchorReceiptProof, sha256Hex } from '@kynesyslabs/dacs';
-import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { authenticatedListingReadback } from '../devnet-demo/listing.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 
-const TESTNET_CHAIN_IDENTITY = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 // The one surface the exception admits: the node's revocation read missing the marker's name index.
 const NAME_INDEX_MISS = Object.freeze({ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: 'name-index-miss' });
 const BLOCK_HEIGHT = /^[1-9][0-9]*$/;
@@ -51,14 +51,16 @@ const writeLine = (stdout, line) => new Promise((resolve, reject) => {
  */
 export function createTestnetAdmission({ sessionAdmission, chainIdentity, observeIdentity, reader, logicalAddress, listing, reference, signedProjection, endpoint, stdout, now }) {
   assertKitOperationAdmitted('createTestnetAdmission');
-  if (chainIdentity !== TESTNET_CHAIN_IDENTITY) return sessionAdmission;
+  const network = rememberNetwork();
+  if (chainIdentity !== networkIdentityRecord().chainIdentity) return sessionAdmission;
   const pin = canonicalize(listingPin(listing));
 
   async function admitListing(query, { signal, timeoutMs } = {}) {
+    network.assertSame();
     if (canonicalize(query?.listingPin ?? null) !== pin) throw new TypeError('the query names another Listing');
-    if (await observeIdentity({ signal, timeoutMs }) !== TESTNET_CHAIN_IDENTITY) throw new TypeError('the node does not read as the approved testnet');
+    if (await observeIdentity({ signal, timeoutMs }) !== networkIdentityRecord().chainIdentity) throw new TypeError('the node does not read as the approved testnet');
     const { receipt } = await authenticatedListingReadback({ reader, logicalAddress, listing, expectedReference: reference, signedProjection });
-    if (decodeDemosAnchorReceiptProof(receipt).chainIdentity !== TESTNET_CHAIN_IDENTITY) throw new TypeError('the Listing receipt is for another chain');
+    if (decodeDemosAnchorReceiptProof(receipt).chainIdentity !== networkIdentityRecord().chainIdentity) throw new TypeError('the Listing receipt is for another chain');
     const listingCanonical = canonicalize(listing);
     await writeLine(stdout, `${JSON.stringify({ testnetListingAdmission: { endpoint, blockHeight: receiptHeight(receipt), listingCanonical,
       listingSha256: sha256Hex(Buffer.from(listingCanonical, 'utf8')) } })}\n`);

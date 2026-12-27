@@ -7,7 +7,7 @@ import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { openKeylessInnerTransport } from './keyless-inner-transport.mjs';
 import { relayPassContext } from './pass-context.mjs';
 
-const RELAY_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'];
+const RELAY_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce', 'getLastBlockNumber'];
 const RELAY_EXECUTE_STAGES = ['confirmTx', 'broadcastTx'];
 // The exact members of each wallet phase the relay forwards; a signature request may also name its transfer.
 const WALLET_PHASE_KEYS = Object.freeze({ bind: ['phase', 'address'], signature: ['phase', 'address', 'binding'], broadcast: ['phase', 'address', 'leaseId', 'hash'],
@@ -28,7 +28,7 @@ function checkWalletRequest(request, phases) {
   return named ? { ...request, transfer: { ...request.transfer } } : { ...request };
 }
 
-// Whether `body` is one of the three preparation reads (taking no relay check) or else one confirmTx or broadcastTx (taking at most one).
+// Whether `body` is a preparation read (taking no relay check) or one confirmTx or broadcastTx (taking at most one).
 function isPreparationRead(body, relay) {
   const call = Array.isArray(body?.params) && body.params.length === 1 ? body.params[0] : null;
   if (body?.method === 'nodeCall' && RELAY_NODE_READS.includes(call?.message) && relay.length === 0) return true;
@@ -57,11 +57,12 @@ function assertNotStopped(stopped) {
  *
  * `walletBinding(request, headers)` takes the wallet phases `bind`, `signature` (with an optional `transfer`), `broadcast`, `release` and
  * `readback`, each with exactly its own members; `binding(request)` takes only a `readback`, which also runs while purchase actions are held.
- * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters` or `getAddressNonce` node call, and `rpc(body, headers,
+ * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters`, `getLastBlockNumber` or `getAddressNonce` node call, and `rpc(body, headers,
  * {currentAuthorization})` one `confirmTx` or `broadcastTx`; the transport sends it only when `stopped()` answers `false` and
- * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation may have reached the node unanswered
- * reject `eb_readback_required`, also after a restart: read them back and sign new ones. `close()` drains calls in flight; later calls reject
- * `transport_closed`.
+ * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation outcome is unknown, or that another
+ * operation already confirmed, reject `eb_readback_required`, also after a restart. `binding` readback only reads an issued broadcast and
+ * rejects `not_issued` for a confirmation alone; to try again when no broadcast was issued, have the wallet sign new bytes. `close()` drains
+ * calls in flight; later calls reject `transport_closed`.
  *
  * Rejects at construction with TypeError(admission_required | admission_input_untrusted | keyless_relay_options_invalid |
  * keyless_relay_fee_ceiling_invalid | keyless_relay_stop_invalid | keyless_relay_owner_invalid | keyless_relay_journal_invalid) and

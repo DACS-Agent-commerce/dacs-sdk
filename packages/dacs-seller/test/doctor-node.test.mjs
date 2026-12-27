@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { TP1_APPROVED_IDENTITY_RECORD, bindTp1Profile, canonicalNodeEndpoint } from '@kynesyslabs/dacs/wire';
 import { createNodeTransportOwner } from '@kynesyslabs/dacs-client/node-wallet';
@@ -69,6 +70,16 @@ test('openDoctorNode makes one owner with the production reader, fixed transport
   const closure = JSON.parse(child.stdout.trim().split('\n').at(-1));
   assert.ok(closure.some((url) => url.endsWith('/connection-authority.mjs')), 'the hook saw the doctor\'s own imports');
   assert.deepEqual(closure.filter((url) => /node:sqlite|better-sqlite3|seller-node-wallet\.mjs|durable-journal\.mjs/.test(url)), []);
+});
+
+test('the doctor observes the approved chain from the node\'s recorded replies: the four-field block-zero error, the string "0" genesis, blocks one and two', async (t) => {
+  const { node, doctor } = doctorWorld(t), heights = [];
+  const recorded = new Map([[0, 'tp1-node-observations/block0-2026-10-20.json'], ['0', 'tp1-node-observations/genesis-string-zero-2026-10-20.json'],
+    [1, 'tp1-node-observations/block1-2026-10-20.json'], [2, 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']]
+    .map(([height, file]) => [height, JSON.parse(readFileSync(new URL(`../../../conformance/${file}`, import.meta.url), 'utf8')).body]));
+  node.intercept = ({ call }) => { heights.push(call.data.blockNumber); return jsonResponse(recorded.get(call.data.blockNumber)); };
+  assert.equal((await doctor.observer.observe()).chainIdentity, CHAIN);
+  assert.deepEqual(heights, [0, '0', 1, 2]);
 });
 
 test('at the merged build base and through the installed `@kynesyslabs/dacs/wire` export, canonicalNodeEndpoint returns the unchanged canonical HTTP root with TP1_APPROVED_IDENTITY_RECORD.chainIdentity, returns null for HTTP with another or missing identity and for path-bearing or noncanonical roots, and retains canonical HTTPS behavior; openDoctorNode passes that identity to the updated client owner and admits that HTTP root, while direct createNodeTransportOwner with another or missing identity throws OperationError(\'transport_mismatch\'); the bound read checks the live node identity; a mutant that drops the identity condition fails; missing claim and invalid fetch refuse before network access', async (t) => {

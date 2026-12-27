@@ -6,7 +6,7 @@
 // Prints `qualification admitted: manifest <sha256>`, or one `qualification refused: <code>` line per refusal and exits 1.
 import { execFileSync } from "node:child_process";
 import { existsSync, realpathSync } from "node:fs";
-import { lstat, mkdir, mkdtemp, rm } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, realpath, rm } from "node:fs/promises";
 import { isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { sha256Hex } from "@kynesyslabs/dacs/canonical";
@@ -15,7 +15,8 @@ import { readPackedArchive } from "./publish-exact-local-registry.mjs";
 import {
   admitConsumedGraphs, admitQualifiedRelease, createReleaseNodeReader, QualificationManifestError, readAdmittedManifestFromEnvironment,
 } from "./qualification-manifest.mjs";
-import { consume, packages, RELEASE_PACKAGE_LABELS, validateArtifactSet, validateFiles, validateManifest } from "./release-checks.mjs";
+import { consume, loadPolicy, packages, RELEASE_PACKAGE_LABELS, validateArtifactSet, validateFiles, validateManifest } from "./release-checks.mjs";
+import { validatePolicy } from "./release-policy-rules.mjs";
 
 // The publisher's budget (scripts/publish-release-set.mjs): at most 40 minutes, ending 2 minutes before the job's 45-minute limit.
 const BUDGET_MAX_MS = 40 * 60_000;
@@ -71,18 +72,20 @@ async function readReleaseSet(artifactDir) {
   return { provenance, archives, sbomFiles };
 }
 
-// The release checks' strict validators over the admitted archives, which are not packed again.
-function validateAdmittedArchives(artifacts) {
+// The release checks' strict validators, under the admitted checkout's policy, over the admitted archives, which are not
+// packed again.
+function validateAdmittedArchives(artifacts, policy) {
   for (const { definition, manifest, files } of artifacts) {
-    validateManifest(manifest, definition);
+    validateManifest(manifest, definition, policy);
     validateFiles(definition, manifest, files);
   }
-  validateArtifactSet(artifacts, true);
+  validateArtifactSet(artifacts, true, policy);
 }
 
 /**
  * Admits the release set in `artifactDir` against the reviewed manifest in `env`, then runs strict consume and consumed-graph
- * admission on exactly those archives. `source` ({commit, tree, lockfileSha256, workflowCommit}) and `toolchain` ({node, npm})
+ * admission on exactly those archives. `source` ({commit, tree, lockfileSha256, workflowCommit, seller, sellerOrigin,
+ * driverSha256}) and `toolchain` ({node, npm})
  * are the caller's measurements; `readNodeBuild`, `consume` and `admitGraphs` are the node read, strict consume and graph
  * admission; `scratch` is consume's working directory and `log` its output. Each step runs only after the one before it
  * passed. Resolves `{ok: true, manifestSha256, graphs}` or `{ok: false, codes, causes}`; an error that is not a refusal rejects.
@@ -101,11 +104,18 @@ export async function admitDispatchedRelease({ env, artifactDir, source, toolcha
     const { packedManifest, tarball, files } = evidence.archives[definition.name];
     return { definition, manifest: packedManifest, tarball, files, releasable: true };
   });
-  try { validateAdmittedArchives(artifacts); } catch (cause) { return refusal(CONSUME_FAILED, cause); }
+  // Validate the working checkout's package policy again for strict consume.
+  let sourceRoot, policy;
+  try {
+    sourceRoot = await realpath(process.cwd());
+    policy = await loadPolicy(sourceRoot);
+    validateAdmittedArchives(artifacts, policy);
+  } catch (cause) { return refusal(CONSUME_FAILED, cause); }
   // A receipts directory from an earlier attempt must never be read as this run's receipt.
   const receiptsDirectory = join(artifactDir, "consumer-receipts");
   try { await mkdir(receiptsDirectory); } catch (cause) { return refusal(INPUT_INVALID, cause); }
-  try { await consume(artifacts, scratch, log, { outputDirectory: receiptsDirectory }); } catch (cause) { return refusal(CONSUME_FAILED, cause); }
+  try { await consume(artifacts, scratch, log, { policy, sourceRoot, outputDirectory: receiptsDirectory }); }
+  catch (cause) { return refusal(CONSUME_FAILED, cause); }
   let graphs;
   try { graphs = await admitGraphs({ manifest, receiptsDirectory }); } catch (error) { return refusalOf(error); }
   return { ok: true, manifestSha256, graphs };
@@ -117,9 +127,25 @@ const measured = (command, args) => execFileSync(command, args,
 // The checkout this process runs in, as `release:set:verify` measured it, and the runner's own workflow commit.
 async function measureCheckout(env) {
   const lock = await readBounded(join(process.cwd(), "package-lock.json"), EVIDENCE_MAX_BYTES);
+  const commit = measured("git", ["rev-parse", "HEAD"]);
+  const blob = name => execFileSync("git", ["--no-replace-objects", "cat-file", "blob", `${commit}:scripts/${name}`],
+    { timeout: MEASURE_TIMEOUT_MS, maxBuffer: EVIDENCE_MAX_BYTES, stdio: ["ignore", "pipe", "ignore"] });
+  const policy = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(blob("release-policy.json")));
+  try { validatePolicy(policy); }
+  catch (cause) {
+    if (!cause.field) throw cause;
+    throw new QualificationManifestError(INPUT_INVALID, `scripts/release-policy.json has an invalid ${cause.field}`,
+      { detail: { path: cause.field }, cause });
+  }
+  let driverSha256;
+  try { driverSha256 = sha256Hex(blob("qualification-client-driver.mjs")); }
+  catch (cause) {
+    throw new QualificationManifestError("qualification_driver_sha256_missing", "cannot measure driverSha256 at the frozen commit",
+      { detail: { path: "driverSha256" }, cause });
+  }
   return {
-    source: { commit: measured("git", ["rev-parse", "HEAD"]), tree: measured("git", ["rev-parse", "HEAD^{tree}"]), lockfileSha256: sha256Hex(lock),
-      workflowCommit: env.GITHUB_SHA },
+    source: { commit, tree: measured("git", ["rev-parse", "HEAD^{tree}"]), lockfileSha256: sha256Hex(lock), workflowCommit: env.GITHUB_SHA,
+      seller: policy.seller, sellerOrigin: policy.sellerOrigin, driverSha256 },
     toolchain: { node: process.version, npm: measured("npm", ["--version"]) },
   };
 }
@@ -131,7 +157,8 @@ async function main(args, env) {
   // A spent budget refuses before the checkout is read or any scratch directory is made.
   if (remainingMs(env) <= 0) return refusal(NODE_TIMEOUT);
   let checkout;
-  try { checkout = await measureCheckout(env); } catch (cause) { return refusal(INPUT_INVALID, cause); }
+  try { checkout = await measureCheckout(env); }
+  catch (cause) { return cause instanceof QualificationManifestError ? refusalOf(cause) : refusal(INPUT_INVALID, cause); }
   const scratch = await mkdtemp(join(env.RUNNER_TEMP, "dacs-admission-"));
   try {
     // Consume's output goes to stderr, so stdout holds only the admitted line.
@@ -151,7 +178,11 @@ function report(result) {
   for (const code of result.codes) {
     const cause = result.causes[code];
     const printed = typeof code === "string" && CODE.test(code) ? code : ADMISSION_FAILED;
-    process.stderr.write(`qualification refused: ${printed}${cause === undefined ? "" : ` cause=${causeClass(cause)}`}\n`);
+    const path = cause instanceof QualificationManifestError ? cause.detail?.path : undefined;
+    const field = /^(?:results\[\d+\]\.record\.)?(seller|sellerOrigin|jobId|driverSha256)$/.exec(path)?.[1];
+    const policy = path === "seller" || path === "sellerOrigin" ? " file=scripts/release-policy.json" : "";
+    const detail = field ? ` field=${field}${policy}` : "";
+    process.stderr.write(`qualification refused: ${printed}${detail}${cause === undefined ? "" : ` cause=${causeClass(cause)}`}\n`);
   }
   return 1;
 }
