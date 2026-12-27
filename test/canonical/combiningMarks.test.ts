@@ -105,6 +105,104 @@ it("matches the runtime's NFD for every code point", () => {
   }
 });
 
+it("allows publishListingCore to finish a draft with more than thirty marks while Agent.publishListing refuses before normalization", async () => {
+  const { publishListingCore } = await import("../../src/agent/publishListingCore.js");
+  const { listingDraftClaimReferencesArePublishable } = await import("../../src/agent/listingClaimReferences.js");
+  const { ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey } = await import("../../src/crypto/index.js");
+  const seed = Uint8Array.from(Buffer.alloc(32, 9));
+  const priv = privateKeyFromSeed(seed);
+  const owner = Buffer.from(rawPublicKey(publicKeyFromSeed(seed))).toString("hex");
+  const seller = `did:demos:agent:${owner}`;
+  const sign = (bytes: Uint8Array) => ed25519Sign(bytes, priv);
+  const overTitle = marks(31);
+  const draft = {
+    dacsVersion: "1" as const,
+    listingVersion: 1,
+    listingId: "item",
+    seller: {
+      identity: {
+        bundleVersion: "1" as const,
+        presentedBy: seller,
+        presentedAt: 1_780_000_000_000,
+        claims: [{ ref: seller }],
+        presentation: {
+          kind: "per-claim" as const,
+          signatures: [{ ref: seller, signature: "identity-presentation" }],
+        },
+      },
+      displayName: "Seller",
+      publicEndpoint: "https://seller.example/dacs",
+    },
+    offering: {
+      title: overTitle,
+      description: "Desc",
+      category: "data.finance",
+      tags: ["item"],
+      deliverable: { kind: "storage-program" as const },
+    },
+    buyerRequirement: { requirementVersion: "1" as const, required: [] },
+    pipeline: [
+      { kind: "negotiate-fixed-price" as const },
+      { kind: "commit-agreement" as const },
+      { kind: "pay-x402" as const, parameters: { rail: "x402:default" } },
+      { kind: "deliver-storage-program" as const },
+    ],
+    pricing: { kind: "fixed" as const, price: { amount: "1", currency: "USDC" } },
+    acceptedRails: [{ railId: "x402:default" }],
+    terms: { deadlineSecAfterCommit: 3_600 },
+    validity: { notBefore: 1_780_000_000_000 },
+  };
+  expect(() => listingDraftClaimReferencesArePublishable(draft)).not.toThrow();
+  const baseDeps = {
+    sign,
+    loadRailResolution: (input: typeof draft) => ({
+      trustPhase: "PA-1",
+      trustPolicyAcceptsPA1: true,
+      payPhases: input.pipeline
+        .filter((phase) => phase.kind.startsWith("pay-"))
+        .map((phase) => ({ kind: phase.kind, rail: (phase as { parameters?: { rail?: string } }).parameters?.rail })),
+      acceptedRails: input.acceptedRails,
+      registry: { state: "not-used", entries: [], definitions: [] },
+      inCodeDefinitions: [{
+        railId: "x402:default",
+        railVersion: 1,
+        phaseHandler: "pay-x402",
+        governanceAnchoring: "in-code",
+        signatureValid: true,
+      }],
+    }),
+    writeArtifact: async () => ({ address: "stor-1", txRef: "tx-1" }),
+  };
+  // publishListingCore leaves the combining-mark check to callers so retained signatures can finish.
+  await expect(publishListingCore(draft, {
+    ...baseDeps,
+    scanOwnAnchorsByNamePrefix: async () => ({ status: "ok", anchors: [] }),
+  } as never)).resolves.toMatchObject({ ref: "stor-1" });
+
+  // Agent.publishListing checks a new draft before its first normalization.
+  const { buildAgent } = await import("../../src/agent/Agent.js");
+  const { createInMemoryBindingStore } = await import("../../src/discovery/index.js");
+  const bindings = createInMemoryBindingStore();
+  const agent = buildAgent({
+    sign,
+    getAddress: () => owner,
+    scanOwnAnchorsByNamePrefix: async () => ({ status: "ok", anchors: [] }),
+    anchorWriteOnce: async () => ({ address: "stor-1", txRef: "tx-1" }),
+  } as never, {
+    demosRpc: "mem",
+    wallet: "connected-signer",
+    bindings: { index: bindings, publisher: bindings },
+    loadListingRailResolution: baseDeps.loadRailResolution,
+  } as never);
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(agent.publishListing(draft)).rejects.toMatchObject({ code: "canonical.combining_mark_limit" });
+    expect(spy.mock.instances).not.toContain(overTitle);
+  } finally {
+    spy.mockRestore();
+  }
+});
+
 it("checks the combining-mark limit before normalizing a received wire profile", async () => {
   const wire = await import("../../src/wire/index.js");
   const local = { endpoint: "https://unverified.example/", transportAuthority: "test", connectionId: "generation-1" };
@@ -179,3 +277,22 @@ it("canonicalizes long retained runs with bounded normalization calls", () => {
   }
 });
 
+it("waits for owner history matching the complete Listing before repeating a version", async () => {
+  const { assertNewListingText } = await import("../../src/agent/newListingText.js");
+  const draft = { listingId: "item", listingVersion: 1, seller: { identity: { presentedBy: "seller" } },
+    offering: { title: "Test" + marks(31) } };
+  const limit = { code: "canonical.combining_mark_limit" };
+  const check = (value: Record<string, unknown> | null) => assertNewListingText(draft as never,
+    async programName => ({ status: "ok", anchors: value ? [{ programName, address: "stored", value }] : [] }));
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(check(null)).rejects.toMatchObject(limit);
+    await expect(check({ ...draft, offering: { title: "Other" + marks(31) } })).rejects.toMatchObject(limit);
+    expect(spy.mock.instances).not.toContain(draft.offering.title);
+    await expect(check({ ...draft, signature: "stored" })).resolves.toBeUndefined();
+    await expect(assertNewListingText(draft as never, async () => ({ status: "indeterminate", reason: "unavailable" })))
+      .rejects.toMatchObject({ cause: limit });
+  } finally {
+    spy.mockRestore();
+  }
+});
