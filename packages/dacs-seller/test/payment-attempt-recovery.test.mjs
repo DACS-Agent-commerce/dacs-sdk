@@ -1,3 +1,5 @@
+import Database from 'better-sqlite3';
+import { closeUnpaidOrderWithin } from '../src/dacs/unpaid-order-line.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -137,6 +139,26 @@ else if (process.argv[2] === 'observe') {
   } finally { store.close(); lock.release(); }
 } else {
   paymentChargeCases({ order, paymentState, payload, body, charge });
+  for (const proof of [false, true]) test(`unpaid order accounting with ${proof ? 'a payment transaction' : 'an unconfirmed proof'}`, t => {
+    const db = new Database(':memory:');
+    t.after(() => db.close());
+    db.exec(`CREATE TABLE kit_reservations (key, operationId, route, requestHash, state, jobId);
+      INSERT INTO kit_reservations VALUES ('key','id','route','hash','pending','job');
+      CREATE TABLE kit_payment_transactions (jobId);
+      CREATE TABLE allocations (jobId);
+      INSERT INTO allocations VALUES ('job');
+      BEGIN IMMEDIATE`);
+    const allocated = () => db.prepare('SELECT count(*) AS n FROM allocations').get().n;
+    if (proof) db.exec("INSERT INTO kit_payment_transactions VALUES ('job')");
+    const finish = closeUnpaidOrderWithin({ db, inspect: () => ({ state: 'pending' }) }, {
+      jobId: 'job', seller: 'seller', proof: 'ab'.repeat(32),
+      proven: () => { assert.equal(allocated(), 0); return proof; },
+    }, () => db.exec('DELETE FROM allocations'));
+    assert.equal(finish([]), false);
+    db.exec('COMMIT');
+    assert.equal(allocated(), 1);
+  });
+
 
   test('a verified handover uses the retained payment slot when general capacity is full', async t => {
     const w = await order(t, 'result', 1 + 4 * SLOT_UNITS);

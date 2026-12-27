@@ -51,7 +51,7 @@ export function lineCompleted(db, jobId, operationId) {
 }
 
 // Check the answers and proof before returning this order's place. The proof sees the allocation cleanup in this
-// transaction. If the read fails, only that cleanup is undone. Store writes and commit failures still abort the transaction.
+// transaction. Finish the returned check in this transaction so cleanup and the line take effect together.
 // The returned function checks the accounting again after all the caller's changes, before replacing any rows.
 export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, proven }, release) {
   if (!db.inTransaction) throw new TypeError('an unpaid order is closed in the store transaction');
@@ -65,18 +65,25 @@ export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, 
       if ((state === 'completed' || (route === paths.context && ANSWERED.includes(state))) && answer !== 'completed') return null;
     }
   } catch { return null; }
+  const rollback = () => { if (release) db.exec('ROLLBACK TO unpaid_release; RELEASE unpaid_release'); };
   if (release) {
     db.exec('SAVEPOINT unpaid_release');
-    release();
+    try { release(); } catch (error) { rollback(); throw error; }
   }
   let ready;
   try { ready = proven() === true; }
-  catch {
-    if (release) db.exec('ROLLBACK TO unpaid_release; RELEASE unpaid_release');
-    return null;
-  }
-  if (release) db.exec('RELEASE unpaid_release');
-  return retained => ready && writeLine(db, retained, jobId, seller, proof, views);
+  catch { rollback(); return null; }
+  if (!ready) { rollback(); return () => false; }
+  return retained => {
+    let written = false;
+    try {
+      written = writeLine(db, retained, jobId, seller, proof, views);
+      return written;
+    } finally {
+      if (!written) rollback();
+      else if (release) db.exec('RELEASE unpaid_release');
+    }
+  };
 }
 
 function writeLine(db, retained, jobId, seller, proof, views) {
