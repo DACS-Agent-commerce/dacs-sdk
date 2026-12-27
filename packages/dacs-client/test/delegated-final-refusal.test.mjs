@@ -180,6 +180,7 @@ test('a seller that saved the refusal and could not sign it answers unsigned; th
   assert.deepEqual(lastRelayed(b), [503, false]);
   b.key.old = false;
   await b.host.restart();
+  b.advanceBoth(5_000);
   await p.call('agreementSubmit');
   assertRefused(b, p, 'signed');
   assert.deepEqual([lastRelayed(b), b.host.counts.baseCalls.receiveProposal], [[422, true], 1]);
@@ -189,10 +190,15 @@ test('a seller whose key signs no delegated refusal never ends the purchase of t
   const b = await buyerWorld(t), { p, signature } = await planned(b);
   breakBundle(b, p);
   b.key.old = true;
-  // After an unsigned answer the buyer asks once under a second request that carries the planned Agreement hash, and stays with it.
-  for (const [index, count] of [1, 2, 2].entries()) {
+  // The buyer asks with the saved request first, then with the planned Agreement hash after the next wait.
+  for (const [index, count] of [1, 1, 2, 2].entries()) {
+    if (index) b.advanceBoth(5_000);
     await p.call('agreementSubmit', ...(index === 0 ? [signature] : []));
     assertOpen(b, p, count, `ask ${index + 1}`);
+    if (index === 1) {
+      const [first, retry] = b.commandSends(PROPOSALS);
+      assert.equal(retry.requestId, first.requestId);
+    }
     assert.equal(lastRelayed(b)[1], false, `ask ${index + 1}: unsigned`);
   }
   assert.equal(b.host.counts.baseCalls.receiveProposal, 1);
