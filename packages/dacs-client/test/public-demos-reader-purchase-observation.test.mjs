@@ -24,9 +24,9 @@ test('observeTransfer returns the same included transfer unchanged', async () =>
 const inconsistent = paymentBody({ destination: WALLET });
 // Each node answer and the observation status it gives.
 for (const [status, answers, detail = ''] of [
-  ['failed', paymentAnswers({ state: 'failed' })],
+  ['failed', paymentAnswers({ state: 'failed', body: { ...paymentBody(), status: 'failed' } })],
   ['pending', paymentAnswers({ state: 'pending' })],
-  ['not-found', paymentAnswers({ state: 'not-found' })],
+  ['not-found', paymentAnswers({ state: 'unknown' })],
   ['invalid', paymentAnswers({ body: inconsistent })],
   ['unavailable', paymentAnswers({ state: 'TEST-unsupported' })],
   ['unavailable', paymentAnswers({ body: { ...paymentBody(), hash: '2'.repeat(64) } }), ' for another transaction'],
