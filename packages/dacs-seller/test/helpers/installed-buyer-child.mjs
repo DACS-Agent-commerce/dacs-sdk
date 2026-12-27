@@ -13,6 +13,7 @@ import { request } from 'node:http';
 import { connect } from 'node:net';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { heldNativeTransfer } from './held-native-transfer.mjs';
 
 const installed = (path) => import(pathToFileURL(join(process.env.DACS_SELLER_APP, 'node_modules', '@kynesyslabs', path)).href);
 const [core, wire, { createAuthorityReader }, { createNodeObserver, createNodeTransportOwner, demosNetworkBindingId }, { DEMOS_NETWORK_BINDING_VERSION },
@@ -279,10 +280,7 @@ async function readCommitment({ jobId }) {
 /** The buyer's signed native DEM send of the job's agreed price to its agreed payee: the transaction. */
 function transfer({ jobId }) {
   const job = buyer.jobs.get(jobId), { address } = buyer.wallet, [{ payeeAddress }] = job.agreement.terms.payoutBindings;
-  job.transfer = signedBy(buyer.wallet, { content: { type: 'native', from: address, from_ed25519_address: address, to: payeeAddress, amount: job.amountOs,
-    data: ['native', { nativeOperation: 'send', args: [payeeAddress, job.amountOs] }], nonce: TRANSFER_NONCE, timestamp: now(),
-    transaction_fee: { network_fee: 1, rpc_fee: 0, additional_fee: 0, rpc_address: null }, network: RECORD.network, chainIdentity: RECORD.chainIdentity },
-  signature: null, hash: '', status: '', blockNumber: null });
+  job.transfer = signedBy(buyer.wallet, heldNativeTransfer({ from: address, to: payeeAddress, amount: job.amountOs, nonce: TRANSFER_NONCE, timestamp: now() }));
   return job.transfer;
 }
 
