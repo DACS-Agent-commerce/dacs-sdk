@@ -237,7 +237,7 @@ function progressCheck(t) {
   const scope = { jobId: 'job', buyer: 'buyer', seller: 'seller' }, payload = { txHash: 'ab'.repeat(32) };
   const progress = { status: 'held', reason: 'payment_in_progress' };
   const bodyB64 = Buffer.from(JSON.stringify({ body: { payload } })).toString('base64url');
-  const entry = { ...scope, route: PAYMENTS, bodyB64, stage: 'answered', answer: { result: { answer: progress } } };
+  const entry = { ...scope, route: PAYMENTS, revision: 1, bodyB64, stage: 'answered', answer: { result: { answer: progress } } };
   const saved = { sessionBegin: { scope }, delegatedCommandHandoffs: { report: entry }, sellerRequests: { 'session:report': { sentAt: 0 } },
     paymentProgress: { requestId: 'report', received: 0, pause: 300_000, lookup: true, running: true } };
   let elapsed = 0;
