@@ -9,6 +9,7 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { delegatedCommandBody, pendingHandoffEntry } = await import('../src/dacs/delegated-commands.mjs');
 const { createSellerRequestRecords, protocolStageHelp } = await import('../src/dacs/protocol-purchases.mjs');
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
 const { purchaseNext, purchaseHelp } = await import('../src/purchases.mjs');
@@ -129,13 +130,17 @@ for (const route of [routes.proposals, routes.state, routes.commitmentSignature,
   test(`an undecided ${route} waits before another send`, async (t) => {
     const late = route === routes.payments;
     const w = purchase(t, late ? { status: 'settled_verified', stage: 'payment-observed' } : {});
-    const ask = (requestId) => w.connect().command({ body: { requestId, body: { route, payload: { jobId: 'TEST' } } }, late });
     const first = 'TEST-command', next = [routes.state, routes.bundleBuyerCopy].includes(route) ? 'TEST-new' : first;
     const protocol = w.row().state.protocol;
     const scope = { jobId: 'TEST', buyer: 'TEST-buyer', seller: 'TEST-seller', expiresAt: END };
     protocol.sessionBegin.scope = scope;
-    const bodyB64 = Buffer.from(canonicalize({ requestId: first, body: { route, payload: { jobId: 'TEST' } } })).toString('base64url');
-    protocol.delegatedCommandHandoffs = { [first]: { route, stage: 'pending', revision: 1, jobId: scope.jobId, buyer: scope.buyer, seller: scope.seller, bodyB64 } };
+    const session = { sessionBegin: protocol.sessionBegin, sessionCommandCapability: { token: 'TEST-capability' },
+      sessionDelegation: { payload: scope, signature: 'TEST-signature' } };
+    const command = (id) => delegatedCommandBody(session, id, route, { jobId: scope.jobId });
+    const body = command(first);
+    assert.deepEqual(body.scope, { ...scope, route, agreementHash: null });
+    protocol.delegatedCommandHandoffs = { [first]: { ...pendingHandoffEntry(protocol, body), revision: 1 } };
+    const ask = (requestId) => w.connect().command({ body: command(requestId), late });
     await assert.rejects(ask(first), { code: 'seller_command_answer_invalid' });
     w.at(START + 4_999);
     await assert.rejects(ask(next), { code: 'seller_command_answer_invalid' });
