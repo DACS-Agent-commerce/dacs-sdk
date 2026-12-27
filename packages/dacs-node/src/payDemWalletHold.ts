@@ -8,6 +8,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { type PayDemAuthorityStop, PayDemListingRefusal, unsignedHoldEvidence } from "./payDemListingRefusal.js";
 import {
   payDemDeadlinePassed,
   rememberPayDemDeadlinePassed,
@@ -122,17 +123,35 @@ export function createPayDemWalletHolds(
     async holdBeforeClaim(
       order: Readonly<PayDemHoldOrderV1>,
       fence: Readonly<{ assertCurrent(): Promise<void> }>,
-      deadlineSeen: boolean,
+      stop?: PayDemAuthorityStop,
     ): Promise<void> {
       let end: Awaited<ReturnType<typeof endAtDeadline>>;
       try {
-        if (deadlineSeen) rememberPayDemDeadlinePassed(database, order.deadline);
+        if (stop && !(stop instanceof PayDemListingRefusal)) rememberPayDemDeadlinePassed(database, order.deadline);
         end = await endAtDeadline(order);
       } catch {
         throw new DacsLiveEffectInputControlError("pending-retry", "pay-dem-order-deadline-unavailable");
       }
       if (end === "ended") throw new DacsLiveEffectInputControlError("operator-action", PAY_DEM_DEADLINE_PASSED_UNPAID);
       if (end !== "not-due") throw new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
+      if (stop instanceof PayDemListingRefusal) {
+        if (stop.status !== "operator-action") throw stop;
+        const { reservation, deadline } = order;
+        const unresolved = new DacsLiveEffectInputControlError("indeterminate", WALLET_HOLD_UNRESOLVED);
+        try {
+          await fence.assertCurrent();
+          if (database.loadEffectInput("payment", deadline.effectId) !== undefined) throw unresolved;
+          const answer = await authority.reconcile(reservation, {
+            disposition: "not-invoked", requiresHold: true,
+            evidenceHash: unsignedHoldEvidence(reservation.reservationId),
+          });
+          // A missing hold permits only the Listing refusal. Nothing is declared unpaid.
+          if (answer !== "not-held" && answer !== "released" && answer !== "existing") throw unresolved;
+        } catch {
+          throw unresolved;
+        }
+        throw stop;
+      }
       await fence.assertCurrent();
       let claim: WalletSpendReservationClaimV1;
       try {

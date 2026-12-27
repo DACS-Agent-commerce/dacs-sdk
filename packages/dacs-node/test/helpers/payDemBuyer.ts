@@ -471,6 +471,7 @@ export async function payDemBuyer(options: Readonly<BuyerOptions> = {}) {
 
   return {
     ...await openBuyer("buyer.sqlite"),
+    deadline,
     node: node.state,
     record,
     wallet: () => wallet,

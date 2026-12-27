@@ -5,7 +5,7 @@ import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
 import type { SettlementEffectFence } from "./idempotency.js";
-import { payDemUnbegunHoldEnd } from "./payDemUnbegunHold.js";
+import { payDemUnbegunHoldEvidenceHash, unbegunDemHoldEnd } from "./payDemUnbegunHold.js";
 import { canonicalWalletSpendWalletV1 } from "./walletSpendWallet.js";
 
 /** Durable schema written by wallet-spend stores. */
@@ -743,25 +743,15 @@ function captureObservation(
       observation.disposition !== "terminal-absent") {
     throw new DacsError("wallet spend recovery disposition is invalid");
   }
-  if (observation.disposition === "terminal-absent" &&
-      unbegunDemHoldEnd(reservation, observation.evidenceHash) !== null) {
+  const end = unbegunDemHoldEnd(reservation, observation.evidenceHash);
+  if (observation.disposition === "terminal-absent" && end !== null) {
     throw new DacsError("wallet spend recovery evidence names a hold that was never begun");
   }
-  if (observation.requiresHold !== undefined && (observation.requiresHold !== true ||
-      unbegunDemHoldEnd(reservation, observation.evidenceHash) !== "unpaid")) {
+  if (end === "unsigned" ? observation.requiresHold !== true :
+      observation.requiresHold !== undefined && (observation.requiresHold !== true || end !== "unpaid")) {
     throw new DacsError("wallet spend recovery observation has an invalid shape");
   }
   return observation;
-}
-
-/** Why this evidence ends a DEM reservation whose payment was never begun; null for anything else. */
-function unbegunDemHoldEnd(
-  reservation: Readonly<WalletSpendReservationV1>,
-  evidenceHash: string,
-): ReturnType<typeof payDemUnbegunHoldEnd> {
-  return reservation.phase === "pay-dem"
-    ? payDemUnbegunHoldEnd(reservation.reservationId, evidenceHash)
-    : null;
 }
 
 function captureReplayOperation(
@@ -1838,13 +1828,17 @@ export function createWalletSpendAuthorityV1(
     async reconcile(inputReservation, inputObservation) {
       const reservation = captureReservation(inputReservation, policy);
       const binding = bindingHash(reservation);
-      const observation = captureObservation(inputObservation, reservation);
-      if (observation.disposition === "settled") {
-        if (!await authenticateRecovery(reservation, observation)) {
+      const claim = captureObservation(inputObservation, reservation);
+      if (claim.disposition === "settled") {
+        if (!await authenticateRecovery(reservation, claim)) {
           throw new DacsError("wallet spend recovery authentication failed");
         }
-        return settleStored(reservation, binding, observation);
+        return settleStored(reservation, binding, claim);
       }
+      const unsignedOnly = unbegunDemHoldEnd(reservation, claim.evidenceHash) === "unsigned";
+      const observation = unsignedOnly ? Object.freeze({
+        ...claim, evidenceHash: payDemUnbegunHoldEvidenceHash(reservation.reservationId, "unpaid"),
+      }) : claim;
       const endsUnpaid = unbegunDemHoldEnd(reservation, observation.evidenceHash) === "unpaid";
       const checked = await update<Readonly<{
         generation: number;
@@ -1890,7 +1884,7 @@ export function createWalletSpendAuthorityV1(
         if (existing.stage === "settled") {
           throw new DacsError("settled wallet spend reservation cannot be released");
         }
-        if (demPreparationUnknown(existing)) {
+        if (demPreparationUnknown(existing) || (unsignedOnly && existing.demPreparation !== "unsigned")) {
           throw new DacsError("DEM preparation prevents release of this hold");
         }
         if (existing.stage === "released") {
