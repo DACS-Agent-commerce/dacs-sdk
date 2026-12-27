@@ -162,6 +162,8 @@ After the approval ended, check the delivery without an ID. A seller can accept 
 
 Each request is saved before it is sent, and a repeat or restart sends the saved bytes again under the same request ID. A proposal sent again with the same payload takes its saved request ID, or its saved answer with nothing sent. A proposal whose answer was lost is sent again under its own request ID; once the seller has bound the Agreement it refuses that request, and the same proposal goes once under a new request ID that carries the Agreement hash. A seller refusal the buyer authenticated at begin, bootstrap, identity or a command is saved; the call and every repeat reject with the seller's code and `details.status`, and nothing more is sent. A commitment or payment that the seller answered without a result is the exception: a later check asks for it again (see [Seller answer classification](#seller-answer-classification)). The two session renewal methods refuse a delegated purchase.
 
+After two undecided replies the buyer asks for the proposal with the planned Agreement hash. If the seller refuses that with an unsigned scope answer and nothing is bound yet, the buyer waits and sends the first saved request again, with the same request ID and bytes. A verified answer ends the retry. If the seller had already reserved the first request and its run failed, the retry cannot succeed; cancel the purchase, nothing was paid.
+
 Passive: `assertBuyerAccess`, `supportsMode`, `readIssued`, `readIssuedPayment`, `observeReportedPayment`, `assertSellerReceiptReservation`, `readRetainedNativePaymentLane`, `readClaimedCreate`
 
 A composition with `dacsProtocol.nativeAgreementPayment` takes two more options, and has no default for either:

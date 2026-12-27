@@ -2522,6 +2522,14 @@ An owner can sign the transaction hash just before the signature domain activate
 confirmed block from activation through 50 blocks later includes that transfer, the seller
 records `demos-hash-only-signature` for the matching accounts. The order stays open for
 manual review. Restarting the seller does not settle it. Keep the receipt and do not pay again.
+Check the confirmed transfer against the order: hash, execution, payer, payee and amount. The SDK has no
+manual acceptance or refund for this case. If the payment is confirmed for this order and nothing was
+delivered or refunded, arrange one refund to the verified payer outside the SDK and record it with the
+order and the original transfer.
+
+The seller checks a signed Deliverable once more right before it is sent. A check that has to wait leaves
+the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
+sending begins, only the chain decides, also after a restart.
 
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
