@@ -94,9 +94,14 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       if (entry) assert.deepEqual([entry.stage, entry.refusal, entry.answer], ['pending', undefined, undefined]);
       const attempt = protocol.sellerRequests[sessionRequestKey(requestId)];
       assert.deepEqual([attempt.undecided, attempt.answer], [true, undefined]);
-      const view = next(b, p);
-      assert.match(view, /ask again/i);
+      const { next: view, resumeSuspensionId, sellerSuspension, agreement } = protocolView(row, { now: b.now });
       assert.doesNotMatch(view, /refused|failed|finished/i);
+      if (route === routes.payments && at === 'request') {
+        assert.equal(view, 'paid, delivery not confirmed yet; do not pay again (check again or call protocolRecheck with the displayed resumeSuspensionId to ask the seller to resume delivery)');
+        assert.deepEqual([resumeSuspensionId, sellerSuspension, agreement.deadline], [requestId, undefined, protocol.agreement.artifact.terms.deadline]);
+        return attempt.sentAt;
+      }
+      assert.match(view, /ask again/i);
       // Before payment the buyer can ask only within both the order and seller session windows.
       const end = row.status === 'settled_verified' ? protocol.agreement.artifact.terms.deadline
         : Math.min(Date.parse(row.expiresAt), protocol.sessionBegin.scope.expiresAt, protocol.sessionCommandCapability?.expiresAt ?? Infinity,
