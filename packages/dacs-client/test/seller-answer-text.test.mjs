@@ -216,13 +216,14 @@ test('seller-answer-text checks JSON.parse fallback, publicSignedCreates alone, 
   assert.throws(() => checkSellerAnswer(Buffer.from(JSON.stringify({ result: { answer: { publicSignedCreates: { a: JSON.stringify({ t: over }) } } } }))), { code });
   // Identical-answer exemption on a pre-payment route when attempt.replay.body matches byte-for-byte.
   const replayBody = bytes(31);
+  const command = { scope: { agreementHash: null }, body: { route: '/dacs/v1/agreements/proposals' } };
   const client = createSellerSessionCommandClient({
     endpoint, seller: 'seller', now: Date.now, assertNotStopped() {},
     connector: { send: async () => response(replayBody) },
-    requestRecords: { start: () => ({ text: JSON.stringify({ body: { route: '/dacs/v1/agreements/proposals' } }), replay: response(replayBody), check() {}, finish() {} }) },
+    requestRecords: { start: () => ({ text: JSON.stringify(command), replay: response(replayBody), check() {}, finish() {} }) },
     admission: { binding: {}, currentLocal: () => ({}) },
   });
-  await assert.rejects(client.command({ body: { body: { route: '/dacs/v1/agreements/proposals' } }, expected: {}, replayOnly: false }), { code: 'seller_command_answer_invalid' });
+  await assert.rejects(client.command({ body: command, expected: {}, replayOnly: false }), { code: 'seller_command_answer_invalid' });
 });
 
 test('purchase driver reaches prepare for a thirty-one-mark accountId so saved orders proceed and new orders are refused', async () => {
