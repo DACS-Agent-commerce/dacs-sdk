@@ -154,6 +154,7 @@ export const WEIGHTS = {
     "context-recovery-wire.test.mjs": 28.9,
     "context-route-wire.test.mjs": 33,
     "context-start-limits-wire.test.mjs": 1.2,
+    "context-vet-failed-start.test.mjs": 9.0,
     "context-wire-ports.test.mjs": 0.9,
     "context-work-registry.test.mjs": 0.9,
     "d5-admission.test.mjs": 1.4,
