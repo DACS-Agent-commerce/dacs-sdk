@@ -104,6 +104,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/host-start-options.mjs': { effect: {}, pure: ['admitCapabilityNames', 'admitFinalizedCapabilities', 'admitStartOptions', 'connectionIdentityObserver', 'newOrdersUntilOption', 'productionPaymentPairOptionError'] },
   'src/dacs/inline-delivery.mjs': { effect: {}, pure: ['inlineDeliverySizeProblem'] },
   'src/dacs/host-stages.mjs': { effect: {}, pure: ['openSellerStages'] },
+  'src/dacs/kit-answer-text.mjs': { effect: {}, pure: ['assertKitAnswerText'] },
   'src/dacs/kit-data-format.mjs': { effect: {  }, pure: ['assertKitDataFormat', 'kitFormatRefusal'] },
   'src/dacs/listing.mjs': { effect: {  }, pure: ['assertListingFitsStorage', 'attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle', 'canonicalize', 'contentHash', 'identityBundleAtSignedSize', 'isReportableTitle', 'listingSigningMessage', 'logicalListingAddress', 'normalizeDemAmount', 'purchaseSupport', 'signedListingBytes', 'utf8', 'validateListing', 'verifyComponent', 'rebuildListingDraft', 'storedListingMessage'] },
   'src/dacs/native-dem-delivery-consumer.mjs': { effect: { submitNativeDemDelivery: ['submitNativeDemDelivery'], createNativeDemDeliveryCapability: ['createNativeDemDeliveryCapability'] }, pure: ['deadRefusedCreate', 'hasGuardedNativeDemDelivery', 'isDeadRefusedCreate', 'isProvenUnsignedAbsence', 'mayPublishAgain', 'nativeDemDeliveryConfig', 'nativeDemDeliverySubmitsOf', 'provenUnsignedAbsence', 'readNativeDemDelivery', 'reconcileNativeDemDelivery', 'verifyNativeDemDeliveryReceipt'] },
@@ -114,6 +115,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-create-markers.mjs': { effect: {}, pure: ['admittedScope', 'assertMarkerBound', 'createPaymentCreateMarkers', 'unresolvedSend'] },
   // The operator's records of payments to check are private files; they sign and send nothing.
   'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck'] },
+  'src/dacs/request-text.mjs': { effect: {  }, pure: ['checkRequestText', 'savedSessionBytes'] },
   // How a payment command is answered while its payment runs: it runs the Base route and the answer writer it is given.
   'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress'] },
   // The seller's own finish of open payments: it runs the handler's payment route and the agent's recovery it is given.
@@ -267,6 +269,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/util/combining.mjs': { effect: {  }, pure: ['assertCombiningMarkLimit', 'assertNewText'] },
   'src/util/http.mjs': { effect: {  }, pure: ['OutboundError', 'fetchBoundedJson'] },
   'src/util/immutable-readbacks.mjs': { effect: {  }, pure: ['createImmutableReadbacks'] },
+  'src/util/saved-text.mjs': { effect: {  }, pure: ['assertUnsavedText', 'isSavedText', 'savedAgreementOf'] },
   'src/util/text.mjs': { effect: {  }, pure: ['cutText'] },
 });
 

@@ -1232,6 +1232,10 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 The plugin capture does not contain the codes in the rows above from
 `seller_retained_agreement_required` down; they are new in this SDK.
 
+Outside the wire's own code table, the seller kit's HTTP handler answers
+HTTP 400 with `canonical.combining_mark_limit` when new request text for an
+order before payment contains more than 30 combining marks in a row.
+
 ## Current checks and planned compatibility evidence
 
 Current admission, identity, envelope and response checks are in
