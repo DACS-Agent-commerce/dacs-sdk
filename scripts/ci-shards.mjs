@@ -38,9 +38,9 @@ export const DEFAULT_WEIGHTS = { unit: 0.2 };
 export const DEFAULT_TEST_WEIGHT = 60;
 
 // The longest a shard is expected to take on a normal hosted runner. A shard job is cancelled at 45 minutes
-// (timeout-minutes in ci.yml). A slow runner takes about 1.8 times as long as a normal one (see SPLIT_FILES), and on
-// 23 December 2026 a node 22 seller shard that normally takes 23 minutes was cancelled at 45, so 20 minutes on a normal
-// runner leaves room for a slow one.
+// (timeout-minutes in ci.yml). A slow runner takes about 1.8 times as long as a normal one (see SPLIT_FILES), and a
+// node 22 seller shard that normally takes 23 minutes has been cancelled at 45, so 20 minutes on a normal runner leaves
+// room for a slow one.
 export const SHARD_BUDGET_MINUTES = 20;
 
 // Suites in which every file has a recorded weight, because the default would stand in for a file that takes minutes.
@@ -55,8 +55,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 // Seconds per file on a hosted runner with node 22. Both Node legs use the same split, and node 24 runs the seller
 // suite faster, so the node 22 times are the ones that must fit. The weights only balance the shards; a missing or stale
 // entry never drops a file (see check).
-// - client: the time between consecutive "[client-tests] <file>" lines in a client shard job's log, mean of seven runs
-//   of 23 December 2026.
+// - client: the time between consecutive "[client-tests] <file>" lines in a client shard job's log, mean of seven runs.
 // - seller: from node 22 seller jobs of the two-shard layout. Files of the old shard 1: the sum of their tests'
 //   duration_ms (mean of two jobs) plus half a second to start the file's process. Files of the old shard 2 (that log
 //   has no per-file split): each file timed alone on a test machine, scaled so they add up to that shard's measured
@@ -450,7 +449,7 @@ export const WEIGHTS = {
     "wire-signed-routes.test.mjs": 32.4,
     "write-ceiling-agreement.test.mjs": 1.2,
   },
-  // Node 22, 26 December 2026, slow hosted run. Match top-level TAP names to files in the glob's
+  // Node 22, slow hosted run. Match top-level TAP names to files in the glob's
   // order. Count from TAP start or the previous file's last "ok" to this file's last "ok", including startup.
   "kit-client": {
     "block-clock.test.mjs": 89,
@@ -865,7 +864,7 @@ export const WEIGHTS = {
 // Seconds per test of each file in SPLIT_FILES, from the duration_ms per test in CI job logs. A test with no entry gets
 // DEFAULT_TEST_WEIGHT.
 export const TEST_WEIGHTS = {
-  // Mean duration_ms of each test over nine green node 22 seller jobs of 23 December 2026, in registration order.
+  // Mean duration_ms of each test over nine green node 22 seller jobs, in registration order.
   "seller-delivery-resume.test.mjs": {
     "with delivery evidence enabled, a re-hold-withheld Deliverable and SettlementEvidence each reach their payments hook only through an authorized explicit recovery, broadcast the identical retained transaction once and return a present readback; ordinary recovery never registers a resume": 13.6,
     "with a withheld Deliverable, and separately with withheld delivery SettlementEvidence, an ordinary freshly authenticated payments request or recovery answers exactly HTTP 503 seller_stopped with cause explicit_resume_required, classed suspended, and leaves the payments attempt open; startup reconciliation and sweeps, signed state and discovery reads, another job's request and a request field naming the capability give their own answers and make zero registrations or transmissions; the request-field proof is ignored": 28,
