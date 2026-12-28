@@ -107,7 +107,7 @@ function demosNode(now = () => NOW, payer = key(12)) {
     switch (message) {
       case 'getBlockByNumber': return faults.block(clone(blocks[data.blockNumber] ?? null));
       case 'getNetworkInfo': return clone(faults.networkInfo ?? INACTIVE_FORK_NETWORK_INFO);
-      case 'getTransactionStatus': { const tx = txs.get(String(data.hash).toLowerCase()); return tx ? { state: 'included', blockNumber: tx.blockNumber } : { state: 'not-found' }; }
+      case 'getTransactionStatus': { const tx = txs.get(String(data.hash).toLowerCase()); return tx ? { state: 'included', blockNumber: tx.blockNumber } : { state: 'unknown' }; }
       case 'getTxByHash': return clone(txs.get(faults.answeredHash(String(data.hash).toLowerCase())) ?? null);
       case 'searchStoragePrograms': return faults.indexEmpty(data.query) || faults.programGone(data.query) ? []
         : [...programs.values()].filter((p) => p.programName === data.query).map(({ storageAddress, programName }) => ({ storageAddress, programName }));
@@ -129,7 +129,8 @@ function demosNode(now = () => NOW, payer = key(12)) {
       }
       if(call.message==='getTxByHash'&&faults.transactionDown?.(call.data.hash))return answer(503,{error:'TEST transaction read unavailable'});
       const response = nodeCall(call.message, call.data ?? {});
-      return answer(200, response === undefined ? { result: 400, response: 'unknown method' } : { result: 200, response });
+      return answer(200, response === undefined ? { result: 400, response: 'unknown method' }
+        : { result: 200, response, ...(call.message === 'getTransactionStatus' ? { require_reply: false, extra: null } : {}) });
     }
     return answer(404, { error: 'not found' });
   };
