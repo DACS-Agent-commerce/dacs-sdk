@@ -361,16 +361,16 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return committed;
     }
   }
-  // Reopens the stored authorization by id. One the ledger no longer holds open is replaced only after the chain shows the held bytes
-  // never ran (`assertNotExecuted`) and the ledger shows the authorization was not spent (`assertNotSpent`), and the reservation
-  // stores the replacement's id before anything is sent. A manual authorization has no id and is asked for again; it also reads the
+  // Reopens the stored authorization by id. One the ledger no longer holds open is replaced only after the chain
+  // reports the hash unknown and the ledger shows the authorization was not spent (`assertNotSpent`), and the reservation
+  // stores the replacement's id before anything is sent. A manual authorization has no id and is checked again; it also reads the
   // chain for the held bytes before every broadcast. With `ask` false nothing is prepared, and null means nothing is open.
-  async function replayApproval(held, signal, { ask = true } = {}) {
+  async function replayApproval(held, tx, signal, { ask = true } = {}) {
     const { approvalId, approvalIntent: requestText } = held.active;
     try {
       const reopened = approvalId === null ? null : await reopenApproval(approvalId, requestText, signal);
       if (reopened !== null) return reopened;
-      await assertNotExecuted(held.active.signed.txHash, signal);
+      await assertReplayAllowed(held, tx, signal);
       if (approvalId !== null) await assertNotSpent({ ledgerId: approvalId, requestText }, signal);
       const binding = await replacementApproval(requestText, signal, ask);
       return binding === null && !ask ? null : await renewedBinding(held, binding);
@@ -389,11 +389,18 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // An authorization is settled spent only by a consume after a proven execution, so an execution whose reservation write did not
   // commit leaves a record naming a spent id. The readback runs on the held hash before any replacement: a proven execution ends the
-  // reservation (the stored id is settled spent again, which the ledger treats as a repeat) and refuses. Only the chain's answer that
-  // it has not seen the hash lets a replacement through; any other answer cannot tell, and its cause is thrown.
-  async function assertNotExecuted(txHash, signal) {
-    try { await endIfExecuted({ txHash }, signal); } catch (cause) {
+  // reservation (the stored id is settled spent again, which the ledger treats as a repeat) and refuses.
+  // A manual grant has no ledger id. For a marked send, check the exact drop and absence through the head before
+  // reusing that grant or asking again. Replay checks these again after confirmation and just before dispatch.
+  async function assertReplayAllowed(held, tx, signal) {
+    try { await endIfExecuted({ txHash: tx.hash }, signal); } catch (cause) {
       if (cause?.code === NOT_EXECUTED) return;
+      const { approvalId, signed, unsentHash, finalDispatch } = held.active;
+      if (cause?.code === READBACK_UNVERIFIED && cause.droppedHash === tx.hash && approvalId === null
+        && unsentHash === undefined && finalDispatch === undefined && isHeight(signed.referenceBlock)) {
+        await requireResend(tx, held, signed.referenceBlock, signal);
+        return;
+      }
       throw cause;
     }
     throw refuse(ALREADY_EXECUTED);
@@ -533,7 +540,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const tx = parseRetained(retained, reservationDomain(held));
     activeSends.set(tx.hash, (activeSends.get(tx.hash) ?? 0) + 1);
     try {
-      const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, signal);
+      const binding = attempt ? await heldSendApproval(held, attempt, signal) : await replayApproval(held, tx, signal);
       assertApprovalCovers(binding.requestText, tx.content);
       // The confirmation reaches the approval, so it is asked only of a node whose chain is the pinned one.
       await observer.observe({ signal });
@@ -815,7 +822,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       const holding = await sendableReservation(retained);
       if (holding === null) throw refuse(RETAINED_INVALID);
       const parsed = parseRetained(retained, reservationDomain(holding));
-      return { held: holding, tx: parsed, open: await replayApproval(holding, signal, { ask: false }) };
+      return { held: holding, tx: parsed, open: await replayApproval(holding, parsed, signal, { ask: false }) };
     });
     let binding = open;
     if (binding === null) {

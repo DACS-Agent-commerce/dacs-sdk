@@ -126,11 +126,11 @@ async function listingPath(world, chain) {
     }
   };
   const retained = async () => (await transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction)?.[1].signedTransaction;
-  const resend = async (signedTransaction) => {
+  const resend = async (signedTransaction, { dropped = true } = {}) => {
     const session = { transport, address: world.wallet.address };
     await makeResendDue(session, signedTransaction.hash);
     await mirrorSeededTry(session, signedTransaction.hash);
-    showDrop(world.node, signedTransaction.hash);
+    if (dropped) showDrop(world.node, signedTransaction.hash);
     return chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
       signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
   };
@@ -462,9 +462,15 @@ test('payment-evidence signing and its confirm and broadcast transmissions, arti
   assert.ok(signedTransaction, 'the transport retained the signed CREATE');
   const recoverySeen = [];
   recovering.controls.onRead = () => { recoverySeen.push([recovering.signatures.length, recovering.node.confirms.length, recovering.node.broadcasts.length]); };
+  const unknown = await listing.resend(signedTransaction, { dropped: false });
+  assert.equal(unknown?.reason, 'write_not_clearly_unknown', 'a missing Listing alone does not permit a resend');
+  assert.deepEqual(recoverySeen, [], 'an unknown status stops recovery before qualification');
   assert.equal((await listing.resend(signedTransaction))?.disposition, 'pending');
   assert.deepEqual(recoverySeen, [[1, 1, 1], [1, 2, 1]], 'recovery: before its confirmation and before its resend, with nothing signed again');
   assert.equal(recovering.node.broadcasts.length, 2);
+  assert.deepEqual(recovering.node.broadcasts, [signedTransaction, signedTransaction]);
+  assert.equal((await listing.resend(signedTransaction))?.noResend, true, 'another drop cannot permit a third send');
+  assert.deepEqual([recovering.signatures.length, recovering.node.confirms.length, recovering.node.broadcasts.length], [1, 2, 2]);
 
   // The publish-entry check is the same step run outside any pass: its answer authorizes no later pass.
   const preflighted = await gatedWorld(t);

@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 
-const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { approvedLines, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
 const { paymentEvidenceHostWorld } = await import('./helpers/payment-evidence-host-world.mjs');
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
@@ -75,6 +75,10 @@ for (const [title, stops, restart] of [
       if (jobs.length > 0) w.lift();
       jobs.push(await stopAt(w, moment, w.kill));
     }
+    const address = stoppedSend && paymentEvidenceAddress(jobs.at(-1), 'demos-native:DEM', 2);
+    const approvals = () => approvedLines(w.r, address).map(line => line.requestBytes);
+    const original = stoppedSend && approvals();
+    if (stoppedSend) assert.equal(original.length, 1, 'the operator approved the stopped CREATE once');
     if (restart === 'KILL present') await w.moments.restart();
     w.lift();
     if (restart === 'KILL removed') await w.moments.restart();
@@ -82,6 +86,8 @@ for (const [title, stops, restart] of [
     w.r.clock.advance(stoppedSend ? 600_000 : AFTER_LEASE_MS);
     // The order that holds the next nonce goes on first.
     for (const jobId of jobs.reverse()) w.moments.assertDelivered(jobId, await w.r.payment(jobId));
+    if (stoppedSend) assert.deepEqual(approvals(), restart ? [...original, ...original] : original,
+      'the live grant covers the send, and a restarted host asks again for exactly the same bytes');
     assert.deepEqual(await suspended(w.directory), [], 'no step of a paid order is suspended');
   });
 }

@@ -144,6 +144,10 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     }
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
     if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
+    // A drop can support a manual resend check. It cannot settle the reservation or prove nonexecution.
+    if (hasKeys(statusAnswer.response, ['state']) && statusAnswer.response.state === 'dropped') {
+      throw Object.assign(refuse(READBACK_UNVERIFIED), { droppedHash: tx.hash });
+    }
     const status = decodeDemosCommittedInclusion(statusAnswer.response);
     if (status === null) throw refuse(READBACK_UNVERIFIED);
     if (status.state === 'pending') throw refuse('transaction_result_pending');

@@ -1254,10 +1254,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return tries.lastAt>at ? at : tries.lastAt+Math.min(RESEND_GAP_MS*2**tries.count,RESEND_GAP_MAX_MS);
   };
   // Payment evidence goes out again once at most: while the node accepted it under this profile and no second send was reserved.
-  const evidenceMayGoAgain = (row) => row.stage==='broadcast-accepted' && row.storageWriteSubmission==='accepted' && row.storageWriteSubmissionProfile===STORAGE_WRITE_SUBMISSION_PROFILE && (row.storageWriteResends ?? 0)===0;
+  const acceptedFirstSend = (row) => row.stage==='broadcast-accepted' && row.storageWriteSubmission==='accepted' && row.storageWriteSubmissionProfile===STORAGE_WRITE_SUBMISSION_PROFILE && (row.storageWriteResends ?? 0)===0;
   // Only an own artifact reports tries. Payment evidence saves confirmation tries internally and reports a final stop.
   const keptTries = (row,intentKept) => sellerArtifactCreate(row.signedTransaction.content)
-    ? { tries:{ count:triesOf(row)?.count ?? null,nextAt:intentKept ? nextTryAt(row) : null } } : isPaymentEvidence(row.signedTransaction.content.data?.[1]) && !(intentKept && evidenceMayGoAgain(row)) ? { noFurtherSend:true } : {};
+    ? { tries:{ count:triesOf(row)?.count ?? null,nextAt:intentKept ? nextTryAt(row) : null } } : isPaymentEvidence(row.signedTransaction.content.data?.[1]) && !(intentKept && acceptedFirstSend(row)) ? { noFurtherSend:true } : {};
   // The fees a signed transaction commits the sender to, in OS: the SDK's fixed gas charge plus the three fees of its
   // own signed `transaction_fee` (each a decimal OS string, or a whole-DEM number as an amount is read). The amount it
   // sends is not a fee and is not counted, and the node's fee view never enters it. `null` when any fee cannot be
@@ -1760,7 +1760,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const latest=await journal.get(lane(address));
       if(!r || r.hash!==hash || JSON.stringify(r.signedTransaction)!==JSON.stringify(tx) || latest?.hash!==hash
         || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || r.nonce!==tx.content.nonce || !Object.hasOwn(r,'storageWriteGas')) return pending;
-      if(r.closing!==undefined || latest.closing!==undefined || (!own && !evidenceMayGoAgain(r))) return pending;
+      if(r.closing!==undefined || latest.closing!==undefined || (!own && !acceptedFirstSend(r))) return pending;
       if(record && (!r.networkBinding || canonicalize(r)!==canonicalize(latest) || (r.storageWriteResends!==undefined && r.storageWriteResends!==0)
         || !Number.isSafeInteger(r.storageWriteReferenceBlock) || r.storageWriteReferenceBlock<0)) return pending;
       if(own && (r.storageWriteReopened || latest.storageWriteReopened || !await currentSellerCreate(tx))) return pending;
@@ -1787,6 +1787,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         };
         const unchanged=async()=>[await journal.get(intent(hash)),await journal.get(lane(address))].every(row=>
           JSON.stringify(row?.signedTransaction)===JSON.stringify(tx) && canonicalize(row)===canonicalize(r));
+        // Save eligibility before the resend consumes it. The last check reads the updated rows.
+        const firstListingSend=record && op.metadata.artifactKind==='Listing' && acceptedFirstSend(r);
         let windowRule, firstHead;
         // The block at which the window these bytes were signed for is over, once the node said that it dropped them.
         let droppedBefore=null;
@@ -1817,7 +1819,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const reply=await raw({method:'nodeCall',params:[{message,data:{}}]});
             return rpcEnvelope(reply,200,emptyOrNull) ? reply.response : null;
           };
-          const info=await read('getNetworkInfo'), rule=referenceBlockWindow(info), build=closingVersion(info);
+          const info=await read('getNetworkInfo'), rule=referenceBlockWindow(info);
+          // 0.9.8 has no closing block. Only an accepted Listing with an exact drop can repeat here,
+          // at its signed height. Never use a drop to close the write or free the number.
+          const legacy=firstListingSend && rule.version==='0.9.8' && rule.rule==='height-unchecked'
+            && !Object.keys(info.forks).some(name=>name.startsWith('referenceBlockRoom'));
+          const build=legacy ? rule.version : closingVersion(info);
           const head=await read('getLastBlockNumber');
           windowRule??={build,rule:rule.rule};
           firstHead??=head;
