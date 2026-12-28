@@ -85,7 +85,7 @@ export function scriptedNode(own = null) {
       else if (message === 'getLastBlockNumber') { answer = ok(node.head); node.afterHeadRead?.(++node.headReads); }
       else if (message === 'getNetworkInfo') answer = networkInfo(node);
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error' };
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error', require_reply: false, extra: null };
       else if (message === 'getTransactionHistory') answer = ok(nodeHistoryPage(storageHistory(data.address), data));
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
@@ -141,7 +141,7 @@ export async function world(t, { own = null, held = false, journalWrap = x => x,
     restart: async () => { await session.close(); journal.close(); return start(); } };
 }
 // With `complete`, the Agreement also carries the members the bridge's own planning requires.
-export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG0248H248H248H248H' } = {}) {
+export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG0248H248H248H248H', deadline = T0 + 60_000 } = {}) {
   const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
   const { createPrivateKey, createPublicKey, sign } = await import('node:crypto');
   const { deriveStorageAddress } = await import('../../src/dacs/wallet-transactions.mjs');
@@ -155,7 +155,7 @@ export async function agreementRequest(w, { complete = false, jobId = '01M5YKPJG
   if (complete) {
     scope.listingRef = { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) };
     scope.generatedAt = T0;
-    Object.assign(scope.terms, { deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline: T0 + 60_000 });
+    Object.assign(scope.terms, { deliverable: { deliverableType: 'storage-program', hash: 'd'.repeat(64) }, deadline });
     for (const party of scope.parties) Object.assign(party, { bundleHash: 'e'.repeat(64), vetRecordRef: { anchor: { kind: 'https', locator: 'https://example.invalid/vet' }, contentHash: 'f'.repeat(64) } });
   }
   const contentHash = sha256Hex(canonicalize(scope)), message = 'dacs-payee-bound-agreement:v1:' + contentHash;

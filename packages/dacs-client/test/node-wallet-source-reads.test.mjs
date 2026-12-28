@@ -5,6 +5,7 @@ import { fork } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { droppedCreateRead, referenceBlock } from './helpers/dropped-create.mjs';
 // Loaded after the admission hook, so the effect boundary under test sees the admission double.
 const { DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE } = await import('../src/wallet/devnet-native-transport.mjs');
 const { createWorld, JOB_IDS } = await import('./helpers/native-create-world.mjs');
@@ -130,18 +131,22 @@ test('after the extraction, the same malformed identity envelope is refused in s
   assert.equal((await normal.transport.observeBinding()).chainIdentity, CHAIN, 'the normal binder accepts the two-member envelope as before');
 
   async function recoverWith(identityAnswer) {
-    const messages = [], world = createWorld({ journal: sourceReadWorld(t).journal, identityAnswer, onNode: async message => { messages.push(message); } });
+    const messages = [], world = createWorld({ journal: sourceReadWorld(t).journal, identityAnswer,
+      answer: droppedCreateRead, referenceBlock: () => referenceBlock, onNode: async message => { messages.push(message); } });
     t.after(() => world.capability.close());
-    const create = await world.makeCreate(JOB_IDS[0], 1);
-    await world.retain(create, 'broadcast-accepted', { signed: true });
+    const create = await world.makeCreate(JOB_IDS[0], 1, referenceBlock);
+    await world.retain(create, 'broadcast-accepted', { signed: true, confirmedReference: referenceBlock });
     messages.length = 0;
     const result = await world.recover(create);
     return { result, messages, sent: world.sent };
   }
   const control = await recoverWith(null);
-  assert.ok(control.sent.confirms.length > 0, 'a well-formed envelope lets recovery continue past identity');
+  assert.equal(control.result.reason, 'sent_again');
+  assert.deepEqual(control.sent, { confirms: [control.result.hash], broadcasts: [control.result.hash] },
+    'a well-formed envelope lets recovery confirm and broadcast the dropped CREATE exactly once');
   const strict = await recoverWith(twoMemberEnvelope);
   assert.equal(strict.result.disposition, 'pending');
+  assert.ok(strict.messages.includes('getBlockByNumber'), 'recovery reached the strict identity read');
   assert.deepEqual(strict.messages.filter(message => message !== 'getBlockByNumber'), [], 'the strict recovery binder refused the envelope before any later read or send');
   assert.deepEqual(strict.sent, { confirms: [], broadcasts: [] });
 });

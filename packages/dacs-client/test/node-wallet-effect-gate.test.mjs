@@ -5,6 +5,7 @@ import { dirname } from 'node:path';
 import { inspect } from 'node:util';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
+import { droppedCreateRead, referenceBlock } from './helpers/dropped-create.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { OperationError } = await import('../src/client-errors.mjs');
@@ -23,17 +24,18 @@ const nativeRequest = (w, amountOs = '2500000000') => ({ method: 'sendTransactio
   from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs, nonce: 1, timestamp: T0, encoding: 'os-string' })] });
 const sendNative = (w, amountOs) => w.session.wallet.request(nativeRequest(w, amountOs));
 const sendAnchor = async w => w.session.wallet.request(await agreementRequest(w));
-// Answers the identity, absence and confirmation reads a storage recovery makes for a transaction the node has never seen.
+const RESEND_GAP_MS = 10 * 60_000;
+// Recover the seller's retained Listing while the node still accepts its signed height.
 const scriptedRecoveryNode = w => row => {
   const call = row.body.params[0], message = call.message ?? call.extra;
   const json = answer => new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
   const reply = (response, extra = null) => json({ result: 200, response, require_reply: false, extra });
   if (message === 'getBlockByNumber' && call.data.blockNumber === 0) return reply({ number: 0, status: 'confirmed', hash: w.admission.binding.profile.chainIdentity }, '');
-  if (message === 'getTransactionStatus') return reply({ state: 'unknown' }, '');
-  if (message === 'getTxByHash') return json({ result: 400, response: 'error', require_reply: false, extra: null });
+  const read = droppedCreateRead(message);
+  if (read) return json(read);
   if (message !== 'confirmTx') return undefined;
   w.node.confirms.push(structuredClone(call.data));
-  return reply({ data: { valid: true, reference_block: 0, message: 'TEST validated', gas_operation: null, transaction: call.data },
+  return reply({ data: { valid: true, reference_block: referenceBlock, message: 'TEST validated', gas_operation: null, transaction: call.data },
     signature: { type: 'ed25519', data: '0x' + '11'.repeat(64) }, rpc_public_key: { type: 'ed25519', data: '0x' + '22'.repeat(32) } });
 };
 const answerNetworkFee =(w, networkFee) => { w.node.intercept = row => (row.body.params[0].message === 'getNetworkParameters' ? answerWith({ networkFee, rpcFee: 0, additionalFee: 0 }) : undefined); };
@@ -92,7 +94,29 @@ test("a synchronous check is told the account number and the reference block of 
   assert.equal(result.success, true, JSON.stringify(result));
   const { nonce, reference_block: referenceBlock } = w.node.confirms[0].content;
   assert.ok(Number.isSafeInteger(nonce) && Number.isSafeInteger(referenceBlock), 'the signed content names both');
-  assert.deepEqual(told, [{ phase: 'sign', nonce, referenceBlock }, { phase: 'confirmTx' }, { phase: 'broadcastTx' }]);
+  const signing = { phase: 'sign', nonce, referenceBlock };
+  assert.deepEqual(told, [signing, signing, { phase: 'confirmTx' }, { phase: 'broadcastTx' }]);
+});
+
+test('a direct Agreement closes its own key row when the pass ends after the journal write', async t => {
+  let now = T0, saved;
+  const w = await gateWorld(t, { journalWrap: journal => ({ ...journal, async put(key, row) {
+    await journal.put(key, row);
+    if (row.stage === 'key-called') {
+      saved = row;
+      now += 10_001;
+    }
+  } }) });
+  w.clock.now = () => now;
+  const request = await agreementRequest(w);
+  const { network, chainIdentity, from, to } = request.params[0].transaction.content;
+  const key = JSON.stringify([network, chainIdentity, from, to]);
+  const send = async () => (await openPass(w)).run(() => w.session.wallet.request(request));
+  refusedBeforeEffect(w, await send(), 'stop_check_timeout');
+  const closed = { stage: 'key-closed', requestHash: saved.requestHash };
+  assert.deepEqual(await w.journal().get(key), closed);
+  refusedBeforeEffect(w, await send(), 'paid_approval_used');
+  assert.deepEqual(await w.journal().get(key), closed);
 });
 
 test("a barrier inside qualify flips the hold or replaces currentLocal: a refusal at the signature leaves signer 0; a refusal at transmission transmits 0, keeps the signed bytes and reports not_dispatched", async t => {
@@ -162,14 +186,23 @@ test("only the transaction-hash signature inside sign and confirmTx/broadcastTx 
   const confirmEvents = [], { answer } = await (await openPass(facade, { events: confirmEvents })).run(() => confirmThroughFacade(facade, wallet, tx));
   assert.equal(answer.response.data.valid, true);
   assert.deepEqual(confirmEvents, ['authority:confirmTx', 'stop:confirmTx', 'sync:confirmTx'], 'a facade execute body is gated by the same pass');
-  const recovery = await qualifiedWorld(t), signer = await signingWallet(recovery), create = listingCreate(recovery, signer), recoveryEvents = [];
-  await retainAcceptedCreate(recovery, signer, create);
+  const recovery = await qualifiedWorld(t), signer = await signingWallet(recovery), create = listingCreate(recovery, signer, referenceBlock), recoveryEvents = [];
+  await retainAcceptedCreate(recovery, signer, create, T0);
   recovery.node.intercept = scriptedRecoveryNode(recovery);
   const signRpc = async message => signer.signBytes(Buffer.from(message)).toString('hex');
-  const outcome = await (await openPass(recovery, { events: recoveryEvents })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc }));
+  const recover = async () => (await openPass(recovery, { events: recoveryEvents })).run(() => recovery.session.transport.recoverStorageWrite({ signedTransaction: create, signRpc }));
+  recovery.clock.now = () => T0 + RESEND_GAP_MS - 1;
+  assert.equal((await recover()).reason, 'resend_not_due');
+  assert.deepEqual([recovery.node.confirms.length, recovery.node.broadcasts.length], [0, 0]);
+  recovery.clock.now = () => T0 + RESEND_GAP_MS;
+  const outcome = await recover();
   assert.equal(outcome.disposition, 'pending');
+  assert.equal(outcome.reason, 'sent_again');
   assert.deepEqual(recoveryEvents, ['confirmTx', 'broadcastTx'].flatMap(phase => ['authority', 'stop', 'sync'].map(step => `${step}:${phase}`)), 'the recovery raw() confirmTx and broadcastTx run through the same pass');
   assert.deepEqual([recovery.node.confirms.length, recovery.node.broadcasts.length], [1, 1]);
+  assert.deepEqual(recovery.node.confirms, [create]);
+  assert.deepEqual(recovery.node.broadcasts, [create]);
+  assert.equal(recovery.signsInsideSign, 0);
 });
 
 test("a seller signature or execute transmission with no current pass refuses effect_pass_required; signer 0 and transport 0", async t => {
@@ -425,7 +458,7 @@ test("serialized old pass cannot authorize a reopened composition", async t => {
   await old.run(async () => {});
 });
 
-test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused recovery counts its resend and waits for the next gap", async t => {
+test("a broadcast refused by the gate after the dispatch intent leaves that intent unchanged across a restart, and a refused Listing recovery consumes its only resend", async t => {
   const w = await qualifiedWorld(t, phase => { if (phase === 'broadcastTx') throw sentinel(); });
   await (await openPass(w)).run(() => w.send());
   const before = await w.lane();
@@ -433,7 +466,7 @@ test("a broadcast refused by the gate after the dispatch intent leaves that inte
   assert.equal(w.node.broadcasts.length, 0);
   await w.restart();
   assert.deepEqual(await w.lane(), before, 'a process death here leaves the earlier intent untouched: the artifact stays possibly dispatched');
-  const recovery = await qualifiedWorld(t), signer = await signingWallet(recovery), create = listingCreate(recovery, signer);
+  const recovery = await qualifiedWorld(t), signer = await signingWallet(recovery), create = listingCreate(recovery, signer, referenceBlock);
   await retainAcceptedCreate(recovery, signer, create);
   recovery.node.intercept = scriptedRecoveryNode(recovery);
   const finalStop = ({ phase }) => { if (phase === 'broadcastTx') throw sentinel(); };
@@ -443,7 +476,10 @@ test("a broadcast refused by the gate after the dispatch intent leaves that inte
   assert.equal(recovery.node.broadcasts.length, 0);
   const counted = await recovery.lane();
   assert.deepEqual([counted.storageWriteResends, counted.storageWriteTries.count], [1, 1], 'the refused resend stays counted');
-  assert.equal((await recover({})).reason, 'resend_not_due', 'a later pass inside the gap resends nothing');
+  assert.equal((await recover({})).reason, 'not_sent_again', 'a later pass inside the gap resends nothing');
+  recovery.clock.now = () => T0 + 2 * RESEND_GAP_MS;
+  assert.equal((await recover({})).reason, 'not_sent_again', 'the next gap cannot grant a second resend');
+  assert.deepEqual(recovery.node.confirms, [create]);
   assert.equal(recovery.node.broadcasts.length, 0);
   assert.deepEqual(await recovery.lane(), counted);
 });

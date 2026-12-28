@@ -122,7 +122,7 @@ test('with the real transport, history adapter and durable journal, the first na
       assert.deepEqual(w.node.broadcasts, [tx.hash]);
       assert.deepEqual(w.node.applied.get(tx.hash), tx, 'the node received the signed transaction unchanged');
       assert.equal(w.node.confirms, confirms, 'the retained confirmation is restored, not asked for again');
-      assert.deepEqual(w.puts.slice(puts).map(put => put.stage), ['broadcast-started', 'broadcast-started', 'broadcast-accepted', 'broadcast-accepted'], 'the finished rows are retained again just before the send');
+      assert.deepEqual(w.puts.slice(puts).map(put => put.stage), ['broadcast-started', 'broadcast-accepted', 'broadcast-accepted'], 'the finished rows are retained together in one save just before the send');
       assert.equal((await w.journal().get(laneKey(w))).stage, 'broadcast-accepted');
       const records = states(await w.records(tx));
       assert.equal(records.filter(state => state === 'dispatch-withheld').length, 1, 'the earlier records are kept');
@@ -161,7 +161,7 @@ test('with the real transport, history adapter and durable journal, the first na
     assert.deepEqual(await w.journal().get(intentKey(tx)), intentRow, 'the intent row is unchanged');
     await assert.rejects(w.lease(), code('outcome_unknown'));
     const readback = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
-    assert.deepEqual([readback.disposition, readback.resolved], ['failed', true]);
+    assert.deepEqual([readback.disposition, readback.resolved], ['failed', false]);
     assert.equal((await w.journal().get(laneKey(w))).stage, 'failed', 'the readback finishes the lane as withheld');
     assert.equal((await reopen(w, tx)).result, 200);
     assert.deepEqual(w.node.broadcasts, [tx.hash]);
