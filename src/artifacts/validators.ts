@@ -1,4 +1,5 @@
 import { MAX_NESTING_DEPTH } from "../canonical/jcs.js";
+import { activeRig } from "../internal/rig-context.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -53,6 +54,7 @@ import {
   isComponentSignature,
 } from "./signaturePredicates.js";
 import {
+  carriesClaim,
   isCanonicalClaimReference,
   sameCanonicalClaimIdentity,
 } from "../identity/claimReference.js";
@@ -309,6 +311,7 @@ const isCanonicalClaimRef = (v: unknown): v is string => {
   const query = remainder.slice(question + 1);
   if (!query) return false;
   const keys: string[] = [];
+  const seen = new Set<string>();
   for (const parameter of query.split("&")) {
     const equals = parameter.indexOf("=");
     if (equals <= 0 || equals !== parameter.lastIndexOf("=")) return false;
@@ -323,7 +326,8 @@ const isCanonicalClaimRef = (v: unknown): v is string => {
     ) {
       return false;
     }
-    if (keys.includes(key)) return false;
+    if (seen.has(key)) return false;
+    seen.add(key);
     keys.push(key);
   }
   return keys.every((key, index) => index === 0 || keys[index - 1]! < key);
@@ -352,9 +356,11 @@ const isClaimRef = (v: unknown): v is string =>
 const isRecordOfStrings = (v: unknown): boolean =>
   isObj(v) && Object.values(v).every(isStr);
 
-/** DACS-1 §6.3.4 `seller.publicEndpoint`: syntax-only HTTPS validation. */
+/** DACS-1 §6.3.4 `seller.publicEndpoint`: syntax-only HTTPS validation outside a selected private rig. */
 export function isListingPublicEndpoint(v: unknown): v is string {
   if (!isStr(v)) return false;
+  const rig = activeRig();
+  if (rig) return rig.sellerOrigins.includes(v);
   try {
     const parsed = new URL(v);
     return parsed.protocol === "https:" && parsed.hostname.length > 0;
@@ -414,11 +420,7 @@ export function isIdentityBundle(v: unknown): v is IdentityBundle {
     return false;
   }
   // DACS-1 §6.3.2 BP-3: presentedBy resolves to one carried claim.
-  return v.claims.some(
-    (claim) =>
-      isObj(claim) &&
-      sameCanonicalClaimIdentity(claim.ref, v.presentedBy),
-  );
+  return carriesClaim(v.claims, v.presentedBy);
 }
 
 const isClaimRequirement = (v: unknown): boolean =>
@@ -912,6 +914,8 @@ export function isListingDraft(v: unknown): v is ListingDraft {
   return isObj(v) && !("signature" in v) && isListingBody(v, true, true);
 }
 
+const LISTING_SIZE_LIMIT_OCTETS = 16_384;
+
 /**
  * DACS-1 §6.3.4 signed Listing envelope shape used by the ordered reader.
  * Runtime validity, cryptographic verification, revocation and authority reads
@@ -928,7 +932,11 @@ export function isListingEnvelope(v: unknown): v is ListingEnvelope {
     return false;
   }
   try {
-    return Buffer.byteLength(canonicalize(v), "utf8") <= 16_384; // LR-2 size cap.
+    // The size cap covers the canonical form without the top-level signature.
+    const unsigned = Object.fromEntries(
+      Object.entries(v).filter(([member]) => member !== "signature"),
+    );
+    return Buffer.byteLength(canonicalize(unsigned), "utf8") <= LISTING_SIZE_LIMIT_OCTETS;
   } catch {
     return false;
   }
@@ -944,9 +952,8 @@ export function isListing(v: unknown): v is Listing {
   ) {
     return false;
   }
-  return v.seller.identity.claims.some(
-    (claim) => sameCanonicalClaimIdentity(claim.ref, v.signature.signer),
-  ); // §6.3.4 ListingSignature signer authorization.
+  // §6.3.4 ListingSignature signer authorization.
+  return carriesClaim(v.seller.identity.claims, v.signature.signer);
 }
 
 /** DACS-1 §6.3.4 RB-1 RevocationMarker structural validator. */

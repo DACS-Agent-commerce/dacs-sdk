@@ -6,7 +6,7 @@
 // kernel lease on this directory (process-lease.mjs) being free on this boot;
 // then the lock is taken over. Anything else refuses.
 import { randomBytes } from 'node:crypto';
-import { closeSync, fsyncSync, linkSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
+import { closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, realpathSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { hostname } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
@@ -20,6 +20,7 @@ const TAKEOVER = 'takeover';
 export const SELLER_STATE_LOCK_REFUSALS = Object.freeze({
   held: 'seller state directory is in use by another live operator process (seller-state.lock); nothing was read or written: stop that operator first, one operator per state directory',
   doubt: 'seller state directory is locked by an operator process that cannot be proven gone (seller-state.lock names another host or boot, is unreadable, or its holder lease cannot be checked); nothing was read or written: confirm that no operator uses this state directory on any host, then remove seller-state.lock by hand',
+  takeover: 'seller state directory\'s previous operator process has exited, but the takeover section (holders/takeover.sqlite) could not be entered: this error\'s cause says why (for example a damaged or unreadable file); fix that, then start again; seller-state.lock is not the problem and need not be removed',
 });
 
 const refuse = (reason, cause) => Object.assign(new Error(SELLER_STATE_LOCK_REFUSALS[reason], cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
@@ -37,18 +38,57 @@ function acquiredAtOrThrow(at) {
   return at;
 }
 
-// 'held' while the lock's holder runs (this process included), 'exited' when
-// its lease on this directory proves it gone on this host and boot, and
-// 'doubt' for anything else: another host, no identity, an unreadable or
-// malformed record, an unprovable lease.
-function lockState(directory, text) {
+/** The largest holder lease file a reader lets SQLite open: SQLite's largest page. */
+export const HOLDER_LEASE_PROBE_MAX_BYTES = 65_536;
+// The files SQLite reads beside a database on its own, which no bound on the database file covers.
+const SQLITE_SIDE_FILES = ['-journal', '-wal', '-shm'];
+
+const holderAnswer = (state, liveness, holder) => Object.freeze({ state, liveness, holder });
+const ABSENT = holderAnswer('absent', null, null);
+
+// The holder classification: 'held' while the lock's holder runs (this
+// process included), 'exited' when its lease on this directory proves it gone
+// on this host and boot, and 'doubt' for anything else: another host, no
+// identity, a malformed record, an unprovable lease. `probe(directory, record)`
+// answers the holder's liveness.
+function holderState(directory, text, probe) {
+  if (text === null) return ABSENT;
   let record = null;
-  try { record = JSON.parse(text); } catch { return 'doubt'; }
-  if (!exactRecord(record) || record.host !== hostname() || !record.namespace || !PROCESS_NAMESPACE) return 'doubt';
-  const state = leaseHolderState(directory, record);
-  if (state === 'this-process' || state === 'live') return 'held';
-  return state === 'exited' ? 'exited' : 'doubt';
+  try { record = JSON.parse(text); } catch { /* malformed below */ }
+  if (!exactRecord(record)) return holderAnswer('doubt', 'malformed', null);
+  const holder = Object.freeze({ host: record.host, pid: record.pid, acquiredAt: record.acquiredAt });
+  if (record.host !== hostname()) return holderAnswer('doubt', 'other-host', holder);
+  if (!record.namespace || !PROCESS_NAMESPACE) return holderAnswer('doubt', 'no-identity', holder);
+  const liveness = probe(directory, record);
+  const state = liveness === 'this-process' || liveness === 'live' ? 'held' : liveness === 'exited' ? 'exited' : 'doubt';
+  return holderAnswer(state, liveness, holder);
 }
+
+const lockState = (directory, text) => holderState(directory, text, leaseHolderState).state;
+
+// lstat's answer, null for ENOENT; any other failure throws.
+const lstatOrNull = (path) => { try { return lstatSync(path); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
+// leaseHolderState, run only when SQLite would read at most HOLDER_LEASE_PROBE_MAX_BYTES: the lease file is missing or not a
+// regular file (then nothing is opened), or a regular file within the bound with no side file beside it.
+function boundedLeaseProbe(directory, record) {
+  const file = leaseFile(directory, record.process);
+  try {
+    const stat = lstatOrNull(file);
+    if (stat?.isFile() && (stat.size > HOLDER_LEASE_PROBE_MAX_BYTES || SQLITE_SIDE_FILES.some((suffix) => lstatOrNull(file + suffix) !== null))) return 'lease-unbounded';
+  } catch { return 'lease-unbounded'; }
+  return leaseHolderState(directory, record);
+}
+
+/**
+ * Classifies the seller state lock's holder from `text`, the lock file's text the caller read (null when there is none), in the
+ * canonical state directory `directory`. Returns a frozen `{ state, liveness, holder }`:
+ * - `state` is 'absent' (no lock), 'held' (its holder runs), 'exited' (its lease proves it gone) or 'doubt' (anything else);
+ * - `liveness` is null when absent, 'malformed', 'other-host', 'no-identity', 'lease-unbounded', or leaseHolderState's answer;
+ * - `holder` is a frozen `{ host, pid, acquiredAt }` from a well-formed record, else null.
+ * The holder's lease file is opened (read-only, by leaseHolderState) only when it is at most HOLDER_LEASE_PROBE_MAX_BYTES with no
+ * SQLite journal, WAL or shared-memory file beside it; otherwise liveness is 'lease-unbounded'. Never throws; writes nothing.
+ */
+export const sellerStateHolderState = (directory, text) => holderState(directory, text, boundedLeaseProbe);
 
 // The lock's text, or null when there is none.
 const readLock = (path) => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
@@ -107,7 +147,10 @@ function publish(directory, path, text, replace) {
 function takeOver(directory, path, text) {
   const section = new Database(leaseFile(directory, TAKEOVER));
   try {
-    try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) { throw refuse('held', error); }
+    try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) {
+      const held = error?.code === 'SQLITE_BUSY' || error?.code === 'SQLITE_LOCKED';
+      throw refuse(held ? 'held' : 'takeover', error);
+    }
     const found = readLockOrRefuse(path);
     if (found === null) return false;
     const state = lockState(directory, found);
@@ -121,8 +164,10 @@ function takeOver(directory, path, text) {
 /**
  * Takes the lock on `directory`, or throws before anything else in it is read.
  * Rejects with code seller_state_locked and `reason` 'held' while another live
- * process (or this one) holds it, or 'doubt' when its holder can't be proven
- * gone. Returns `{ path, held(), release() }`; held() is true while the lock is
+ * process (or this one) holds it, 'doubt' when its holder can't be proven
+ * gone, or 'takeover' when its holder is proven gone but the takeover section
+ * can't be entered for a reason other than contention (the error's cause says
+ * which). Returns `{ path, held(), release() }`; held() is true while the lock is
  * not released and the lock file still holds this holder's record (a missing
  * file is false; any other read failure throws). release() is synchronous and idempotent,
  * removes the lock only while it is still this one, and throws if the lock
@@ -147,16 +192,23 @@ export async function acquireSellerStateLock(directory, { now = Date.now } = {})
   }
   throw refuse('doubt');
 }
+// A store opened under a state lock keeps that handle's proof, even across a later reopen of the directory.
+const currentLocks = new Map();
+export const sellerLockProof = directory => currentLocks.get(directory);
+
 function lockHandle(directory, path, text) {
   let removed = false, released = false;
   // Each step is marked done only after it returns, so a call that threw can be
   // repeated: a failed removal is tried again, a failed sync is synced again.
   // held() is the ownership proof a composition re-reads: true only while the
   // lock is not released and its file still holds this holder's text.
-  return Object.freeze({ path, held: () => !removed && !released && readLock(path) === text, release: () => {
+  const held = () => !removed && !released && readLock(path) === text;
+  currentLocks.set(directory, Object.freeze({ held, text }));
+  return Object.freeze({ path, held, release: () => {
     if (released) return;
     if (!removed) removed = unlinkOwnLock(path, text);
     if (removed) syncDirectory(directory);
     released = true;
+    if (currentLocks.get(directory)?.held === held) currentLocks.delete(directory);
   } });
 }

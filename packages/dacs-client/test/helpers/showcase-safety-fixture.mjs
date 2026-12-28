@@ -14,6 +14,7 @@ import { createNativeDemDeliveryCapability } from '../../src/dacs/native-dem-del
 import { readDemDeliveryReady } from '../../src/dacs/dem-delivery-consumer.mjs';
 import { protocolView } from '../../src/dacs/protocol-purchases.mjs';
 import { evidenceStatus } from './showcase-safety-status.mjs';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
 const sha=(value)=>createHash('sha256').update(value).digest('hex');
 const copy=(value)=>structuredClone(value);
@@ -115,13 +116,13 @@ export function fixture({path,directoryIdentity,expectedJournalId,mode='create',
       await journal.put('showcase/chain',{broadcasts:chain.broadcasts+1,transaction:copy(tx)});
       await boundary?.('broadcast',tx);
       if(faults.lost)throw new Error('TEST broadcast acknowledgement lost');
-      response={txHash:tx.hash};
+      return new Response(JSON.stringify({result:200,response:null,require_reply:false,extra:{confirmationBlock:2,lastBlockNumber:1,published:true,hash:tx.hash,disposition:'mempool'}}),{headers:{'content-type':'application/json'}});
     }else if(body.method==='nodeCall'){
       if(call.message==='getBlockByNumber')response=call.data.blockNumber===0
         ? {number:0,status:'confirmed',hash:pins.chainIdentity,content:{ordered_transactions:[]}}
         : {number:1,status:'confirmed',hash:'d'.repeat(64),content:{ordered_transactions:chain.transaction?[chain.transaction.hash]:[]}};
       else if(call.message==='getTransactionStatus')response=chain.transaction?.hash===call.data.hash?{state:'included',blockNumber:1}:{state:'not-found'};
-      else if(call.message==='getTxByHash')response=chain.transaction?.hash===call.data.hash?{...copy(chain.transaction),status:'confirmed',blockNumber:1}:null;
+      else if(call.message==='getTxByHash')response=chain.transaction?.hash===call.data.hash?nodeTransactionAnswer(chain.transaction,{blockNumber:1}):null;
       // The transport reads the sender nonce before it retains a native intent; only the broadcast transfer consumes it.
       else if(call.message==='getAddressNonce')response=chain.transaction?.content.from===call.data.address?chain.transaction.content.nonce:0;
       else assert.fail(`unexpected read ${call.message}`);
@@ -229,7 +230,7 @@ export async function deliveryScenario(path,directoryIdentity) {
       assert.equal(answer.disposition,'indeterminate');assert.equal(answer.delivery,undefined);
       const view=protocolView({status:'settled_verified',terms:{protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',jobId:agreement.jobId}},
         state:{protocol:{stage:'payment-evidenced',delivery:{status:'delivery-ready',report:{historical:true}},attempts:[]}}});
-      assert.equal(view.stage,'payment-evidenced');assert.equal(view.layers.service,'not-delivered');assert.equal(view.layers.completedCopies,'not-exchanged');assert.equal(view.delivery,null);
+      assert.equal(view.stage,'payment-evidenced');assert.equal(view.layers.service,'not-confirmed');assert.equal(view.layers.completedCopies,'not-exchanged');assert.equal(view.delivery,null);
       assert.equal(await h.broadcastCount(),1);states.push({state,disposition:answer.disposition,stage:view.stage});
     }
     assert.equal(deliveryReads,3);

@@ -5,17 +5,22 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { performance } from 'node:perf_hooks';
 import { contentHash, encodeAddressSegment, signedBytes } from '@kynesyslabs/dacs';
-import { createReadOnlyListingVerifier, ReadOnlyListingError } from '../src/listing/read-only-verifier.mjs';
-import {
-  LISTING_CALL_TIMEOUT_MS, LISTING_CHAIN_IDENTITY_MAX_BYTES, LISTING_DIRECTORY_DETAIL_MAX_BYTES, LISTING_DIRECTORY_PAGE_MAX_BYTES,
-  LISTING_MAX_FETCHES, LISTING_STORAGE_MAX_BYTES,
-} from '../src/listing/read-only-limits.mjs';
-import { createDirectoryClient } from '../src/dacs/directory.mjs';
-import { createDemosPublicChainReader } from '../src/substrate/demos.mjs';
-import { purchaseSupport } from '../src/dacs/listing.mjs';
-import { addressForClaim } from '../src/dacs/read-only-address.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createReadOnlyListingVerifier, ReadOnlyListingError } = await import('../src/listing/read-only-verifier.mjs');
+const {
+  LISTING_CALL_TIMEOUT_MS, LISTING_CHAIN_IDENTITY_MAX_BYTES, LISTING_DIRECTORY_DETAIL_MAX_BYTES, LISTING_DIRECTORY_PAGE_MAX_BYTES,
+  LISTING_MAX_FETCHES, LISTING_STORAGE_MAX_BYTES,
+} = await import('../src/listing/read-only-limits.mjs');
+const { createDirectoryClient } = await import('../src/dacs/directory.mjs');
+const { createDemosPublicChainReader } = await import('../src/substrate/demos.mjs');
+const { purchaseSupport } = await import('../src/dacs/listing.mjs');
+const { addressForClaim } = await import('../src/dacs/read-only-address.mjs');
 
 const CHECKED_AT = Date.UTC(2026, 2, 1);
 const HOUR_MS = 3_600_000;

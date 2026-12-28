@@ -1,5 +1,6 @@
 import { createRequire } from 'node:module';
 import { OperationError } from '../client-errors.mjs';
+import { activeRig, networkStamp, selectedRig } from './network-selection.mjs';
 import { isSqliteHandleRetired } from './sqlite-write-lease.mjs';
 
 const require = createRequire(import.meta.url);
@@ -19,6 +20,30 @@ function metadataStatement(db, sql) {
   statement.setReturnArrays?.(false);
   statement.setReadBigInts(false);
   return statement;
+}
+
+const PROFILE_TABLE = 'dacs_purchase_network';
+function storedNetwork(db) {
+  const known = metadataStatement(db, `SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = '${PROFILE_TABLE}'`).get();
+  return known ? metadataStatement(db, `SELECT stamp FROM main.${PROFILE_TABLE}`).get()?.stamp ?? null : undefined;
+}
+
+/**
+ * Record the active rig profile's network stamp in a SQLite purchase database, in a table of its own.
+ * Does nothing when no profile is selected, so a public database keeps its schema and bytes.
+ * Refuses in recovery mode, after the scope closed, for a database stamped by another network, and for one that already
+ * holds purchases without a stamp: those belong to the public network.
+ */
+export function stampSqlitePurchaseDatabase(db) {
+  const stamp = networkStamp();
+  if (stamp === undefined) return;
+  selectedRig().assertWrite();
+  const stored = storedNetwork(db);
+  if (stored === stamp) return;
+  const used = metadataStatement(db, "SELECT 1 FROM main.sqlite_schema WHERE type = 'table' AND name = 'operations'").get()
+    && metadataStatement(db, 'SELECT 1 FROM main.operations LIMIT 1').get();
+  if (stored !== undefined || used) throw new OperationError('purchase_store_profile_mismatch', 'the purchase store belongs to another network profile');
+  db.exec(`CREATE TABLE main.${PROFILE_TABLE} AS SELECT '${stamp.replaceAll("'", "''")}' AS stamp`);
 }
 
 /** Check every supported schema's rollback journal and persistent main's durability.
@@ -41,9 +66,14 @@ export function checkSqlitePurchaseDatabase(db) {
     throw new OperationError('purchase_store_unsupported_journal_mode', 'purchase transactions require a rollback and crash-safe journal mode');
   }
   if (main.file) {
-    const synchronous = metadataStatement(db, 'PRAGMA main.synchronous').get()?.synchronous;
-    if (synchronous !== SYNCHRONOUS_EXTRA && !(mainMode === 'wal' && synchronous === SYNCHRONOUS_FULL)) {
-      throw new OperationError('purchase_store_unsupported_synchronous', 'persistent purchase transactions require synchronous FULL or EXTRA for WAL, and EXTRA for rollback journals');
+    if (storedNetwork(db) !== networkStamp()) {
+      throw new OperationError('purchase_store_profile_mismatch', 'the purchase store belongs to another network profile');
+    }
+    if (activeRig()?.readOnly !== true) {
+      const synchronous = metadataStatement(db, 'PRAGMA main.synchronous').get()?.synchronous;
+      if (synchronous !== SYNCHRONOUS_EXTRA && !(mainMode === 'wal' && synchronous === SYNCHRONOUS_FULL)) {
+        throw new OperationError('purchase_store_unsupported_synchronous', 'persistent purchase transactions require synchronous FULL or EXTRA for WAL, and EXTRA for rollback journals');
+      }
     }
   }
   // Reading temp.journal_mode itself opens TEMP. Absent TEMP has no rollback state to protect.
@@ -60,6 +90,7 @@ export function checkSqlitePurchaseDatabase(db) {
  * on an invalid handle, callback or unsupported database configuration.
  */
 export function checkSqlitePurchaseInput(db, fn) {
+  selectedRig()?.assertWrite();
   const { DatabaseSync } = require('node:sqlite');
   if (!(db instanceof DatabaseSync)) throw new OperationError('purchase_store_invalid_handle', 'purchase store requires a DatabaseSync handle');
   if (isSqliteHandleRetired(db)) throw new OperationError('purchase_store_retired_handle', 'purchase store handle is retired');

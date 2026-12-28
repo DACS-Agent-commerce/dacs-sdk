@@ -3,7 +3,7 @@ import { readBoundedDemosJson } from "../rails/demosRpc.js";
 
 /** Resolved network identity; genesis reads cannot report genesis data or id. */
 export interface DemosChainIdentity {
-  chainId: string | null;
+  chainId: string | number | null;
   genesisHash: string;
   genesisDataHash: string | null;
   source: "node-call" | "genesis-read";

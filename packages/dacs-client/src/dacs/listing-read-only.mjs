@@ -36,8 +36,8 @@ const railResolution = (extra) => () => ({
   inCodeDefinitions: [{ railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion, phaseHandler: 'pay-dem', governanceAnchoring: 'in-code', signatureValid: true, ...extra }],
 });
 
-// The purchase resolution: the DEM rail names an availability the Standard reader does not accept, so a Listing with a payment phase never
-// verifies under it, and purchase support stays held.
+// The held resolution: the DEM rail names an availability the Standard reader does not accept, so a Listing with a payment phase never
+// verifies under it. A purchase verdict passes purchaseRailResolution (./listing.mjs) instead when its rail record checks out.
 const heldRailResolution = railResolution({ availability: 'disabled' });
 
 /** The display resolution: the DEM rail with no availability claim. A signed, anchored Listing with a payment phase verifies under it; it grants no purchase. */
@@ -46,7 +46,7 @@ export const displayRailResolution = railResolution({});
 /**
  * Resolves to the SDK's ordered DACS-1 Listing verdict. A missing or stale
  * catalog observation in the caller's revocation surfaces is `indeterminate`.
- * `loadRailResolution` defaults to the purchase resolution.
+ * `loadRailResolution` defaults to the held resolution.
  */
 export async function validateListing(listing, { now, revocationSurfaces, readMarker, loadRailResolution = heldRailResolution }) {
   return validateListingArtifact(listing, {

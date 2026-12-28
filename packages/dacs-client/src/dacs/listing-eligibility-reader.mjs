@@ -7,6 +7,7 @@ import { TP1_CAPABILITIES, TP1_COMMIT_PHASE } from '@kynesyslabs/dacs/wire';
 import { isRecord } from './chain.mjs';
 import { listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { observeWithDeadline, settleOnAbort } from '../util/http.mjs';
+import { verifyNewListing } from '../util/purchase-text.mjs';
 
 /** The aggregate deadline of one Listing eligibility read. */
 const LISTING_READ_DEADLINE_MS = 10_000;
@@ -79,14 +80,16 @@ function eligibilityFrom(result, scope, service) {
  * `{seller, publicEndpoint, listingPin, now}` and resolves the wire's VerifiedListingEligibility, with the
  * Listing's own validity window. It rejects with ListingIneligibleError when the Listing is not
  * transactable or its chain bytes do not match the scope, with OutboundError 'timeout' after 10,000 ms
- * (a later verifier answer is discarded), and with the verifier's own error unchanged.
+ * (a later verifier answer is discarded), and with the verifier's own error unchanged. `storedListing` is the
+ * Listing the purchase stored: it is read again whatever its text, and any other Listing over the
+ * combining-mark limit rejects with canonical.combining_mark_limit before it is normalized.
  */
-export function createListingEligibilityReader({ verifier, service }) {
+export function createListingEligibilityReader({ verifier, service, storedListing = null }) {
   const selected = tp1Service(service);
   if (typeof verifier?.verify !== 'function') throw new TypeError('verifier must be the host Listing verifier');
   return async (scope) => {
     const query = { listingId: scope.listingPin.listingId, version: scope.listingPin.version, seller: scope.seller, fresh: true };
-    const result = await observeWithDeadline(({ signal }) => settleOnAbort(verifier.verify(query), signal),
+    const result = await observeWithDeadline(({ signal }) => settleOnAbort(verifyNewListing(verifier, query, storedListing), signal),
       { timeoutMs: LISTING_READ_DEADLINE_MS, timeoutMessage: LISTING_READ_TIMEOUT_MESSAGE });
     return eligibilityFrom(result, scope, selected);
   };

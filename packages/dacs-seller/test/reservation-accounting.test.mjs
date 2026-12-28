@@ -12,6 +12,7 @@ import { createLiveAttemptGate, createReservationAccounting } from '../src/dacs/
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from '../src/dacs/session-admission.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 import { accountingFixture, T0, JOB, JOB2, BUYER, SELLER, OTHER, PIN, PAYMENTS, PAYMENT_TX, CONTEXT, nonceKey } from './helpers/reservation-accounting-fixture.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
@@ -66,7 +67,7 @@ test('P11b1-T02 a full job capacity refuses a new job and admits a retry for an 
 // Agreement on a job that has its job row is refused by the store, before a row; see the job Agreement tests.)
 const otherScope = f => f.payload({ path: CONTEXT, agreementHash: sha256Hex('changed context scope') });
 
-test('P11b1-T03 120 wrong-binding reservations through the real wire are each counted with one file, and the 121st is refused before a row or file', async t => {
+test('P11b1-T03 120 wrong-binding reservations through the real wire are each counted with no new file, and the 121st is refused before a row or file', async t => {
   const f = await accountingFixture(t);
   await f.reserve(await f.admitContext());
   f.setTime(T0 + 60000);
@@ -76,19 +77,19 @@ test('P11b1-T03 120 wrong-binding reservations through the real wire are each co
   }
   const rows = f.rows().slice(1);
   assert.equal(rows.length, 120); assert.ok(rows.every(row => row.class === 'general' && row.code === 'peer_operation_mismatch'));
-  assert.equal(f.nonces().length, 121);
+  assert.equal(f.nonces().length, 1);
   await assert.rejects(f.reserve(await f.admitContext(otherScope(f))), refused('peer_buyer_nonce_limit'));
-  assert.equal(f.rows().length, 121); assert.equal(f.nonces().length, 121);
+  assert.equal(f.rows().length, 121); assert.equal(f.nonces().length, 1);
 });
 
-test('P11b1-T04 wrong-binding requests and pending polls are each counted as general, files equal rows', async t => {
+test('P11b1-T04 wrong-binding requests and pending polls are each counted as general, with no key file for a wrong binding', async t => {
   const f = await accountingFixture(t);
   await f.reserve(await f.admitContext());
   for (let i = 0; i < 20; i++) {
     await assert.rejects(f.reserve(await f.admitContext(otherScope(f))), refused('peer_operation_mismatch'));
     await assert.rejects(f.reserve(await f.admitContext()), refused('seller_effect_pending'));
   }
-  assert.equal(f.rows().length, 41); assert.equal(f.nonces().length, 41);
+  assert.equal(f.rows().length, 41); assert.equal(f.nonces().length, 21);
   assert.ok(f.rows().every(row => row.class === 'general' && row.allocationId === null));
 });
 
@@ -148,7 +149,7 @@ test('P11b1-T09 two connections accounting for the last unit give one row and on
   assert.equal(f.rows()[0].state, 'new'); assert.equal(f.files().length, 0);
 });
 
-test('P11b1-T10 one payment transaction for two jobs suspends credit for both in either order and after restart; an inadmissible claim gains nothing', async t => {
+test('P11b1-T10 one payment transaction for two jobs credits the first to claim it in either order and after restart; an inadmissible claim gains nothing', async t => {
   for (const jobs of [[JOB, JOB2], [JOB2, JOB]]) {
     const f = await accountingFixture(t);
     const durableDir = join(f.dir, 'seller');
@@ -169,8 +170,8 @@ test('P11b1-T10 one payment transaction for two jobs suspends credit for both in
       f.reopen(); durable.close(); durable = await createSellerDurableState(config);
     }
     assert.equal(intake, 2); assert.equal(f.rows().length, 2); assert.equal(f.nonces().length, 2); assert.equal(claimCount(f), 1);
-    assert.equal(f.payments()[0].jobId, jobs[0]); assert.equal(durable.settlementJob(sha256Hex('one payment transaction')), null);
-    for (const jobId of jobs) assert.equal(await durable.withJob(jobId, () => durable.bindSettlement(sha256Hex('one payment transaction'), jobId)), false);
+    assert.equal(f.payments()[0].jobId, jobs[0]); assert.equal(durable.settlementJob(sha256Hex('one payment transaction')), jobs[0]);
+    for (const jobId of jobs) assert.equal(await durable.withJob(jobId, () => durable.bindSettlement(sha256Hex('one payment transaction'), jobId)), jobId === jobs[0]);
   }
 });
 
@@ -324,7 +325,7 @@ test('accounting keeps a charged row reserving when the reservation fails with a
   assert.equal(f.rows()[0].state, 'reserving'); assert.equal(f.rows()[0].code, null);
 });
 
-test('P11b1-T13 with the shipped guard off, accounting refuses before any row', async t => {
+test('P11b1-T13 with the guard re-held, accounting refuses before any row', async t => {
   const f = await accountingFixture(t);
   const source = `import { createSellerTransportStore } from ${JSON.stringify(new URL('../src/dacs/seller-transport-auth.mjs', import.meta.url).href)};
     const store = createSellerTransportStore({path:process.argv[1]});
@@ -332,7 +333,7 @@ test('P11b1-T13 with the shipped guard off, accounting refuses before any row', 
     try { await store.reservationAccounting.reserveAccounted(input); process.exitCode=1; }
     catch(error) { if(error.code!=='kit_operation_guard_off') throw error; }
     finally { store.close(); }`;
-  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, f.path], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: '' } });
+  const result = spawnSync(process.execPath, ['--input-type=module', '-e', source, f.path], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(result.status, 0, result.stderr); f.assertEmpty();
 });
 

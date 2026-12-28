@@ -10,15 +10,16 @@
 //  - validateListingArtifact dependency wiring is adapted from
 //    agent-commerce-demo v2/live/sdk-admission.mjs (ab41d3a).
 //  - Identity bundle shape is adapted from agent-commerce-demo lib/workflow.mjs identity().
+import { assertNewText } from '../util/combining.mjs';
 import {
   canonicalize,
   contentHash,
   sha256Hex,
+  signComponentArtifact,
   signedBytes,
   ed25519Verify,
   publicKeyFromRaw,
   canonicalDemosAgentPublicKey,
-  sameCanonicalClaimIdentity,
   identityBundleHash,
   isIdentityBundle,
   isListingDraft,
@@ -29,8 +30,10 @@ import {
   DACS_STANDARD_PIN,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs';
-import { addressForClaim, claimForAddress, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
+import { addressForClaim, claimForAddress, claimIdentityMatcher, decodeSignature, isCanonicalEd25519Signature, isSmallOrderPublicKey } from './demos-claims.mjs';
 import { OS_INTEGER } from './chain.mjs';
+import { MAX_STORAGE_ARTIFACT_BYTES } from './wallet-transactions.mjs';
+import { OperationError } from '../operations.mjs';
 
 export const DEM_RAIL = Object.freeze({ railId: 'demos-native:DEM', railVersion: 1 });
 export const DEM_DECIMALS = 9;
@@ -44,6 +47,10 @@ export const SDK_PROVENANCE = Object.freeze({
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
 const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 
+// Zero bytes of an ed25519 signature's length, for sizes needed before anything is signed. Only measured, never stored or sent.
+const signaturePlaceholder = () => new Uint8Array(64);
+const canonicalBytes = (value) => Buffer.byteLength(canonicalize(value), 'utf8');
+
 export function utf8(bytes) {
   return Buffer.from(bytes).toString('utf8');
 }
@@ -51,6 +58,11 @@ export function utf8(bytes) {
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
+  assertNewText(draft);
+  return storedListingMessage(draft);
+}
+
+export function storedListingMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
@@ -84,9 +96,19 @@ export function buildUnsignedIdentityBundle({ address, presentedAt, sessionSeed,
   return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
 }
 
+const presentedBundle = (bundle, value) => ({ ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } });
+
+/**
+ * The unsigned identity `bundle` at the canonical size attachIdentityPresentation gives it, with a placeholder where the
+ * signature goes. For sizes needed before anything is signed; it is not a valid presentation.
+ */
+export function identityBundleAtSignedSize(bundle) {
+  return presentedBundle(bundle, Buffer.from(signaturePlaceholder()).toString('base64url'));
+}
+
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
-  const signed = { ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } };
+  const signed = presentedBundle(bundle, value);
   if (!isIdentityBundle(signed) || identityBundleHash(signed) !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
     signedBytes: signedBytes(PRESENTATION_SEPARATOR, bundleHash),
@@ -107,7 +129,14 @@ export function normalizeDemAmount(value) {
   return { amount, amountOs: os };
 }
 
-export function buildListingDraft({
+export function buildListingDraft(input) {
+  assertNewText(input);
+  const draft = rebuildListingDraft(input);
+  assertNewText(draft);
+  return draft;
+}
+
+export function rebuildListingDraft({
   identityBundle,
   displayName,
   publicEndpoint,
@@ -124,6 +153,10 @@ export function buildListingDraft({
   expectedSizeBytes,
 }) {
   const { amount } = normalizeDemAmount(priceDem);
+  const tagCount = Array.isArray(tags) ? tags.length : undefined;
+  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
   const draft = {
     dacsVersion: '1',
     listingVersion,
@@ -134,7 +167,7 @@ export function buildListingDraft({
       title,
       description,
       category,
-      tags,
+      tags: Array.from({ length: tagCount }, (_, index) => tags[index]),
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
     buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },
@@ -163,6 +196,29 @@ export function attachListingSignature(draft, walletSignature) {
   return listing;
 }
 
+/**
+ * The canonical size in bytes of the Listing its seller makes by signing `draft`. The SDK builds the signature as it does for
+ * a publication, over a placeholder value of the same length, so no key is used. Rejects as signComponentArtifact does.
+ */
+export async function signedListingBytes(draft) {
+  return canonicalBytes(await signComponentArtifact(draft, LISTING_SEPARATOR, { algorithm: 'ed25519', signer: draft.seller.identity.presentedBy, sign: signaturePlaceholder }));
+}
+
+/**
+ * Refuses a Listing draft that the seller could not store once signed: one storage CREATE carries the signed Listing in at
+ * most MAX_STORAGE_ARTIFACT_BYTES. Throws OperationError `listing_too_large` with `details` `{ unsignedBytes, signedBytes,
+ * limitBytes }`. A value that is not a Listing draft is left to the publication's own checks.
+ */
+export async function assertListingFitsStorage(draft) {
+  if (!isListingDraft(draft)) return;
+  const signedBytes = await signedListingBytes(draft), limitBytes = MAX_STORAGE_ARTIFACT_BYTES;
+  if (signedBytes <= limitBytes) return;
+  const unsignedBytes = canonicalBytes(draft);
+  throw new OperationError('listing_too_large', `the signed Listing would be ${signedBytes} bytes (${unsignedBytes} without its signature), over the ${limitBytes} bytes one storage CREATE carries; `
+    + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; the Listing was not signed, stored or sent',
+  { unsignedBytes, signedBytes, limitBytes });
+}
+
 export function logicalListingAddress(listing) {
   return listingAddress(listing.seller.identity.presentedBy, listing.listingId, listing.listingVersion);
 }
@@ -175,10 +231,14 @@ export async function validateListing(listing, { now, revocationSurfaces, readMa
     nowMs: () => now(),
     verifyListingSignature: verifyComponent,
     verifyIdentityPresentation: ({ bundle, signedBytes: bytes }) => {
-      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => sameCanonicalClaimIdentity(entry.ref, bundle.presentedBy));
+      const isPresenter = claimIdentityMatcher(bundle.presentedBy);
+      const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => isPresenter(entry.ref));
       return Boolean(proof && verifyComponent({ signedBytes: bytes, signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value: proof.signature } }));
     },
-    verifySellerControl: ({ bundle, signer }) => sameCanonicalClaimIdentity(bundle.presentedBy, signer) && bundle.claims.some((claim) => sameCanonicalClaimIdentity(claim.ref, signer)),
+    verifySellerControl: ({ bundle, signer }) => {
+      const isSigner = claimIdentityMatcher(signer);
+      return isSigner(bundle.presentedBy) && bundle.claims.some((claim) => isSigner(claim.ref));
+    },
     revocation: { surfaces: revocationSurfaces, readMarker, verifyMarkerSignature: verifyComponent },
     loadRailResolution,
   });

@@ -5,7 +5,7 @@ import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
 import test from 'node:test';
 import { T0 } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, assertWithheld, ownKeyWorld, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 
 const DURABILITY_TEST = { timeout: 600_000 };
 // What a reopened world needs when nothing was driven yet.
@@ -104,7 +104,7 @@ test('every directory the resume composition creates for proof consumption is ma
   // after the claim synced the directory and its parent again, and its file is synced before anything registers. Each fault has
   // its own world: the host world's jobs commit only near its start time.
   for (const label of ['create', 'directory sync', 'parent sync', 'file create', 'file sync', 'directory sync after the link']) {
-    const r = await resumeHostWorld(t);
+    const r = await ownKeyWorld(t);
     const data = r.files.dataDirectory, proofs = join(data, 'resume-proofs'), fault = claimFaults(proofs, data).find(([name]) => name === label)[1];
     const jobId = resumeJob(41);
     const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));

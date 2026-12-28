@@ -1,7 +1,12 @@
 # About the DACS testnet release
 
-> **Draft.** This page is published with the SDK's testnet release. Until then,
-> the "Blocked" items in the [TP-1 declaration](testnet-profile-tp1.md) apply.
+> **Proposed release.** This page describes the SDK's proposed testnet release.
+> Five SDK packages ship under the npm `next` tag only after the release gate
+> passes: `@kynesyslabs/dacs`, `@kynesyslabs/dacs-node`,
+> `@kynesyslabs/dacs-client`, `@kynesyslabs/dacs-seller` and
+> `create-dacs-agent`. Until then the "Blocked" items in the
+> [TP-1 declaration](testnet-profile-tp1.md) apply. The release is for the
+> Demos testnet only and has no real value.
 
 **In short:** the testnet release lets a buyer's AI agent buy a fixed-price
 text service from a seller's agent and pay for it in DEM on the Demos testnet.
@@ -68,9 +73,18 @@ anything is approved or signed.
 ## What it is not
 
 - **Testnet scope.** The wire signs only for the approved testnet identity.
-  The intended release must also refuse other identities before broadcasts;
-  this has not been checked on the retained seller, browser or stdio paths,
-  which do not yet consume the wire gate.
+  Seller Node paths: Blocked: repository package tests have not proved both signature and broadcast refusal.
+  Client Node paths: Blocked: repository package tests have not proved both signature and broadcast refusal.
+  ChatGPT browser and stdio paths: checked outside this package by each plugin's own tests.
+  Composition qualification is still pending.
+- **Approved identity.** The wire signs only for the approved record
+  `dacs-demos-testnet-identity/2026-10-21`. The earlier record
+  `dacs-demos-testnet-identity/2026-10-15` is history and is refused.
+- **Qualification manifest.** The qualification manifest is linked from the
+  published release and is kept outside the packages.
+- **Browser checks.** The ChatGPT browser checks (W-6) are not met until N1:
+  they are the plugin's own copy today and move into the SDK's browser entry
+  in N1.
 - **Not real money.** Testnet DEM has no value.
 - **Not a live DACS profile.** The release's own label is "experimental
   testnet implementation; not a conformant live DACS profile".
@@ -88,6 +102,7 @@ release is meant to show the label in the last column.
 | L3 | The release checks the Listing the buyer asked for, but cannot prove it is the latest version or that it is still current | "Listing currency not proven" |
 | L4 | A seller's Demos agent key is self-certified: the Standard does not yet say how to prove who controls it | "Seller key: self-certified Demos agent key" |
 | G1 | Agreement terms are stored where anyone can read them on testnet | "Agreement terms are publicly readable on testnet" |
+| G3 | The seller writes both vetting records itself, as orchestrator; the Standard's authority reading for that is not yet qualified | "The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1." |
 | G5 | A purchase ends when the delivered result is verified; the final audit record is not produced | "Delivered · audit record not produced in TP-1" |
 | G7 | No refunds. Listings cannot be amended, renewed or withdrawn | "Refunds are not supported in TP-1" |
 | G8 | No external security review (on hold) | "Testnet only · not security-reviewed · no real value" |
@@ -95,13 +110,15 @@ release is meant to show the label in the last column.
 | G10 | A failed payment reported as included is not counted as paid (L2). When the transaction record shows the transfer failed, the buyer rail records it as a permanent failure, as the Standard asks, and the payment is not sent again. When the record cannot be read or does not decide, the purchase is kept open as unresolved and the payment is not sent again. The deployed node and the seller observer are not yet checked for composition qualification | "Payment failed on Demos testnet · the payment is not sent again; an undecided payment is held as unresolved" |
 | G11 | The wire reads a `DID:` scheme in any letter case as `did:` before verification, as the base's reader rule asks; the rest of a DID claim must be canonical lowercase | "TP-1 wire reads a DID: scheme in any letter case; the rest of a DID claim must be lowercase" |
 
-Five more differences (G2, G3, G4, G6 and G12) are about how sessions, vetting
-records, profile checks, exact-bytes checks and wire signing domains work inside the protocol. They
-are written down in the declaration and have no on-screen label.
+Four more differences (G2, G4, G6 and G12) are about how sessions, profile
+checks, exact-bytes checks and wire signing domains work inside the protocol.
+Only these four have no on-screen label; they are written down in the
+declaration.
 The wire library checks profile authority through a trusted local integration:
 the active connection must serve the approved chain, and authenticated
-participants must use the exact module versions for that purchase. The moved
-seller and client packages still need to supply and qualify this integration.
+participants must use the exact module versions for that purchase. The
+declaration's "Blocked" section says, for each of the four paths, whether this
+integration is checked.
 
 ## What changes next
 
@@ -111,10 +128,12 @@ by 2026-11-19. Each is recorded in the declaration and the register, names the
 Standard revision it follows and the shortfalls still open, and keeps the
 label for every open one.
 
-TP-1 makes no conformance claim for live use. Its intended composition
-refuses mainnet before signatures and broadcasts; retained effect-path
-broadcast refusal is not checked yet. The
-Standard revision it follows is not an admissible live profile until a
+TP-1 makes no conformance claim for live use. The declaration's "Blocked"
+section records, for each of the four paths, whether signature and broadcast
+refusal are checked:
+seller Node paths: Blocked: repository package tests have not proved both signature and broadcast refusal;
+client Node paths: Blocked: repository package tests have not proved both signature and broadcast refusal.
+The Standard revision it follows is not an admissible live profile until a
 coordinated release records an annotated tag or immutable merge commit (L1).
 
 ## Reporting a problem

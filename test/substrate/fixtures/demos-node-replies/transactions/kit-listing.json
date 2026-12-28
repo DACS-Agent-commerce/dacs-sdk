@@ -1,0 +1,1165 @@
+{
+  "recording": {
+    "capturedAt": "2026-12-22T11:24:48+00:00",
+    "node": {
+      "version": "0.9.9 RC",
+      "commit": "e6af8f4023fa4e77f482503dae97f1ca00834bf9"
+    },
+    "nodes": [
+      "discus",
+      "node3"
+    ],
+    "values": "the `response` member of each nodeCall answer and the /storage-program body, the same from both nodes; getTransactionHistory holds the 1 row for this program of the owner's 3 storage rows",
+    "scrubbed": [
+      "block.content.peerlist"
+    ]
+  },
+  "reads": {
+    "storageProgram": {
+      "success": true,
+      "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+      "owner": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+      "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+      "encoding": "json",
+      "data": {
+        "terms": {
+          "cancellationPolicy": "pre-commit",
+          "deadlineSecAfterCommit": 3600,
+          "transcriptDisclosurePolicy": "encrypted-anchored-recommended"
+        },
+        "seller": {
+          "identity": {
+            "claims": [
+              {
+                "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+              }
+            ],
+            "presentedAt": 1794286594414,
+            "presentedBy": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+            "presentation": {
+              "kind": "per-claim",
+              "signatures": [
+                {
+                  "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                  "signature": "FAclb86pveebqUDSAe28ISf6_jQrtohVGeoRghR_WtNMS-RlV1otmyf5ep_ngz_XoECIPEFdhpWK4aLh5uVDCw"
+                }
+              ]
+            },
+            "sessionNonce": "27a3e5053f8b8eda86f6e2768aed4b5400f1b65b47d737c5fc3bd8b0c28faaf4",
+            "bundleVersion": "1"
+          },
+          "displayName": "DACS Demo Seller",
+          "publicEndpoint": "https://127.0.0.1:18264"
+        },
+        "pricing": {
+          "kind": "fixed",
+          "price": {
+            "amount": "1",
+            "currency": "DEM"
+          }
+        },
+        "offering": {
+          "tags": [
+            "report",
+            "node2"
+          ],
+          "title": "Fresh Node2 fixed-price report",
+          "category": "services.market-report",
+          "deliverable": {
+            "kind": "storage-program",
+            "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery",
+            "accessModel": "public"
+          },
+          "description": "A newly produced report delivered after the approved DEM purchase."
+        },
+        "pipeline": [
+          {
+            "kind": "negotiate-fixed-price"
+          },
+          {
+            "kind": "commit-payee-bound-agreement"
+          },
+          {
+            "kind": "pay-dem",
+            "parameters": {
+              "rail": "demos-native:DEM"
+            }
+          },
+          {
+            "kind": "deliver-storage-program"
+          }
+        ],
+        "validity": {
+          "notAfter": 1794372994414,
+          "notBefore": 1794286534414
+        },
+        "listingId": "node2b-fixed-price-report-20261110",
+        "signature": {
+          "value": "R82gH4EjGAi9_08_T7KtbBO7g2Ai2WRjGy0kEheZZdMXGjkebZfPnDxkROfFriOBAtR1V-RjqFR_u694qK_yDA",
+          "signer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+          "algorithm": "ed25519"
+        },
+        "dacsVersion": "1",
+        "acceptedRails": [
+          {
+            "railId": "demos-native:DEM",
+            "railVersion": 1
+          }
+        ],
+        "listingVersion": 1,
+        "buyerRequirement": {
+          "required": [],
+          "requirementVersion": "1",
+          "preferredPresentation": "any"
+        },
+        "requiredCapabilities": [
+          "SR-1",
+          "SR-2"
+        ]
+      },
+      "metadata": {
+        "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+        "artifactKind": "Listing",
+        "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+        "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+        "networkBinding": {
+          "source": "devnet-agreement-transport/v1",
+          "network": "demos-testnet",
+          "endpoint": "https://node2.demos.sh/",
+          "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+          "pinVersion": "TEST-node2b-20261110",
+          "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+          "bindingVersion": "dacs-demos-network-binding/v1",
+          "transportAuthority": "node2-demos-sh-https-node2b",
+          "deliveryPublication": {
+            "phase": "deliver-storage-program",
+            "policy": "dacs-native-delivery-publication/v1",
+            "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+            "phaseIndex": 3,
+            "artifactKind": "Deliverable"
+          },
+          "settlementPublication": {
+            "phase": "pay-dem",
+            "policy": "dacs-native-settlement-publication/v1",
+            "railId": "demos-native:DEM",
+            "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+            "phaseIndex": 2,
+            "artifactKind": "SettlementEvidence"
+          },
+          "demoArtifactPublication": {
+            "policy": "dacs-devnet-demo-artifacts/v1",
+            "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+            "artifactKinds": [
+              "CompositeVerificationRecord",
+              "Deliverable",
+              "FinalityCommitmentRecord",
+              "Listing",
+              "SettlementEvidence"
+            ]
+          }
+        },
+        "artifactBinding": {
+          "jobId": "listing:node2b-fixed-price-report-20261110",
+          "policy": "dacs-devnet-demo-artifacts/v1",
+          "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+          "version": "1",
+          "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+          "artifactKind": "Listing",
+          "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1"
+        }
+      },
+      "acl": {
+        "mode": "public"
+      },
+      "storageLocation": "onchain",
+      "sizeBytes": 1955,
+      "createdAt": "2026-11-10T04:56:58.854Z",
+      "updatedAt": "2026-11-10T04:56:58.854Z"
+    },
+    "searchStoragePrograms": [
+      {
+        "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+        "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+        "encoding": "json",
+        "sizeBytes": 1955,
+        "storageLocation": "onchain",
+        "createdAt": "2026-11-10T04:56:58.854Z",
+        "updatedAt": "2026-11-10T04:56:58.854Z"
+      }
+    ],
+    "getTransactionHistory": [
+      {
+        "content": {
+          "type": "storageProgram",
+          "from": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+          "to": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+          "from_ed25519_address": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+          "amount": 0,
+          "nonce": "1",
+          "timestamp": "1794286595774",
+          "transaction_fee": {
+            "network_fee": 1000000000,
+            "rpc_fee": 1000000000,
+            "additional_fee": 0,
+            "rpc_address": null
+          },
+          "data": [
+            "storageProgram",
+            {
+              "acl": {
+                "mode": "public"
+              },
+              "data": {
+                "acceptedRails": [
+                  {
+                    "railId": "demos-native:DEM",
+                    "railVersion": 1
+                  }
+                ],
+                "buyerRequirement": {
+                  "preferredPresentation": "any",
+                  "required": [],
+                  "requirementVersion": "1"
+                },
+                "dacsVersion": "1",
+                "listingId": "node2b-fixed-price-report-20261110",
+                "listingVersion": 1,
+                "offering": {
+                  "category": "services.market-report",
+                  "deliverable": {
+                    "accessModel": "public",
+                    "kind": "storage-program",
+                    "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                  },
+                  "description": "A newly produced report delivered after the approved DEM purchase.",
+                  "tags": [
+                    "report",
+                    "node2"
+                  ],
+                  "title": "Fresh Node2 fixed-price report"
+                },
+                "pipeline": [
+                  {
+                    "kind": "negotiate-fixed-price"
+                  },
+                  {
+                    "kind": "commit-payee-bound-agreement"
+                  },
+                  {
+                    "kind": "pay-dem",
+                    "parameters": {
+                      "rail": "demos-native:DEM"
+                    }
+                  },
+                  {
+                    "kind": "deliver-storage-program"
+                  }
+                ],
+                "pricing": {
+                  "kind": "fixed",
+                  "price": {
+                    "amount": "1",
+                    "currency": "DEM"
+                  }
+                },
+                "requiredCapabilities": [
+                  "SR-1",
+                  "SR-2"
+                ],
+                "seller": {
+                  "displayName": "DACS Demo Seller",
+                  "identity": {
+                    "bundleVersion": "1",
+                    "claims": [
+                      {
+                        "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                      }
+                    ],
+                    "presentation": {
+                      "kind": "per-claim",
+                      "signatures": [
+                        {
+                          "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                          "signature": "FAclb86pveebqUDSAe28ISf6_jQrtohVGeoRghR_WtNMS-RlV1otmyf5ep_ngz_XoECIPEFdhpWK4aLh5uVDCw"
+                        }
+                      ]
+                    },
+                    "presentedAt": 1794286594414,
+                    "presentedBy": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                    "sessionNonce": "27a3e5053f8b8eda86f6e2768aed4b5400f1b65b47d737c5fc3bd8b0c28faaf4"
+                  },
+                  "publicEndpoint": "https://127.0.0.1:18264"
+                },
+                "signature": {
+                  "algorithm": "ed25519",
+                  "signer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                  "value": "R82gH4EjGAi9_08_T7KtbBO7g2Ai2WRjGy0kEheZZdMXGjkebZfPnDxkROfFriOBAtR1V-RjqFR_u694qK_yDA"
+                },
+                "terms": {
+                  "cancellationPolicy": "pre-commit",
+                  "deadlineSecAfterCommit": 3600,
+                  "transcriptDisclosurePolicy": "encrypted-anchored-recommended"
+                },
+                "validity": {
+                  "notAfter": 1794372994414,
+                  "notBefore": 1794286534414
+                }
+              },
+              "encoding": "json",
+              "metadata": {
+                "artifactBinding": {
+                  "artifactKind": "Listing",
+                  "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                  "jobId": "listing:node2b-fixed-price-report-20261110",
+                  "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                  "policy": "dacs-devnet-demo-artifacts/v1",
+                  "version": "1",
+                  "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                },
+                "artifactKind": "Listing",
+                "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+                "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+                "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                "networkBinding": {
+                  "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                  "bindingVersion": "dacs-demos-network-binding/v1",
+                  "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                  "deliveryPublication": {
+                    "artifactKind": "Deliverable",
+                    "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                    "phase": "deliver-storage-program",
+                    "phaseIndex": 3,
+                    "policy": "dacs-native-delivery-publication/v1"
+                  },
+                  "demoArtifactPublication": {
+                    "artifactKinds": [
+                      "CompositeVerificationRecord",
+                      "Deliverable",
+                      "FinalityCommitmentRecord",
+                      "Listing",
+                      "SettlementEvidence"
+                    ],
+                    "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                    "policy": "dacs-devnet-demo-artifacts/v1"
+                  },
+                  "endpoint": "https://node2.demos.sh/",
+                  "network": "demos-testnet",
+                  "pinVersion": "TEST-node2b-20261110",
+                  "settlementPublication": {
+                    "artifactKind": "SettlementEvidence",
+                    "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                    "phase": "pay-dem",
+                    "phaseIndex": 2,
+                    "policy": "dacs-native-settlement-publication/v1",
+                    "railId": "demos-native:DEM"
+                  },
+                  "source": "devnet-agreement-transport/v1",
+                  "transportAuthority": "node2-demos-sh-https-node2b"
+                }
+              },
+              "operation": "CREATE_STORAGE_PROGRAM",
+              "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+              "salt": "",
+              "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+              "storageLocation": "onchain"
+            }
+          ],
+          "gcr_edits": [
+            {
+              "type": "balance",
+              "operation": "remove",
+              "isRollback": false,
+              "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+              "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+              "amount": "1000000000"
+            },
+            {
+              "type": "storageProgram",
+              "target": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+              "isRollback": false,
+              "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+              "context": {
+                "operation": "CREATE_STORAGE_PROGRAM",
+                "sender": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                "data": {
+                  "variables": {
+                    "acl": {
+                      "mode": "public"
+                    },
+                    "data": {
+                      "acceptedRails": [
+                        {
+                          "railId": "demos-native:DEM",
+                          "railVersion": 1
+                        }
+                      ],
+                      "buyerRequirement": {
+                        "preferredPresentation": "any",
+                        "required": [],
+                        "requirementVersion": "1"
+                      },
+                      "dacsVersion": "1",
+                      "listingId": "node2b-fixed-price-report-20261110",
+                      "listingVersion": 1,
+                      "offering": {
+                        "category": "services.market-report",
+                        "deliverable": {
+                          "accessModel": "public",
+                          "kind": "storage-program",
+                          "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                        },
+                        "description": "A newly produced report delivered after the approved DEM purchase.",
+                        "tags": [
+                          "report",
+                          "node2"
+                        ],
+                        "title": "Fresh Node2 fixed-price report"
+                      },
+                      "pipeline": [
+                        {
+                          "kind": "negotiate-fixed-price"
+                        },
+                        {
+                          "kind": "commit-payee-bound-agreement"
+                        },
+                        {
+                          "kind": "pay-dem",
+                          "parameters": {
+                            "rail": "demos-native:DEM"
+                          }
+                        },
+                        {
+                          "kind": "deliver-storage-program"
+                        }
+                      ],
+                      "pricing": {
+                        "kind": "fixed",
+                        "price": {
+                          "amount": "1",
+                          "currency": "DEM"
+                        }
+                      },
+                      "requiredCapabilities": [
+                        "SR-1",
+                        "SR-2"
+                      ],
+                      "seller": {
+                        "displayName": "DACS Demo Seller",
+                        "identity": {
+                          "bundleVersion": "1",
+                          "claims": [
+                            {
+                              "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                            }
+                          ],
+                          "presentation": {
+                            "kind": "per-claim",
+                            "signatures": [
+                              {
+                                "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                                "signature": "FAclb86pveebqUDSAe28ISf6_jQrtohVGeoRghR_WtNMS-RlV1otmyf5ep_ngz_XoECIPEFdhpWK4aLh5uVDCw"
+                              }
+                            ]
+                          },
+                          "presentedAt": 1794286594414,
+                          "presentedBy": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                          "sessionNonce": "27a3e5053f8b8eda86f6e2768aed4b5400f1b65b47d737c5fc3bd8b0c28faaf4"
+                        },
+                        "publicEndpoint": "https://127.0.0.1:18264"
+                      },
+                      "signature": {
+                        "algorithm": "ed25519",
+                        "signer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                        "value": "R82gH4EjGAi9_08_T7KtbBO7g2Ai2WRjGy0kEheZZdMXGjkebZfPnDxkROfFriOBAtR1V-RjqFR_u694qK_yDA"
+                      },
+                      "terms": {
+                        "cancellationPolicy": "pre-commit",
+                        "deadlineSecAfterCommit": 3600,
+                        "transcriptDisclosurePolicy": "encrypted-anchored-recommended"
+                      },
+                      "validity": {
+                        "notAfter": 1794372994414,
+                        "notBefore": 1794286534414
+                      }
+                    },
+                    "encoding": "json",
+                    "metadata": {
+                      "artifactBinding": {
+                        "artifactKind": "Listing",
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "jobId": "listing:node2b-fixed-price-report-20261110",
+                        "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                        "policy": "dacs-devnet-demo-artifacts/v1",
+                        "version": "1",
+                        "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                      },
+                      "artifactKind": "Listing",
+                      "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+                      "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+                      "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                      "networkBinding": {
+                        "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                        "bindingVersion": "dacs-demos-network-binding/v1",
+                        "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                        "deliveryPublication": {
+                          "artifactKind": "Deliverable",
+                          "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                          "phase": "deliver-storage-program",
+                          "phaseIndex": 3,
+                          "policy": "dacs-native-delivery-publication/v1"
+                        },
+                        "demoArtifactPublication": {
+                          "artifactKinds": [
+                            "CompositeVerificationRecord",
+                            "Deliverable",
+                            "FinalityCommitmentRecord",
+                            "Listing",
+                            "SettlementEvidence"
+                          ],
+                          "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                          "policy": "dacs-devnet-demo-artifacts/v1"
+                        },
+                        "endpoint": "https://node2.demos.sh/",
+                        "network": "demos-testnet",
+                        "pinVersion": "TEST-node2b-20261110",
+                        "settlementPublication": {
+                          "artifactKind": "SettlementEvidence",
+                          "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                          "phase": "pay-dem",
+                          "phaseIndex": 2,
+                          "policy": "dacs-native-settlement-publication/v1",
+                          "railId": "demos-native:DEM"
+                        },
+                        "source": "devnet-agreement-transport/v1",
+                        "transportAuthority": "node2-demos-sh-https-node2b"
+                      }
+                    },
+                    "operation": "CREATE_STORAGE_PROGRAM",
+                    "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+                    "salt": "",
+                    "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+                    "storageLocation": "onchain"
+                  },
+                  "metadata": {
+                    "artifactBinding": {
+                      "artifactKind": "Listing",
+                      "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                      "jobId": "listing:node2b-fixed-price-report-20261110",
+                      "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                      "policy": "dacs-devnet-demo-artifacts/v1",
+                      "version": "1",
+                      "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                    },
+                    "artifactKind": "Listing",
+                    "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+                    "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+                    "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                    "networkBinding": {
+                      "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                      "bindingVersion": "dacs-demos-network-binding/v1",
+                      "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                      "deliveryPublication": {
+                        "artifactKind": "Deliverable",
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "phase": "deliver-storage-program",
+                        "phaseIndex": 3,
+                        "policy": "dacs-native-delivery-publication/v1"
+                      },
+                      "demoArtifactPublication": {
+                        "artifactKinds": [
+                          "CompositeVerificationRecord",
+                          "Deliverable",
+                          "FinalityCommitmentRecord",
+                          "Listing",
+                          "SettlementEvidence"
+                        ],
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "policy": "dacs-devnet-demo-artifacts/v1"
+                      },
+                      "endpoint": "https://node2.demos.sh/",
+                      "network": "demos-testnet",
+                      "pinVersion": "TEST-node2b-20261110",
+                      "settlementPublication": {
+                        "artifactKind": "SettlementEvidence",
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "phase": "pay-dem",
+                        "phaseIndex": 2,
+                        "policy": "dacs-native-settlement-publication/v1",
+                        "railId": "demos-native:DEM"
+                      },
+                      "source": "devnet-agreement-transport/v1",
+                      "transportAuthority": "node2-demos-sh-https-node2b"
+                    }
+                  }
+                }
+              }
+            },
+            {
+              "type": "balance",
+              "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+              "operation": "remove",
+              "amount": "1000000000",
+              "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+              "isRollback": false
+            },
+            {
+              "type": "nonce",
+              "operation": "add",
+              "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+              "amount": 1,
+              "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+              "isRollback": false
+            }
+          ]
+        },
+        "signature": {
+          "type": "ed25519",
+          "data": "0xaac4ee199803b8640046d87f2f35164d16da3e894c6d741bf9d689162718fb0e7001c58313afa147ac6c4f65c52df792172e3a66535588fa82e9445a5b68c502"
+        },
+        "ed25519_signature": null,
+        "hash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+        "status": "confirmed",
+        "blockNumber": 74072,
+        "attrs": {
+          "reference_block": 74071
+        }
+      }
+    ],
+    "getTransactionStatus": {
+      "state": "included",
+      "blockNumber": 74072
+    },
+    "getTxByHash": {
+      "content": {
+        "type": "storageProgram",
+        "from": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+        "to": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+        "from_ed25519_address": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+        "amount": 0,
+        "nonce": "1",
+        "timestamp": "1794286595774",
+        "transaction_fee": {
+          "network_fee": 1000000000,
+          "rpc_fee": 1000000000,
+          "additional_fee": 0,
+          "rpc_address": null
+        },
+        "data": [
+          "storageProgram",
+          {
+            "acl": {
+              "mode": "public"
+            },
+            "data": {
+              "acceptedRails": [
+                {
+                  "railId": "demos-native:DEM",
+                  "railVersion": 1
+                }
+              ],
+              "buyerRequirement": {
+                "preferredPresentation": "any",
+                "required": [],
+                "requirementVersion": "1"
+              },
+              "dacsVersion": "1",
+              "listingId": "node2b-fixed-price-report-20261110",
+              "listingVersion": 1,
+              "offering": {
+                "category": "services.market-report",
+                "deliverable": {
+                  "accessModel": "public",
+                  "kind": "storage-program",
+                  "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                },
+                "description": "A newly produced report delivered after the approved DEM purchase.",
+                "tags": [
+                  "report",
+                  "node2"
+                ],
+                "title": "Fresh Node2 fixed-price report"
+              },
+              "pipeline": [
+                {
+                  "kind": "negotiate-fixed-price"
+                },
+                {
+                  "kind": "commit-payee-bound-agreement"
+                },
+                {
+                  "kind": "pay-dem",
+                  "parameters": {
+                    "rail": "demos-native:DEM"
+                  }
+                },
+                {
+                  "kind": "deliver-storage-program"
+                }
+              ],
+              "pricing": {
+                "kind": "fixed",
+                "price": {
+                  "amount": "1",
+                  "currency": "DEM"
+                }
+              },
+              "requiredCapabilities": [
+                "SR-1",
+                "SR-2"
+              ],
+              "seller": {
+                "displayName": "DACS Demo Seller",
+                "identity": {
+                  "bundleVersion": "1",
+                  "claims": [
+                    {
+                      "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                    }
+                  ],
+                  "presentation": {
+                    "kind": "per-claim",
+                    "signatures": [
+                      {
+                        "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                        "signature": "FAclb86pveebqUDSAe28ISf6_jQrtohVGeoRghR_WtNMS-RlV1otmyf5ep_ngz_XoECIPEFdhpWK4aLh5uVDCw"
+                      }
+                    ]
+                  },
+                  "presentedAt": 1794286594414,
+                  "presentedBy": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                  "sessionNonce": "27a3e5053f8b8eda86f6e2768aed4b5400f1b65b47d737c5fc3bd8b0c28faaf4"
+                },
+                "publicEndpoint": "https://127.0.0.1:18264"
+              },
+              "signature": {
+                "algorithm": "ed25519",
+                "signer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                "value": "R82gH4EjGAi9_08_T7KtbBO7g2Ai2WRjGy0kEheZZdMXGjkebZfPnDxkROfFriOBAtR1V-RjqFR_u694qK_yDA"
+              },
+              "terms": {
+                "cancellationPolicy": "pre-commit",
+                "deadlineSecAfterCommit": 3600,
+                "transcriptDisclosurePolicy": "encrypted-anchored-recommended"
+              },
+              "validity": {
+                "notAfter": 1794372994414,
+                "notBefore": 1794286534414
+              }
+            },
+            "encoding": "json",
+            "metadata": {
+              "artifactBinding": {
+                "artifactKind": "Listing",
+                "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                "jobId": "listing:node2b-fixed-price-report-20261110",
+                "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                "policy": "dacs-devnet-demo-artifacts/v1",
+                "version": "1",
+                "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+              },
+              "artifactKind": "Listing",
+              "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+              "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+              "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+              "networkBinding": {
+                "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                "bindingVersion": "dacs-demos-network-binding/v1",
+                "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                "deliveryPublication": {
+                  "artifactKind": "Deliverable",
+                  "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                  "phase": "deliver-storage-program",
+                  "phaseIndex": 3,
+                  "policy": "dacs-native-delivery-publication/v1"
+                },
+                "demoArtifactPublication": {
+                  "artifactKinds": [
+                    "CompositeVerificationRecord",
+                    "Deliverable",
+                    "FinalityCommitmentRecord",
+                    "Listing",
+                    "SettlementEvidence"
+                  ],
+                  "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                  "policy": "dacs-devnet-demo-artifacts/v1"
+                },
+                "endpoint": "https://node2.demos.sh/",
+                "network": "demos-testnet",
+                "pinVersion": "TEST-node2b-20261110",
+                "settlementPublication": {
+                  "artifactKind": "SettlementEvidence",
+                  "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                  "phase": "pay-dem",
+                  "phaseIndex": 2,
+                  "policy": "dacs-native-settlement-publication/v1",
+                  "railId": "demos-native:DEM"
+                },
+                "source": "devnet-agreement-transport/v1",
+                "transportAuthority": "node2-demos-sh-https-node2b"
+              }
+            },
+            "operation": "CREATE_STORAGE_PROGRAM",
+            "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+            "salt": "",
+            "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+            "storageLocation": "onchain"
+          }
+        ],
+        "gcr_edits": [
+          {
+            "type": "balance",
+            "operation": "remove",
+            "isRollback": false,
+            "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+            "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+            "amount": "1000000000"
+          },
+          {
+            "type": "storageProgram",
+            "target": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+            "isRollback": false,
+            "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+            "context": {
+              "operation": "CREATE_STORAGE_PROGRAM",
+              "sender": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+              "data": {
+                "variables": {
+                  "acl": {
+                    "mode": "public"
+                  },
+                  "data": {
+                    "acceptedRails": [
+                      {
+                        "railId": "demos-native:DEM",
+                        "railVersion": 1
+                      }
+                    ],
+                    "buyerRequirement": {
+                      "preferredPresentation": "any",
+                      "required": [],
+                      "requirementVersion": "1"
+                    },
+                    "dacsVersion": "1",
+                    "listingId": "node2b-fixed-price-report-20261110",
+                    "listingVersion": 1,
+                    "offering": {
+                      "category": "services.market-report",
+                      "deliverable": {
+                        "accessModel": "public",
+                        "kind": "storage-program",
+                        "schemaUrl": "urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery"
+                      },
+                      "description": "A newly produced report delivered after the approved DEM purchase.",
+                      "tags": [
+                        "report",
+                        "node2"
+                      ],
+                      "title": "Fresh Node2 fixed-price report"
+                    },
+                    "pipeline": [
+                      {
+                        "kind": "negotiate-fixed-price"
+                      },
+                      {
+                        "kind": "commit-payee-bound-agreement"
+                      },
+                      {
+                        "kind": "pay-dem",
+                        "parameters": {
+                          "rail": "demos-native:DEM"
+                        }
+                      },
+                      {
+                        "kind": "deliver-storage-program"
+                      }
+                    ],
+                    "pricing": {
+                      "kind": "fixed",
+                      "price": {
+                        "amount": "1",
+                        "currency": "DEM"
+                      }
+                    },
+                    "requiredCapabilities": [
+                      "SR-1",
+                      "SR-2"
+                    ],
+                    "seller": {
+                      "displayName": "DACS Demo Seller",
+                      "identity": {
+                        "bundleVersion": "1",
+                        "claims": [
+                          {
+                            "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                          }
+                        ],
+                        "presentation": {
+                          "kind": "per-claim",
+                          "signatures": [
+                            {
+                              "ref": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                              "signature": "FAclb86pveebqUDSAe28ISf6_jQrtohVGeoRghR_WtNMS-RlV1otmyf5ep_ngz_XoECIPEFdhpWK4aLh5uVDCw"
+                            }
+                          ]
+                        },
+                        "presentedAt": 1794286594414,
+                        "presentedBy": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                        "sessionNonce": "27a3e5053f8b8eda86f6e2768aed4b5400f1b65b47d737c5fc3bd8b0c28faaf4"
+                      },
+                      "publicEndpoint": "https://127.0.0.1:18264"
+                    },
+                    "signature": {
+                      "algorithm": "ed25519",
+                      "signer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+                      "value": "R82gH4EjGAi9_08_T7KtbBO7g2Ai2WRjGy0kEheZZdMXGjkebZfPnDxkROfFriOBAtR1V-RjqFR_u694qK_yDA"
+                    },
+                    "terms": {
+                      "cancellationPolicy": "pre-commit",
+                      "deadlineSecAfterCommit": 3600,
+                      "transcriptDisclosurePolicy": "encrypted-anchored-recommended"
+                    },
+                    "validity": {
+                      "notAfter": 1794372994414,
+                      "notBefore": 1794286534414
+                    }
+                  },
+                  "encoding": "json",
+                  "metadata": {
+                    "artifactBinding": {
+                      "artifactKind": "Listing",
+                      "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                      "jobId": "listing:node2b-fixed-price-report-20261110",
+                      "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                      "policy": "dacs-devnet-demo-artifacts/v1",
+                      "version": "1",
+                      "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                    },
+                    "artifactKind": "Listing",
+                    "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+                    "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+                    "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                    "networkBinding": {
+                      "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                      "bindingVersion": "dacs-demos-network-binding/v1",
+                      "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                      "deliveryPublication": {
+                        "artifactKind": "Deliverable",
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "phase": "deliver-storage-program",
+                        "phaseIndex": 3,
+                        "policy": "dacs-native-delivery-publication/v1"
+                      },
+                      "demoArtifactPublication": {
+                        "artifactKinds": [
+                          "CompositeVerificationRecord",
+                          "Deliverable",
+                          "FinalityCommitmentRecord",
+                          "Listing",
+                          "SettlementEvidence"
+                        ],
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "policy": "dacs-devnet-demo-artifacts/v1"
+                      },
+                      "endpoint": "https://node2.demos.sh/",
+                      "network": "demos-testnet",
+                      "pinVersion": "TEST-node2b-20261110",
+                      "settlementPublication": {
+                        "artifactKind": "SettlementEvidence",
+                        "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                        "phase": "pay-dem",
+                        "phaseIndex": 2,
+                        "policy": "dacs-native-settlement-publication/v1",
+                        "railId": "demos-native:DEM"
+                      },
+                      "source": "devnet-agreement-transport/v1",
+                      "transportAuthority": "node2-demos-sh-https-node2b"
+                    }
+                  },
+                  "operation": "CREATE_STORAGE_PROGRAM",
+                  "programName": "dacs1%3Adid%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e%3Anode2b-fixed-price-report-20261110%3Av1",
+                  "salt": "",
+                  "storageAddress": "stor-4eda97537d448f72f59b16ff90b081ab3daa514e",
+                  "storageLocation": "onchain"
+                },
+                "metadata": {
+                  "artifactBinding": {
+                    "artifactKind": "Listing",
+                    "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                    "jobId": "listing:node2b-fixed-price-report-20261110",
+                    "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                    "policy": "dacs-devnet-demo-artifacts/v1",
+                    "version": "1",
+                    "writer": "did:demos:agent:9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e"
+                  },
+                  "artifactKind": "Listing",
+                  "contentHash": "098a64e8835790f9e2aed8c47c98fcbd77f9fb06578860c0c63972f8bfb55ae5",
+                  "envelopeHash": "95591f22f7bb2d0b7eecef7c37fefcdebb963f1746e48f8d1686d21b4889e3e4",
+                  "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e:node2b-fixed-price-report-20261110:v1",
+                  "networkBinding": {
+                    "bindingId": "c495da47fb553ea84a5fb80c3483522f22accfd2f953afa1d129db4e1ea2f35b",
+                    "bindingVersion": "dacs-demos-network-binding/v1",
+                    "chainIdentity": "d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc",
+                    "deliveryPublication": {
+                      "artifactKind": "Deliverable",
+                      "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                      "phase": "deliver-storage-program",
+                      "phaseIndex": 3,
+                      "policy": "dacs-native-delivery-publication/v1"
+                    },
+                    "demoArtifactPublication": {
+                      "artifactKinds": [
+                        "CompositeVerificationRecord",
+                        "Deliverable",
+                        "FinalityCommitmentRecord",
+                        "Listing",
+                        "SettlementEvidence"
+                      ],
+                      "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                      "policy": "dacs-devnet-demo-artifacts/v1"
+                    },
+                    "endpoint": "https://node2.demos.sh/",
+                    "network": "demos-testnet",
+                    "pinVersion": "TEST-node2b-20261110",
+                    "settlementPublication": {
+                      "artifactKind": "SettlementEvidence",
+                      "authority": "TEST-RUN-node2b-fresh-seller-20261110",
+                      "phase": "pay-dem",
+                      "phaseIndex": 2,
+                      "policy": "dacs-native-settlement-publication/v1",
+                      "railId": "demos-native:DEM"
+                    },
+                    "source": "devnet-agreement-transport/v1",
+                    "transportAuthority": "node2-demos-sh-https-node2b"
+                  }
+                }
+              }
+            }
+          },
+          {
+            "type": "balance",
+            "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+            "operation": "remove",
+            "amount": "1000000000",
+            "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+            "isRollback": false
+          },
+          {
+            "type": "nonce",
+            "operation": "add",
+            "account": "0x9cc5b46fb8a9f1f17a090cb428bb6c446afc11c9e93c925a7f359d79f3f88b4e",
+            "amount": 1,
+            "txhash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+            "isRollback": false
+          }
+        ]
+      },
+      "signature": {
+        "type": "ed25519",
+        "data": "0xaac4ee199803b8640046d87f2f35164d16da3e894c6d741bf9d689162718fb0e7001c58313afa147ac6c4f65c52df792172e3a66535588fa82e9445a5b68c502"
+      },
+      "ed25519_signature": null,
+      "hash": "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0",
+      "status": "confirmed",
+      "blockNumber": 74072,
+      "attrs": {
+        "reference_block": 74071
+      }
+    },
+    "getBlockByNumber": {
+      "id": 74077,
+      "number": 74072,
+      "hash": "46f64849a84d57045929f0ce72f9fea7278289aac7681eb64090b9b8b6608f69",
+      "content": {
+        "ordered_transactions": [
+          "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0"
+        ],
+        "encrypted_transactions_hashes": {},
+        "per_address_transactions": {},
+        "web2data": {},
+        "previousHash": "96fcf4c20269e90d6a0fa295f80216a26d532dc1449ae8f2ee54cd5b005e22a6",
+        "timestamp": 1794286609,
+        "l2ps_partecipating_nodes": {},
+        "l2ps_banned_nodes": {},
+        "native_tables_hashes": {
+          "native_subnets_txs": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "native_tlsnotary": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "status": "confirmed",
+      "proposer": "29b7adfedc7984fe5b43313c607178b22282c6d031236d064fec4e0cc38f1f6e",
+      "next_proposer": "40260c5fd7a76c76baccec8c71c31287cfdf0f2fbc76b0bac64760e42915dc01",
+      "validation_data": {
+        "signatures": {
+          "0x24c664d9ef529f798e979357c6a7a01088226eefe05cfdb77fb42841f771e156": "0x1ab2d276522348d0a476f5e55a209fef1201ebc46b87f5991f34f4190fa2c15831d20194c20b7bad34783cc23c14f27793dcc9dcbb2cdf7ad6c4f4698b619f04",
+          "0xcd0c811f8772f8ef61ed6b0365ea0f6a9d8bed3fd9b4b527ece00398477a1688": "0x9891f72b94a3e87a192496fa9f62143125b81429455524141b58d60da5eab72697c95e6c76ae144f4f1e9ad854933f27ceaf110ec0190b2023df3c90b318ad07",
+          "0xdad5ae081825bcf93353bb76157ae8368c33fee6fc0f692b85155bb37e4ae0ab": "0xd6487cf9e8dfdbcac6b8544e2d608d32d880a5b152decf4bec5bdff60544624fd9998ae01c97aa04079f392887aa0c728e406c0945fc2d7c8a4108bffc70cd08",
+          "0x378492d8a091185176a2237194cb41e3e5bb70ab5678cf774c5ec0606dda837d": "0xdf477677e1f4819a7e74acefd01c971df5df5868bb8fc8eb31cb0f4b0102262184c4453ea737bcc8c039518df4322e145abf150caf1a668eb259ca1457b5530b",
+          "0xe887b1433a2e2e72447d2410b12c947f1d40567862cabf705409ecc495416f1d": "0x6f863b59e4f863673be64e9541feb9e2a9dfb4f455ebc84ec5b9da9f9295aa1e550d49970b384c65824bad1518488279e3ff8aa104e430a8e6adf7dc4780b707",
+          "0x62f54cefb244538498b18687dbbb7faeb607b9ea51e8d9bcb952fd038b89ece9": "0x9da2af7dcb4cf225f6af44801b3df446874f8dea5c59e6a2dec11f0650ee59a28d6b6bda3511e48dd868fda4cf12a7c0e613af6a7a191d8554504de2ce8faa0c",
+          "0x8569015e374d1dce8f4b972805eda2fccbce00553b876845e38b296de1dec1fd": "0x38e3188ea9a777e9a6ea7815817fbb80dec52cdc5c434706e252b8c90e16c99dfdc91d5d82c034232ab9aa220222571c1c3037e5fd0bf64b97345cd545b0c303",
+          "0xc8bc5866fecf583bc1232f04fa54fd2c5a6f7c15b91c517ac60f468cdc0b8c82": "0x07c314842e190a7345a5f65b3ad0a68fd311544db93b23f428357e8582ee001c07fcc864f7290500eeeb97b1588f19e5f33d82e909ad5ae34ac0271588881703",
+          "0xa0cf8bbac4d4d7bb1b7a8833e7fcb75da4a740023d5e57951050947acc57f66d": "0xb2de76bb31eb8cb5269286b094bf047bc7ea580fd4b19e648b853dcfd54315589caaaded767399107794ef8d12569006774bba21a8b50c54d74fef39b570d205",
+          "0xdd186a751095cc52c210f906d31393864f9a94d0fca0ff4c084f974682cef87a": "0xd293529baa1688e19f961e3ee74700970897d8029beb10b5a77a99178bbf894bc5a529b728f85c57e8ccf154227a9d0d234fcdc45f82111c51cbdc5c25a52709"
+        }
+      },
+      "attrs": {
+        "gcrAppliedTxs": [
+          "0b6266be5eca535d6725a613cb73396f211b651f3d74c2aefbfd23f690e337e0"
+        ],
+        "gcrAppliedTxCount": 1,
+        "gcrAppliedTxsHash": "4c8f8b3d8532db85924ce5e6c9badbc75d2d4d92bc7972ca05969da872eceff5"
+      }
+    },
+    "getNetworkInfo": {
+      "forks": {
+        "osDenomination": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198164
+        },
+        "gasFeeSeparation": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "nonceEnforcement": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198164
+        },
+        "signatureDomain": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "web2ProofBinding": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "tlsnProofEnforcement": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "atomicWork": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        }
+      },
+      "forkScheduleDigest": "5cd8e3f046942f2b348e078f049f9aa80fe9824a43fe68b6b7bb129b427ee825",
+      "chainId": 1,
+      "nodeVersion": {
+        "name": "demos-node-software",
+        "version": "0.9.8",
+        "commit": "e6af8f4023fa4e77f482503dae97f1ca00834bf9",
+        "commitShort": "e6af8f4",
+        "commitMessage": "fix secretary manage instances cleanup",
+        "branch": "stabilisation",
+        "dirty": true,
+        "builtAt": "2026-10-23T13:00:29Z"
+      }
+    }
+  }
+}

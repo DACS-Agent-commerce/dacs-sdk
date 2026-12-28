@@ -14,6 +14,11 @@ substrate anchors and finality are visibly non-normative; the project does not
 claim DACS conformance, commercial success, x402, Demos settlement, live
 readiness or real funds.
 
+Generated projects declare Node `^22.22.2 || ^24.15.0` and their Dockerfiles
+build on Node 22.22.2. This is the projects' own floor, set by the purchase,
+key and wallet operations; it is separate from the SDK packages' `engines`
+(`^20.19.0 || >=22.12.0`).
+
 The generator also emits an authority-separated experimental live bootstrap.
 Choose `x402`, native `pay-dem`, or `both`; dual-rail listings remain separate
 signed offers and each purchase pins one exact rail:

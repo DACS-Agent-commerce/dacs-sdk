@@ -644,13 +644,14 @@ describe("coordinator x402 buyer payment track", () => {
   });
 
   it("never signs without a reserved hold that carries a bound validBefore", async () => {
-    for (const failure of ["unauthorized", "denied", "unavailable", "unbound", "skipped"] as const) {
+    for (const failure of ["unauthorized", "denied", "balance-unread", "unavailable", "unbound", "skipped"] as const) {
       const opened = await database();
       const options = trackOptions(opened);
       const signs = vi.fn();
       const base = createPermissiveTestWalletSpendAuthorityV1();
       const reserve = vi.fn(async (reservation: Readonly<WalletSpendReservationV1>) => {
         if (failure === "denied") return { status: "denied" as const, reason: "per-order-limit" as const };
+        if (failure === "balance-unread") return { status: "denied" as const, reason: "balance-unavailable" as const };
         if (failure === "unavailable") throw new Error("reserve failed");
         const claim = await base.reserve(reservation);
         if (claim.status !== "reserved") throw new Error("expected reservation");
@@ -669,6 +670,7 @@ describe("coordinator x402 buyer payment track", () => {
       const expected = {
         unauthorized: ["operator-action", "x402-prepared-intent-unauthorized"],
         denied: ["operator-action", "wallet-spend-per-order-limit"],
+        "balance-unread": ["pending-retry", "wallet-spend-balance-unavailable"],
         unavailable: ["pending-retry", "wallet-spend-authority-unavailable"],
         unbound: ["indeterminate", "x402-authorization-valid-before-unbound"],
         skipped: ["operator-action", "x402-authorization-valid-before-unbound"],
@@ -679,6 +681,67 @@ describe("coordinator x402 buyer payment track", () => {
       expect(opened.loadEffectInput("payment", operationInput().fence.idempotencyKey)).toBeUndefined();
       if (failure === "unauthorized" || failure === "skipped") expect(reserve).not.toHaveBeenCalled();
     }
+  });
+
+  it("signs and submits once after a restart when the wallet's balance can be read again", async () => {
+    let read: "unreadable" | "ok" = "unreadable";
+    const wallet = createAccountingTestWalletSpendAuthorityV1({
+      wallet: PAYER, chainId: "eip155:84532", asset: ASSET,
+      readBalance: async () => {
+        if (read === "unreadable") throw new Error("balance read failed");
+        return "1000";
+      },
+    });
+    const signs = vi.fn();
+    const submitRetained = vi.fn(async () => ({ disposition: "indeterminate" as const, reason: "response-lost" }));
+    const first = await database();
+    const databasePath = join(roots.at(-1)!, "buyer.sqlite");
+    const trackOver = (opened: DacsNodeSqliteDatabase) => createDacsX402BuyerPaymentTrackV1({
+      ...trackOptions(opened),
+      walletSpendAuthority: wallet,
+      transport: { submitRetained },
+      prepareIntent: async (_input, bind) => {
+        const binding = await bind(unsignedScope(intent()));
+        signs();
+        return intent(binding.validBefore);
+      },
+    });
+
+    expect(await trackOver(first)(operationInput())).toMatchObject({
+      status: "pending-retry", reasonCode: "wallet-spend-balance-unavailable",
+    });
+    expect(signs).not.toHaveBeenCalled();
+    expect(await wallet.inspect()).toMatchObject({ retainedReservations: 0 });
+
+    first.close();
+    databases.splice(databases.indexOf(first), 1);
+    const restarted = await openDacsNodeSqliteDatabase({
+      databasePath, mode: "live-demos", profile: DACS_NODE_LIVE_PROFILE, role: "buyer", authority: BUYER,
+    });
+    databases.push(restarted);
+    read = "ok";
+    await trackOver(restarted)(operationInput());
+    expect(signs).toHaveBeenCalledTimes(1);
+    expect(submitRetained).toHaveBeenCalledTimes(1);
+    expect(await wallet.inspect()).toMatchObject({ activeEffects: 1 });
+  });
+
+  it("ends the purchase when the wallet's balance was read and is too low", async () => {
+    const opened = await database();
+    const signs = vi.fn();
+    const options = trackOptions(opened);
+    const track = createDacsX402BuyerPaymentTrackV1({
+      ...options,
+      walletSpendAuthority: createAccountingTestWalletSpendAuthorityV1({
+        wallet: PAYER, chainId: "eip155:84532", asset: ASSET, balance: "999",
+      }),
+      prepareIntent: async (_input, bind) => { await bind(unsignedScope(intent())); signs(); return intent(); },
+    });
+
+    expect(await track(operationInput())).toMatchObject({
+      status: "operator-action", reasonCode: "wallet-spend-insufficient-reserve",
+    });
+    expect(signs).not.toHaveBeenCalled();
   });
 
   it("releases a hold left by an attempt that stopped before storing, then reserves again", async () => {

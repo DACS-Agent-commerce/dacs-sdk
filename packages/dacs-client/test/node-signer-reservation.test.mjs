@@ -587,4 +587,51 @@ test('the package exports expose no reservation member; only the composition rea
   assert.equal(Object.keys(w.session).some(name => /reservation|reserve|bindSigned/.test(name)), false);
 });
 
+test('closeSigned and recordClosingBlock persist the mark before the height, keep a saved height immutable, refuse native payments, and keep earlier rows readable', async t => {
+  const ledger = ledgerDouble(), w = world(t, { ledger }), bytes = signed();
+  const block1 = { number: 111, hash: 'a'.repeat(64) }, lowerBlock = { number: 105, hash: 'b'.repeat(64) };
+  const unsigned = await approved(w.reservations);
+  await rejectCode(w.reservations.closeSigned(unsigned), 'signer_reservation_invalid');
+  const bound = await w.reservations.bindSigned(unsigned, bytes);
+  // A reservation saved without a closing mark reads as not closed.
+  assert.equal((await w.reservations.current(signer)).active.signed.closed, undefined);
+  await rejectCode(w.reservations.recordClosingBlock(bound, block1), 'signer_reservation_invalid');
+
+  const marked = await w.reservations.closeSigned(bound);
+  assert.deepEqual(marked.active.signed.closed, { block: null });
+  assert.deepEqual(await w.reservations.closeSigned(marked), marked, 'repeating closeSigned changes nothing');
+  await rejectCode(w.reservations.renewApproval(marked, { ledgerId: 'TEST-ledger-2', requestText: REQUEST }), 'signer_reservation_invalid');
+  await rejectCode(w.reservations.noteReferenceBlock(marked, 200), 'signer_reservation_invalid');
+  await rejectCode(w.reservations.retireNeverExecuted(marked, { status: 'never-executed', txHash: bytes.txHash, projectionText: bytes.projectionText, numberUsedBy: null }), 'signer_execution_unproven');
+
+  for (const bad of [null, {}, { number: -1, hash: 'a'.repeat(64) }, { number: 111, hash: 'not-hex' }, { number: 111, hash: 'a'.repeat(64), extra: true }]) {
+    await rejectCode(w.reservations.recordClosingBlock(marked, bad), 'signer_reservation_invalid');
+  }
+  const recorded = await w.reservations.recordClosingBlock(marked, block1);
+  assert.deepEqual(recorded.active.signed.closed, { block: block1 });
+  assert.deepEqual(await w.reservations.recordClosingBlock(recorded, block1), recorded, 'repeating the same closing block changes nothing');
+  await rejectCode(w.reservations.recordClosingBlock(recorded, lowerBlock), 'signer_reservation_invalid');
+  await rejectCode(w.reservations.recordClosingBlock(recorded, { number: 111, hash: 'c'.repeat(64) }), 'signer_reservation_invalid');
+  assert.deepEqual((await w.reservations.current(signer)).active.signed.closed, { block: block1 });
+
+  // Retiring an unused account number keeps the saved closing block for later readbacks, and consume prunes it once the floor advances.
+  const retired = await w.reservations.retireNeverExecuted(recorded, { status: 'never-executed', txHash: bytes.txHash, projectionText: bytes.projectionText, numberUsedBy: null });
+  assert.equal(retired.active, null);
+  assert.deepEqual(retired.closedBlocks, { [bytes.txHash]: { ...block1, nonce: 1 } });
+  const nextSigned = await w.reservations.bindSigned(await approved(w.reservations, args('TEST-evidence-b')), signed({ program: 'TEST-replacement' }));
+  const consumed = await w.reservations.consume(nextSigned, executed(nextSigned.active.signed));
+  assert.equal(consumed.closedBlocks, undefined);
+
+  // A closed reservation can still end as executed via consume.
+  const closedThenExecuted = await w.reservations.recordClosingBlock(await w.reservations.closeSigned(await w.reservations.bindSigned(await approved(w.reservations, args('TEST-evidence-c')), signed({ nonce: 2 }))), { number: 150, hash: 'd'.repeat(64) });
+  assert.equal((await w.reservations.consume(closedThenExecuted, executed(closedThenExecuted.active.signed))).floor, 3);
+
+  // Native payments are never closed and never retired as never-executed.
+  const nativeBound = await w.reservations.bindSigned(await approved(w.reservations, { ...args('TEST-native', otherSigner), operation: 'native' }), signed({ address: otherSigner }));
+  await rejectCode(w.reservations.closeSigned(nativeBound), 'signer_reservation_invalid');
+  await rejectCode(w.reservations.retireNeverExecuted(nativeBound, { status: 'never-executed', txHash: nativeBound.active.signed.txHash, projectionText: nativeBound.active.signed.projectionText, numberUsedBy: null }), 'signer_reservation_invalid');
+  await rejectCode(w.reservations.retireNeverExecuted(nativeBound, { status: 'never-executed', txHash: nativeBound.active.signed.txHash, projectionText: nativeBound.active.signed.projectionText, numberUsedBy: 'f'.repeat(64) }), 'signer_reservation_invalid');
+  assert.deepEqual(await w.reservations.current(otherSigner), nativeBound);
+});
+
 test('no socket or DNS lookup leaves the process in the reservation suite', () => { assert.deepEqual(trap.attempts, []); });

@@ -29,15 +29,19 @@ const codeCategory = {
   "binding.artifact_invalid": "permanent",
   "binding.logical_address_invalid": "permanent",
   "binding.storage_name_invalid": "permanent",
+  "canonical.combining_mark_limit": "permanent",
   "canonical.container_not_plain": "permanent",
   "canonical.decimal_invalid": "permanent",
+  "canonical.json_unstable": "permanent",
   "canonical.nesting_too_deep": "permanent",
   "canonical.number_non_finite": "permanent",
   "canonical.number_out_of_range": "permanent",
+  "canonical.object_required": "permanent",
   "canonical.structure_cyclic": "permanent",
   "canonical.token_decimals_invalid": "permanent",
   "canonical.type_unsupported": "permanent",
   "canonical.unicode_invalid": "permanent",
+  "canonical.wire_json_unstable": "permanent",
   "catalog.config_invalid": "permanent",
   "catalog.endpoint_insecure": "permanent",
   "catalog.endpoint_invalid": "permanent",
@@ -77,6 +81,7 @@ const codeCategory = {
   "signature.signer_claim_invalid": "permanent",
   "signature.signer_inputs_mutated": "permanent",
   "signature.signer_output_invalid": "permanent",
+  "substrate.signature_domain_required": "substrate",
 } as const satisfies Record<string, FaultCategory>;
 
 /** A code from the catalog. */

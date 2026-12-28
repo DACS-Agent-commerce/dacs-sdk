@@ -4,13 +4,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import * as core from '@kynesyslabs/dacs';
-import { agentFixture } from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment,  agentFixture } from './helpers/seller-agent-isolated-fixture.mjs';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { JOBS } from './helpers/bilateral-vet-fixture.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
 import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 
-const READ_DEADLINE_MS = 10_000, OVERSIZED_REPLY_CHARS = 70 * 1024, TX_HASH = 'a'.repeat(64);
+const READ_DEADLINE_MS = 10_000, OVERSIZED_REPLY_CHARS = 70 * 1024, TX_HASH = firstPayment;
 const never = () => new Promise(() => {});
 const readerRangeError = () => { throw new RangeError('TEST the reader failed on its own'); };
 const oversized = row => (row.status === 'present' ? { ...row, artifact: { ...row.artifact, padding: 'x'.repeat(OVERSIZED_REPLY_CHARS) } } : row);

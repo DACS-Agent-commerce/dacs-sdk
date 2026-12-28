@@ -1,7 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
-import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 
@@ -18,6 +17,7 @@ import { rawPublicKey } from "../../src/crypto/ed25519.js";
 import { signedBytes } from "../../src/crypto/signing.js";
 import { demosAgentClaimRef } from "../../src/identity/demos.js";
 import { identityBundleHash } from "../../src/identity/bundle.js";
+import { holdPorts } from "../helpers/held-ports.mjs";
 
 const root = resolve(import.meta.dirname, "../..");
 const scriptPath = join(root, "scripts/fixed-price-x402-walkthrough.mjs");
@@ -358,15 +358,9 @@ describe("init refuses before anything is written", () => {
 
 describe("registry step in a stubbed project", () => {
   const usdc = "0x036CbD53842c5426634e7929541eC2318f3dCF7e";
-  /** A loopback port with nothing listening, so the seller health check is refused. */
-  const closedPort = () => new Promise<number>((resolvePort) => {
-    const server = createServer().listen(0, "127.0.0.1", () => {
-      const { port } = server.address() as AddressInfo;
-      server.close(() => resolvePort(port));
-    });
-  });
   async function stubRun() {
-    const port = await closedPort();
+    // No program can listen on this port, so the seller health check is refused.
+    const { closed: port } = await holdPorts();
     const run = freshDirectory();
     const project = join(run, "project");
     const write = (path: string, text: string) => {

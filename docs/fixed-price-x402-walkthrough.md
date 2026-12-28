@@ -82,9 +82,12 @@ Funding follows `docs/live-e2e.md` §2 for the faucet requests and the DEM denom
 
 ### 1. Build and generate (manual)
 
-These commands follow the flow of the packed live consumer job in CI, but generate the project with
-`--role seller --deploy local` where that job uses `--role buyer --deploy docker`. `<checkout>` is
-your checkout, `<run>` the run directory, and `<v>` the checkout's version
+These commands follow the flow of the `x402` leg of the packed live consumer job in CI, with a few
+differences. Here they run plain `npm ci` where CI passes `--no-audit`, and run `npm run build`,
+`npm run host:build` and `npm run generator:build` before packing where CI relies on each package's
+`prepack` script. They also write into a `0700` `<run>` directory outside the checkout and generate
+the project with `--role seller --deploy local` where CI uses `--role buyer --deploy docker`.
+`<checkout>` is your checkout, `<run>` the run directory, and `<v>` the checkout's version
 (`node -p 'require("./package.json").version'`).
 
 ```bash
@@ -152,7 +155,9 @@ node scripts/fixed-price-x402-walkthrough.mjs init --run-dir <run> \
 Run each printed `curl`. Do it **one wallet at a time**, and check that wallet's balance before you
 request for the next: the faucet can accept a request and send nothing. If a wallet stays at zero,
 start again with a new run directory rather than repeating the request. `dacs:setup` needs **both**
-wallets funded. A request gives about 2,400 DEM, far more than a run needs.
+wallets funded. A request gives about 2,400 DEM, far more than a run needs. A storage record that the
+wallet's balance does not cover, or whose cost cannot be compared with it, is refused before it is
+signed; nothing is saved as sent, so it can be written after a top-up.
 
 The buyer's EVM address also needs test USDC (Base Sepolia, chosen explicitly on the faucet; see
 `docs/live-e2e.md` §2), at least the `0.000001` that step 9 passes as its service amount. The buy's

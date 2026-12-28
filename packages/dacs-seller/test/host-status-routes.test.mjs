@@ -13,7 +13,7 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_HEADER } from '@kynesyslab
 import { fixtureIdentityBundle } from './fixtures/listings.mjs';
 import { integrityRoleOf, readOnlyRoleOf } from './helpers/agent-signing.mjs';
 import { exchange } from './helpers/d5-http-fixture.mjs';
-import { contextCapability, contextHostFixture, presentContextAnswer } from './helpers/host-context-client.mjs';
+import { contextCapability, contextHostFixture, holdReleaseAgain, presentContextAnswer } from './helpers/host-context-client.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { proposalForInput } from './helpers/proposal-admission-fixture.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
@@ -82,13 +82,16 @@ test('/ready answers 503 with each cause (draining, kill_present, journal_unavai
   const restarted = await f.start().finally(() => { process.stderr.write = write; });
   assert.deepEqual(await readyOf(restarted), [503, ['kit_journal_accounting_mismatch']]);
 
-  // A context whose Vet readback fails leaves its compensation pending.
-  const failing = jobOf('cleanup-failed'), g = await contextHostFixture(t);
+  // A context whose Vet readback fails leaves its compensation unfinished, which is no cause; a pending hold release is one.
+  const failing = jobOf('cleanup-failed'), completed = jobOf('cleanup-completed'), g = await contextHostFixture(t);
   const cleanupHost = await g.start({ demDeliveryContext: contextCapability({ resolveBuyer: async (input, options) => {
     if (input.scope.jobId === failing) { options.writable(); throw new Error('TEST the Vet readback failed'); }
     return presentContextAnswer(input);
   } }) });
   assert.equal((await (await g.buyerFor(cleanupHost)).requestContext(failing)).status >= 500, true);
+  assert.deepEqual(await readyOf(cleanupHost), [200, []], 'the compensating row holds back only its own order');
+  assert.equal((await (await g.buyerFor(cleanupHost)).requestContext(completed)).status, 200);
+  await holdReleaseAgain(g.dataDirectory, completed);
   assert.deepEqual(await readyOf(cleanupHost), [503, ['kit_admission_cleanup_pending']]);
 
   // A host with room for one purchase is full once one context is admitted.

@@ -1,15 +1,16 @@
-// scripts/ci-shards.mjs, scripts/ci-test-names.mjs and the shard entry of scripts/run-seller-tests.mjs: the shard
+// scripts/ci-shards.mjs, scripts/ci-test-names.mjs and the seller and kit-client runners: the shard
 // split, and the per-test split of a long file.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { parse } from "yaml";
 import {
-  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, WEIGHTS, assign, assignUnits, checkPartition, checkPlan,
-  checkWeights, clientDir, clientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
+  DEFAULT_TEST_WEIGHT, EVENTS, SHARDS, SHARD_BUDGET_MINUTES, SPLIT_FILES, TEST_WEIGHTS, WEIGHTS, assign, assignUnits, checkPartition,
+  checkPlan, checkWeights, clientDir, clientFiles, kitClientDir, kitClientFiles, plan, sellerDir, sellerFiles, splitTests, unitDir, unitFiles,
 } from "../../scripts/ci-shards.mjs";
 import { exactPattern, listTests, runSome } from "../../scripts/ci-test-names.mjs";
 
@@ -153,13 +154,35 @@ test("this checkout: the plan has every seller shard on both legs and the split 
 // the shard that held several of them past the job time limit.
 test("the seller files that take over a minute are planned at their measured time, not the default", () => {
   const slow = {
-    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100, "seller-delivery-resume.test.mjs": 100,
+    "host-lifecycle-ownership.test.mjs": 100, "seller-commitment-resume.test.mjs": 100,
     "seller-payment-evidence-final-checks.test.mjs": 100, "seller-publish-caller-checks.test.mjs": 100,
     "seller-publish-lanes.test.mjs": 100, "seller-vet-resume.test.mjs": 100,
   };
   for (const [file, atLeast] of Object.entries(slow)) {
     assert.ok(Object.hasOwn(WEIGHTS.seller, file), `${file} has a weight`);
     assert.ok(WEIGHTS.seller[file] >= atLeast, `${file} is planned at ${WEIGHTS.seller[file]} s`);
+  }
+  // seller-delivery-resume is split, so its time is that of its tests.
+  const resume = Object.values(TEST_WEIGHTS["seller-delivery-resume.test.mjs"]).reduce((sum, seconds) => sum + seconds, 0);
+  assert.ok(resume >= 600, `seller-delivery-resume.test.mjs is planned at ${resume} s`);
+});
+
+// A weight whose test is gone, or a test whose weight is missing, would plan the split file at the wrong time.
+test("this checkout: every test of seller-delivery-resume is planned at its own time", () => {
+  const file = "seller-delivery-resume.test.mjs";
+  assert.deepEqual(Object.keys(TEST_WEIGHTS[file]), splitTests("seller", [file], sellerDir)[file]);
+});
+
+test("the client files that take over a minute are planned at their measured time, not the default", () => {
+  const slow = {
+    "test/completed-public-purchase-guards.test.mjs": 125, "test/completed-public-purchase.test.mjs": 145,
+    "test/composed-purchase-recovery.test.mjs": 169, "test/package-contents.test.mjs": 210,
+    "test/packed-consumer.test.mjs": 175, "test/public-api.test.mjs": 60, "test/purchase-wallet-bridge.test.mjs": 79,
+    "test/seller-session-command-handoff.test.mjs": 238, "test/seller-session-resume.test.mjs": 327,
+  };
+  for (const [file, atLeast] of Object.entries(slow)) {
+    assert.ok(Object.hasOwn(WEIGHTS.client, file), `${file} has a weight`);
+    assert.ok(WEIGHTS.client[file] >= atLeast, `${file} is planned at ${WEIGHTS.client[file]} s`);
   }
 });
 
@@ -185,6 +208,13 @@ test("this checkout: every seller file has a recorded weight, and no seller shar
   assert.deepEqual(checkWeights("seller", files, assignUnits("seller", files, split)), []);
 });
 
+test("this checkout: no seller shard is expected above the time budget", () => {
+  const files = sellerFiles();
+  const split = splitTests("seller", files, sellerDir);
+  const overBudget = checkWeights("seller", files, assignUnits("seller", files, split)).filter((line) => line.includes("minute budget"));
+  assert.deepEqual(overBudget, []);
+});
+
 test("this checkout: no client or unit shard is expected above the time budget", async () => {
   const client = await clientFiles();
   assert.deepEqual(checkWeights("client", client, assignUnits("client", client)), []);
@@ -201,14 +231,96 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.doesNotMatch(child.stdout, /^TAP version/m);
 });
 
-test("this checkout: the plan has every unit shard on both legs and the kit-client job once on node 22", () => {
+test("this checkout: the plan has every unit shard on both legs and all three kit-client shards only on node 22", () => {
   for (const event of EVENTS) {
     const unit = plan(event).filter((entry) => entry.suite === "unit");
     assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
       ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
     assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
-      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`), ["22 kit-client-1 1/1"], event);
+      .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
+      ["22 kit-client-1 1/3", "22 kit-client-2 2/3", "22 kit-client-3 3/3"], event);
   }
+});
+
+test("the three kit-client shards cover the harness glob once, as whole files within budget", () => {
+  const files = kitClientFiles();
+  assert.deepEqual(files, readdirSync(join(repoRoot, "test/kit-client")).filter((file) => file.endsWith(".test.mjs")).sort());
+  assert.deepEqual(SPLIT_FILES["kit-client"], []);
+  const { shards, failures } = checkPartition("kit-client", files, splitTests("kit-client", files, kitClientDir));
+  assert.deepEqual(failures, []);
+  assert.equal(shards.length, 3);
+  assert.ok(shards.every((shard) => shard.length > 0));
+  assert.deepEqual(shards.flat().map(({ file }) => file).sort(), files);
+  assert.ok(shards.flat().every(({ tests }) => tests === null));
+  assert.deepEqual(checkWeights("kit-client", files, shards), []);
+  assert.match(checkWeights("kit-client", files, [shards.flat()])[0], /above the .* minute budget/);
+});
+
+test("a new kit-client file without a weight still runs in exactly one shard", () => {
+  const added = "new-unweighted.test.mjs";
+  assert.ok(!Object.hasOwn(WEIGHTS["kit-client"], added));
+  const files = [...kitClientFiles(), added];
+  const { shards, failures } = checkPartition("kit-client", files);
+  assert.deepEqual(failures, []);
+  assert.deepEqual(shards.flat().filter(({ file }) => file === added), [{ file: added, tests: null }]);
+  assert.deepEqual(checkWeights("kit-client", files, shards), []);
+});
+
+// Record the actual child arguments without starting the harness or any of its imports.
+function kitClientRunner(t) {
+  const dir = scratch(t, {
+    "capture.mjs": `
+      import childProcess from "node:child_process";
+      import { syncBuiltinESMExports } from "node:module";
+      childProcess.spawnSync = (command, args, { env }) => {
+        if ("DACS_KIT_CLIENT_TEST_SHARD" in env) throw new Error("shard leaked to test process");
+        console.log(JSON.stringify({ args, options: env.NODE_OPTIONS }));
+        return { status: 0 };
+      };
+      syncBuiltinESMExports();
+    `,
+  });
+  return (files, shard) => {
+    const env = { ...process.env };
+    if (shard === undefined) delete env.DACS_KIT_CLIENT_TEST_SHARD;
+    else env.DACS_KIT_CLIENT_TEST_SHARD = shard;
+    return spawnSync(process.execPath, ["--import", join(dir, "capture.mjs"), "scripts/run-kit-client-tests.mjs", ...files],
+      { cwd: repoRoot, encoding: "utf8", env });
+  };
+}
+
+test("the kit-client runner keeps the serial loader and runs the requested files or exactly the planned shard", (t) => {
+  const run = kitClientRunner(t);
+  const files = kitClientFiles();
+  const inputs = files.map((file) => join("test", "kit-client", file));
+  const flags = ["--experimental-vm-modules", "--experimental-test-module-mocks", "--test", "--test-concurrency=1"];
+  function check(input, shard, expected) {
+    const child = run(input, shard);
+    assert.equal(child.status, 0, child.stderr);
+    const { args, options } = JSON.parse(child.stdout.trim().split("\n").at(-1));
+    assert.deepEqual(args, [...flags, ...expected]);
+    assert.match(options, /--import=file:.*\/test\/kit-client\/test-loader\.mjs/);
+  }
+  check(inputs, undefined, inputs);
+  check(inputs.slice(2, 4), undefined, inputs.slice(2, 4));
+  assign("kit-client", files).forEach((part, i) => {
+    check(inputs, `${i + 1}/3`, part.map((file) => join(kitClientDir, file)));
+  });
+});
+
+test("the kit-client runner rejects malformed or stale shards and incomplete file arguments before starting Node", (t) => {
+  const run = kitClientRunner(t);
+  const files = kitClientFiles().map((file) => join("test", "kit-client", file));
+  for (const shard of ["", "bad", "0/3", "4/3", "1/1", "2/4"]) {
+    const child = run(files, shard);
+    assert.notEqual(child.status, 0, shard);
+    assert.match(child.stderr, /is not K\/3 for the kit-client suite/);
+    assert.equal(child.stdout, "");
+  }
+  const omitted = run(files.slice(1), "1/3");
+  assert.notEqual(omitted.status, 0);
+  assert.match(omitted.stderr, /requires every harness file exactly once/);
+  assert.equal(omitted.stdout, "");
 });
 
 test("this checkout: Vitest's own file list is split with every unit file in exactly one shard", () => {
@@ -228,4 +340,20 @@ test("the unit runner refuses a shard count other than the planned one before it
   assert.notEqual(child.status, 0);
   assert.match(child.stderr, new RegExp(`is not K/${SHARDS.unit} for the unit suite`));
   assert.doesNotMatch(child.stdout, /RUN|Test Files/);
+});
+
+test("this checkout: required CI runs the rig test suite on every build-test-main leg after the build", () => {
+  const ci = parse(readFileSync(join(repoRoot, ".github/workflows/ci.yml"), "utf8"));
+  const pkg = JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8"));
+  assert.equal(pkg.scripts["rig:test"], "node --test test/rig/*.test.mjs");
+  const rigTests = readdirSync(join(repoRoot, "test/rig")).filter((name) => name.endsWith(".test.mjs"));
+  assert.ok(rigTests.length > 0, "test/rig has test files");
+  const steps = ci.jobs["build-test-main"].steps;
+  const buildIndex = steps.findIndex((step) => step.run === "npm run build");
+  const rigIndices = steps.flatMap((step, index) => (step.run === "npm run rig:test" ? [index] : []));
+  assert.equal(rigIndices.length, 1, "build-test-main runs npm run rig:test once");
+  assert.ok(buildIndex >= 0 && rigIndices[0] > buildIndex, "npm run rig:test runs after npm run build");
+  const rigStep = steps[rigIndices[0]];
+  assert.equal(rigStep.if, undefined);
+  assert.ok(!rigStep["continue-on-error"]);
 });

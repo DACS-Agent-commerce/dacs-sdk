@@ -24,6 +24,8 @@ if (all.length === 0) throw new Error("no executable package tests found");
 const split = splitTests("client", all, packageDir);
 const entries = shardEntries("client", all, split, shard.index);
 console.log(`[client-tests] shard ${shard.index}/${shard.count}: ${entries.length} of ${all.length} files`);
+const { node } = process.versions;
+console.log(`[client-tests] node ${node}`);
 let failed = false;
 let tests = 0;
 for (const { file, tests: given } of entries) {
@@ -40,7 +42,15 @@ for (const { file, tests: given } of entries) {
   // Node counts a file with no test() calls as one successful file subtest.
   const fileOnly = (result.stdout ?? "").split("\n").some((line) => line === `# Subtest: ${file}` || line === `# Subtest: ${join(packageDir, file)}`);
   if (result.status !== 0 || !count || Number(count[1]) === 0 || fileOnly || wrong) {
-    console.error(`[client-tests] FAIL ${file}: ${result.error?.message ?? (fileOnly ? "no registered test cases" : wrong ?? `exit ${result.status}, registered ${count?.[1] ?? "no"} tests`)}`);
+    // Node also lists the file as a subtest when its process crashed, last and with the signal. Cases that never wait
+    // are all reported after the last one ends, so 0 cases reported does not mean that none ran.
+    const own = fileOnly ? result.stdout.slice(result.stdout.lastIndexOf("# Subtest: ")) : "";
+    const signal = /^ {2}signal: '(SIG\w+)'$/m.exec(own)?.[1];
+    const code = /^ {2}exitCode: (\d+)$/m.exec(own)?.[1];
+    const ended = `${signal ?? (code ? `exit ${code}` : `test runner ${result.signal ?? `exit ${result.status}`}`)} on Node ${node}`;
+    const why = fileOnly && result.status !== 0 ? `${ended}, ${Math.max(0, Number(count?.[1] ?? 0) - 1)} test cases reported before the file's process ended`
+      : fileOnly ? "no registered test cases" : wrong ?? `${ended}, registered ${count?.[1] ?? "no"} tests`;
+    console.error(`[client-tests] FAIL ${file}: ${result.error?.message ?? why}`);
     failed = true;
   } else {
     console.log(`[client-tests] ${file}: # tests ${count[1]}`);

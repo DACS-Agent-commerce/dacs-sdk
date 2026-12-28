@@ -8,7 +8,7 @@ import type { DemosWriteJournal } from "./demosWriteJournal.js";
 /** Expected network: the genesis hash, with an optional genesis-declared id. */
 export interface ExpectedDemosChainIdentity {
   genesisHash: string;
-  chainId?: string | null;
+  chainId?: string | number | null;
 }
 
 /** Configuration for the optional Demos-backed adapter. */
@@ -165,7 +165,9 @@ export type AnchorWaitFailureCode =
   | "inclusion-failed"
   // A broadcast Demos write whose outcome the node's answers cannot settle.
   // Its journal entry is kept, so the wallet stays blocked until it resolves.
-  | "demos-write-unresolved";
+  | "demos-write-unresolved"
+  | "os_denomination_required"
+  | "substrate.signature_domain_required";
 
 export interface AnchorWaitOptions {
   /** Confirmation level to reach before returning (default `read-visible`). */
@@ -196,7 +198,8 @@ export interface AnchorWriteOnceOptions {
   metadata?: Record<string, unknown>;
   /**
    * Optional durable per-write and aggregate fee budget. The adapter reserves
-   * the confirmed fee before broadcast and counts the reservation even if the
+   * the per-write maximum before the node gets the signed write and lowers it to
+   * the confirmed fee before broadcast. It counts the reservation even if the
    * transaction is later reported failed, preventing restart/retry from
    * exceeding either retained ceiling.
    */

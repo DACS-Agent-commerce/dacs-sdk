@@ -21,6 +21,10 @@ import {
   loadDacsFixedPricePayDemBuyerAgreementPublicationV1,
 } from "./fixedPricePayDemProfile.js";
 import { DacsLiveEffectInputControlError } from "./liveEffects.js";
+import { recheckPayDemBuyerListing } from "./payDemBuyerListing.js";
+import { PayDemListingRefusal } from "./payDemListingRefusal.js";
+import { DacsPayDemDeadlinePassedError } from "./payDemOrderDeadline.js";
+import { payDemNetworkFeeOs } from "./payDemPaidDebit.js";
 import type {
   DacsPayDemBuyerChainReconciliationV1,
   DacsPayDemBuyerPaymentAuthorityV1,
@@ -165,11 +169,13 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             typeof payee !== "string" || payer === null || seller === null ||
             payee !== seller || binding.payeeAddress !== payee ||
             artifact.jobId !== operation.order.jobId ||
+            artifact.listingRef.listingId !== application.listing.listingId ||
+            artifact.listingRef.version !== application.listing.listingVersion ||
+            artifact.listingRef.contentHash !== application.listingContentHash ||
             artifact.terms.price.currency !== "DEM" ||
             agreement.agreementHash !== contentHash(
               artifact as unknown as Record<string, unknown>,
             ) || commitment.agreementHash !== agreement.agreementHash ||
-            context.database.readTime() > artifact.terms.deadline ||
             plan.listingRef !== application.listingRef ||
             plan.buyerAuthority !== operation.order.buyer ||
             plan.sellerAuthority !== operation.order.seller ||
@@ -182,7 +188,7 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
             "pay-dem-payment-authority-invalid",
           );
         }
-        return Object.freeze({
+        const authority = Object.freeze({
           authorityVersion: "1" as const,
           jobId: operation.order.jobId,
           phaseIndex,
@@ -198,6 +204,23 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
           termsHash: sha256Hex(canonicalize(artifact.terms)),
           payoutBindingHash: sha256Hex(canonicalize(binding)),
         }) satisfies Readonly<DacsPayDemBuyerPaymentAuthorityV1>;
+        const checkDeadline = () => {
+          if (context.database.readTime() > artifact.terms.deadline) {
+            throw new DacsPayDemDeadlinePassedError(authority);
+          }
+        };
+        checkDeadline();
+        try {
+          await recheckPayDemBuyerListing(context, rail, application, plan);
+        } catch (error) {
+          checkDeadline();
+          if (error instanceof DacsLiveEffectInputControlError) {
+            throw new PayDemListingRefusal(authority, error);
+          }
+          throw error;
+        }
+        checkDeadline();
+        return authority;
       } catch (cause) {
         if (cause instanceof DacsLiveEffectInputControlError) throw cause;
         throw new DacsLiveEffectInputControlError(
@@ -213,19 +236,18 @@ export function createDacsFixedPricePayDemBuyerPaymentV1(
 }
 
 /**
- * Reconcile only the exact signed hash retained before broadcast. A missing
+ * Reconcile only the exact signed hash saved before the node got it. A missing
  * prepared checkpoint requires operator recovery because actor-local backups
  * can roll back independently of the wallet authority and the Demos chain.
  * An included observation must attest `execution: "executed"` after checking
  * the bound confirmed transaction record, including the retained signed nonce;
- * otherwise the payment stays held. With `readAccountNonce`, a transfer still not
- * on chain once the wallet's confirmed account nonce is past its signed nonce is
- * reported absent, so the wallet authority can check the release on chain;
- * without it, or when the read fails, the payment stays held.
+ * otherwise the payment stays held. The fee is the executed record's own debit
+ * (`totalDebitOs`), or the one saved with the transfer when the observation has
+ * none. A transfer that is not found stays pending for as long as it takes; no
+ * other chain state ends it.
  */
 export function createDacsFixedPricePayDemBuyerReconciliationV1(
   observeDemosTransfer: (txHash: string) => Promise<DemosTransferObservation>,
-  readAccountNonce?: () => Promise<number>,
 ): DacsPayDemBuyerPaymentTrackOptionsV1["reconcile"] {
   if (typeof observeDemosTransfer !== "function") {
     throw new TypeError("pay-dem buyer reconciliation requires a Demos observer");
@@ -249,6 +271,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
         reasonCode: "pay-dem-chain-observation-unavailable" });
     }
     if (observation.status === "included") {
+      const networkFeeOs = payDemNetworkFeeOs(observation, prepared, payment);
       if ((observation.nonce !== undefined &&
           (typeof observation.nonce !== "number" ||
            !Number.isSafeInteger(observation.nonce) || observation.nonce < 0 ||
@@ -256,10 +279,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
           observation.txHash !== prepared.txHash ||
           observation.payer !== payment.payer || observation.payee !== payment.payee ||
           observation.amountOs !== payment.amountOs ||
-          prepared.confirmedTotalDebitOs === undefined ||
-          !INTEGER_RE.test(prepared.confirmedTotalDebitOs) ||
-          BigInt(prepared.confirmedTotalDebitOs) < BigInt(payment.amountOs) ||
-          BigInt(prepared.confirmedTotalDebitOs) > BigInt(payment.maxTotalDebitOs)) {
+          networkFeeOs === null) {
         return Object.freeze({ status: "operator-action" as const,
           reasonCode: "pay-dem-chain-observation-conflict" });
       }
@@ -267,7 +287,7 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
         return Object.freeze({ status: "indeterminate" as const,
           reasonCode: "pay-dem-chain-execution-unconfirmed" });
       }
-      if (observation.nonce === undefined) {
+      if (observation.nonce === undefined || networkFeeOs === undefined) {
         return Object.freeze({ status: "operator-action" as const,
           reasonCode: "pay-dem-chain-observation-conflict" });
       }
@@ -284,20 +304,13 @@ export function createDacsFixedPricePayDemBuyerReconciliationV1(
           blockNumber: observation.blockNumber,
           txRefKind: "demos" as const,
           amountOs: observation.amountOs,
-          networkFeeOs: (
-            BigInt(prepared.confirmedTotalDebitOs) - BigInt(payment.amountOs)
-          ).toString(),
+          networkFeeOs,
         }),
       });
     }
     if (observation.status === "failed" || observation.status === "invalid") {
       return Object.freeze({ status: "operator-action" as const,
         reasonCode: "pay-dem-prepared-transfer-invalid" });
-    }
-    if (readAccountNonce !== undefined &&
-        await readAccountNonce().then((nonce) => nonce > prepared.nonce, () => false)) {
-      await fence.assertCurrent();
-      return Object.freeze({ status: "absent" as const, absenceProofHash: prepared.txHash });
     }
     return Object.freeze({ status: "indeterminate" as const,
       reasonCode: "pay-dem-prepared-transfer-pending" });

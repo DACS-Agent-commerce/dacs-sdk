@@ -2,6 +2,9 @@
 // Hosts own migrations and must retain every constraint when extending it.
 // operations.job_id holds a protocol purchase's job id (NULL for purchases
 // without one); its unique index reserves the id, so it must be kept.
+// operations.withdrawn_at is NULL while the buyer's approval of the purchase stands;
+// the approval reader answers approval_withdrawn for any other value. A table
+// created without the column does not gain it here, and the buyer factories refuse it.
 export const PURCHASE_STATE_SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
      id TEXT PRIMARY KEY,
      auth_issuer TEXT NOT NULL,
@@ -39,6 +42,7 @@ CREATE TABLE IF NOT EXISTS operations (
      created_at TEXT NOT NULL,
      updated_at TEXT NOT NULL,
      job_id TEXT,
+     withdrawn_at TEXT,
      UNIQUE (account_id, kind, idempotency_key)
    );
 CREATE UNIQUE INDEX IF NOT EXISTS operations_job_id_unique ON operations(job_id);

@@ -22,8 +22,8 @@ RPC list in §3 apply to it; the rest of this page describes this test's own har
 ## 1. Node version (required)
 
 demosdk's ESM packaging + `avsc` break on Node ≥ 25 (`buffer.SlowBuffer is not a
-constructor`). Use **Node 22 or 24** (the versions CI runs; the supported range
-is `^22.22.2 || ^24.15.0`). Select it with your version manager, then run
+constructor`). Use **Node 22 or 24** (the versions CI runs; the live run needs
+`^22.22.2 || ^24.15.0`, narrower than the package `engines`). Select it with your version manager, then run
 through the local binary:
 
 ```bash
@@ -51,7 +51,10 @@ seller ≥ 23 DEM, buyer ≥ 15 DEM (the full two-sided lifecycle anchors severa
 records per side, so budget well above the old single-sided floors). Funding is
 async — poll the balance until it clears the floor before running. The faucet is per-address rate-limited (~2400 / interval) and its
 broadcast can silently fail to land; if a wallet stays at 0, mint a fresh wallet
-rather than re-requesting the rate-limited one.
+rather than re-requesting the rate-limited one. Before the SDK signs a storage
+record it compares the wallet's balance with the record's storage fee, gas and
+fees. If the balance is too low, or cannot be read, it refuses the record and
+signs and saves nothing, so the same record can be written after a top-up.
 
 **Base Sepolia USDC** — fund the buyer EVM address with test USDC from
 `faucet.circle.com`. **Pick the Base Sepolia network explicitly** — the faucet

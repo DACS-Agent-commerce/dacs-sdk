@@ -502,7 +502,8 @@ function buildAuditSource(input: Readonly<{
       },
     ],
     startedAt: commitment.agreement.generatedAt,
-    lastUpdatedAt: payment.evidenceInput.observedAt,
+    // `generatedAt` is the buyer's clock. A payment's block can be stamped before it, and the session never goes back.
+    lastUpdatedAt: Math.max(commitment.agreement.generatedAt, payment.evidenceInput.observedAt),
     recipeRegistryVersion: input.recipeRegistryVersion,
     railRegistryVersion: input.railRegistryVersion,
   };
@@ -726,10 +727,15 @@ export function createDacsFixedPriceSellerFulfilmentV1(
           ...(input.reconciliationId === undefined
             ? {} : { reconciliationId: input.reconciliationId }) };
       }
+      const { blockRef, nativeAddress, observedAt } = resolved.receipt;
+      // The number goes only with the time of the same block. With it the core orders the delivery by block, not by this computer's clock.
+      const height = blockRef?.timestamp === undefined ? undefined : blockRef.height;
       return {
         status: "complete" as const,
-        reconciliationId: resolved.receipt.nativeAddress,
-        observedAt: resolved.receipt.blockRef?.timestamp ?? resolved.receipt.observedAt,
+        reconciliationId: nativeAddress,
+        observedAt: blockRef?.timestamp ?? observedAt,
+        ...(height !== undefined && /^(?:0|[1-9][0-9]{0,14})$/.test(height)
+          ? { blockNumber: Number(height) } : {}),
       };
     },
     async resolveDelivery(input) {

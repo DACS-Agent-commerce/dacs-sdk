@@ -38,5 +38,5 @@ const identity=`ed25519:${w.wallet.address}`,stamps=api.createRpcStampSource({no
 const signature=w.wallet.signText(createHash('sha256').update(`${identity}:${timestamp}`).digest('hex'));
 await w.capability.walletBinding({phase:'bind',address:w.wallet.address},{identity,timestamp,signature});
 let signed=0; const result=await w.capability.recoverStorageWrite({signedTransaction:tx,signRpc:async message=>{signed++;return w.wallet.signHex(message);}});
-assert.equal(signed,1,'recovery attempted authentication at the colliding clock tick');assert.deepEqual(result,{disposition:'pending',hash:tx.hash,noResend:true});assert.deepEqual(w.sent,{confirms:[],broadcasts:[]});
+assert.equal(signed,1,'recovery attempted authentication at the colliding clock tick');assert.deepEqual(result,{disposition:'pending',hash:tx.hash,noResend:true,reason:'not_sent_again'});assert.deepEqual(w.sent,{confirms:[],broadcasts:[]});
 });

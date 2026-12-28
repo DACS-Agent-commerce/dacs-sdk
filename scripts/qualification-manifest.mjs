@@ -50,9 +50,10 @@ const BINDING_KEYS = ["sourceCommit", "archives", "graphs", "pluginRevisions", "
 const ARCHIVE_KEYS = ["name", "version", "integrity"];
 const EVIDENCE_KEYS = ["name", "sha256"];
 const TEST_RUN_KEYS = ["suiteSha256", "reportSha256", "requiredChecks", "passedRequired"];
-const KIND_KEYS = { "two-process-run": ["scope", "skipped"], "empty-directory-install": ["nodeVersions"] };
+const KIND_KEYS = { "two-process-run": ["scope", "skipped", "seller", "sellerOrigin", "jobId", "driverSha256"], "empty-directory-install": ["nodeVersions"] };
 const MAX_EVIDENCE = 16;
 const MAX_NAME_LENGTH = 128;
+const MAX_RUN_FIELD_LENGTH = 256;
 const MAX_CAUSE_LENGTH = 512;
 
 const HEX40 = /^[0-9a-f]{40}$/;
@@ -150,11 +151,23 @@ function checkTestRun(record, path) {
   }
 }
 
+function expectHttpsOrigin(value, path) {
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_RUN_FIELD_LENGTH || !URL.canParse(value)) {
+    malformed(path, "must be an HTTPS origin");
+  }
+  const url = new URL(value);
+  if (url.protocol !== "https:" || url.origin !== value) malformed(path, "must be an HTTPS origin");
+}
+
 function checkKindMembers(record, path) {
   if (TEST_RUN_KINDS.has(record.kind)) checkTestRun(record, path);
   if (record.kind === "two-process-run") {
     expectOneOf(record.scope, `${path}.scope`, ["full", "imports-only"]);
     if (!isCount(record.skipped)) malformed(`${path}.skipped`, "must be a non-negative safe integer");
+    if (record.status === "passed" || record.seller !== null) expectText(record.seller, `${path}.seller`, MAX_RUN_FIELD_LENGTH);
+    if (record.status === "passed" || record.sellerOrigin !== null) expectHttpsOrigin(record.sellerOrigin, `${path}.sellerOrigin`);
+    if (record.status === "passed" || record.jobId !== null) expectText(record.jobId, `${path}.jobId`, MAX_RUN_FIELD_LENGTH);
+    if (record.status === "passed" || record.driverSha256 !== null) expectString(record.driverSha256, `${path}.driverSha256`, HEX64);
   }
   if (record.kind === "empty-directory-install") {
     const versions = record.nodeVersions;
@@ -399,15 +412,17 @@ export async function admitConsumedGraphs({ manifest, receiptsDirectory }) {
 }
 
 /**
- * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:without-native`. Both
- * installs omit optional dependencies and add nothing else, so their locks agree entry for entry, optional flags included.
- * The with-native receipt differs: its added root dependency clears `optional` on the native subtree. Returns the observed
- * identity. Throws
+ * Compares the graph of the final registry install's raw lock `lockBytes` with `manifest`'s `consume:with-native`. Both
+ * installs hold the same five packages and external peers with optional dependencies omitted. Admitted archives resolve
+ * to different URLs in the two locks, but their normalized graph identities agree, including optional flags, because
+ * dependencyGraphIdentity replaces each admitted resolution with `admitted:<name>@<version>`. The seller's mandatory
+ * native driver is in both without a root dependency, and the driver's rebuild changes
+ * no lock. The without-native receipt holds only core, dacs-node and the client. Returns the observed identity. Throws
  * `qualification_dependency_graph_changed` (detail `{graph, expected, observed}`, both identities in the message), or
  * `graph_lock_malformed` for missing, malformed, empty or root-only lock bytes. Reads no file.
  */
 export function assertFinalInstallGraph({ manifest, lockBytes }) {
-  const graph = "consume:without-native", expected = manifest.dependencyGraphs[graph];
+  const graph = "consume:with-native", expected = manifest.dependencyGraphs[graph];
   if (!(lockBytes instanceof Uint8Array)) refuse("graph_lock_malformed", "the final install lock is missing");
   const observed = dependencyGraphIdentity(admitLock(lockBytes, "the final install lock"), admittedArchivesOf(manifest));
   if (observed !== expected) {
@@ -505,21 +520,21 @@ function sbomProblem(entry, bytes, record) {
   }
   let sbom;
   try { sbom = JSON.parse(Buffer.from(bytes).toString("utf8")); } catch (cause) { return problem("is not JSON", cause); }
-  const root = sbom?.metadata?.component;
-  if (root?.name !== `sbom-${label}`) return problem("root is not named for its label");
-  if (root.version !== entry.version) return problem("root is not at the release version");
-  const own = Array.isArray(sbom.components) ? sbom.components.find((component) => component?.name === entry.name) : undefined;
-  if (own === undefined) return problem("lists no component for its own package");
-  if (own.version !== entry.version) return problem("own component is not at the release version");
-  const [hash, ...others] = Array.isArray(own.hashes) ? own.hashes.filter((item) => item?.alg === "SHA-512") : [];
+  // The release set roots each SBOM at its own archive; npm's synthetic consumer root is never the subject.
+  const subject = sbom?.metadata?.component;
+  if (subject?.name === `sbom-${label}`) return problem("root is npm's synthetic consumer, not the archive");
+  if (subject?.name !== entry.name) return problem("subject is not its own package");
+  if (subject.version !== entry.version) return problem("subject is not at the release version");
+  const [hash, ...others] = Array.isArray(subject.hashes) ? subject.hashes.filter((item) => item?.alg === "SHA-512") : [];
   const integrity = Buffer.from(entry.integrity.slice("sha512-".length), "base64");
-  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)) {
-    return problem("own component does not carry one SHA-512 equal to the archive integrity");
+  if (others.length > 0 || typeof hash?.content !== "string" || !HEX_SHA512.test(hash.content) || !Buffer.from(hash.content, "hex").equals(integrity)
+    || hash.content !== record?.sbomSubjectSha512) {
+    return problem("subject does not carry one SHA-512 equal to the archive integrity and its recorded subject digest");
   }
   return undefined;
 }
 
-function resultCodes(manifest) {
+function resultCodes(manifest, source, causes) {
   const codes = [];
   for (const kind of REQUIRED_QUALIFICATION_RESULTS) {
     const found = manifest.results.filter(({ record }) => record.kind === kind);
@@ -527,6 +542,17 @@ function resultCodes(manifest) {
     const [{ record }] = found, plugin = PLUGINS.find((name) => kind === `plugin-regression:${name}`);
     if (record.status !== "passed") codes.push("qualification_result_failed");
     if (record.authority !== "production") codes.push("qualification_result_fixture");
+    if (kind === "two-process-run" && record.status === "passed") {
+      for (const [field, name] of [["seller", "seller"], ["sellerOrigin", "seller_origin"], ["driverSha256", "driver_sha256"]]) {
+        const missing = !Object.hasOwn(source, field) || !source[field];
+        if (!missing && record[field] === source[field]) continue;
+        const code = `qualification_${name}_${missing ? "missing" : "mismatch"}`;
+        codes.push(code);
+        const sourceName = field === "driverSha256" ? "checkout" : "scripts/release-policy.json";
+        causes[code] = new QualificationManifestError(code, missing ? `${sourceName} lacks ${field}` : `two-process-run ${field} differs from ${sourceName}`,
+          { detail: { path: field } });
+      }
+    }
     if (plugin !== undefined && !Object.hasOwn(record.bindings.graphs, `plugin:${plugin}`)) codes.push("qualification_result_binding_mismatch");
   }
   return codes;
@@ -534,7 +560,7 @@ function resultCodes(manifest) {
 
 /**
  * Decides whether the rebuilt release set is the one `manifest` (a validateQualificationManifest answer) qualified: the
- * measured `toolchain`, the checkout `source` with the independent `workflowCommit`, the strict `provenance`, the actual
+ * measured `toolchain`, the checkout `source` with `workflowCommit`, `seller`, `sellerOrigin` and `driverSha256`, the strict `provenance`, the actual
  * `archives` bytes and packed names, the `sbomFiles` bytes, one passed production result per required kind, the approved
  * chain and, only when all of those agree, one node read through `readNodeBuild` within `deadlineMs`. Resolves `{ok: true}`
  * or `{ok: false, codes, causes}`: the refusal codes once each in check order, and the underlying error of a code that has
@@ -554,7 +580,7 @@ export async function admitQualifiedRelease({ manifest, provenance, archives, sb
       causes[SBOM_CHANGED] ??= problem;
     }
   }
-  codes.push(...resultCodes(manifest));
+  codes.push(...resultCodes(manifest, source, causes));
   if (manifest.node.chainIdentity !== TP1_APPROVED_IDENTITY_RECORD.chainIdentity) codes.push("qualification_chain_mismatch");
   if (codes.length === 0) {
     try { await assertNodeCurrentForPublication({ manifest, readNodeBuild, deadlineMs }); } catch (error) {

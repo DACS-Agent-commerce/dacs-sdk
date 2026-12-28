@@ -567,7 +567,9 @@ describe("write errors carry a catalog code", () => {
       name: "an adapter that returns an empty native address",
       adapter: emptyAddress,
       errorName: "SubstrateError", category: "substrate", code: "anchor.native_address_empty",
-      message: "anchorWriteOnce returned an empty native address", writes: 1,
+      message:
+        "anchorWriteOnce returned an empty native address; the anchor may already be written, so read it back before any resend",
+      writes: 1,
     },
   ];
 

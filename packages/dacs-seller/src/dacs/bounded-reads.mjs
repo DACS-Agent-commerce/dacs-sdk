@@ -12,20 +12,37 @@ import { isProvenUnsignedAbsence, provenUnsignedAbsence, isDeadRefusedCreate, de
  */
 const proofReason = (reason) => (typeof reason === 'string' ? reason : typeof reason?.message === 'string' ? reason.message : 'the reader proved nothing was signed');
 
+// A capability reply can belong to only one retained address, including
+// when a capability answers another request with the same object.
+const addresses = new WeakMap();
+
 export function readRetainedBounded(anchor, query, options = {}) {
+  const { logicalAddress, artifactKind, proofOfNoIntent, fresh } = query;
+  const passive = options.resend === false && fresh === true && proofOfNoIntent === true && artifactKind === 'FinalityCommitmentRecord';
   let unsignedProven = false;
   let deadRefused = false;
   const retained = {
     readRetained: async (input, limits) => {
+      if (input.logicalAddress !== logicalAddress || input.artifactKind !== artifactKind) throw new Error('retained query changed');
       const reply = await anchor.readRetained(input, { ...options, ...limits });
       unsignedProven = isProvenUnsignedAbsence(reply);
       deadRefused = isDeadRefusedCreate(reply);
+      if (unsignedProven || deadRefused) {
+        if (addresses.has(reply) && addresses.get(reply) !== logicalAddress) throw new Error('retained proof address differs');
+        addresses.set(reply, logicalAddress);
+      }
       // Both proofs are marked again on the bounded copy below. The whole reply still passes the plain-JSON bounds;
       // only its reason becomes text, so a proof made with no reason, or with an Error, is not lost to the check.
       return unsignedProven || deadRefused ? { ...reply, reason: proofReason(reply.reason) } : reply;
     },
   };
-  return readAdmissionCapability(retained, 'readRetained', query).then((reply) => (unsignedProven ? provenUnsignedAbsence(reply.reason) : deadRefused ? deadRefusedCreate(reply.reason) : reply));
+  return readAdmissionCapability(retained, 'readRetained', query).then(reply => {
+    const address = passive ? logicalAddress : undefined;
+    if (!unsignedProven && !deadRefused) return reply;
+    const proof = unsignedProven ? provenUnsignedAbsence(reply.reason, address) : deadRefusedCreate(reply.reason, address);
+    addresses.set(proof, logicalAddress);
+    return proof;
+  });
 }
 
 const failureKind = (failure) => (failure?.name === 'TimeoutError' || failure?.code === 'ETIMEDOUT' ? 'timeout' : failure?.code === REPLY_LIMIT_CODE ? 'reply-limit' : 'reader');

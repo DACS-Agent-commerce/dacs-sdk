@@ -1,0 +1,903 @@
+{
+  "recording": {
+    "capturedAt": "2026-12-22T11:24:50+00:00",
+    "node": {
+      "version": "0.9.9 RC",
+      "commit": "e6af8f4023fa4e77f482503dae97f1ca00834bf9"
+    },
+    "nodes": [
+      "discus",
+      "node3"
+    ],
+    "values": "the `response` member of each nodeCall answer and the /storage-program body, the same from both nodes; getTransactionHistory holds the 1 row for this program of the owner's 9 storage rows",
+    "scrubbed": [
+      "block.content.peerlist"
+    ]
+  },
+  "reads": {
+    "storageProgram": {
+      "success": true,
+      "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+      "owner": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+      "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+      "encoding": "json",
+      "data": {
+        "terms": {
+          "cancellationPolicy": "pre-commit",
+          "deadlineSecAfterCommit": 86400,
+          "transcriptDisclosurePolicy": "none"
+        },
+        "seller": {
+          "identity": {
+            "claims": [
+              {
+                "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59"
+              }
+            ],
+            "presentedAt": 1796266585783,
+            "presentedBy": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+            "presentation": {
+              "kind": "per-claim",
+              "signatures": [
+                {
+                  "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                  "signature": "xjRVaVdnDoK06Q826UXBQyCcjbT4X_5BDC-95AeCFOi5UkL40gJV8yvhmgQ_o7RQ-NPGpP5OR8TwnNlU4ONcBw"
+                }
+              ]
+            },
+            "sessionNonce": "affd42a80329563a9f31e7d380625ff63f6329892e399fcb80f362d77de29b4b",
+            "bundleVersion": "1"
+          },
+          "displayName": "Dunder Mifflin Procurement",
+          "publicEndpoint": "https://dundermifflin.demo.example/tenders"
+        },
+        "pricing": {
+          "kind": "auction",
+          "reservePrice": {
+            "amount": "25000",
+            "currency": "USD"
+          },
+          "selectionRule": "lowest-price"
+        },
+        "offering": {
+          "tags": [
+            "procurement",
+            "sealed-bid",
+            "independent-evaluator"
+          ],
+          "title": "Enterprise security audit tender",
+          "category": "security.audit",
+          "deliverable": {
+            "kind": "storage-program",
+            "schemaUrl": "urn:dacs-demo:evaluator-profile:1fc82bb38c9efe12aa5ce54ae0f74a38d060e209bd969a845d464d3c5967be18",
+            "accessModel": "encrypt-to-buyer"
+          },
+          "description": "Independent audit selected by sealed lowest-price procurement; evaluator acceptance gates the application payment release"
+        },
+        "pipeline": [
+          {
+            "kind": "vet-credentials"
+          },
+          {
+            "kind": "negotiate-sealed-envelope-procurement",
+            "parameters": {
+              "auctionMode": "procurement",
+              "revealWindow": 60,
+              "channelSubnet": "northstar-tender-56a2e47e43c7463e",
+              "selectionRule": "lowest-price",
+              "commitDeadline": 1796266869164
+            }
+          },
+          {
+            "kind": "commit-payee-bound-agreement"
+          },
+          {
+            "kind": "deliver-storage-program"
+          },
+          {
+            "kind": "pay-ap2",
+            "parameters": {
+              "rail": "ap2:stripe-paymentintents"
+            }
+          }
+        ],
+        "validity": {
+          "notAfter": 1796270185783,
+          "notBefore": 1796266584783
+        },
+        "listingId": "northstar-audit-tender-56a2e47e43c7463e",
+        "signature": {
+          "value": "EDtJg-4VdFhR6YfEpOSifPHkg14dYxz8N9DLzfnIDyu_yrgMvAkJ1V7ZDSv3bVOE9ul4FJmB2MshZsTjMr2dDA",
+          "signer": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+          "algorithm": "ed25519"
+        },
+        "dacsVersion": "1",
+        "acceptedRails": [
+          {
+            "railId": "ap2:stripe-paymentintents",
+            "railVersion": 1
+          }
+        ],
+        "listingVersion": 1,
+        "buyerRequirement": {
+          "required": [],
+          "requirementVersion": "1"
+        },
+        "requiredCapabilities": [
+          "SR-1",
+          "SR-2",
+          "SR-4"
+        ]
+      },
+      "metadata": {
+        "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+        "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+        "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+      },
+      "acl": {
+        "mode": "public"
+      },
+      "storageLocation": "onchain",
+      "sizeBytes": 2358,
+      "createdAt": "2026-12-03T02:58:29.773Z",
+      "updatedAt": "2026-12-03T02:58:29.773Z"
+    },
+    "searchStoragePrograms": [
+      {
+        "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+        "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+        "encoding": "json",
+        "sizeBytes": 2358,
+        "storageLocation": "onchain",
+        "createdAt": "2026-12-03T02:58:29.773Z",
+        "updatedAt": "2026-12-03T02:58:29.773Z"
+      }
+    ],
+    "getTransactionHistory": [
+      {
+        "content": {
+          "type": "storageProgram",
+          "from": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+          "to": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+          "from_ed25519_address": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+          "amount": 0,
+          "nonce": "6",
+          "timestamp": "1796266691843",
+          "transaction_fee": {
+            "network_fee": 1000000000,
+            "rpc_fee": 1000000000,
+            "additional_fee": 0,
+            "rpc_address": null
+          },
+          "data": [
+            "storageProgram",
+            {
+              "operation": "CREATE_STORAGE_PROGRAM",
+              "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+              "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+              "encoding": "json",
+              "data": {
+                "acceptedRails": [
+                  {
+                    "railId": "ap2:stripe-paymentintents",
+                    "railVersion": 1
+                  }
+                ],
+                "buyerRequirement": {
+                  "required": [],
+                  "requirementVersion": "1"
+                },
+                "dacsVersion": "1",
+                "listingId": "northstar-audit-tender-56a2e47e43c7463e",
+                "listingVersion": 1,
+                "offering": {
+                  "category": "security.audit",
+                  "deliverable": {
+                    "accessModel": "encrypt-to-buyer",
+                    "kind": "storage-program",
+                    "schemaUrl": "urn:dacs-demo:evaluator-profile:1fc82bb38c9efe12aa5ce54ae0f74a38d060e209bd969a845d464d3c5967be18"
+                  },
+                  "description": "Independent audit selected by sealed lowest-price procurement; evaluator acceptance gates the application payment release",
+                  "tags": [
+                    "procurement",
+                    "sealed-bid",
+                    "independent-evaluator"
+                  ],
+                  "title": "Enterprise security audit tender"
+                },
+                "pipeline": [
+                  {
+                    "kind": "vet-credentials"
+                  },
+                  {
+                    "kind": "negotiate-sealed-envelope-procurement",
+                    "parameters": {
+                      "auctionMode": "procurement",
+                      "channelSubnet": "northstar-tender-56a2e47e43c7463e",
+                      "commitDeadline": 1796266869164,
+                      "revealWindow": 60,
+                      "selectionRule": "lowest-price"
+                    }
+                  },
+                  {
+                    "kind": "commit-payee-bound-agreement"
+                  },
+                  {
+                    "kind": "deliver-storage-program"
+                  },
+                  {
+                    "kind": "pay-ap2",
+                    "parameters": {
+                      "rail": "ap2:stripe-paymentintents"
+                    }
+                  }
+                ],
+                "pricing": {
+                  "kind": "auction",
+                  "reservePrice": {
+                    "amount": "25000",
+                    "currency": "USD"
+                  },
+                  "selectionRule": "lowest-price"
+                },
+                "requiredCapabilities": [
+                  "SR-1",
+                  "SR-2",
+                  "SR-4"
+                ],
+                "seller": {
+                  "displayName": "Dunder Mifflin Procurement",
+                  "identity": {
+                    "bundleVersion": "1",
+                    "claims": [
+                      {
+                        "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59"
+                      }
+                    ],
+                    "presentation": {
+                      "kind": "per-claim",
+                      "signatures": [
+                        {
+                          "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                          "signature": "xjRVaVdnDoK06Q826UXBQyCcjbT4X_5BDC-95AeCFOi5UkL40gJV8yvhmgQ_o7RQ-NPGpP5OR8TwnNlU4ONcBw"
+                        }
+                      ]
+                    },
+                    "presentedAt": 1796266585783,
+                    "presentedBy": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                    "sessionNonce": "affd42a80329563a9f31e7d380625ff63f6329892e399fcb80f362d77de29b4b"
+                  },
+                  "publicEndpoint": "https://dundermifflin.demo.example/tenders"
+                },
+                "signature": {
+                  "algorithm": "ed25519",
+                  "signer": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                  "value": "EDtJg-4VdFhR6YfEpOSifPHkg14dYxz8N9DLzfnIDyu_yrgMvAkJ1V7ZDSv3bVOE9ul4FJmB2MshZsTjMr2dDA"
+                },
+                "terms": {
+                  "cancellationPolicy": "pre-commit",
+                  "deadlineSecAfterCommit": 86400,
+                  "transcriptDisclosurePolicy": "none"
+                },
+                "validity": {
+                  "notAfter": 1796270185783,
+                  "notBefore": 1796266584783
+                }
+              },
+              "acl": {
+                "mode": "public"
+              },
+              "salt": "",
+              "metadata": {
+                "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+                "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+                "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+              },
+              "storageLocation": "onchain"
+            }
+          ],
+          "gcr_edits": [
+            {
+              "type": "balance",
+              "operation": "remove",
+              "isRollback": false,
+              "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+              "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+              "amount": "1000000000"
+            },
+            {
+              "type": "storageProgram",
+              "target": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+              "isRollback": false,
+              "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+              "context": {
+                "operation": "CREATE_STORAGE_PROGRAM",
+                "sender": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                "data": {
+                  "variables": {
+                    "operation": "CREATE_STORAGE_PROGRAM",
+                    "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+                    "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+                    "encoding": "json",
+                    "data": {
+                      "acceptedRails": [
+                        {
+                          "railId": "ap2:stripe-paymentintents",
+                          "railVersion": 1
+                        }
+                      ],
+                      "buyerRequirement": {
+                        "required": [],
+                        "requirementVersion": "1"
+                      },
+                      "dacsVersion": "1",
+                      "listingId": "northstar-audit-tender-56a2e47e43c7463e",
+                      "listingVersion": 1,
+                      "offering": {
+                        "category": "security.audit",
+                        "deliverable": {
+                          "accessModel": "encrypt-to-buyer",
+                          "kind": "storage-program",
+                          "schemaUrl": "urn:dacs-demo:evaluator-profile:1fc82bb38c9efe12aa5ce54ae0f74a38d060e209bd969a845d464d3c5967be18"
+                        },
+                        "description": "Independent audit selected by sealed lowest-price procurement; evaluator acceptance gates the application payment release",
+                        "tags": [
+                          "procurement",
+                          "sealed-bid",
+                          "independent-evaluator"
+                        ],
+                        "title": "Enterprise security audit tender"
+                      },
+                      "pipeline": [
+                        {
+                          "kind": "vet-credentials"
+                        },
+                        {
+                          "kind": "negotiate-sealed-envelope-procurement",
+                          "parameters": {
+                            "auctionMode": "procurement",
+                            "channelSubnet": "northstar-tender-56a2e47e43c7463e",
+                            "commitDeadline": 1796266869164,
+                            "revealWindow": 60,
+                            "selectionRule": "lowest-price"
+                          }
+                        },
+                        {
+                          "kind": "commit-payee-bound-agreement"
+                        },
+                        {
+                          "kind": "deliver-storage-program"
+                        },
+                        {
+                          "kind": "pay-ap2",
+                          "parameters": {
+                            "rail": "ap2:stripe-paymentintents"
+                          }
+                        }
+                      ],
+                      "pricing": {
+                        "kind": "auction",
+                        "reservePrice": {
+                          "amount": "25000",
+                          "currency": "USD"
+                        },
+                        "selectionRule": "lowest-price"
+                      },
+                      "requiredCapabilities": [
+                        "SR-1",
+                        "SR-2",
+                        "SR-4"
+                      ],
+                      "seller": {
+                        "displayName": "Dunder Mifflin Procurement",
+                        "identity": {
+                          "bundleVersion": "1",
+                          "claims": [
+                            {
+                              "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59"
+                            }
+                          ],
+                          "presentation": {
+                            "kind": "per-claim",
+                            "signatures": [
+                              {
+                                "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                                "signature": "xjRVaVdnDoK06Q826UXBQyCcjbT4X_5BDC-95AeCFOi5UkL40gJV8yvhmgQ_o7RQ-NPGpP5OR8TwnNlU4ONcBw"
+                              }
+                            ]
+                          },
+                          "presentedAt": 1796266585783,
+                          "presentedBy": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                          "sessionNonce": "affd42a80329563a9f31e7d380625ff63f6329892e399fcb80f362d77de29b4b"
+                        },
+                        "publicEndpoint": "https://dundermifflin.demo.example/tenders"
+                      },
+                      "signature": {
+                        "algorithm": "ed25519",
+                        "signer": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                        "value": "EDtJg-4VdFhR6YfEpOSifPHkg14dYxz8N9DLzfnIDyu_yrgMvAkJ1V7ZDSv3bVOE9ul4FJmB2MshZsTjMr2dDA"
+                      },
+                      "terms": {
+                        "cancellationPolicy": "pre-commit",
+                        "deadlineSecAfterCommit": 86400,
+                        "transcriptDisclosurePolicy": "none"
+                      },
+                      "validity": {
+                        "notAfter": 1796270185783,
+                        "notBefore": 1796266584783
+                      }
+                    },
+                    "acl": {
+                      "mode": "public"
+                    },
+                    "salt": "",
+                    "metadata": {
+                      "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+                      "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+                      "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+                    },
+                    "storageLocation": "onchain"
+                  },
+                  "metadata": {
+                    "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+                    "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+                    "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+                  }
+                }
+              }
+            },
+            {
+              "type": "balance",
+              "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+              "operation": "remove",
+              "amount": "1000000000",
+              "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+              "isRollback": false
+            },
+            {
+              "type": "nonce",
+              "operation": "add",
+              "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+              "amount": 1,
+              "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+              "isRollback": false
+            }
+          ]
+        },
+        "signature": {
+          "type": "ed25519",
+          "data": "0x0fdbabb38e18fe385ac03dd3febe48937b40bc28f497d9d8405245530f2918c794712e1e84356e6b7527404e38002647c7ac9b73d46daf20b782d44ce4dcd10f"
+        },
+        "ed25519_signature": null,
+        "hash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+        "status": "confirmed",
+        "blockNumber": 159315,
+        "attrs": {
+          "reference_block": 159313
+        }
+      }
+    ],
+    "getTransactionStatus": {
+      "state": "included",
+      "blockNumber": 159315
+    },
+    "getTxByHash": {
+      "content": {
+        "type": "storageProgram",
+        "from": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+        "to": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+        "from_ed25519_address": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+        "amount": 0,
+        "nonce": "6",
+        "timestamp": "1796266691843",
+        "transaction_fee": {
+          "network_fee": 1000000000,
+          "rpc_fee": 1000000000,
+          "additional_fee": 0,
+          "rpc_address": null
+        },
+        "data": [
+          "storageProgram",
+          {
+            "operation": "CREATE_STORAGE_PROGRAM",
+            "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+            "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+            "encoding": "json",
+            "data": {
+              "acceptedRails": [
+                {
+                  "railId": "ap2:stripe-paymentintents",
+                  "railVersion": 1
+                }
+              ],
+              "buyerRequirement": {
+                "required": [],
+                "requirementVersion": "1"
+              },
+              "dacsVersion": "1",
+              "listingId": "northstar-audit-tender-56a2e47e43c7463e",
+              "listingVersion": 1,
+              "offering": {
+                "category": "security.audit",
+                "deliverable": {
+                  "accessModel": "encrypt-to-buyer",
+                  "kind": "storage-program",
+                  "schemaUrl": "urn:dacs-demo:evaluator-profile:1fc82bb38c9efe12aa5ce54ae0f74a38d060e209bd969a845d464d3c5967be18"
+                },
+                "description": "Independent audit selected by sealed lowest-price procurement; evaluator acceptance gates the application payment release",
+                "tags": [
+                  "procurement",
+                  "sealed-bid",
+                  "independent-evaluator"
+                ],
+                "title": "Enterprise security audit tender"
+              },
+              "pipeline": [
+                {
+                  "kind": "vet-credentials"
+                },
+                {
+                  "kind": "negotiate-sealed-envelope-procurement",
+                  "parameters": {
+                    "auctionMode": "procurement",
+                    "channelSubnet": "northstar-tender-56a2e47e43c7463e",
+                    "commitDeadline": 1796266869164,
+                    "revealWindow": 60,
+                    "selectionRule": "lowest-price"
+                  }
+                },
+                {
+                  "kind": "commit-payee-bound-agreement"
+                },
+                {
+                  "kind": "deliver-storage-program"
+                },
+                {
+                  "kind": "pay-ap2",
+                  "parameters": {
+                    "rail": "ap2:stripe-paymentintents"
+                  }
+                }
+              ],
+              "pricing": {
+                "kind": "auction",
+                "reservePrice": {
+                  "amount": "25000",
+                  "currency": "USD"
+                },
+                "selectionRule": "lowest-price"
+              },
+              "requiredCapabilities": [
+                "SR-1",
+                "SR-2",
+                "SR-4"
+              ],
+              "seller": {
+                "displayName": "Dunder Mifflin Procurement",
+                "identity": {
+                  "bundleVersion": "1",
+                  "claims": [
+                    {
+                      "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59"
+                    }
+                  ],
+                  "presentation": {
+                    "kind": "per-claim",
+                    "signatures": [
+                      {
+                        "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                        "signature": "xjRVaVdnDoK06Q826UXBQyCcjbT4X_5BDC-95AeCFOi5UkL40gJV8yvhmgQ_o7RQ-NPGpP5OR8TwnNlU4ONcBw"
+                      }
+                    ]
+                  },
+                  "presentedAt": 1796266585783,
+                  "presentedBy": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                  "sessionNonce": "affd42a80329563a9f31e7d380625ff63f6329892e399fcb80f362d77de29b4b"
+                },
+                "publicEndpoint": "https://dundermifflin.demo.example/tenders"
+              },
+              "signature": {
+                "algorithm": "ed25519",
+                "signer": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                "value": "EDtJg-4VdFhR6YfEpOSifPHkg14dYxz8N9DLzfnIDyu_yrgMvAkJ1V7ZDSv3bVOE9ul4FJmB2MshZsTjMr2dDA"
+              },
+              "terms": {
+                "cancellationPolicy": "pre-commit",
+                "deadlineSecAfterCommit": 86400,
+                "transcriptDisclosurePolicy": "none"
+              },
+              "validity": {
+                "notAfter": 1796270185783,
+                "notBefore": 1796266584783
+              }
+            },
+            "acl": {
+              "mode": "public"
+            },
+            "salt": "",
+            "metadata": {
+              "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+              "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+              "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+            },
+            "storageLocation": "onchain"
+          }
+        ],
+        "gcr_edits": [
+          {
+            "type": "balance",
+            "operation": "remove",
+            "isRollback": false,
+            "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+            "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+            "amount": "1000000000"
+          },
+          {
+            "type": "storageProgram",
+            "target": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+            "isRollback": false,
+            "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+            "context": {
+              "operation": "CREATE_STORAGE_PROGRAM",
+              "sender": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+              "data": {
+                "variables": {
+                  "operation": "CREATE_STORAGE_PROGRAM",
+                  "storageAddress": "stor-d19bd12a7da10783143efb9b9655d2629112d59a",
+                  "programName": "dacs1%3Adid%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59%3Anorthstar-audit-tender-56a2e47e43c7463e%3Av1",
+                  "encoding": "json",
+                  "data": {
+                    "acceptedRails": [
+                      {
+                        "railId": "ap2:stripe-paymentintents",
+                        "railVersion": 1
+                      }
+                    ],
+                    "buyerRequirement": {
+                      "required": [],
+                      "requirementVersion": "1"
+                    },
+                    "dacsVersion": "1",
+                    "listingId": "northstar-audit-tender-56a2e47e43c7463e",
+                    "listingVersion": 1,
+                    "offering": {
+                      "category": "security.audit",
+                      "deliverable": {
+                        "accessModel": "encrypt-to-buyer",
+                        "kind": "storage-program",
+                        "schemaUrl": "urn:dacs-demo:evaluator-profile:1fc82bb38c9efe12aa5ce54ae0f74a38d060e209bd969a845d464d3c5967be18"
+                      },
+                      "description": "Independent audit selected by sealed lowest-price procurement; evaluator acceptance gates the application payment release",
+                      "tags": [
+                        "procurement",
+                        "sealed-bid",
+                        "independent-evaluator"
+                      ],
+                      "title": "Enterprise security audit tender"
+                    },
+                    "pipeline": [
+                      {
+                        "kind": "vet-credentials"
+                      },
+                      {
+                        "kind": "negotiate-sealed-envelope-procurement",
+                        "parameters": {
+                          "auctionMode": "procurement",
+                          "channelSubnet": "northstar-tender-56a2e47e43c7463e",
+                          "commitDeadline": 1796266869164,
+                          "revealWindow": 60,
+                          "selectionRule": "lowest-price"
+                        }
+                      },
+                      {
+                        "kind": "commit-payee-bound-agreement"
+                      },
+                      {
+                        "kind": "deliver-storage-program"
+                      },
+                      {
+                        "kind": "pay-ap2",
+                        "parameters": {
+                          "rail": "ap2:stripe-paymentintents"
+                        }
+                      }
+                    ],
+                    "pricing": {
+                      "kind": "auction",
+                      "reservePrice": {
+                        "amount": "25000",
+                        "currency": "USD"
+                      },
+                      "selectionRule": "lowest-price"
+                    },
+                    "requiredCapabilities": [
+                      "SR-1",
+                      "SR-2",
+                      "SR-4"
+                    ],
+                    "seller": {
+                      "displayName": "Dunder Mifflin Procurement",
+                      "identity": {
+                        "bundleVersion": "1",
+                        "claims": [
+                          {
+                            "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59"
+                          }
+                        ],
+                        "presentation": {
+                          "kind": "per-claim",
+                          "signatures": [
+                            {
+                              "ref": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                              "signature": "xjRVaVdnDoK06Q826UXBQyCcjbT4X_5BDC-95AeCFOi5UkL40gJV8yvhmgQ_o7RQ-NPGpP5OR8TwnNlU4ONcBw"
+                            }
+                          ]
+                        },
+                        "presentedAt": 1796266585783,
+                        "presentedBy": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                        "sessionNonce": "affd42a80329563a9f31e7d380625ff63f6329892e399fcb80f362d77de29b4b"
+                      },
+                      "publicEndpoint": "https://dundermifflin.demo.example/tenders"
+                    },
+                    "signature": {
+                      "algorithm": "ed25519",
+                      "signer": "did:demos:agent:69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+                      "value": "EDtJg-4VdFhR6YfEpOSifPHkg14dYxz8N9DLzfnIDyu_yrgMvAkJ1V7ZDSv3bVOE9ul4FJmB2MshZsTjMr2dDA"
+                    },
+                    "terms": {
+                      "cancellationPolicy": "pre-commit",
+                      "deadlineSecAfterCommit": 86400,
+                      "transcriptDisclosurePolicy": "none"
+                    },
+                    "validity": {
+                      "notAfter": 1796270185783,
+                      "notBefore": 1796266584783
+                    }
+                  },
+                  "acl": {
+                    "mode": "public"
+                  },
+                  "salt": "",
+                  "metadata": {
+                    "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+                    "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+                    "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+                  },
+                  "storageLocation": "onchain"
+                },
+                "metadata": {
+                  "contentHash": "3ad5311d22d92777c219eb87fc707c7c8bddb2817e0e90ddf5047f7e294b42fe",
+                  "envelopeHash": "88d7cc6f05bf06784b007ba44629ca3d4f7082d7cd3eb40756c31d3a143e11ae",
+                  "logicalAddress": "dacs1:did%3Ademos%3Aagent%3A69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59:northstar-audit-tender-56a2e47e43c7463e:v1"
+                }
+              }
+            }
+          },
+          {
+            "type": "balance",
+            "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+            "operation": "remove",
+            "amount": "1000000000",
+            "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+            "isRollback": false
+          },
+          {
+            "type": "nonce",
+            "operation": "add",
+            "account": "0x69a595ebef88fca926e7331f48966ef4fe14e48ea5c48e8ebf07fcc26a155c59",
+            "amount": 1,
+            "txhash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+            "isRollback": false
+          }
+        ]
+      },
+      "signature": {
+        "type": "ed25519",
+        "data": "0x0fdbabb38e18fe385ac03dd3febe48937b40bc28f497d9d8405245530f2918c794712e1e84356e6b7527404e38002647c7ac9b73d46daf20b782d44ce4dcd10f"
+      },
+      "ed25519_signature": null,
+      "hash": "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8",
+      "status": "confirmed",
+      "blockNumber": 159315,
+      "attrs": {
+        "reference_block": 159313
+      }
+    },
+    "getBlockByNumber": {
+      "id": 159320,
+      "number": 159315,
+      "hash": "8afa4bbe05e67ea79f33536c40e9784ca5ac23a4fa626d3cb4acdfef69cff67b",
+      "content": {
+        "ordered_transactions": [
+          "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8"
+        ],
+        "encrypted_transactions_hashes": {},
+        "per_address_transactions": {},
+        "web2data": {},
+        "previousHash": "7a8526d8d42eceab0dda52337c7ea78a204629a87ae4d91fefbe48665a0648f7",
+        "timestamp": 1796266700,
+        "l2ps_partecipating_nodes": {},
+        "l2ps_banned_nodes": {},
+        "native_tables_hashes": {
+          "native_subnets_txs": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "native_tlsnotary": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "status": "confirmed",
+      "proposer": "800f0d7af30d5175b75ade1c34c77aa8ed79458bcb6ce35ccb55834b83596c1a",
+      "next_proposer": "4c379d61e06e9bd8089fb80139d654c5dc457b058b4e13bd7491c21f9ea1f16f",
+      "validation_data": {
+        "signatures": {
+          "0x24c664d9ef529f798e979357c6a7a01088226eefe05cfdb77fb42841f771e156": "0x826d258b59db8bdfa08eb3af3d22d44acaf60969d9ed0a07959bebeed34a33d5533e499d0bc35e4eeceda130fa74fffc9fdf15f0964a091c800e314ed961eb0b",
+          "0x378492d8a091185176a2237194cb41e3e5bb70ab5678cf774c5ec0606dda837d": "0x5615731d3402abdb68398662eeb35ceb86fbc73110f661da70001df8047264ef13696d64fa11bbd4d9b3a913aaf0178ca8c202c0d8e92151234a3b64d186ce04",
+          "0x155ab736091ad8528ead6158b16246d1e06d92435b3fd956e2f85383916ed61b": "0x04d019a7aa354e27cbf2daab835e6b016299643c9d94be8d0391ae72a4a7b820306744e575d41626e6b15e1472dd30d3d97e5384b078dc800e41322518fbf605",
+          "0xdad5ae081825bcf93353bb76157ae8368c33fee6fc0f692b85155bb37e4ae0ab": "0xa21e941850fa296ab2596e6ca5e715c9f4de953b9447eb10b5613e9a1b7b69c64b8bae6b66b77fc7472b94a471c89ac7b3638f6f93fc9c13a20ea04206fad403",
+          "0x3c6c24e2d428e37af8f93e6f4cd89a71f59f375f0d32b165ea1c256257dce982": "0x0aea4fcadeb981206f3a98270ed0a170c2490d0add0c77f91217798db391435eba55c9309ea2b3074d200bdb107c6f7e07864a3bee26142e717826d4969aa302",
+          "0x9c64cb7c902d9f100a4fd39f7d084da82abbdc18bd087c5f8df4794631dfb63f": "0x88b587a3c940285388753d305c7e62011560d31c87127bb97b5c6d366587018fbacde36ee9dcb09f8a4456e69a138380cc4cc63c25ce8dd2dab15887a7d58b01",
+          "0xc8bc5866fecf583bc1232f04fa54fd2c5a6f7c15b91c517ac60f468cdc0b8c82": "0x01b06071854564ceac67a45e1d0cd941dcf7faec002afc5caca7356a3e6998081aecee2df15fe7d663753a1040eb629ace5780178e0018ebaed721dcc782b50b",
+          "0x765ccff781f21af0d2d6fc86b600dff9eac519358ff0846cb527efddbb0f238c": "0x582df6090ab6c57660a8776283c79d8ab6337ec31f656e1996709a11b048b6273418ced70ddf8b0b4d810ba7c6a8f4a9a4cb01898e7da1cc89d0ce1e25ef9301",
+          "0xa0cf8bbac4d4d7bb1b7a8833e7fcb75da4a740023d5e57951050947acc57f66d": "0xd776efb42072d937206de5f4e3f75766b6eff32d578623c5d462c33930b2b7eba08ea083861c6e5526c5e6db0c0137015ed38dc9c92720439b8edf544f186405",
+          "0x35fe178cdcedc66ae1031e63fc851058d50210b7cc566046f3d3ac2cb72aee0a": "0xaf0c0f04f362592ff0871fb5c920c0733478a6b4f2c61aa49a33742424ee9cd0b57f4ea4ba232301ee54f4c02dca155efc6270eff169a66d44d7e96686628002"
+        }
+      },
+      "attrs": {
+        "gcrAppliedTxs": [
+          "a0ea7e03dcbe91a1a77904f07bbb53e9fa9f057522fe1db4fe546754af516ed8"
+        ],
+        "gcrAppliedTxCount": 1,
+        "gcrAppliedTxsHash": "a66acc870ea26db1f19bda3d4f7d29a25ed6c381d3b739b97543dab06a0b01f1"
+      }
+    },
+    "getNetworkInfo": {
+      "forks": {
+        "osDenomination": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198164
+        },
+        "gasFeeSeparation": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "nonceEnforcement": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198164
+        },
+        "signatureDomain": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "web2ProofBinding": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "tlsnProofEnforcement": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        },
+        "atomicWork": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198164
+        }
+      },
+      "forkScheduleDigest": "5cd8e3f046942f2b348e078f049f9aa80fe9824a43fe68b6b7bb129b427ee825",
+      "chainId": 1,
+      "nodeVersion": {
+        "name": "demos-node-software",
+        "version": "0.9.8",
+        "commit": "e6af8f4023fa4e77f482503dae97f1ca00834bf9",
+        "commitShort": "e6af8f4",
+        "commitMessage": "fix secretary manage instances cleanup",
+        "branch": "stabilisation",
+        "dirty": true,
+        "builtAt": "2026-10-23T13:00:29Z"
+      }
+    }
+  }
+}

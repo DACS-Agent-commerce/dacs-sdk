@@ -5,9 +5,10 @@ import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { installPackedPair } from './helpers/packed-install.mjs';
-import { bootstrapThroughChallenge, bootstrapWorld } from './helpers/kit-bootstrap-world.mjs';
 
-// Client source loads after the admission hook the bootstrap world installs.
+// Seller source loads after the kit guard fixture; client source after the admission hook the buyer world installs.
+await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
+const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mjs');
 const client = await import('@kynesyslabs/dacs-client');
 const { buildUnsignedIdentityBundle: internalBuilder } = await import('../src/dacs/listing.mjs');
 const { normalizeDemosAddress: internalNormalizer } = await import('../src/signatures.mjs');
@@ -50,9 +51,12 @@ test('the packed client root exports the buyer identity builder without an inter
 });
 
 test('the public identity builder reproduces the saved buyer presentation bundle hash and wallet message byte for byte', async (t) => {
-  const w = await bootstrapWorld(t), purchase = w.purchase();
-  const { presentation } = await bootstrapThroughChallenge(w, purchase);
-  const saved = purchase.get();
+  const w = await delegatedBuyerWorld(t, { resolvers: 'delegated-only' }), p = w.purchase();
+  const begin = await p.call('agreementBeginRequest', { address: w.address });
+  await p.call('agreementBeginAccept', { buyerProofSignature: w.walletSign(begin.message) });
+  const identityStep = await p.call('agreementIdentity', { address: w.address });
+  const presentation = await p.call('agreementDelegation', { delegationSignature: w.walletSign(identityStep.delegation.message) });
+  const saved = w.stored(p.id);
   const { identity } = saved.state.protocol;
   assert.equal(presentation.message, identity.message, 'the wallet was asked to sign the saved message');
   const rebuilt = client.buildUnsignedIdentityBundle({ address: saved.terms.buyer.wallet, presentedAt: identity.bundle.presentedAt, sessionNonce: identity.bundle.sessionNonce });
