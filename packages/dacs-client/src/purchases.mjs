@@ -167,7 +167,7 @@ export const PURCHASE_STATUS_HELP = {
   expired: 'The approval window expired before approval. Prepare a new purchase.',
   terms_changed: 'The listing changed or failed re-verification after approval; nothing was sent. Prepare a new purchase.',
   superseded: 'The transaction at this wallet number settled another operation. See supersededBy in the payment observation. This purchase cannot be paid and was not charged.',
-  cancelled: 'Cancelled while the buyer wallet nonce proved the payment slot was not consumed, or (a payment handed to a wallet, with the nonce-slot gate on) once another transaction took the slot. A later confirmed read of the old transfer can still settle it.',
+  cancelled: 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.',
 };
 
 // The next step once the wallet's report left a purchase at payment_handoff: its one handoff is used, so nothing is left to confirm.
@@ -611,8 +611,21 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // A saved handoff takes precedence even if an earlier purchase status is being projected.
   const paymentHold = (operation, coords) => coords && operation.state?.protocol?.sessionBegin
     && ['agreement_pending', 'awaiting_approval', 'expired'].includes(operation.status) ? paymentSoFar({ status: 'payment_handoff' }) : null;
+  const CANCELLED_UNISSUED = 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer';
+  const CANCELLED_BEFORE_SIGNATURE = 'native payment closed before signing; the source refuses this transfer';
+  const CANCELLED_FAILED = 'native payment execution failed; its exact hash stands as failed in a confirmed block and is never applied again';
+  const CANCELLED_REFUSED = 'native payment refused by the operator source (a cancelled payment\'s terms), and its own signed payment is proven never executed';
+  // Older handoffs could be cancelled without a final result for the payment itself.
+  const finalCancellations = new Set([
+    CANCELLED_UNISSUED, CANCELLED_BEFORE_SIGNATURE, CANCELLED_FAILED, CANCELLED_REFUSED, 'payment proven never executed',
+  ]);
   const nextFor = (operation, coords) => {
     if (diagnostic()) return diagnosticPurchaseNext(operation);
+    if (operation.status === 'cancelled' && coords) {
+      const reason = ops.history(operation.id).findLast(event => event.type === 'cancelled')?.data?.reason;
+      if (!finalCancellations.has(reason))
+        return 'This purchase was cancelled under older rules. A late payment can still settle it. Check the original payment before paying again.';
+    }
     if (operation.status === 'superseded' && coords?.observation?.supersededBy) return `${PURCHASE_STATUS_HELP.superseded} Settled operation ${coords.observation.supersededBy}.`;
     const neverPaid = operation.status === 'payment_handoff' && ops.history(operation.id).some((event) => event.type === 'handoff_not_issued');
     return neverPaid ? HANDOFF_NOT_ISSUED_HELP : paymentHold(operation, coords) ?? nextAt(operation, coords?.observation?.chainMode, now);
@@ -2092,7 +2105,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         else ops.record(operation.id, 'cancel_deferred', { reason: 'another write of this wallet used the nonce, and nothing proves that this payment can never run', consumedBy: by.hash, nonce });
         return { operation, cancelled: false, message: `Not cancelled: transaction ${by.hash} used this payment's wallet transaction number, which does not show that this payment can never run, and no hash of this payment is known or proven over. ${operation.id} stays open. If the payment landed, call verify_deal with its hash.` };
       }
-      const data = { reason: 'native payment refused by the operator source (a cancelled payment\'s terms), and its own signed payment is proven never executed', ...confirmedConsumer(operation, coords.payload?.content?.nonce, by.hash), nonce, nonceFence: coords.nonceFence };
+      const data = { reason: CANCELLED_REFUSED, ...confirmedConsumer(operation, coords.payload?.content?.nonce, by.hash), nonce, nonceFence: coords.nonceFence };
       if (held) return endClosed(operation, held, data);
       const ended = move(operation, 'cancelled', data);
       return { operation: ended, cancelled: ended.status === 'cancelled' };
@@ -2128,7 +2141,6 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   const failureUnproven = (hash) => `Not cancelled: this payment, transaction ${hash}, failed on the chain, but either nothing proves that it is never applied again, or another `
     + 'write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 
-  const CANCELLED_UNISSUED = 'native payment cancelled before issue; chain nonce and source journal show nothing sent, and the source refuses this transfer';
 
   // Ends a purchase whose payment is closed, or was never taken by its relay, and whose transfer the source refuses from now on (`held`, from
   // cancelNativePayment). One transaction reads its rows again, has that confirmed on them, and saves the `closed` check and the status, or nothing.
@@ -2191,7 +2203,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             if (error?.code !== 'payment_recovery_uncertain' || coords.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) throw error;
             return stillHeld(operation, failureUnproven(coords.reportedTxHash));
           }
-          if (checked.ended) return endFailed(checked.operation, coords.reportedTxHash, 'native payment execution failed; its exact hash stands as failed in a confirmed block and is never applied again', checked.ended);
+          if (checked.ended) return endFailed(checked.operation, coords.reportedTxHash, CANCELLED_FAILED, checked.ended);
           if (checked.held) return stillHeld(checked.operation, checked.message ?? failureUnproven(coords.reportedTxHash));
           if (checked.verification.outcome === 'verified') return continueProtocol({ ...checked, cancelled: false });
           if (checked.verification.outcome === 'never_executed') return await broadcastWindow.cancel(checked.operation, coords.reportedTxHash) ?? stillHeld(checked.operation);
@@ -2214,7 +2226,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               held = await Promise.resolve(duringPaymentClose(closing, () => protocol.cancelNativePayment(operation, coords, nonce, ...(closing ? [BUYER_CANCEL] : [])))).catch((error) => { if (closing && !isPurchaseStoreFailure(error)) noteUsed(operation, coords, nonce, true); throw error; });
               if (held.unresolved || held.usedNonce !== undefined) noteUsed(operation, coords, nonce, closing); // saved before the source is asked about it
               const { payloadHash, nonceFence } = coords;
-              if (held.proof) return endClosed(operation, held, { reason: 'native payment closed before signing; the source refuses this transfer', nonceFence }, { payloadHash, nonceFence });
+              if (held.proof) return endClosed(operation, held, { reason: CANCELLED_BEFORE_SIGNATURE, nonceFence }, { payloadHash, nonceFence });
               if (held.usedNonce !== undefined) return await refusedHandoff(operation, coords, held.usedNonce, held);
               if (closing && held.cancelled) return endClosed(operation, held, { reason: CANCELLED_UNISSUED, nonceFence });
             }

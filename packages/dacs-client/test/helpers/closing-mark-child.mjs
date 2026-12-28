@@ -2,6 +2,7 @@
 // Modes:
 // - kill-after-mark: runs readTransactionState over the parent's chain and kills itself with SIGKILL right after the closing mark
 //   commits, before the closing block height is written;
+// - resume: broadcasts the retained bytes and reports the signature count;
 // - broadcast-closed: attempts to broadcast the retained bytes from a second process on the same SQLite journal.
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { evidenceAdapter } from './evidence-write-chain.mjs';
@@ -41,9 +42,9 @@ try {
   if (mode === 'kill-after-mark') {
     const state = await wallet.adapter.readTransactionState(retained);
     await send({ event: 'done', state });
-  } else if (mode === 'broadcast-closed') {
+  } else if (mode === 'broadcast-closed' || mode === 'resume') {
     const outcome = await wallet.adapter.broadcast(retained).then(answer => ({ ok: true, answer }), error => ({ ok: false, code: error.code, message: error.message }));
-    await send({ event: 'done', outcome });
+    await send({ event: 'done', outcome, ...(mode === 'resume' ? { signatures: wallet.signatures } : {}) });
   }
 } finally {
   journal.close();

@@ -89,7 +89,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
     }
     immutable.put(ttlKey,true);
   }
-  bindPaymentProof(sourceCapability.journal, ops, coordinates);
+  bindPaymentProof(sourceCapability.journal, ops, coordinates, journal);
   return { withWorkflow: (op, work) => paymentJournalLock(journal, workflowKey(op), work),
     withPaymentLane: (op, work) => paymentJournalLock(journal, laneKey(op), work), unresolved, assertReady, verifyAgreement,
     async readLane(op, key) {

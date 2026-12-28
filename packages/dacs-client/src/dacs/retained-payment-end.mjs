@@ -39,11 +39,16 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (other !== undefined && (status !== 'not-found' || !await isNonPayingConsumer(source, coords, other))) return { pending: true };
     // Before the look-up, which waits for every open row at this number.
     const othersEnded = status === 'not-found' && await readBackOtherSigned(source, operation, coords);
-    const found = await findIssuedNativeTransfer({ sourceCapability: source, operation, coordinates: coords });
+    let resumed;
+    const resumeClosing = status === 'not-found' && intent.closing ? async pair => {
+      if (canonicalize(pair.intent) !== canonicalize(intent)) throw new Error('the closing intent changed');
+      resumed = await source.binding({ phase: 'readback', address, hash, closingPair: pair });
+    } : undefined;
+    const found = await findIssuedNativeTransfer({ sourceCapability: source, operation, coordinates: coords, resumeClosing });
     if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
     const pending = { pending: true };
     if (status !== 'not-found') return pending;
-    const result = await source.binding({ phase: 'readback', address, hash });
+    const result = resumed ?? await source.binding({ phase: 'readback', address, hash });
     if (result.disposition === 'included') return { included: true };
     // Only the proof of this payment's own signed bytes ends it. The account number is not read.
     if (result.hash !== hash || result.nonce !== coords.expectedNonce || result.disposition !== 'failed' || result.resolved !== true

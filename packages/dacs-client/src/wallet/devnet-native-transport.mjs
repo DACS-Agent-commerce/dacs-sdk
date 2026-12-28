@@ -1569,11 +1569,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     } catch(error) { if(interruptsReadback(error)) throw error; if(interruptsReadback(error?.cause)) throw error.cause; if(error?.code?.startsWith('journal')) throw error; why.error=error; }
     return saved;
   }
-  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash) {
+  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, closingPair) {
     if (!ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('invalid_params','a public native writer and hash are required');
     return fenced(() => paymentJournalLock({ withWalletLock:laneLock },address,async () => {
       await clearDeadReservationLock(address);
       const latest=await paymentRow(lane(address)),kept=await paymentRow(intent(hash));
+      if (closingPair && (JSON.stringify(kept)!==JSON.stringify(closingPair.intent) || JSON.stringify(latest)!==JSON.stringify(closingPair.laneRow)))
+        fail('readback_unverified','the retained payment changed before closing');
       const retirement=agreement && writeProof && await retiringAgreement(writeProof,{ journal,address,hash,kept,latest,consumedByHash,unissuedWrite });
       let r=kept ?? (latest?.hash === hash ? latest : retirement?.record);
       const order=failedAgreementReads.get(writeProof);
@@ -1834,7 +1836,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     async binding(request) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
-      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash); }
+      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.closingPair); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();

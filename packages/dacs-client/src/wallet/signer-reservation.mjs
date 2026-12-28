@@ -199,10 +199,10 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     const entries = { ...(existing ?? {}), ...(added ?? {}) };
     return Object.keys(entries).length > 0 ? entries : undefined;
   }
-  async function update(reservation, step) {
+  async function update(reservation, step, locked = false) {
     network.assertWrite();
     check(isAddress(reservation?.signer), 'reservation required');
-    return journal.withWalletLock(keyOf(reservation.signer), async () => {
+    const commit = async () => {
       const record = await readRecord(reservation.signer);
       if (!isDeepStrictEqual(record, reservation)) fail('signer_reservation_stale');
       check(record.active !== null, 'active reservation required');
@@ -216,7 +216,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const next = { ...record, revision: record.revision + 1, floor: nextFloor, active: spent || added !== null ? null : active };
       if (closedBlocks === undefined) delete next.closedBlocks; else next.closedBlocks = closedBlocks;
       return write(next);
-    });
+    };
+    return locked ? commit() : journal.withWalletLock(keyOf(reservation.signer), commit);
   }
 
   /**
@@ -366,7 +367,10 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * Before dispatch, consumes the unsent mark and saves the highest confirmation reference under the signer lock.
    * Refuses a reservation without open signed bytes.
    */
-  async function noteReferenceBlock(reservation, referenceBlock) {
+  const noteReferenceBlock = (reservation, block) => saveReferenceBlock(reservation, block, false);
+  // Only for the adapter already holding the lane and signer locks through dispatch.
+  const noteReferenceBlockLocked = (reservation, block) => saveReferenceBlock(reservation, block, true);
+  async function saveReferenceBlock(reservation, referenceBlock, locked) {
     check(isCount(referenceBlock), 'invalid reference block');
     return update(reservation, ({ active }) => {
       check(active.signed !== null && active.signed.closed === undefined, 'open signed bytes required');
@@ -378,7 +382,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         delete next.unsentHash;
       }
       return next;
-    });
+    }, locked);
   }
 
   /**
@@ -521,5 +525,5 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       if (record.active?.signed === null && !record.active.keyCall) await retireUnsigned(record);
     }
   }
-  return Object.freeze({ reserve, markKeyCallLocked, resolveKeyCall, bindApprovalIntent, bindApproval, bindSigned, renewApproval, noteReferenceBlock, closeSigned, recordClosingBlock, recordRetiredClosingBlock, retireUnsigned, retireNeverExecuted, consume, recover, current: readRecord });
+  return Object.freeze({ reserve, markKeyCallLocked, resolveKeyCall, bindApprovalIntent, bindApproval, bindSigned, renewApproval, noteReferenceBlock, noteReferenceBlockLocked, closeSigned, recordClosingBlock, recordRetiredClosingBlock, retireUnsigned, retireNeverExecuted, consume, recover, current: readRecord });
 }

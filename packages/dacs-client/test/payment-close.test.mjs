@@ -1246,3 +1246,16 @@ test('the decision and the source\'s entry hold under an own network\'s profile,
   await assert.rejects(source.cancelNativeTransfer({ ...input, operationId: 'TEST-later', unissued: async () => true }));
   assert.equal(writes.length, 1);
 });
+
+test('cancellation guidance distinguishes a closed payment from a handoff cancelled under older rules', async t => {
+  for (const older of [false, true]) {
+    const { w, p } = await begun(t);
+    if (older) {
+      w.ops.transition(p.operationId, 'payment_handoff', 'cancelled', { data: { reason: 'cancelled by account owner', nonceFence: 1 } });
+    } else assert.equal((await cancel(w, p)).cancelled, true);
+    const { next } = w.service.status(w.accountId, p.operationId, p.token);
+    if (older) assert.match(next, /A late payment can still settle it/);
+    else assert.equal(next, 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.');
+    assert.doesNotMatch(next, /nonce|account number|slot/i);
+  }
+});

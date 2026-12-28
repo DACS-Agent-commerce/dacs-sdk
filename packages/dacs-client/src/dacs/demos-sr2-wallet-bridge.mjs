@@ -47,8 +47,9 @@ const settlementRail = 'demos-native:DEM';
 const settlementPhaseIndex = 2;
 const exactKeys = (value, keys) => object(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 
+const missingDomain = 'The saved wallet record has no signature domain. The existing handoff remains held.';
 function keptSignatureDomain(record) {
-  if (!object(record) || !Object.hasOwn(record, 'signatureDomain')) return BARE_HASH_DOMAIN;
+  if (!object(record) || !Object.hasOwn(record, 'signatureDomain')) fail('authorization-required', missingDomain);
   const kept = record.signatureDomain;
   if (!exactKeys(kept, ['activated', 'chainId']) || typeof kept.activated !== 'boolean') {
     fail('authorization-required', 'the kept wallet signature domain is malformed');
@@ -601,6 +602,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   function observationError(error, plan) {
     const status = isDemosSr2Contradiction(error) || ['wrong-writer', 'conflict', 'authorization-required'].includes(error?.code) ? 'rejected' : 'indeterminate';
     const cause = status === 'indeterminate' ? demosSr2LookupCause(error) ?? (error instanceof DemosSr2BridgeError ? error.cause : undefined) : undefined;
+    if (error instanceof DemosSr2BridgeError && error.message === missingDomain)
+      return result(status, { code: error.code, reason: missingDomain, plan, projectionAttribution: 'retained-wallet-plan' });
     return result(status, { code: error?.code ?? 'observation-error', ...(plan ? { plan, projectionAttribution: 'retained-wallet-plan' } : {}), ...(cause === undefined ? {} : { cause }) });
   }
 

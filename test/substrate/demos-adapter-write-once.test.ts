@@ -88,6 +88,18 @@ async function startNode(
         res.end(JSON.stringify({ result: 400, response: { message: "not taken" }, require_reply: false, extra: null }));
         return;
       }
+      // The proof reader checks the build before the height. The head is still at the signed block.
+      if (key === "nodeCall:getNetworkInfo" || key === "nodeCall:getLastBlockNumber") {
+        const response = key === "nodeCall:getNetworkInfo"
+          ? {
+              nodeVersion: { version: "1.0.0-rc.33" },
+              forks: { referenceBlockRoom10: { activated: true } },
+            }
+          : 42;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));
+        return;
+      }
       const reply = key === "execute:confirmTx"
         ? {
             result: 200,
@@ -404,10 +416,12 @@ describe("DemosAdapter broadcasts that never reached the node", () => {
       expect(finalStages(puts)).toEqual(["broadcast-intent"]);
 
       // The next write reads the first one back and waits for its proof before it signs.
+      const buildReads = node.count("nodeCall:getNetworkInfo");
       const proofReads = node.count("nodeCall:getLastBlockNumber");
       expect(await write(adapter, "after-answered-400")).toMatchObject({
         code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: hash },
       });
+      expect(node.count("nodeCall:getNetworkInfo")).toBe(buildReads + 1);
       expect(node.count("nodeCall:getLastBlockNumber")).toBe(proofReads + 1);
       expect(adapter.raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
       expect(node.count("execute:confirmTx")).toBe(1);

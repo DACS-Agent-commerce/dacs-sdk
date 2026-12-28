@@ -2,6 +2,7 @@ import { normalizeDemosAddress } from '../signatures.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { PAYMENT_SIGN_MIN_LEFT_MS, approvalDate, assertNotStoppedNow, assertSigningStatus, paymentSignTooShortMessage } from './approval-hold.mjs';
 import { fail } from './approved-record-pins.mjs';
+import { paymentAgreementRow } from './payment-proof.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 
 function paysAgreement(content, terms) {
@@ -23,7 +24,7 @@ async function plainStop(stopped) {
 export async function paymentAgreement({ journal, pins, requirePass, stopped }, content) {
   const lane = walletLane({ ...pins, address: content.from });
   let record;
-  try { record = await journal.get(walletLaneKey(lane)); } catch (cause) { fail('approval_unreadable', cause); }
+  try { record = await paymentAgreementRow(journal, walletLaneKey(lane)); } catch (cause) { fail('approval_unreadable', cause); }
   if (record == null) return {};
   if (record.stage !== 'broadcast-accepted' || record.lane !== lane || !record.hash || record.signedTransaction?.hash !== record.hash
     || !record.signedTransaction.content?.data?.[1]?.metadata?.artifactKind) fail('approval_unreadable');
@@ -76,5 +77,9 @@ export function checkBuyerSignature({ stopped, purchases, requirePass }, content
   if (time >= Math.min(...session)) fail('session_key_expired');
   if (payment && Math.min(...ends, ...session) - time < PAYMENT_SIGN_MIN_LEFT_MS) {
     throw new OperationError('payment_time_too_short', `${paymentSignTooShortMessage()} In this attempt nothing was signed or sent, and nothing was paid. Only after cancellation confirms that no payment was sent can you prepare a new purchase.`);
+  }
+  if (payment && !observed.paymentKey) {
+    if (!row.id || !observed.checkPayment) fail('approval_unreadable');
+    observed.checkPayment(row);
   }
 }

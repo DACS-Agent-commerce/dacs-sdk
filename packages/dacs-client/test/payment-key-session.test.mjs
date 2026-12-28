@@ -14,7 +14,7 @@ const { bindPaymentProof } = await import('../src/wallet/payment-proof.mjs');
 const { passContext } = await import('../src/wallet/pass-context.mjs');
 const refused = 'payment_refused_before_signature';
 
-async function paymentSession(t) {
+async function paymentSession(t, separate = false) {
   const seed = randomBytes(32);
   t.after(() => seed.fill(0));
   const jobId = '01M5YKPJG0248H248H248H248H', hash = 'a'.repeat(64);
@@ -29,8 +29,9 @@ async function paymentSession(t) {
   const lane = walletLane({ ...pins, address: from }), deadline = T0 + 300_000, expiry = new Date(deadline).toISOString();
   const terms = { deadline, payoutBindings: [{ payeeAddress: to }] };
   const data = ['storageProgram', { metadata: { artifactKind: 'Agreement' }, data: { jobId, terms } }];
-  await w.journal().put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', hash, nonce: 1,
-    signedTransaction: { hash, content: { type: 'storageProgram', from, nonce: 1, data } } });
+  const agreement = { lane, stage: 'broadcast-accepted', hash, nonce: 1,
+    signedTransaction: { hash, content: { type: 'storageProgram', from, nonce: 1, data } } };
+  if (!separate || separate === 'both') await w.journal().put(walletLaneKey(lane), agreement);
   w.node.nonce = 1;
   const protocol = { agreement: { terms, artifact: { terms }, anchorReceipt: { transactionRef: { value: hash } } } };
   purchase = { id: 'purchase', status: 'payment_handoff', expiresAt: expiry,
@@ -38,6 +39,22 @@ async function paymentSession(t) {
   const amountOs = '1000000000';
   const payload = buildNativeTransferPayload({ from, to, amountOs, nonce: 2, timestamp: T0, encoding: 'os-string' });
   const coords = { operationId: purchase.id, payload, payloadHash: payloadHash(payload), from, target: to, amountOs, expectedNonce: 2, nonceFence: 1 };
+  if (separate) {
+    const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+    const store = openDurableWalletJournal({ path: w.path + '.purchase', mode: 'create' });
+    t.after(() => store.close());
+    await store.put(walletLaneKey(lane), agreement);
+    let saved = coords;
+    bindPaymentProof(w.journal(), { history: () => [{ type: 'payment_handoff' }] }, { get: () => {
+      if (saved instanceof Error) throw saved;
+      return saved;
+    } }, store);
+    const guard = await armPayment(w.session.transport, store, purchase, coords);
+    assert.deepEqual(guard, {});
+    protocol.nativePaymentLaneIssued = true;
+    const send = request => w.session.wallet.request({ method: 'sendTransaction', params: [request] });
+    return { w, coords, send, save(value) { saved = value; } };
+  }
   const bind = () => bindPaymentProof(w.journal(), { history: () => [{ type: 'payment_handoff' }] }, { get: () => coords });
   bind();
   Object.assign(protocol, await armPayment(w.session.transport, w.journal(), purchase, coords), { nativePaymentLaneIssued: true });
@@ -141,3 +158,23 @@ test('the signature gate requires the issued request hash at the key', async t =
   assert.equal(w.signsInsideSign, 0);
   assert.equal(w.node.broadcasts.length, 0);
 });
+
+for (const change of ['exact', 'amount', 'number', 'timestamp', 'missing', 'unreadable', 'saved hash', 'saved number']) {
+  test('a purchase with two journals checks its saved request at the key for ' + change, async t => {
+    const { w, coords, send, save } = await paymentSession(t, change === 'amount' ? 'both' : true);
+    const request = structuredClone(coords.payload), { content } = request;
+    if (change === 'amount') content.amount = content.data[1].args[1] = '2000000000';
+    if (change === 'number') { content.nonce++; w.node.nonce++; }
+    if (change === 'timestamp') content.timestamp++;
+    if (change === 'missing') save(null);
+    if (change === 'unreadable') save(new Error('TEST-coordinates-unavailable'));
+    if (change === 'saved hash') save({ ...coords, payloadHash: 'b'.repeat(64) });
+    if (change === 'saved number') save({ ...coords, expectedNonce: 3 });
+    const answer = await send(request);
+    assert.equal(answer.success, change === 'exact', answer.error?.code);
+    if (!['exact', 'unreadable'].includes(change)) assert.equal(answer.error.code, 'paid_approval_used');
+    assert.equal(w.signsInsideSign, change === 'exact' ? 1 : 0);
+    assert.equal(w.node.broadcasts.length, change === 'exact' ? 1 : 0);
+    assert.equal((await w.journal().entries()).some(([key]) => key.startsWith('devnet/payment-key/')), false);
+  });
+}

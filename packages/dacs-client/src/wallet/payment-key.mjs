@@ -157,12 +157,15 @@ function holdError(error) {
 export async function duringPayment(source, purchases, request, send) {
   const payload = request?.params?.[0];
   if (request?.method !== 'sendTransaction' || payload?.content?.type !== 'native') return send();
-  let attempt;
-  try { attempt = await take(source, purchases, payload); } catch (error) {
+  let attempt, requestHash;
+  try {
+    requestHash = requestHashOf(payload);
+    attempt = await take(source, purchases, payload);
+  } catch (error) {
     return { success: false, data: null, error: holdError(error) };
   }
   if (attempt?.replay) return { success: false, data: null, error: attempt.replay };
-  let answer = await active.run(attempt, send);
+  let answer = await active.run({ attempt, payload, requestHash }, send);
   if (answer?.error?.code === REFUSED) return { success: false, data: null, error: { code: 'sdk_error', message: 'Check the original payment.' } };
   if (answer?.success !== false) return answer;
   // Keep the session envelope's identity for its private cause. A frozen provider answer needs a copy.
@@ -184,13 +187,20 @@ export async function duringPayment(source, purchases, request, send) {
 
 // Both direct and scoped wallet calls check the same row. The last synchronous admission still runs at the key.
 export async function paymentKeyCall(source, content, check, start, observed) {
-  const { journal } = source, attempt = active.getStore(), where = paymentLane(source, content);
+  const { journal } = source, { attempt, payload, requestHash } = active.getStore() ?? {}, where = paymentLane(source, content);
   // Changed content has another lane. Its own check names the reason, and the key stays unused either way.
   if (!where || (attempt && attempt.key !== where.key)) { check(); held(); }
   return journal.withWalletLock(where.key, async () => {
     const row = await journal.get(where.key);
     if (!attempt) {
       if (row != null) held();
+      // Without a prepared key row the purchase still owns the exact handoff request.
+      if (observed && payload) observed.checkPayment = operation => {
+        const own = binding(operation, payload);
+        if (own.requestHash !== requestHash || own.nonce !== content.nonce
+          || !same(nativeTransferTerms(payload.content), nativeTransferTerms(content))) held();
+        checkPaymentEvents(journal, own);
+      };
       // A call while the purchase still awaits its guard must remain visible to the guard issuer.
       if (observed?.retained && registeredJournal(journal)) {
         check();

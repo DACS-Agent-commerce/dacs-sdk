@@ -27,7 +27,7 @@ async function issued(t, stage, options = {}, before = async () => {}) {
     return w;
   };
   const p = await w.issue('TEST-reply', { createNonce: 1, deadline: NOW + 1_800_000 });
-  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex });
+  const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   const request = await signPayment(w, p, { change: { reference_block: 100 } });
   const { address, hash } = request;
@@ -588,3 +588,54 @@ test('cancellation reports an unreadable payment history when the observer has n
   assert.equal(w.operation(p).status, 'payment_uncertain');
   assert.equal(w.sends(), 0);
 });
+
+for (const cut of ['mark', 'block', 'failure']) {
+  test(`purchase recheck finishes a retained intent after a stop before the lane save at ${cut}`, async t => {
+    const { w, p, request, chain, rows, intent, cancel } = await issued(t, 'broadcast-answered');
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    assert.equal(w.coordinates.get(p.operationId).reportedTxHash, request.hash);
+    chain.later(11);
+    if (cut === 'failure') {
+      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      chain.later(16);
+    }
+    const { put } = w.native.journal;
+    let stopped = false;
+    w.native.journal.put = async (key, row) => {
+      if (!stopped) await put(key, row);
+      if (key === intent && (cut === 'mark' ? row.closing?.block === null : cut === 'block' ? row.closing?.block?.number === 111 : row.stage === 'failed')) stopped = true;
+      if (stopped) throw new Error('TEST-stop-after-intent');
+    };
+    const interrupted = await w.recheck(p);
+    assert.equal(interrupted.verification.outcome, 'awaiting_inclusion');
+    assert.equal(stopped, true);
+    await w.restart();
+    const [lane, saved] = await rows();
+    assert.notDeepEqual(lane, saved);
+    assert.deepEqual(lane.signedTransaction, saved.signedTransaction);
+    for (const change of [{ nonce: lane.nonce + 1 }, { networkBinding: { ...lane.networkBinding, pinVersion: 'other' } },
+      { signedTransaction: { ...lane.signedTransaction, signature: null } }, { failure: { withheld: true } }]) {
+      const other = { ...lane, ...change };
+      const laneKey = nativeWalletLaneKey(w.native.source.pins, request.address);
+      await w.durable.put(laneKey, other);
+      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      assert.deepEqual(await rows(), [other, saved]);
+      await w.durable.put(laneKey, lane);
+    }
+    if (cut !== 'failure') {
+      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      assert.deepEqual((await rows()).map(row => row.closing?.block?.number), [111, 111]);
+      await assert.rejects(cancel(), { code: 'invalid_state' });
+      chain.later(16);
+    }
+    assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+    const [closed, ended] = await rows();
+    assert.deepEqual(closed, ended);
+    assert.deepEqual([closed.hash, closed.stage, closed.failure.nonceFence], [request.hash, 'failed', 1]);
+    assert.equal((await cancel()).cancelled, true);
+    assert.equal(w.operation(p).status, 'cancelled');
+    const { next } = w.service.status(w.accountId, p.operationId, p.token);
+    assert.equal(next, 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.');
+    assert.equal(w.sends(), 0);
+  });
+}

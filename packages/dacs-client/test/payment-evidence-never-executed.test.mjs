@@ -547,6 +547,25 @@ test('a write executed at reference + 9 or reference + 11 on a room-10 node is a
   }
 });
 
+function evidenceChild(t, { path, kept, wallet, chain }, mode) {
+  const env = { ...process.env }; delete env.NODE_OPTIONS; delete env.NODE_TEST_CONTEXT;
+  const child = fork(new URL('./helpers/closing-mark-child.mjs', import.meta.url), [path, mode, JSON.stringify(kept)], { execArgv: [], env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+  t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
+  const events = [];
+  let waitEvent = null;
+  const targets = { ...wallet.approval, handle: chain.handle };
+  child.on('message', async msg => {
+    if (msg.event) {
+      if (waitEvent) { const r = waitEvent; waitEvent = null; r(msg); } else events.push(msg);
+      return;
+    }
+    try { child.send({ id: msg.id, value: await targets[msg.target](...msg.args) }); }
+    catch (error) { child.send({ id: msg.id, error: { code: error.code, message: error.message } }); }
+  });
+  const nextEvent = () => events.length ? Promise.resolve(events.shift()) : new Promise(resolve => { waitEvent = resolve; });
+  return { child, nextEvent, exit: once(child, 'exit') };
+}
+
 test('after the closing mark, a resend, a second process, a real kill between mark and height, and an in-flight confirmation send zero broadcasts', async (t) => {
   // 1. Real SQLite journal, real second process killed by SIGKILL between mark and height, then second process trying to broadcast.
   const dir = mkdtempSync(join(tmpdir(), 'closing-mark-'));
@@ -559,24 +578,7 @@ test('after the closing mark, a resend, a second process, a real kill between ma
   const kept = await wallet.adapter.signCreate(evidenceOf('a'));
   chain.head = CLOSE_AT;
 
-  const runChild = (mode) => {
-    const env = { ...process.env }; delete env.NODE_OPTIONS; delete env.NODE_TEST_CONTEXT;
-    const child = fork(new URL('./helpers/closing-mark-child.mjs', import.meta.url), [path, mode, JSON.stringify(kept)], { execArgv: [], env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-    t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
-    const events = [];
-    let waitEvent = null;
-    const targets = { ...wallet.approval, handle: chain.handle };
-    child.on('message', async msg => {
-      if (msg.event) {
-        if (waitEvent) { const r = waitEvent; waitEvent = null; r(msg); } else events.push(msg);
-        return;
-      }
-      try { child.send({ id: msg.id, value: await targets[msg.target](...msg.args) }); }
-      catch (error) { child.send({ id: msg.id, error: { code: error.code, message: error.message } }); }
-    });
-    const nextEvent = () => events.length ? Promise.resolve(events.shift()) : new Promise(resolve => { waitEvent = resolve; });
-    return { child, nextEvent, exit: once(child, 'exit') };
-  };
+  const runChild = mode => evidenceChild(t, { path, kept, wallet, chain }, mode);
 
   // Child 1 marks closed and is killed by SIGKILL before saving the height.
   const killed = runChild('kill-after-mark');
@@ -1480,4 +1482,113 @@ test('absence replies without search heights keep a closed evidence write reserv
   assert.deepEqual([settlements(r.wallet, 'released'), r.counts()], [0, { signatures: 1, sends: 1 }]);
   r.chain.notFoundMode = '404';
   assert.deepEqual(await r.state(), NEVER);
+});
+
+test('a refused last resend on 0.9.8 keeps the reference and the next dispatch available', async () => {
+  for (const change of ['advance', 'getNetworkInfo', 'getLastBlockNumber', 'getTransactionStatus', 'getTxByHash', 'getAddressNonce']) {
+    const chain = evidenceChain({ rule: 'old', head: 100 }), wallet = evidenceAdapter({ chain });
+    const kept = await wallet.adapter.signCreate(evidenceOf('a'));
+    dropped(chain);
+    assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
+    const before = await wallet.reservation();
+    assert.equal(before.active.signed.referenceBlock, 100);
+    chain.head = 115;
+    let locked = false, refused = false;
+    chain.reply = message => {
+      if (locked && change === 'advance' && message === 'getLastBlockNumber') {
+        refused = true;
+        chain.head = 116;
+      }
+      if (locked && message === change) {
+        refused = true;
+        return { result: 503 };
+      }
+      if (message === 'getAddressNonce') locked = true;
+    };
+    await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' }, change);
+    assert.equal(refused, true, change);
+    assert.deepEqual(await wallet.reservation(), before, change);
+    assert.equal(chain.broadcasts.length, 1);
+    chain.reply = () => undefined;
+    assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
+    assert.equal((await wallet.reservation()).active.finalDispatch, kept.txHash);
+    await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+    assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction, kept.signedTransaction]);
+    assert.equal(wallet.signatures, 1);
+  }
+});
+
+test('a second holder cannot resend between the first dispatch mark and transport', async () => {
+  const chain = evidenceChain(), first = evidenceAdapter({ chain }), { journal, approval } = first;
+  const kept = await first.adapter.signCreate(evidenceOf('a'));
+  const second = evidenceAdapter({ chain, journal, approval });
+  const { put, withWalletLock } = journal;
+  let competing;
+  journal.put = async (name, row) => {
+    await put(name, row);
+    if (row.active?.signed?.referenceBlock === REFERENCE) competing = outcome(second.adapter.broadcast(kept));
+  };
+  journal.withWalletLock = async (name, work) => {
+    const result = await withWalletLock(name, work);
+    if (competing) assert.equal(chain.broadcasts.length, 1, 'neither send lock was released before transport');
+    return result;
+  };
+  assert.equal(await outcome(first.adapter.broadcast(kept)), 'accepted');
+  assert.equal(await competing, 'retained_transaction_invalid');
+  assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction]);
+  assert.deepEqual([first.signatures, second.signatures], [1, 0]);
+});
+
+test('a bounded resend rechecks the head after the locked lookups', async () => {
+  for (const after of [CLOSE_AT, CLOSE_AT - 2, null, 'unreadable']) {
+    const chain = evidenceChain(), calls = [];
+    const wallet = evidenceAdapter({ chain, fetchImpl: (url, init) => {
+      if (init?.method === 'POST' && JSON.parse(init.body).params[0].extra === 'broadcastTx') calls.push(chain.head);
+      return chain.fetchImpl(url, init);
+    } });
+    const kept = await wallet.adapter.signCreate(evidenceOf('a'));
+    dropped(chain);
+    assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
+    chain.head = CLOSE_AT - 1;
+    let lookups = 0, checked = false;
+    chain.reply = message => {
+      if (message === 'getTxByHash') lookups++;
+      if (lookups === 2 && message === 'getLastBlockNumber') {
+        checked = true;
+        if (after === 'unreadable') return { result: 503 };
+        return { result: 200, response: after, extra: null, require_reply: false };
+      }
+    };
+    await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+    assert.equal(checked, true);
+    assert.deepEqual(calls, [REFERENCE]);
+    assert.equal(wallet.signatures, 1);
+  }
+});
+
+test('two processes resume the same retained evidence with one signature and one send', { timeout: 60_000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'evidence-resume-')), path = join(dir, 'reservations.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const journal = openDurableWalletJournal({ path, mode: 'create' }), chain = evidenceChain();
+  const wallet = evidenceAdapter({ chain, journal });
+  const kept = await wallet.adapter.signCreate(evidenceOf('a')).finally(() => journal.close());
+  const barrier = Promise.withResolvers(), { confirm } = wallet.approval;
+  let ready = 0;
+  const approval = { ...wallet.approval, async confirm(...args) {
+    const result = await confirm(...args);
+    if (++ready === 2) barrier.resolve();
+    await barrier.promise;
+    return result;
+  } };
+  const resume = async () => {
+    const child = evidenceChild(t, { path, kept, wallet: { approval }, chain }, 'resume');
+    const [answer, exit] = await Promise.all([child.nextEvent(), child.exit]);
+    assert.deepEqual(exit, [0, null]);
+    return answer;
+  };
+  const answers = await Promise.all([resume(), resume()]);
+  assert.equal(ready, 2);
+  assert.deepEqual(answers.map(({ outcome }) => outcome.answer?.status ?? outcome.code).sort(), ['accepted', 'retained_transaction_invalid']);
+  assert.deepEqual([wallet.signatures, ...answers.map(answer => answer.signatures)], [1, 0, 0]);
+  assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction]);
 });

@@ -6,7 +6,7 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/de
 import { cancelledPaymentsKey, decodeSignedTransaction, nativeTransferTerms, nativeWalletLaneKey, retainedCancellations } from '../wallet/devnet-native-transport.mjs';
 import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
 import { provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
-import { closedEnd, provenEnd } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, provenEnd, validClosing } from '../wallet/native-dispatch-history.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
 import { paymentKeyState, paymentLane } from '../wallet/payment-key-end.mjs';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
@@ -137,15 +137,38 @@ export async function noPaymentCopy(sourceCapability, coordinates) {
     && !signed.some(({ transaction }) => uncertain(transaction) || paysHandoff(transaction.content, coordinates));
 }
 
+// closeUnrun writes the intent first. Only the next write of that same close may finish the lane.
+function interruptedClose(lane, intent, pins, nonce) {
+  const { stage, networkBinding: older } = lane, { closing, networkBinding: current } = intent;
+  if (!['broadcast-started', 'broadcast-answered', 'broadcast-accepted'].includes(stage) || lane.failure !== undefined
+    || !closing || closing.stage !== stage || !validClosing(closing) || intent.nonce !== nonce
+    || JSON.stringify(lane.signedTransaction) !== JSON.stringify(intent.signedTransaction)) return false;
+  const failed = intent.stage === 'failed';
+  if (failed) {
+    if (!provenEnd(intent, lane.signedTransaction, pins, nonce) || !isDeepStrictEqual(lane.closing, closing)
+      || !isDeepStrictEqual(intent.failure, { blockNumber: closing.block.number, nonceFence: nonce - 1 })) return false;
+  } else if (closing.block === null ? lane.closing !== undefined : !isDeepStrictEqual(lane.closing, { block: null, stage })) return false;
+  // The mark and final save refresh the same binding on the current connection.
+  if (failed || closing.block === null) {
+    const { connectionId, observedAt, expiresAt } = current;
+    if (typeof older?.connectionId !== 'string' || !older.connectionId || !connectionId
+      || !Number.isSafeInteger(older.observedAt) || !Number.isSafeInteger(older.expiresAt) || older.observedAt > observedAt
+      || older.expiresAt - older.observedAt !== expiresAt - observedAt
+      || !isDeepStrictEqual({ ...older, connectionId, observedAt, expiresAt }, current)) return false;
+  } else if (!isDeepStrictEqual(older, current)) return false;
+  return isDeepStrictEqual({ ...lane, networkBinding: current, closing, ...(failed ? { stage: 'failed', failure: intent.failure } : {}) }, intent);
+}
+
 /**
- * findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events }) reads, writing nothing, whether the
+ * findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events }) reads whether the
  * wallet issued the transfer a payment handoff saved. Resolves `{ status: 'issued', hash, signedTransaction, journalStage }` with
  * the stored intent row's own bytes, also for a send that was withheld at its last check, or `{ status: 'none' }` when no row
  * names that transfer and `decideWalletRelease` proves that its signed bytes never left. Rejects
  * OperationError(payment_recovery_uncertain), with the real cause, for an unreadable journal, no unique match among issued hashes, a
  * malformed or other-pin row, a lane row with no intent row or that disagrees with it, and every doubt of that decision.
  */
-export async function findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events }) {
+// Only the reported payment's end reader can request one source readback before the strict comparison.
+export async function findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events, resumeClosing }) {
   const fail = uncertainty(operation), { pins } = sourceCapability;
   // A read of an already reported hash for its end cannot select a payment for settlement.
   const { laneRow, intents, laneMatches, match } = coordinates.reportedTxHash && events === undefined
@@ -170,7 +193,12 @@ export async function findIssuedNativeTransfer({ sourceCapability, signedLane, o
   const agrees = row => ['nonce', 'networkBinding', 'closing', 'failure'].every(key => isDeepStrictEqual(laneRow[key], row[key]))
     && JSON.stringify(laneRow.signedTransaction) === JSON.stringify(row.signedTransaction);
   if (laneRow?.hash === hash) {
-    if (!agrees(intent)) throw fail('the lane and intent rows of this transfer differ');
+    if (!agrees(intent)) {
+      if (!resumeClosing || hash !== coordinates.reportedTxHash || !interruptedClose(laneRow, intent, pins, coordinates.expectedNonce))
+        throw fail('the lane and intent rows of this transfer differ');
+      await resumeClosing({ laneRow, intent });
+      return findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events });
+    }
   } else if (laneRow && !(laneRow.nonce > coordinates.expectedNonce)) {
     const laneEnded = intents.some((entry) => isProvenCopy(entry) && entry[1].hash === laneRow.hash
       && provenEnd(laneRow, laneRow.signedTransaction, pins, coordinates.expectedNonce)

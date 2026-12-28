@@ -5,7 +5,8 @@ import { OWNER_AUTHORITY, OWNER_ENDPOINT } from './helpers/queued-owner.mjs';
 import { causeChain, spiedWorld } from './helpers/node-wallet-signing-spy.mjs';
 import { finalizedWorld } from './helpers/finalized-node-world.mjs';
 import { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
-import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
+import { bindPaymentProof } from '../src/wallet/payment-proof.mjs';
+import { buildNativeTransferPayload, payloadHash } from '../src/dacs/wallet-transactions.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { walletLane, walletLaneKey } from '../src/wallet/wallet-lane.mjs';
 import { PURCHASE_STATUS_HELP } from '../src/purchases.mjs';
@@ -14,7 +15,14 @@ const feeCeilingOs = '50000000000';
 const later = T0 + 180000;
 const iso = ms => new Date(ms).toISOString();
 
-async function setup(t, create = false) {
+function saveHandoff(journal, purchase, request) {
+  const payload = structuredClone(request.params[0]), { nonce } = payload.content;
+  purchase.id = 'TEST-payment';
+  const coords = { operationId: purchase.id, expectedNonce: nonce, nonceFence: nonce - 1, payload, payloadHash: payloadHash(payload) };
+  bindPaymentProof(journal, { history: () => [{ type: 'payment_handoff' }] }, { get: id => id === purchase.id ? coords : null });
+}
+
+async function setup(t, create = false, saved = true) {
   let stopped = false, purchase, read = () => null;
   const purchases = { findByJobId: id => read(id) };
   const w = await keystoreWorld(t, keystoreDir(t).file(), { purchases, stopped: () => stopped });
@@ -44,6 +52,7 @@ async function setup(t, create = false) {
     terms: { buyer: { wallet: address }, approvalExpiresAt: iso(later), protocol: { jobId, sellerTransport: { delegation: true } } }, state: { protocol } };
   read = id => id === jobId ? purchase : null;
   const request = create ? agreement : transfer(payee);
+  if (!create && saved) saveHandoff(w.journal, purchase, request);
   return { w, counts, wallet, request, purchase, protocol, transfer, payee, laneKey,
     answerWith: row => { purchase = row; }, forget: () => { purchase = null; }, stop: () => { stopped = true; } };
 }
@@ -108,6 +117,15 @@ for (const create of [false, true]) {
 
 test('the Agreement needs an active seller command key at signing', t =>
   exercise(t, true, ({ protocol }) => { protocol.sessionCommandCapability.expiresAt = T0; }, 'session_key_expired'));
+
+test('a purchase missing its saved handoff holds the payment at the key', async t => {
+  const { w, counts, wallet, request } = await setup(t, false, false);
+  const paidApproval = await authorize(wallet, request), before = counts.inSign;
+  const answer = await inPlainPass(w, () => wallet.request(request, { paidApproval }));
+  assert.equal(answer.error?.code, 'approval_unreadable');
+  assert.equal(counts.inSign, before);
+  assert.equal(w.node.broadcasts.length, 0);
+});
 
 test('payment needs a readable approval time at signing', t =>
   exercise(t, false, ({ purchase }) => { purchase.expiresAt = 'invalid'; }, 'approval_unreadable'));
@@ -334,9 +352,11 @@ for (const [label, delay, expected, withPass, stop] of [
     };
     const w = await finalizedWorld(t, { input, node: initial.node, path: initial.path, ...(stop && { state, journalWrap }) });
     const counts = await buildCountingSigns(t, w);
-    const send = () => w.send({ method: 'sendTransaction', params: [buildNativeTransferPayload({
+    const request = { method: 'sendTransaction', params: [buildNativeTransferPayload({
       from: address, to, amountOs: '1000000000', nonce: 2, timestamp: T0, encoding: 'os-string',
-    })] });
+    })] };
+    saveHandoff(w.journal, purchase, request);
+    const send = () => w.send(request);
     const answer = withPass ? await inPlainPass({ ...w, passOwner: owner }, send) : await send();
     assert.equal(prompts, 1);
     assert.equal(answer.error?.code ?? null, expected);
@@ -368,9 +388,11 @@ for (const reader of [false, true]) {
     purchase = { status: 'payment_handoff', expiresAt: iso(deadline),
       terms: { buyer: { wallet: from }, approvalExpiresAt: iso(deadline), protocol: { jobId } },
       state: { protocol: { nativePaymentLaneIssued: true, agreement: { terms, artifact: { terms }, anchorReceipt: { transactionRef: { value: hash } } } } } };
-    const answer = await w.session.wallet.request({ method: 'sendTransaction', params: [buildNativeTransferPayload({
+    const request = { method: 'sendTransaction', params: [buildNativeTransferPayload({
       from, to, amountOs: '1000000000', nonce: 2, timestamp: T0, encoding: 'os-string',
-    })] });
+    })] };
+    if (reader) saveHandoff(w.journal(), purchase, request);
+    const answer = await w.session.wallet.request(request);
     if (reader) assert.equal(answer.success, true);
     else {
       assert.equal(answer.error?.code, 'approval_unreadable');
