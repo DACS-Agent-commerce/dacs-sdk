@@ -12,7 +12,7 @@ export { networkIdentityLabel } from './purchases.mjs';
 export { isPurchaseInProgress } from './purchases.mjs';
 /** usesAgreementContext/usesNativeDemDelivery(operation) return booleans from the operation's retained protocol terms; they do not write. */
 export { usesAgreementContext, usesNativeDemDelivery } from './dacs/protocol-purchases.mjs';
-/** createDeliveryDeadlineWatch({db,ops,coordinates,store,enabled=false,now}) returns observe/sweep/start/stop/setDeliveryCheck methods. When enabled, observe may call ops.transition and persist overdue/delivery events despite purchase actions being held; invalid/async stores throw NotWiredError. */
+/** createDeliveryDeadlineWatch({db,ops,coordinates,store,enabled=false,now}) returns observe/sweep/start/stop/setDeliveryCheck methods. When enabled, observe may call ops.transition and persist one protocol_delivery_deadline_overdue event per purchase despite purchase actions being held; invalid/async stores throw NotWiredError. */
 export { createDeliveryDeadlineWatch } from './dacs/delivery-deadline-watch.mjs';
 /** createCoordinateStore({db,now}) returns save/get/reportHash/recordObservation and nonce lookup methods over PURCHASE_STATE_SCHEMA. Mutators write SQLite coordinates; invalid state and uniqueness failures throw SQLite errors. The purchase hold does not disable this host utility. */
 export { createCoordinateStore } from './dacs/wallet-transactions.mjs';

@@ -417,7 +417,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const approvalQueueKey=`demo/approval/${exactHash([network,sourceCapability.pins.chainIdentity,owner])}`;
   // authorize (optional): the caller's own check, called under this address's
   // lock and awaited immediately before storing the intent. Anything but true refuses:
-  // no intent is stored and nothing is sent. Without it, publish is unchanged.
+  // no intent is stored and nothing is sent. Without it, a retained
+  // CREATE is only read back, never sent again.
   // It is asked again after the approval, as the last await before the pass.
   // authorizeSigning (optional): the caller's check that the wallet runs after
   // its approval answer, right before it signs. It needs a wallet that says it

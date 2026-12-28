@@ -111,6 +111,14 @@ test('a createIdempotent inside a transaction that rolls back leaves no operatio
   assert.deepEqual([count(db, 'operations'), count(db, 'operation_events')], [1, 1]);
 });
 
+test('transition merges the given state by top-level field: a given field replaces the saved one whole and every other field stays', (t) => {
+  const { ops } = adapter(t);
+  const { operation } = ops.createIdempotent(purchase({ state: { preparedVerification: { note: 'TEST-kept' }, protocol: { stage: 'TEST-old', revision: 1 } } }));
+  const moved = ops.transition(operation.id, 'awaiting_approval', 'awaiting_approval', { state: { protocol: { stage: 'TEST-new' } } });
+  assert.deepEqual(moved.state, { ...operation.state, protocol: { stage: 'TEST-new' } });
+  assert.deepEqual(moved.state.preparedVerification, { note: 'TEST-kept' });
+});
+
 test('a transition inside a transaction that rolls back leaves the saved status and the event log unchanged', (t) => {
   const { db, store, ops } = adapter(t);
   const { operation } = ops.createIdempotent(purchase());

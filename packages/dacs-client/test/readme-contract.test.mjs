@@ -590,7 +590,7 @@ probe('README approval channel: one child at a time, only the answer true approv
 test('README public contract has no private or coverage claims and closes every inline identifier', () => {
   // The word, not a method name that contains it (readRetainedNativePaymentLane).
   assert.doesNotMatch(contract, /\bretained\b|SIGKILL|\bCI\b|test.coverage|tests cover|tests also|fixture records/i);
-  assert.equal(section('Validation').trim(), 'Run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK.');
+  assert.equal(section('Validation').trim(), 'In a checkout of the SDK repository, run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK. The published package contains no tests.');
   for (const [, id] of contract.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
     assert.ok(Object.hasOwn(client, id) || covered.has(id) || id === 'npm test --workspace @kynesyslabs/dacs-client', id);
   }

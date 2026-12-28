@@ -124,6 +124,11 @@ let statementGuardReady = false;
 /** Create the synchronous SQLite transaction and unique-error adapter.
  * Returns a frozen `{ transaction, isUniqueViolation }`. `transaction(db, fn)`
  * returns fn's value after COMMIT, or joins an enclosing call as a savepoint.
+ * Nest only through `transaction`: inside fn, a SAVEPOINT of its own fails with
+ * SQLite's "SQL statements in progress" error and ATTACH with a TypeError.
+ * The store closes `db` when fn returns a promise or thenable, when SQLite ends
+ * the whole transaction inside a nested call, and when a rollback fails. Later
+ * calls refuse `purchase_store_retired_handle`; the host opens a new connection.
  * @throws {OperationError} for an unsupported handle, callback, schema, journal
  * or synchronous setting before fn runs, and for a deferred result or an ended
  * transaction; SQLite and callback errors pass through after rollback.
