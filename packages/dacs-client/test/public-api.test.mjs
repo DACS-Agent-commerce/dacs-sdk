@@ -156,6 +156,14 @@ test('the root exports the testnet fee ceiling as the positive decimal OS amount
   assert.match(PAID_WRITE_FEE_CEILING_OS, /^[1-9][0-9]*$/);
 });
 
+test('deriveStorageAddress gives one address for every casing of the owner and refuses an owner that is not text', async () => {
+  const { deriveStorageAddress } = await import('../src/index.mjs');
+  for (const owner of ['0xabcdef', '0xABCDEF', '0xAbCdEf']) {
+    assert.equal(deriveStorageAddress(owner, 'probe', 1), 'stor-b52de5b1050c95ef271b53a0d40b5be43717d48c', owner);
+  }
+  for (const owner of [undefined, null, 7]) assert.throws(() => deriveStorageAddress(owner, 'probe', 1), TypeError);
+});
+
 test('the root exports the purchase create checkpoints as one deeply frozen two-stage literal', async () => {
   const { PURCHASE_CREATE_CHECKPOINTS: checkpoints } = await import('@kynesyslabs/dacs-client');
   const verification = [{ role: 'buyer-verification', artifactKind: 'CompositeVerificationRecord' }, { role: 'seller-verification', artifactKind: 'CompositeVerificationRecord' },

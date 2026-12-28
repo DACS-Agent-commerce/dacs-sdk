@@ -5,6 +5,14 @@
 // operations.withdrawn_at is NULL while the buyer's approval of the purchase stands;
 // the approval reader answers approval_withdrawn for any other value. A table
 // created without the column does not gain it here, and the buyer factories refuse it.
+// A write_coordinates row is saved before the transaction payload is handed to a wallet: the
+// wallet signs and broadcasts, so the hash is not known yet. expected_nonce is part of that row
+// because only one transaction can ever consume it for from_address.
+// write_coordinates_verified_tx makes only a verified reported_tx_hash unique: anyone can report
+// a hash, so an unverified claim must not block another account, while one chain transaction
+// settles at most one operation.
+// wallet_nonce_consumptions is insert-only: each row records that a confirmed transaction the
+// wallet itself signed used its nonce, so no later read or change of the reported hash removes it.
 export const PURCHASE_STATE_SCHEMA = `CREATE TABLE IF NOT EXISTS accounts (
      id TEXT PRIMARY KEY,
      auth_issuer TEXT NOT NULL,

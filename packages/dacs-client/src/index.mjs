@@ -62,7 +62,7 @@ export { CREATE_STORAGE_RESERVE_OS } from './public-admission.mjs';
  * a host can read it before it opens the wallet session. It reads only the operation it is given. Throws OperationError(write-fee-cap) for a malformed ceiling or too little left for gas.
  * A non-purchase or unreadable CREATE throws the same error with reason agreement_fee_unreadable. */
 export { paymentFeeCeilingOs } from './public-admission.mjs';
-/** deriveStorageAddress(owner,programName,nonce,salt='') returns the deterministic stor- storage address text for that tuple. It throws TypeError when owner is not text; it performs no reads or writes. */
+/** deriveStorageAddress(owner,programName,nonce,salt='') returns the deterministic stor- storage address text for that tuple. It lower-cases owner before hashing, so differently cased owners give the same address. It throws TypeError when owner is not text and checks no other argument: a missing nonce is hashed as the text undefined, and a colon inside programName or salt can make two tuples share an address. It performs no reads or writes. */
 export { deriveStorageAddress } from './dacs/wallet-transactions.mjs';
 /** SR2_WALLET_KIND is the wallet Agreement request-kind constant; reading it has no side effects. */
 export { SR2_WALLET_KIND } from './dacs/demos-sr2-wallet-bridge.mjs';
