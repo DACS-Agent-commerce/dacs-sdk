@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { purchaseNext } from '../src/purchases.mjs';
 import { protocolStageHelp, protocolView, STAGE_HELP } from '../src/dacs/protocol-purchases.mjs';
 import { NATIVE_AGREEMENT_PAYMENT } from '../src/dacs/native-agreement-payment-consumer.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
@@ -20,6 +21,70 @@ for (const sourceBound of [true,false]) test(`a claimed Agreement CREATE is desc
   assert.notEqual(helpFor({walletAnchorClaimed:true,stage:'agreement-anchored'}),claimed);
 });
 
+test('Agreement CREATE guidance distinguishes readback, retirement and a recorded unsent request', () => {
+  const operation = (status, changes = {}) => ({ status, terms: { protocol: {} },
+    state: { protocol: { stage: 'agreement-signing', walletAnchorClaimed: true, walletAnchor: {}, ...changes } } });
+  for (const help of [protocolStageHelp, purchaseNext]) {
+    assert.match(help(operation('agreement_pending')), /never signed.*retireUnsentAgreementPlan/);
+    for (const status of ['cancelled', 'expired', 'agreement_rejected']) {
+      const ended = help(operation(status));
+      assert.match(ended, /ended.*re-check.*never signed.*retireUnsentAgreementPlan/);
+      assert.doesNotMatch(ended, /cancel this purchase|^Sign /i);
+      const unsent = help(operation(status, { walletAnchor: null }));
+      assert.match(unsent, /CREATE request is closed.*retireUnsentAgreementPlan/);
+      assert.doesNotMatch(unsent, /not signed|never signed/);
+      assert.doesNotMatch(unsent, /cancel this purchase|found on the chain|^Sign /i);
+      assert.match(help(operation(status, { walletAnchorReceipt: {} })), /was read back/);
+    }
+    assert.doesNotMatch(help(operation('expired', { walletAnchorClaimed: false })), /^Sign /);
+  }
+});
+
+test('an ended purchase with a CREATE claim gives conditional wallet release advice', () => {
+  for (const [status, stage] of [['cancelled', 'agreement-signing'], ['agreement_rejected', 'agreement-rejected']]) {
+    const operation = { status, terms: { protocol: {} }, state: { protocol: { stage, walletAnchorClaimed: true, walletAnchor: {} } } };
+    for (const help of [protocolStageHelp, purchaseNext]) {
+      assert.match(help(operation), /If the wallet is still held, it is freed only when those checks succeed\.$/);
+    }
+  }
+});
+
+test('a purchase ended before CREATE intent points to a new purchase', () => {
+  for (const status of ['cancelled', 'expired']) {
+    const protocol = { stage: 'agreement-signing' };
+    const operation = { status, terms: { protocol: {} }, state: { protocol } };
+    for (const help of [protocolStageHelp, purchaseNext]) {
+      assert.equal(help(operation), 'This purchase has ended. Nothing was paid. Prepare a new purchase if you still want it.');
+    }
+    protocol.walletAnchor = {};
+    assert.match(purchaseNext(operation), /retireUnsentAgreementPlan/);
+  }
+});
+
+test('read-back CREATE guidance distinguishes the seller payment from wallet charges', () => {
+  for (const saved of [{ walletAnchorReceipt: {} }, { agreement: {} }]) {
+    const operation = { status: 'agreement_rejected', terms: { protocol: {} },
+      state: { protocol: { stage: 'agreement-rejected', walletAnchorClaimed: true, ...saved } } };
+    for (const help of [protocolStageHelp, purchaseNext]) {
+      assert.match(help(operation), /Nothing was paid to the seller\. The Agreement CREATE was read back\./);
+    }
+  }
+});
+
+test('an ended Agreement shows its saved failure or payment handoff before retirement advice', () => {
+  const operation = { status: 'expired', terms: { protocol: {} }, state: { protocol: {
+    stage: 'agreement-signing', sessionBegin: { scope: {} }, walletAnchorClaimed: true, walletAnchorFailure: { blockNumber: 7 },
+  } } };
+  for (const help of [protocolStageHelp, purchaseNext]) {
+    const protocol = operation.state.protocol;
+    assert.match(help(operation), /CREATE failed in block 7/);
+    protocol.nativePaymentLaneIssued = true;
+    assert.match(help(operation), /may have been sent.*do not pay again/);
+    assert.doesNotMatch(help(operation), /nothing was paid|never signed|not signed/i);
+    delete protocol.nativePaymentLaneIssued;
+  }
+});
+
 test('completed stage help describes source observations',()=>{
  assert.doesNotMatch(STAGE_HELP.completed,/fixture|simulated/i);assert.match(STAGE_HELP.completed,/source-pinned/);
 });
@@ -29,4 +94,17 @@ for(const sourceBound of [false,true])test(`native result limits describe source
  assert.doesNotMatch(view.limits.payment,/fixture|simulated/i);if(!sourceBound)assert.match(view.limits.payment,/source/);
  assert.doesNotMatch(view.limits.substrate,/fixture|simulated/i);
  assert.doesNotMatch(view.limits.wallet,/fixture|simulated/i);
+});
+
+test('ended purchases use the saved Agreement outcome and payment handoff in both views', () => {
+  for (const [status, stage] of [['terms_changed', 'agreement-signing'], ['cancelled', 'agreement-rejected'], ['expired', 'agreement-rejected']]) {
+    const protocol = { stage, walletAnchorClaimed: true, walletAnchor: null };
+    const operation = { status, terms: { protocol: {} }, state: { protocol } };
+    for (const [saved, text] of [[{}, /CREATE request is closed/], [{ walletAnchorReceipt: {} }, /was read back/],
+      [{ nativePaymentLaneIssued: true }, /may have been sent.*do not pay again/]]) {
+      Object.assign(protocol, saved);
+      assert.match(purchaseNext(operation), text);
+      assert.equal(purchaseNext(operation), protocolStageHelp(operation));
+    }
+  }
 });

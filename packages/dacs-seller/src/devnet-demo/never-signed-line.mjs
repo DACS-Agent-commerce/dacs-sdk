@@ -19,7 +19,7 @@
 // A clock, a restart, a missing row and a failed read prove nothing: the line stays open.
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
-import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, includedInBlock, knownNode,
+import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, includedInBlock, knownNode, onStorageWriteChain,
   proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
@@ -96,13 +96,22 @@ const onlyConfirmed = (records, { request: { content }, referenceBlock }, rows) 
 
 // The bounded reads of one proof over the session's own connection, without its fence or its journal lock: an approval can be asked
 // inside a pass that holds them. `call` answers the node's reply as it is, `node` the response of a successful one.
-function chainReads({ source, readQualifiedBuild }, { pins, address, signal }) {
+function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unpaid }) {
   const { origin } = new URL(pins.endpoint);
   const fetchImpl = (url, options) => source.fetchImpl(url, { ...options, signal: AbortSignal.any([signal, ...(options?.signal ? [options.signal] : [])]) });
   const call = (message, data) => fetchBoundedJson(`${origin}/`, { ...READ_LIMITS, method: 'POST', body: { method: 'nodeCall', params: [{ message, data }] }, expectedOrigin: origin, fetchImpl });
   const node = async (message, data) => {
     const reply = await call(message, data);
     if (!rpcEnvelope(reply, 200, (extra) => extra === null || extra === '')) throw unproven(`the node did not answer ${message}`);
+    if (unpaid && message === 'getBlockByNumber') {
+      const block = reply.response, hashes = block?.content?.ordered_transactions;
+      const isHash = value => typeof value === 'string' && BLOCK_HASH.test(value);
+      if (block?.number !== data.blockNumber || block.status !== 'confirmed' || !isHash(block.hash)
+        || !Array.isArray(hashes) || !hashes.every(isHash) || new Set(hashes).size !== hashes.length
+        || !Number.isSafeInteger(blockTime(block))
+        || (block.content.previousHash != null && !isHash(block.content.previousHash))) throw unproven('incomplete order block');
+      if (!onStorageWriteChain(block, pins) || !onStorageWriteChain(block.content, pins)) throw unproven('unexpected order chain');
+    }
     return reply.response;
   };
   const accountNumber = async () => {
@@ -283,7 +292,7 @@ async function askedLineEnd({ line, signed, signedBlocks, beside, chain, pins, a
   const signal = AbortSignal.timeout(PROOF_DEADLINE_MS);
   let used = false;
   try {
-    const reads = chainReads(chain, { pins, address, signal }), connection = await reads.connection();
+    const reads = chainReads(chain, { pins, address, signal, unpaid: false }), connection = await reads.connection();
     await reads.onBoundChain();
     // A signed commitment uses the same hash and block window as the commitment sweep.
     const commitment = signed && line.request.content.artifactKind === 'FinalityCommitmentRecord';
@@ -391,7 +400,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
   const timeout = AbortSignal.timeout(PROOF_DEADLINE_MS);
   const signal = stop ? AbortSignal.any([timeout, stop]) : timeout;
   signal.throwIfAborted();
-  const reads = chainReads(chain, { pins, address, signal });
+  const reads = chainReads(chain, { pins, address, signal, unpaid: Boolean(unpaid) });
   const { hash, content } = tx, { nonce, reference_block: reference } = content;
   const create = content.data[1];
   let head;

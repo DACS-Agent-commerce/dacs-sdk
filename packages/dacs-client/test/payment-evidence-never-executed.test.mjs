@@ -1117,6 +1117,8 @@ for (const { title, before, code } of [
         const { active } = await wallet.reservation();
         assert.deepEqual([active.signed.txHash, active.signed.closed], [kept.txHash, { block: null }], 'the closing mark stays without a block');
         assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'retained_transaction_invalid');
+        assert.equal(chain.broadcasts.length, 1);
+        assert.equal(JSON.stringify(chain.broadcasts.at(-1)), kept.signedTransaction);
         assert.equal(await outcome(wallet.adapter.signCreate(evidenceOf('b'))), 'signer_lane_busy');
       }
     }

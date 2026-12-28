@@ -168,7 +168,7 @@ for(const advanceMs of CLOCK_ADVANCES_MS)for(const restarts of [1,2])test(`a ref
  assert.equal([...publisher.journal.rows.values()].find(row=>row.input?.artifactKind==='FinalityCommitmentRecord').supersedes.hash,refused());
 });
 // A replacement keeps the record it saved: the request after a stop sends that one and names it, and the next request reads it back.
-test('a replacement stopped before its signature is sent with its saved time, and the request after that commits',async t=>{
+test('a replacement stopped before its signature commits with its saved time and replays without another signature',async t=>{
  const {publisher,use,over,f,accept,refused}=await refusedCommitment(t),{approval}=publisher.controls,saved=()=>[...publisher.journal.rows.values()].find(row=>row.input?.artifactKind==='FinalityCommitmentRecord');
  use(1);accept();
  const held=await f.open();await assert.rejects(held.commit({jobId:JOB}),{code:'commitment_failed'});held.close();

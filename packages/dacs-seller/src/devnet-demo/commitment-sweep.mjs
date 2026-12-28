@@ -114,6 +114,10 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         ended.set(jobId, hash);
       }
       let orders = 0;
+      // A returned order may still need local filing. Give open orders the first
+      // use of the deadline and the entire read allowance.
+      const filings = [];
+      let filing = false;
       const start = Math.max(0, pending.findIndex(item => item.position >= next));
       for (let i = 0; i < pending.length && orders < ORDERS; i++) {
         check();
@@ -128,7 +132,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         const read = async (work, onTimeout) => {
           check();
           asked = true;
-          orders++;
+          if (!filing) orders++;
           // A reader may ignore cancellation. Late callbacks still have to
           // pass check() under their save lock before changing any state.
           let abort;
@@ -142,10 +146,16 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
           finally { signal.removeEventListener('abort', abort); }
         };
         try {
-          await look(key, row, { read: waiting ? undefined : read, progress() { progressed = true; } });
+          await look(key, row, { read: waiting ? undefined : read, progress() { progressed = true; },
+            afterOrders(work) { filings.push(work); } });
         } catch { failed = !signal.aborted; /* A busy lock or incomplete proof leaves this order held. */ }
         if (progressed) retries.delete(key);
         else if (!waiting && (asked || failed)) delayed(key, retry);
+      }
+      filing = true;
+      for (const file of filings) {
+        check();
+        try { await file(); } catch { /* Leave the full history in place. */ }
       }
     } catch (error) {
       if (!signal.aborted) throw error;

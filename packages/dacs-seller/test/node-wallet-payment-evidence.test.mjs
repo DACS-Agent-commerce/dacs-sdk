@@ -154,6 +154,7 @@ test('a process killed at any point of an evidence write leaves at most one sign
     if (signedAt) await keyCallWindow(world, signedAt, signatures);
     else world.node.head = 2;
     const height = world.node.head;
+    assert.equal(height, signedAt ? 29 : 2, mode);
     const answer = await (['anchor:kept', 'qualify:3'].includes(mode) ? anchorAfterInterval(world, mode, signatures) : anchor(world)), sent = world.node.broadcasts[0];
     if (signedAt) assert.deepEqual([...world.approval.settled.values()], ['released'], 'the earlier approval ends after its own window');
     assert.ok(['submitted', 'rebroadcast', 'applied'].includes(answer.status), `${mode}: ${JSON.stringify(answer)}`);
@@ -370,7 +371,9 @@ test('withdraw evidence authorization during nonce read and pre-broadcast microt
   assert.deepEqual(unhandled, [], 'both refusals were handled: the process survives');
 });
 
-test('a sent record on e6af8f4 names the build and hash on readback and cannot be sent on approval alone, also after a restart', async t => {
+for (const failed of [false, true]) test(failed
+  ? 'a sent record confirmed failed in block 101 on e6af8f4 stays held across restart'
+  : 'a sent record on e6af8f4 names the build and hash on readback and cannot be sent on approval alone, also after a restart', async t => {
   const { createHash } = await import('node:crypto');
   const { shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
   const { ENDPOINT } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -384,11 +387,16 @@ test('a sent record on e6af8f4 names the build and hash on readback and cannot b
   const drop = world.node.reply;
   world.node.reply = row => {
     const { message, data } = row.body?.params?.[0] ?? {};
+    const tx = failed && world.node.broadcasts[0];
+    if (tx && data?.hash === tx.hash) {
+      if (message === 'getTransactionStatus') return jsonResponse(ok({ state: 'failed', blockNumber: 101 }));
+      if (message === 'getTxByHash') return jsonResponse(ok({ ...tx, status: 'failed', blockNumber: 101 }));
+    }
     if (message === 'getNetworkInfo') return jsonResponse(ok(recordedNetworkInfo()));
     if (message === 'getLastBlockNumber') return jsonResponse(ok(head));
     if (message === 'getBlockByNumber' && data?.blockNumber >= 100) {
       return jsonResponse(ok(data.blockNumber > head ? null : { number: data.blockNumber, status: 'confirmed', hash: blockHash(data.blockNumber),
-        content: { timestamp: Math.floor(T0 / 1000) + data.blockNumber, previousHash: blockHash(data.blockNumber - 1), ordered_transactions: [] } }));
+        content: { timestamp: Math.floor(T0 / 1000) + data.blockNumber, previousHash: blockHash(data.blockNumber - 1), ordered_transactions: tx && data.blockNumber === 101 ? [tx.hash] : [] } }));
     }
     return drop(row);
   };
@@ -418,6 +426,7 @@ test('a sent record on e6af8f4 names the build and hash on readback and cannot b
     assert.equal(world.node.broadcasts.length, 1);
     await world.restart();
   }
+  if (failed) return;
   // The same write can still execute. Read its block and program after restart.
   const [tx] = world.node.broadcasts;
   world.node.head = 128;
