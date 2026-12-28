@@ -1,0 +1,40 @@
+{
+  "operation": {
+    "id": "1002", "accountId": "2002", "kind": "purchase", "requestHash": "7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572", "status": "awaiting_approval", "jobId": "3002", "termsHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "events": [{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"}],
+    "state": {}
+  },
+  "pointer": {"reportedTxHash":null,"verifiedAt":null},
+  "sourceEvent": null,
+  "journal": {"entries":[],"journalId":"02020202020202020202020202020202","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+  "retained": null,
+  "witness": {
+    "approval": "bad_signature", "coordinates": null, "pins": {"chainIdentity":"cc","network":"devnet","pinVersion":1},
+    "intents": [],
+    "lane": null, "claim": "unread", "dispatch": "unread"
+  },
+  "before": {
+    "format": "dacs-recovery", "version": 1, "revision": 1, "operationId": "1002",
+    "subject": {"accountId":"2002","jobId":"3002","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572", "journalId": "02020202020202020202020202020202",
+    "plan": {"exact":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"02020202020202020202020202020202","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+    "operation": {"accountId":"2002","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"}],"id":"1002","jobId":"3002","kind":"purchase","requestHash":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","state":{},"status":"awaiting_approval","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "pointer": {"reportedTxHash":null,"verifiedAt":null}, "sourceEvent": null, "approval": "bad_signature", "coordinates": null, "rejectedHashes": [],
+    "prior": null, "readback": null
+  },
+  "after": {
+    "format": "dacs-recovery", "version": 1, "revision": 2, "operationId": "1002",
+    "subject": {"accountId":"2002","jobId":"3002","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572", "journalId": "02020202020202020202020202020202",
+    "plan": {"exact":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"02020202020202020202020202020202","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+    "operation": {"accountId":"2002","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"}],"id":"1002","jobId":"3002","kind":"purchase","requestHash":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","state":{},"status":"awaiting_approval","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "pointer": {"reportedTxHash":null,"verifiedAt":null}, "sourceEvent": null, "approval": "bad_signature", "coordinates": null, "rejectedHashes": [],
+    "prior": {
+      "format": "dacs-recovery", "version": 1, "revision": 1, "operationId": "1002", "subject": {"accountId":"2002","jobId":"3002","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572", "journalId": "02020202020202020202020202020202", "plan": {"exact":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"02020202020202020202020202020202","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+      "operation": {"accountId":"2002","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"}],"id":"1002","jobId":"3002","kind":"purchase","requestHash":"7d63c5dc00fc1775707c7f37f558c97f183a5d363f179db9ff7d39c6a2a72572","state":{},"status":"awaiting_approval","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+      "pointer": {"reportedTxHash":null,"verifiedAt":null}, "sourceEvent": null, "approval": "bad_signature", "coordinates": null, "rejectedHashes": [], "prior": null, "readback": null
+    },
+    "readback": {
+      "journal": {"entries":[],"journalId":"02020202020202020202020202020202","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"}, "retained": null,
+      "witness": {"approval":"bad_signature","claim":"unread","coordinates":null,"dispatch":"unread","intents":[],"lane":null,"pins":{"chainIdentity":"cc","network":"devnet","pinVersion":1}}
+    }
+  }
+}

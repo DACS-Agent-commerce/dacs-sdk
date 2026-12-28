@@ -86,8 +86,15 @@ async function startNode(failures: Record<string, number>, recordsTransfers = fa
       }
       const replies: Record<string, () => unknown> = {
         "execute:confirmTx": () => confirmation(content.data),
-        "nodeCall:getNetworkInfo": () => ({ forks: { osDenomination: { activated: true } } }),
+        "nodeCall:getNetworkInfo": () => ({
+          forks: {
+            osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+            signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+          },
+          chainId: 1,
+        }),
         "nodeCall:getAddressNonce": () => 0,
+        "nodeCall:getLastBlockNumber": () => 6,
         "nodeCall:getTransactionStatus": () => ({ state: "pending" }),
         "nodeCall:broadcastNativeTransaction": () => ({ success: true, blockNumber: 7 }),
         "nodeCall:getTxByHash": () =>
@@ -174,6 +181,7 @@ describe("Demos payment rails send a transfer once", () => {
     const rail = await createPayDemRail({
       rpc: node.url,
       secret: SECRET,
+      journalPreparedTransfer: async () => undefined,
       inclusionTimeoutMs: 1_000,
       inclusionPollIntervalMs: 20,
       statusRequestTimeoutMs: 200,

@@ -12,12 +12,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, finalityCommitmentAddress, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
-import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, ENDPOINT, T0, fixtureClaim, jsonResponse, ok, replayNode, sellerPublications, setPurchaseAdmission } from './seller-node-wallet-world.mjs';
 import { buyer } from './protocol-fixture.mjs';
+import { causeOf } from './refusal-body.mjs';
 import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { DACS_SELLER_HTTP_PATHS: PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireRequestHash } = await import('@kynesyslabs/dacs/wire');
 const { createSellerSessionHostWorld, paidState } = await import('./seller-session-host-world.mjs');
+const { withOwnKeyObject } = await import('./agent-signing.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../../src/dacs/native-payment-evidence-consumer.mjs');
 const { railSteward } = await import('./rail-authority-fixture.mjs');
 const { APPROVAL_LEDGER, manualApprovalFor, approvalLedgerLines } = await import('./seller-wallet-session-world.mjs');
@@ -59,7 +61,8 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * The resume world. `approval` is 'manual' (the kit's manual approval over the real ledger in the data directory, every ask
  * answered by `operator`, yes by default),'policy' (the kit's policy approval over the real ledger there, policyApprovalOver), or a function
  * `(dataDirectory) => ({ approve, approvalMode })`. `files` (`{ dataDirectory, vetDirectory }`) and
- * `stateFile` (the scripted node's state) open a world over what another process left, `prePaymentOpen` (true, or null as the shipped
+ * `stateFile` (the scripted node's state) open a world over what another process left, `manualAuthorize` (policy mode: the answer to each hold the
+ * policy refers to the operator, `(record) => Promise<boolean>`; yes by default), `prePaymentOpen` (true, or null as the shipped
  * purchase source records it) is the policy's view of the buyer's cancellation, and `kept` (an earlier world's
  * `snapshot()`) gives it that world's clock, driven jobs, anchored Agreements and paid transfers; the host then starts over the
  * existing files.
@@ -90,9 +93,13 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  *   names the CREATE whose scope a proof signs, and `withholding(jobId, work, address)` the CREATE it withholds;
  * - `ledgerHas(key)`, `ledgerFiles()`, `effects()` (confirmTx and broadcastTx counts), `approvals()` (the manual ledger's lines).
  * `vetResume: true` composes the host's context capability with the provider's Vet resume members, and a function
- * `(provider) => resumeWithheldVet` composes its resume member as that function returns it.
+ * `(provider) => resumeWithheldVet` composes its resume member as that function returns it. `afterFinalize(input, members)`, when
+ * given, is the host world's own hook (seller-session-host-world.mjs): it sees the finalized session in `input` and returns `members`.
+ * `contextSessionState` and `newOrdersUntil`, when given, are the host's own options; `producedText()` gives the report text at each call.
+ * `keyed`, when given, is the host world's own option.
  */
-export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true } = {}) {
+export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
+  deadlineSecAfterCommit, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -106,7 +113,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   const chosen = approval === 'manual'
     ? (dataDirectory) => ({ approve: manualApprovalFor({ t, directory: dataDirectory, operator, now: clock.now }).approve, approvalMode: 'manual' })
     : approval === 'policy' ? (dataDirectory) => {
-      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen) });
+      const composed = policyApprovalOver({ t, dataDirectory, claim: sellerClaim, now: clock.now, purchaseOf: (jobId, sourceBinding) => purchaseOf(world?.driver.state(jobId)?.agreement ? world.driver.state(jobId) : jobs.get(jobId), jobId, sellerClaim, sourceBinding, prePaymentOpen), manualAuthorize });
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
@@ -114,7 +121,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.
@@ -256,7 +263,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
 // wallet address, the session's source binding (taken from the first request the approval is asked about, the host's Listing), the
 // kit's demo publication authority and each job's purchase as `purchaseOf(jobId, sourceBinding)` answers it. The manual operator
 // answers yes to each hold the policy refers to it (the Vet record before an Agreement exists).
-function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
+function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf, manualAuthorize }) {
   const sourceBinding = {};
   let listingPin = null;
   const decider = createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: join(dataDirectory, APPROVAL_LEDGER), now, sellerApproval: { mode: 'policy' },
@@ -268,7 +275,10 @@ function policyApprovalOver({ t, dataDirectory, claim, now, purchaseOf }) {
         return purchase;
       } } });
   t.after(() => decider.stop());
-  const composed = composeSellerApproval({ mode: 'policy', policy: decider, manual: async () => true });
+  // With `manualAuthorize`, the manual approval is the kit's, over the same ledger, and asks it; else it answers yes.
+  const manual = manualAuthorize ? createExactOperatorApproval({ maxTotalOs: POLICY_MAX_TOTAL_OS, evidencePath: join(dataDirectory, APPROVAL_LEDGER), now, sellerApproval: { mode: 'manual' }, authorize: manualAuthorize }) : async () => true;
+  if (manualAuthorize) t.after(() => manual.stop());
+  const composed = composeSellerApproval({ mode: 'policy', policy: decider, manual });
   const approve = Object.assign(async (request) => {
     if (Object.keys(sourceBinding).length === 0) Object.assign(sourceBinding, request.content.networkBinding);
     return composed(request);
@@ -287,10 +297,15 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, prePaymentOpen) {
     amountOs: state.amountOs, paymentObserved: false, paymentTxRef: null, prePaymentOpen };
 }
 
-// The answer as the rows assert it, with the shipped buyer's class of it.
+// Project the verified commitment notice as the buyer reads it, checking its signed cause against the refusal format.
 function answerOf({ status, body, signed }, path) {
-  return { status, body, signed, buyerClass: classifySellerAnswer({ signed, status, body }, { dispatched: true, path }).answerClass };
+  const { answerClass, cause } = classifySellerAnswer({ signed, status, body }, { dispatched: true, path });
+  if (cause !== undefined) assert.equal(causeOf(body), cause);
+  return { status, body: cause === undefined ? body : { ...body, cause }, signed, buyerClass: answerClass };
 }
+
+/** The world of a seller that brings a key object of its own, which also signs the undecided answer of a withheld CREATE. */
+export const ownKeyWorld = (t, options) => resumeHostWorld(t, { ...options, keyed: withOwnKeyObject });
 
 /** Asserts a withheld starting state: the withheld answer, which the shipped buyer classes suspended, nothing of the CREATE at
  * `address` (the job's commitment by default) broadcast, and an acknowledged confirmation of it in a history the client classifies
@@ -333,6 +348,9 @@ export async function forkResumeChild(t, mode, { files, stateFile, reportFile },
   const [code, signal] = await once(child, 'exit');
   return { code, signal, stderr, report: existsSync(reportFile) ? JSON.parse(readFileSync(reportFile, 'utf8')) : null };
 }
+
+/** Answers the host of `r` started last with `chain.head` as the node's last block. */
+export const answerLastBlock = (r, chain) => r.world.addReply((row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : undefined));
 
 /** A canonical job id ending in the six-digit `suffix`. */
 export const resumeJob = (suffix) => `${JOB_STEM}${String(suffix).padStart(6, '0')}`;

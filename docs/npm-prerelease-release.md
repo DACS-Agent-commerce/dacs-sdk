@@ -18,12 +18,15 @@ credentials to the gated workflow" are done, the old ungated path stays open.
 
 Before approving the workflow:
 
-1. require reviewed, green heads for the complete dependency stack;
-2. merge through the documented parent-first order;
-3. verify that the manifests of all five packages (core, host, client, kit and
+1. if a new public network exists, first add its genesis hash and signature chain
+   id to the lists in `src/wire/rig-deny.ts`, so that no private network profile
+   can name it;
+2. require reviewed, green heads for the complete dependency stack;
+3. merge through the documented parent-first order;
+4. verify that the manifests of all five packages (core, host, client, kit and
    generator) carry one exact version and the publish policy;
-4. create the matching tag on that exact `main` commit; and
-5. enter the exact version, the reviewed qualification manifest and its SHA-256
+5. create the matching tag on that exact `main` commit; and
+6. enter the exact version, the reviewed qualification manifest and its SHA-256
    in the workflow dispatch form (see "Admitting the qualified release").
 
 The `publish-environment` job checks the dispatch first, before the `verify`
@@ -53,7 +56,9 @@ requires a clean build tree and builds again. It creates the release set once
 with `--strict`, which refuses unless all five packages are releasable at the
 planned version and each package's internal dependencies come earlier in the
 order below. The strict run packs each package twice and compares the bytes; a
-package that does not pack to the same bytes both times fails the run. Before
+package that does not pack to the same bytes both times fails the run. It also
+refuses an archive that lacks a file the release policy requires, holds one
+whose bytes differ from the source, or holds a path the policy forbids. Before
 its publish step it uploads, as an artifact named for the commit and the run
 attempt (so a re-run of the job does not reuse a name), the
 five exact tarballs, SHA-256 receipts, combined source provenance (recording
@@ -147,6 +152,27 @@ source, never dispatch inputs. Each refusal prints `qualification refused:
 A rerun runs the whole admission again, with a new node read and a new strict
 consume, and never reuses an earlier result.
 
+## Auditing the qualified dependency graphs
+
+The step after admission, `Audit the qualified dependency graphs`, runs
+`npm audit --package-lock-only` on seven graphs: each package's SBOM consumer
+and both strict-consume installs. The audit reads the same manifest inputs as
+admission. Each graph's retained `package.json` and `package-lock.json` must
+match the manifest's graph identity, the release set's archives, SBOMs and
+provenance, and, for the consume graphs, their receipts. Each pair is copied
+into a new directory and audited there against the public registry, and the
+lock must be unchanged afterwards.
+
+Every affected combination (advisory, graph, released package, lock location and
+version) needs a record in `scripts/release-advisory-assessments.json`. Each
+record names a `##` section of `docs/release-advisory-assessments.md`. The
+records and the combinations must match exactly, and a high or critical
+advisory on a direct dependency of a released package refuses even when it is
+assessed. Until those two files exist the step refuses, so publication stays
+closed. A refusal prints `dependency audit refused: <code>: <reason>` and stops
+the job before the upload and the publish. Pull-request CI runs the same audit
+in preparation mode on the SBOM consumers and reports findings as warnings.
+
 ## Rerunning an interrupted or timed-out publication
 
 Rerun the same workflow for the same tag. Every error below is raised by the
@@ -170,9 +196,11 @@ serving node once more, right before its first `npm publish`, and nothing else
 is read in between. Once publication has started the run completes the set. After
 the last readback it installs the five versions from the registry once, without
 credentials and into an empty directory and cache. The whole graph of that
-install's lock must equal the manifest's `consume:without-native` graph. That is
-the graph of strict consume's first install, which has the same composition:
-the five packages and their peers, with optional dependencies left out. A run that
+install's lock must equal the manifest's `consume:with-native` graph. That is
+the graph of strict consume's five-package install, which has the same
+composition: the five packages and their peers, with optional dependencies left
+out. The seller's required native driver is in both. Strict consume's first
+install holds only core, dacs-node and the client. A run that
 finds every version already published skips the node read but still repeats the
 install and the comparison. The success line is printed only after both pass.
 Errors:

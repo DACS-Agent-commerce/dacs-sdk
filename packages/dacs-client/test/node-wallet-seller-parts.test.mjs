@@ -4,13 +4,15 @@ import { readFileSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { api, agreementRequest, finalization, mnemonicBytes, setPurchaseAdmission, world } from './helpers/tp1-node-fixture.mjs';
-import { inPass, sellerPublications as publications } from './helpers/effect-gate-world.mjs';
-import { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { createWorld } from './helpers/native-create-world.mjs';
-import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
-import { installNoEgress } from './helpers/no-egress.mjs';
-import { writingBoundary } from './helpers/transport-boundary.mjs';
-import * as nativeTransport from '../src/wallet/devnet-native-transport.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { inPass, sellerPublications: publications } = await import('./helpers/effect-gate-world.mjs');
+const { confirmThroughFacade, listingCreate, retainAcceptedCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { createWorld } = await import('./helpers/native-create-world.mjs');
+const { recordingApproval } = await import('./helpers/payment-evidence-approval-double.mjs');
+const { installNoEgress } = await import('./helpers/no-egress.mjs');
+const { writingBoundary } = await import('./helpers/transport-boundary.mjs');
+const nativeTransport = await import('../src/wallet/devnet-native-transport.mjs');
 
 const trap = installNoEgress();
 test.after(() => trap.restore());
@@ -100,7 +102,7 @@ test('the node-wallet entry and every composition it returns expose no raw trans
   assert.deepEqual(Object.keys(buyer.session).sort(), ['close', 'effectBoundary', 'effectPass', 'internalCauseOf', 'runInEffectPass', 'transport', 'wallet', 'walletFactory', 'withheldReopen']);
   for (const composition of [w.session, buyer.session]) {
     for (const wallet of [composition.wallet, composition.walletFactory({ anchorJournal: w.journal() })]) {
-      assert.deepEqual(Object.keys(wallet).sort(), ['actionsAdmitted', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
+      assert.deepEqual(Object.keys(wallet).sort(), ['actionsAdmitted', 'enforcesFeeCeiling', 'getPublicAccount', 'getWriteProfile', 'isLocked', 'lock', 'request']);
       await assert.rejects(wallet.request(w.request), refused);
     }
   }
@@ -352,6 +354,26 @@ const observations = new URL('../../../conformance/', import.meta.url);
 const NODE2_BLOCKS = new Map([[0, 'tp1-node-observations/block0-2026-10-20.json'], ['0', 'tp1-node-observations/genesis-string-zero-2026-10-20.json'],
   [1, 'tp1-node-observations/block1-2026-10-20.json'], [2, 'tp1-node-observations-2026-11-08/block2-2026-11-08.json']]
   .map(([height, file]) => [height, JSON.parse(readFileSync(new URL(file, observations), 'utf8')).body]));
+
+test('the seller session\'s observer reads the approved chain from the recorded Node2 answers and refuses a genesis of another chain', async t => {
+  const answers = new Map(NODE2_BLOCKS), heights = [];
+  const observe = async () => {
+    const w = await seller(t, { held: true });
+    w.node.intercept = row => {
+      const call = row.body?.params[0];
+      if (call?.message !== 'getBlockByNumber') return undefined;
+      heights.push(call.data.blockNumber);
+      return new Response(answers.get(call.data.blockNumber), { headers: { 'content-type': 'application/json' } });
+    };
+    return w.session.observer.observe();
+  };
+  assert.equal((await observe()).chainIdentity, TP1_APPROVED_IDENTITY_RECORD.chainIdentity);
+  assert.deepEqual(heights, [0, '0', 1, 2]);
+  const other = JSON.parse(answers.get('0'));
+  other.response.hash = 'd'.repeat(64);
+  answers.set('0', JSON.stringify(other));
+  await assert.rejects(observe(), error => typeof error?.code === 'string');
+});
 
 test('the delivery source refuses an omitted or changed Node2 option', async t => {
   const { TP1_DELIVERY_SOURCE_OPTIONS: reviewed, createDevnetDeliveryTransport } = await import('@kynesyslabs/dacs-client/wallet/devnet-delivery-transport');

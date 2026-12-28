@@ -3,6 +3,8 @@
 // and whether its state directory is still there.
 import test, { after } from 'node:test';
 import { existsSync, writeFileSync } from 'node:fs';
+import { proxyListener } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
+import { holdPorts } from '../helpers/held-ports.mjs';
 import { composedKitHost } from './kit-host.mjs';
 
 const FETCH_DEADLINE_MS = 2000;
@@ -14,7 +16,9 @@ after(async () => {
 });
 
 test('teardown probe: a failing test with the kit host open', async (t) => {
-  const { host, dataDirectory } = await composedKitHost(t);
+  // On a held port, so only this host can answer there after its teardown.
+  const { reserved } = await holdPorts();
+  const { host, dataDirectory } = await composedKitHost(t, { listener: proxyListener({ port: reserved }) });
   opened = { url: host.url, dataDirectory };
   throw new Error('TEST deliberate failure with the host open');
 });

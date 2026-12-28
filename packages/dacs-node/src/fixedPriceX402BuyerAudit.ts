@@ -1102,7 +1102,8 @@ export function createDacsFixedPriceBuyerAuditV1(
       pipeline: copy(application.listing.pipeline),
       phaseResults,
       startedAt: agreement.generatedAt,
-      lastUpdatedAt: deliveryEvidence.observedAt,
+      // The delivery's block can be stamped before `generatedAt`, the buyer's own clock. The session never goes back.
+      lastUpdatedAt: Math.max(...phaseResults.map(({ invokedAt }) => invokedAt)),
       recipeRegistryVersion: options.recipeRegistryVersion,
       railRegistryVersion: provenance.registryVersion,
     };

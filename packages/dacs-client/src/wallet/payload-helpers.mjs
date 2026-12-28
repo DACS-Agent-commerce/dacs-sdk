@@ -48,10 +48,51 @@ export async function nativePayloadDigest(content) {
 
 export const hasKeys = (value, keys) => isPlainObject(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 
-export function storageConfirmationShapeMatches(data) {
-  return hasKeys(data?.transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
+export const OS_STRING = /^(0|[1-9][0-9]*)$/;
+
+export const isCanonicalOsText = (value) => typeof value === 'string' && OS_STRING.test(value);
+
+export function osOf(value) {
+  return isCanonicalOsText(value) ? BigInt(value) : null;
+}
+
+const MAX_CONFIRMATION_ATTRS_BYTES = 256;
+
+const MAX_CONFIRMATION_ATTRS_FEE_DIGITS = 64;
+
+export function confirmationTransaction(data, rig = false) {
+  const tx = data?.transaction;
+  if (!rig) return tx;
+  if (!isPlainObject(tx)) return null;
+  const reference = tx.content?.reference_block;
+  if (!Number.isSafeInteger(reference) || reference < 0 || Object.is(reference, -0)
+    || !Object.is(data.reference_block, reference)) return null;
+  if (!Object.hasOwn(tx, 'attrs')) return tx;
+  const { attrs, ...signed } = tx;
+  if (!hasKeys(attrs, ['reference_block', 'total_fee']) || !Object.is(attrs.reference_block, reference)
+    || typeof attrs.total_fee !== 'string' || attrs.total_fee.length > MAX_CONFIRMATION_ATTRS_FEE_DIGITS
+    || !OS_STRING.test(attrs.total_fee) || JSON.stringify(attrs).length > MAX_CONFIRMATION_ATTRS_BYTES) return null;
+  const fees = tx.content.transaction_fee;
+  const approved = ['network_fee', 'rpc_fee', 'additional_fee'].map((key) => osOf(fees?.[key]));
+  if (approved.includes(null) || BigInt(attrs.total_fee) > approved.reduce((a, b) => a + b)) return null;
+  return signed;
+}
+
+export function storageConfirmationShapeMatches(data, transaction = data?.transaction) {
+  return hasKeys(transaction, ['content', 'signature', 'hash', 'status', 'blockNumber'])
     && Object.keys(data).every((k) => ['valid', 'reference_block', 'message', 'gas_operation', 'transaction', 'custom_charges'].includes(k))
     && data.custom_charges == null
     && (data.gas_operation == null || (hasKeys(data.gas_operation, ['fees'])
       && hasKeys(data.gas_operation.fees, ['network_fee', 'rpc_fee', 'additional_fee'])));
+}
+
+const reportsFailure = (part) => isPlainObject(part) && (Object.hasOwn(part, 'error') || part.success === false);
+
+export function broadcastTaken(answer, hash) {
+  if (!isPlainObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (!isPlainObject(extra) || typeof hash !== 'string' || extra.hash !== hash || extra.disposition !== 'mempool') return false;
+  const others = [response?.hash, response?.txHash, extra.txHash].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }

@@ -6874,9 +6874,23 @@ function configureAdmissionConnection(
   database.pragma("temp_store = MEMORY");
 }
 
+export function hasListingSetupEffect(databasePath: string, plan: { sellerAuthority: string; effectId: string; planHash: string }) {
+  const options = validateOptions({ databasePath, mode: "live-demos", profile: DACS_NODE_LIVE_PROFILE,
+    role: "seller", authority: plan.sellerAuthority });
+  const location = inspectDacsNodeSqliteLocation(databasePath);
+  if (location.status !== "supported") return false;
+  let matches = false;
+  validateExistingReadOnly(location.databasePath, options, db => {
+    const row = new DacsNodeSqliteDatabaseImpl(db, options, location).loadEffect("setup-write", plan.effectId);
+    matches = row?.bindingHash === plan.planHash && row.inputHash === sha256Hex(canonicalize(plan));
+  });
+  return matches;
+}
+
 function validateExistingReadOnly(
   databasePath: string,
   options: ReturnType<typeof validateOptions>,
+  inspect?: (database: BetterSqlite3.Database) => void,
 ): 0 | DacsNodeSqliteSchemaVersion {
   let database: BetterSqlite3.Database | undefined;
   try {
@@ -6888,6 +6902,7 @@ function validateExistingReadOnly(
     configureAdmissionConnection(database, options);
     const version = readDatabaseVersion(database);
     if (version !== 0) verifyVersionedDatabase(database, options, version);
+    if (version !== 0) inspect?.(database);
     return version;
   } catch (error) {
     if (error instanceof DacsNodeSqliteError) throw error;

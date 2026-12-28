@@ -38,7 +38,11 @@ export async function accountingFixture(t, options = {}) {
   const now = () => time;
   // The store reads the wire's own record of an operation, as the host does with its journal.
   // No seller agent runs here, so unless a test says otherwise no ended attempt leaves work behind.
-  const readers = { wireOperationView: target => inspectWireOperation(journal, target), retainsUnfinishedWork: () => false };
+  // What it would say of an order's records: they are complete, and since only a committed order takes a payment request, an order with
+  // one has commitment work. Such an order gives up its place only when its payment is answered.
+  const paymentAsked = jobId => inspectWireOperation(journal, { seller: SELLER.claim, jobId, path: PAYMENTS }).state !== 'none';
+  const readers = { wireOperationView: target => inspectWireOperation(journal, target), retainsUnfinishedWork: () => false,
+    retainsCommitmentWork: paymentAsked, holdsPayment: () => false, retainsOrder: () => true };
   let store = createSellerTransportStore({ path, now, ...readers, ...options });
   const db = new DatabaseSync(path);
   const journal = openWireRequestJournal(journalDir, { clock: now, leaseMs: 300000 });
@@ -80,9 +84,8 @@ export async function accountingFixture(t, options = {}) {
   const rows = () => db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all();
   const files = () => readdirSync(journalDir).sort();
   const nonces = () => files().filter(name => name.startsWith('k-'));
-  // Each payment passes the real continuation gate with a signed Agreement, Listing and commitment.
-  const payment = async (jobId = JOB, change = {}, tx = sha256Hex('payment of ' + jobId)) => {
-    const rawBody = Buffer.from(JSON.stringify({ payerPayingKey: BUYER.claim, txHash: tx }));
+  // The host keeps the same Agreement, Listing and commitment for all continuations of a purchase.
+  const continuation = async (jobId) => {
     const listing = fixtureListing(SELLER, { now: T0 });
     const draft = deriveFixedPriceAgreement(agreementInput({ jobId, listing, buyerBundle: fixtureIdentityBundle(BUYER, T0 - 1000), generatedAt: T0 - 1000 }));
     const plan = createFixedPriceAgreementSigningPlan(draft);
@@ -100,15 +103,23 @@ export async function accountingFixture(t, options = {}) {
         contentHash: contentHash(record), transactionRef: { kind: 'demos', value: 'TEST commitment write' }, writer: SELLER.claim, nonce: '1',
         state: 'finalized', observationDisposition: 'established', observedAt: T0,
         blockRef: { id: 'TEST-block', height: '1', timestamp: T0 }, evidence: { kind: 'TEST-finality', value: 'TEST-proof' } } };
-    const input = await admit(payload({ path: PAYMENTS, jobId, agreementHash, listingPin: pin, bodyHash: sha256Hex(rawBody) }), {
-      rawBody, commitment: Buffer.from(JSON.stringify(commitment)), agreement: Buffer.from(JSON.stringify(agreement)), signedListing: Buffer.from(JSON.stringify(listing)),
+    const evidence = {
+      commitment: Buffer.from(JSON.stringify(commitment)), agreement: Buffer.from(JSON.stringify(agreement)), signedListing: Buffer.from(JSON.stringify(listing)),
       retained: { buyer: BUYER.claim, seller: SELLER.claim, jobId, agreementHash },
       readCommitmentReceipt: Object.assign(async () => 'valid', { chainIdentity: FIXTURE_PROFILE.chainIdentity }),
-      ...change,
+    };
+    return { agreementHash, listingPin: pin, evidence };
+  };
+  // Each payment passes the real continuation gate with a signed Agreement, Listing and commitment.
+  const payment = async (jobId = JOB, change = {}, tx = sha256Hex('payment of ' + jobId)) => {
+    const rawBody = Buffer.from(JSON.stringify({ payerPayingKey: BUYER.claim, txHash: tx }));
+    const { agreementHash, listingPin, evidence } = await continuation(jobId);
+    const input = await admit(payload({ path: PAYMENTS, jobId, agreementHash, listingPin, bodyHash: sha256Hex(rawBody) }), {
+      rawBody, ...evidence, ...change,
     });
     return { ...input, paymentTx: tx };
   };
-  return { dir, path, db, journal, journalDir, payload, admit, admitContext, payment, args, reserve, rows, files, nonces, now,
+  return { dir, path, db, journal, journalDir, payload, admit, admitContext, continuation, payment, args, reserve, rows, files, nonces, now,
     store: () => store, setTime: value => { time = value; },
     reopen: () => { store.close(); store = createSellerTransportStore({ path, now, ...readers, ...options }); },
     tuples: () => db.prepare('SELECT COUNT(*) AS n FROM kit_purchase_profiles').get().n,

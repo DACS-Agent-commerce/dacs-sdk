@@ -11,8 +11,12 @@ import {
   type DemosWriteJournal,
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const BROADCAST = "execute:broadcastTx";
 const ACCEPTED = { completion: "accepted", timeoutMs: 1_500, pollMs: 5 } as const;
 const WRITE_ONCE = { timeoutMs: 500, pollMs: 5 } as const;
@@ -83,7 +87,9 @@ async function startNode(
               data: { valid: true, transaction: { hash: content.data.hash } },
             },
           }
-        : key === "nodeCall:getTransactionStatus"
+        : key === "execute:broadcastTx"
+          ? nodeBroadcastAnswer(content.data.response.data.transaction.hash)
+          : key === "nodeCall:getTransactionStatus"
           ? { result: 200, response: { state: "included", blockNumber: 42 } }
           : key === "nodeCall:getChainIdentity"
             ? {
@@ -155,8 +161,8 @@ async function makeAdapter(rpc: string) {
     chainIdentity: "test-chain",
     writeJournal,
   });
-  const raw = adapter.raw as any;
   await adapter.connect();
+  const raw = adapter.raw as any;
   raw.crypto = {
     ed25519KeyPair: { publicKey: new Uint8Array(32) },
     sign: vi.fn(async () => ({ signature: new Uint8Array(64) })),
@@ -176,10 +182,12 @@ async function makeAdapter(rpc: string) {
         nonce: options?.nonce,
         data: ["storageProgram", payload],
       },
+      signature: SIGNER.signHash("tx-write-once"),
     }),
   );
   raw.nodeCall = vi.fn(async () => ({ state: "pending" }));
   raw.getTxByHash = vi.fn(async () => null);
+  fundDemosWallet(raw);
   return { adapter, puts };
 }
 
@@ -260,11 +268,10 @@ describe("DemosAdapter transaction posts", () => {
       expect(node.count("execute:broadcastTx")).toBe(0);
       expect(error).toMatchObject({
         code: "prepare-failed",
-        receipt: { state: "not-broadcast" },
+        receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
       });
-      expect(puts.map((record) => record.stage)).not.toContain(
-        "broadcast-intent",
-      );
+      // The node was given the signed write, so its entry holds the wallet.
+      expect(puts.map((record) => record.stage)).toEqual(["signed"]);
     },
   );
 

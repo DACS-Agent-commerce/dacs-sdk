@@ -7,6 +7,7 @@ import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import * as core from '@kynesyslabs/dacs';
 import { api, nodeConnection, sellerPublications, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const { allZero, walletSessionWorld } = await import('./helpers/seller-wallet-session-world.mjs');
 const { anchorFixture, signSdkCreate } = await import('./helpers/anchor-isolated-fixture.mjs');
@@ -105,8 +106,7 @@ test('guard off, each of the three token-bearing constructors throws kit_operati
     for (const [name, build] of Object.entries(builds)) { try { refused[name] = build() ? 'built' : 'none'; } catch (error) { refused[name] = { name: error.name, code: error.code, entry: error.entry }; } }
     await connection.owner.close();
     console.log(JSON.stringify({ refused }));`;
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option && !option.includes('kit-guard-fixture.mjs')).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: nodeOptions } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions() } });
   assert.equal(child.status, 0, child.stderr);
   const { refused } = JSON.parse(child.stdout.trim().split('\n').at(-1));
   for (const entry of Object.keys(CONSTRUCTORS)) assert.deepEqual(refused[entry], { name: 'KitOperationGuardError', code: 'kit_operation_guard_off', entry }, entry);

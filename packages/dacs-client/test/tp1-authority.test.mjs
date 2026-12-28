@@ -53,7 +53,7 @@ function admitPurchases(t, state = 'testnet-tp1') {
 /** The four token-taking capability constructors, each built from an authority and an explicit binding. */
 const CONSTRUCTORS = [
   { name: 'source demo seller transport', fixture: 'TEST-fixture-seller',
-    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionSignerFor: noop, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
+    build: (authority, binding) => createSourceDemoSellerTransport({ authority, binding, sessionPolicyFor: noop, endpointProofFor: noop, effectBoundary: readOnlyBoundary }),
     declared: capability => capability.declaration.authority, configured: sourceDemoSellerTransportConfig },
   { name: 'DEM delivery context', fixture: 'TEST-fixture-context',
     build: (authority, binding) => createDemDeliveryContext({ authority, binding, resolveBuyer: noop, resolveSeller: noop }),
@@ -62,8 +62,7 @@ const CONSTRUCTORS = [
     build: (authority, binding) => createNativeDemDeliveryCapability({ authority, binding, submit: noop, reconcile: noop, read: noop, verifyReceipt: noop }),
     declared: capability => capability.authority, configured: nativeDemDeliveryConfig },
   { name: 'native commitment', fixture: 'TEST-RUN-fixture-0001',
-    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding,
-      anchor: { authority: api.isTp1AuthorityToken(authority) ? api.authorityLabelOf(authority) : authority, readRetained: noop, verifyReceipt: noop } }),
+    build: (authority, binding) => createDevnetNativeCommitmentCapability({ authority, binding }),
     declared: capability => capability.authority, configured: devnetNativeCommitmentConfig },
 ];
 
@@ -255,7 +254,7 @@ test('a retained CREATE whose metadata names a TEST label is not recovered under
   t.after(() => controlWorld.capability.close());
   const ownCreate = await controlWorld.makeCreate(JOB_IDS[0], 1);
   await controlWorld.retain(ownCreate, 'broadcast-accepted', { signed: true });
-  assert.deepEqual(await controlWorld.recover(ownCreate), { disposition: 'pending', hash: ownCreate.hash, noResend: true }, 'a create under its own declaration is read back, not refused');
+  assert.deepEqual(await controlWorld.recover(ownCreate), { disposition: 'pending', hash: ownCreate.hash, noResend: true, reason: 'sent_again' }, 'a create under its own declaration is recovered, not refused');
 });
 
 test('reopened composition reconstructs token and refuses old serialized capability authority', async t => {

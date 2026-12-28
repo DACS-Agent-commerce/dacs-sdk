@@ -14,6 +14,7 @@ import { api, ENDPOINT, evidenceInput, finalization, inWalletPass, jsonResponse,
   runWalletChild, sellerApproval, sellerWalletWorld, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { mnemonicSigner, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
+import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
 import { journalOverAdapter, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { EVIDENCE_MAX_AGE_MS, qualificationInputs, signedDeploymentRecord, testDeployerKey } from './helpers/qualification-inputs.mjs';
@@ -34,6 +35,8 @@ const { verifyDeploymentRecord } = await import('../src/devnet-demo/deployment-r
 const APPROVED_CHAIN = TP1_APPROVED_IDENTITY_RECORD.chainIdentity;
 const OTHER_CHAIN = 'e'.repeat(64);
 const OTHER_VERSION = 'TEST-0.0.1';
+// Not the reviewed build either, but one whose block height rule the wallet knows, so an evidence CREATE reaches the gate's qualification.
+const OTHER_KNOWN_VERSION = '1.0.0-rc.33';
 const MIB4 = 4 * 1024 * 1024;
 const PASS_WINDOW_MS = 10_000;
 const QUALIFICATION_DEADLINE_MS = 10_000;
@@ -47,7 +50,8 @@ const causeChain = (error) => { const chain = []; for (let link = error; link in
 const qualificationRefusal = (error) => causeChain(error).find((link) => link.code === 'deployment_unqualified' && typeof link.details === 'string');
 const evidenceAt = (observedAt, changes = {}) => ({ ...shippedBuildEvidence({ endpoint: ENDPOINT, observedAt }), ...changes });
 // The scripted node's getNetworkInfo answer (its forks and chain id, which the wallet also reads) reporting `version`.
-const networkInfo = (version) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version } });
+const networkInfo = (version) => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false },
+  ...(version === OTHER_KNOWN_VERSION ? { referenceBlockRoom10: { activated: true } } : {}) }, chainId: 1, nodeVersion: { version } });
 const nodeVersionReply = (node, version) => replyTo(node, 'getNetworkInfo', () => jsonResponse(ok(networkInfo(version))));
 const shippedEntry = () => ({ ...QUALIFIED_NODE_BUILDS[0], qualifiedOperations: [...QUALIFIED_NODE_BUILDS[0].qualifiedOperations] });
 
@@ -103,7 +107,7 @@ const ARTIFACT_OP = Object.freeze({ operationId: 'demo/artifact/TEST-qualificati
 /**
  * The artifact path the anchor takes, over `chain`'s runCreate: `send()` sends the seller's Listing CREATE to a node that acknowledges
  * it without applying it, so the transport retains the signed bytes (`retained()`) with a possible dispatch; `resend(signedTransaction)`
- * is the one recovery resend of those bytes, its RPC-authentication signatures made through the pass's guarded signer.
+ * is a recovery resend of those bytes, made due first, its RPC-authentication signatures made through the pass's guarded signer.
  */
 async function listingPath(world, chain) {
   const signer = await mnemonicSigner(), transport = world.wallet.sourceCapability;
@@ -119,8 +123,11 @@ async function listingPath(world, chain) {
     }
   };
   const retained = async () => (await transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction)?.[1].signedTransaction;
-  const resend = (signedTransaction) => chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
-    signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
+  const resend = async (signedTransaction) => {
+    await makeResendDue({ transport }, signedTransaction.hash);
+    return chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
+      signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
+  };
   return { send, retained, resend };
 }
 const JOB_CREATE = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
@@ -230,17 +237,24 @@ test('another commit, a dirty build with no approved-testnet entry recording it,
 
 test('a node self-report naming another version is deployment_unqualified, cause node_build_drift, before any signature', async (t) => {
   const world = await gatedWorld(t);
-  nodeVersionReply(world.node, OTHER_VERSION);
+  nodeVersionReply(world.node, OTHER_KNOWN_VERSION);
   const refusal = await refusalOf(anchorEvidence(world));
   assert.ok(causeChain(refusal).some((link) => link.code === 'deployment_unqualified'), 'the gate refuses deployment_unqualified');
   assert.equal(qualificationRefusal(refusal)?.details, 'node_build_drift');
+  assert.deepEqual(world.effects(), { signatures: 0, transmissions: 0 });
+  // Without a known height rule an evidence CREATE is refused before the gate and before the approval; another CREATE is refused by the gate.
+  nodeVersionReply(world.node, OTHER_VERSION);
+  const asked = world.approval.grants.length;
+  assert.ok(causeChain(await refusalOf(anchorEvidence(world, 'unknown'))).some((link) => link.code === 'node_window_unknown'), 'no known height rule');
+  assert.equal(world.approval.grants.length, asked, 'nobody was asked');
+  assert.equal((await artifactCreate(world)).success, false);
   assert.deepEqual(world.effects(), { signatures: 0, transmissions: 0 });
 });
 
 test('a build answer that drifts between two writes stops the second write and every later new write', async (t) => {
   const world = await gatedWorld(t);
   assert.equal((await anchorEvidence(world, 'first')).status, 'submitted');
-  nodeVersionReply(world.node, OTHER_VERSION);
+  nodeVersionReply(world.node, OTHER_KNOWN_VERSION);
   for (const label of ['second', 'third']) assert.equal(qualificationRefusal(await refusalOf(anchorEvidence(world, label)))?.details, 'node_build_drift', label);
   assert.equal((await artifactCreate(world)).success, false, 'a later artifact CREATE is refused too');
   assert.deepEqual(world.effects(), { signatures: 1, transmissions: 2 }, 'only the first write was signed and sent');
@@ -335,7 +349,7 @@ test('an oversized, malformed or wrongly shaped evidence or build answer is refu
     assert.equal(refusal.details, 'node_build_unverified', label);
   }
   assert.equal(node.reads.filter((read) => read === 'getNetworkInfo').length, 0, 'no refused evidence reached the node version read');
-  for (const [label, response] of [['a null nodeVersion', { chainId: 1, nodeVersion: null }], ['a version list', { nodeVersion: ['0.9.9 RC'] }], ['a numeric version', { nodeVersion: { version: 1 } }],
+  for (const [label, response] of [['a null nodeVersion', { chainId: 1, nodeVersion: null }], ['a version list', { nodeVersion: [RECORDED_REVIEWED_BUILD.reportedVersion] }], ['a numeric version', { nodeVersion: { version: 1 } }],
     ['an overlong version', { nodeVersion: { version: 'v'.repeat(65) } }]]) {
     replyTo(node, 'getNetworkInfo', () => jsonResponse(ok(response)));
     assert.equal((await refusalOf(assertQualifiedDeployment({ phase: 'preflight', ...inputs }))).details, 'node_build_unverified', label);
@@ -450,7 +464,7 @@ test('payment-evidence signing and its confirm and broadcast transmissions, arti
   const preflighted = await gatedWorld(t);
   assert.equal(await preflighted.wallet.qualify({ phase: 'publish' }), preflighted.owner.currentLocal().connectionId);
   assert.equal(preflighted.controls.reads, 1);
-  nodeVersionReply(preflighted.node, OTHER_VERSION);
+  nodeVersionReply(preflighted.node, OTHER_KNOWN_VERSION);
   assert.equal(qualificationRefusal(await refusalOf(anchorEvidence(preflighted)))?.details, 'node_build_drift', 'the gate qualifies again inside the pass');
   assert.deepEqual(preflighted.effects(), { signatures: 0, transmissions: 0 });
 });

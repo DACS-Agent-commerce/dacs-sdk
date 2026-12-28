@@ -8,13 +8,14 @@ import { test } from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { code, cutAppend, flush, setPurchaseAdmission } from './helpers/effect-boundary-fixture.mjs';
-import { finalizedWorld } from './helpers/finalized-node-world.mjs';
-import { LANE_PREFIX, nativeWorld as world } from './helpers/native-effect-world.mjs';
-import { inPass } from './helpers/pass-context-fixture.mjs';
-import { inPass as inEffectPass, sellerPublications } from './helpers/effect-gate-world.mjs';
-import { listingCreate, signedTransaction, signingWallet } from './helpers/seller-facade-confirm.mjs';
-import { api, world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { finalizedWorld } = await import('./helpers/finalized-node-world.mjs');
+const { LANE_PREFIX, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
+const { inPass } = await import('./helpers/pass-context-fixture.mjs');
+const { inPass: inEffectPass, sellerPublications } = await import('./helpers/effect-gate-world.mjs');
+const { listingCreate, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+const { api, world: nodeWorld } = await import('./helpers/tp1-node-fixture.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
 const { isSignedHeldSendHistory } = await import('../src/wallet/native-dispatch-history.mjs');

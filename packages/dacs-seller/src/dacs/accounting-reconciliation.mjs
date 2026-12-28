@@ -4,6 +4,7 @@
 // holds for it; a completed operation whose slot is still open returns that slot once. One transaction makes every change, and
 // any evidence that cannot be read, or does not match, changes nothing and leaves the host not ready.
 import { DACS_SELLER_HTTP_PATHS as PATHS, listWireNonceKeys, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { bindReconciledJournal } from './unstarted-reservations.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { storedCause } from './seller-admission-transaction.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
@@ -12,8 +13,7 @@ const MISMATCH_CODE = 'kit_journal_accounting_mismatch';
 // A plan is built again when a row or allocation moved after it was read; the store has one writer, so a repeat is rare.
 const MAX_PLAN_ATTEMPTS = 3;
 const MAX_CAUSE_MESSAGE_CHARS = 512;
-const SCHEMA = `CREATE TABLE IF NOT EXISTS kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS kit_accounting_reconciliation (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL CHECK (state IN ('consistent', 'mismatch')), cause TEXT)`;
+const SCHEMA = `CREATE TABLE IF NOT EXISTS kit_accounting_reconciliation (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL CHECK (state IN ('consistent', 'mismatch')), cause TEXT)`;
 
 const mismatch = (detail, cause) => Object.assign(new Error(`${MISMATCH_CODE}: ${detail}`, cause === undefined ? undefined : { cause }), { code: MISMATCH_CODE, status: 503 });
 const conflict = () => Object.assign(new Error('the accounting rows moved while reconciliation was planned'), { code: 'peer_reconciliation_conflict', status: 503 });
@@ -103,6 +103,7 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
 
   return Object.freeze({
     async reconcileStartup() {
+      bindReconciledJournal(db, null);
       for (let attempt = 1; ; attempt++) {
         let planned;
         try { planned = plan(); } catch (error) { return recordMismatch(error); }
@@ -110,6 +111,7 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
           if (error?.code === 'peer_reconciliation_conflict' && attempt < MAX_PLAN_ATTEMPTS) continue;
           throw error;
         }
+        bindReconciledJournal(db, journal);
         return Object.freeze({ ready: true, code: null, cause: null });
       }
     },

@@ -4,6 +4,7 @@
 // wallet-session world's, declaring the binding's own TP1- label, and is finalized under the real seller state lock.
 import { existsSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { nodeInclusionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { ENDPOINT, keyRecordBytes, replayNode } from './seller-node-wallet-world.mjs';
 
 const { walletSessionWorld } = await import('./seller-wallet-session-world.mjs');
@@ -31,17 +32,18 @@ function servedAnswer(records, url, init) {
     return served && answer(served.native);
   }
   const call = JSON.parse(init?.body ?? 'null')?.params?.[0];
-  const served = records.findLast((f) => (call?.message === 'getTxByHash' && call.data?.hash === f.tx.hash)
+  const served = records.findLast((f) => (['getTxByHash', 'getTransactionStatus'].includes(call?.message) && call.data?.hash === f.tx.hash)
     || (call?.message === 'searchStoragePrograms' && call.data?.query === f.native.programName) || (call?.message === 'getBlockByNumber' && call.data?.blockNumber === f.block.number));
   if (!served) return undefined;
-  const values = { getTxByHash: served.tx, searchStoragePrograms: served.state.rows, getBlockByNumber: served.block };
+  const values = { getTxByHash: served.tx, getTransactionStatus: nodeInclusionAnswer(served.tx), searchStoragePrograms: served.state.rows, getBlockByNumber: served.block };
   return answer({ result: 200, response: values[call.message] });
 }
 
 /**
  * Starts the CLI fixture node: the scripted node at `endpoint`. `node.serve(world, change)` adds a native CREATE, written as the
  * readback fixture writes it over `world.session.transport` and changed by `change(content)` before it is signed, and returns that
- * fixture; `node.servedReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
+ * fixture; `node.serveRecord(record)` adds a CREATE another writer signed, `{ tx, native, block, state: { rows } }` in the same
+ * shape; `node.servedReads` lists the served reads. `close()` (also run after the test) makes every later request reject.
  * `options` are replayNode's: `{ stateFile }`.
  */
 export function startCliFixtureNode(t, { stateFile } = {}) {
@@ -63,6 +65,7 @@ export function startCliFixtureNode(t, { stateFile } = {}) {
     records.push(f);
     return f;
   };
+  node.serveRecord = (record) => { records.push(record); };
   const close = () => { closed = true; };
   t.after(close);
   return { endpoint: ENDPOINT, node, close };

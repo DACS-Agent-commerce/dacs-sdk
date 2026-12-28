@@ -38,12 +38,15 @@ test('assigning to the root CREATE_STORAGE_RESERVE_OS throws and the funds check
   await assertFundsBoundary(t, client.CREATE_STORAGE_RESERVE_OS);
 });
 
-test('the funds check and both fee ceiling paths import the one storage reserve definition', (t) => {
+test('the funds check and both fee ceiling paths use the one storage reserve definition', (t) => {
   const { app } = installPackedPair(t);
   const sourceDir = join(app, 'node_modules/@kynesyslabs/dacs-client/src');
   const read = (path) => readFileSync(join(sourceDir, path), 'utf8');
   const importsReserve = /^import \{[^}]*\bCREATE_STORAGE_RESERVE_OS\b[^}]*\} from '(?:\.|\.\.)\/public-admission\.mjs';$/m;
-  assert.match(read('purchases.mjs'), importsReserve);
+  const importsCharge = /^import \{[^}]*\bexpectedPurchaseChargeOs\b[^}]*\} from '(?:\.|\.\.)\/public-admission\.mjs';$/m;
+  assert.match(read('purchases.mjs'), importsCharge);
+  assert.match(read('dacs/protocol-purchases.mjs'), importsCharge);
+  assert.match(read('public-admission.mjs'), /2n \* fee \+ BigInt\(CREATE_STORAGE_RESERVE_OS\)/);
   const protocolSource = read('dacs/protocol-purchases.mjs');
   if (/\bCREATE_STORAGE_RESERVE_OS\b/.test(protocolSource)) assert.match(protocolSource, importsReserve);
   const sources = readdirSync(sourceDir, { recursive: true }).filter((path) => path.endsWith('.mjs'));

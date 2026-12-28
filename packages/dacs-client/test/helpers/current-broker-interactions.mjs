@@ -115,7 +115,7 @@ export async function nodeBrokerSetup(t, runtime, { lossyReopen = false, now } =
     h.app.close = async () => { if (!closed) { closed = true; await originalClose(); } };
     await h.app.close();
     await store.reopen();
-    app = await createApp({ config: h.config, dacsProtocol: { anchorUrl: h.anchors.url, sellerEndpoint: (claim) => h.endpoints.get(claim) ?? null, browserAgreement: { journal: store.journal } } });
+    app = await createApp({ config: h.config, dacsProtocol: { anchorUrl: h.anchors.url, browserAgreement: { journal: store.journal } } });
     t.after(() => app.close());
   };
   return { h, chain, store, wallet, approvals, decision, calls, user, address, account, operation, restart,

@@ -75,6 +75,7 @@ export function createAccountingTestWalletSpendAuthorityV1(input: Readonly<{
   chainId: string;
   asset: string;
   balance?: string;
+  readBalance?: () => Promise<string>;
   maximumConcurrentEffects?: number;
 }>): WalletSpendAuthorityV1 {
   const ceiling = "999999999999999999999999999999";
@@ -98,10 +99,11 @@ export function createAccountingTestWalletSpendAuthorityV1(input: Readonly<{
     }],
   }, {
     store: createInMemoryWalletSpendStateStore(),
-    readBalance: async () => input.balance ?? ceiling,
+    readBalance: input.readBalance ?? (async () => input.balance ?? ceiling),
     bindAuthorizationValidBefore: async () => 4_102_444_800,
     authenticateRecovery: async () => true,
     owner: "test-accounting-authority",
-    leaseDurationMs: 1_000,
+    // The product's own lease: no test of this authority waits for it to end.
+    leaseDurationMs: 300_000,
   });
 }

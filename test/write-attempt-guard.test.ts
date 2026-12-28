@@ -23,6 +23,10 @@ function nodeReply(post: Post): unknown {
   return { result: 200, response: {} };
 }
 
+function signingNodeReply(post: Post): unknown {
+  return post.message === "getLastBlockNumber" ? { result: 200, response: 1 } : nodeReply(post);
+}
+
 /** Puts a transport double at Axios's default adapter. It records each POST body and answers with `reply`. */
 function nodeDouble(reply: Reply = nodeReply): { posts: Post[]; writes: () => Post[] } {
   const posts: Post[] = [];
@@ -91,7 +95,7 @@ async function turnsUntil(condition: () => boolean): Promise<void> {
 }
 
 /** A guard that throws `stop` on its `refuseOnCall`-th call (or always, from 1), counting calls. */
-function guardRefusingAt(refuseOnCall: number, stop: unknown): { guard: () => void; calls: () => number } {
+function guardRefusingAt(refuseOnCall: number, stop: unknown): { guard: () => undefined; calls: () => number } {
   let calls = 0;
   return {
     guard: () => {
@@ -141,7 +145,7 @@ afterEach(() => {
 describe("the late check before each signature", () => {
   it("a guard refusal after the last transaction preparation await prevents the first signature", async () => {
     const networkInfo = deferred<unknown>();
-    const node = nodeDouble((post) => (post.message === "getNetworkInfo" ? networkInfo.promise : nodeReply(post)));
+    const node = nodeDouble((post) => (post.message === "getNetworkInfo" ? networkInfo.promise : signingNodeReply(post)));
     const demos = await connectedWallet();
     const signatures = countSignatures(demos);
     const stop = new Error("stop marker");
@@ -377,6 +381,42 @@ describe("what a refusal looks like to the caller", () => {
   });
 });
 
+describe("an async guard", () => {
+  it("an async guard's rejected promise is refused at each attempt and never left unhandled", async () => {
+    const node = nodeDouble();
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => {
+      unhandled.push(reason);
+    };
+    process.on("unhandledRejection", onUnhandled);
+    try {
+      const demos = await connectedWallet();
+      const signatures = countSignatures(demos);
+      const stop = new Error("async stop marker");
+      let guardCalls = 0;
+      Reflect.apply(installWriteAttemptGuard, undefined, [
+        demos,
+        async () => {
+          guardCalls += 1;
+          throw stop;
+        },
+      ]);
+
+      await expect(demos.signMessage("hello")).rejects.toMatchObject({ name: "WriteAttemptRefusedError", code: "write_attempt_refused" });
+      await expect(directPost(demos, WRITE_REQUEST)).rejects.toBeInstanceOf(WriteAttemptRefusedError);
+      // Unhandled rejections are reported after the microtask queue drains, so give the event loop a few turns.
+      for (let turn = 0; turn < 5; turn += 1) await new Promise((next) => setImmediate(next));
+
+      expect(unhandled).not.toContain(stop);
+      expect(guardCalls).toBe(2);
+      expect(signatures.count).toBe(0);
+      expect(node.writes()).toHaveLength(0);
+    } finally {
+      process.off("unhandledRejection", onUnhandled);
+    }
+  });
+});
+
 describe("installation", () => {
   it("installation rejects duplicate, invalid instance and non-function guard before patching", async () => {
     const demos = await connectedWallet();
@@ -526,7 +566,7 @@ describe("what the guard leaves alone and what it refuses outright", () => {
   });
 
   it("transaction builders and alias signers cannot bypass the installed guard", async () => {
-    nodeDouble();
+    nodeDouble(signingNodeReply);
     const demos = await connectedWallet();
     const signatures = countSignatures(demos);
     const sharedTransactions = demos.transactions;

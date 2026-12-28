@@ -12,7 +12,7 @@
 import { canonicalize, compositeVerificationAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { claimForAddress } from '../signatures.mjs';
 import { DEM_RAIL } from './listing.mjs';
-import { agreementContextScope } from './agreement-context-consumer.mjs';
+import { agreementContextScope, WIRE_SCOPE_KEYS } from './agreement-context-consumer.mjs';
 import { listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { heldContextMembers, refusalAnswer } from './bootstrap-outcome.mjs';
 import { SellerRefusedError, SellerUnavailableError } from './seller-http.mjs';
@@ -29,8 +29,6 @@ export const DEM_DELIVERY_CONTEXT_SOURCE = 'dacs-chatgpt-plugin/dem-delivery-con
 const capabilities = new WeakMap();
 const HEX64 = /^[0-9a-f]{64}$/;
 const INPUT_KEYS = ['buyer', 'generatedAt', 'jobId', 'payoutBindings', 'selectedRail', 'seller', 'verifiedListing'];
-// The purchase scope the seller's context route takes and echoes: the local scope less its account and operation ids.
-const WIRE_SCOPE_KEYS = ['source', 'wallet', 'jobId', 'buyer', 'buyerBundleHash', 'seller', 'listingPin', 'rail', 'payee', 'price', 'generatedAt'];
 const object = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const exactKeys = (value, keys) => object(value) && canonicalize(Object.keys(value).sort()) === canonicalize([...keys].sort());
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
@@ -65,18 +63,23 @@ export function createDemDeliveryContext({ authority, binding, resolveBuyer, res
   return capability;
 }
 
+// A route capability's Vet records are the seller's, so nothing can read them back as present; it reads, signs and sends nothing.
+const routeReadBack = async () => held('indeterminate', 'DEM delivery context has no readback');
 /**
  * Creates the buyer's route capability: the same opaque capability as createDemDeliveryContext, whose buyer context is the
  * seller's signed answer on its context route, sent through the purchase's own authenticated seller session. It has no seller
- * resolver, readback, release or usage hook. Throws as createDemDeliveryContext does for the authority; reads, sends and signs
- * nothing at construction.
+ * resolver, release or usage hook, and its readback always answers indeterminate. Throws as createDemDeliveryContext does for
+ * the authority; reads, sends and signs nothing at construction.
  */
 export function createDemDeliveryContextRouteCaller({ authority, binding }) {
   const label = authorityLabel(authority, binding, isFixtureLabel, 'DEM delivery context requires a TEST authority or an authority token');
   const capability = Object.freeze({ source: DEM_DELIVERY_CONTEXT_SOURCE, authority: label });
-  capabilities.set(capability, { authority: label, kind: 'seller-route', release: null, usage: null, readBack: null });
+  capabilities.set(capability, { authority: label, kind: 'seller-route', release: null, usage: null, readBack: routeReadBack });
   return capability;
 }
+
+/** Returns true when `capability` is a DEM delivery capability made with a readback function, and false otherwise. Never throws. */
+export const demDeliveryContextReadBackSupplied = (capability) => typeof capabilityFor(capability)?.readBack === 'function';
 
 // The provider's readback-only pass over a job's retained seller Vet record
 // writes. Answers {disposition: 'present', reason} only when the provider

@@ -1,7 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { storedWorld, PATHS, bodyFor } from './helpers/stored-request-fixture.mjs';
-import { keylessWorld } from './helpers/keyless-boundary-world.mjs';
 const { SellerUnavailableError } = await import('../src/dacs/seller-http.mjs');
 const P = PATHS.proposals;
 const isUnknown = e => e instanceof SellerUnavailableError && e.answerClass === 'unknown';
@@ -25,8 +24,8 @@ test('an authenticated stored request sends once, returns its unknown outcome an
   assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
 });
 
-test('through the keyless boundary, a stored request whose answer is lost after the first byte returns its unknown outcome after one start, one signature and one send', async t => {
-  const s = await storedWorld(t), k = await keylessWorld(t, { base: s.w });
+test('a stored request whose answer is lost after the first byte returns its unknown outcome after one start, one signature and one send', async t => {
+  const s = await storedWorld(t), signs = s.w.state.signs.length;
   const records = s.records();
   let starts = 0, bytes = 0;
   const requestRecords = { ...records, start(...args) { starts++; return records.start(...args); } };
@@ -35,7 +34,7 @@ test('through the keyless boundary, a stored request whose answer is lost after 
     await prepareTransmit(); beforeTransmit(); bytes++;
     throw Object.assign(new Error('TEST-answer-lost'), { code: 'ECONNRESET' });
   } };
-  await assert.rejects(s.client({ authentication: k.wire(), requestRecords, connector }).propose(bodyFor(P)), e => isUnknown(e) && e.causeCode === 'network');
-  assert.deepEqual([starts, k.signatures, bytes], [1, 1, 1]);
+  await assert.rejects(s.client({ authentication: s.auth, requestRecords, connector }).propose(bodyFor(P)), e => isUnknown(e) && e.causeCode === 'network');
+  assert.deepEqual([starts, s.w.state.signs.length - signs, bytes], [1, 1, 1]);
   assert.equal(s.record(P).lastClass, 'unknown'); assert.equal(s.record(P).attempts, 1);
 });

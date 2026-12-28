@@ -14,7 +14,7 @@ const READBACK_PHASE = 'readback';
 const RELEASE_PHASE = 'release';
 const KEYLESS_READBACK_KEYS = 'address,hash,phase';
 const KEYLESS_RELEASE_KEYS = 'address,leaseId,phase';
-const KEYLESS_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce'];
+const KEYLESS_NODE_READS = ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce', 'getLastBlockNumber'];
 const KEYLESS_WRITE_REFUSED = 'keyless_transport_write_refused';
 
 /** Returns true for an `https:` origin written exactly as `URL.origin` writes it: no path, query, fragment or trailing slash. */
@@ -55,7 +55,7 @@ function checkKeylessRequest(request, walletAddress) {
   return phase === READBACK_PHASE ? { phase, address, hash } : { phase, address, leaseId };
 }
 
-// Only the three preparation reads, and only for the bound wallet's nonce.
+// Only preparation reads are allowed. Nonce reads must name the bound wallet.
 function checkKeylessRead(body, walletAddress) {
   const call = body?.method === 'nodeCall' && Array.isArray(body.params) && body.params.length === 1 ? body.params[0] : null;
   if (!KEYLESS_NODE_READS.includes(call?.message) || (call.message === 'getAddressNonce' && call.data?.address !== walletAddress)) fail(KEYLESS_WRITE_REFUSED);
@@ -64,8 +64,8 @@ function checkKeylessRead(body, walletAddress) {
 /**
  * Returns a Promise for a frozen, registered Agreement relay view, `{binding, walletBinding, rpc, close}`, over the caller's `owner` and `journal` for
  * one wallet. It holds no key and signs nothing: its transport's effect boundary refuses every method, and the view refuses every request but a
- * retained-hash readback or a release of this view's own (always empty) lease set, and the three node reads `getNetworkInfo`,
- * `getNetworkParameters` and `getAddressNonce` for the bound wallet. `isDevnetAgreementTransport(view)` is true. It has no `pins`, `journal`,
+ * retained-hash readback or a release of this view's own (always empty) lease set, and the four node reads `getNetworkInfo`,
+ * `getNetworkParameters`, `getLastBlockNumber` and `getAddressNonce` for the bound wallet. `isDevnetAgreementTransport(view)` is true. It has no `pins`, `journal`,
  * `observeBinding` or `profile` member, so it is not a purchase source; `keylessAgreementProfile` gives the public profile.
  *
  * Options, and only these: `{admission: {binding, currentLocal}, owner, journal, walletAddress}`. `owner` is a transport owner (see `createNodeTransportOwner`)

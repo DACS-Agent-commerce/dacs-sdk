@@ -1,6 +1,7 @@
 import { describe, expect, test } from "vitest";
 
 import { buildAgent } from "../../src/agent/Agent.js";
+import { publishListingCore } from "../../src/agent/publishListingCore.js";
 import { ARTIFACT_SEPARATORS } from "../../src/artifacts/registry.js";
 import { verifyComponentSignature } from "../../src/artifacts/signatures.js";
 import type { Listing, ListingDraft } from "../../src/artifacts/types.js";
@@ -433,6 +434,78 @@ describe("Agent.publishListing binding publication (#54)", () => {
     expect(publicationAttempts).toBe(2);
   });
 
+  test("a repeat finishes an anchored Listing with thirty-one combining marks and refuses another text", async () => {
+    // The first mark composes with its letter, so the anchored text differs from the draft's.
+    const titled = (marks: number, version = 1): ListingDraft => ({
+      ...LISTING,
+      listingVersion: version,
+      offering: {
+        ...LISTING.offering,
+        title: `e\u0301${"\u0315".repeat(marks - 1)}`,
+      },
+    });
+    const { adapter, state } = fakeAdapter();
+    const bindings = createInMemoryBindingStore();
+    const agent = buildAgent(adapter, {
+      demosRpc: "mem",
+      wallet: "secret",
+      ...PUBLICATION_CAPABILITIES,
+      bindings: { index: bindings, publisher: bindings },
+    });
+    const refused = { code: "canonical.combining_mark_limit" };
+    await expect(agent.publishListing(titled(31))).rejects.toMatchObject(refused);
+
+    // The anchor write without a binding, as an interrupted publication leaves it.
+    await publishListingCore(titled(31), {
+      sign: adapter.sign,
+      scanOwnAnchorsByNamePrefix: adapter.scanOwnAnchorsByNamePrefix,
+      loadRailResolution: PUBLICATION_CAPABILITIES.loadListingRailResolution,
+      resolvePayloadVerificationCapability: () => ({
+        disposition: "supported" as const,
+      }),
+      writeArtifact: (_logicalAddress, value, { storageName }) =>
+        adapter.anchorWriteOnce(storageName, value),
+    });
+    expect(state.creates).toBe(1);
+
+    await expect(agent.publishListing(titled(32))).rejects.toMatchObject(refused);
+    await expect(agent.publishListing(titled(31, 2))).rejects.toMatchObject(refused);
+    expect(await agent.publishListing(titled(31))).toMatchObject({
+      status: "published",
+      ref: "stor-1",
+    });
+    expect(state.creates).toBe(1);
+    expect(bindings.snapshot()).toHaveLength(1);
+  });
+
+  test("an unreadable history refuses a Listing with thirty-one combining marks", async () => {
+    const { adapter, state } = fakeAdapter();
+    const bindings = createInMemoryBindingStore();
+    const unreadable = {
+      ...adapter,
+      scanOwnAnchorsByNamePrefix: async () => ({
+        status: "indeterminate" as const,
+        reason: "TEST no answer",
+      }),
+    } as unknown as DemosAdapter;
+    const agent = buildAgent(unreadable, {
+      demosRpc: "mem",
+      wallet: "secret",
+      ...PUBLICATION_CAPABILITIES,
+      bindings: { index: bindings, publisher: bindings },
+    });
+    await expect(
+      agent.publishListing({
+        ...LISTING,
+        offering: { ...LISTING.offering, title: "\u0315".repeat(31) },
+      }),
+    ).rejects.toMatchObject({
+      name: "SubstrateError",
+      cause: { code: "canonical.combining_mark_limit" },
+    });
+    expect(state.creates).toBe(0);
+  });
+
   test("an adapter that returns an empty native address fails with a coded substrate error and publishes nothing", async () => {
     const { adapter, state } = fakeAdapter();
     const bindings = createInMemoryBindingStore();
@@ -456,7 +529,8 @@ describe("Agent.publishListing binding publication (#54)", () => {
     expect(error).toMatchObject({
       category: "substrate",
       code: "anchor.native_address_empty",
-      message: "anchorWriteOnce returned an empty native address",
+      message:
+        "anchorWriteOnce returned an empty native address; the anchor may already be written, so read it back before any resend",
     });
     expect(state.creates).toBe(1);
     expect(bindings.snapshot()).toEqual([]);

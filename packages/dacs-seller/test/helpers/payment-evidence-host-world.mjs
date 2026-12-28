@@ -9,30 +9,32 @@ import assert from 'node:assert/strict';
 import { readdirSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
-import { jsonResponse, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval, setPurchaseAdmission, spyRpcSignatures,
+import { blockAfterPayments, jsonResponse, keyRecordBytes, privateDataDirectory, replayNode, sellerApproval, setPurchaseAdmission, spyRpcSignatures,
   spyTransactionSignatures } from './seller-node-wallet-world.mjs';
 
 const { createSellerWalletSession, mnemonicSigner, portOptions } = await import('./seller-wallet-session-world.mjs');
 const { shippedEvidenceReader } = await import('./shipped-build-evidence.mjs');
 const { privateModule, privateModuleUrl } = await import('./private-module.mjs');
-const { confirmedNativeTransferNode } = await import('./confirmed-native-transfer-fixture.mjs');
+const { confirmedNativeTransferNode, confirmedTransfer } = await import('./confirmed-native-transfer-fixture.mjs');
 const { PAYMENT_EVIDENCE_JOURNAL, manualSellerApproval } = await import('./payment-evidence-test-journals.mjs');
 const { assertLiveNodeUsed, liveFromEnvironment, liveNode } = await import('./live-node-forwarder.mjs');
 const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
 const { openSellerKey } = await import('../../src/seller-key.mjs');
 const { deriveWalletIdentity, validateMnemonic } = await import('../../src/cli/node-identity.mjs');
 const { paymentEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
+const { lastNewOrderAt } = await import('../../src/devnet-demo/deployment-qualification.mjs');
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+const { contestSettlement } = await import('./settlement-contest.mjs');
 
 // The kind the client's payment-evidence adapter asks the operator with.
 const EVIDENCE_ASK_KIND = 'payment-evidence-storage-create';
-// Each buyer transfer is included in its own block from here on, above block 1, where the node includes every CREATE it applies.
+// Each buyer transfer is included in its own block from here on, above block 1 and below the block of what the seller writes after it.
 const FIRST_TRANSFER_BLOCK = 100;
 const SELLER_STATE = join('seller', 'seller-state.sqlite');
 // A lapse row moves the host at most this far while a read is held: well inside the binder's 10 s deadline and the 300 s lease.
 const MAX_LAPSE_JUMP_MS = 7000;
-// How long, in real time, a collision row waits for the second claim to reach the settlement row, and how often it looks.
-const SETTLEMENT_POLL_MS = 10_000;
+// How long, in real time, a row watches that a second claim leaves the settlement as it is, and how often it looks.
+const SETTLEMENT_WATCH_MS = 1_000;
 const SETTLEMENT_POLL_STEP_MS = 50;
 
 // The host and its stages, loaded once per process with one change: the stages' clock adds the world's session offset, so a world
@@ -92,9 +94,10 @@ function heldOperator() {
 }
 
 // Where the evidence pass of a claim makes its last authority read before each effect, as a claim's node trace shows it: the
-// signature follows the second getNetworkInfo and block-0 pair after the claim's second read of its transfer's status, and the
-// confirmTx and broadcastTx follow the first and second pairs after its third.
-const EVIDENCE_CUTS = Object.freeze({ signature: { statusReads: 2, pair: 2 }, confirm: { statusReads: 3, pair: 1 }, broadcast: { statusReads: 3, pair: 2 } });
+// signature follows the fourth getNetworkInfo and block-0 pair after the claim's second read of its transfer's status, and the
+// confirmTx and broadcastTx follow the second and third pairs after its third. The first pair after each status read belongs to
+// the observer, which reads the network once more to verify who signed the transfer.
+const EVIDENCE_CUTS = Object.freeze({ signature: { statusReads: 2, pair: 4 }, confirm: { statusReads: 3, pair: 2 }, broadcast: { statusReads: 3, pair: 3 } });
 const isBlockZero = (row) => stageOf(row) === 'getBlockByNumber' && callOf(row).data?.blockNumber === 0;
 
 /** A node request predicate matching the authority read the evidence pass of a claim for `txHash` makes last before `cut`. */
@@ -187,8 +190,10 @@ function nodeSeams() {
 function transferAnswers(clock) {
   const transfers = new Map(), blocks = new Map();
   const pay = ({ from, to, amountOs }) => {
-    const blockNumber = FIRST_TRANSFER_BLOCK + transfers.size, txHash = `${(transfers.size + 1).toString(16).padStart(2, '0')}${'7e'.repeat(31)}`;
-    const answers = confirmedNativeTransferNode({ txHash, payer: from, payee: to, amountOs, blockNumber, includedAt: clock() });
+    const blockNumber = FIRST_TRANSFER_BLOCK + transfers.size;
+    const transfer = confirmedTransfer({ payee: to, amountOs, blockNumber, includedAt: clock(), nonce: transfers.size + 1 });
+    assert.equal(transfer.payer, from);
+    const { txHash } = transfer, answers = confirmedNativeTransferNode(transfer);
     transfers.set(txHash, answers);
     blocks.set(blockNumber, answers);
     return txHash;
@@ -243,7 +248,8 @@ function readOnly(path, read) {
  * - `holdNext(predicate)`: the next node request matching it waits for `release(answer)`, resolves `reached` with its row, and
  *   `held()` is true until released; `refuseNext(predicate)`: the next matching broadcastTx is refused and not applied;
  *   `holdObservation(jobId)` (with `observationHolds`) holds that job's next claim after its payment observation until `release()`;
- *   `untilClaimedBy(settlementId, jobId)` waits (10 s at most) until the settlement row holds that job's claim;
+ *   `keptAloneBy(jobId)` watches for a second that the one settlement row stays that job's one claim, and `contestSettlement(jobId)`
+ *   contests it with another payment phase of the job (`settlement-contest.mjs`);
  * - `artifactAnchor()`, `work(job)` (the job's durable `nativeEvidenceWork`; this restarts the host), `storedWork(job)` (the same,
  *   read while the host runs), `settlementRows()`, `evidenceAddress(jobId)`, `evidenceRows(jobId)`, `ledgerLines(jobId)` (the policy
  *   ledger's lines for the job's evidence), `writeApprovals(address)` (the outcome the wallet settled for each approved write that
@@ -263,6 +269,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
   const signer = await mnemonicSigner(liveRun?.sellerMnemonic);
   const roles = await openKeyRoles(t, signer, liveRun?.sellerMnemonic);
   const node = liveRun ? liveNode({ fetch: globalThis.fetch, endpoint: liveRun.endpoint }) : replayNode();
+  node.blockOf = blockAfterPayments;
   // A live row passes only when the live endpoint answered it: a row built on a live world that the test's own seams answered in full fails.
   if (liveRun) t.after(() => assertLiveNodeUsed(node));
   const events = [], trace = [];
@@ -297,11 +304,13 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const barrier = observationBarrier(rowCallback);
     t.after(() => barrier.releaseAll());
     const hostCallback = () => (observationHolds ? barrier.callback : rowCallback.current);
-    let currentPort = null;
-    const open = async ({ buyerAccess, now, hostAdvancedMs }) => {
+    let currentPort = null, newOrdersUntil;
+    const open = async ({ buyerAccess, now, hostAdvancedMs, listing }) => {
       hostClock = { now, hostAdvancedMs };
       const options = await portOptions(node, async () => keyRecordBytes(liveRun?.sellerMnemonic), { signer, buyerAccess, approve: approveFor(), approvalMode,
         journalMode: ports === 0 ? 'create' : 'open', clock: portClock, ...liveEndpoint });
+      // The last new order time, as the shipped composition computes it: from the port's own deployment evidence and the Listing's deadline.
+      newOrdersUntil = await lastNewOrderAt({ readDeploymentEvidence: options.readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit });
       ports += 1;
       currentPort = createSellerWalletSession(options);
       return currentPort;
@@ -311,7 +320,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const startWithPort = async ({ dataDirectory, buildCapabilities }) => {
       const added = addedOnce;
       addedOnce = {};
-      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), afterPaymentObservation: hostCallback(), ...added }) });
+      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), newOrdersUntil, afterPaymentObservation: hostCallback(), ...added }) });
     };
     const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay, buyer: liveRun?.buyer ?? null };
     // A live node checks request stamps against real time, so a live world's clock ticks from the run's start.
@@ -345,14 +354,14 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
         hold.release();
         return jump;
       },
-      untilClaimedBy: async (settlementId, jobId) => {
-        for (const started = Date.now(); Date.now() - started < SETTLEMENT_POLL_MS;) {
-          const row = readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) => db.prepare('SELECT value FROM seller_settlements WHERE id = ?').get(settlementId));
-          if (row && JSON.parse(row.value).payload.body.claims.some((claim) => claim.jobId === jobId)) return;
+      keptAloneBy: async (jobId) => {
+        for (const started = Date.now(); Date.now() - started < SETTLEMENT_WATCH_MS;) {
+          const rows = readOnly(join(fixture.dataDirectory, SELLER_STATE), (db) => db.prepare('SELECT value FROM seller_settlements').all());
+          assert.deepEqual(rows.map((row) => JSON.parse(row.value).payload.body.claims.map((claim) => claim.jobId)), [[jobId]], 'the settlement holds the one claim of the job that keeps it');
           await new Promise((resolve) => { setTimeout(resolve, SETTLEMENT_POLL_STEP_MS); });
         }
-        assert.fail(`the settlement ${settlementId} never showed the claim of ${jobId}`);
       },
+      contestSettlement: (jobId) => contestSettlement({ path: join(fixture.dataDirectory, SELLER_STATE), sign: roles.integritySigner.sign }, jobId),
       clock: () => fixture.clock(),
       hostAdvancedMs: () => fixture.hostAdvancedMs(),
       holdNext: seams.holdNext, refuseNext: seams.refuseNext,

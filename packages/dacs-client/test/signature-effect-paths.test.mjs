@@ -9,13 +9,14 @@ import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
 import { createEffectBoundary, flush } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
 import { startHttpsSeller } from './helpers/seller-https-rig.mjs';
 import { storedWorld, PATHS, bodyFor, nonce } from './helpers/stored-request-fixture.mjs';
 import { world as nodeWorld } from './helpers/tp1-node-fixture.mjs';
 import { world as wireWorld, request, setPurchaseAdmission, JOB } from './helpers/wire-client-fixture.mjs';
 
+// Loaded after the fixtures that install the admission hook, so the modules under test see the double.
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
@@ -34,7 +35,7 @@ async function requestWorld(t, options) {
   const seller = await startHttpsSeller(t, (_req, res) => res.destroy());
   const w = await wireWorld(t, { publicEndpoint: seller.origin, ...options });
   const client = (authentication = w.auth) => createSellerHttpsClient({ publicEndpoint: seller.origin, connector: seller.connector, authentication });
-  const authenticationSigning = sign => w.createSellerWireAuthentication({ ...w.options, sessionSigner: { claim: w.options.sessionSigner.claim, sign } });
+  const authenticationSigning = sign => w.signedPeerAuthentication({ ...w.options, sessionSigner: { claim: w.options.sessionSigner.claim, sign } });
   const change = {
     stop: () => { w.requests.control.stopped = true; },
     hold: () => setPurchaseAdmission('held'),
@@ -78,11 +79,13 @@ function refusedWith(m, answer, expected) {
   assert.ok(causeCodes(m, answer).includes(expected), `the refusal keeps ${expected}; it holds ${causeCodes(m, answer)}`);
 }
 
-// ---- the RPC authentication of a recovery ----
+// ---- the RPC authentication of a recovery, one gap after the send ----
+const GAP = 10 * 60_000;
 async function recoveryWorld(t, options) {
   const events = [];
   const c = await boundedCreateWorld(t, { events, ...options });
   const { tx } = await c.send(JOB_IDS[0], 1);
+  c.elapsedMs = GAP;
   const headers = [];
   const signRpc = async message => { const signature = c.world.wallet.signHex(message); headers.push(signature); return signature; };
   const recover = () => c.world.capability.recoverStorageWrite({ signedTransaction: tx, signRpc });
@@ -106,7 +109,7 @@ test('the session-key request, the wallet message signature and the RPC authenti
 
   const c = await recoveryWorld(t);
   c.c.bound.authority.state.chainIdentity = OTHER_CHAIN;
-  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true });
+  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true, reason: 'not_sent_again' });
   assert.equal(c.headers.length, 0);
 });
 
@@ -176,7 +179,7 @@ test('an RPC authentication signature refuses a stop that arrives after the reco
   const c = await recoveryWorld(t);
   c.c.nodeHook = async message => { if (message === 'confirmTx') c.c.stopped = true; };
   const broadcasts = c.c.calls.broadcastTx;
-  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true });
+  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true, reason: 'not_sent_again' });
   assert.equal(c.headers.length, 1, 'only the confirmation was authenticated');
   assert.equal(c.c.calls.broadcastTx, broadcasts, 'nothing was broadcast');
 });
@@ -225,7 +228,7 @@ test('while held, every signature path refuses profile_not_admitted with zero si
   const c = await recoveryWorld(t);
   setPurchaseAdmission('held');
   const acquired = c.events.length;
-  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true });
+  assert.deepEqual(await c.recover(), { disposition: 'pending', hash: c.tx.hash, noResend: true, reason: 'not_sent_again' });
   assert.equal(c.headers.length, 0);
   assert.equal(c.events.length, acquired, 'a held recovery never takes the connection fence');
 });
@@ -322,9 +325,9 @@ test('a signed request whose answer is lost is sent again by a readback replay w
 
 test('a session-key request authentication and a seller transport are refused without an effect boundary', async t => {
   const w = await wireWorld(t);
-  assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: undefined }), { name: 'TypeError', message: /effect_boundary_required/ });
-  assert.throws(() => w.createSellerWireAuthentication({ ...w.options, effectBoundary: {} }), { name: 'TypeError', message: /effect_boundary_required/ });
-  const resolvers = { authority: 'TEST-wire', sessionSignerFor: () => w.options.sessionSigner, sessionPolicyFor: () => ({ expiresAt: 1 }), endpointProofFor: () => w.endpointProof };
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, effectBoundary: undefined }), { name: 'TypeError', message: /effect_boundary_required/ });
+  assert.throws(() => w.signedPeerAuthentication({ ...w.options, effectBoundary: {} }), { name: 'TypeError', message: /effect_boundary_required/ });
+  const resolvers = { authority: 'TEST-wire', sessionPolicyFor: () => ({ expiresAt: 1 }), endpointProofFor: () => w.endpointProof };
   assert.throws(() => createSourceDemoSellerTransport(resolvers), { name: 'TypeError', message: /effect boundary/ });
   assert.ok(createSourceDemoSellerTransport({ ...resolvers, effectBoundary: w.options.effectBoundary }));
 });

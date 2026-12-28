@@ -229,6 +229,25 @@ for (const { name, writes } of KEPT) {
   });
 }
 
+// The kit's anchor proves by itself (`unsignedProof`) whether nothing was signed for an address, its approval ledger included. The readback's
+// proof that no intent was kept reads no ledger, so beside that proof it ends no row.
+for (const [name, proof, ends] of [
+  ['answers null', null, ['compensating', 'live']],
+  ['proves both addresses', provenUnsignedAbsence('TEST nothing was signed for this address'), ['aborted', 'released']],
+]) {
+  test(`provider failure before any Vet write, the anchor's own unsigned proof ${name}: the readback's proof that no intent was kept does not decide the row`, async (t) => {
+    const w = await vetWorld(t, {}, { stall: false });
+    w.vet.anchor.unsignedProof = async () => proof;
+    const buyer = await w.f.buyerFor(await w.start()), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    const answer = await buyer.context(JOB, issued.body.sessionNonce);
+    assert.equal(answer.status, 503, answer.text);
+    assert.deepEqual([held(w.f.dataDirectory), w.vet.published], [ends, []], 'after the failed start');
+    await w.sweeps.sweep();
+    assert.deepEqual(held(w.f.dataDirectory), ends, 'after a periodic sweep');
+  });
+}
+
 // A Vet CREATE the node refused may be published again (`mayPublishAgain`), and a Vet that landed has already been written, so a row ended
 // on either must leave nothing on the host that could publish another: no retry of the buyer's presentation (the request that resumes an
 // unfinished context step), no new challenge, no later sweep and no restart may reach the provider or the anchor for that job again. A
@@ -245,13 +264,12 @@ for (const { name, writes, ends, contextOutcome } of CLOSED) for (const [path, e
     const calls = () => ({ ...w.provider.seen, published: [...w.vet.published] });
     const before = calls();
     assert.deepEqual(before, { resolves: 1, recovers: 0, resumes: 0, published: [ADDRESS.seller] });
-    // The host reads its authority from its own job rows, so a job whose row was aborted is refused as a profile mismatch.
-    const refused = ends === 'aborted';
+    // An ended row answers its own buyer the same signed refusals, aborted or settled.
     const retry = async () => {
       const same = await w.buyer.context(JOB, w.issued.body.sessionNonce);
-      assert.deepEqual([same.status, same.body.error], refused ? [500, 'tp1_participant_profile_mismatch'] : [409, 'context_admission_closed'], same.text);
+      assert.deepEqual([same.status, same.body.error, same.signed], [409, 'context_admission_closed', true], same.text);
       const again = await w.buyer.challenge();
-      assert.deepEqual([again.status, again.body.error], refused ? [500, 'tp1_participant_profile_mismatch'] : [409, 'context_job_closed'], again.text);
+      assert.deepEqual([again.status, again.body.error, again.signed], [409, 'context_job_closed', true], again.text);
     };
     await retry();
     await w.sweeps.sweep();

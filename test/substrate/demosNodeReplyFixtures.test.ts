@@ -35,11 +35,12 @@ function fetchRecording(fixture: RecordedReply) {
   }));
 }
 
-function connectedAdapter(address: string): DemosAdapter {
+async function connectedAdapter(address: string): Promise<DemosAdapter> {
   const adapter = new DemosAdapter({ rpc: RPC, chainIdentity: "test-chain" });
   vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
     chainId: null, genesisHash: "test-chain", genesisDataHash: null, source: "genesis-read",
   });
+  await adapter.initialize();
   Object.assign(adapter, { connected: true });
   vi.spyOn(adapter.raw, "getAddress").mockReturnValue(address);
   return adapter;
@@ -99,7 +100,7 @@ describe("recorded Demos node replies", () => {
   it("sends the search request in the shape the node was recorded answering", async () => {
     const fetchMock = fetchRecording(loadFixture("search-exact-one-result.json"));
     vi.stubGlobal("fetch", fetchMock);
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
 
     await adapter.resolveAnchorByName(COMMIT_NAME, "0xWriter");
 
@@ -118,7 +119,7 @@ describe("recorded Demos node replies", () => {
   it("resolves a name to the recorded storage address when the recorded owner matches", async () => {
     const found = loadFixture("storage-program-read-found.json");
     vi.stubGlobal("fetch", fetchRecording(loadFixture("search-exact-one-result.json")));
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
     vi.spyOn(adapter.raw.storagePrograms, "read").mockResolvedValue(found.body as never);
 
     await expect(
@@ -128,7 +129,7 @@ describe("recorded Demos node replies", () => {
 
   it("reports a recorded empty search as absent", async () => {
     vi.stubGlobal("fetch", fetchRecording(loadFixture("search-no-results.json")));
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
 
     await expect(
       adapter.resolveAnchorByName("dacs-fixture-no-such-program", "0xWriter"),
@@ -138,7 +139,7 @@ describe("recorded Demos node replies", () => {
   it("scans a recorded prefix search and keeps only the anchor the recorded owner holds", async () => {
     const found = loadFixture("storage-program-read-found.json");
     vi.stubGlobal("fetch", fetchRecording(loadFixture("search-prefix-three-results.json")));
-    const adapter = connectedAdapter(found.body.owner as string);
+    const adapter = await connectedAdapter(found.body.owner as string);
     vi.spyOn(adapter.raw.storagePrograms, "read").mockImplementation(async (address: string) =>
       (address === COMMIT_ADDRESS
         ? found.body
@@ -158,7 +159,7 @@ describe("recorded Demos node replies", () => {
 
   it("treats the recorded not-found read as an absent anchor", async () => {
     const missing = loadFixture("storage-program-read-not-found.json");
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
     vi.spyOn(adapter.raw.storagePrograms, "read").mockRejectedValue(notFoundError(missing));
 
     await expect(
@@ -170,7 +171,7 @@ describe("recorded Demos node replies", () => {
     const recorded = loadFixture("search-prefix-three-results.json");
     const { response, ...rest } = recorded.body;
     vi.stubGlobal("fetch", fetchRecording({ ...recorded, body: { ...rest, results: response } as RecordedReply["body"] }));
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
 
     await expect(adapter.scanOwnAnchorsByNamePrefix("dacs")).resolves.toEqual({
       status: "indeterminate",
@@ -184,7 +185,7 @@ describe("recorded Demos node replies", () => {
       ({ programName, ...row }) => ({ ...row, name: programName }),
     );
     vi.stubGlobal("fetch", fetchRecording({ ...recorded, body: { ...recorded.body, response: rows } }));
-    const adapter = connectedAdapter("0xWriter");
+    const adapter = await connectedAdapter("0xWriter");
 
     await expect(adapter.resolveAnchorByName(COMMIT_NAME, "0xWriter")).resolves.toEqual({
       status: "indeterminate",

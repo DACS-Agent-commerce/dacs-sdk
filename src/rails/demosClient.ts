@@ -67,16 +67,45 @@ function redirectsFollowed(axiosError: unknown): unknown {
 function provesNotSent(error: unknown): boolean {
   if (field(error, "attempts") !== 1) return false;
   const axiosError = field(error, "cause");
-  if (redirectsFollowed(axiosError) !== 0) return false;
+  const redirects = redirectsFollowed(axiosError);
+  // Broadcast uses axios's native Node transport with redirects disabled.
+  // It has no follow-redirects counter, unlike confirmation and other posts.
+  const directBroadcast = redirects === undefined &&
+    field(error, "name") === "TransportError" &&
+    field(axiosError, "isAxiosError") === true &&
+    field(field(axiosError, "config"), "maxRedirects") === 0 &&
+    typeof field(field(axiosError, "request"), "getHeader") === "function";
+  if (redirects !== 0 && !directBroadcast) return false;
   if (field(axiosError, "response") !== undefined) return false;
   return NOT_CONNECTED_CODES.has(field(axiosError, "code"));
 }
 
+/** How many transaction posts a watched client began, and how many of them never connected. */
+interface TransactionPostWatch {
+  begun: number;
+  neverSent: number;
+}
+
+const postWatches = new WeakMap<object, TransactionPostWatch>();
+
 /**
- * A Demos client that sends each transaction post exactly once. demosdk
- * resends a post after a 502/503/504 or a dropped connection, which would
- * submit the same signed transaction again; a failed attempt instead takes the
- * caller's unknown-outcome path. When the failure proves the post never
+ * Watches the transaction posts of a {@link createDemosClient} client from now
+ * on, in place of its earlier watch. The returned function is true only when
+ * the client began at least one and every one of them never connected; one that
+ * has no result yet may have been sent. This is the transport's own finding,
+ * so it holds whatever error demosdk makes of it for its caller.
+ */
+export function watchTransactionPosts(client: object): () => boolean {
+  const watch: TransactionPostWatch = { begun: 0, neverSent: 0 };
+  postWatches.set(client, watch);
+  return () => watch.begun > 0 && watch.neverSent === watch.begun;
+}
+
+/**
+ * A Demos client that requests zero transport retries for transaction posts.
+ * In the pinned demosdk, broadcastTx already makes one POST; this wrapper also
+ * covers other transaction post paths through `_doPost`. An ambiguous failure
+ * takes the caller's unknown-outcome path. When the failure proves the post never
  * reached the node, the client throws {@link TransactionPostNotSentError}
  * instead, and demosdk's `call` hands it back as the answer's `response`.
  * Reads keep demosdk's retries.
@@ -91,10 +120,13 @@ export function createDemosClient<C extends new () => object>(
   const post = client._doPost.bind(demos);
   client._doPost = async (url, request, headers, opts = {}) => {
     if (!isTransactionPost(request)) return post(url, request, headers, opts);
+    const watch = postWatches.get(client);
+    if (watch) watch.begun += 1;
     try {
       return await post(url, request, headers, { ...opts, retries: 0 });
     } catch (error) {
       if (!provesNotSent(error)) throw error;
+      if (watch) watch.neverSent += 1;
       throw new TransactionPostNotSentError(
         `Demos transaction post to ${url} never reached the node`,
         { cause: error },

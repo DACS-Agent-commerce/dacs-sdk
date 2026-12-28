@@ -14,7 +14,7 @@ import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixtur
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, api, evidenceInput, finalization, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, replyTo,
   sellerPublications, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
-import { allZero, createSellerWalletSession, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { PASS_WINDOW_MS, allZero, createSellerWalletSession, inSessionPass, jobCreate, passOver, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { heldOperator, manualSellerApproval, PAYMENT_EVIDENCE_JOURNAL } from './helpers/payment-evidence-test-journals.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -36,9 +36,8 @@ const { default: Database } = await import('better-sqlite3');
 
 const PORT_MEMBERS = ['authority', 'connectionAuthority', 'sessionAdmission', 'readCommitmentReceipt', 'observePayment', 'artifactAnchor', 'runCreate', 'finalize', 'close'];
 const SESSION_MEMBERS = ['effectPass', 'runInEffectPass', 'walletFactory', 'transport', 'acquireConnectionFence', 'address', 'observer', 'artifactJournal',
-  'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
+  'journalRoom', 'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
 const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
-const PASS_WINDOW_MS = 10_000;
 const AUTHORITY_DEADLINE_MS = 10_000;
 const JOB_ID = '01M5YKPJG0248H248H248H248H';
 const OTHER_CHAIN = 'd'.repeat(64);
@@ -55,19 +54,8 @@ const otherChain = (row) => (row.body?.params[0].message === 'getBlockByNumber'
   ? jsonResponse(ok({ number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } })) : undefined);
 const flush = async () => { for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve)); };
 const staticsOf = ({ source, authority, writer, vetMode }) => ({ source, authority, writer, vetMode });
-const jobCreate = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
 // The error code of a failed wallet answer envelope, or null for any other answer.
 const refusalCode = (answer) => (answer?.success === false ? answer.error?.code : null);
-
-// A pass of `session` over `fence`, opened as the host's effect boundary opens one.
-const passOver = (session, fence) => session.effectPass({ fence, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() {}, finalStop() {}, synchronousChecks: [],
-  feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
-
-// Sends `request` through `wallet` in one pass of `session` on a fence the session leased.
-async function inSessionPass(session, wallet, request) {
-  const lease = await session.acquireConnectionFence();
-  try { return await session.runInEffectPass(passOver(session, lease), () => wallet.request(request)); } finally { lease.release(); }
-}
 
 // A kit effect boundary over `binding`, with its history in `directory`.
 const boundaryOver = (binding, directory) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: () => binding.local, feeCeilingOs: finalization.feeCeilingOs,
@@ -699,6 +687,25 @@ test('a signed CREATE kept unsent is not sent once the approval waits have ended
     assert.deepEqual(await keptOf(session), kept, 'the row is still the kept one');
     await session.close();
   }
+});
+
+test('the session\'s payment-evidence journal gives a readback time for all of its node reads: when two of them take 6 s each, the executed CREATE is read back as applied and is not sent again', async (t) => {
+  const world = await walletSessionWorld(t);
+  const { session } = await world.finalize();
+  const { status, txHash } = await ensureOver(session), before = transmissions(world.node);
+  assert.equal(status, 'submitted');
+  // The client's own read deadlines are computed from performance.now(); held still, only the mocked timers move time.
+  const frozenNow = performance.now();
+  const heldClock = t.mock.method(performance, 'now', () => frozenNow);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => { mock.timers.reset(); heldClock.mock.restore(); });
+  world.node.reply = (row) => (['getTransactionStatus', 'getTxByHash'].includes(row.body?.params[0].message) ? new Promise((resolve) => { setTimeout(resolve, 6_000); }) : undefined);
+  let outcome = null, waitedMs = 0;
+  ensureOver(session).then((value) => { outcome = value; }, (error) => { outcome = error; });
+  for (; outcome === null && waitedMs < 120_000; waitedMs += 1_000) { await flush(); mock.timers.tick(1_000); }
+  assert.deepEqual(outcome, { status: 'applied', txHash });
+  assert.ok(waitedMs > 10_000, `the two reads took ${waitedMs} ms together`);
+  assert.equal(transmissions(world.node), before, 'nothing more was confirmed or broadcast');
 });
 
 // A CREATE through `session`'s walletFactory in one pass whose steps record their order in `order`; resolves the wallet's answer.

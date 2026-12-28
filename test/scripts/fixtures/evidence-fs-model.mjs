@@ -31,7 +31,7 @@ function statsOf(node) {
   const size = node.kind === "file" ? node.content.length : 0;
   return {
     dev: DEVICE, ino: node.ino, size, mtimeMs: node.mtimeMs,
-    isFile: () => node.kind === "file", isSymbolicLink: () => node.kind === "link",
+    isDirectory: () => node.kind === "dir", isFile: () => node.kind === "file", isSymbolicLink: () => node.kind === "link",
   };
 }
 
@@ -212,6 +212,8 @@ export function createEvidenceFsModel() {
       if (node.kind !== "file") throw failure("EISDIR", path);
       return Buffer.from(node.content.subarray(0, limit));
     }, { limit }),
+    // Like the bounded production listing: at most one name beyond `maxEntries`, in name order.
+    readdir: (path, maxEntries) => operation("readdir", path, () => model.listVisible(path).slice(0, maxEntries + 1), { limit: maxEntries }),
   };
   return model;
 }

@@ -164,6 +164,7 @@ function fixture(
     repeatedPayment?: boolean;
     extraSignerIsLosingBidder?: boolean;
     buyerVetPartyWithParameter?: boolean;
+    commitmentCreatedAt?: number;
   } = {},
 ) {
   const attested = deliveryMode === "attested";
@@ -481,7 +482,7 @@ function fixture(
     listingRef: listingPin,
     parties: [BUYER, SELLER, ...(extraAgreementSigner ? [OUTSIDER] : [])],
     pattern: procurement ? ("sealed-envelope" as const) : ("fixed-price" as const),
-    createdAt: NOW - 12_000,
+    createdAt: options.commitmentCreatedAt ?? NOW - 12_000,
     signature: {
       algorithm: "ed25519" as const,
       signer: SELLER,
@@ -1632,6 +1633,15 @@ describe("DACS-5 ST-11 seller completed-bundle finalization", () => {
     expect(f.provider.publishBundleBinding).not.toHaveBeenCalled();
     expect(f.buyerSign).toHaveBeenCalled();
     expect(f.sellerSign).toHaveBeenCalled();
+  });
+
+  test.each([
+    ["ahead of the commitment's block", NOW + 600_000],
+    ["behind the Agreement's own time", NOW - 600_000],
+  ])("finalizes when the seller's clock made the commitment record %s", async (_label, commitmentCreatedAt) => {
+    const f = fixture("pure", "storage", false, false, false, { commitmentCreatedAt });
+    expect((await finalizeCompletedSellerBundleCore(f.input, f.provider)).state).toBe("finalised");
+    expect(f.provider.submitSellerBundle).toHaveBeenCalledOnce();
   });
 
   test("advances an included fulfilment handoff receipt to the same finalized publication", async () => {

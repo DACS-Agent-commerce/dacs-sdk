@@ -1,6 +1,6 @@
 import { chmod, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
-import { connect, createServer as createTcpServer, type AddressInfo } from "node:net";
+import { connect, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -116,15 +116,6 @@ export async function startChainStub(balance: bigint): Promise<ChainStub> {
       server.close(() => resolve());
     }),
   };
-}
-
-/** A loopback port that nothing listens on when this returns. */
-export async function freePort(): Promise<number> {
-  const server = createTcpServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 /** True when a TCP connection to the loopback port is refused. */

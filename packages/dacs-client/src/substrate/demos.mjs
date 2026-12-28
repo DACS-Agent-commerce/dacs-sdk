@@ -29,6 +29,8 @@ const NO_SOURCE_REASON = 'native source evidence unavailable from public reader'
  * `network_identity_mismatch`, and
  * observePurchaseTransfer reports an included transfer as unavailable: this
  * reader keeps no signed native source, so it cannot settle a native purchase.
+ * An included result from observeTransfer describes the node's view.
+ * This public reader has no signed copy to compare with the transaction.
  *
  * `identityMaxBytes` and `storageMaxBytes`, when given, narrow the byte
  * limits of the genesis block reads and of each storage-program answer.
@@ -101,9 +103,9 @@ export function createDemosPublicChainReader({ rpcUrl, network, pinnedIdentity, 
     },
     readStorageProgram: (locator) => pinnedRead(undefined, () => reader.readStorageProgram(locator)),
     getAddressBalance: (address, options) => pinnedRead(undefined, () => reader.getAddressBalance(address, options)),
-    getTransactionFees: () => pinnedRead(undefined, () => reader.getTransactionFees()),
+    getTransactionFees: (options) => pinnedRead(undefined, () => reader.getTransactionFees(options)),
     networkIdentity: (options) => observePinnedIdentity(options?.signal),
-    getAddressNonce: (address) => pinnedRead(undefined, () => reader.getAddressNonce(address)),
+    getAddressNonce: (address, options) => pinnedRead(options?.signal, () => reader.getAddressNonce(address, options)),
     observePurchaseTransfer: (hash, options) => pinnedRead(options?.signal, async () => {
       const observation = await reader.observeTransfer(hash, options);
       return observation.status === 'included' ? { status: 'unavailable', reason: NO_SOURCE_REASON } : observation;

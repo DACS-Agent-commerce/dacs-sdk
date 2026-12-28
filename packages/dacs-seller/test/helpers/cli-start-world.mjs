@@ -3,6 +3,7 @@
 // holding the seller's signed Listing CREATE and answering the node's signed enrollment proofs. Fixture values prove wiring only;
 // none is a production default.
 import { readFileSync } from 'node:fs';
+import { testBlockHash } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { startCliFixtureNode } from './cli-fixture-node.mjs';
 import { entryFor, signResponse, successEnvelope, testOnlyNodeKey, unsignedResponse } from './enrollment-signing.mjs';
 import { LISTING_ID, adoptedStageFields, publishedCreate, sellerDataDirectory, signedListing, writeConfig } from './listing-publish-world.mjs';
@@ -10,9 +11,9 @@ import { LISTING_ID, adoptedStageFields, publishedCreate, sellerDataDirectory, s
 const { publishListingStage } = await import('../../src/cli/listing-publication-record.mjs');
 
 const ENROLLMENT_METHOD = 'getParticipantEnrollmentProof';
-/** The block a fixture enrollment proof is signed at; the fixture node answers every block above zero with ENROLLMENT_BLOCK_HASH. */
+/** The block a fixture enrollment proof is signed at; ENROLLMENT_BLOCK_HASH is that block's hash on the fixture node. */
 export const ENROLLMENT_HEIGHT = 120345;
-export const ENROLLMENT_BLOCK_HASH = 'b'.repeat(64);
+export const ENROLLMENT_BLOCK_HASH = testBlockHash(ENROLLMENT_HEIGHT);
 /** The published test-only enrollment attestation key `{ seedLabel, trustedNode }`. */
 export const TEST_ENROLLMENT_KEY = JSON.parse(readFileSync(new URL('../vectors/enrollment/test-public-key.json', import.meta.url), 'utf8'));
 /** Hand-set receipt fee ceilings for fixture configs. */
@@ -46,24 +47,17 @@ export function answerEnrollmentProofs(node, { entries = (claim) => [entryFor(cl
   return control;
 }
 
-// Makes `node` answer the storage program read of `native` with the program as a TP-1 node holds it, its creating transaction
-// included; the node's own answer from `applied` names no creating transaction.
-function serveStorageProgram(node, native) {
-  const answerOthers = node.intercept;
-  node.intercept = async (row) => (row.body === null && new URL(row.url).pathname === `/storage-program/${native.storageAddress}`
-    ? json(native) : answerOthers(row));
-}
-
 /**
  * The start world. Resolves `{ dataDirectory, parent, identity, config, endpoint, node, listing, published, stage5, enrollment }`:
  * the data directory and its private parent (removed after the test), the init identity double, the parsed-shape seller.json
  * written there, the CLI fixture node's endpoint and its `node` (the same replayNode instance `startCliFixtureNode` returned, with
- * `node.fetch` and `node.applied`), the seller-signed Listing, its CREATE (`published.tx` is in `node.applied` under its hash), the
+ * `node.fetch` and `node.applied`), the seller-signed Listing, its CREATE (`published.projection` is in `node.applied` under its hash), the
  * adopted stage 5 record read back through the production passive reader, and the enrollment control of `answerEnrollmentProofs`.
- * `options.config(config)` may change seller.json before it is written; `options.enrollment` is passed to `answerEnrollmentProofs`;
+ * `options.config(config)` may change seller.json before it is written; `options.listing(listing)` may change a copy of the signed
+ * Listing before its CREATE is signed and stage 5 is adopted; `options.enrollment` is passed to `answerEnrollmentProofs`;
  * `options.node.observe(fixture)` is given `startCliFixtureNode`'s own result as soon as it returns.
  */
-export async function startWorld(t, { config: change = (config) => config, enrollment: enrollmentOptions, node: nodeOptions = {} } = {}) {
+export async function startWorld(t, { config: change = (config) => config, listing: changeListing = () => {}, enrollment: enrollmentOptions, node: nodeOptions = {} } = {}) {
   const { parent, dataDirectory, identity, config: initConfig } = await sellerDataDirectory(t);
   const config = change({ ...initConfig, enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
     receiptFeeCeilings: { ...FIXTURE_RECEIPT_FEE_CEILINGS } });
@@ -71,10 +65,10 @@ export async function startWorld(t, { config: change = (config) => config, enrol
   const fixture = startCliFixtureNode(t);
   nodeOptions.observe?.(fixture);
   const { endpoint, node } = fixture;
-  const { listing } = signedListing(config);
+  const listing = structuredClone(signedListing(config).listing);
+  changeListing(listing);
   const published = publishedCreate(listing);
-  node.applied.set(published.tx.hash, structuredClone(published.tx));
-  serveStorageProgram(node, published.native);
+  node.applied.set(published.projection.hash, structuredClone(published.projection));
   const stage5 = await publishListingStage(dataDirectory, LISTING_ID, 5, await adoptedStageFields(node, listing));
   const enrollment = answerEnrollmentProofs(node, enrollmentOptions);
   return { dataDirectory, parent, identity, config, endpoint, node, listing, published, stage5, enrollment };

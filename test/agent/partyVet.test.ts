@@ -41,6 +41,7 @@ import {
   type VerifyNativeCciTlsnInput,
   type VerifyResult,
 } from "../../src/index.js";
+import { charactersNormalizedUntilSettled } from "../helpers/countReads.js";
 import { buildAgent } from "../../src/agent/Agent.js";
 import {
   createPartyVetPinFixture,
@@ -863,6 +864,38 @@ function nativeCciDisposition(
 }
 
 describe("partyVetCore durable party-level producer", () => {
+  test.each(["subject", "presenter", "carried claim"])(
+    "reads the party Vet %s across the bundle and its attempts",
+    async (field) => {
+      const request = await singleClaimRequest("job-claim-reads");
+      const harness = state();
+      await activateEffectLease(harness, request.jobId);
+      const long = (field === "carried claim" ? "beta:other?note=" : "alpha:alice?note=").padEnd(64 * 1024, "a");
+      const presenter = field === "presenter" ? long : "alpha:alice";
+      const others = Array.from({ length: 128 }, (_, i) => ({ ref: `alpha:other${i}` }));
+      const claims = [
+        ...(field === "carried claim" ? [{ ref: long }] : []),
+        ...others,
+        { ref: "alpha:alice", expiresAt: NOW - 1 },
+      ];
+      const identityBundle = await bundle(presenter, [], claims);
+      const attempt = request.attempts[0]!;
+      const subjects = field === "carried claim" ? others.map(({ ref }) => ref) : [];
+      subjects.push(field === "subject" ? long : "alpha:alice");
+      const input = {
+        ...request, identityBundle, evaluatedParty: presenter,
+        requirement: { ...request.requirement, primaryClaimSelector: "alpha" },
+        attempts: subjects.map((claimSubject, index) => ({
+          ...attempt, claimSubject, requirementPath: { kind: "required" as const, index },
+        })),
+      };
+      const read = await charactersNormalizedUntilSettled(async () => {
+        await expect(partyVetCore(input, deps(harness))).rejects.toThrow("expired presenter clamp");
+      });
+      expect(read).toBeLessThan(32 * long.length);
+    },
+  );
+
   test("produces one two-result CVR for required=[alpha,beta]", async () => {
     const harness = state();
     const alpha = "alpha:alice";

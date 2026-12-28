@@ -1,0 +1,21 @@
+// The seller.json refusal class, in a module that imports nothing, so the command line can recognise it without loading the
+// config parser and what it imports.
+
+/**
+ * A refused seller.json or Listing: `code` says why, `field` is the key path at
+ * fault ('$' for the whole document), `cause` keeps the underlying error and
+ * `canonical` (origins only) gives the spelling that would have been accepted.
+ */
+export class SellerConfigError extends TypeError {
+  constructor(code, field, cause, canonical) {
+    super(`${code}{${field}}`, cause === undefined ? undefined : { cause });
+    if (code === 'seller_config_invalid' && field === 'listing.deadlineSecAfterCommit') {
+      this.hint = 'Set listing.deadlineSecAfterCommit to at least 61 seconds. The seller needs more than 60 seconds left to sign a commitment.';
+      this.message += ' ' + this.hint;
+    }
+    this.name = 'SellerConfigError';
+    this.code = code;
+    this.field = field;
+    if (canonical !== undefined) this.canonical = canonical;
+  }
+}

@@ -1,6 +1,6 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
-import { connect, createServer, type AddressInfo } from "node:net";
+import { connect } from "node:net";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -11,6 +11,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from "@kynesyslabs/dacs/wire";
 
 import { dacsWalletSpendLineageKeyV1, dacsWalletSpendPolicyHashV1 } from "../src/walletSpendPostgres.js";
 import { createDacsRemoteWalletSpendAuthorityV2 } from "../src/walletSpendRemote.js";
+import { holdPorts } from "../../../test/helpers/held-ports.mjs";
 import {
   DEMOS_NODE_URL,
   DEMOS_WALLET,
@@ -94,14 +95,6 @@ async function listening(service: Run): Promise<string> {
   const started = await service.started;
   if (typeof started !== "object" || started === null) throw new Error(`exited ${started}: ${service.stderr()}`);
   return started.url;
-}
-
-async function freePort(): Promise<number> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return port;
 }
 
 function portRefused(port: number): Promise<boolean> {
@@ -233,9 +226,9 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
 
   it("refuses to start on a missing setting, a mainnet policy, a wrong chain or a damaged witness", async () => {
     const { stub, settings } = await fixture();
-    const port = await freePort();
+    const { closed: port, reserved } = await holdPorts();
     const environment = { ...settings.environment, DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}` };
-    const refusedWith = async (changed: Record<string, string | undefined>, reasonCode: string) => {
+    const refusedWith =async (changed: Record<string, string | undefined>, reasonCode: string) => {
       const service = run(changed);
       await expect(service.exited).resolves.toBe(1);
       expect(JSON.parse(service.stderr().trim())).toMatchObject({ status: "refused", reasonCode });
@@ -255,7 +248,12 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
     expect(existsSync(settings.dataDirectory)).toBe(false);
 
     stub.state.chainId = "0x14a34";
-    const provisioned = run(environment);
+    // With nothing else to refuse, the same start reaches the port, so each refusal above comes before the service listens.
+    await refusedWith(environment, "wallet-spend-testnet-authority-listen-failed");
+    expect(existsSync(settings.dataDirectory)).toBe(false);
+    // The same settings on a port the service can listen on.
+    const servable = { ...environment, DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${reserved}` };
+    const provisioned = run(servable);
     await listening(provisioned);
     provisioned.child.kill("SIGTERM");
     await provisioned.exited;
@@ -264,7 +262,7 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
     const text = readFileSync(head, "utf8");
     const signed = text.indexOf("\"stateHash\":\"") + "\"stateHash\":\"".length;
     writeFileSync(head, `${text.slice(0, signed)}${text[signed] === "0" ? "1" : "0"}${text.slice(signed + 1)}`);
-    await refusedWith(environment, "wallet-spend-file-witness-record-damaged");
+    await refusedWith(servable, "wallet-spend-file-witness-record-damaged");
   });
 
   /** A DEM-only service's settings over an approved-identity node stub, with the node routed in the child. */
@@ -273,19 +271,17 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
     const settings = await serviceSettings({ rpcUrl: "https://base-sepolia.unused.example/" });
     cleanups.push(() => settings.remove());
     const lane = await demosLaneSettings({ root: settings.root, rpcUrl: DEMOS_NODE_URL });
-    const port = await freePort();
     const environment = {
-      ...withoutX402Lane(settings.environment), ...lane.environment, DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}`,
-      DACS_TEST_DEMOS_NODE_TARGET: node.url,
+      ...withoutX402Lane(settings.environment), ...lane.environment, DACS_TEST_DEMOS_NODE_TARGET: node.url,
     };
     const start = (changed: Record<string, string> = {}) => run({ ...environment, ...changed }, [], [
       "--import", pathToFileURL(join(PACKAGE_DIRECTORY, "test/helpers/routeDemosNodeFetch.mjs")).href,
     ]);
-    return { settings, dataDirectory: lane.dataDirectory, port, start };
+    return { settings, dataDirectory: lane.dataDirectory, start };
   }
 
   it("the bin starts a DEM lane only against the approved testnet", async () => {
-    const { settings, port, start } = await demFixture();
+    const { settings, start } = await demFixture();
     const service = start();
     const started = await service.started;
     expect(started, service.stderr()).toMatchObject({
@@ -305,11 +301,16 @@ describe("testnet wallet-spend authority process", { timeout: 60_000 }, () => {
       [{ DACS_PAY_DEM_WALLET_AUTHORITY_POLICY_FILE: baseSepoliaPolicy }, "wallet-spend-testnet-authority-network-refused"],
       [{ DACS_TEST_DEMOS_NODE_TARGET: otherNetwork.url }, "wallet-spend-testnet-authority-demos-network-mismatch"],
       [{ DACS_TEST_DEMOS_NODE_TARGET: await closedPortUrl() }, "wallet-spend-testnet-authority-demos-node-unavailable"],
+      // The approved testnet again: only this start reaches the port, so each refusal above comes before the service listens.
+      [{}, "wallet-spend-testnet-authority-listen-failed"],
     ];
+    // No program can listen on this port: a start that got past its refusal would end with listen-failed instead.
+    const { closed: port } = await holdPorts();
     for (const [changed, reasonCode] of refusals) {
-      const refused = start(changed);
+      const refused = start({ DACS_WALLET_AUTHORITY_URL: `http://127.0.0.1:${port}`, ...changed });
       expect(await refused.exited, `${reasonCode}: ${refused.stdout()}${refused.stderr()}`).toBe(1);
       expect(JSON.parse(refused.stderr().trim())).toMatchObject({ status: "refused", reasonCode });
+      expect(refused.stdout()).not.toContain("listening");
       expect(await portRefused(port)).toBe(true);
     }
   });

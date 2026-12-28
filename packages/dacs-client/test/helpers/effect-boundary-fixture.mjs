@@ -24,9 +24,12 @@ export function controlledClock() {
   return { now: () => at, setTimer: (fn, ms) => { timers.set(++id, { fn, at: at + ms }); return id; },
     clearTimer: key => timers.delete(key), advance: ms => { at += ms; for (const [key, timer] of timers) if (timer.at <= at) { timers.delete(key); timer.fn(); } }, timers };
 }
-export async function boundaryWorld(t) {
+/** With `own` (see own-network.mjs) the boundary is bound to that network's node; call it under that network. */
+export async function boundaryWorld(t, own = null) {
   setPurchaseAdmission('testnet-tp1');
-  const bound = await bindFixture();
+  const local = own && { endpoint: own.endpoint, transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
+  const bound = await bindFixture(own ? { record: own.rig.record, local, readAuthority: own.authority } : {});
+  Object.assign(bound.current, local);
   const directory = mkdtempSync(join(tmpdir(), 'client-eb-'));
   const path = join(directory, 'wallet.sqlite');
   const world = { ...bound, clock: controlledClock(), stopped: false, revision: 1, approval: { rev: 1, open: true },

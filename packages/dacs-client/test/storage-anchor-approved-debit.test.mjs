@@ -3,7 +3,9 @@
 // expected figures are written out here from the fixture's settings. No network or funds.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { anchorRequest, memoryAnchorJournal, startAnchorFixture } from './helpers/dacs-storage-anchor-wallet-fixture.mjs';
+import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
+import { FIXTURE_IDENTITY, anchorRequest, memoryAnchorJournal, startAnchorFixture } from './helpers/dacs-storage-anchor-wallet-fixture.mjs';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { loadNodeDemos } from '../src/wallet/node-demos-loading.mjs';
 import { createSdkWalletSession } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 
@@ -73,6 +75,14 @@ test('the approved debit total is the sum of its parts and matches what was sign
     for (const { networkFee, rpcFee, expected } of FEE_CASES) {
       await t.test(`postFork=${postFork} networkFee=${networkFee} rpcFee=${rpcFee}`, async (s) => {
         const w = await world(s, { postFork, networkFee, rpcFee });
+        if (!postFork) {
+          const answer = await w.send();
+          assert.equal(answer.success, false, JSON.stringify(answer));
+          assert.equal(answer.error.code, 'os_denomination_required');
+          assert.equal(w.chain.record.accepted.length, 0);
+          assert.equal(w.memory.snapshot().length, 0);
+          return;
+        }
         const { debit } = (await sendOnce(w)).approved;
         assert.deepEqual(debit, expected);
         const parts = DEBIT_KEYS.slice(0, -1).reduce((sum, key) => sum + BigInt(debit[key]), 0n);
@@ -86,6 +96,18 @@ test('the approved debit total is the sum of its parts and matches what was sign
       });
     }
   }
+});
+
+test('a CREATE the wallet signed is rebuilt from the form a node returns it in', async (t) => {
+  const w = await world(t);
+  await sendOnce(w);
+  const [{ hash, content, signature }] = w.chain.record.accepted, { transaction_fee: fee } = content;
+  assert.deepEqual([content.amount, fee.network_fee, fee.rpc_fee, fee.additional_fee], ['0', '2000000000', '3000000000', '0'], 'the wallet signs the amount and the fees as text');
+  const answer = nodeTransactionAnswer({ hash, content, signature });
+  assert.deepEqual([typeof answer.content.amount, typeof answer.content.transaction_fee.network_fee, typeof answer.content.nonce], ['number', 'number', 'string']);
+  const rebuilt = rebuildDemosSignedTransaction({ hash, transaction: answer, network: NETWORK, chainIdentity: FIXTURE_IDENTITY });
+  assert.equal(JSON.stringify(rebuilt?.content), JSON.stringify(content));
+  assert.deepEqual([rebuilt.hash, rebuilt.signature], [hash, signature]);
 });
 
 test('the recorded approved debit is what the approver was shown before anything was signed', async (t) => {

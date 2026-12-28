@@ -250,7 +250,7 @@ function payDemProtocol() {
   };
 }
 
-async function fixture() {
+async function fixture(agreementTime = NOW - 15_000) {
   const buyerIdentity = identity(BUYER, BUYER_EVM);
   const sellerIdentity = identity(SELLER, SELLER_EVM);
   const listingUnsigned = {
@@ -338,8 +338,10 @@ async function fixture() {
     selectedRail: structuredClone(listing.acceptedRails![0]!),
     payoutBindings: [{ railId: "x402:test", phaseIndex: 2,
       payeeAddress: SELLER_EVM }],
-    generatedAt: NOW - 15_000,
+    generatedAt: agreementTime,
   });
+  // The deadline counts from the commitment's block, so a buyer whose clock is ahead asks for less time than the Listing allows.
+  unsignedAgreement.terms.deadline = NOW - 15_000 + listing.terms.deadlineSecAfterCommit! * 1_000;
   const agreement = await signFixedPriceAgreement(
     unsignedAgreement,
     { party: BUYER, algorithm: "ed25519", sign: (bytes) =>
@@ -654,8 +656,8 @@ async function payDemFixture() {
     preliminaryRequest, rail, receipts };
 }
 
-async function x402AuditHarness() {
-  const f = await fixture();
+async function x402AuditHarness(agreementTime?: number) {
+  const f = await fixture(agreementTime);
   const root = mkdtempSync(join(tmpdir(), "dacs-buyer-audit-"));
   roots.push(root);
   const database = await openDacsNodeSqliteDatabase({
@@ -859,6 +861,21 @@ describe("fixed-price x402 buyer audit reconstruction", () => {
       authenticated,
       request: exactRequest,
     })).rejects.toMatchObject({ reasonCode: "buyer-audit-native-finality-invalid" });
+  });
+
+  it.each([
+    ["the delivery's block", NOW - 1_000],
+    ["every block of the purchase", NOW - 500],
+  ])("accepts a delivered purchase when the buyer's clock was ahead of %s", async (_label, agreementTime) => {
+    const { audit, authenticated, f } = await x402AuditHarness(agreementTime);
+    const { input } = await audit.bundleTransport.resolveVerification({ authenticated, request: f.preliminaryRequest });
+    expect(input.session).toMatchObject({ startedAt: agreementTime, lastUpdatedAt: agreementTime });
+    expect(input.session.phaseResults[3]!.invokedAt).toBe(f.deliveryEvidence.observedAt);
+    const request = prepareCompletedSellerBundleCounterSignatureRequest({
+      ...input,
+      seller: { ...input.seller, signer: async (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)) },
+    });
+    expect(request.signedScope).toMatchObject({ jobId: JOB_ID, finalisedAt: NOW });
   });
 
   it("rejects evidence whose finality echo differs from authenticated policy", async () => {

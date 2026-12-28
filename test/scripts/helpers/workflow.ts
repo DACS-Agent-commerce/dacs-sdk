@@ -72,3 +72,50 @@ export function runBash(args: string[], options: { cwd: string; env: Record<stri
   return spawnSync("bash", ["--norc", "--noprofile", ...args], { cwd: options.cwd, encoding: "utf8",
     env: { HOME: options.cwd, ...options.env } });
 }
+
+type ReleaseCommandResult = { exitCode: number; signal: NodeJS.Signals | null; timedOut: boolean; stdout: string; stderr: string; cause?: Error & { code?: string } };
+type ReleaseCommandModule = {
+  runReleaseCommand(command: string, args: string[], options: { cwd: string; env: Record<string, string>; seconds: number; maxOutputBytes: number }): Promise<ReleaseCommandResult>;
+};
+// Loaded by path: the scripts are plain JavaScript, which the strict TypeScript project does not import statically.
+const releaseCommandPath = "../../../scripts/release-command.mjs";
+const BOUNDED_BASH_OUTPUT_MAX_BYTES = 16 * 1024 * 1024;
+const GROUP_PROBE_INTERVAL_MS = 20;
+
+/**
+ * `runBash` in a process group of its own: at `seconds` the group gets SIGTERM, then SIGKILL, and the result comes only once
+ * the output pipes close. Output over `maxOutputBytes` kills the group and sets `cause.code` `output_oversized`. `status`
+ * is the exit code, 124 on timeout.
+ */
+export async function runBashBounded(args: string[], options: { cwd: string; env: Record<string, string>; seconds: number; maxOutputBytes?: number }) {
+  const { runReleaseCommand }: ReleaseCommandModule = await import(releaseCommandPath);
+  const { exitCode, ...result } = await runReleaseCommand("bash", ["--norc", "--noprofile", ...args], { cwd: options.cwd,
+    env: { HOME: options.cwd, ...options.env }, seconds: options.seconds, maxOutputBytes: options.maxOutputBytes ?? BOUNDED_BASH_OUTPUT_MAX_BYTES });
+  return { status: exitCode, ...result };
+}
+
+const groupPresent = (id: number) => {
+  try {
+    process.kill(-id, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+};
+
+/**
+ * Sends SIGKILL to each process group in `ids` and resolves once none of them is left. Throws `process group <id> still
+ * present` when one outlives `waitMs`.
+ */
+export async function endProcessGroups(ids: number[], { waitMs = 5_000 } = {}) {
+  for (const id of ids) {
+    try { process.kill(-id, "SIGKILL"); } catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
+  }
+  for (let waited = 0; ; waited += GROUP_PROBE_INTERVAL_MS) {
+    const present = ids.find(groupPresent);
+    if (present === undefined) return;
+    if (waited >= waitMs) throw new Error(`process group ${present} still present`);
+    await new Promise((resolve) => setTimeout(resolve, GROUP_PROBE_INTERVAL_MS));
+  }
+}

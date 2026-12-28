@@ -9,6 +9,7 @@ import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import {
   canonicalDemosAgentPublicKey,
   parseCanonicalClaimReference,
@@ -172,10 +173,8 @@ function snapshotListingArtifact(
 
 /**
  * Authenticate a structurally valid Listing without applying its admission
- * clock. A caller may use this narrower gate only after it has proven an
- * exact, cryptographically authenticated Agreement and successful payment for
- * the requested job. Discovery uses verifyReadableListingArtifact below, which
- * applies the DACS-1 §6.3.4 fresh-admission clock policy.
+ * clock. Callers reach this only through verifyReadableListingArtifact below,
+ * which first applies the DACS-1 §6.3.4 fresh-admission clock policy.
  */
 async function authenticateListingSnapshot(
   raw: Record<string, unknown>,
@@ -225,11 +224,12 @@ async function authenticateListingSnapshot(
     ARTIFACT_SEPARATORS.Listing,
     {
       // DACS-1 §6.3.4: signer MUST occur in seller.identity.claims.
-      isSignerAuthorized: (_artifact, signature) =>
-        readable.listing.seller.identity.claims.some(
-          (claim) =>
-            sameCanonicalClaimIdentity(claim.ref, signature.signer),
-        ),
+      isSignerAuthorized: (_artifact, signature) => {
+        const signer = claimIdentityKey(signature.signer);
+        return readable.listing.seller.identity.claims.some(
+          (claim) => claimIdentityKey(claim.ref) === signer && signer !== null,
+        );
+      },
       resolvePublicKey: async (signature) => {
         const parsedSigner = parseCanonicalClaimReference(signature.signer);
         if (parsedSigner === null) return null;
@@ -251,17 +251,6 @@ async function authenticateListingSnapshot(
     },
   );
   return verdict.status === "valid" ? readable : null;
-}
-
-export async function authenticateReadableListingArtifact(
-  raw: Record<string, unknown>,
-  deps: DiscoverDeps,
-): Promise<ReadableListing | null> {
-  const capturedDeps = captureDiscoverDeps(deps);
-  const snapshot = snapshotListingArtifact(raw);
-  return snapshot
-    ? authenticateListingSnapshot(snapshot, capturedDeps)
-    : null;
 }
 
 /**

@@ -113,19 +113,9 @@ async function refusedFacts({ lane, move, target, reached, moved, released, outc
     effects: effectsAt(target.logicalAddress, operationId), readBack: await readBack(target), ...more };
 }
 
-// The first value of `read()` that is not undefined, read every 20 ms for at most 3 s: inside the 10 s bound of a parked read.
-async function within(read) {
-  for (let waited = 0; waited <= 3000; waited += 20) {
-    const value = read();
-    if (value !== undefined) return value;
-    await new Promise((resolve) => { setTimeout(resolve, 20); });
-  }
-  throw new Error('TEST no seller-state row matched within 3000 ms');
-}
-
 // Jobs A and B, committed and paid by one transfer. B's payment request observes the transfer and waits at the barrier; A's
-// delivery evidence CREATE is then parked at its final authority read. B is released and binds the shared settlement through the
-// host's admission while A stays parked; then A's read is released as a refusal.
+// delivery evidence CREATE is then parked at its final authority read. B is released, and another payment phase of A contests the
+// settlement while A stays parked; then A's read is released as a refusal.
 async function claimRow() {
   const target = LANES.evidence;
   const { job: first } = await world.job.runTo('commitment', { jobId: JOB_ID });
@@ -141,7 +131,8 @@ async function claimRow() {
   const parked = world.settlementRow(shared.settlementId);
   const parkedAt = world.trace.events().length;
   barrier.release();
-  const bound = await within(() => { const row = world.settlementRow(shared.settlementId); return row?.claims.length === 2 ? row : undefined; });
+  world.contestSettlement(first.jobId);
+  const bound = world.settlementRow(shared.settlementId);
   const released = await hold.release({ ending: 'refusal' }).catch((error) => ({ error: error.message }));
   const outcomeB = await answeredB;
   const secondCreates = {};

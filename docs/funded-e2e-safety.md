@@ -66,11 +66,11 @@ wallets and a new run id. Marker outcomes are write-once only through this
 helper, remain owner-editable files, and are diagnostics rather than settlement
 or DACS proof.
 
-For direct, non-funded use of the low-level rail, `createPayDemRail`'s
-`journalPreparedTransfer` hook is optional. Omitting it does not make an
-individual call retry; the rail still submits once and observes inclusion by its
-precomputed canonical hash. It does mean the low-level rail has no durable
-hash/nonce recovery record after process loss. Cross-process at-most-once use
+For direct, non-funded use of the low-level rail, pass the
+`journalPreparedTransfer` hook to `createPayDemRail` or to the `settle` call;
+without one `settle` signs nothing. The rail calls it before the confirmation,
+the first call that gives the node the signed transfer, so the hash and nonce
+survive process loss from then on. Cross-process at-most-once use
 must wrap it with `payDemSettle` and supply a durable `SettlementIdempotencyStore`.
 The bridge refuses construction without a supplied settlement store, and
 refuses a rail built without the hook unless the caller passes
@@ -105,16 +105,12 @@ or signed transaction and does not authorize a new native transfer.
 Non-observation, absence without an independent replay fence, or an ambiguous
 transaction must never cause an automatic broadcast.
 
-Hash-first observation has a finite wait even when demosdk's broadcast promise
-or a status call never settles. A pending JavaScript promise alone does not keep
-Node alive, but demosdk 4.0.16 does not expose cancellation or a request timeout
-for the underlying Axios broadcast, status, or nonce reads. An active socket may
-outlive the SDK result and keep the process open. The operator may terminate
-that process after preserving the durable records; termination never authorizes
-a rerun. One SDK broadcast invocation may also contain demosdk's internal
-retries of the same signed transaction on selected transport errors. Those
-attempts retain one hash and nonce; the SDK does not invoke broadcast again
-after ambiguity.
+Hash-first observation has its own deadline. Demos SDK 4.0.35 defaults to
+120 seconds per HTTP attempt and can retry reads. It never retries
+`broadcastTx`. A request may still be in flight when observation ends.
+If the acknowledgement is lost, preserve the durable records and reconcile
+the original transaction hash with read-only queries. Terminating the
+process never authorizes a rerun.
 
 All persisted inputs, including operation, run id and marker details, must be
 public reconciliation facts. Never pass private keys, mnemonics, credentials,

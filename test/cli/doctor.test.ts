@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { readFileSync } from "node:fs";
 
 import { formatDoctorText, redactRpcUrl, runDoctor } from "../../src/cli/index.js";
 
@@ -29,11 +28,10 @@ describe("dacs doctor", () => {
     const report = await runDoctor({ offline: true, nodeVersion: "v20.10.0" });
 
     expect(report.exitCode).toBe(1);
-    expect(report.checks.find((c) => c.id === "runtime.node")?.status).toBe("fail");
-    const packageJson = JSON.parse(readFileSync(new URL("../../package.json", import.meta.url), "utf8")) as {
-      engines: { node: string };
-    };
-    expect(report.checks.find((c) => c.id === "runtime.node")?.data?.required).toBe(packageJson.engines.node);
+    const runtime = report.checks.find((c) => c.id === "runtime.node");
+    expect(runtime?.status).toBe("fail");
+    expect(runtime?.data?.required).toBe("^22.22.2 || ^24.15.0");
+    expect(runtime?.remediation).toBe("Use Node ^22.22.2 || ^24.15.0.");
   });
 
   it("accepts the exact supported Node runtime ranges", async () => {

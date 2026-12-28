@@ -212,7 +212,7 @@ test('approveAhead checks the kit operation guard and a synchronous stop before 
   const outcome = await settled(w.publishListing());
   assert.ok(outcome.codes?.includes('stop_check_invalid'), `a stop check that answers a promise: ${outcome.text}`);
   const after = w.world.node.reads.slice(reads);
-  assert.equal(after.at(-1), 'getAddressNonce', `the last node read is phase 1's nonce read, so the capture made none: ${after}`);
+  assert.deepEqual(after.slice(after.lastIndexOf('getAddressNonce')), ['getAddressNonce', 'getNetworkInfo'], `the last node reads are phase 1's nonce read and its read of the signature form in force, so the capture made none: ${after}`);
   assert.deepEqual([asked, w.manualLines().length, w.effects().signatures, w.world.executeStages()], [0, 0, 0, 0]);
 });
 

@@ -20,9 +20,12 @@ export function receiptReader(read = () => 'valid') {
   return Object.assign(read, { chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity });
 }
 
-/** `early: true` commits on the buyer's signature, so the job holds an early commitment and no ordinary one. */
-export async function wireContinuationFixture(t, { early = false } = {}) {
-  const f = await commitmentFixture(t, { publicEndpoint: 'https://seller.example.invalid', early });
+/**
+ * `early: true` commits on the buyer's signature, so the job holds an early commitment and no ordinary one. `notAfter`, when
+ * given, ends the window of the Listing the agent commits against.
+ */
+export async function wireContinuationFixture(t, { early = false, notAfter } = {}) {
+  const f = await commitmentFixture(t, { publicEndpoint: 'https://seller.example.invalid', early, notAfter });
   const rows = new Map(), publications = [];
   const readRetained = async ({ logicalAddress }) => structuredClone(rows.get(logicalAddress) ?? { status: 'absent' });
   f.config.nativeArtifactAnchor = {
@@ -57,8 +60,12 @@ export async function wireContinuationFixture(t, { early = false } = {}) {
     agent: () => agent, reopen: async () => { agent.close(); agent = await f.open(); } };
 }
 
-/** The wire context of a seller over `store` and `agent`, made by `createWireContext` as the handler requires, with the buyer that signs for it. */
-export async function wireRouteFixture(t, { agent, listing, buyer, seller, store, now, readCommitmentReceipt = receiptReader(), leaseMs = 300000, requireDelegation = false }) {
+/**
+ * The wire context of a seller over `store` and `agent`, made by `createWireContext` as the handler requires, with the buyer that signs for it.
+ * `publicEndpoint` is the endpoint the seller's discovery document (`buyerWire.document`) is signed for; the Listing's own origin by default.
+ */
+export async function wireRouteFixture(t, { agent, listing, buyer, seller, store, now, readCommitmentReceipt = receiptReader(), leaseMs = 300000, requireDelegation = false,
+  publicEndpoint = new URL(listing.seller.publicEndpoint).origin, readAuthority }) {
   const directory = await mkdtemp(join(tmpdir(), 'TEST-wire-fixture-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const evidenceFor = async (path, id) => {
@@ -66,7 +73,7 @@ export async function wireRouteFixture(t, { agent, listing, buyer, seller, store
     const texts = agent.continuationEvidenceOf(id);
     return { commitment: Buffer.from(texts.commitmentText), agreement: Buffer.from(texts.agreementText), signedListing: Buffer.from(JSON.stringify(listing)) };
   };
-  const createBuyer = () => wireBuyer({ buyer, seller, listingPin: listingPin(listing), clock: now, publicEndpoint: new URL(listing.seller.publicEndpoint).origin, readCommitmentReceipt, evidenceFor });
+  const createBuyer = () => wireBuyer({ buyer, seller, listingPin: listingPin(listing), clock: now, publicEndpoint, readCommitmentReceipt, evidenceFor, readAuthority });
   const buyerWire = await createBuyer();
   const signedListing = admitWireArtifact(Buffer.from(JSON.stringify(listing)));
   const journal = openWireRequestJournal(directory, { leaseMs, clock: now });

@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { createAuthorityFixture } from '../fixtures/tp1-authority-reader.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 import { recordingApproval } from './payment-evidence-approval-double.mjs';
@@ -18,17 +19,34 @@ export const T0 = 1793102400000;
 export const finalization = Object.freeze({ stopped: () => false, feeCeilingOs: '50000000000' });
 export const mnemonicBytes = () => new TextEncoder().encode(entropyToMnemonic(new Uint8Array(32).fill(3), wordlist));
 export const ok = response => ({ result: 200, response, require_reply: false, extra: null });
+/** The scripted node's getNetworkInfo answer, with `forks` over its own fork rows. */
+export function networkInfo({ version, room10, reportedHeight }, forks = {}) {
+  const rows = { osDenomination: { activated: true }, signatureDomain: { activated: false }, ...(room10 === null ? {} : { referenceBlockRoom10: { activated: room10 } }), ...forks };
+  return ok({ forks: Object.fromEntries(Object.entries(rows).map(([name, row]) => [name, { ...row, currentHeight: reportedHeight }])), chainId: 1, nodeVersion: { version } });
+}
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 export const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));
-export function scriptedNode() {
-  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null };
+/**
+ * `head` answers getLastBlockNumber and `reportedHeight` is the height beside each fork, always apart from it; `afterHeadRead(count)` runs after each head
+ * answer is made. `version` is the node's version, and `room10` lists its referenceBlockRoom10 fork with that state (null: not listed).
+ * `node.blockAt` is the time, in milliseconds, that its blocks show; `T0` until a test sets it. With `own` (see own-network.mjs) that network's node answers for its chain.
+ */
+export function scriptedNode(own = null) {
+  // Tests copy this function's text into a child program, so it uses nothing but the answers imported above and Node itself. The hash
+  // below is that of `testBlockHash` in node-transaction-answer.mjs.
+  const { createHash } = process.getBuiltinModule('node:crypto');
+  const blockHash = number => (Number(number) === 1 ? 'b'.repeat(64) : createHash('sha256').update(`TEST-block:${number}`).digest('hex'));
+  // `blockHash(number)` is the hash of a block above zero. Each has its own and names the one before it, as every node does. A world with blocks
+  // of its own replaces it. `blockOf(tx)` is the block an applied transaction is included in. A world whose payments have blocks of their own replaces it.
+  const node = { calls: [], broadcasts: [], confirms: [], applied: new Map(), mode: 'accept', nonce: 0, intercept: null, blockOf: () => 1, blockHash,
+    head: 1, headReads: 0, reportedHeight: 7, afterHeadRead: null, version: '0.9.8', room10: null };
   // The recorded answers, with only the world's own values put in: its block number, hash, chain identity, clock and applied
   // transactions, and for the name page one recorded row per applied storage CREATE of that name.
   const recordedAnswer = message => JSON.parse(recordedReads.reads.find(read => read.message === message).rawAnswer);
   const recordedBlock = number => {
     const answer = recordedAnswer('getBlockByNumber');
-    Object.assign(answer.response, { number, hash: 'b'.repeat(64) });
-    Object.assign(answer.response.content, { timestamp: Math.floor(T0 / 1000), previousHash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, ordered_transactions: [...node.applied.keys()] });
+    Object.assign(answer.response, { number, hash: node.blockHash(number) });
+    Object.assign(answer.response.content, { timestamp: Math.floor((node.blockAt ?? T0) / 1000), previousHash: Number(number) === 1 ? TP1_APPROVED_IDENTITY_RECORD.chainIdentity : node.blockHash(number - 1), ordered_transactions: [...node.applied.keys()] });
     return answer;
   };
   const recordedNamePage = ({ query, options } = {}) => {
@@ -41,20 +59,22 @@ export function scriptedNode() {
       .slice(options.offset, options.offset + options.limit).map(tx => ({ ...row, programName: query, storageAddress: tx.content.to }));
     return answer;
   };
+  const applied = tx => nodeTransactionAnswer(tx, { blockNumber: node.blockOf(tx) });
+  const storageHistory = address => [...node.applied.values()].filter(tx => tx.content.from === address && tx.content.type === 'storageProgram').reverse().map(applied);
   node.fetch = async (url, init) => {
     const body = init.body === undefined ? null : JSON.parse(init.body), call = body?.params[0];
     const row = { url: String(url), body, headers: { ...init.headers }, redirect: init.redirect };
     node.calls.push(row);
     const intercepted = await node.intercept?.(row);
     if (intercepted) return intercepted;
+    if (own?.answers(call?.message)) return fetch(url, init);
     let answer;
     if (body === null) {
       // The storage program read: the program an applied storage CREATE made, or a 404.
       const address = new URL(url).pathname.split('/storage-program/')[1];
       const created = [...node.applied.values()].find(tx => tx.content.to === address && tx.content.data?.[0] === 'storageProgram');
       if (!created) return new Response('{}', { status: 404, headers: { 'content-type': 'application/json' } });
-      const operation = created.content.data[1];
-      answer = { success: true, data: operation.data, owner: created.content.from, programName: operation.programName, storageAddress: address, metadata: operation.metadata };
+      answer = nodeStorageAnswer(created);
     } else if (body.method === 'nodeCall') {
       const { message, data } = call;
       if (message === 'getBlockByNumber') answer = data.blockNumber === 0
@@ -62,9 +82,11 @@ export function scriptedNode() {
       else if (message === 'searchStoragePrograms') answer = recordedNamePage(data ?? {});
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
       else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 0, additionalFee: 0 });
-      else if (message === 'getNetworkInfo') answer = ok({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1 });
-      else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 }) : { result: 400, response: 'error' };
+      else if (message === 'getLastBlockNumber') { answer = ok(node.head); node.afterHeadRead?.(++node.headReads); }
+      else if (message === 'getNetworkInfo') answer = networkInfo(node);
+      else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: node.blockOf(node.applied.get(data.hash)) } : { state: 'unknown' });
+      else if (message === 'getTxByHash') answer = node.applied.has(data.hash) ? ok(applied(node.applied.get(data.hash))) : { result: 400, response: 'error' };
+      else if (message === 'getTransactionHistory') answer = ok(nodeHistoryPage(storageHistory(data.address), data));
       else throw new Error('TEST-unscripted-node-read:' + message);
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));
@@ -80,25 +102,27 @@ export function scriptedNode() {
       else {
         node.applied.set(tx.hash, structuredClone(tx)); node.nonce = tx.content.nonce;
         if (node.mode === 'drop') throw new Error('TEST-acknowledgement-lost');
-        answer = ok({ message: 'TEST-accepted' });
+        answer = { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } };
       }
     }
     return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
   };
   return node;
 }
-export async function world(t, { held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {}, sessionOptionsFor = async () => ({}) } = {}) {
+/** With `own` (see own-network.mjs) the session is bound to that network's node; call it under that network. */
+export async function world(t, { own = null, held = false, journalWrap = x => x, ownerWrap = x => x, createSession = api.createNodeWalletSession, sessionOptions = {}, sessionOptionsFor = async () => ({}) } = {}) {
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
   const dir = mkdtempSync(join(tmpdir(), 'node-wallet-session-')), path = join(dir, 'journal.sqlite');
-  const node = scriptedNode(), authority = createAuthorityFixture(), key = mnemonicBytes();
+  const node = scriptedNode(own), authority = createAuthorityFixture(), key = mnemonicBytes();
+  const network = own ? { endpoint: own.endpoint, chainIdentity: own.rig.chain.genesisHash } : { endpoint: 'https://rpc.example.invalid/' };
   let journal, session;
   const owners = [], sessions = [];
   const clock = { now: () => T0 };
   async function start() {
     journal = openDurableWalletJournal({ path, mode: journal ? 'open' : 'create' });
-    const owner = ownerWrap(api.createNodeTransportOwner({ endpoint: 'https://rpc.example.invalid/', transportAuthority: 'vector-authority', fetchImpl: node.fetch }));
+    const owner = ownerWrap(api.createNodeTransportOwner({ ...network, transportAuthority: 'vector-authority', fetchImpl: node.fetch }));
     owners.push(owner);
-    const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: authority.read });
+    const binding = await bindTp1Profile({ record: own?.rig.record ?? TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: own?.authority ?? authority.read });
     const admission = { binding, currentLocal: owner.currentLocal };
     // A seller composition requires the host's proof that it owns the state directory and its payment-evidence approval ledger.
     const sellerInputs = createSession === api.createNodeSellerComposition
