@@ -190,9 +190,10 @@ test('a saved commitment by another signer makes the anchor unavailable', async 
 });
 
 test('the anchor is bound to the claimed request', async () => {
-  const w = await stoppedAt();
+  // Before the plan is adopted, only the claim's request hash tells the claimed CREATE from another one that fits a changed plan.
+  const w = await stoppedAt('broadcast');
   signedInstead(w, { change: later }, (plan) => later(plan.payload.content));
-  assert.deepEqual(await over(w, () => editRow(w, ({ protocol }) => { delete protocol.agreement; })), unavailable(w));
+  assert.deepEqual(await ask(w), unavailable(w));
 });
 
 test('the anchor is bound to the exact signed CREATE', async () => {
@@ -221,7 +222,8 @@ test('the anchor is bound to the exact signed CREATE', async () => {
 });
 
 test('the anchor is bound to its signer', async () => {
-  const w = await stoppedAt(), other = signedInstead(w, { by: w.seller });
+  // An adopted plan holds its own signature and would refuse this one too, so the process stops before that.
+  const w = await stoppedAt('broadcast'), other = signedInstead(w, { by: w.seller });
   assert.equal(other.hash, w.sent.hash);
   assert.deepEqual(await ask(w), unavailable(w));
 });
@@ -302,6 +304,9 @@ test('unreadable or conflicting records are unavailable', async () => {
   for (const [name, change] of Object.entries(changes)) assert.deepEqual(await over(w, change), name === 'nothing' ? verified(w) : unavailable(w), name);
   const saved = await stoppedAt();
   assert.deepEqual(await over(saved, () => editRow(saved, ({ protocol }) => { protocol.agreement.anchorReceipt.transactionRef.value = 'd'.repeat(64); })), unavailable(saved), 'a saved Agreement of another transaction');
+  // This plan still holds the included CREATE, so only its stage is wrong.
+  planAs(saved, (plan) => { plan.stage = 'denied-unsigned'; });
+  assert.deepEqual(await ask(saved), unavailable(saved), 'an adopted plan at a retired stage');
 });
 
 test('an abort, a deadline, a hold and a changed row are unavailable', async () => {
