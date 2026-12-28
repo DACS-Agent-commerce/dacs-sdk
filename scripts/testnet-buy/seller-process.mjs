@@ -235,11 +235,14 @@ async function waitReady(state, { fetchImpl, listener, origin, deadline }) {
   for (;;) {
     if (state.exited) throw refusal('seller_start_failed', 'the seller exited before it answered readiness');
     const attemptMs = deadline - state.clock.now();
-    if (attemptMs <= 0) throw refusal('seller_not_ready', 'the seller did not become ready within 60 s');
+    if (attemptMs <= 0) break;
     const answer = await readyAttempt(state, fetchImpl, readyUrl, host, Math.min(READY_ATTEMPT_TIMEOUT_MS, attemptMs));
+    const remainingMs = deadline - state.clock.now();
+    if (remainingMs <= 0) break;
     if (answer?.status === READY_STATUS) return;
-    await sleep(state.clock, Math.max(0, Math.min(READY_POLL_MS, deadline - state.clock.now())));
+    await sleep(state.clock, Math.min(READY_POLL_MS, remainingMs));
   }
+  throw refusal('seller_not_ready', 'the seller did not become ready within 60 s');
 }
 
 /**
