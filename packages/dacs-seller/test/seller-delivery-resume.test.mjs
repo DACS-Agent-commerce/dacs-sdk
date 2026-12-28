@@ -1,5 +1,6 @@
 // The explicit resume of a withheld Deliverable or delivery SettlementEvidence CREATE on the payments route, over the production
 // seller host. Each CREATE is withheld by re-applying the client's purchase hold as the node answers its confirmation.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
@@ -10,7 +11,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, signExplicitCreateResume, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, ownKeyWorld, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles, swapNextAdmission } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegister, assertResumeSent, assertWithheld, atReopen, decisionLines, forkResumeChild, ownKeyWorld as ownKeyHostWorld, resumeHostWorld, resumeJob, resumeSnapshot, sharedFiles, swapNextAdmission } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
 // The kit's modules load after the helpers, which set up the client's purchase admission first.
@@ -20,6 +21,15 @@ const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dac
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 
 const RESUME_TEST = { timeout: 300_000 };
+// The seller asks the node about a signed CREATE again ten minutes after its signature at the earliest, and twenty after one more try.
+const PAST_CONFIRMATION_MS = PAST_LEASE_MS + 600_000, PAST_SECOND_CONFIRMATION_MS = 1_200_000;
+// A withheld CREATE is sent again only on a node that names its reference block window, as 1.0.0-rc.33 does. The worlds of one test share
+// its deployment, since only one may be open.
+const deployments = new WeakMap();
+const ownKeyWorld = (t, options) => {
+  if (!deployments.has(t)) deployments.set(t, windowDeployment(t));
+  return ownKeyHostWorld(t, { ...options, deployment: deployments.get(t) });
+};
 const PROOF_LIFETIME_MS = 30_000;
 // The runner's fulfilment lease (seller-agent.mjs leaseTtlMs) and one millisecond: a lease read before this wait has ended after it.
 // A signed request lives at most 30 seconds, so by then the request has expired too. That alone stops no accepted payment, but no
@@ -33,11 +43,12 @@ const LANES = Object.freeze([
   { name: 'delivery SettlementEvidence', address: deliveryEvidenceAddress, artifactKind: 'SettlementEvidence', pastLeaseMs: PAST_LEASE_MS },
 ]);
 
-// A new job whose payments CREATE of `lane` is withheld by the first payments request, then a wait past that attempt's lease.
+// A new job whose payments CREATE of `lane` is withheld by the first payments request, then a wait past that attempt's lease and its
+// confirmation interval.
 async function withheldPayment(r, jobId, lane) {
   const address = lane.address(jobId);
   const retained = await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_CONFIRMATION_MS);
   return { address, retained };
 }
 
@@ -225,7 +236,7 @@ test('in manual approval mode, an explicit payments resume of a withheld Deliver
     operatorSays = true;
     r.clock.advance(PAST_LEASE_MS);
     await assertWithheld(r, jobId, await r.payment(jobId), address);
-    r.clock.advance(PAST_LEASE_MS);
+    r.clock.advance(PAST_SECOND_CONFIRMATION_MS);
     // The resume asks once more and the operator approves: one new approved line for the exact bytes of the first approval.
     await assertResumed(r, jobId, lane, { address, retained });
     const [, second, ...rest] = approvedLines(r, address);
@@ -363,6 +374,25 @@ async function evidencePastItsRequest(t) {
   assert.deepEqual([r.effects(), signatureCount(r)], [sent, signatures], 'the new request signed, confirmed and sent nothing');
 }
 
+// A windowed reopen also asks getNetworkInfo before dispatch to check the
+// reference block. Pair only the broadcast gate's own qualification with its
+// authority read. Both reads must follow this CREATE's dispatch-started.
+async function atDeliveryReopen(r, jobId, address, point, hook) {
+  if (point === 'reopen') return atReopen(r, jobId, address, point, hook);
+  assert.equal(point, 'authority');
+  let qualified = false, fired = false;
+  const remove = r.world.addReply(async (row) => {
+    const message = row.body?.params?.[0]?.message;
+    const authority = qualified && message === 'getBlockByNumber';
+    qualified = message === 'getNetworkInfo' && (await r.history(jobId, address)).at(-1)?.state === 'dispatch-started';
+    if (!authority || fired) return;
+    fired = true;
+    remove();
+    await hook();
+  });
+  return { fired: () => fired, remove };
+}
+
 // A contest of the settlement, made at the first node request after the reopen's dispatch started or while the
 // reopen's final authority read is pending: the explicit resume answers 503 operation_uncertain with zero broadcasts and no new
 // signature, evidence or delivery.
@@ -373,9 +403,9 @@ async function contestInsideResume(t) {
       const r = await ownKeyWorld(t);
       const jobId = resumeJob(170 + 2 * index + at), address = lane.address(jobId);
       await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
-      r.clock.advance(PAST_LEASE_MS);
+      r.clock.advance(PAST_CONFIRMATION_MS);
       const before = r.effects(), signatures = signatureCount(r);
-      const contest = await atReopen(r, jobId, address, point, () => r.world.contestSettlement(jobId));
+      const contest = await atDeliveryReopen(r, jobId, address, point, () => r.world.contestSettlement(jobId));
       const answer = await r.payment(jobId, { resume: true, address });
       contest.remove();
       observed.push({ lane: lane.name, point, contested: contest.fired(), answer: [answer.status, answer.body.error, answer.buyerClass], proofUsed: r.ledgerHas(answer.proof),
@@ -383,7 +413,7 @@ async function contestInsideResume(t) {
     }
   }
   // The contest lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
-  // contested and refuses before the broadcast. At the final authority read that check runs as the broadcast's RPC header is signed,
+  // contested and refuses before the broadcast. At the final authority read that check runs in the wallet's broadcast gate,
   // after the transport marked the send started, so the CREATE then reads back only.
   const eligibility = { reopen: 'never-transmitted', authority: 'earlier-possible' };
   assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, contested: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
@@ -442,8 +472,8 @@ async function fenceLost(t) {
   assert.deepEqual(observed, expected);
 }
 
-// A lane's lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
-// broadcast's RPC header is signed, is seen there: nothing is sent and the expired request gets no signed answer, and as the transport
+// A lane's lease that ends during the kit's final authority read in the wallet's broadcast gate is seen there:
+// nothing is sent and the expired request gets no signed answer, and as the transport
 // had marked that send started, the CREATE reads back only from then on.
 async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
@@ -452,7 +482,7 @@ async function leaseEndsAtAuthorityRead(t) {
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
     expected.push({ lane: lane.name, fired: true, answer: OUTLIVED, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
-    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(lane.pastLeaseMs)), r.effects()) });
+    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atDeliveryReopen(r, jobId, address, 'authority', () => r.clock.advance(lane.pastLeaseMs)), r.effects()) });
   }
   assert.deepEqual(observed, expected);
 }
@@ -489,7 +519,7 @@ test('a payments resume killed between the durable claim and the registration le
   await first.world.close();
   // The restarted seller is a child process, killed once its proof ledger has durably used the proof.
   const nonce = Buffer.from(sha256Hex('TEST-crash-payment-proof').slice(0, 32), 'hex').toString('base64url');
-  const child = await forkResumeChild(t, 'claim-then-die', shared, { kept: first.snapshot(), jobId, nonce, payment: address });
+  const child = await forkResumeChild(t, 'claim-then-die', shared, { kept: first.snapshot(), jobId, nonce, payment: address, windowed: true });
   assert.deepEqual([child.code, child.signal], [null, 'SIGKILL'], `${child.stderr} ${JSON.stringify(child.report)}`);
 
   const r = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: first.snapshot() });
@@ -604,6 +634,8 @@ function laneScope(r, jobId, lane, retained) {
 // hash the verifier is given that request's payload with its Agreement hash replaced, and it admits the proof for it.
 let minted = 0;
 async function mintProof(r, jobId, address, { agreementHash = r.job(jobId).agreementHash } = {}) {
+  // The buyer reads the seller's discovery document again, since the wait before a resume outlives the last one.
+  await r.world.renewBuyer();
   const { wire } = r.world.driver;
   const explicit = createExplicitResume({ wire: { binding: wire.binding, local: wire.connection, now: r.clock.now }, ledger: createResumeProofLedger({ dataDirectory: r.files.dataDirectory }) });
   const signed = await wire.signRequest(PATHS.payments, { jobId }, { jobId, agreementHash: r.job(jobId).agreementHash });

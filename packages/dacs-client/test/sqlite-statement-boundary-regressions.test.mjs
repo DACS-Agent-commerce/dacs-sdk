@@ -5,7 +5,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { withSqliteStatementGuard } from '../src/util/sqlite-statement-boundary.mjs';
+import { requireSuccessfulStatements, withSqliteStatementGuard } from '../src/util/sqlite-statement-boundary.mjs';
 import { isSqliteHandleRetired } from '../src/util/sqlite-write-lease.mjs';
 const nativeExec = DatabaseSync.prototype.exec;
 const nativePrepare = DatabaseSync.prototype.prepare;
@@ -13,6 +13,16 @@ const policyProbe = new DatabaseSync(':memory:');
 const nativeGet = Object.getPrototypeOf(policyProbe.prepare('SELECT 1')).get;
 policyProbe.close();
 const policy = db => nativeGet.call(nativePrepare.call(db, 'PRAGMA query_only')).query_only;
+
+test('a writer requiring every statement retains a caught refusal for a statement of unknown origin', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  const early = nativePrepare.call(db, 'SELECT 1');
+  let caught;
+  assert.throws(() => withSqliteStatementGuard(db, () => {}, () => requireSuccessfulStatements(db, () => {
+    try { early.get(); } catch (error) { caught = error; }
+  })), error => error === caught && error instanceof TypeError);
+});
 
 for (const kind of ['async', 'generator', 'async generator']) {
   test(`the statement boundary refuses a declared ${kind} body before entry`, () => {
@@ -176,6 +186,7 @@ for (const callback of ['body', 'predicate']) for (const kind of ['masked promis
     t.after(() => { try { db.close(); } catch {} rmSync(dir, { recursive: true, force: true }); });
     db.exec("CREATE TABLE records(id TEXT); BEGIN; INSERT INTO records VALUES ('TEST-pending')");
     const writer = db.prepare("INSERT INTO records VALUES ('TEST-late')");
+    const cause = new Error('TEST-then-inspection');
     let continuation, lateError, refusal, entered = false, reads = 0;
     const deferred = () => {
       continuation = Promise.resolve().then(() => {
@@ -314,4 +325,20 @@ test('failure to reclose a granted fence records permanent retirement', () => {
     withSqliteStatementGuard(db, () => {}, () => { db.prepare('SELECT 1').get(); });
     assert.equal(isSqliteHandleRetired(db), true);
   `);
+});
+
+test('a required writer retains its first thrown value when more statements fail', t => {
+  const db = new DatabaseSync(':memory:');
+  t.after(() => db.close());
+  for (const first of [undefined, null]) {
+    let failure = first, armed = false;
+    const check = () => { if (armed) throw failure; };
+    const work = () => {
+      armed = true;
+      assert.throws(() => db.prepare('SELECT 1'), error => error === first);
+      failure = new Error('second refusal');
+      assert.throws(() => db.prepare('SELECT 2'), error => error === failure);
+    };
+    assert.throws(() => withSqliteStatementGuard(db, check, () => requireSuccessfulStatements(db, work)), error => error === first);
+  }
 });

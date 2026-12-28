@@ -5,7 +5,8 @@ import { JOB, NOW, seller } from './helpers/protocol-fixture.mjs';
 import { SellerAgentError, transportOutcome } from '../src/dacs/seller-agent.mjs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
-import { SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
+import { listingPin } from '../src/dacs/purchase-protocol.mjs';
+import { createSellerDurableState, SELLER_STATE_SIGNING_DOMAIN } from '../src/dacs/seller-durable-state.mjs';
 
 const signatures = (f) => f.signed.filter((text) => !text.startsWith(SELLER_STATE_SIGNING_DOMAIN)).length;
 const untilDeadline = (agreement) => agreement.terms.deadline - NOW;
@@ -65,6 +66,31 @@ test('the wallet checks the margin again when approval returns', async (t) => {
   };
   await assert.rejects(agent.commit({ jobId: JOB }), { code: 'agreement_deadline_passed', status: 409 });
   assert.equal(f.local.writes.length, 0);
+});
+
+test('an unsigned publication resumes with the identical signed commitment after the clock advances', async (t) => {
+  const f = await commitmentFixture(t), { agent } = await f.prepare();
+  const publish = f.native.publish, records = [];
+  const read = f.native.readRetained;
+  f.native.readRetained = async (query) => {
+    const found = await read(query);
+    return found.status === 'absent' ? provenUnsignedAbsence('no signed CREATE') : found;
+  };
+  f.native.publish = async (input) => {
+    records.push(structuredClone(input.artifact));
+    if (records.length === 1) throw new Error('approval interrupted');
+    return publish(input);
+  };
+  const before = signatures(f);
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
+  agent.close();
+  f.advance(1_000);
+  const fresh = await f.open();
+  assert.equal((await fresh.commit({ jobId: JOB })).status, 'committed');
+  assert.equal(records.length, 2);
+  assert.deepEqual(records[1], records[0]);
+  assert.equal(signatures(f), before + 1);
+  assert.equal(f.local.writes.length, 1);
 });
 
 test('a commitment made before the deadline is read back after it', async (t) => {
@@ -163,5 +189,91 @@ test('the margin check reads the same commitment passively before clearing the a
   assert.equal(reads[1].fresh, true);
   assert.equal(reads[1].proofOfNoIntent, true);
   assert.equal(agent.retainsCommitmentWork(JOB), true);
+  assert.equal(f.local.writes.length, 0);
+});
+
+for (const skew of [30_000, 600_000]) {
+  test(`a seller ${skew} ms behind commits once after its clock reaches the Agreement time`, async (t) => {
+    const f = await commitmentFixture(t), { agent, agreement } = await f.prepare({ generatedAt: NOW + skew });
+    const before = signatures(f), started = agreement.generatedAt - skew;
+    f.native.unsignedProof = async ({ logicalAddress }) => f.local.writes.includes(logicalAddress)
+      ? null : provenUnsignedAbsence('the fixture has made no commitment CREATE');
+    await assert.rejects(agent.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed' &&
+      error.cause?.message === 'agreement commitment fails its provisional time checks');
+    assert.equal(agent.durableSessionOf(JOB).commitCreatedAt, started);
+    assert.equal(signatures(f), before);
+    assert.equal(f.local.writes.length, 0);
+    agent.close();
+    f.advance(skew);
+    const fresh = await f.open();
+    assert.equal((await fresh.commit({ jobId: JOB })).status, 'committed');
+    assert.equal(fresh.durableSessionOf(JOB).commitCreatedAt, agreement.generatedAt);
+    assert.equal((await fresh.commit({ jobId: JOB })).status, 'committed');
+    assert.equal(signatures(f), before + 1);
+    assert.equal(f.local.writes.length, 1);
+  });
+}
+
+for (const record of ['a key call', 'a retained CREATE']) {
+  test(`a provisional time stays fixed while the journal reports ${record}`, async (t) => {
+    const f = await commitmentFixture(t), { agent, agreement } = await f.prepare({ generatedAt: NOW + 30_000 }), before = signatures(f);
+    await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
+    agent.close();
+    f.advance(30_000);
+    if (record === 'a key call') f.native.unsignedProof = async () => null;
+    else f.native.readRetained = async () => ({ status: 'indeterminate', reason: 'signed CREATE awaiting its block' });
+    const fresh = await f.open();
+    await assert.rejects(fresh.commit({ jobId: JOB }), { code: 'commitment_readback_required' });
+    assert.equal(fresh.durableSessionOf(JOB).commitCreatedAt, agreement.generatedAt - 30_000);
+    assert.equal(signatures(f), before);
+    assert.equal(f.local.writes.length, 0);
+  });
+}
+
+async function savedEarlyTime(t, marker) {
+  const f = await commitmentFixture(t), { agent, agreement } = await f.prepare({ generatedAt: NOW + 30_000 });
+  await assert.rejects(agent.commit({ jobId: JOB }), { code: 'commitment_failed' });
+  assert.equal(agent.durableSessionOf(JOB).commitCreatedAt, NOW);
+  agent.close();
+  const state = await createSellerDurableState({ dir: f.dir, integritySigner: f.config.signer, listingPin: listingPin(f.listing) });
+  try {
+    await state.withJob(JOB, session => {
+      if (marker === undefined) delete session.commitmentPublishAsked;
+      else session.commitmentPublishAsked = marker;
+      state.saveSession(session);
+    });
+  } finally { state.close(); }
+  f.advance(30_000);
+  return { f, agreement };
+}
+
+test('a saved time 30 seconds early without a publication marker renews once on proof of no CREATE', async t => {
+  const { f, agreement } = await savedEarlyTime(t), before = signatures(f);
+  const read = f.native.readRetained;
+  f.native.readRetained = async query => {
+    const row = await read(query);
+    return row.status === 'absent' && query.proofOfNoIntent && f.local.writes.length === 0
+      ? provenUnsignedAbsence('no commitment CREATE in the fixture journal') : row;
+  };
+  const fresh = await f.open();
+  assert.equal((await fresh.commit({ jobId: JOB })).status, 'committed');
+  assert.equal(fresh.durableSessionOf(JOB).commitCreatedAt, agreement.generatedAt);
+  assert.equal((await fresh.commit({ jobId: JOB })).status, 'committed');
+  assert.equal(signatures(f), before + 1);
+  assert.equal(f.local.writes.length, 1);
+});
+
+test('a publication marker and a retained signed CREATE hold the saved time', async t => {
+  const { f } = await savedEarlyTime(t, true), before = signatures(f);
+  let checked = false;
+  f.native.readRetained = async query => {
+    checked = query.proofOfNoIntent && query.fresh;
+    return { status: 'indeterminate', reason: 'signed CREATE awaiting its block' };
+  };
+  const fresh = await f.open();
+  await assert.rejects(fresh.commit({ jobId: JOB }), { code: 'commitment_readback_required' });
+  assert.equal(checked, true);
+  assert.equal(fresh.durableSessionOf(JOB).commitCreatedAt, NOW);
+  assert.equal(signatures(f), before);
   assert.equal(f.local.writes.length, 0);
 });

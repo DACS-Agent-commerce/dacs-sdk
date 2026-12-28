@@ -16,6 +16,7 @@ import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/
 import { agreementRequest, api, finalization, mnemonicBytes, T0, world } from './helpers/tp1-node-fixture.mjs';
 import { gateWorld, inPass, sellerPublications } from './helpers/effect-gate-world.mjs';
 import { createWorld, JOB_IDS, NOW, queuingFenceOwner } from './helpers/native-create-world.mjs';
+import { droppedAt } from './helpers/dropped-create.mjs';
 import { BOUND_PIN_VERSION, writingBoundary } from './helpers/transport-boundary.mjs';
 import { installNoEgress } from './helpers/no-egress.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
@@ -316,8 +317,8 @@ function countingLaneTakes(journal, laneKey) {
 test("inside the wallet nonce lane the transport's own confirmation, broadcast, readback and CREATE recovery of that wallet continue in the held lane: the same CREATE sequence makes one lane acquisition and no journal-reentrant inside it, and the same confirmations, broadcasts and lane records as outside any nonce lane", async (t) => {
   const run = async (insideLane) => {
     let counting, time = NOW;
-    const lane = newTransportWorld(t, { now: () => time, wrap: (journal) => (counting = countingLaneTakes(journal, createWorld({ journal }).laneKey)) });
-    const create = await lane.world.makeCreate(JOB_IDS[0], 1);
+    const lane = newTransportWorld(t, { now: () => time, answer: droppedAt(), wrap: (journal) => (counting = countingLaneTakes(journal, createWorld({ journal }).laneKey)) });
+    const create = await lane.world.makeCreateAt(JOB_IDS[0], 1, 1);
     const sequence = async () => {
       const lease = await lane.world.lease();
       await lane.world.broadcast(lease, await lane.world.confirm(create), create.hash);

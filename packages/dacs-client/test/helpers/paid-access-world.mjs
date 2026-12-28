@@ -1,6 +1,7 @@
 // A paid purchase of the delegated buyer world with the limits a real host sets: a 30-minute approval, a session and a delegation that
 // end with it, and an Agreement deadline of one hour. "Minute" counts from the purchase's preparation, on the one clock both sides share.
 import '../../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from '../../../dacs-seller/test/helpers/recorded-testnet-node.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
@@ -39,7 +40,8 @@ export async function committedPurchase(t, { world = {}, ownReader = false, maxJ
   const paidHost = { deadlineSecAfterCommit: 3600, ...(ownReader || maxJobs !== undefined || hold ? { capabilities: (built) => ({ ...(hold ? observation.capabilities(built) : built),
     ...(ownReader ? { contextSessionState: ({ jobId }) => (ended.has(jobId) ? 'finalised' : null) } : {}), ...(maxJobs === undefined ? {} : { maxJobs }) }) } : {}) };
   const b = await delegatedBuyerWorld(t, { paid: true, sessionLifetimeMs: APPROVAL_MS, ...world, paidHost: { ...paidHost, ...world.paidHost } });
-  // The purchase service also reads the wall clock, so the world's clock starts from it, at a whole second like a block's time.
+  // Issue the TLS certificate on real time, then align purchase expiry and the two order clocks.
+  t.mock.method(Date, 'now', () => DEPLOYMENT_OBSERVED_AT);
   b.advanceBoth(Math.ceil((Date.now() + MINUTE) / 1000) * 1000 - b.now());
   const start = b.now();
   // The world approves for four hours; the row gets the 30 minutes that `prepare` writes.

@@ -21,6 +21,7 @@ const railDefined = `export * from '${dacsSource('listing')}'; import { validate
   export const validateListing = (listing, options) => validate(listing, { ...options, loadRailResolution });`;
 registerHooks({ resolve: (specifier, context, next) => (context.parentURL === dacsSource('verification') && specifier === './listing.mjs'
   ? { url: `data:text/javascript,${encodeURIComponent(railDefined)}`, shortCircuit: true } : next(specifier, context)) });
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { retainedLaneWorld, transferContent, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { compositionWorld, OFFLINE_AGREEMENT_MODE } = await import('./helpers/public-composition-world.mjs');
 const { createLocalPurchaseAccount, createPurchaseChallenges, createSqlitePurchaseStore, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
@@ -181,8 +182,10 @@ async function approvedPurchase(w, key) {
 // The node reports `hash` as the included transfer of the purchase's saved payment.
 function paymentLands(w, p, hash) {
   const coords = w.coordinates.get(p.operationId);
-  w.node.answer(hash, { observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7 },
-    body: { hash, status: 'confirmed', blockNumber: 7, content: transferContent(coords) } });
+  const body = { hash, status: 'confirmed', blockNumber: 7, content: transferContent(coords) };
+  const observation = withTransaction({ status: 'included', execution: 'executed', nonce: coords.expectedNonce,
+    txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7 }, body);
+  w.node.answer(hash, { observation, body });
 }
 // The verifier's answer for the Listing a handed-off purchase of the lane world was prepared from.
 const listingAnswer = (w) => ({ transactable: true, payee: w.seller.address, price: { amount: '2.5', amountOs: '2500000000' }, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } });

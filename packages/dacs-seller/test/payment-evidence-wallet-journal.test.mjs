@@ -9,9 +9,9 @@ import DatabaseSync from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPaymentEvidenceWalletJournal } from '../src/index.mjs';
-import { isPaymentEvidenceWalletJournalPair } from '../src/dacs/payment-evidence-wallet-journal.mjs';
-import { evidenceInput, keepUncheckedCreate, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
+import { createDeliverableWalletJournal, createPaymentEvidenceWalletJournal } from '../src/index.mjs';
+import { evidenceResendCheck, isPaymentEvidenceWalletJournalPair } from '../src/dacs/payment-evidence-wallet-journal.mjs';
+import { deliverableInput, evidenceInput, keepUncheckedCreate, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { sdkRegeneratesSignedCreate, sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 
 const CRASH_CHILD = fileURLToPath(new URL('./helpers/payment-evidence-wallet-crash.mjs', import.meta.url));
@@ -183,9 +183,10 @@ test('a CREATE the node already executed stays applied after the fork activates,
   v.faults.broadcast.push('drop');
   const first = (await other.anchorEvidence(v.input())).txHash;
   v.other();
+  v.over.add(first);
   v.network.answer = activeFork(7, 100);
   v.faults.sign.push({ signedOver: CHAIN_BOUND('7') });
-  assert.equal((await other.reconcilePaymentEvidence(v.input())).status, 'unsigned', 'the overtaken CREATE is superseded');
+  assert.equal((await other.reconcilePaymentEvidence(v.input())).status, 'unsigned', 'the CREATE proven over is superseded');
   const second = (await other.anchorEvidence(v.input())).txHash;
   assert.notEqual(second, first, 'signed anew under the active fork');
   assert.equal(v.calls.sign, 2);
@@ -262,9 +263,8 @@ for (const held of ['absent', 'pending']) {
     w.network.answer = activeFork(7, 5);
     await refused('the answer stops one block before the activation height', proof(0, 4, 4));
     await refused('the answer stops short of the nonce snapshot', proof(0, 9, 5));
-    // A nonce the account reached is not free. An absent CREATE is then superseded as overtaken (not here);
-    // a pending one stays live, so its nonce is never given to a new signature.
-    if (held === 'pending') await refused('the nonce was reached', proof(1, 55, 55));
+    // A nonce the account reached proves nothing either: the CREATE stays live, so its nonce is never given to a new signature.
+    await refused('the nonce was reached', proof(1, 55, 55));
     await refused('the answer reaches the activation height', proof(0, 5, 5));
     await refused('the answer stops one block before the last block of the activation window', proof(0, 54, 54));
     await refused('the answer reaches the last block of the activation window', proof(0, 55, 55));
@@ -544,11 +544,8 @@ test('the pair check names only one journal\'s own anchorEvidence and reconcileP
   }
 });
 
-// DACS-4 PC-7(b): a kept CREATE whose broadcast was dropped and whose nonce
-// another write of the same wallet then overtook can never be included. The
-// journal reads that from the chain, keeps the dead row, answers 'unsigned'
-// once, and the next anchor signs the same evidence anew, once.
-test('a dropped CREATE overtaken by another write of the wallet is superseded: unsigned, then signed anew once and applied, also after the journal is reopened', async (t) => {
+// A replacement requires the proof of the kept CREATE, also after reopening the journal.
+test('a dropped CREATE ends on its own proof: unsigned, then signed anew once and applied, also after the journal is reopened', async (t) => {
   for (const reopen of [false, true]) {
     const w = wallet(t);
     let journal = w.open();
@@ -559,11 +556,17 @@ test('a dropped CREATE overtaken by another write of the wallet is superseded: u
     w.other();
     assert.equal(w.chain.accountNonce, 2, 'another write of the wallet landed above the kept nonce');
     if (reopen) { journal.close(); journal = w.open(); }
+    const held = { code: 'wallet_journal_conflict', message: new RegExp(`the kept signed CREATE ${first} stays held, nothing is signed again: its account number 1 is used`) };
+    for (const ask of [journal.reconcilePaymentEvidence, journal.anchorEvidence]) await assert.rejects(ask(w.input()), held);
+    assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1], 'nothing is signed or sent while it is held');
+    assert.deepEqual(w.calls.reads, ['nonce', 'state', 'nonce', 'state'], 'the account nonce is read before the transaction state');
+    w.over.add(first);
+    const before = w.calls.reads.length;
     const answer = await journal.reconcilePaymentEvidence(w.input());
+    assert.deepEqual(w.calls.reads.slice(before), ['nonce', 'state'], 'the account nonce is read before the transaction state');
     assert.equal(answer.status, 'unsigned', JSON.stringify(answer));
     assert.equal(answer.txHash, first, 'it names the superseded CREATE');
-    assert.match(answer.reason, /can no longer be executed/);
-    assert.deepEqual(w.calls.reads, ['nonce', 'state'], 'the account nonce is read before the transaction state');
+    assert.match(answer.reason, /can never be executed/);
     journal.close(); journal = w.open();
     // The agent still holds the earlier attempt: its checkpoint was lost.
     const replay = await journal.reconcilePaymentEvidence({ ...w.input(), attempt: { answer: { txHash: first } } });
@@ -612,15 +615,19 @@ test('a kept CREATE that can still land, is pending, or cannot be read is never 
   }
   assert.equal(w.calls.sign, 1, 'never signed anew');
   assert.equal(new Set(w.calls.broadcast).size, 1);
-  assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'once every read answers, the overtaken CREATE is superseded');
+  await assert.rejects(journal.reconcilePaymentEvidence(w.input()), { code: 'wallet_journal_conflict', message: /stays held/ }, 'once every read answers, it is held and not sent');
+  assert.deepEqual([w.calls.sign, (await journal.readSignedProjection(w.input())).hash], [1, kept]);
+  w.over.add(kept);
+  assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the CREATE the chain proves over is superseded');
 });
 
 test('a new signature must use a nonce above every kept one, or nothing is kept or sent', async (t) => {
   const w = wallet(t), journal = w.open();
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
-  await journal.anchorEvidence(w.input());
+  const { txHash: first } = await journal.anchorEvidence(w.input());
   w.other();
+  w.over.add(first);
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned');
   w.faults.sign.push('stale-nonce');
   await assert.rejects(journal.anchorEvidence(w.input()), { code: 'wallet_sign_invalid', message: /not above the kept nonce 1/ });
@@ -665,9 +672,16 @@ test('a process killed after signing, after the signed CREATE is kept, or after 
     assert.equal(child.signal, 'SIGKILL', `${cut}: the child died at the cut (${child.stderr})`);
     const signedByChild = Object.keys(w.reload().chain.signed);
     assert.equal(signedByChild.length, 1, `${cut}: the child signed once`);
-    const journal = w.open();
+    let later = 0;
+    const journal = w.open({ now: () => Date.now() + later });
     t.after(() => journal.close());
     const db = () => { const d = new DatabaseSync(w.path, { readonly: true }); try { return d.prepare('SELECT tx_hash, superseded_at FROM evidence_creates').all().map((row) => ({ ...row })); } finally { d.close(); } };
+    if (cut === 'kept') {
+      // This wallet combines confirmation and send in broadcast.
+      assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'pending', 'kept: refused for one interval');
+      assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [0, 0], 'kept: nothing was signed, confirmed or sent');
+      later = 600_000;
+    }
     const answer = await journal.reconcilePaymentEvidence(w.input());
     if (cut === 'signed') {
       // Killed inside signCreate: signed, never kept, never sent. Nothing kept can land.
@@ -683,6 +697,7 @@ test('a process killed after signing, after the signed CREATE is kept, or after 
       assert.deepEqual(answer, { status: cut === 'sent' ? 'applied' : 'rebroadcast', txHash: signedByChild[0] }, `${cut}: never unsigned while it can land`);
       assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash: signedByChild[0] }, `${cut}: a second anchor retains the applied CREATE`);
       assert.equal(w.calls.sign, 0, `${cut}: this process signed nothing`);
+      if (cut === 'kept') assert.equal(w.calls.broadcast.length, 1);
     }
     assert.equal(w.chain.applied.length, 1, `${cut}: one CREATE landed`);
     assert.equal(db().filter((row) => row.superseded_at === null).length, 1, `${cut}: one live signed CREATE`);
@@ -691,13 +706,22 @@ test('a process killed after signing, after the signed CREATE is kept, or after 
 });
 
 
+// A successful broadcast starts the same saved interval as the first confirmation request.
+function confirmationClock() {
+  let at = Date.now();
+  return { now: () => at, advance: () => { at += 600_000; } };
+}
+
 test('nonce advancement with an unknown transaction keeps the CREATE until its indexed inclusion becomes visible', async (t) => {
   const w = wallet(t);
+  const clock = confirmationClock();
   let visible = 'absent';
-  const journal = w.open({ readAccountNonce: async () => 1, readTransactionState: async () => visible });
+  const journal = w.open({ now: clock.now, readAccountNonce: async () => 1, readTransactionState: async () => visible });
   t.after(() => journal.close());
   const first = (await journal.anchorEvidence(w.input())).txHash;
+  clock.advance();
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'rebroadcast');
+  clock.advance();
   assert.equal((await journal.anchorEvidence(w.input())).txHash, first);
   visible = 'applied';
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'applied');
@@ -720,24 +744,63 @@ test('the state read of a kept CREATE carries the signed bytes and nonce the jou
   }
 });
 
-test('only a complete absence snapshot at or beyond the nonce snapshot releases a CREATE', async (t) => {
+test('a CREATE stays held through a complete absence snapshot until its own proof', async (t) => {
   const w = wallet(t);
-  let checkedThroughBlock = 7;
-  const journal = w.open({ readAccountNonce: async () => ({ nonce: w.chain.accountNonce, blockHeight: 8 }),
-    readTransactionState: async () => ({ state: 'absent', checkedThroughBlock }) });
+  const clock = confirmationClock();
+  let checkedThroughBlock = 7, answer = null;
+  const journal = w.open({ now: clock.now, readAccountNonce: async () => ({ nonce: w.chain.accountNonce, blockHeight: 8 }),
+    readTransactionState: async () => answer ?? { state: 'absent', checkedThroughBlock } });
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
-  await journal.anchorEvidence(w.input());
+  const { txHash: kept } = await journal.anchorEvidence(w.input());
   w.other();
   for (const coverage of [7, undefined, -1, '8']) {
     checkedThroughBlock = coverage;
     w.faults.broadcast.push('drop');
+    clock.advance();
     assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'rebroadcast', String(coverage));
   }
-  checkedThroughBlock = 8;
+  const sent = w.calls.broadcast.length, held = async (label, message) => {
+    for (const ask of [journal.reconcilePaymentEvidence, journal.anchorEvidence]) await assert.rejects(ask(w.input()), { code: 'wallet_journal_conflict', message }, label);
+    assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, sent], label);
+  };
+  for (checkedThroughBlock of [8, 5_000]) await held(`absent through block ${checkedThroughBlock}`, new RegExp(`${kept} stays held.*does not prove its end`));
+  for (const sameLogicalAddress of [false, true]) {
+    answer = { state: 'never-executed', numberUsedBy: 'ab'.repeat(32), sameLogicalAddress };
+    await held('the answer names the transaction that used the nonce', new RegExp(`${kept} stays held.*${'ab'.repeat(32)} at its account number does not prove its end`));
+  }
+  answer = { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: true };
+  await held('the address is occupied', /another write for the same address/);
+  answer = { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false };
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned');
   await journal.anchorEvidence(w.input());
   assert.equal(w.calls.sign, 2);
+});
+
+test('a CREATE an earlier version ended without its own proof is read back before a new signature: held without the proof, the one record when it is executed', async (t) => {
+  for (const mark of [null, 'ab'.repeat(32)]) for (const landed of [false, true]) {
+    const w = wallet(t), journal = w.open();
+    t.after(() => journal.close());
+    w.faults.broadcast.push('drop');
+    const { txHash: first } = await journal.anchorEvidence(w.input());
+    w.other();
+    const db = new DatabaseSync(w.path);
+    db.prepare('UPDATE evidence_creates SET superseded_at = 1 WHERE tx_hash = ?').run(first);
+    if (mark !== null) db.prepare('INSERT INTO journal_meta VALUES (?, ?)').run(`never-executed:${first}`, mark);
+    db.close();
+    for (const ask of [journal.reconcilePaymentEvidence, journal.anchorEvidence]) await assert.rejects(ask(w.input()), { code: 'wallet_journal_conflict', message: new RegExp(`${first}, has no clear answer`) });
+    assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1], 'nothing is signed or sent');
+    if (landed) {
+      w.chain.applied.push(first);
+      assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash: first }, 'it is the one record');
+      assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+    } else {
+      w.over.add(first);
+      assert.equal((await journal.anchorEvidence(w.input())).status, 'submitted');
+      assert.equal((await journal.anchorEvidence(w.input())).status, 'applied');
+      assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2], 'exactly one replacement');
+    }
+  }
 });
 
 test('overlapping retries across handles reuse the winning signature and answer', async (t) => {
@@ -756,10 +819,17 @@ test('overlapping retries across handles reuse the winning signature and answer'
   release();
   const answers = await settled;
   assert.equal(signatures, 1);
-  assert.ok(answers.every((answer) => answer.status === 'fulfilled'));
-  assert.equal(new Set(answers.map(answer => answer.value.txHash)).size, 1);
-  assert.ok(answers.every(answer => ['submitted', 'applied'].includes(answer.value.status)));
-  assert.equal(new Set(w.calls.broadcast).size, 1);
+  // The winner's send starts the interval of these bytes. An overlapping call answers for them or waits; it sends nothing.
+  const [winner, ...others] = answers;
+  assert.equal(winner.status, 'fulfilled');
+  const { txHash } = winner.value;
+  for (const { status, value, reason } of [winner, ...others]) {
+    if (status === 'fulfilled') assert.ok(value.txHash === txHash && ['submitted', 'applied'].includes(value.status));
+    else assert.ok(reason.code === 'outcome_unknown' && /waiting for its next confirmation/.test(reason.message), reason.message);
+  }
+  assert.equal(w.calls.broadcast.length, 1);
+  for (const journal of [first, second]) assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash });
+  assert.deepEqual([signatures, w.calls.broadcast.length], [1, 1]);
 });
 
 // CREATEs the SDK never signs, each the SDK's own signed CREATE changed by a
@@ -875,8 +945,8 @@ test('a kept evidence CREATE whose whole debit is exactly the ceiling is not hel
 });
 
 // An operator clears a held CREATE with clearHeldWrite, only on proof from the
-// chain: it was applied, or its nonce is overtaken and a complete index shows it
-// was not executed. Any other answer leaves it held.
+// chain: it was applied, or it can never be executed. Any other answer, also a
+// used nonce with a complete index that does not show it, leaves it held.
 const HELD_FEE = { networkFee: 20, rpcFee: 31 };
 async function keepHeldCreate(w) {
   const input = w.input(), kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: HELD_FEE });
@@ -884,10 +954,45 @@ async function keepHeldCreate(w) {
   w.chain.signed[kept.hash] = kept.content.nonce;
   return { input, kept, ask: { logicalAddress: input.logicalAddress, txHash: kept.hash } };
 }
+for (const [kind, create, table] of [
+  ['evidence', createPaymentEvidenceWalletJournal, 'evidence_creates'],
+  ['Deliverable', createDeliverableWalletJournal, 'deliverable_creates'],
+]) {
+  test(`clearHeldWrite saves the reader's proof for a held ${kind} CREATE`, async t => {
+    const w = wallet(t), delivery = deliverableInput(w.input().writer);
+    const input = kind === 'evidence' ? w.input() : { ...delivery, artifact: delivery.report, artifactKind: kind };
+    const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: HELD_FEE });
+    const ask = { logicalAddress: input.logicalAddress, txHash: kept.hash };
+    const proof = { block: { number: 111, hash: 'ab'.repeat(32) }, build: '1.0.0-rc.33' };
+    const reads = [];
+    const journal = create({
+      path: w.path, readNetworkInfo: async () => w.network.answer, readAccountNonce: async () => 0,
+      signCreate: () => assert.fail('unexpected signature'), broadcast: () => assert.fail('unexpected broadcast'),
+      readTransactionState: async ({ txHash }) => {
+        reads.push(txHash);
+        return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false, proof };
+      },
+    });
+    t.after(() => journal.close());
+    keepUncheckedCreate(w.path, table, input, kept);
+    const cleared = await journal.clearHeldWrite(ask);
+    assert.deepEqual(cleared, { status: 'superseded', txHash: kept.hash });
+    assert.deepEqual(await journal.clearHeldWrite(ask), cleared);
+    assert.deepEqual(reads, [kept.hash]);
+    const db = new DatabaseSync(w.path, { readonly: true });
+    try {
+      const mark = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(`never-executed:${kept.hash}`);
+      assert.deepEqual(JSON.parse(mark.value).proof, proof);
+      assert.ok(db.prepare(`SELECT superseded_at FROM ${table} WHERE tx_hash = ?`).get(kept.hash).superseded_at !== null);
+    } finally { db.close(); }
+  });
+}
+
 test('clearHeldWrite supersedes a held evidence CREATE the chain can no longer execute, and the address is signed anew', async (t) => {
   const w = wallet(t), journal = w.open(); t.after(() => journal.close());
   const { input, kept, ask } = await keepHeldCreate(w);
   w.other();
+  w.over.add(kept.hash);
   const cleared = await journal.clearHeldWrite(ask);
   assert.deepEqual([cleared.status, cleared.txHash], ['superseded', kept.hash]);
   assert.equal((await journal.reconcilePaymentEvidence(input)).status, 'unsigned');
@@ -929,6 +1034,8 @@ for (const [label, degrade] of [
 for (const [label, prepare, readers] of [
   ['it is pending', (w, kept) => { w.chain.pending.push(kept.hash); w.other(); }, {}],
   ['its nonce is not overtaken', () => {}, {}],
+  ['its nonce is used and a complete index does not show it', (w) => { w.other(); }, {}],
+  ['the answer names the transaction that used its nonce', (w) => { w.other(); }, { readTransactionState: async () => ({ state: 'never-executed', numberUsedBy: 'ab'.repeat(32), sameLogicalAddress: false }) }],
   ['the absence is not fenced by a block', (w) => { w.other(); }, { readTransactionState: async () => 'absent' }],
   ['the transaction read fails', (w) => { w.other(); }, { readTransactionState: async () => { throw new Error('TEST state read failed'); } }],
 ]) test(`clearHeldWrite refuses a held evidence CREATE and leaves it held when ${label}`, async (t) => {
@@ -943,6 +1050,7 @@ test('clearHeldWrite repeated returns the stored outcome without reading the cha
   const w = wallet(t), journal = w.open(); t.after(() => journal.close());
   const { kept, ask } = await keepHeldCreate(w);
   w.other();
+  w.over.add(kept.hash);
   const first = await journal.clearHeldWrite(ask), reads = w.calls.reads.length;
   assert.deepEqual(await journal.clearHeldWrite(ask), first);
   assert.equal(w.calls.reads.length, reads);
@@ -952,6 +1060,7 @@ test('a cleared held evidence CREATE stays cleared when the journal is reopened'
   const w = wallet(t); let journal = w.open();
   const { input, kept, ask } = await keepHeldCreate(w);
   w.other();
+  w.over.add(kept.hash);
   await journal.clearHeldWrite(ask);
   journal.close();
   journal = w.open(); t.after(() => journal.close());
@@ -962,6 +1071,7 @@ test('a clear whose mark cannot be written leaves the held evidence CREATE live 
   const w = wallet(t), journal = w.open(); t.after(() => journal.close());
   const { input, kept, ask } = await keepHeldCreate(w);
   w.other();
+  w.over.add(kept.hash);
   const blocker = new DatabaseSync(w.path);
   blocker.exec("CREATE TRIGGER block_clear_mark BEFORE INSERT ON journal_meta WHEN NEW.key LIKE 'held-cleared:%' BEGIN SELECT RAISE(ABORT, 'TEST mark refused'); END");
   blocker.close();
@@ -1074,17 +1184,19 @@ test('opening another initialized journal handle does not wait for an active sig
 
 test('a slow node read of a kept CREATE does not hold the writer lock from other handles of the journal', async (t) => {
   const w = wallet(t), node = walletChain({ state: w.chain });
+  const clock = confirmationClock();
   let release, entered, slowRead = false;
   const gate = new Promise((resolve) => { release = resolve; });
   const reading = new Promise((resolve) => { entered = resolve; });
-  const reader = w.open({ readTimeoutMs: 5_000, readAccountNonce: async () => {
+  const reader = w.open({ now: clock.now, readTimeoutMs: 5_000, readAccountNonce: async () => {
     if (slowRead) { entered(); await gate; }
     return { nonce: node.accountNonce(), blockHeight: node.accountNonce() };
   } });
-  const other = w.open();
+  const other = w.open({ now: clock.now });
   t.after(() => { reader.close(); other.close(); });
   w.faults.broadcast.push('drop');
   const kept = (await reader.anchorEvidence(w.input())).txHash;
+  clock.advance();
   slowRead = true;
   const reconciled = reader.reconcilePaymentEvidence(w.input());
   await reading;
@@ -1099,25 +1211,30 @@ test('a slow node read of a kept CREATE does not hold the writer lock from other
 
 test('a fate read before the lock is not applied to a live CREATE that replaced the one it was read for', async (t) => {
   const w = wallet(t), node = walletChain({ state: w.chain });
+  const clock = confirmationClock();
   let release, entered, firstRead = true;
   const gate = new Promise((resolve) => { release = resolve; });
   const reading = new Promise((resolve) => { entered = resolve; });
-  const reader = w.open({ readTimeoutMs: 5_000, readTransactionState: async ({ txHash }) => {
+  const reader = w.open({ now: clock.now, readTimeoutMs: 5_000, readTransactionState: async ({ txHash }) => {
     if (firstRead) { firstRead = false; entered(); await gate; }
+    if (w.over.has(txHash)) return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false };
     return { state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() };
   } });
-  const other = w.open();
+  const other = w.open({ now: clock.now });
   t.after(() => { reader.close(); other.close(); });
   w.faults.broadcast.push('drop');
   const first = (await reader.anchorEvidence(w.input())).txHash;
   w.other();
+  w.over.add(first);
   const reconciled = reader.reconcilePaymentEvidence(w.input());
   await reading;
   let second;
   try {
-    assert.equal((await other.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the overtaken CREATE is superseded by the other handle');
+    w.over.add(first);
+    assert.equal((await other.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the CREATE proven over is superseded by the other handle');
     w.faults.broadcast.push('drop');
     second = (await other.anchorEvidence(w.input())).txHash;
+    clock.advance();
   } finally { release(); }
   // The read that finds the first CREATE gone must not supersede the second.
   const answer = await reconciled;
@@ -1145,6 +1262,7 @@ test('a superseded named attempt cannot broadcast or answer for its live success
   w.faults.broadcast.push('drop');
   const first = await journal.anchorEvidence(w.input());
   w.other();
+  w.over.add(first.txHash);
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned');
   const second = await journal.anchorEvidence(w.input());
   journal.close(); journal = w.open(); t.after(() => journal.close());
@@ -1331,6 +1449,7 @@ test('authorization withdrawn while the wallet signs keeps that one signature an
 for(const [read,lost] of [['nonce','withdrawn'],['state','withdrawn'],['nonce','fenced'],['state','fenced']])test(`authorization ${lost} during the kept CREATE's ${read} read signs no successor`,async t=>{
  const w=wallet(t),journal=w.open();t.after(()=>journal.close());
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());w.other();w.other();
+ w.over.add(first.txHash);
  let gone=false;
  const authorize=()=>{if(gone&&lost==='fenced')throw Object.assign(new Error('TEST job fence lost'),{code:'seller_state_fenced'});return !gone;};
  const input={...w.input(),expectedJournalId:journal.journalId,attempt:{outcome:'sent',answer:first},authorize};
@@ -1345,8 +1464,9 @@ for(const [read,lost] of [['nonce','withdrawn'],['state','withdrawn'],['nonce','
 });
 
 test('a broadcast is made only while authorized: a withdrawal queued by the answer that permitted it cannot come between the check and the broadcast',async t=>{
- const w=wallet(t),journal=w.open();t.after(()=>journal.close());
+ const w=wallet(t),clock=confirmationClock(),journal=w.open({now:clock.now});t.after(()=>journal.close());
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());
+ clock.advance();
  // The first answer permits the signing lease's own check; the second permits the broadcast and queues the withdrawal.
  let allowed=true,asked=0,broadcastsWithdrawn=0;
  const authorize=()=>{const answer=allowed;if(++asked===2)queueMicrotask(()=>{allowed=false;});return answer;};
@@ -1375,8 +1495,9 @@ test('evidence is re-checked after the wallet signs: a refused re-check sends no
 });
 
 test('a kept CREATE is re-checked after its fate is read, and authorized in the same step as its broadcast',async t=>{
- const w=wallet(t),journal=w.open();t.after(()=>journal.close());
+ const w=wallet(t),clock=confirmationClock(),journal=w.open({now:clock.now});t.after(()=>journal.close());
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());
+ clock.advance();
  const order=[];
  w.faults.nonce.push(()=>{order.push('nonce');});w.faults.state.push(()=>{order.push('state');});w.faults.broadcast.push(()=>{order.push('broadcast');});
  await journal.ensureEvidence({...w.input(),expectedJournalId:journal.journalId,attempt:{outcome:'sent',answer:first},
@@ -1402,6 +1523,7 @@ test('a withdrawal while the wallet reads the nonce does not end the process and
 test('an accepted legacy name survives a lost successor broadcast answer',async t=>{
  const w=wallet(t);let journal=w.open();
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());w.other();w.other();
+ w.over.add(first.txHash);
  const attempt={outcome:'sent',answer:first},input={...w.input(),expectedJournalId:journal.journalId,attempt};
  w.faults.broadcast.push('throw');await assert.rejects(journal.ensureEvidence(input),/unreachable/);
  const kept=await journal.readSignedProjection(w.input());assert.notEqual(kept.hash,first.txHash);journal.close();
@@ -1420,11 +1542,18 @@ for(const cut of ['checkpoint','signing','committed','broadcast','answer'])test(
  const w=wallet(t,{file:true}),checkpoint=join(w.dir,'work.json'),initialized=w.open(),owner=initialized.journalId;initialized.close();
  const child=spawnSync(process.execPath,[fileURLToPath(new URL('./helpers/payment-evidence-owner-crash.mjs',import.meta.url)),w.path,w.chainFile,checkpoint,cut],{encoding:'utf8',timeout:60000});
  assert.equal(child.signal,'SIGKILL',child.stderr);const work=JSON.parse(readFileSync(checkpoint,'utf8'));assert.equal(work.expectedJournalId,owner);w.reload();
- const journal=w.open();t.after(()=>journal.close());const answer=await journal.ensureEvidence(work);
+ let later=0;const journal=w.open({now:()=>Date.now()+later});t.after(()=>journal.close());
+ if (cut === 'committed') {
+   await assert.rejects(journal.ensureEvidence(work), { code: 'outcome_unknown' });
+   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [0, 0], 'nothing signed, confirmed or sent');
+   later = 600_000;
+ }
+ const answer=await journal.ensureEvidence(work);
  assert.ok(['submitted','applied'].includes(answer.status));assert.equal(w.chain.applied.length,1);
  const projection=await journal.readSignedProjection(work);assert.equal(projection.hash,answer.txHash);assert.deepEqual(work.artifact,w.input().artifact);
  assert.equal((await journal.ensureEvidence(work)).status,'applied');assert.equal(w.chain.applied.length,1);
  assert.equal(new Set(w.calls.broadcast).size,w.calls.broadcast.length?1:0);
+ if (cut === 'committed') assert.deepEqual([answer.status, w.calls.sign, w.calls.broadcast.length], ['submitted', 0, 1]);
 });
 
 
@@ -1434,4 +1563,37 @@ test('concurrent owner-checked handles reuse the CREATE prepared under the signi
  const first=w.open({signCreate:async input=>{signs++;enter();await gate;return node.signCreate(input);}}),second=w.open();t.after(()=>{first.close();second.close();});
  const input={...w.input(),expectedJournalId:first.journalId,attempt:{outcome:'unknown'}},one=first.ensureEvidence(input);await entered;const two=second.ensureEvidence(input);release();
  const [a,b]=await Promise.all([one,two]);assert.equal(a.txHash,b.txHash);assert.equal(signs+w.calls.sign,1);assert.equal(w.chain.applied.length,1);assert.equal(new Set(w.calls.broadcast).size,1);
+});
+
+test('a saved confirmation wait covers lane recovery and replacement after reopen', async t => {
+  const w = wallet(t);
+  let at = 1_800_000_000_000;
+  const now = () => at, firstJournal = w.open({ now });
+  w.faults.broadcast.push('drop');
+  const { txHash } = await firstJournal.anchorEvidence(w.input());
+  const original = JSON.parse(w.calls.broadcast[0]), canSend = evidenceResendCheck(firstJournal);
+  assert.equal(canSend(original), false);
+  at += 600_000;
+  assert.equal(canSend(original), true);
+  assert.equal(canSend({ ...original, signature: null }), false);
+  firstJournal.close();
+  const db = new DatabaseSync(w.path);
+  try {
+    db.prepare('INSERT OR REPLACE INTO journal_meta (key,value) VALUES (?,?)').run(
+      'confirmation-wait:' + txHash, JSON.stringify({ count: 0, lastAt: at, code: 'confirm_rejected' }));
+  } finally { db.close(); }
+  const journal = w.open({ now });
+  t.after(() => journal.close());
+  assert.equal(evidenceResendCheck(journal)(original), false);
+  w.network.answer = activeFork(7);
+  w.over.add(txHash);
+  at += 599_999;
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  at++;
+  w.faults.sign.push({ nonce: 1, signedOver: CHAIN_BOUND('7') });
+  const result = await journal.anchorEvidence(w.input());
+  assert.notEqual(result.txHash, txHash);
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
+  assert.equal(evidenceResendCheck(journal)(original), false);
 });

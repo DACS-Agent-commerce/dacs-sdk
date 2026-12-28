@@ -6,6 +6,7 @@ import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { REASK_GAP_MS, refusedWithoutResult, routeEntries, stillUndecided } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
 import { paymentPossibleUntil, sellerSessionEnd, SELLER_DELEGATION_SAFETY_MARGIN_MS } from '../../packages/dacs-client/src/dacs/protocol-purchases.mjs';
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
+import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
 import { HOST_STOP_SUSPENSION_CAUSES, hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
@@ -695,7 +696,10 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
           stepOf('payment-approval'); completed = 'approve';
         } else if (next === 'paymentHandoff') {
           currentStep = 'payment-handoff';
-          assertActive();
+          // Bind the one-time request before the wallet can call the key, even if signing times out.
+          const { network, domain, buyer: payer } = operation.terms;
+          const key = walletLane({ network, chainIdentity: domain.chainIdentity, address: payer.wallet });
+          await activeCall(() => buyer.service.nativePaymentLane({ operationId, token, key }));
           const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoff.payload] },
             { agreedAmountOs: operation?.terms?.price?.amountOs, feeCeilingOs: handoff.paymentFeeCeilingOs });
           if (sent?.success !== true) throw refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not send the payment');

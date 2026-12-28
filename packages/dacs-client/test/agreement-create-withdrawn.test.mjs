@@ -4,7 +4,14 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { CONTRADICTIONS, LEFT_BEHIND, scriptedSellerWorld } from './helpers/scripted-agreement-seller.mjs';
+import { CONTRADICTIONS, LEFT_BEHIND, scriptedSellerWorld as sellerWorld } from './helpers/scripted-agreement-seller.mjs';
+
+// The fixture node reports an inactive signature fork. Keep the domain just as the embedded wallet does.
+function scriptedSellerWorld(t, options) {
+  const w = sellerWorld(t, options);
+  w.wallet.keepDomain = true;
+  return w;
+}
 
 const READ_BACK = 'protocol_wallet_anchor_read_back', PENDING = 'agreement_pending';
 const laneKey = (w) => `sr2/wallet/${JSON.stringify(['testnet', 'f'.repeat(64), w.buyer.address])}`;

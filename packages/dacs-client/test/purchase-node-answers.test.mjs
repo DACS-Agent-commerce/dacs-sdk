@@ -1,3 +1,4 @@
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 // What a purchase does with a node answer that names no owner, or that does not agree with itself about the block: nothing is
 // paid, no transaction number is recorded as used, and the reported hash stays until a complete answer. The purchase service, its
 // stores, approval, handoff and wallet journal are the real ones; the node, the seller, the listing and the clock are stand-ins.
@@ -25,10 +26,18 @@ async function handedOff(t, options) {
 // The answer for `hash` as the purchase's payment, with members replaced; one that is undefined is left out, as in JSON.
 function answers(w, p, hash, { observation, body, content } = {}) {
   const coords = saved(w, p);
-  w.node.answer(hash, JSON.parse(JSON.stringify({
+  const answer = JSON.parse(JSON.stringify({
     observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: BLOCK, ...observation },
     body: { hash, status: 'confirmed', blockNumber: BLOCK, content: { ...transferContent(coords), ...content }, ...body },
-  })));
+  }));
+  const seen = answer.observation;
+  if (seen.status === 'included') {
+    seen.execution = 'executed';
+    seen.nonce = answer.body.content?.nonce ?? coords.expectedNonce;
+  }
+  // The chain reader answers `failed` only with a failed body, so a failed answer beside a confirmed body carries none.
+  const bound = seen.status !== 'failed' || answer.body.status === 'failed';
+  w.node.answer(hash, { observation: bound ? withTransaction(seen, answer.body) : seen, body: answer.body });
 }
 const NOT_A_TRANSFER = { status: 'invalid', reason: 'TEST not a transfer' };
 
@@ -174,9 +183,9 @@ test('a settlement saved without its block stays paid after a restart, whatever 
   assert.equal(w.rows(), rows);
 });
 
-// Where the network counts one number per account, another confirmed transaction at the reserved number ends a cancelled purchase.
-for (const [label, blockNumber, cancelled] of [['the observed block', BLOCK, true], ['another block', 9, false], ['no block', undefined, false]]) {
-  test(`cancel ${cancelled ? 'ends' : 'keeps'} a purchase whose number is held by a transaction with ${label} in its body`, async (t) => {
+// Another confirmed transaction at the reserved number ends no purchase, also where the network counts one number per account.
+for (const [label, blockNumber] of [['the observed block', BLOCK], ['another block', 9], ['no block', undefined]]) {
+  test(`cancel keeps a purchase whose number is held by a transaction with ${label} in its body`, async (t) => {
     setPurchaseAdmission('testnet-tp1');
     t.after(() => setPurchaseAdmission('held'));
     const world = await compositionWorld(t, { nonceSlotProof: 'account' }), { operation } = world.seed({ status: 'payment_handoff', key: 'TEST-cancel', handoff: true });
@@ -185,6 +194,6 @@ for (const [label, blockNumber, cancelled] of [['the observed block', BLOCK, tru
       observeTransfer: async () => ({ status: 'included', txHash: B, payer: from, payee: OTHER, amountOs: '5', blockNumber: BLOCK }),
       getTransaction: async () => ({ hash: B, status: 'confirmed', ...(blockNumber === undefined ? {} : { blockNumber }), content: { from, from_ed25519_address: from, nonce: expectedNonce } }) });
     const result = await world.service.cancel({ accountId: operation.accountId, operationId: operation.id });
-    assert.deepEqual([result.cancelled, result.operation.status], cancelled ? [true, 'cancelled'] : [false, 'payment_uncertain']);
+    assert.deepEqual([result.cancelled, result.operation.status], [false, 'payment_uncertain']);
   });
 }

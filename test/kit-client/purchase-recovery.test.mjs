@@ -1,3 +1,4 @@
+import { withTransaction } from '../../packages/dacs-client/src/dacs/transfer-record.mjs';
 // The buyer's payment recovery through the public protocolRecheck, over rows the product's own writers leave: a native
 // purchase taken through the real approval, handoff and one-time wallet guard, the rows the native transport keeps when the
 // wallet sends, and the portal's reports. Only the node, the seller endpoint and the listing and commitment readbacks are
@@ -77,9 +78,12 @@ async function withholdPayment(w, p, { payment = { hash: A }, passes = [...CONFI
 // The node's included observation and canonical body of A for the purchase's tuple, with the members `change` names replaced.
 function cannedAnswer(w, p, change = {}) {
   const { from, target, amountOs, expectedNonce, reportedTxHash: A } = w.coordinates.get(p.operationId);
-  const observation = { status: 'included', txHash: A, payer: from, payee: target, amountOs, blockNumber: 7, sourceDisposition: 'included', ...change.observation };
-  const content = { from, from_ed25519_address: from, nonce: expectedNonce, ...change.content };
-  return { observation, body: { hash: A, status: 'confirmed', blockNumber: 7, content, ...change.body } };
+  const observed = { payer: from, payee: target, amountOs, ...change.observation };
+  const content = { ...transferContent({ from: observed.payer, target: observed.payee, amountOs: observed.amountOs, expectedNonce }), ...change.content };
+  const body = { hash: A, status: 'confirmed', blockNumber: 7, content, ...change.body };
+  const observation = { status: 'included', execution: 'executed', nonce: body.content.nonce, txHash: A,
+    blockNumber: 7, sourceDisposition: 'included', ...observed };
+  return { observation: withTransaction(observation, body), body };
 }
 
 // What the wallet's process leaves when it stops right after it signed A: a history of one signed pass, and no row. The node does
@@ -223,9 +227,8 @@ test('competing recovery pointers keep the first attached hash', async (t) => {
     assert.equal(coords.observation.txHash, B, mode);
     assert.deepEqual(ofType(w, p, 'broadcast_reported').map((event) => event.data), [{ txHash: B, source: 'portal' }], mode);
     assert.deepEqual(w.history(p).filter((event) => event.data?.txHash === A || ['reported_hash_replaced', 'pointer_rejected'].includes(event.type)), [], mode);
-    // Recovery writes nothing for A; once B is verified at A's nonce, the source's own readback finishes A as superseded by B.
-    const superseded = rowsOfA.map(([key, row]) => [key, { ...row, stage: 'failed', failure: { supersededByHash: B, blockNumber: 7 } }]);
-    assert.deepEqual(await journalRows(), mode === 'pending' ? rowsOfA : superseded, mode);
+    // Recovery writes nothing for A, also once B is verified at A's nonce: only A's own blocks end A.
+    assert.deepEqual(await journalRows(), rowsOfA, mode);
     assert.equal(w.sends(), 0, mode);
   }
 });
@@ -626,21 +629,22 @@ test('a wallet error with nothing issued does not free the wallet once the payme
   assert.equal(cancelled.message, `Not cancelled: nothing shows that this payment was never sent. ${p.operationId} is read back only (get_purchase_status, verify_deal); nothing is ever resent.`);
 });
 
-test('a retained transfer is finished by another one only when the node names the account that owns it', async (t) => {
+test('a retained transfer stays held beside another one at its number, whatever account the node names as the owner of that one', async (t) => {
   const { w, p } = await issued(t, 'TEST-competing-owner'), { hash: A } = w.signedTransfer(p);
   await w.sendRecorded(p, { hash: A });
-  // Each other transfer is signed with its true hash, whatever owner it names.
+  // The node knows nothing of A. Each other transfer is signed with its true hash, whatever owner it names.
+  w.readNode = (message, data) => (data?.hash !== A ? undefined
+    : Response.json({ ...(message === 'getTransactionStatus' ? { result: 200, response: { state: 'unknown' } } : { result: 400, response: 'error' }), require_reply: false, extra: null }));
   const finish = (owner) => {
     const other = w.signedTransfer(p, { ...LATER, ...owner });
     w.node.set(p, { hash: other.hash, content: other.content, mode: 'executed' });
     return w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: A, consumedByHash: other.hash });
   };
   const row = () => w.durable.get(intentKeyOf(A)), before = await row();
-  for (const answer of [undefined, null, '', OTHER_PAYER]) {
-    await assert.rejects(finish({ from_ed25519_address: answer }), code('readback_unverified'), String(answer));
-    assert.deepEqual(await row(), before, String(answer));
+  for (const owner of [undefined, null, '', OTHER_PAYER].map((answer) => ({ from_ed25519_address: answer })).concat({})) {
+    const answer = await finish(owner), name = JSON.stringify(owner);
+    assert.deepEqual([answer.disposition, answer.hash, answer.consumedByHash], ['pending', A, undefined], name);
+    assert.deepEqual(await row(), before, name);
   }
-  assert.equal((await finish()).consumedByHash, w.signedTransfer(p, LATER).hash);
-  assert.equal((await row()).stage, 'failed');
   assert.equal(w.sends(), 0);
 });

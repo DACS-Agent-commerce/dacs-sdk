@@ -422,27 +422,36 @@ test('a broken proposal whose request runs out before its refusal is saved is an
   }
 });
 
-test('a refusal of any other command is answered unsigned and leaves its row open, whatever its code', async (t) => {
+test('a permanent body mismatch is signed while a command awaiting its commitment stays open', async (t) => {
   const w = await realKeyWorld(t), s = await mint(w), { request, h } = await proposeAndAnchor(w, s);
   const { commitments, payments, state, bundleRequest } = DACS_SELLER_HTTP_PATHS, payment = { jobId: s.jobId, txHash: 'a'.repeat(64) };
   w.key.asked.length = 0;
   // The last member is the row's state: a command whose Agreement has no commitment yet is refused before its request is signed.
-  for (const [leg, command, left] of [
-    ['a commitment for another job', effectCommand(s, commitments, 'TEST-commit', { jobId: s.jobId.replace(/.$/, 'Z') }, h), 'pending'],
+  for (const [leg, command, left, error] of [
+    ['a commitment for another job', effectCommand(s, commitments, 'TEST-commit', { jobId: s.jobId.replace(/.$/, 'Z') }, h), 'completed', 'peer_job_mismatch'],
     ['a state read for another Agreement', commandOf(s, { requestId: 'TEST-state', route: state, scope: { agreementHash: h },
-      payload: { transportIdentity: { ...request.transportIdentity, agreementHash: 'f'.repeat(64) } } }), 'pending'],
+      payload: { transportIdentity: { ...request.transportIdentity, agreementHash: 'f'.repeat(64) } } }), 'completed', 'peer_agreement_mismatch'],
     ['a payment before its commitment', effectCommand(s, payments, 'TEST-pay', { ...payment, payerPayingKey: s.scope.buyer }, h), 'prepared'],
     ['a payment that names another payer', effectCommand(s, payments, 'TEST-payer', { ...payment, payerPayingKey: w.seller }, h), 'prepared'],
     ['a bundle request with a member more', effectCommand(s, bundleRequest, 'TEST-bundle', { jobId: s.jobId, TEST: 1 }, h), 'prepared'],
   ]) {
     const answer = await send(w, command), row = rowOf(w, command.requestId);
-    assert.deepEqual([answer.status >= 400, answer.peer, answer.derived], [true, null, null], `${leg}: ${answer.text}`);
-    assert.deepEqual([row.state, row.text], [left, null], leg);
+    if (error) {
+      assert.deepEqual([answer.status, answer.json.result.answer.error, derivedOf(answer).request.agreementHash], [409, error, h], leg);
+      assert.equal((await peerVerifies(w, answer)).principal, w.seller, leg);
+      keeps(row, answer, left, leg);
+      const again = await send(w, command);
+      sameAnswer(again, answer, leg);
+      assert.equal(again.peer, answer.peer, leg);
+    } else {
+      assert.deepEqual([answer.status >= 400, answer.peer, answer.derived], [true, null, null], `${leg}: ${answer.text}`);
+      assert.deepEqual([row.state, row.text], [left, null], leg);
+    }
   }
   assert.equal(w.key.asked.includes('delegated-refusal'), false);
 });
 
-test('on every command route an undecided answer is not signed by the seller\'s real key, and the order, what is held for it and the wallet number stay as they are', async (t) => {
+test('on every command route only a final refusal is signed by the seller\'s real key, and the order, what is held for it and the wallet number stay as they are', async (t) => {
   const { contextChallenge, context, proposals, state, commitments, commitmentSignature, bundleRequest, bundleCountersignature, bundleBuyerCopy, payments } = DACS_SELLER_HTTP_PATHS;
   const w = await realKeyPaidWorld(t, { commitOnSignature: true }), s = await w.session(), covered = [], idOf = (kind, route) => `TEST-${kind}-${route.split('/').pop()}`;
   const done = async (route, payload) => {
@@ -464,18 +473,34 @@ test('on every command route an undecided answer is not signed by the seller\'s 
     }
     covered.push(route);
   };
+  // A refused request whose body can never be accepted is settled before reservation.
+  const final = async (route, error, payload) => {
+    const sent = { route, requestId: idOf('final', route), payload }, before = w.order(s.jobId);
+    w.key.asked.length = w.key.signed.length = 0;
+    const first = await w.command(s, sent);
+    for (const answer of [first, await w.command(s, sent)]) {
+      assert.deepEqual([answer.status, answer.json.result.answer.error], [409, error], route);
+      await w.verifyPeer(answer.text, answer.peerHeader);
+      assert.deepEqual([answer.text, answer.peerHeader, answer.derivedHeader], [first.text, first.peerHeader, first.derivedHeader], route);
+      assert.deepEqual(w.order(s.jobId), before, route);
+    }
+    const row = commandRows({ path: transportPath(w.native.dataDirectory) }).find(({ requestId }) => requestId === sent.requestId);
+    assert.deepEqual([row.state, row.text, row.peerHeader], ['completed', first.text, first.peerHeader], route);
+    for (const purposes of [w.key.asked, w.key.signed]) assert.deepEqual(purposes.filter(purpose => purpose !== 'discovery'), ['refusal'], route);
+    covered.push(route);
+  };
   await done(contextChallenge, {});
   await done(context, {});
-  await undecided(contextChallenge, [409, 'context_job_closed'], { payload: {}, admitted: false });
+  await final(contextChallenge, 'context_job_closed', {});
   await undecided(context, [503, 'seller_source_unavailable'], { payload: {}, admitted: false });
   w.interceptNextBaseCall('receiveProposal', async () => { throw agentError('session_not_admitted', 409); });
   await undecided(proposals, [409, 'session_not_admitted']);
   await done(proposals);
   const { transportIdentity } = await w.payload(s, proposals);
-  await undecided(state, [409, 'peer_agreement_mismatch'], { payload: { transportIdentity: { ...transportIdentity, agreementHash: 'f'.repeat(64) } }, admitted: false });
+  await final(state, 'peer_agreement_mismatch', { transportIdentity: { ...transportIdentity, agreementHash: 'f'.repeat(64) } });
   const jobId = s.jobId.replace(/.$/, 'Z');
-  await undecided(commitments, [409, 'peer_job_mismatch'], { payload: { jobId }, admitted: false });
-  await undecided(commitmentSignature, [409, 'peer_job_mismatch'], { payload: { ...await w.payload(s, commitmentSignature), jobId }, admitted: false });
+  await final(commitments, 'peer_job_mismatch', { jobId });
+  await final(commitmentSignature, 'peer_job_mismatch', { ...await w.payload(s, commitmentSignature), jobId });
   await done(commitments);
   w.paymentTransfer(s);
   await undecided(bundleRequest, [422, 'not_delivered']);
@@ -492,4 +517,51 @@ test('a command refused before its request is signed gets an unsigned refusal an
   refused(await send(w, proposalCommand(s, noDraft)), 422, 'peer_proposal_invalid', 'a first proposal with no draft');
   refused(await send(w, { ...proposalCommand(s, request), bodyHash: 'f'.repeat(64) }), 400, 'bad_request', 'another body hash');
   assert.equal(rowOf(w), undefined);
+});
+
+test('a completed closed context renews only the signature on its saved answer', async t => {
+  const { w, command, starts } = await stoppedContext(t, 'decline');
+  const first = await send(w, command);
+  const closed = { status: 409, error: 'context_job_closed' };
+  await signedRefusal(w, first, closed, 'the saved answer');
+  w.clock.time += 31_000;
+  w.reset();
+  const renewed = await send(w, command);
+  sameAnswer(renewed, first, 'the saved context outcome');
+  assert.notEqual(renewed.peer, first.peer);
+  await signedRefusal(w, renewed, closed, 'the renewed answer');
+  assert.deepEqual([starts(), w.spy.dispatches], [1, 0]);
+});
+
+test('a completed closed context needs its abort proof even while the signature is current', async t => {
+  const { w, command } = await stoppedContext(t, 'decline');
+  const first = await send(w, command);
+  await signedRefusal(w, first, { status: 409, error: 'context_job_closed' }, 'the saved answer');
+  const prepare = Database.prototype.prepare;
+  const missing = t.mock.method(Database.prototype, 'prepare', function (sql) {
+    return sql.startsWith('SELECT rev, record FROM kit_context_admissions') ? { get: () => undefined } : prepare.call(this, sql);
+  });
+  try { assertUnsigned(await send(w, command), 'no admission'); } finally { missing.mock.restore(); }
+  keeps(rowOf(w, command.requestId), first, 'completed');
+  assert.equal((await send(w, command)).peer, first.peer);
+});
+
+test('a proposal keeps its command Agreement on a session refusal and uses the outcome for success and final refusal', async t => {
+  const w = await realKeyWorld(t), s = await mint(w), { request, h, answer } = await proposeAndAnchor(w, s);
+  const proposal = (id, body) => effectCommand(s, DACS_SELLER_HTTP_PATHS.proposals, id, body, h);
+  assert.equal(derivedOf(answer).request.agreementHash, h);
+  const invalid = { ...request.proposal, plan: { ...request.proposal.plan, draft: { TEST: 'no draft' } } };
+  const final = await send(w, proposal('TEST-final', { ...request, proposal: invalid }));
+  await signedRefusal(w, final, { status: 422, error: 'peer_proposal_invalid' }, 'the final refusal');
+  const command = proposal('TEST-session', request);
+  // The wire already holds this proposal. Its session can refuse the cached answer at revalidation.
+  const check = t.mock.method(w.base.agent, 'revalidateCompletedAnswer', async () => { throw new SellerTransportError('context_session_terminal', 409); });
+  const first = await send(w, command);
+  check.mock.restore();
+  assert.equal(check.mock.callCount(), 1);
+  assert.deepEqual([first.status, first.json.result.answer.error], [409, 'context_session_terminal']);
+  assert.equal(derivedOf(first).request.agreementHash, h);
+  assert.equal(first.json.request.agreementHash, h);
+  assert.equal((await peerVerifies(w, first)).principal, w.seller);
+  sameAnswer(await send(w, command), first, 'the saved session refusal');
 });

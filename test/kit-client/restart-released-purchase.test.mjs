@@ -10,7 +10,9 @@ import { routeEntries, savedAnswer } from '../../packages/dacs-client/src/dacs/d
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { nodeInclusionForms } from '../helpers/node-transaction-answer.mjs';
-import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
+import { mnemonicSigner } from '../../packages/dacs-seller/test/helpers/seller-wallet-session-world.mjs';
+import { resignedAnswer } from '../../packages/dacs-client/test/helpers/resigned-answer.mjs';
+import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement, worldWireContext } from './client-purchase.mjs';
 import { FEE_LIMITS, OTHER_HASH, askedOf, changedProgram, copyFiles, editSaved, firstProgram, loseAnswers, openProgram, refuses, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 import { releasedPurchase } from './released-purchase.mjs';
 
@@ -297,6 +299,49 @@ test('paid: after an undecided answer to its report the purchase keeps the form 
   assertPaymentPosts(sellerRequestsOf(last), report, ['1']);
   assert.deepEqual([stateOf(last, purchase), askedOf(last, setup, purchase)], [['settled_verified', 'delivery-ready'], { ...NOTHING, routes: [payments] }]);
   assert.deepEqual([writesOf(node), kindsOf(node)], [{ agreements: 1, payments: 1 }, kinds], 'the seller delivers once');
+});
+
+test('a released purchase keeps checking delivery evidence over linked reports and a new connection', async t => {
+  const setup = await releasedPurchase(t, 'paid'), { purchase, node, fixture } = setup;
+  const { fetchAsHost } = fixture, sellerKey = await mnemonicSigner();
+  let time = NOW;
+  const clock = { now: () => time }, world = await openProgram(t, setup, clock);
+  const held = resignedAnswer({ ...worldWireContext(world), host: { native: { sellerKey } } }, answer => ({
+    ...answer, delivery: { ...answer.delivery, evidencePublication: 'held-readback-only' },
+  }));
+  fixture.fetchAsHost = options => async (url, init) => {
+    const response = await fetchAsHost(options)(url, init);
+    if (sellerRoutesOf([{ url, init }])[0] !== payments) return response;
+    const changed = await held({ headers: Object.fromEntries(response.headers), body: await response.arrayBuffer() });
+    delete changed.headers['content-length'];
+    return new Response(changed.body, { status: changed.status, headers: changed.headers });
+  };
+  const check = async () => {
+    await world.service.protocolRecheck(requestOf(purchase));
+    const { protocol } = savedOperation(world, purchase.operationId).state;
+    assert.ok(protocol.delivery.evidenceHold);
+    return Object.entries(protocol.delegatedCommandHandoffs).filter(([, entry]) => entry.route === payments);
+  };
+  const [[first]] = await check();
+  time += 5_000;
+  const linked = await check();
+  const [prior] = linked.find(([, entry]) => entry.reaskOf === first);
+  time += 5_000;
+  const latest = await check();
+  assert.equal(latest.length, 2);
+  assert.ok(latest.some(([id, entry]) => id !== prior && entry.reaskOf === first));
+  const { sellerRequests, delegatedCommandHandoffs } = savedOperation(world, purchase.operationId).state.protocol;
+  assert.equal(delegatedCommandHandoffs[prior], undefined);
+  assert.equal(sellerRequests[`session:${prior}`].sentAt, time - 5_000);
+  assert.deepEqual(askedOf(world, setup, purchase), { ...NOTHING, routes: [payments, payments, payments] });
+  const approval = snapshotOf(world, purchase);
+  fixture.fetchAsHost = fetchAsHost;
+  time += 5_000;
+  const again = await restart(t, setup, world, clock);
+  await again.service.protocolRecheck(requestOf(purchase));
+  assert.deepEqual(askedOf(again, setup, purchase), { ...NOTHING, routes: [payments] });
+  assert.deepEqual(snapshotOf(again, purchase), approval);
+  assert.deepEqual(writesOf(node), { agreements: 1, payments: 1 });
 });
 
 test('a paid purchase of this client is held without its digest of the terms and fee limits', async (t) => {

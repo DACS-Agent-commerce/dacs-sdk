@@ -26,7 +26,8 @@ export const withoutPaymentEvidence=(config)=>Object.fromEntries(Object.entries(
 // `deferPaymentEvidence` the config has no payment-evidence pair and no journal is opened: a host's factory opens one with paymentEvidenceFor.
 // `notAfter` is passed on as the end of the Listing's window, `schemaUrl` as its deliverable's schema address.
 export async function commitmentFixture(t,{early=false,publisher=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,deferPaymentEvidence=false,notAfter,schemaUrl}={}){
- const f=await proposalAdmissionFixture(t,{assembled:true,publicEndpoint,vetMode,seller:sellerWallet,notAfter,schemaUrl}),local=localAnchor({now:()=>NOW}),controls={agreement:null,read:null};
+ let observedAt=NOW;
+ const f=await proposalAdmissionFixture(t,{assembled:true,publicEndpoint,vetMode,seller:sellerWallet,notAfter,schemaUrl}),local=localAnchor({now:()=>observedAt}),controls={agreement:null,read:null};
  if(!deferPaymentEvidence){
   const walletDir=await mkdtemp(join(tmpdir(),'TEST-commitment-wallet-'));
   const journal=paymentJournal(join(walletDir,'journal.sqlite'));t.after(async()=>{journal.close();await rm(walletDir,{recursive:true,force:true});});
@@ -37,6 +38,6 @@ export async function commitmentFixture(t,{early=false,publisher=null,publicEndp
  f.config.nativeArtifactAnchor=publisher??native;
  f.config.nativeDemDelivery=createNativeDemDeliveryCapability({authority:'TEST-admission',submitAuthorized:unreachable,reconcile:unreachable,read:unreachable,verifyReceipt:unreachable});f.config.commitOnSignature=early;f.config.buyerAccess=createOperatorBuyerAccess({openBuyerAccess:true,buyerForJob:jobId=>f.contexts.has(jobId)?buyer.address:null});
  f.config.agreementAnchor={source:'TEST-native-agreement',readAgreement:async query=>{if(controls.read)return controls.read(query);const row=controls.agreement;if(!row)return{disposition:'absent'};return{disposition:'present',artifact:structuredClone(row.artifact),ref:fixtureRef(query.logicalAddress,core.contentHash(row.artifact)),native:{source:'TEST-native-agreement',evidenceMode:'TEST-writer-proof',nativeAddress:row.receipt.nativeAddress,txRef:fixtureTxRef(row.receipt)}};}};
- const prepare=async()=>{const agent=await f.open(),request=await f.proposal(agent),response=await agent.receiveProposal(request);if(response.disposition!=='complete')throw new Error('TEST proposal failed: '+JSON.stringify(response));const agreement=await core.finalizeFixedPriceAgreementContributions(request.proposal.plan,[request.proposal.buyerContribution,response.contribution],contributionVerifier);controls.agreement=fixtureRecord(core.fixedPriceAgreementLogicalAddress(agreement.jobId),agreement,buyer);return{agent,request,agreement};};
+ const prepare=async({generatedAt}={})=>{observedAt=generatedAt??NOW;const agent=await f.open(),request=await f.proposal(agent,undefined,{generatedAt}),response=await agent.receiveProposal(request);if(response.disposition!=='complete')throw new Error('TEST proposal failed: '+JSON.stringify(response));const agreement=await core.finalizeFixedPriceAgreementContributions(request.proposal.plan,[request.proposal.buyerContribution,response.contribution],contributionVerifier);controls.agreement=fixtureRecord(core.fixedPriceAgreementLogicalAddress(agreement.jobId),agreement,buyer);return{agent,request,agreement};};
  return{...f,local,native,controls,prepare};
 }

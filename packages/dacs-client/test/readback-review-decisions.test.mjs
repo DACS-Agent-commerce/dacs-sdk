@@ -61,7 +61,7 @@ for(const [label,error] of errors)for(const method of ['readAgreement','recheckA
 });
 for(const cache of [false,true])for(const [label,error] of errors)test(`payment gate carries ${label} classification, cache ${cache}`,async()=>{
  state.adapter={read:async()=>{throw error();},recheck:async()=>{throw error();},verifyReceipt:async()=> 'valid'};
- const payment=nativeAgreementPaymentConfig(sourceCapability,{walletConfig,sellerSr2Commitment:commitment,coordinates:{},now:Date.now,...(cache?{readbackCache:{read:async(_key,_read,check)=>check({native:{receipt}})}}:{})});
+ const payment=nativeAgreementPaymentConfig(sourceCapability,{walletConfig,sellerSr2Commitment:commitment,ops:{history:()=>[]},coordinates:{},now:Date.now,...(cache?{readbackCache:{read:async(_key,_read,check)=>check({native:{receipt}})}}:{})});
  const op={id:'TEST-gate',terms:{buyer:{wallet:BUYER},protocol:{}},state:{protocol:{agreement:{artifact:agreement,hash:agreementHash,ref:{anchor:{locator:logicalAddress}},anchorReceipt:receipt}}}};
  await assert.rejects(payment.verifyAgreement(op),error=>{
    assert.equal(error.readbackDisposition,marked(label)?'rejected':'indeterminate');

@@ -68,3 +68,9 @@ test('a read iterator with its own next checks changed liveness between rows', t
   });
   assert.deepEqual(rows, [1]);
 });
+
+test('an iterator owns a non-constructable guarded next method', t => {
+  const iterator = world(t).prepare('SELECT 1').iterate();
+  try { assert.throws(() => Reflect.construct(Object, [], iterator.next), TypeError); }
+  finally { iterator.return(); }
+});

@@ -88,20 +88,23 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
 
   // The one page of the name index for the retained `plan`, with every program it names read. The index names no owner. A page that
   // lists the plan's own address counts as no page, so it never proves the program absent.
-  const searchIndex = (plan) => resolveOwnedStorageProgram({
-    logicalAddress: plan.logicalAddress,
-    programName: plan.programName,
-    expectedOwner: plan.owner,
-    knownAddresses: [],
-    cancelSignal: signal,
-    pageSize: 50,
-    maxPages: 1,
-    readListPage: async (offset, limit) => {
-      const rows = await listPage(plan.programName, offset, limit);
-      return Array.isArray(rows) && rows.some((row) => row?.storageAddress === plan.nativeAddress) ? null : rows;
-    },
-    readProgram,
-  });
+  async function searchIndex(plan) {
+    return resolveOwnedStorageProgram({
+      logicalAddress: plan.logicalAddress,
+      programName: plan.programName,
+      expectedOwner: plan.owner,
+      knownAddresses: [],
+      cancelSignal: signal,
+      pageSize: 50,
+      maxPages: 1,
+      readListPage: async (offset, limit) => {
+        const rows = await listPage(plan.programName, offset, limit);
+        const listsPlan = Array.isArray(rows) && rows.some((row) => row?.storageAddress === plan.nativeAddress);
+        return listsPlan ? null : rows;
+      },
+      readProgram,
+    });
+  }
 
   // Passes only when every listed program was read, at most 32 are listed and none is this owner's or at the plan's address.
   async function assertNoneListed(plan) {
@@ -113,12 +116,5 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
     reject('indeterminate', NOT_PROVEN_ABSENT, { cause: lookup.cause });
   }
 
-  // Whether the index lists no program of this plan's owner or address. A page or a program that cannot be read is thrown.
-  async function indexListsNone(plan) {
-    const { status, complete, reason, cause } = await searchIndex(plan);
-    if (cause !== undefined || reason === 'program-unreadable') throw cause ?? new DemosSr2Error('indeterminate', NOT_PROVEN_ABSENT);
-    return status === 'absent' && complete;
-  }
-
-  return { resolve, assertNoneListed, indexListsNone };
+  return { resolve, assertNoneListed };
 }

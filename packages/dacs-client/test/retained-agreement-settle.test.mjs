@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const laneRow = ([key]) => key.startsWith('sr2/wallet/');
 
@@ -104,7 +104,7 @@ async function checkAnchor(w) {
   assert.deepEqual(operation, w.row(w.id));
   const { agreement, stage, commitment } = operation.state.protocol;
   assert.deepEqual([operation.status, stage, commitment], ['agreement_pending', 'agreement-anchored', undefined]);
-  assert.deepEqual(agreement, { ...w.expected, anchorReceipt: agreement.anchorReceipt });
+  assert.deepEqual(agreement, { ...w.expected, anchorReceipt: agreement.anchorReceipt, signedProjection: w.node.created[0] });
   const plan = await w.planOf(w.id), rows = await w.journal.entries(), [, lane] = rows.find(laneRow);
   assert.equal(plan.stage, 'verified');
   assert.deepEqual(plan.authorizedTransaction, w.node.created[0]);
@@ -138,7 +138,7 @@ for (const step of ['confirm-started', 'wallet', 'lane-record', 'broadcast', 'ad
   });
 }
 
-for (const status of ['cancelled', 'expired', 'agreement_rejected']) {
+for (const status of ['cancelled', 'expired', 'agreement_rejected', 'terms_changed']) {
   test(`a ${status} purchase keeps only the Agreement receipt and the wallet can start its next purchase`, async (t) => {
     const w = await stoppedAt(t);
     if (status === 'cancelled') await w.cancel(w.id);
@@ -283,7 +283,8 @@ test('a verified plan leaves the newer wallet lane and source alone', async (t) 
     return get(name);
   };
   assert.equal((await settle(w)).verification.outcome, 'verified');
-  assert.deepEqual(sourceReads, []);
+  // Only the row of this CREATE's own hash is read, to see that it has no proven end. The newer lane is not.
+  assert.deepEqual(sourceReads, Array(2).fill('devnet/native-transfer/' + w.node.created[0].hash));
   assert.deepEqual(await w.journal.entries(), rows);
   await repeat(w);
 });
@@ -388,8 +389,10 @@ test('the source intent and lane are checked under the native wallet lock', asyn
     return get(key);
   };
   assert.equal((await settle(w)).verification.outcome, 'verified');
-  const [intent, lane] = reads;
-  assert.equal(intent[0], `devnet/native-transfer/${w.node.created[0].hash}`);
+  const own = `devnet/native-transfer/${w.node.created[0].hash}`, [intent, lane] = reads.filter(([, lock]) => lock !== undefined);
+  // Without the lock only the row of this CREATE's own hash is read.
+  assert.deepEqual([...new Set(reads.filter(([, lock]) => lock === undefined).map(([key]) => key))], [own]);
+  assert.equal(intent[0], own);
   assert.ok(lane[0].startsWith('devnet/native-wallet/'));
   assert.deepEqual([intent[1], lane[1]], [lane[0], lane[0]]);
   assert.deepEqual(sourceRows(await w.journal.entries()), []);

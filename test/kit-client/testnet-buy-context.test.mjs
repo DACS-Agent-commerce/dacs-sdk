@@ -53,7 +53,8 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
       if (!created) return { ...read(), created: false };
       created = false;
       operation = { id: auth.operationId, status: 'agreement_pending', expiresAt: iso(start + order),
-        terms: { preparedAt: iso(start), approvalExpiresAt: iso(start + approval) }, state: { protocol: { stage: 'identity' } } };
+        terms: { network: 'testnet', domain: { chainIdentity: 'TEST-chain' }, buyer: { wallet: selection.walletAddress },
+          preparedAt: iso(start), approvalExpiresAt: iso(start + approval) }, state: { protocol: { stage: 'identity' } } };
       return { ...read(), created: true };
     },
     agreementBeginRequest() { return { ...read(), message: 'begin' }; },
@@ -107,6 +108,7 @@ function purchase(t, answers, { session = 60_000, approval = 900_000, order = 90
     agreementSubmit() { writes.push('agreement'); return step('awaiting_approval', 'seller-committed'); },
     issueApprovalChallenge() { return { message: 'approval', challengeId: 'TEST' }; },
     approve() { return { ...step('payment_handoff', 'seller-committed'), payload: {} }; },
+    nativePaymentLane() { return { record: { stage: 'broadcast-accepted', hash: 'cd'.repeat(32), nonce: 1 } }; },
     reportWalletResult() { writes.push('report'); return step('settled_verified', 'delivered'); },
   };
   const passiveReadback = { service: { status: read, verifyDeal: () => ({ verification: { outcome: 'readback_only',

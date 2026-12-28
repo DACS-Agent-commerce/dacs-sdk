@@ -7,11 +7,12 @@ import assert from 'node:assert/strict';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD, WireError, bindTp1Profile } from '@kynesyslabs/dacs/wire';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
-import { T0, jsonResponse, ok, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { T0, jsonResponse, ok, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { EXECUTE_STAGES, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
 import { resumeSuspended } from './helpers/effect-boundary-fixture.mjs';
-import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
+import { lostDeployment } from './helpers/lost-write-release-world.mjs';
+import { answerDropped } from './helpers/dropped-write-node.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { WRITE_FEE_CEILING_OS, createEffectBoundary, effectPassRemainingMs } = await import('../src/dacs/effect-boundary.mjs');
@@ -54,12 +55,17 @@ function manualClock() {
  * `w.fenceAsked` resolves when runCreate asks for the session fence. `w.boundary(options)` is a real kit boundary over the
  * stages' binding and history on a manual clock; `w.switchConnection()` moves its default connection to another one.
  */
-async function createWorld(t, { onSigned } = {}) {
+async function createWorld(t, { onSigned, recovery = false } = {}) {
   const signatures = await spyTransactionSignatures(t.mock, (transaction) => onSigned?.(transaction));
-  const world = await walletSessionWorld(t, { countAuthority: true });
+  let now = T0;
+  const node = replayNode();
+  const options = recovery ? { ...lostDeployment(t, node), clock: { now: () => now } } : {};
+  const world = await walletSessionWorld(t, { countAuthority: true, node, options });
   const { effectBoundary, session } = await world.finalize();
   const w = { world, signatures, effectBoundary, real: session, passes: [], refreshes: [], refusals: [], rpcSignatures: 0, fenceAsked: deferred(), onRefresh: null, onRefreshed: null,
     handed: [] };
+  // Let the saved wait elapse without changing either the intent or its matching lane.
+  w.waitForRetry = (minutes) => { now += minutes * 60_000; };
   w.session = Object.freeze({ ...session,
     acquireConnectionFence() { w.fenceAsked.resolve(); return session.acquireConnectionFence(); },
     effectPass(options) {
@@ -136,13 +142,15 @@ async function seedPendingCreate(w, runCreate) {
   assert.deepEqual(w.refreshes, CREATE_PHASES.map((phase) => [phase, 1]), 'seeding CREATE: one refresh read per gated phase');
   assert.deepEqual({ signatures: w.signatures.length, executes: w.executes() }, { signatures: 1, executes: ['confirmTx', 'broadcastTx'] }, 'seeding CREATE: transmitted once');
   const chainIdentity = w.world.stages.binding.profile.chainIdentity, pending = pendingNode({ statusUnavailable: false });
+  answerDropped(w.world.node);
+  const dropped = w.world.node.reply;
   w.world.node.reply = (row) => {
     const call = row.body?.params[0];
     if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 0) return rpc({ number: 0, status: 'confirmed', hash: chainIdentity }, '');
-    return pending(row);
+    return dropped(row) ?? pending(row);
   };
   const retained = (await w.real.transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction);
-  await makeResendDue(w.real, retained[1].hash);
+  w.waitForRetry(10);
   return retained[1].signedTransaction;
 }
 
@@ -157,6 +165,7 @@ async function assertRecoveryControl(w, runCreate, signedTransaction) {
   assert.deepEqual(w.passes.map(({ reads }) => reads), [1], 'recovery control: one session pass, after the step-1 read');
   assert.deepEqual(w.refreshes, [['confirmTx', 1], ['broadcastTx', 1]], 'recovery control: one refresh read per gated phase');
   assert.deepEqual({ rpcSignatures: w.rpcSignatures, executes: w.executes() }, { rpcSignatures: 2, executes: ['confirmTx', 'broadcastTx'] }, 'recovery control: resent once');
+  assert.deepEqual(w.world.node.broadcasts.at(-1), signedTransaction, 'only the dropped Listing bytes went out again');
 }
 
 // Lets pending promise callbacks and node answers run until `predicate()` holds; fails after a bounded number of turns.
@@ -329,7 +338,7 @@ test('runCreate keeps the kit fence across the wallet request: a connection chan
 });
 
 test('after a connection swap between a CREATE\'s transmission and its recovery, runCreate refuses the recovery pass with tp1_local_binding_changed before recoverStorageWrite runs, so the retained CREATE is only read back', async (t) => {
-  const w = await createWorld(t);
+  const w = await createWorld(t, { recovery: true });
   const runCreate = w.runCreate(w.boundary());
   const signedTransaction = await seedPendingCreate(w, runCreate);
   const recoveryOp = createOp({ operationId: `demo/recovery/${signedTransaction.hash}` });
@@ -574,7 +583,7 @@ test('the production port\'s finalize refuses a binding forged from each of the 
 });
 
 test('a kit boundary built over a binding forged from each of the mainnet-labelled, self-approved and approved-but-refused records makes runCreate refuse tp1_binding_required for a CREATE and a recovery with zero signatures and transmissions', async (t) => {
-  const w = await createWorld(t);
+  const w = await createWorld(t, { recovery: true });
   const create = await w.createWork(), recovery = w.recoveryWork(null);
   for (const [label, { record }] of refusedRecords(w.world.signer.claim)) {
     const runCreate = w.runCreate(boundaryOver(w.world, forgedBinding(w.world.stages.binding, record)));
@@ -590,12 +599,12 @@ test('a kit boundary built over a binding forged from each of the mainnet-labell
 });
 
 test('inside runCreate\'s recovery pass the RPC-authentication signature shares the kit fence and runs the boundary\'s fresh tail first: a stop or a lost approval hold just before it refuses with zero RPC-authentication signatures and zero recovery-dispatch stages, and another operation\'s withFence started during the pass waits until runCreate releases', async (t) => {
-  const w = await createWorld(t);
+  const w = await createWorld(t, { recovery: true });
   let stop = false, approval = 1;
   const boundary = w.boundary({ stopped: async () => stop }), runCreate = w.runCreate(boundary);
   const signedTransaction = await seedPendingCreate(w, runCreate);
   const seeded = w.world.node.reply;
-  // The recovery's nonce read is the last node call before its first RPC-authentication signature.
+  // Change the stop or approval at the nonce read, before the last window checks and the first RPC signature.
   const beforeSignature = (cut) => { w.world.node.reply = (row) => { if (row.body?.params[0]?.message === 'getAddressNonce') cut(); return seeded(row); }; };
   const recoveryOp = createOp({ operationId: `demo/recovery/${signedTransaction.hash}`, approvalRef: { revision: () => approval } });
   const refusedBeforeSignature = (label, answer, work) => {
@@ -612,7 +621,7 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
   refusedBeforeSignature('a stop', await runCreate(recoveryOp, work), work);
   stop = false;
   // The stop suspended the recovery operation; an explicit resume clears it for the cases below. Each refused try was counted.
-  await makeResendDue(w.real, signedTransaction.hash);
+  w.waitForRetry(20);
   await resumeSuspended(createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now }), recoveryOp.operationId);
 
   const events = [];
@@ -627,7 +636,7 @@ test('inside runCreate\'s recovery pass the RPC-authentication signature shares 
 
   approval = 1;
   w.world.node.reply = seeded;
-  await makeResendDue(w.real, signedTransaction.hash);
+  w.waitForRetry(40);
   await assertRecoveryControl(w, runCreate, signedTransaction);
 });
 

@@ -1,35 +1,40 @@
 // Purchases of one buyer wallet that meet at one transaction number, read by one or more processes. Each process has its own
 // handles on the lane world's files and the real Agreement transport, protocol and purchase service; they share one TEST node.
 import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
 import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { nativePayloadDigest } from '../../src/public/portal/embedded-wallet/sdk-provider.mjs';
+import { withTransaction } from '../../src/dacs/transfer-record.mjs';
 import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
 import { bindFixture } from '../fixtures/tp1-authority-reader.mjs';
-import { networkInfo } from './network-info.mjs';
+import { releaseNetworkInfo } from './network-info.mjs';
 import { DAY_MS, IDENTITY, NOW, retainedLaneWorld, transferContent } from './retained-native-lane-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from './wire-client-fixture.mjs';
 export const NUMBER = 2; // the transaction number the purchases meet at
 export const intentKey = (hash) => `devnet/native-transfer/${hash}`;
+// The block that lists every transaction, which is also the reference block the payments are signed at, and the last block that can run them.
 const BLOCK = 7, FEE = { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null };
+export const LAST_RUN = BLOCK + 11, PROVEN = LAST_RUN + 16;
 const sha = (value) => createHash('sha256').update(value).digest('hex');
-// `lands(hash, content, state)` puts a transaction on the node, which `signHex` signed, `nonce` is the wallet's used number, and `down`
-// fails its reads.
+// `lands(hash, content, state)` puts a transaction on the node, which `signHex` signed, `nonce` is the wallet's used number, `head` the last
+// confirmed block, and `down` fails its reads.
 function createNode(signHex) {
   const known = new Map(), stateOf = (hash) => known.get(hash)?.state;
-  const node = { nonce: NUMBER - 1, down: false, before: async () => {}, calls: [], broadcasts: [], lands: (hash, content, state = 'included') => known.set(hash, { content, state }) };
+  // Each world has a node of its own, so its confirmed blocks are read over a connection of its own.
+  const node = { connectionId: `TEST-connection-${randomUUID()}`, nonce: NUMBER - 1, head: BLOCK, down: false, before: async () => {}, calls: [], broadcasts: [], lands: (hash, content, state = 'included') => known.set(hash, { content, state }) };
+  const blockHash = number => number === 0 ? IDENTITY : number === BLOCK ? 'd'.repeat(64) : sha(`TEST-block-${number}`);
   const answers = {
-    getBlockByNumber: ({ data }) => (data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY }
-      : { number: BLOCK, status: 'confirmed', hash: 'd'.repeat(64), content: { ordered_transactions: [...known.keys()], timestamp: NOW / 1000 } }),
+    getBlockByNumber: ({ data: { blockNumber } }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY } : blockNumber > node.head ? null
+      : { number: blockNumber, status: 'confirmed', hash: blockHash(blockNumber), content: { previousHash: blockHash(blockNumber - 1), ordered_transactions: blockNumber === BLOCK ? [...known.keys()] : [], timestamp: NOW / 1000 } }),
     getAddressNonce: () => node.nonce,
-    getLastBlockNumber: () => BLOCK,
-    getNetworkInfo: () => networkInfo(),
+    getLastBlockNumber: () => node.head,
+    getNetworkInfo: () => releaseNetworkInfo(),
     getTransactionStatus: ({ data }) => ({ state: stateOf(data.hash) ?? 'unknown', ...(stateOf(data.hash) === 'included' ? { blockNumber: BLOCK } : {}) }),
     getTxByHash: ({ data }) => node.transaction(data.hash),
     confirmTx: ({ data }) => ({ data: { valid: true, gas_operation: null, transaction: data } }),
@@ -38,13 +43,21 @@ function createNode(signHex) {
   node.transaction = (hash) => (known.has(hash) ? { hash, content: known.get(hash).content, signature: { type: 'ed25519', data: signHex(hash) }, status: 'confirmed', blockNumber: BLOCK } : null);
   node.observe = async (hash) => {
     const { content, state } = known.get(hash) ?? { state: 'not-found' };
-    return state === 'included' ? { status: state, txHash: hash, payer: content.from, payee: content.to, amountOs: content.amount, blockNumber: BLOCK } : { status: state };
+    if (state !== 'included') return { status: state };
+    return withTransaction({ status: state, execution: 'executed', nonce: content.nonce, txHash: hash,
+      payer: content.from_ed25519_address, payee: content.to, amountOs: content.amount, blockNumber: BLOCK }, node.transaction(hash));
   };
   node.fetch = async (_url, init) => {
     const call = JSON.parse(init.body).params[0], message = call.message ?? call.extra;
     node.calls.push(message);
     await node.before(message);
     if (node.down) throw new Error('TEST the node is down');
+    if (node.notFoundMode === '404' && !known.has(call.data?.hash)) {
+      const checkedThroughBlock = node.head;
+      if (message === 'getTransactionStatus') return Response.json({ result: 404, response: { state: 'unknown', checkedThroughBlock }, require_reply: false, extra: { reason: 'not_found' } });
+      if (message === 'getTxByHash') return Response.json({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock } });
+    }
+    if (message === 'getTxByHash' && !known.has(call.data.hash)) return Response.json({ result: 400, response: 'error', require_reply: false, extra: null });
     return Response.json({ result: 200, response: answers[message](call), require_reply: false, extra: null });
   };
   return node;
@@ -59,7 +72,7 @@ async function openProcess(w, node, headers, cleanups) {
     writes.push(key);
     return durable.put(key, value);
   } };
-  const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
+  const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: node.connectionId };
   let tail = Promise.resolve(), closing = null;
   // One holder at a time: the next one waits until the fence is released.
   const owner = { getContext: () => ({ ...context }), acquireConnectionFence: () => new Promise((granted) => {
@@ -103,7 +116,7 @@ async function openProcess(w, node, headers, cleanups) {
 }
 /**
  * The world and its node. `open()` starts a process, `reserve` hands off a purchase at NUMBER and resolves it with its signed transfer
- * (`hash`, `content`, `signature`), and `retain` keeps a sent transfer's rows.
+ * (`hash`, `content`, `signature`), `retain` keeps a sent transfer's rows, and `sent` also the wallet's history of sending it once.
  */
 export async function overtakenWorld(t, standIns) {
   const cleanups = [];
@@ -123,7 +136,9 @@ export async function overtakenWorld(t, standIns) {
       w.coordinates.save({ operationId, kind: 'dem-transfer', network: 'testnet', from, nonceFence: nonce - 1, expectedNonce: nonce, target, amountOs, payload });
       w.ops.transition(operationId, 'approved', 'payment_handoff', { data: { nonceFence: nonce - 1, expectedNonce: nonce } });
       if (status !== 'payment_handoff') w.ops.transition(operationId, 'payment_handoff', status);
-      return { operationId, token, payload, ...signedTransaction(transferContent({ from, target, amountOs, expectedNonce: nonce }), w.wallet.signHex) };
+      const content = { ...transferContent({ from, target, amountOs, expectedNonce: nonce }), reference_block: BLOCK };
+      content.gcr_edits = [{ type: 'nonce', operation: 'add', account: from, amount: 1, txhash: '', isRollback: false }];
+      return { operationId, token, payload, ...signedTransaction(content, w.wallet.signHex) };
     },
     // The signed transfer's own row, and the wallet's lane row unless `lane` is null.
     async retain(hash, content, { stage = 'broadcast-accepted', lane = stage, chainIdentity, failure } = {}) {
@@ -132,8 +147,13 @@ export async function overtakenWorld(t, standIns) {
       await w.durable.put(intentKey(hash), own);
       if (lane) await w.durable.put(nativeWalletLaneKey(w.native.source.pins, content.from), lane === stage ? own : { stage: lane, ...row });
     },
+    async sent({ hash, content, signature }, options = {}) {
+      const transaction = { hash, content, signature }, confirmation = { result: 200, response: { data: { valid: true, transaction } } };
+      await w.recordPasses(transaction, [['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-acknowledged', confirmation], ['p2', 'signed'], ['p2', 'dispatch-started'], ['p2', 'dispatch-acknowledged']]);
+      await this.retain(hash, content, options);
+    },
     sign(payload) {
-      const content = { ...structuredClone(payload.content), from_ed25519_address: w.wallet.address, transaction_fee: FEE }, hash = sha(JSON.stringify(content));
+      const content = { ...structuredClone(payload.content), from_ed25519_address: w.wallet.address, transaction_fee: FEE, reference_block: BLOCK }, hash = sha(JSON.stringify(content));
       return { content, signature: { type: 'ed25519', data: w.wallet.signHex(hash) }, hash, status: '', blockNumber: null };
     } };
 }

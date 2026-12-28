@@ -21,6 +21,7 @@ import {
 import { DacsError, SubstrateError } from "../errors.js";
 import {
   decodeDemosCommittedInclusion,
+  isNonNegativeBlockNumber,
   readableDemosFailure,
   readableDemosUnknown,
 } from "../internal/demosTransactionStatus.js";
@@ -34,6 +35,7 @@ import {
 } from "../internal/osDenomination.js";
 import {
   createDemosClient,
+  watchTransactionPosts,
   TransactionPostNotSentError,
 } from "../rails/demosClient.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
@@ -54,6 +56,8 @@ import {
   verifyDemosSignedWriteOs,
 } from "./demosWriteOsDenomination.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
+import { StorageWriteFateError } from "./storageWriteFate.js";
+import { hasWriteFailureProof, proveWriteFailure, saveWriteFailure } from "./demosWriteFailure.js";
 import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
   compareTransactionWithKeptWrite,
@@ -255,6 +259,7 @@ interface AnchorContext {
   signal?: AbortSignal;
   onProgress?: (receipt: AnchorAttemptReceipt) => void;
   receipt: MutableReceipt;
+  walletRecovery?: boolean;
   canonicalTransaction?: Record<string, unknown>;
 }
 
@@ -294,13 +299,7 @@ export interface DemosRawClient {
     | null
     | undefined
   >;
-  getAddressInfo(address: string): Promise<
-    | {
-        balance?: bigint;
-      }
-    | null
-    | undefined
-  >;
+  getAddressInfo(address: string): Promise<{ balance?: bigint; nonce?: unknown } | null | undefined>;
   getBlockByNumber(blockNumber: number): Promise<unknown>;
   getTxByHash(txHash?: string): Promise<unknown>;
   nodeCall(message: unknown, args?: Record<string, unknown>): Promise<unknown>;
@@ -1226,8 +1225,8 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Refuse a record the wallet cannot pay for or a network without active OS
-   * denomination, before it is signed.
+   * Before signing, require active OS denomination and a balance that covers
+   * this record together with the earlier writes still counted for the wallet.
    */
   private async assertBalanceCoversRecord(
     ctx: AnchorContext,
@@ -1240,6 +1239,8 @@ export class DemosAdapter implements SubstrateAdapter {
       cause,
     );
     const demos = this.#requireDemos();
+    const lease = this.activeWriteLease;
+    if (!lease) throw new DacsError("Demos write journal lease is missing");
     const fundsReader = {
       getAddress: () => demos.getAddress(),
       getAddressInfo: (address: string) => demos.getAddressInfo(address),
@@ -1251,8 +1252,7 @@ export class DemosAdapter implements SubstrateAdapter {
     let funds: Awaited<ReturnType<typeof readDemosWriteFunds>>;
     try {
       funds = await this.waitFor(
-        ctx,
-        () => readDemosWriteFunds(fundsReader, data),
+        ctx, () => readDemosWriteFunds(fundsReader, data, lease.snapshot),
         "wallet balance check",
       );
     } catch (error) {
@@ -1263,12 +1263,14 @@ export class DemosAdapter implements SubstrateAdapter {
       if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
         throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
       }
-      throw refusal("the wallet's balance could not be compared with the record's fees", error);
+      const detail = error instanceof SubstrateError ? `: ${error.message}` : "";
+      throw refusal(`the wallet's balance could not be compared with the record's fees${detail}`, error);
     }
-    if (funds.balanceOs < funds.costOs) {
-      throw refusal(
-        `the wallet holds ${funds.balanceOs} OS and the record costs ${funds.costOs} OS; add DEM and write it again`,
-      );
+    if (funds.balanceOs < funds.earlierOs + funds.costOs) {
+      throw refusal(funds.earlierOs === 0n
+        ? `the wallet holds ${funds.balanceOs} OS and the record costs ${funds.costOs} OS; add DEM and write it again`
+        : `the wallet holds ${funds.balanceOs} OS. The check counts ${funds.earlierOs} OS for earlier writes ` +
+          `and ${funds.costOs} OS for this record. Wait for the account number to advance or add DEM before retrying`);
     }
   }
 
@@ -1308,9 +1310,8 @@ export class DemosAdapter implements SubstrateAdapter {
 
   /**
    * Ask the node to confirm a write whose hash the journal already holds, then
-   * save the broadcast intent. `confirm` posts the whole signed transaction, so
-   * any failure from here on leaves the write possibly sent: its entry stays and
-   * the wallet waits for that transaction.
+   * save the broadcast intent. Confirmation posts the signed bytes. Only a
+   * local stop or proof that no post connected can end the write here.
    */
   private async confirmSavedWrite(
     ctx: AnchorContext,
@@ -1319,15 +1320,30 @@ export class DemosAdapter implements SubstrateAdapter {
     feeBudget?: DemosFeeBudget,
   ): Promise<Awaited<ReturnType<Demos["tx"]["confirm"]>>> {
     const demos = this.#requireDemos();
+    const neverConnected = watchTransactionPosts(demos);
+    let unreadableReference = false;
+    let started = false;
     try {
       const validity = await this.waitFor(
         ctx,
-        () => demos.tx.confirm(signed, demos),
+        () => {
+          started = true;
+          return demos.tx.confirm(signed, demos);
+        },
         "confirmation",
       );
       const { response } = validity as unknown as {
-        response?: { data?: { valid?: unknown; transaction?: { hash?: string } } };
+        response?: { data?: { valid?: unknown; transaction?: { hash?: string }; reference_block?: unknown } };
       };
+      const reference = response?.data?.reference_block;
+      if (response?.data != null && Object.hasOwn(response.data, "reference_block")) {
+        if (!isNonNegativeBlockNumber(reference)) {
+          unreadableReference = true;
+          await this.putActiveWrite("signed", { confirmedReference: null });
+          throw new SubstrateError("The reference block from confirmation cannot be read");
+        }
+        await this.putActiveWrite("signed", { confirmedReference: reference });
+      }
       if (isDemosTransportFailure(validity) || response?.data?.valid === false) {
         throw new SubstrateError("the node did not confirm it");
       }
@@ -1353,6 +1369,12 @@ export class DemosAdapter implements SubstrateAdapter {
       );
       return validity;
     } catch (error) {
+      if (!started || (!unreadableReference && neverConnected())) {
+        await saveWriteFailure(this.activeWriteLease!, this.activeWriteRecord!, "not-sent");
+        ctx.receipt.state = "not-broadcast";
+        throw this.fail(ctx, error instanceof AnchorWaitError ? error.code : "prepare-failed",
+          `Demos write ${txRef} was not sent during confirmation`, error);
+      }
       throw this.fail(
         ctx,
         error instanceof AnchorWaitError ? error.code : "prepare-failed",
@@ -2220,11 +2242,9 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Polls a broadcast write until the node settles it. `signedNonce` is the
-   * journalled nonce of a write this adapter signed; the DAHR wait has none.
-   * Throws `demos-write-unresolved` when the answers cannot settle it (see
-   * `stopUnknownWrite`), or when the deadline passes with only transport
-   * failures answered. It writes nothing, so the journal entry is kept.
+   * Polls without writing. Only storage recovery returns an unknown hash for
+   * the window proof. Unreadable answers and transport-only deadlines leave
+   * the write unresolved. DAHR waits have no signed nonce.
    */
   private async waitForTerminal(
     txRef: string,
@@ -2232,7 +2252,7 @@ export class DemosAdapter implements SubstrateAdapter {
     signedNonce: number | undefined,
     broadcastPromise?: Promise<unknown>,
     expectedStorageWrite?: DemosWriteJournalRecord | null,
-  ): Promise<"included" | "failed"> {
+  ): Promise<"included" | "failed" | "unknown"> {
     // A transport-failure answer tells nothing about the write, so the wait
     // polls on. If no other answer arrives by the deadline, the wait ends
     // unresolved with what it last read, instead of as a plain timeout.
@@ -2285,11 +2305,9 @@ export class DemosAdapter implements SubstrateAdapter {
 
     for (;;) {
       ctx.receipt.attempts.inclusionPolls += 1;
-      // A node answers `unknown` for bytes it has not received yet. That
-      // answer settles nothing while this process's broadcast may still be in
-      // flight, so the receipt is read before this round's reads go out.
+      // Check for a live broadcast before each read. Recovery only observes the saved hash.
       const broadcastSettledBeforeRead =
-        ctx.receipt.state !== "broadcast-unknown";
+        ctx.walletRecovery || ctx.receipt.state !== "broadcast-unknown";
       let status: DemosStatusAnswer | undefined;
       let row: DemosRowAnswer | undefined;
       try {
@@ -2304,7 +2322,7 @@ export class DemosAdapter implements SubstrateAdapter {
         continue;
       }
 
-      if (status) ctx.receipt.lastObservedState = status.state;
+      if (status) ctx.receipt.lastObservedState = status.state === "awaiting-result" ? "pending" : status.state;
       if (status?.state === "unrecognised" || row?.status === "unrecognised") {
         throw this.unresolvedWrite(
           ctx,
@@ -2330,6 +2348,11 @@ export class DemosAdapter implements SubstrateAdapter {
         // A read the deadline cut off must not erase what an earlier round read.
         accountNonce = (await this.readAccountNonce(ctx)) ?? accountNonce;
         lastBlock = (await this.readLastBlock(ctx)) ?? lastBlock;
+      }
+      if (status?.state === "awaiting-result") {
+        nonceUnread = false;
+        await this.delay(ctx);
+        continue;
       }
       const statusBlockNumber = status?.state === "included" ||
           status?.state === "failed"
@@ -2399,12 +2422,12 @@ export class DemosAdapter implements SubstrateAdapter {
       // the node, to fail promptly. Ambiguous 5xx, timeout, and other
       // connection errors keep polling the already-known hash.
       if (broadcast?.state === "not-sent") {
-        ctx.receipt.state = "not-broadcast";
+        ctx.receipt.state = "broadcast-unknown";
         this.emit(ctx);
         throw this.fail(
           ctx,
           "broadcast-failed",
-          `anchor ${ctx.receipt.address ?? txRef} never reached the node`,
+          `anchor ${ctx.receipt.address ?? txRef} was not broadcast after confirmation`,
           broadcast.cause,
         );
       }
@@ -2420,6 +2443,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       if (signedNonce !== undefined && broadcastSettledBeforeRead &&
           status?.state === "unknown" && row?.status === "none") {
+        if (ctx.walletRecovery && expectedStorageWrite) return "unknown";
         const nonceAnswer =
           await this.stopUnknownWrite(txRef, ctx, signedNonce, deadlineFailure);
         nonceUnread = nonceAnswer === "transport-failure";
@@ -2473,14 +2497,9 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Ends the wait for a journalled write the node reports as `unknown` with no
-   * row. The account nonce is read first and the hash again after it, so a
-   * write that reaches a block between the two reads is seen rather than
-   * reported unknown. Returns, and the caller keeps polling, when a read threw
-   * or the second hash read shows the node now knows the write. Returns
-   * `transport-failure` when the nonce read got the SDK's transport-failure
-   * answer: no information, so the caller counts it and keeps polling.
-   * @throws AnchorWaitError `demos-write-unresolved` in every other case.
+   * Live writes and native transfers recheck an unknown hash after reading the
+   * account nonce. A second unknown with no row keeps the wallet held. The
+   * caller counts transport failures and polls again on inconclusive reads.
    */
   private async stopUnknownWrite(
     txRef: string,
@@ -3034,8 +3053,8 @@ export class DemosAdapter implements SubstrateAdapter {
 
   /**
    * Reconcile every write of this wallet that may have been sent before another
-   * nonce is signed: a row at `prepared`, `signed` or `broadcast-intent` holds the
-   * wallet until its hash is settled, and a row without a hash always does.
+   * nonce is signed. A pending row or a `canonical-failed` row without a saved
+   * proof holds the wallet until settled. A row without a hash stays held.
    * Anchors and native transfers share one Demos account nonce, so a caller may
    * never recover only its own write kind.
    */
@@ -3071,13 +3090,22 @@ export class DemosAdapter implements SubstrateAdapter {
     const contextOptions = options.signal === undefined
       ? undefined
       : { signal: options.signal };
-    for (const retained of lease.snapshot.records) {
-      if (retained.stage === "canonical-failed") continue;
-      const mayHaveBeenSent =
+    // Journal updates move a row to the end. Finish a started proof before opening another.
+    const records = [...lease.snapshot.records];
+    records.sort((a, b) => Number(!!b.closingBlock) - Number(!!a.closingBlock));
+    for (const retained of records) {
+      if (hasWriteFailureProof(retained, lease.key.chainIdentity)) continue;
+      const mayHaveBeenSent = retained.stage === "canonical-failed" ||
         JOURNAL_STAGE_RANK[retained.stage] <= JOURNAL_STAGE_RANK["broadcast-intent"];
+      const recoveryContext = () => {
+        const ctx = this.newContext(retained.logicalName, Math.max(1, deadline - performance.now()), pollMs, contextOptions);
+        ctx.walletRecovery = true;
+        if (mayHaveBeenSent) ctx.receipt.state = "broadcast-unknown";
+        return ctx;
+      };
       if (retained.stage === "prepared" && !retained.txRef) {
         throw this.fail(
-          this.newContext(retained.logicalName, 1, pollMs, contextOptions),
+          recoveryContext(),
           "demos-write-unresolved",
           `Demos write ${retained.writeId} (${retained.logicalName}, nonce ` +
             `${retained.nonce}) has no saved transaction hash, so it cannot be ` +
@@ -3090,12 +3118,7 @@ export class DemosAdapter implements SubstrateAdapter {
         if (!mayHaveBeenSent || !retained.txRef) {
           throw new DacsError("native DEM wallet journal has an invalid pending record");
         }
-        const ctx = this.newContext(
-          retained.logicalName,
-          Math.max(1, deadline - performance.now()),
-          pollMs,
-          contextOptions,
-        );
+        const ctx = recoveryContext();
         ctx.receipt.address = retained.nativeAddress;
         ctx.receipt.txRef = retained.txRef;
         const terminal = await this.waitForTerminal(
@@ -3129,12 +3152,7 @@ export class DemosAdapter implements SubstrateAdapter {
       if (!retained.txRef) {
         throw new DacsError("Demos wallet journal has an anchor without a transaction hash");
       }
-      const ctx = this.newContext(
-        retained.logicalName,
-        Math.max(1, deadline - performance.now()),
-        pollMs,
-        contextOptions,
-      );
+      const ctx = recoveryContext();
       ctx.receipt.address = retained.nativeAddress;
       ctx.receipt.txRef = retained.txRef;
       let current = { ...retained, generation: lease.generation };
@@ -3146,25 +3164,29 @@ export class DemosAdapter implements SubstrateAdapter {
           undefined,
           current,
         );
-        if (terminal === "failed") {
-          // A write whose broadcast was never started ends only when it is found as executed.
-          if (retained.stage !== "broadcast-intent") {
-            throw this.unresolvedWrite(
-              ctx,
-              retained.txRef,
-              retained.nonce,
-              await this.readLastBlock(ctx),
-              "the write is recorded as failed, but its broadcast was never started",
+        if (terminal !== "included") {
+          try {
+            await proveWriteFailure(
+              lease, current,
+              (init) => this.waitFor(ctx,
+                () => this.requestBoundedJson(this.config.rpc, init, "write proof"), "write proof"),
+              () => this.waitFor(ctx, () => this.readGenesisHash(), "write chain"),
+              ctx.signal,
             );
+          } catch (error) {
+            if (error instanceof AnchorWaitError) throw error;
+            const reason = error instanceof StorageWriteFateError && error.cause instanceof Error ? error.cause : error;
+            const nonce = terminal === "unknown" ? await this.readAccountNonce(ctx) : undefined;
+            const observation = terminal === "failed" ? "the write is recorded as failed" :
+              nonce !== undefined && nonce >= retained.nonce ? `nonce ${retained.nonce} is already used` :
+                "the node does not know the write";
+            throw this.unresolvedWrite(ctx, retained.txRef, retained.nonce, await this.readLastBlock(ctx),
+              `${observation} and the write awaits proof: ${reason instanceof Error ? reason.message : String(reason)}`);
           }
-          await lease.put({
-            ...current,
-            stage: "canonical-failed",
-            updatedAt: Date.now(),
-          });
           continue;
         }
         const finality = await this.authenticateCanonicalWrite(current, ctx);
+        delete current.proofProgress;
         current = {
           ...current,
           ...finality,
@@ -3274,8 +3296,6 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       await this.persistCanonicalWrite(ctx);
       await this.persistNativeReadback(ctx);
-    } else {
-      await this.putActiveWrite("canonical-failed");
     }
   }
 
@@ -3379,9 +3399,6 @@ export class DemosAdapter implements SubstrateAdapter {
       if (outcome === "definitive") {
         controller.abort();
         await reconciliation;
-        if (this.activeWriteRecord?.stage === "broadcast-intent") {
-          await this.putActiveWrite("canonical-failed");
-        }
         return;
       }
       if (outcome === "reconcile") await reconciliation;
@@ -3556,7 +3573,6 @@ export class DemosAdapter implements SubstrateAdapter {
           this.activeWriteRecord ?? null,
         );
         if (terminal === "failed") {
-          await this.putActiveWrite("canonical-failed");
           return {
             result: Promise.reject(
               this.fail(
@@ -3578,9 +3594,6 @@ export class DemosAdapter implements SubstrateAdapter {
                 `anchor inclusion failed for ${prepared.address}`,
                 error,
               );
-        if (wrapped.code === "broadcast-failed") {
-          await this.putActiveWrite("canonical-failed");
-        }
         return {
           result: Promise.reject(wrapped),
           safe:
@@ -3698,17 +3711,14 @@ export class DemosAdapter implements SubstrateAdapter {
       const notSent = broadcastNeverSent(response);
       const ambiguous = Boolean(txRef) && !notSent &&
         !isDefinitiveBroadcastRejection(response);
-      ctx.receipt.state = notSent
-        ? "not-broadcast"
-        : ambiguous ? "broadcast-unknown" : "failed";
+      ctx.receipt.state = notSent || ambiguous ? "broadcast-unknown" : "failed";
       this.emit(ctx);
       const error = this.fail(
         ctx,
         "broadcast-failed",
-        `anchor ${prepared.address} ${notSent ? "never reached" : "was not accepted by"} the node`,
+        `anchor ${prepared.address} ${notSent ? "was not broadcast after confirmation" : "was not accepted by the node"}`,
         response,
       );
-      if (!ambiguous) await this.putActiveWrite("canonical-failed");
       return {
         result: Promise.reject(error),
         safe:
@@ -3754,7 +3764,6 @@ export class DemosAdapter implements SubstrateAdapter {
         this.activeWriteRecord ?? null,
       );
       if (terminal === "failed") {
-        await this.putActiveWrite("canonical-failed");
         return {
           result: Promise.reject(
             this.fail(
@@ -4296,7 +4305,7 @@ export class DemosAdapter implements SubstrateAdapter {
       const result = this.waitFor(
         ctx,
         (async (): Promise<AnchorRef> => {
-          let terminal: "included" | "failed";
+          let terminal: "included" | "failed" | "unknown";
           try {
             terminal = await this.waitForTerminal(
               txRef,
@@ -4316,12 +4325,6 @@ export class DemosAdapter implements SubstrateAdapter {
                     `immutable anchor ${name} status reconciliation failed`,
                     error,
                   );
-            // A broadcast that never reached the node used no nonce, so its
-            // journal entry is released. Another writer may still have
-            // created the same program, so the winner wait below still runs.
-            if (broadcastNeverSent(completionFailure.cause)) {
-              await this.putActiveWrite("canonical-failed");
-            }
             return this.waitForConcurrentImmutableWinner(
               name,
               data,

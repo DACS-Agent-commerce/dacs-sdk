@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { orchestratorFixture, SELLER, BUYER, T0, address, copy, deferred, assertPresent, blocked } from './helpers/vet-orchestrator-fixture.mjs';
+import { recordCommitmentApprovals } from './helpers/anchor-isolated-fixture.mjs';
 import { reportNativeRefusal, withNativeObservationEvidence } from '../src/dacs/native-observation-evidence.mjs';
 
 const ROLES = ['seller', 'buyer'];
@@ -466,6 +467,8 @@ test('every context observation remains passive for a pending accepted CREATE, i
     // An RPC signer and a spy on the source's recovery send are wired in, so a read that was not passive would act.
     const withRecoverySpy = async (t) => {
         const f = await orchestratorFixture(t, { disk: true, real: true, signRpc: async () => ({}), sleep: endWait }), seen = { recoveries: 0, closedReads: 0 };
+        recordCommitmentApprovals(f.native);
+        f.config.anchor = f.openAnchor();
         f.native.source.recoverStorageWrite = async () => { seen.recoveries++; return { resent: true }; };
         f.native.source.binding = async () => ({ disposition: 'included' });
         return { f, seen };

@@ -82,7 +82,7 @@ async function makeWorld(options: {
   raw.connect = async (url: string) => { raw.rpc_url = url; return true; };
   raw.getAddress = () => WALLET;
   raw.getAddressNonce = async () => chain.size;
-  raw.getAddressInfo = async () => ({ balance: 1_000n * OS_PER_DEM });
+  raw.getAddressInfo = async () => ({ balance: 1_000n * OS_PER_DEM, nonce: chain.size });
   raw.nodeCall = async (message: string, data?: { hash?: string }) => {
     if (message === "getNetworkInfo") return networkInfoFn();
     if (message === "getTransactionStatus") {

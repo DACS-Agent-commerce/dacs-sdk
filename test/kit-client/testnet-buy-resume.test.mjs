@@ -21,6 +21,7 @@ const SELECTION = Object.freeze({
   protocol: 'dacs-sr2-wallet-agreement',
 });
 const TERMS = Object.freeze({
+  network: 'testnet', domain: { chainIdentity: 'TEST-chain' },
   listing: { listingId: 'TEST-listing', version: 3, contentHash: LISTING_HASH },
   seller: { claim: 'did:demos:agent:TEST-seller', payee: 'TEST-payee' },
   buyer: { accountId: ACCOUNT, wallet: WALLET },
@@ -68,7 +69,7 @@ function makeBuyer() {
   const methods = [
     'prepare', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation',
     'agreementIdentityAccept', 'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'protocolRecheck',
-    'issueApprovalChallenge', 'approve', 'prepareHandoff', 'reportWalletResult', 'verifyDeal',
+    'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'reportWalletResult', 'verifyDeal',
   ];
   const service = {};
   for (const name of methods) {
@@ -111,6 +112,7 @@ function makeBuyer() {
   buyer.on('issueApprovalChallenge', () => ({ challengeId: 'ch-1', message: 'MSG-approve' }));
   buyer.on('approve', () => ({ operation: op('payment_handoff', { stage: 'seller-committed' }), payload: { content: { amount: '2500000000' } } }));
   buyer.on('prepareHandoff', () => ({ operation: op('payment_handoff', { stage: 'seller-committed' }), payload: { content: { amount: '2500000000' } } }));
+  buyer.on('nativePaymentLane', () => ({ record: { stage: 'broadcast-accepted', hash: CREATE_HASH, nonce: 1 } }));
   buyer.on('reportWalletResult', () => ({ operation: op('broadcast_reported', { stage: 'seller-committed' }) }));
   buyer.on('verifyDeal', () => ({ operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } }));
   return buyer;
@@ -265,6 +267,7 @@ test('resume from seller-committed asks approval and from approved skips re-appr
   assert.equal(rCommitted.record.success, true);
   assert.equal(committed.count('issueApprovalChallenge'), 1);
   assert.equal(committed.count('approve'), 1);
+  assert.equal(committed.count('nativePaymentLane'), 1);
   assert.equal(committed.sends.length, 1);
 
   const approved = makeBuyer();
@@ -273,6 +276,8 @@ test('resume from seller-committed asks approval and from approved skips re-appr
   assert.equal(approved.count('issueApprovalChallenge'), 0);
   assert.equal(approved.count('approve'), 0);
   assert.equal(approved.count('prepareHandoff'), 1);
+  assert.deepEqual(approved.calls.filter(call => call.name === 'nativePaymentLane').map(call => call.args[0]),
+    [{ operationId: RETAINED_ID, token: 'tok-saved', key: JSON.stringify(['testnet', 'TEST-chain', WALLET]) }]);
   assert.equal(approved.sends.length, 1);
 
   const alreadyIssued = makeBuyer();
@@ -280,6 +285,7 @@ test('resume from seller-committed asks approval and from approved skips re-appr
   alreadyIssued.on('protocolRecheck', () => ({ operation: op('settled_verified', { stage: 'delivered' }), verification: { outcome: 'verified', txHash: PAY_HASH } }));
   const rIssued = await runResume(alreadyIssued, op('approved', { stage: 'seller-committed' }));
   assert.equal(rIssued.record.success, true);
+  assert.equal(alreadyIssued.count('nativePaymentLane'), 0);
   assert.equal(alreadyIssued.sends.length, 0);
   assert.equal(alreadyIssued.count('protocolRecheck'), 1);
 });
@@ -293,6 +299,7 @@ test('resume from payment_handoff or payment_uncertain never calls the wallet an
     assert.equal(rOk.record.success, true);
     assert.equal(recovered.sends.length, 0);
     assert.equal(recovered.signs.length, 0);
+    assert.equal(recovered.count('nativePaymentLane'), 0);
     assert.equal(recovered.count('prepareHandoff'), 0);
     assert.equal(recovered.count('approve'), 0);
     assert.equal(recovered.count('protocolRecheck'), 1);

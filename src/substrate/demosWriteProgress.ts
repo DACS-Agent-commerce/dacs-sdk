@@ -24,13 +24,14 @@ function checkedPrefix(value: unknown, closing: number): value is Progress {
 
 /** Check the journal shape on read and write. Recovery verifies the bindings under the lease. */
 export function validStorageProofFields(record: Record<string, unknown>): boolean {
-  const { confirmedReference, closingBlock, proofProgress, failureProof } = record;
+  const { confirmedReference, closingBlock, closingBuild, proofProgress, failureProof } = record;
   if (record.kind === "native-transfer") {
-    return confirmedReference === undefined && closingBlock === undefined &&
+    return confirmedReference === undefined && closingBlock === undefined && closingBuild === undefined &&
       proofProgress === undefined && failureProof === undefined;
   }
-  if (confirmedReference !== undefined && !isNonNegativeBlockNumber(confirmedReference)) return false;
+  if (confirmedReference != null && !isNonNegativeBlockNumber(confirmedReference)) return false;
   if (closingBlock !== undefined && !block(closingBlock)) return false;
+  if (closingBuild !== undefined && (!closingBlock || typeof closingBuild !== "string" || !closingBuild)) return false;
   if (proofProgress !== undefined && (!closingBlock || !checkedPrefix(proofProgress, closingBlock.number))) return false;
   return failureProof === undefined || (isRecord(failureProof) && digestText(failureProof.binding) &&
     (failureProof.kind === "not-sent" || (failureProof.kind === "never-executed" && closingBlock !== undefined)));

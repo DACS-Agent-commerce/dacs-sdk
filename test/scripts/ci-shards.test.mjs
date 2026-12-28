@@ -231,24 +231,24 @@ test("the seller runner refuses a shard count other than the planned one before 
   assert.doesNotMatch(child.stdout, /^TAP version/m);
 });
 
-test("this checkout: the plan has every unit shard on both legs and all three kit-client shards only on node 22", () => {
+test("this checkout: the plan has every unit shard on both legs and all four kit-client shards only on node 22", () => {
   for (const event of EVENTS) {
     const unit = plan(event).filter((entry) => entry.suite === "unit");
     assert.deepEqual(unit.map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
       ["22", "24"].flatMap((node) => Array.from({ length: SHARDS.unit }, (_, i) => `${node} unit-${i + 1} ${i + 1}/${SHARDS.unit}`)), event);
     assert.deepEqual(plan(event).filter((entry) => entry.suite === "kit-client")
       .map((entry) => `${entry["node-version"]} ${entry.part} ${entry.shard}`),
-      ["22 kit-client-1 1/3", "22 kit-client-2 2/3", "22 kit-client-3 3/3"], event);
+      ["22 kit-client-1 1/4", "22 kit-client-2 2/4", "22 kit-client-3 3/4", "22 kit-client-4 4/4"], event);
   }
 });
 
-test("the three kit-client shards cover the harness glob once, as whole files within budget", () => {
+test("the four kit-client shards cover the harness glob once, as whole files within budget", () => {
   const files = kitClientFiles();
   assert.deepEqual(files, readdirSync(join(repoRoot, "test/kit-client")).filter((file) => file.endsWith(".test.mjs")).sort());
   assert.deepEqual(SPLIT_FILES["kit-client"], []);
   const { shards, failures } = checkPartition("kit-client", files, splitTests("kit-client", files, kitClientDir));
   assert.deepEqual(failures, []);
-  assert.equal(shards.length, 3);
+  assert.equal(shards.length, 4);
   assert.ok(shards.every((shard) => shard.length > 0));
   assert.deepEqual(shards.flat().map(({ file }) => file).sort(), files);
   assert.ok(shards.flat().every(({ tests }) => tests === null));
@@ -304,20 +304,20 @@ test("the kit-client runner keeps the serial loader and runs the requested files
   check(inputs, undefined, inputs);
   check(inputs.slice(2, 4), undefined, inputs.slice(2, 4));
   assign("kit-client", files).forEach((part, i) => {
-    check(inputs, `${i + 1}/3`, part.map((file) => join(kitClientDir, file)));
+    check(inputs, `${i + 1}/4`, part.map((file) => join(kitClientDir, file)));
   });
 });
 
 test("the kit-client runner rejects malformed or stale shards and incomplete file arguments before starting Node", (t) => {
   const run = kitClientRunner(t);
   const files = kitClientFiles().map((file) => join("test", "kit-client", file));
-  for (const shard of ["", "bad", "0/3", "4/3", "1/1", "2/4"]) {
+  for (const shard of ["", "bad", "0/3", "4/3", "0/4", "5/4", "1/1", "2/3", "2/5"]) {
     const child = run(files, shard);
     assert.notEqual(child.status, 0, shard);
-    assert.match(child.stderr, /is not K\/3 for the kit-client suite/);
+    assert.match(child.stderr, /is not K\/4 for the kit-client suite/);
     assert.equal(child.stdout, "");
   }
-  const omitted = run(files.slice(1), "1/3");
+  const omitted = run(files.slice(1), "1/4");
   assert.notEqual(omitted.status, 0);
   assert.match(omitted.stderr, /requires every harness file exactly once/);
   assert.equal(omitted.stdout, "");

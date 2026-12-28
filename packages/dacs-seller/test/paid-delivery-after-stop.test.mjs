@@ -1,11 +1,15 @@
 // A paid order's Deliverable or delivery evidence CREATE stopped around its first signature. When its suspension says that nothing was
 // signed, the buyer's next claim after the stop signs it once and sends it once; in every other case it stays suspended and nothing is
 // signed again.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
 
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
@@ -24,9 +28,9 @@ const KINDS = [['Deliverable', deliverableAddress], ['delivery evidence', delive
  * stopped last: `{ id, lane(), signatures(), rewrite(edit) }`, its suspension records, its signatures, and an edit of its first record.
  * `claim(jobId)` is the buyer's next claim, past the lease.
  */
-async function deliveryWorld(t) {
+async function deliveryWorld(t, deployment = null) {
   const approvals = new Map();
-  const r = await resumeHostWorld(t, { operator: async ({ request }) => {
+  const r = await resumeHostWorld(t, { deployment, operator: async ({ request }) => {
     const { logicalAddress } = request.content ?? {}, act = approvals.get(logicalAddress);
     approvals.delete(logicalAddress);
     act?.();
@@ -57,14 +61,14 @@ async function deliveryWorld(t) {
         signatures: () => moments.log().filter((entry) => entry.event === 'sign' && entry.id === id).length,
         rewrite: (edit) => writeFileSync(join(lane, readdirSync(lane)[0]), `${canonicalize(edit(records()[0]))}\n`) };
     },
-    claim: (jobId) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId); },
+    claim: (jobId, options) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId, options); },
     async deliveredOnce(jobId, address, operation, kind) {
       const answer = await this.claim(jobId);
       moments.assertDelivered(jobId, answer);
       assert.deepEqual([operation.signatures(), r.broadcasts(jobId, address).length], [1, 1], `${kind}: signed once and sent once`);
     },
-    async staysSuspended(jobId, address, operation, signatures, kind) {
-      const before = operation.lane(), answer = await this.claim(jobId);
+    async staysSuspended(jobId, address, operation, signatures, kind, options) {
+      const before = operation.lane(), answer = await this.claim(jobId, options);
       assert.notEqual(answer.body?.delivery?.status, 'delivered', `${kind}: ${brief(answer)}`);
       assert.deepEqual([operation.signatures(), r.broadcasts(jobId, address), operation.lane()], [signatures, [], before], `${kind}: nothing is signed or sent, and the suspension stays`);
     } };
@@ -165,11 +169,71 @@ test('a second KILL, before the next signature, puts no mark over the suspension
     const operation = await payStopped(w, jobId, address, (at) => w.signed(at, w.kill));
     w.lift();
     const again = w.asked(address, w.kill);
-    await w.claim(jobId);
+    await w.staysSuspended(jobId, address, operation, 1, kind);
     assert.ok(again(), `${kind}: the next claim asked again, and KILL came as it was approved`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
     assert.deepEqual(operation.lane(), [['suspended', null]], `${kind}: one record, without the mark`);
     w.lift();
     await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+  }
+});
+
+test('a paid delivery CREATE stopped after signed is saved waits ten minutes before asking again, and a second KILL leaves it unmarked', TEST, async (t) => {
+  const deployment = windowDeployment(t);
+  for (const [kind, addressOf] of KINDS) {
+    // Keep each cut at the original reference block, before any later delivery moves the head.
+    const w = await deliveryWorld(t, deployment);
+    const jobId = w.newJob(), address = addressOf(jobId);
+    const stop = join(w.r.files.dataDirectory, 'KILL'), stat = fs.lstatSync;
+    let saved = false;
+    const hook = t.mock.method(fs, 'lstatSync', (path, ...args) => {
+      if (!saved && path === stop && fs.existsSync(join(w.r.files.dataDirectory, COMPOSITION_JOURNAL))) {
+        const db = new DatabaseSync(join(w.r.files.dataDirectory, COMPOSITION_JOURNAL), { readOnly: true });
+        try {
+          const rows = db.prepare("SELECT value FROM records WHERE key LIKE 'eb/%' ORDER BY seq DESC LIMIT 2").all().map(({ value }) => JSON.parse(value));
+          if (rows[0]?.state === 'confirm-started' && rows[1]?.state === 'signed' && rows[1].operationId === rows[0].operationId) {
+            const tx = JSON.parse(Buffer.from(rows[1].bytes, 'base64').toString('utf8'));
+            if (tx.content.data[1]?.metadata?.logicalAddress === address) {
+              writeFileSync(stop, '', { flag: 'wx' });
+              saved = true;
+            }
+          }
+        } finally { db.close(); }
+      }
+      return stat(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try { await w.r.pay(jobId); } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(saved, true, kind);
+    const operation = await w.stopped();
+    assert.deepEqual([operation.lane(), operation.signatures(), w.r.confirms(jobId, address)], [[['suspended', null]], 1, []], kind);
+    w.lift();
+    const resume = await w.r.scope(jobId, address);
+    assert.equal(resume.operationId, operation.id);
+    assert.equal(await w.r.eligibility(jobId, address), 'never-transmitted');
+    const again = w.asked(address, w.kill);
+    await w.staysSuspended(jobId, address, operation, 1, kind, { resume, address });
+    assert.equal(again(), false, `${kind}: the first claim is inside the ten-minute confirmation gap`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+    await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.equal(again(), false, kind + ' needs the scoped resume even when due');
+    await w.staysSuspended(jobId, address, operation, 1, kind, { resume, address });
+    assert.ok(again(), `${kind}: the due claim asked again, and KILL came as it was approved`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+    assert.deepEqual(operation.lane(), [['suspended', null]], `${kind}: one record, without the mark`);
+    w.lift();
+    await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+    // The interrupted approval reserved its attempt. Wait for the next interval.
+    w.r.clock.advance(1_200_000);
+    const delivered = await w.r.payment(jobId, { resume, address });
+    w.moments.assertDelivered(jobId, delivered);
+    assert.equal(operation.signatures(), 1);
+    assert.deepEqual(w.r.broadcasts(jobId, address).map(tx => tx.hash), [resume.hash]);
   }
 });
 

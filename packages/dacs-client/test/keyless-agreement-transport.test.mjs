@@ -64,7 +64,7 @@ test('a keyless relay view has four frozen Agreement-only methods and cannot be 
   const before = w.node.calls.length;
   const journal = { get() {}, put() {}, records() {}, entries() {}, withWalletLock: (_key, work) => work() };
   const sourceConfig = source => ({ rpcUrl: w.owner.local.endpoint, sourceCapability: source, journal });
-  const nativePayment = source => nativeAgreementPaymentConfig(source, { walletConfig: sourceConfig(source), sellerSr2Commitment: { publicProjection: {} }, coordinates: {}, fetchImpl: w.node.fetch, now: () => 0 });
+  const nativePayment = source => nativeAgreementPaymentConfig(source, { walletConfig: sourceConfig(source), sellerSr2Commitment: { publicProjection: {} }, ops: { history: () => [] }, coordinates: {}, fetchImpl: w.node.fetch, now: () => 0 });
   assert.throws(() => createDemosSr2Adapter({ ...sourceConfig(relay), fetchImpl: w.node.fetch }), isRefusal('source-held'));
   assert.throws(() => nativePayment(relay), TypeError);
   assert.equal(w.node.calls.length, before);

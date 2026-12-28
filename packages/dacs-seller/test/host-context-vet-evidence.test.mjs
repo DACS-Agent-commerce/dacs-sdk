@@ -10,6 +10,9 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { contentHash } from '@kynesyslabs/dacs';
 import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import '../../dacs-client/test/helpers/effect-boundary-fixture.mjs';
+import { NEVER_DISPATCHED } from '../src/devnet-demo/withheld-vet.mjs';
+import { keepVetCleanupReads } from '../src/devnet-demo/vet-cleanup-read.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { ADDRESS, VET, vetHostProcess, vetProvider } from './helpers/host-context-vet-fixture.mjs';
 import { signAnchorWrite } from './helpers/local-anchor-fixture.mjs';
@@ -36,8 +39,8 @@ function storeState(directory) {
   const db = new Database(join(directory, 'transport', 'transport.sqlite'), { readonly: true });
   try {
     const row = db.prepare('SELECT state, record FROM kit_context_admissions WHERE jobId = ?').get(JOB);
-    const allocation = db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(JOB);
-    return { row: row?.state ?? null, record: row ? JSON.parse(row.record) : null, allocation: allocation?.state ?? null };
+    const allocation = db.prepare('SELECT state, rev FROM kit_allocations WHERE jobId = ?').get(JOB);
+    return { row: row?.state ?? null, record: row ? JSON.parse(row.record) : null, revision: allocation?.rev, allocation: allocation?.state ?? null };
   } finally { db.close(); }
 }
 const held = (directory) => { const { row, allocation } = storeState(directory); return [row, allocation]; };
@@ -281,5 +284,53 @@ for (const { name, writes, ends, contextOutcome } of CLOSED) for (const [path, e
     await w.sweeps.sweep();
     assert.deepEqual(calls(), before, 'the provider and the anchor were not reached for this job again');
     assert.deepEqual(held(w.f.dataDirectory), [ends, 'released']);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`a saved withheld Vet releases the allocation once on the ${restart ? 'startup' : 'periodic'} sweep`, async t => {
+    const { withheldVet } = await import('./helpers/withheld-vet.mjs');
+    const w = await vetWorld(t, { seller: 'unreadable' }, { stall: false });
+    const v = await withheldVet({ writer: seller.claim, logicalAddress: ADDRESS.seller });
+    let buyerClear = false;
+    v.register(w.vet.anchor, undefined, async (_, { logicalAddress }) =>
+      buyerClear && logicalAddress === ADDRESS.buyer ? provenUnsignedAbsence('TEST no buyer Vet') : null);
+    const counts = () => [v.history().filter(r => r.state === 'signed').length,
+      v.history().filter(r => r.state === 'dispatch-started').length, v.sent.broadcasts.length];
+    assert.deepEqual(counts(), [1, 0, 0]);
+    const host = await w.start(), buyer = await w.f.buyerFor(host), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    assert.equal((await buyer.context(JOB, issued.body.sessionNonce)).status, 503);
+    assert.deepEqual(held(w.f.dataDirectory), ['compensating', 'live']);
+    assert.equal(v.source.rows.get(v.transfer)?.vetClose?.hash, v.hash);
+    const revision = storeState(w.f.dataDirectory).revision;
+    if (restart) await host.close();
+    buyerClear = true;
+    if (restart) await w.start();
+    else await w.sweeps.sweep();
+    for (let pass = 0; pass < 2; pass++) {
+      assert.deepEqual(held(w.f.dataDirectory), ['aborted', 'released']);
+      assert.equal(storeState(w.f.dataDirectory).revision, revision + 1);
+      assert.deepEqual(counts(), [1, 0, 0]);
+      assert.deepEqual(w.vet.published, [ADDRESS.seller]);
+      await w.sweeps.sweep();
+    }
+  });
+}
+
+for (const [name, reply, kit] of [
+  ['another anchor', NEVER_DISPATCHED, false],
+  ['a copy', { ...NEVER_DISPATCHED }, true],
+  ['a similar status', { status: 'withheld' }, true],
+]) {
+  test(`the host keeps the Vet slot on ${name}`, async t => {
+    const w = await vetWorld(t, {}, { stall: false });
+    if (kit) keepVetCleanupReads(w.vet.anchor, () => ({ writer: seller.claim, unsignedProof: async () => null, readRetained: async () => reply }));
+    else w.vet.anchor.readRetained = async () => reply;
+    const buyer = await w.f.buyerFor(await w.start()), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    assert.equal((await buyer.context(JOB, issued.body.sessionNonce)).status, 503);
+    await w.sweeps.sweep();
+    assert.deepEqual(held(w.f.dataDirectory), ['compensating', 'live']);
   });
 }

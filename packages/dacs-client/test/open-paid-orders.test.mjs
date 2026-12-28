@@ -11,6 +11,7 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('testnet-tp1');
 const { createPaidOrderCheck } = await import('../src/dacs/open-paid-orders.mjs');
+const { sameDemosAddress } = await import('../src/dacs/read-only-address.mjs');
 const { usedByAgreementCreate } = await import('../src/dacs/paid-order-create.mjs');
 const { claimForAddress } = await import('../src/signatures.mjs');
 const { assertSigningStatus } = await import('../src/wallet/approval-hold.mjs');
@@ -18,6 +19,7 @@ const { PURCHASE_STATE_SCHEMA } = await import('../src/purchase-state-schema.mjs
 const { createPurchaseOperations } = await import('../src/host/purchase-ops.mjs');
 const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { OFFLINE_AGREEMENT_MODE, OFFLINE_AGREEMENT_PROFILE, createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
 const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
@@ -93,6 +95,16 @@ function world(t, reopen, nonceSlotProof, maxUnpaidPerWallet = 1) {
   w.handoff = id => w.service.prepareHandoff(w.auth(id));
   w.get = id => w.ops.get(accountId, id);
   return w;
+}
+
+function bindTransfer({ chain }, to = payee) {
+  const transaction = chain.getTransaction;
+  chain.getTransaction = hash => {
+    const body = transaction(hash);
+    return { ...body, content: { ...body.content, to, amount: price.amountOs } };
+  };
+  chain.observeTransfer = hash => withTransaction({ status: 'included', execution: 'executed', nonce: 7,
+    txHash: hash, payer: wallet, payee: to, amountOs: price.amountOs, blockNumber: 8 }, chain.getTransaction(hash));
 }
 
 function previous(w, key, status = 'settled_verified', options = {}) {
@@ -215,7 +227,7 @@ for (const reopen of [false, true]) {
     await warning(w.plan(id), [older]);
   });
 
-  test(`only a native transfer with a readable matching number gets the exception ${mode}`, async t => {
+  test(`a cancelled non-native transfer stays visible for review ${mode}`, async t => {
     const w = world(t, reopen);
     const older = cancelled(w, { native: false });
     w.restart();
@@ -282,10 +294,13 @@ for (const reopen of [false, true]) {
 
   test(`a late payment at the shared number settles only the cancelled order ${mode}`, async t => {
     const w = world(t, reopen);
+    bindTransfer(w);
     const older = cancelled(w);
     const { operation: { id } } = await w.prepare();
     w.ops.transition(id, 'agreement_pending', 'approved');
     w.restart();
+    await warning(w.handoff(id), [older]);
+    await w.ack(id, older);
     assert.equal((await w.handoff(id)).expectedNonce, 7);
     const result = await w.service.verifyDeal({ accountId, operationId: older, txHash });
     assert.equal(result.verification.outcome, 'verified');
@@ -293,12 +308,12 @@ for (const reopen of [false, true]) {
     const oldOrder = w.service.status(accountId, older), next = w.service.status(accountId, id);
     assert.equal(oldOrder.operation.status, 'settled_verified');
     assert.equal(oldOrder.coordinates.reportedTxHash, txHash);
-    assert.equal(next.operation.status, 'superseded');
-    assert.equal(next.coordinates.observation.supersededBy, older);
-    assert.ok(next.next.includes(older));
+    assert.equal(next.operation.status, 'payment_handoff');
+    assert.equal(next.coordinates.observation?.supersededBy, undefined);
+    assert.ok(!next.next.includes(older));
     assert.equal(next.coordinates.verifiedAt, null);
     for (const order of [oldOrder, next]) assert.doesNotMatch(order.next, /nothing was paid/i);
-    assert.equal((await w.prepare()).openPaidOrders[0].payment, 'paid');
+    await warning(w.prepare({ idempotencyKey: 'TEST-blocked' }), [older, id], 'unresolved_payment');
   });
 
   test(`an unreadable order refuses preparation without saving and leaves reads and cancellation available ${mode}`, async t => {
@@ -314,20 +329,26 @@ for (const reopen of [false, true]) {
   });
 }
 
-test('an owner cancellation needs evidence of the other transaction at the payment number', async t => {
+test('an owner cancellation keeps the payment open until its own proof', async t => {
   const w = world(t, true, 'account');
   const earlier = previous(w, 'TEST-owner', 'payment_handoff', { native: false });
   w.ops.transition(earlier, 'payment_handoff', 'cancelled', { data: { nonceFence: 6, reason: 'cancelled by account owner' } });
   const proved = previous(w, 'TEST-slot', 'payment_handoff', { native: false });
   w.fence = 7;
   w.chain.findTransferAtNonce = () => ({ status: 'found', hash: txHash });
-  w.chain.observeTransfer = hash => ({ status: 'included', txHash: hash, payer: wallet, payee: wallet, amountOs: price.amountOs, blockNumber: 8 });
-  assert.equal((await w.service.cancel({ accountId, operationId: proved })).cancelled, true);
+  bindTransfer(w, wallet);
+  const answer = await w.service.cancel({ accountId, operationId: proved });
+  assert.equal(answer.cancelled, false);
+  assert.equal(answer.slotTxHash, txHash);
   w.restart();
-  assert.equal(w.ops.history(proved).at(-1).data.consumedBy, txHash);
+  assert.equal(w.get(proved).status, 'payment_uncertain');
+  assert.equal(w.ops.history(proved).at(-1).data.consumedBy, undefined);
+  await warning(w.prepare(), [earlier, proved], 'unresolved_payment');
+  w.ops.transition(proved, 'payment_uncertain', 'cancelled', { data: { nonceFence: 6, consumedBy: txHash } });
+  w.restart();
   const { operation, openPaidOrders } = await w.prepare();
-  assert.deepEqual(openPaidOrders.map(order => order.operationId), [earlier]);
-  await warning(w.plan(operation.id), [earlier]);
+  assert.deepEqual(openPaidOrders.map(order => order.operationId), [earlier, proved]);
+  await warning(w.plan(operation.id), [earlier, proved]);
 });
 
 test('a fixed payment number preserves the exact acknowledgement alongside a paid order', async t => {
@@ -462,6 +483,7 @@ for (const field of ['buyer', 'listing', 'seller']) {
 
 test('an unreadable order list leaves payment reporting and settlement available', async t => {
   const w = world(t, true);
+  bindTransfer(w);
   const { operation: { id } } = await w.prepare();
   w.ops.transition(id, 'agreement_pending', 'approved');
   assert.equal((await w.handoff(id)).expectedNonce, 7);
@@ -492,6 +514,7 @@ test('an unresolved wallet still names its blocker when the order list cannot be
 
 test('a payment first reported after approval stays open until the service is verified', async t => {
   const w = world(t, true);
+  bindTransfer(w);
   const { operation: { id } } = await w.prepare();
   w.ops.transition(id, 'agreement_pending', 'approved');
   assert.equal((await w.handoff(id)).expectedNonce, 7);
@@ -609,7 +632,7 @@ test('only an unrelated account with a separate recorded sender can have unreada
   await assert.rejects(w.prepare(), { code: 'open_paid_order_unknown' });
 });
 
-test('a verified payment for another Listing at the same wallet number accounts for a cancelled transfer', async t => {
+test('a cancelled transfer stays visible after payment for another Listing', async t => {
   const w = world(t, true), old = cancelled(w);
   const key = 'TEST-elsewhere', operationId = previous(w, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
   const record = { operationId, from: wallet, network: domain.network, nonce: 7, txHash: hashOf(key) };
@@ -618,7 +641,7 @@ test('a verified payment for another Listing at the same wallet number accounts 
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [old]);
   w.coordinates.recordWalletNonceConsumption(record);
   w.restart();
-  assert.deepEqual((await w.prepare()).openPaidOrders, []);
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [old]);
   assert.equal(w.get(old).status, 'cancelled');
 });
 
@@ -636,7 +659,7 @@ test('a cancellation with no transfer or creation record still appears for revie
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [old]);
 });
 
-test('only matching native payment coordinates and chain terms allow the same number at handoff', async t => {
+test('a handoff requires review even with matching native payment coordinates and chain terms', async t => {
   const w = world(t, false), old = cancelled(w);
   const { operation: { id } } = await w.prepare();
   w.ops.transition(id, 'agreement_pending', 'approved');
@@ -653,21 +676,30 @@ test('only matching native payment coordinates and chain terms allow the same nu
   w.db.prepare("UPDATE write_coordinates SET kind = 'TEST-other' WHERE operation_id = ?").run(old);
   await warning(w.handoff(id), [old]);
   w.db.prepare("UPDATE write_coordinates SET kind = 'dem-transfer' WHERE operation_id = ?").run(old);
+  await warning(w.handoff(id), [old]);
+  await w.ack(id, old);
   assert.equal((await w.handoff(id)).expectedNonce, 7);
 });
 
-test('another letter case of the same wallet keeps the number exception, and an unreadable address keeps the notice', async t => {
-  const w = world(t, false), old = cancelled(w);
-  const { operation: { id } } = await w.prepare();
+test('the same wallet in another letter case is recognised and needs review of the cancelled order before handoff', async t => {
+  const w = world(t, false), old = cancelled(w, { accountId: 'TEST-other', wallet: other });
+  const { operation: { id }, openPaidOrders } = await w.prepare();
+  assert.deepEqual(openPaidOrders, []);
   w.ops.transition(id, 'agreement_pending', 'approved');
   const savedAs = address => {
     w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.buyer.wallet', ?) WHERE id = ?").run(address, old);
     w.db.prepare('UPDATE write_coordinates SET from_address = ? WHERE operation_id = ?').run(address, old);
   };
+  const matchesWallet = () => [w.ops.get('TEST-other', old).terms.buyer.wallet, w.coordinates.get(old).from].map(value => sameDemosAddress(value, wallet));
   savedAs('0x' + 'g'.repeat(64));
+  assert.deepEqual(matchesWallet(), [false, false]);
   await warning(w.handoff(id), [old]);
   assert.equal(w.coordinates.get(id), null);
   savedAs('0x' + 'A'.repeat(64));
+  assert.deepEqual(matchesWallet(), [true, true]);
+  await warning(w.handoff(id), [old]);
+  assert.equal(w.coordinates.get(id), null);
+  await w.ack(id, old);
   assert.equal((await w.handoff(id)).expectedNonce, 7);
 });
 
@@ -840,7 +872,7 @@ test('a foreign order matches the buyer wallet regardless of letter case', async
 for (const [form, own, foreign] of [
   ['no 0x', wallet.slice(2).toUpperCase(), other.slice(2)],
   ['surrounding spaces', `\t${wallet} \n`, ` ${other}\n`],
-]) test(`an address saved with ${form} is read as the wallet it names`, async t => {
+]) test(`a wallet saved with ${form} is recognised and another purchase at the same number leaves its cancelled order listed`, async t => {
   const w = world(t, true);
   const paid = previous(w, 'TEST-form-paid', 'settled_verified', { accountId: 'TEST-other', wallet: own });
   previous(w, 'TEST-form-other', 'settled_verified', { accountId: 'TEST-other', wallet: foreign });
@@ -848,14 +880,14 @@ for (const [form, own, foreign] of [
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), [paid]);
   const next = world(t, true, undefined, 2), held = previous(next, 'TEST-form-held', 'payment_handoff', { accountId: 'TEST-other', wallet: own });
   await warning(next.prepare(), [held], 'unresolved_payment');
-  // Another purchase of the same wallet at the number of the cancelled transfer accounts for it.
+  // A different purchase at the same number proves only its own payment.
   const used = world(t, true), old = cancelled(used), key = 'TEST-form-elsewhere';
   const operationId = previous(used, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
   const consumption = { operationId, network: domain.network, nonce: 7, txHash: hashOf(key) };
   used.coordinates.recordWalletNonceConsumption({ ...consumption, from: foreign });
   assert.deepEqual((await used.prepare()).openPaidOrders.map(order => order.operationId), [old]);
   used.coordinates.recordWalletNonceConsumption({ ...consumption, from: own });
-  assert.deepEqual((await used.prepare()).openPaidOrders, []);
+  assert.deepEqual((await used.prepare()).openPaidOrders.map(order => order.operationId), [old]);
 });
 
 test('an unreadable wallet on an order of another account keeps the notice and the hold', async t => {
@@ -868,4 +900,20 @@ test('an unreadable wallet on an order of another account keeps the notice and t
   const operationId = previous(used, key, 'settled_verified', { listingId: 'TEST-elsewhere' });
   used.coordinates.recordWalletNonceConsumption({ operationId, from: unreadable, network: domain.network, nonce: 7, txHash: hashOf(key) });
   assert.deepEqual((await used.prepare()).openPaidOrders.map(order => order.operationId), [old]);
+});
+
+test('a saved non-execution check must match the cancelled payment and its fence', async t => {
+  const w = world(t, true);
+  const unknown = [];
+  for (const label of ['absent', 'another fence', 'another payment', 'checked']) {
+    const id = previous(w, label, 'payment_uncertain'), txHash = hashOf(label);
+    w.coordinates.reportHash(id, txHash);
+    const check = label === 'absent' ? null : { txHash: label === 'another payment' ? hashOf('other') : txHash,
+      nonceFence: label === 'another fence' ? 5 : 6 };
+    if (check) w.ops.record(id, 'payment_failure_checked', check);
+    w.ops.transition(id, 'payment_uncertain', 'cancelled', { data: { txHash, nonceFence: 6, reason: 'payment proven never executed' } });
+    if (label !== 'checked') unknown.push(id);
+  }
+  w.restart();
+  assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), unknown);
 });

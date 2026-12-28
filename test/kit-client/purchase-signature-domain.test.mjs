@@ -2,6 +2,8 @@
 // inactive, and mid-purchase-switching signatureDomain configurations on the shared fixture node.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { paymentLane } from '../../packages/dacs-client/src/wallet/payment-key-end.mjs';
+import { keyCallLane, walletLaneKey } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { captureServers } from '../../packages/dacs-seller/test/helpers/listener-host.mjs';
 import { railSteward } from '../../packages/dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from '../../packages/dacs-seller/src/dacs/signature-domain.mjs';
@@ -31,8 +33,27 @@ function assertSingleConfirmAndBroadcastPerTx(node) {
   assert.equal(new Set(node.broadcasts.map((tx) => tx.hash)).size, applied.length, 'every broadcast has a distinct transaction hash');
 }
 
-async function assertWalletsFree(world, node, { terms: { protocol: { jobId } } }) {
-  const entries = await world.journal.entries();
+async function assertWalletsFree(world, node, operation) {
+  const { network, buyer: { wallet }, domain: { chainIdentity }, protocol: { jobId } } = operation.terms;
+  const pins = { network, chainIdentity };
+  const rows = new Map(await world.journal.entries());
+  // Both key calls stay recorded. Match each to its own settled purchase and applied bytes before checking all other lanes.
+  assert.equal(operation.status, 'settled_verified');
+  const createHash = operation.state.protocol.agreement.anchorReceipt.transactionRef.value;
+  const { reportedTxHash, payloadHash } = world.coordinates.get(operation.id);
+  for (const hash of [createHash, reportedTxHash]) {
+    const { content } = node.applied.get(hash);
+    assert.equal(content.from, wallet);
+    const key = hash === createHash
+      ? walletLaneKey(keyCallLane({ ...pins, address: wallet, nativeAddress: content.to }))
+      : paymentLane({ pins }, content).key;
+    const call = rows.get(key);
+    assert.deepEqual([call.stage, call.hash, call.nonce], ['key-called', hash, content.nonce]);
+    assert.deepEqual(JSON.parse(call.contentJson), content);
+    if (hash === reportedTxHash) assert.deepEqual([call.operationId, call.createHash, call.requestHash], [operation.id, createHash, payloadHash]);
+    rows.delete(key);
+  }
+  const entries = [...rows];
   const unfinished = entries.filter(([, value]) => value && typeof value === 'object' && typeof value.stage === 'string'
     && !['broadcast-accepted', 'observed', 'verified', 'failed', 'retired'].includes(value.stage));
   assert.deepEqual(unfinished, [], 'buyer wallet journal holds no unfinished lanes');

@@ -5,17 +5,20 @@
 import { BOUND_PIN_VERSION, NOW, openPaymentRelay, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, nodeInclusionAnswer, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { createLocalPurchaseAccount, createSqlitePurchaseStore } = await import('../src/index.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+
+const { readIssuedRows } = await import('../src/devnet-demo/payment-attribution.mjs');
+const selectIssued = async (...args) => (await readIssuedRows(...args)).verify();
 
 const CHILD = fileURLToPath(new URL('./fixtures/payment-relay-child.mjs', import.meta.url));
 const LEASE_AGE_MS = 60_000; // longer ago than any lease of this transport lasts
@@ -71,7 +74,6 @@ async function readsVerified(w, p, hash, why) {
   assert.deepEqual(await passive(w, p), verifiedAnswer(p, hash), why);
   assert.equal(await saved(w), before, `${why}: the passive read saved something`);
 }
-// The passive read gives `answer`, settling answers chain_unavailable, and neither saves anything.
 async function settlesNothing(w, p, why, answer = unavailableAnswer(p)) {
   const before = await saved(w), status = w.operation(p).status;
   assert.deepEqual(await passive(w, p), answer, why);
@@ -203,9 +205,7 @@ for (const [rows, { kept, laneOnly }] of Object.entries({ 'no rows': {}, 'its la
   });
 }
 
-// ---- a stop or a failure inside the settling step ----
-
-// The next read of the service's own chain, which is the first act after the save, runs `act` instead.
+// The next chain read after the save runs `act`.
 function atSettlementRead(w, act) {
   const read = w.chain.observePurchaseTransfer;
   w.chain.observePurchaseTransfer = (...args) => { w.chain.observePurchaseTransfer = read; return act(() => read(...args)); };
@@ -222,16 +222,18 @@ for (const [stop, { arm, wait = (settling) => settling, status, rows = null }] o
   ['the process stops right after the save', { arm: (w) => new Promise((reached) => { atSettlementRead(w, () => { reached(); return new Promise(() => {}); }); }),
     wait: (_settling, reached) => reached, status: 'broadcast_reported' }],
   ['the intent row is observed and the lane row is not', { arm: failLaneWriteOnce, status: 'broadcast_reported', rows: ['observed', 'broadcast-started'] }],
-  ['the purchase is settled and its nonce work is not done', { arm: (w) => atSettlementRead(w, async (read) => {
-    const observation = await read();
-    w.failEntries(); // The next journal scan reconciles the saved settlement's nonce.
-    return observation;
-  }), status: 'settled_verified' }],
+  ['the purchase is settled and its nonce work is not done', { arm: (w, p) => {
+    const { journal } = w.native, { entries } = journal;
+    journal.entries = async () => {
+      if (w.operation(p).status === 'settled_verified') { journal.entries = entries; w.failEntries(); }
+      return entries();
+    };
+  }, status: 'settled_verified' }],
 ]) {
   test(`a settling that ends when ${stop} is finished by the next call`, async (t) => {
     const { w, p, request } = await leftBeforeStop(t);
     if (rows) await putRows(w, request, { stage: 'broadcast-started' });
-    const reached = arm(w);
+    const reached = arm(w, p);
     await wait(settle(w, p), reached);
     assert.deepEqual([w.operation(p).status, coordsOf(w, p).reportedTxHash], [status, request.hash]);
     if (rows) assert.deepEqual([(await w.durable.get(intentOf(request))).stage, (await w.durable.get(laneOf(w))).stage], rows);
@@ -295,17 +297,19 @@ test('a transfer with the same nonce, amount and payee but another timestamp sta
     await putRows(w, other);
     if (recovered) {
       includes(w, p, other, 'pending');
-      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      await assert.rejects(w.recheck(p), waitsForPayment(other));
+      assert.deepEqual(reportsOf(w, p), []);
+      seedRecovered(w, p, other.hash, { status: 'broadcast_reported', verified: false });
       assert.deepEqual(reportsOf(w, p), [{ txHash: other.hash, source: RECOVERED }]);
     }
     includes(w, p, other);
     await settlesNothing(w, p, `hash saved by the recheck: ${recovered}`);
     await walletBlocked(w);
-    if (!recovered) continue;
-    // The recheck settles equal terms by itself; the passive read then says so.
     includes(w, p, other);
-    assert.equal((await w.recheck(p)).verification.outcome, 'verified');
-    assert.deepEqual(await passive(w, p), verifiedAnswer(p, other.hash));
+    await assert.rejects(w.recheck(p), waitsForPayment(other));
+    assert.deepEqual(await passive(w, p), unavailableAnswer(p));
+    assert.equal(coordsOf(w, p).verifiedAt, null);
+    assert.equal(w.sends(), 0);
   }
 });
 
@@ -342,12 +346,10 @@ for (const [doubt, record] of [
   });
 }
 
-test('an unused answer settles nothing and frees nothing', async (t) => {
+test('another transaction at the reserved number settles nothing and frees nothing, also where the network counts one number per account', async (t) => {
   const { w, p, request } = await leftBeforeStop(t, { nonceSlotProof: 'account' });
-  const other = signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex);
-  w.node.set(p, nodeTransactionAnswer(other));
-  await settlesNothing(w, p, 'unused', { status: 'unused', stage: 'payment', operationId: p.operationId,
-    evidence: { reservedNonce: p.expectedNonce, consumingTxHash: other.hash, chainIdentity: IDENTITY } });
+  w.node.set(p, nodeTransactionAnswer(signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex)));
+  await settlesNothing(w, p, 'another transaction');
   await walletBlocked(w);
 });
 
@@ -434,4 +436,365 @@ test('a held or stopped service settles nothing', async (t) => {
   assert.deepEqual(reads(w), readsBefore, 'no chain read');
   assert.equal(await saved(w), before);
   await settlesAs(w, p, request.hash, 'open again');
+});
+
+// Both the portal and recheck use the source's passive reader to select a payment before settlement.
+async function paymentRecords(t, otherChange = { timestamp: NOW - 1 }) {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION });
+  const p = await w.issue('TEST-readback', { deadline: NOW + 1_800_000 });
+  const other = await signPayment(w, p, { change: { reference_block: 5, ...otherChange } });
+  const own = await signPayment(w, p, { change: { reference_block: 6 } });
+  await putRows(w, other);
+  await putRows(w, own);
+  const transactions = new Map([other, own].map(({ hash, tx }) => [hash, nodeTransactionAnswer(tx, { blockNumber: 7 })]));
+  w.native.block.content.ordered_transactions = [...transactions.keys()];
+  w.readNode = (message, { hash } = {}) => {
+    const tx = transactions.get(hash);
+    if (message === 'getTransactionStatus') return Response.json({ result: 200, response: nodeInclusionAnswer(tx) });
+    if (message === 'getTxByHash') return Response.json({ result: 200, response: tx });
+  };
+  return { w, p, own, other, transactions };
+}
+
+const waitsForPayment = (...payments) => (error) => {
+  assert.equal(error.code, 'payment_recovery_uncertain');
+  assert.match(error.message, /do not pay again/i);
+  for (const payment of payments) assert.ok(error.message.includes(payment.hash));
+  return true;
+};
+
+test('the commitment time for matching transfers names an instant in milliseconds or with a zone', async t => {
+  const { sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
+  const { w, p, own, other } = await paymentRecords(t);
+  const operation = structuredClone(w.operation(p)), events = structuredClone(w.history(p));
+  const { commitment } = operation.state.protocol, instant = Date.parse(commitment.committedAt);
+  const read = value => {
+    commitment.committedAt = value;
+    events.find(event => event.type === 'payment_handoff').data.sellerCommitmentWitness = sellerCommitmentWitness(commitment);
+    return selectIssued(w.native.source, operation, coordsOf(w, p), events);
+  };
+  const local = new Date(instant).toISOString().slice(0, -1);
+  await assert.rejects(read(local), error => {
+    assert.match(error.message, /saved handoff and payment time/);
+    return waitsForPayment(own, other)(error);
+  });
+  for (const value of [instant, local + 'Z', local + '+00:00']) assert.equal((await read(value)).match.issued.hash, own.hash);
+  for (const value of [local + 'z', '2026-02-30T00:00:00Z', '2026-02-28T24:00:00Z']) {
+    await assert.rejects(read(value), waitsForPayment(own, other));
+  }
+});
+
+test('selection checks the handoff, any prepared reference and the hash of each signed record', async t => {
+  const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+  const { w, p, own, other } = await paymentRecords(t);
+  const coords = structuredClone(coordsOf(w, p)), events = structuredClone(w.history(p));
+  const handoff = events.find(event => event.type === 'payment_handoff');
+  const read = () => selectIssued(w.native.source, w.operation(p), coords, events);
+  const prepare = reference => {
+    coords.payload.content.reference_block = reference;
+    coords.payloadHash = sha256Hex(canonicalize(coords.payload));
+    handoff.data.payloadHash = coords.payloadHash;
+  };
+  prepare(5);
+  await assert.rejects(read(), /signed reference block/);
+  prepare(6);
+  assert.equal((await read()).match.issued.hash, own.hash);
+  handoff.data.payloadHash = OTHER_HASH;
+  await assert.rejects(read(), /saved handoff and payment time/);
+  handoff.data.payloadHash = coords.payloadHash;
+  const row = await w.durable.get(intentOf(other));
+  row.signedTransaction.content.timestamp--;
+  await w.durable.put(intentOf(other), row);
+  await assert.rejects(read(), /signed hash needs confirmation/);
+  assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+});
+
+test('the final body and observation confirm the selected reference, block and inclusion time', async t => {
+  const { w, p, own, other, transactions } = await paymentRecords(t);
+  const { match } = await selectIssued(w.native.source, w.operation(p), coordsOf(w, p), w.history(p));
+  const observation = await w.native.source.chainReader().observePassiveTransfer(own.hash);
+  const body = transactions.get(own.hash);
+  await match.check({ observation, body });
+  for (const change of [
+    tx => { tx.body.content.reference_block = null; },
+    tx => { tx.body.content.reference_block = 5; },
+    tx => { tx.body.content.reference_block = 6; tx.body.attrs.reference_block = 5; },
+    tx => { tx.body.attrs.reference_block = 5; },
+    tx => { tx.body.blockNumber++; },
+    tx => { tx.observation.includedAt++; },
+    tx => { tx.observation.blockNumber++; },
+  ]) {
+    const tx = structuredClone({ observation, body });
+    change(tx);
+    await assert.rejects(match.check(tx), waitsForPayment(own, other));
+  }
+  assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+});
+
+test('a failed transaction body read leaves the reported payment awaiting chain availability', async t => {
+  const { w, p, own } = await paymentRecords(t);
+  w.chain.getTransaction = async () => { throw new Error('TEST-body-unavailable'); };
+  const answer = await w.reportPortal(p, own.hash);
+  assert.equal(answer.verification.outcome, 'chain_unavailable');
+  assert.match(answer.verification.reason, /transaction body unavailable/);
+  assert.deepEqual([coordsOf(w, p).verifiedAt, w.sends()], [null, 0]);
+  await walletBlocked(w);
+});
+
+test('the reported transfer keeps the intent set from before its chain read', async t => {
+  const { paymentWindow } = await import('../src/dacs/retained-payment-end.mjs');
+  const { w, p, own, other, transactions } = await paymentRecords(t, {});
+  const coords = { ...coordsOf(w, p), reportedTxHash: own.hash }, source = w.native.source;
+  const observation = await source.chainReader().observePassiveTransfer(own.hash);
+  let rows = await w.durable.entries();
+  const sourceCapability = { ...source, journal: { entries: async () => rows } };
+  const window = paymentWindow({ nativePayment: true, walletConfig: { sourceCapability } }, {
+    ops: w.ops, coordinates: { get: () => coords }, retainedRows: () => ({ proof: 'approved' }),
+    namedElsewhere: { get: () => false }, sameTransferElsewhere: { get: () => false },
+  });
+  await assert.rejects(window.observe(w.operation(p), coords, async () => {
+    rows = rows.filter(([key]) => key !== intentOf(other));
+    return { observation, body: transactions.get(own.hash) };
+  }), waitsForPayment(own, other));
+});
+
+test('the lane must still agree with the selected payment at the final read', async t => {
+  const { w, p, own, other } = await paymentRecords(t);
+  const key = laneOf(w), lane = await w.durable.get(key);
+  const later = await signPayment(w, p, { change: { nonce: p.expectedNonce + 1 } });
+  await putRows(w, later, { laneOnly: true });
+  const { match } = await selectIssued(w.native.source, w.operation(p), coordsOf(w, p), w.history(p));
+  assert.equal(match.issued.hash, own.hash);
+  for (const hash of [own.hash, OTHER_HASH]) {
+    const changed = structuredClone(lane);
+    changed.hash = changed.signedTransaction.hash = hash;
+    const { content } = changed.signedTransaction;
+    content.to = content.data[1].args[0] = OTHER_ADDRESS;
+    await w.durable.put(key, changed);
+    await assert.rejects(match.check(), waitsForPayment(own, other));
+  }
+  assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+});
+
+test('a reported payment is checked by hash beside one journal entry', async t => {
+  for (const earlierPin of [false, true]) {
+    const { w, p } = await issued(t);
+    const own = await signPayment(w, p);
+    const other = await signPayment(w, p, { change: earlierPin ? { reference_block: 5 } : { timestamp: NOW - 1 } });
+    await putRows(w, other, earlierPin ? { pinVersion: 'TEST-earlier-pin' } : {});
+    const row = await w.durable.get(intentOf(other));
+    await assert.rejects(w.recheck(p), waitsForPayment(other));
+    assert.deepEqual(reportsOf(w, p), []);
+    includes(w, p, own);
+    const answer = await w.reportPortal(p, own.hash);
+    assert.deepEqual([answer.verification.outcome, w.operation(p).status, coordsOf(w, p).reportedTxHash, w.sends()],
+      ['verified', 'settled_verified', own.hash, 0]);
+    assert.deepEqual(await w.durable.get(intentOf(other)), row);
+  }
+});
+
+test('a reported payment waits for its single retained intent and lane to agree', async t => {
+  for (const sameHash of [false, true]) {
+    const { w, p } = await issued(t);
+    const own = await signPayment(w, p), other = await signPayment(w, p, { change: { reference_block: 5 } });
+    await putRows(w, other);
+    await putRows(w, own, { laneOnly: true });
+    includes(w, p, own);
+    if (sameHash) {
+      const lane = await w.durable.get(intentOf(other));
+      lane.signedTransaction.signature = own.tx.signature;
+      await w.durable.put(laneOf(w), lane);
+    }
+    await assert.rejects(w.reportPortal(p, own.hash), waitsForPayment(other));
+    assert.deepEqual([coordsOf(w, p).verifiedAt, w.sends()], [null, 0]);
+  }
+});
+
+test('one retained intent stays the same throughout the reported payment read', async t => {
+  const { w, p, own, other } = await paymentRecords(t);
+  const all = await w.durable.entries();
+  let rows = all.filter(([key]) => key === intentOf(other));
+  const source = { ...w.native.source, journal: { entries: async () => rows } };
+  const saved = await readIssuedRows(source, w.operation(p), { ...coordsOf(w, p), reportedTxHash: own.hash }, w.history(p));
+  rows = all.filter(([key]) => key === intentOf(own));
+  await assert.rejects(saved.reportedMatch(), waitsForPayment(other));
+});
+
+test('payment guidance names each retained hash seen during the read', async t => {
+  const { w, p, own, other } = await paymentRecords(t);
+  const all = await w.durable.entries();
+  let rows = all.filter(([key]) => key !== intentOf(other));
+  const source = { ...w.native.source, journal: { entries: async () => rows } };
+  const saved = await readIssuedRows(source, w.operation(p), { ...coordsOf(w, p), reportedTxHash: own.hash }, w.history(p));
+  rows = all;
+  await assert.rejects(saved.reportedMatch(), waitsForPayment(own, other));
+});
+
+test('a withheld payment needs its own completed dispatch history and any closing proof', async t => {
+  const { w, p, own, other } = await paymentRecords(t, {});
+  const key = intentOf(other), row = await w.durable.get(key);
+  row.stage = 'failed';
+  row.failure = { withheld: true };
+  await w.durable.put(key, row);
+  const reader = w.native.source.chainReader();
+  const source = { ...w.native.source, chainReader: () => ({
+    observePassiveTransfer: hash => hash === other.hash ? { status: 'not-found' } : reader.observePassiveTransfer(hash),
+  }) };
+  const read = () => selectIssued(source, w.operation(p), coordsOf(w, p), w.history(p));
+  const waits = waitsForPayment(own, other);
+  await assert.rejects(read(), waits);
+  await w.recordPasses(other.tx, SENDING);
+  await assert.rejects(read(), waits);
+  await w.recordPasses(other.tx, [['p2', 'dispatch-withheld']]);
+  const { match } = await read();
+  assert.equal(match.issued.hash, own.hash);
+  await w.durable.put(key, { ...row, closing: { block: null } });
+  await assert.rejects(match.check(), waits);
+  await assert.rejects(read(), waits);
+  await w.durable.put(key, row);
+  await w.recordPasses(other.tx, [['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-acknowledged']]);
+  await assert.rejects(match.check(), waits);
+  await assert.rejects(read(), waits);
+  assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+});
+
+test('a withheld payment still waits on pending, unavailable or multiple inclusion results', async t => {
+  const { w, p, own, other } = await paymentRecords(t, {});
+  const key = intentOf(other), reader = w.native.source.chainReader();
+  await w.durable.put(key, { ...await w.durable.get(key), stage: 'failed', failure: { withheld: true } });
+  await w.recordPasses(other.tx, [...SENDING, ['p2', 'dispatch-withheld']]);
+  for (const status of ['pending', 'unavailable', 'included']) {
+    const source = { ...w.native.source, chainReader: () => ({
+      observePassiveTransfer: hash => hash === other.hash && status !== 'included' ? { status } : reader.observePassiveTransfer(hash),
+    }) };
+    await assert.rejects(selectIssued(source, w.operation(p), coordsOf(w, p), w.history(p)), error => {
+      assert.match(error.message, status === 'included' ? /more than one transfer/ : /need confirmation/);
+      return waitsForPayment(own, other)(error);
+    });
+  }
+  assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+});
+
+test('a withheld signature leaves the one included payment available to report and recheck', async t => {
+  for (const report of [true, false]) {
+    const { w, p, own, other } = await paymentRecords(t, {});
+    const key = intentOf(other), row = await w.durable.get(key), read = w.readNode;
+    row.stage = 'failed';
+    await w.durable.put(key, row);
+    w.native.block.content.ordered_transactions = [own.hash];
+    w.readNode = (message, data) => message === 'getTransactionStatus' && data.hash === other.hash
+      ? Response.json({ result: 200, response: { state: 'unknown' }, extra: null }) : read(message, data);
+    await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+    row.failure = { withheld: true };
+    await w.recordPasses(other.tx, [...SENDING, ['p2', 'dispatch-withheld']]);
+    await w.durable.put(key, row);
+    const answer = await (report ? w.reportPortal(p, own.hash) : w.recheck(p));
+    assert.deepEqual([answer.verification.outcome, w.operation(p).status, coordsOf(w, p).reportedTxHash, w.sends()],
+      ['verified', 'settled_verified', own.hash, 0]);
+    assert.deepEqual(await w.durable.get(key), row);
+  }
+});
+
+test('a recheck selects the included transaction for the full saved payment and verifies only its hash', async t => {
+  const { w, p, own } = await paymentRecords(t);
+  const answer = await w.recheck(p);
+  assert.equal(answer.verification.outcome, 'verified');
+  assert.equal(w.operation(p).status, 'settled_verified');
+  assert.deepEqual(reportsOf(w, p), [{ txHash: own.hash, source: RECOVERED }]);
+  assert.equal(w.sends(), 0);
+});
+
+test('the buyer sees the matching hash when the wallet reports a different transaction', async t => {
+  const { w, p, other, own } = await paymentRecords(t);
+  await assert.rejects(w.reportPortal(p, other.hash), error => {
+    assert.ok(error.message.includes(`matching transaction ${own.hash}`));
+    return waitsForPayment(own)(error);
+  });
+  assert.equal(coordsOf(w, p).verifiedAt, null);
+  const answer = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, txHash: own.hash });
+  assert.equal(answer.verification.outcome, 'verified');
+  assert.equal(coordsOf(w, p).reportedTxHash, own.hash);
+  assert.equal(w.sends(), 0);
+});
+
+test('a reported hash waits while two complete records fit the payment', async t => {
+  const { w, p, other, own } = await paymentRecords(t, {});
+  await assert.rejects(w.reportPortal(p, own.hash), waitsForPayment(own, other));
+  await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+  assert.deepEqual([w.operation(p).status, coordsOf(w, p).verifiedAt, w.sends()], ['broadcast_reported', null, 0]);
+  await walletBlocked(w);
+});
+
+test('the signed reference and an inclusion block within the payment time are required for attribution', async t => {
+  const { w, p, other, own, transactions } = await paymentRecords(t);
+  const body = transactions.get(own.hash);
+  for (const [reference, time] of [[5, NOW], [6, NOW - 3_600_000], [6, NOW + 1_800_001]]) {
+    body.attrs.reference_block = reference;
+    w.native.block.content.timestamp = time;
+    await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+    assert.deepEqual([w.operation(p).status, reportsOf(w, p), w.sends()], ['payment_handoff', [], 0]);
+  }
+});
+
+test('every retained candidate needs its own hash, payer, recipient, amount and network', async t => {
+  const { w, p, own, other } = await paymentRecords(t);
+  const key = intentOf(other), retained = await w.durable.get(key);
+  for (const change of [
+    row => { row.signedTransaction.hash = own.hash; },
+    row => { row.signedTransaction.content.from_ed25519_address = OTHER_ADDRESS; },
+    row => { row.signedTransaction.content.to = OTHER_ADDRESS; },
+    row => { row.signedTransaction.content.amount = '2'; },
+    row => { row.networkBinding.chainIdentity = OTHER_HASH; },
+  ]) {
+    const row = structuredClone(retained);
+    change(row);
+    await w.durable.put(key, row);
+    await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+    assert.deepEqual([reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], [[], null, 0]);
+  }
+});
+
+async function readOnlyHandoff(w, p) {
+  const again = await w.service.prepareHandoff({ operationId: p.operationId, token: p.token });
+  assert.deepEqual([again.refused, again.payload], ['native_payment_already_issued', null]);
+  await assert.rejects(w.protocol.readNativePaymentLane(w.operation(p), p.key), code('native_payment_already_issued'));
+  assert.deepEqual([w.operation(p).status, reportsOf(w, p), coordsOf(w, p).verifiedAt, w.sends()], ['payment_handoff', [], null, 0]);
+}
+
+test('a payment waiting for one match stays read-only across a restart', async t => {
+  const { w, p, own, other, transactions } = await paymentRecords(t, {});
+  const entries = await w.durable.entries();
+  await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+  await readOnlyHandoff(w, p);
+  await w.restart();
+  w.native.block.content.ordered_transactions = [...transactions.keys()];
+  w.failEntries();
+  await assert.rejects(w.recheck(p), code('payment_recovery_uncertain'));
+  await assert.rejects(w.recheck(p), waitsForPayment(own, other));
+  await readOnlyHandoff(w, p);
+  assert.deepEqual(await w.durable.entries(), entries);
+  await walletBlocked(w);
+});
+
+test('two processes reading the same unresolved payment keep its one handoff', async t => {
+  const { w, p, own, other } = await paymentRecords(t, {});
+  const hold = w.holdEntries(), before = await w.durable.entries();
+  const reading = assert.rejects(w.recheck(p), waitsForPayment(own, other));
+  try {
+    await hold.reached;
+    const script = fileURLToPath(new URL('./fixtures/retained-payment-reader.mjs', import.meta.url));
+    const input = { directory: w.directory, address: w.wallet.address, operationId: p.operationId, hashes: [own.hash, other.hash] };
+    const child = spawnSync(process.execPath, [...process.execArgv, script, JSON.stringify(input)], {
+      env: { ...process.env, NODE_TEST_CONTEXT: '' }, encoding: 'utf8', timeout: 30_000,
+    });
+    assert.ifError(child.error);
+    assert.equal(child.status, 0, child.stderr);
+  } finally {
+    hold.release();
+    await reading;
+  }
+  await readOnlyHandoff(w, p);
+  assert.deepEqual(await w.durable.entries(), before);
+  assert.equal(w.history(p).filter(event => event.type === 'payment_handoff').length, 1);
+  await walletBlocked(w);
 });

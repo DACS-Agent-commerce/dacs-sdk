@@ -198,14 +198,14 @@ export function createReferenceBlockNode({
     },
   };
 
+  const expired = { code: 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE', message: 'Reference block expired.' };
   const answerOf = ({ transaction, status, blockNumber }) => nodeTransactionAnswer(transaction, {
     status,
     blockNumber,
     ...(status === 'failed'
       ? {
           attrs: {
-            code: 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE',
-            message: 'Reference block expired.',
+            ...expired,
             reference_block: confirmedUnder.get(transaction.hash) ?? transaction.content?.reference_block,
           },
         }
@@ -215,6 +215,11 @@ export function createReferenceBlockNode({
   const nodeCall = (message, data = {}) => {
     const record = records.get(data.hash);
     if (message === 'getTransactionStatus') {
+      // The full failure is available once the successor block records the result.
+      if (record?.status === 'failed' && chain.failedState === 'failed' && record.blockNumber > 0 && chain.head > record.blockNumber) {
+        return envelope(200, { state: 'failed', blockNumber: record.blockNumber, ...expired,
+          checkedThroughBlock: chain.head, resultCommittedInBlock: record.blockNumber + 1 });
+      }
       if (record) return envelope(200, { state: record.status === 'failed' ? chain.failedState : 'included', blockNumber: record.blockNumber });
       return chain.notFoundMode === '404'
         ? envelope(404, { state: 'unknown', checkedThroughBlock: chain.head }, { reason: 'not_found' })
@@ -234,6 +239,7 @@ export function createReferenceBlockNode({
               osDenomination: { activated: true },
               signatureDomain: chain.activationHeight === null ? { activated: false } : { activated: true, activationHeight: chain.activationHeight },
               referenceBlockRoom10: { activated: chain.room10 },
+              nonceEnforcement: { activated: true, activationHeight: 0 },
             },
             chainId: CHAIN_ID,
             nodeVersion: { version: '1.0.0-rc.33' },

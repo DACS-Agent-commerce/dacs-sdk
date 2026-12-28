@@ -4,7 +4,8 @@ import test from 'node:test';
 import { readFileSync } from 'node:fs';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, completeWireEffect, inspectWireOperation } from '@kynesyslabs/dacs/wire';
+import { createAbandonedPurchaseState } from '../src/dacs/abandoned-purchase.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from '../src/dacs/seller-capacity-defaults.mjs';
 import { createPurchaseCapacity, SLOT_UNITS } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createReservationCoordinator } from '../src/dacs/seller-reservation-accounting.mjs';
@@ -28,16 +29,19 @@ async function orderWorld(t, { commit = true, options = {} } = {}) {
   const read = (name) => () => (typeof records[name] === 'function' ? records[name]() : records[name]);
   const f = await accountingFixture(t, { maxJobs: 1, contextSessionState: ({ jobId }) => (jobId === JOB ? session.state : null),
     retainsCommitmentWork: read('commitment'), holdsPayment: read('payment'), retainsOrder: read('order'), ...options });
-  const { agreementHash, listingPin } = (await f.payment(JOB, {}, PAID_TX)).payload;
-  const answered = async (path) => completeWireEffect(f.journal, await f.reserve(await f.admit(f.payload({ path, agreementHash, listingPin }))), { status: 200, text: '{"status":"done"}' });
+  const { agreementHash, listingPin, evidence } = await f.continuation(JOB);
+  const step = async (path, retained) => f.reserve(await f.admit(f.payload({ path, agreementHash, listingPin }), retained));
+  const answered = async (path) => completeWireEffect(f.journal, await step(path), { status: 200, text: '{"status":"done"}' });
   await answered(PROPOSALS);
   if (commit) await answered(COMMITMENTS);
   const internals = () => sellerStoreInternals(f.store());
   let deliveries = 0;
-  return { f, session, records,
+  return { f, session, records, step: path => step(path, evidence),
     deliveries: () => deliveries,
     /** Ends the order's session as `state`, with every window over. */
     end: (state) => { session.state = state; f.setTime(f.now() + 2 * HOUR); },
+    /** The buyer sends an answered step again, which writes its stored answer into the accounting. */
+    repeat: async (path) => (await step(path)).state,
     /** Another order asks for the place. */
     next: async () => (await f.reserve(await f.admit(f.payload({ jobId: JOB2 })))).state,
     /** The store opens again and clears what it can, as a restart does. */
@@ -52,6 +56,54 @@ async function orderWorld(t, { commit = true, options = {} } = {}) {
       completeWireEffect(f.journal, effect, DELIVERED);
       return DELIVERED;
     } };
+}
+
+test('the default reader returns the place of a delivered order after retention and keeps its completed answer', async t => {
+  let state = () => null;
+  const w = await orderWorld(t, { options: { contextSessionState: target => state(target), keepsPurchase: jobId => jobId === JOB } });
+  state = createAbandonedPurchaseState({
+    admissionRecord: jobId => jobId === JOB ? { jobId, state: 'settled', contextOutcome: 'success', admittedAt: T0 } : null,
+    operationState: target => inspectWireOperation(w.f.journal, { ...target, seller: SELLER.claim }).state,
+    retainsCommitmentWork: () => w.records.commitment, holdsPayment: () => w.records.payment, retainsOrder: () => w.records.order,
+    agreementDeadline: () => T0 + HOUR, now: w.f.now,
+  });
+  assert.deepEqual(await w.report(), DELIVERED);
+  w.records.payment = true;
+  w.f.setTime(T0 + HOUR - 1);
+  assert.equal(state({ jobId: JOB }), null);
+  w.f.setTime(T0 + HOUR);
+  assert.equal(state({ jobId: JOB }), 'finalised');
+  w.restart();
+  assert.deepEqual(w.retired(), [JOB]);
+  assert.equal(await w.next(), 'new');
+  assert.deepEqual(await w.report(), DELIVERED);
+  assert.equal(w.deliveries(), 1);
+});
+
+for (const route of ['bundleRequest', 'bundleCountersignature']) {
+  test(`a delivered order keeps its place while ${route} is open`, async t => {
+    let state = () => null;
+    const w = await orderWorld(t, { options: { contextSessionState: target => state(target) } });
+    const { f } = w, path = DACS_SELLER_HTTP_PATHS[route];
+    state = createAbandonedPurchaseState({
+      admissionRecord: () => ({ state: 'settled', contextOutcome: 'success', admittedAt: T0 }),
+      operationState: target => inspectWireOperation(f.journal, { ...target, seller: SELLER.claim }).state,
+      retainsCommitmentWork: () => true, holdsPayment: () => w.records.payment, retainsOrder: () => true,
+      agreementDeadline: () => T0 + HOUR, now: f.now,
+    });
+    assert.deepEqual(await w.report(), DELIVERED);
+    w.records.payment = true;
+    const attempt = await w.step(path);
+    f.setTime(T0 + 2 * HOUR);
+    w.restart();
+    assert.equal(inspectWireOperation(f.journal, { seller: SELLER.claim, jobId: JOB, path }).state, 'pending');
+    assert.deepEqual(w.retired(), []);
+    await assert.rejects(w.next(), KEPT);
+    completeWireEffect(f.journal, attempt, { status: 200, text: '{}' });
+    w.restart();
+    assert.deepEqual(w.retired(), [JOB]);
+    assert.equal(await w.next(), 'new');
+  });
 }
 
 test('an ended order with no proof that nothing was paid keeps its place, and with that proof gives it up', async (t) => {
@@ -233,18 +285,44 @@ test('an empty binding with no effect, admission or hold gives its place back wi
 });
 
 test('a completed signature step beside a missing order keeps the place until the seller can verify the order', async (t) => {
-  let known = false;
+  let known = false, closed = false;
   const w = await earlierOrder(t, { retainsOrder: () => known,
-    wireOperationView: ({ path }) => ({ state: path === '/dacs/v1/commitments/signature' ? 'completed' : 'none' }) });
+    wireOperationView: ({ path }) => (path === '/dacs/v1/commitments/signature' ? { state: 'completed', closed } : { state: 'none' }) });
   await assert.rejects(w.next(), KEPT);
   known = true;
-  assert.equal(await w.next(), 'new');
+  await assert.rejects(w.next(), KEPT, 'the seller\'s record shows no commitment beside its own answer');
+  closed = true;
+  await assert.rejects(w.next(), KEPT, 'no reader of the unpaid proof is bound');
+});
+
+test('an ended order with an answered commitment and no commitment in the seller\'s record keeps its place until its proof is saved, and is delivered', async (t) => {
+  const w = await orderWorld(t);
+  w.records.commitment = false;
+  w.end('settle-failed');
+  await assert.rejects(w.next(), KEPT);
+  w.restart();
+  assert.deepEqual(w.retired(), []);
+  assert.deepEqual(await w.report(), DELIVERED);
+  assert.equal(w.deliveries(), 1);
+});
+
+test('a store without a journal reader keeps the place of an ended order whose commitment was answered', async (t) => {
+  for (const commit of [true, false]) {
+    const w = await orderWorld(t, { commit, options: { wireOperationView: () => null } });
+    for (const path of commit ? [PROPOSALS, COMMITMENTS] : [PROPOSALS]) assert.equal(await w.repeat(path), 'completed');
+    w.records.commitment = false;
+    w.end('settle-failed');
+    if (commit) await assert.rejects(w.next(), KEPT);
+    else assert.equal(await w.next(), 'new');
+  }
 });
 
 test('the admission table counts retained routes and the free units for each purchase configuration', async (t) => {
   const admission = readFileSync(new URL('../ADMISSION.md', import.meta.url), 'utf8');
+  // The order ends with a verified delivery.
   let ended = false;
   const f = await accountingFixture(t, { leaveCapacityToTest: true, retainsCommitmentWork: () => true,
+    wireOperationView: (target) => ({ ...inspectWireOperation(f.journal, target), delivered: ended && target.path === PAYMENTS }),
     contextSessionState: () => (ended ? 'finalised' : null) });
   const capacity = (commitOnSignature, maxRecords) => createPurchaseCapacity({ store: f.store(), now: f.now, maxRecords,
     sessionState: sellerStoreInternals(f.store()).sessionState, commitOnSignature });
@@ -267,6 +345,28 @@ test('the admission table counts retained routes and the free units for each pur
       assert.deepEqual([used, allotment, ready], [3, needed, free === needed]);
       assert.ok(admission.includes(`| \`${enabled}\` | ${used} | ${allotment} |`));
     }
+  }
+});
+
+for (const [name, commitment, delivered, state, commitments = { state: 'none' }] of [
+  ['a commitment and no delivery keeps', () => true, false, 'live'],
+  ['a commitment record that cannot be read keeps', fails, false, 'live'],
+  ['a commitment reader that gives no answer keeps', () => undefined, false, 'live'],
+  ['an answered commitment that the seller\'s record does not show keeps', () => false, false, 'live', { state: 'completed' }],
+  ['a verified delivery gives back', () => true, true, 'released'],
+  ['a closed commitment and no reader of its unpaid proof keeps', () => false, false, 'live', { state: 'completed', closed: true }],
+]) test(`an ended order with ${name} its units, at every cleanup`, async (t) => {
+  let ended = false;
+  const f = await accountingFixture(t, { leaveCapacityToTest: true, contextSessionState: () => (ended ? 'settle-failed' : null), retainsCommitmentWork: commitment,
+    wireOperationView: ({ path }) => (path === COMMITMENTS ? commitments : { state: 'none', delivered: path === PAYMENTS && delivered }) });
+  const store = sellerStoreInternals(f.store()), capacity = createPurchaseCapacity({ store: f.store(), now: f.now, sessionState: store.sessionState });
+  const context = await f.admitContext();
+  store.transaction(() => capacity.allocateWithin(context.payload));
+  await f.reserve(context);
+  ended = true;
+  for (const clean of [() => store.terminalSession(JOB), () => capacity.releaseTerminalAllocations()]) {
+    clean();
+    assert.equal(capacity.capacityReport().allocations[0].state, state);
   }
 });
 

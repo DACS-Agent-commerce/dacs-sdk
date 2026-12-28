@@ -1,3 +1,5 @@
+import { OperationError } from '../client-errors.mjs';
+
 // The one signal that a refused request never reached its transport. Internal: not exported by the package. The wallet's
 // effect gate marks the seller host's local admission refusal, which it throws before it invokes the transport; the effect
 // boundary and the native transport read the mark through whatever wrappers the error passed on its way up, so they record that
@@ -23,3 +25,31 @@ export function notSentRefusal(error) {
 
 /** Whether `error` or a link of its `cause` chain (at most eight links) was marked by markNotSent. */
 export const wasNotSent = (error) => notSentRefusal(error) !== undefined;
+
+// Only the issued object being saved by this pass can pair a counted intent with its lane.
+const reopening = new WeakSet();
+export const savingReopen = (value) => reopening.has(value);
+
+// The journal commits the intent and lane together. Both reads must show this write absent.
+// A different finished write can still occupy the lane. An unreadable row keeps the pass uncertain.
+export async function saveBroadcastRows(journal, intent, lane, issued) {
+  try {
+    if (issued.storageWriteReopened === true) reopening.add(issued);
+    try { await journal.put(intent, issued); }
+    finally { reopening.delete(issued); }
+  } catch (error) {
+    try {
+      if (await journal.get(intent) === undefined) {
+        const previous = await journal.get(lane);
+        if (previous === undefined || (['observed', 'failed'].includes(previous?.stage)
+          && typeof previous.hash === 'string' && previous.hash !== issued.hash)) markNotSent(error);
+      }
+    } catch { /* The original save error describes the uncertain pass. */ }
+    throw error;
+  }
+  for (const key of [intent, lane]) {
+    if (JSON.stringify(await journal.get(key)) !== JSON.stringify(issued)) {
+      throw new OperationError('journal_error', 'the wallet did not retain the issued transfer');
+    }
+  }
+}

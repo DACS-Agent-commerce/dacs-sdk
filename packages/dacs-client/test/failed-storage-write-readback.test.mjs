@@ -62,13 +62,13 @@ const expectedFailure = (tx) => ({
 test('a storage CREATE the node status calls failed reads back as failed, carries its proof and is never resent', async (t) => {
   const answers = {};
   const { world, journal } = scriptedWorld(t, answers);
-  const tx = await retainedCreate(world);
+  const tx = await world.makeCreateAt(JOB_IDS[0], 1, REFERENCE_BLOCK);
   answers.getTransactionStatus = () => reply({ state: 'failed' });
   answers.getTxByHash = () => reply(failedBody(tx));
   answers.getBlockByNumber = confirmedBlock(tx.hash);
   // With its signed bytes in the history, the recovery gets as far as reading the node.
-  await world.retain(tx, 'broadcast-accepted', { signed: true });
-  const before =await journal.get(`devnet/native-transfer/${tx.hash}`);
+  await world.retainConfirmed(tx, 'broadcast-accepted', REFERENCE_BLOCK);
+  const before = await journal.get(`devnet/native-transfer/${tx.hash}`);
   assert.deepEqual(await world.readback(tx.hash), expectedFailure(tx));
   assert.deepEqual(await world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'write_not_clearly_unknown' }, 'recovery reads the failed write and sends nothing');
   assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });

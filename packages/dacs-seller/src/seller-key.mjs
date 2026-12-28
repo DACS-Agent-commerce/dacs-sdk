@@ -12,6 +12,8 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, assertTp1Authority, assertTp1Binding, discoverySigningBytes, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { loadDacsSecretV1 } from '@kynesyslabs/dacs-node/secrets';
 import { assertAnswerPurpose, assertClosedRefusalBody } from './dacs/answer-body-check.mjs';
+import { matchesCommandRefusal } from './dacs/delegated-answer.mjs';
+import { isFinalRefusal } from './dacs/final-command-refusal.mjs';
 import { SELLER_STATE_SIGNING_DOMAIN } from './dacs/seller-durable-state.mjs';
 import { assertKitOperationAdmitted } from './kit-operation-guard.mjs';
 import { OperationError } from './operations.mjs';
@@ -180,6 +182,17 @@ function wireBytesFor(purpose, text) {
   });
 }
 
+// Proposal decisions require the capability and context evidence of the delegated role.
+function commandRefusal({ purpose, body, live }, payload) {
+  if (purpose !== 'refusal' || payload.status < 400 || payload.status > 599 || Buffer.byteLength(body) > 4096
+    || payload.bodyHash !== sha256Hex(body)) return false;
+  try {
+    const parsed = JSON.parse(body);
+    return !!parsed?.request && !isFinalRefusal(payload.path, payload.status, parsed.result?.answer)
+      && matchesCommandRefusal(payload, body, parsed, live);
+  } catch { return false; }
+}
+
 // The `requestId` member of the admitted request bytes, which must be canonical JSON.
 function admittedRequestId(requestBytes) {
   const text = strictText(requestBytes);
@@ -235,7 +248,7 @@ function assertReadOnlyBytes(scope, bytes) {
   const { payload, bytes: recomputed } = wireBytesFor(purpose, text.slice(domain.length));
   if (!Buffer.from(bytes.buffer, bytes.byteOffset, bytes.length).equals(recomputed)) throw refusedRole('not-the-wire-bytes');
   if (canonicalize(payload.profile) !== canonicalize(binding.profile) || payload.seller !== claim) throw refusedRole('wrong-binding-or-seller');
-  if (!discovery) assertAnswerPurpose(scope, payload, refusedRole);
+  if (!discovery && !commandRefusal(scope, payload)) assertAnswerPurpose(scope, payload, refusedRole);
   return payload;
 }
 

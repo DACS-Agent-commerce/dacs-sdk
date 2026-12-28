@@ -2,6 +2,7 @@ import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createFixtureSettlement } from './fixture-settlement.mjs';
 import { operatorBuyerAccessConfig } from '../devnet-demo/buyer-access.mjs';
 import { currentAuthorizationFor } from '../devnet-demo/create-pass.mjs';
+import { hasDevnetPurchasedReportReader } from '../devnet-demo/native-delivery.mjs';
 import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs';
 // Seller agent for one verified fixed-price DEM Listing, acting as phase
 // orchestrator (seller-as-phase-orchestrator-v1). Transport-neutral: every
@@ -25,6 +26,8 @@ import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs
 // deliveryEvidenceEnabled (finishDeliveryEvidence); otherwise its publication,
 // and the final bundle closure, stay behind an explicit later SDK finaliser
 // call. Not deployed anywhere; tests run it on owned loopback only.
+import { heldNativeEvidence } from './payment-evidence-refusal.mjs';
+import { isEvidenceMissing, readUnsignedStep } from './seller-unsigned-step.mjs';
 import { commitOnSignatureConfig, verifySignatureAgreement, verifyAgreementCreateAuthorization } from './commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN, createSignatureDomainLatch } from './signature-domain.mjs';
 import { canonicalize, paymentEvidenceAddress, verifySellerPaymentIntake, commitFixedPriceAgreement, contentHash, isListing, createInMemoryFencedSessionStore, createInMemorySellerReceiptStore, fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions, finalityCommitmentAddress, identityBundleHash, isCanonicalJobId, isVerifiedListingAdmission, sameCanonicalClaimIdentity, isIdentityBundle, respondToFixedPriceAgreementProposalDurable, sellerFulfilmentVetModeOf, sellerFulfilmentVetRequirementsViolation, sha256Hex, signComponentArtifact, ARTIFACT_SEPARATORS, canonicalSellerSettlementId, compositeVerificationAddress, createFsFencedSessionStore, runDurableFulfilmentToDeliveryReady, verifySettlementEvidence, signedBytes, deriveFixedPriceAgreement, createFixedPriceAgreementSigningPlan, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
@@ -36,6 +39,8 @@ import { join } from 'node:path';
 import { bindWhenNoSigningGate } from './signing-gate-bind.mjs';
 import { verifyComponent, DEM_RAIL } from './listing.mjs';
 import { railAuthorityConfig, intakeRailDefinition, validateSellerListing } from './rail-authority.mjs';
+import { deliverySweep } from '../devnet-demo/delivery-sweep.mjs';
+import { unsignedDeliveryEvidence } from './delivery-evidence-retry.mjs';
 import { readRetainedBounded, readFailureCode } from './bounded-reads.mjs';
 import { listingRevocationProblem, sessionAdmissionConfig, sessionAdmissionProblem, readAdmissionCapability, vetAnchorReceiptProblem, vetRecordProblem, SELLER_PROFILE } from './session-admission.mjs';
 import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, fixtureTxRef, canonicalSignature } from './fixture-anchors.mjs';
@@ -50,14 +55,19 @@ import { isPaymentEvidenceWalletJournalPair, paymentEvidenceWalletJournalOf } fr
 import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.mjs';
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
 import { nativeDemDeliveryConfig, hasGuardedNativeDemDelivery, submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, isDeadRefusedCreate, isProvenUnsignedAbsence, mayPublishAgain, PASSIVE_RETAINED_READ } from './native-dem-delivery-consumer.mjs';
+import { preparedDelivery } from './prepared-delivery.mjs';
 import { deliverableJournalFor } from './deliverable-wallet-journal.mjs';
 import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPaymentCreate, withDirectPaymentCreate } from './seller-payment-resume.mjs';
 import { runWithAskLimit } from '../devnet-demo/create-operation.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
+import { WALLET_NUMBER_HELD } from '../devnet-demo/kept-unsent-number.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
+import { canContinueCreate, continueJobCreate, continuingPayment } from '../devnet-demo/job-create-continuation.mjs';
 import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
+import paymentReviewCodes from './payment-evidence-review-codes.mjs';
+import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { assertNewText } from '../util/combining.mjs';
 import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
@@ -629,7 +639,28 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(report?.jobId!==session.jobId || report.agreementHash!==contentHash(session.agreement) || report.settlementId!==settlementId) throw new SellerAgentError('deliverable_producer_invalid','the application deliverable is not bound to this Agreement and settlement',503);
     return report;
   };
-  const committedDeliverableDiagnostics = new Map(); // jobId -> last reported failure state key
+  const localDiagnostics = new Set();
+  function firstDiagnostic(jobId, reason, save = true) {
+    const key = JSON.stringify([jobId, reason]);
+    if (localDiagnostics.has(key)) return false;
+    try {
+      if (durable) return durable.firstDiagnostic(jobId, reason, save);
+    } catch { /* An unavailable log store leaves the payment decision unchanged. */ }
+    if (save) localDiagnostics.add(key);
+    return true;
+  }
+  const linesBeingWritten = new Set();
+  // Gives the operator `line` once. Its receipt is saved from the write's own answer, so a stop in between gives a second line, never a missing one.
+  function tellOnce(jobId, reason, line) {
+    // Only fixed SDK codes get separate review receipts. The line keeps the wallet's detail.
+    const review = /^([a-zA-Z0-9_-]+): review the payment evidence before retrying$/.exec(reason);
+    if (review && !paymentReviewCodes.includes(review[1]) && sellerDiagnostic(review[1]).code === 'seller_diagnostic_unknown') reason = 'payment-evidence-review';
+    const key = JSON.stringify([jobId, reason]);
+    if (linesBeingWritten.has(key) || !firstDiagnostic(jobId, reason, false)) return;
+    linesBeingWritten.add(key);
+    writeDiagnosticLine(line, (written) => { linesBeingWritten.delete(key); if (written) firstDiagnostic(jobId, reason); });
+  }
+  const REPORT_VARIES = 'report-varies'; // The module answers other text when it is asked again for the same purchase.
   const deliverableCheckedAt = new Map(); // jobId -> when its report was last checked, or that check planned; oldest first
   const noteDeliverableChecked = (jobId) => {
     const at = now();
@@ -642,17 +673,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     ...(listing.offering.deliverable.expectedSizeBytes === undefined ? {} : { declaredBytes: listing.offering.deliverable.expectedSizeBytes }),
     ...(measuredBytes === undefined ? {} : { measuredBytes }),
   });
-  // Tells the operator why an open order's report cannot be delivered now, once for each reason and size.
+  // A measurement belongs to the line. Reuse the paid order's key even while commitment is uncertain.
   const tellOpenReportProblem = (jobId, detail, measuredBytes) => {
-    const stateKey = `${detail}:${measuredBytes ?? ''}`;
-    if (committedDeliverableDiagnostics.get(jobId) === stateKey) return;
-    committedDeliverableDiagnostics.set(jobId, stateKey);
     const unavailable = detail === 'schema-unavailable';
     const guidance = unavailable
       ? 'open order deliverable check unavailable; restore the schema verifier so open orders can be delivered'
       : 'open order deliverable check failed; correct the service module so the open order can be delivered';
     const context = { ...deliverableContext(jobId, detail, measuredBytes), ...(unavailable ? {} : { hint: 'restore-published-service' }) };
-    writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
+    tellOnce(jobId, `report:${detail}:`, `seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
   };
   const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
     : ['deliverable_producer_invalid', 'deliverable_report_invalid', 'canonical.combining_mark_limit'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
@@ -665,7 +693,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // For an already-committed or possibly-committed order (`committed: true`), never
   // throws or changes state; logs the operator diagnostic once per failure state.
   // `checkText` enforces the combining-mark limit only at proposal time.
-  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false, checkText = !committed }) {
+  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false, checkText = !committed, settlementId = PLACEHOLDER_SETTLEMENT_ID }) {
     noteDeliverableChecked(jobId);
     const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
     const fail = (detail, { measuredBytes, cause } = {}) => {
@@ -680,7 +708,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     };
     let report;
     try {
-      report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID);
+      report = deliveryReport({ jobId, agreement }, settlementId);
       if (checkText) assertNewText(report);
     } catch (cause) { return fail(producerProblem(cause), { cause }); }
     let measuredBytes, problem;
@@ -695,7 +723,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const verdict = await verifyReportSchema(report, { unrefTimer: committed });
       if (verdict?.disposition !== 'valid') return fail(schemaProblem(verdict), { measuredBytes, cause: verdict?.cause });
     }
-    if (committed) committedDeliverableDiagnostics.delete(jobId);
     return true;
   }
   const scheduleCommittedDeliverableDiagnostic = (jobId, agreement) => {
@@ -778,17 +805,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // is still pending is sent again (the original bytes, once) only while heldFor's
   // check, asked right before the send, still holds. Any other read is passive.
   const deliverableResendFor = (jobId) => (ownFinish.getStore() ? PASSIVE_RETAINED_READ : { resend: true, authorizeResend: heldFor(jobId) });
-  // The seller's own finish of an accepted payment that nobody asks about (finishOpenDelivery), `{ first }`, or undefined. In it no
-  // Deliverable and no payment evidence is signed or sent, and the delivery evidence only when `first`: proven never signed before.
+  // The accepted payment's sweep checks the payment evidence separately from its delivery writes.
+  // Reads of earlier writes stay passive. A first delivery evidence signature has its own checkpoint.
   const ownFinish = new AsyncLocalStorage();
+  const finishingEvidenceOnly = () => ownFinish.getStore() !== undefined && !ownFinish.getStore().payment;
   const ownFinishRefused = (reason) => new SellerAgentError('seller_own_finish_refused', reason, 503);
-  // Signs the delivery evidence. The session keeps, right before the key signs, that a signature is made: a later own finish then only
-  // reads back. A run that a check refuses before that keeps nothing.
+  // A sweep may reuse only a completed signature for the exact bytes recorded before the key call.
+  const deliverySignature = ({ bytesHash }) => {
+    const read = durable.signature(`signature:${bytesHash}`);
+    return read.disposition === 'present' ? read.value : null;
+  };
   const signDeliveryEvidence = (session, bytes) => {
     const own = ownFinish.getStore(), bytesHash = sha256Hex(bytes), kept = session.deliveryEvidenceSigning;
-    if (own && (!own.first || (kept && (own.signing === undefined || kept.bytesHash !== bytesHash)))) throw ownFinishRefused('this delivery evidence may have been signed before');
+    if (own && (!own.first || (kept && kept.bytesHash !== bytesHash))) throw ownFinishRefused('this delivery evidence may have been signed before');
     return sign(bytes, { jobId: session.jobId, resumesAfterStop: true, ...(own ? { recheck: () => { heldFor(session.jobId)(); } } : {}), beforeSignature: () => {
-      if (own) own.signing = true;
+      if (own && kept && !deliverySignature(kept)) throw ownFinishRefused('the delivery evidence signature is uncertain');
       if (!session.deliveryEvidenceSigning) { session.deliveryEvidenceSigning = { bytesHash }; persist(session); }
     } });
   };
@@ -1409,10 +1440,19 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // Older retained attempts have no publication marker. Their CREATE may
     // already have been asked for, so require the same proof as a new send.
     if (nativeArtifactAnchor) session.commitmentPublishAsked ??= session.commitCreatedAt !== undefined;
-    // A retained commitment keeps the time it finalized at. A new publication,
-    // including a retry that signed no CREATE, is provisionally time-stamped
-    // now: the SDK checks notBefore/notAfter against the current clock.
-    if (!session.commitment) session.commitCreatedAt = now();
+    // The durable signature key covers this time. Keep it across attempts, including a replacement CREATE.
+    const attemptedAt = session.commitment ? session.commitCreatedAt : now();
+    if (!session.commitment && !readbackOnly && Number.isSafeInteger(session.commitCreatedAt) &&
+        (session.commitCreatedAt < agreement.generatedAt || session.commitCreatedAt < listing.validity.notBefore)) {
+      // commitFixedPriceAgreement calls validateProvisionalTime before signComponentArtifact.
+      // Such a draft cannot have reached the key. Even with a marker, the journal must prove no CREATE was signed.
+      const address = finalityCommitmentAddress(jobId);
+      if (nativeArtifactAnchor
+        ? !await unsignedCreate(address, 'FinalityCommitmentRecord')
+        : durable?.hasAnchor(address)) readbackRequired();
+      if (attemptedAt >= agreement.generatedAt && attemptedAt >= listing.validity.notBefore) session.commitCreatedAt = attemptedAt;
+    }
+    if (!session.commitment) session.commitCreatedAt ??= attemptedAt;
     if (attempt) {
       if (!session.signatureCommitmentAttempt) {
         try { durable.reserveSignatureCommitment(session.buyerBundle.presentedBy, jobId); }
@@ -1454,6 +1494,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               jobId,
               recheck: () => {
                 if (readbackOnly) readbackRequired();
+                // The SDK validates the saved draft time. A new publication must also fit the current Listing window.
+                const { notBefore, notAfter } = listing.validity;
+                const limit = attemptedAt + listing.terms.deadlineSecAfterCommit * 1000;
+                if (!Number.isSafeInteger(attemptedAt) || attemptedAt < agreement.generatedAt || attemptedAt < notBefore ||
+                    attemptedAt > notAfter || !Number.isSafeInteger(limit) || agreement.terms.deadline > limit) {
+                  commitmentRefusal = new SellerAgentError('commitment_failed', 'commitment_failed', 503,
+                    { cause: new Error('agreement commitment fails its provisional time checks') });
+                  throw commitmentRefusal;
+                }
                 assertSigningWindow();
                 if (nativeProfile && deliverableProducer) {
                   try { assertDeliverableChecked(checkedCommitAgreementHash, session.agreementHash); }
@@ -1465,7 +1514,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         },
         nativeArtifactAnchor ? {
           resolve: async (logicalAddress) => {
-            const read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;if(!firstCommitmentAttempt)scheduleCommittedDeliverableDiagnostic(jobId,agreement);throw cause;});
+            let read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress,artifactKind:'FinalityCommitmentRecord',proofOfNoIntent:true,fresh:true},{resend:!readbackOnly,authorizeResend:heldFor(jobId)}).catch((cause)=>{readFailure=cause;if(!firstCommitmentAttempt)scheduleCommittedDeliverableDiagnostic(jobId,agreement);throw cause;});
+            if(!readbackOnly&&canContinueCreate(read)){
+              if(nativeProfile&&deliverableProducer)await verifyDeliverableBeforeSigning({jobId,agreement});
+              read=await continueJobCreate(read,commitmentCreatePass(jobId,session).currentAuthorization,{expectedAgreementHash:session.agreementHash});
+            }
             if(read.status==='absent'||isDeadRefusedCreate(read)) {
               commitmentMayPublishAgain = mayPublishAgain(read);
               if (session.commitmentPublishAsked && !commitmentMayPublishAgain) {
@@ -1744,15 +1797,15 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const read = await readNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
       // A completed answer rests on a permit this seller held, so a missing row is a changed source here. The stored outcome stays.
       if (read.disposition !== 'present') throw sourceUnavailable(read.reason === PERMIT_UNREAD ? 'changed' : { absent: 'absent', rejected: 'changed' }[read.disposition] ?? 'unavailable');
-      problem = (await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ)).problem
-        ?? (stored.delivery.status === 'delivered' && drivesDeliveryEvidence(session) ? await nativeDeliveryEvidenceProblem(session) : null);
+      const checked = await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ);
+      problem = checked.problem ?? (stored.delivery.status === 'delivered' && drivesDeliveryEvidence(session)
+        ? await nativeDeliveryEvidenceProblem(session, checked.report) : null);
     } catch (error) { throw error instanceof SellerTransportError ? error : sourceUnavailable(sourceCauseOf(error)); }
     if (problem) throw sourceUnavailable('changed');
   }
   // Reads the retained delivery evidence of a native job from its source and checks it and its receipts; null when they authenticate, else the reason.
-  async function nativeDeliveryEvidenceProblem(session) {
+  async function nativeDeliveryEvidenceProblem(session, report) {
     const { jobId } = session, ready = session.deliveryReady, address = deliveryEvidenceAddress(jobId), evidence = ready.evidence, retained = session.deliveryEvidenceWork?.receipt;
-    const report = deliveryReport(session, session.nativeEvidenceWork.intake.settlementId);
     if (!retained || !isNativeDeliveryEvidence(evidence, claim, address) || contentHash(evidence) !== ready.evidenceHash || session.deliveryEvidenceWork.address !== address
         || evidence.deliverableContentHash !== sha256Hex(canonicalize(report))) return 'retained delivery evidence differs from the verified Deliverable';
     const check = await verifySettlementEvidence(evidence, { orchestrator: claim, agreement: { amount: agreementTerms(session.agreement).price.amount, currency: 'DEM' }, attestationRef: signedFixtureRef(address, ready.evidenceHash), result: { ok: true }, expectedAnchorLocator: deliverableAddress(jobId) }, ed25519Deps);
@@ -1862,10 +1915,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     };
   }
 
-  function reportMatches(value, session, settlementId) {
-    return canonicalize(value) === canonicalize(deliveryReport(session, settlementId));
-  }
-
   // Why one storage CREATE cannot carry this report, or null; checked before the permit is spent.
   function reportProblem(report) {
     const size = Buffer.byteLength(canonicalize(report));
@@ -1896,14 +1945,35 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return (await fulfilmentFenceUntil(fence, jobId)) !== null;
   }
 
-  function nativeDeliveryBinding(session, work, fulfilmentId) {
+  function nativeDeliveryBinding(session, report, fulfilmentId) {
     const terms = agreementTerms(session.agreement);
     return { version:'1',profile:'dacs-native-delivery-publication/v1',jobId:session.jobId,
       phase:'deliver-storage-program',phaseIndex:protocolSupport(listing).phases.delivery,listing:structuredClone(pin),
       agreementHash:contentHash(session.agreement),fulfilmentId,purchaseAmount:{amount:terms.price.amount,currency:terms.price.currency},
-      payloadHash:sha256Hex(canonicalize(deliveryReport(session,work.intake.settlementId))) };
+      payloadHash:sha256Hex(canonicalize(report)) };
   }
 
+  // The report of one paid delivery and the binding to it, as its steps ask for them. Until a report is sent the module makes it again for
+  // each. The delivery capability refuses a binding to other text, and the delivery is held. So whichever of the two calls gets no
+  // usable report, or other text than the report made right before, tells the operator.
+  function deliveryReports(session, work) {
+    const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(session.jobId, ...found); };
+    const asked = (make) => { try { return make(); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; } };
+    const currentReport = () => {
+      const report = asked(() => deliveryReport(session, work.intake.settlementId));
+      try { canonicalize(report); } catch (cause) { tellOperator('report-invalid'); throw cause; }
+      return report;
+    };
+    const deliveryBinding = (fulfilmentId, report) => {
+      const binding = nativeDeliveryBinding(session, report, fulfilmentId);
+      if (!session.deliverySentReport && deliverableProducer && binding.payloadHash !== sha256Hex(canonicalize(currentReport()))) {
+        tellOperator(REPORT_VARIES);
+        throw new SellerAgentError('deliverable_producer_invalid', 'the report must agree with its delivery binding', 503);
+      }
+      return binding;
+    };
+    return { tellOperator, currentReport, deliveryBinding };
+  }
 
 
 
@@ -1919,7 +1989,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // withdrawn authorization included). A fulfilment never submitted is `unsigned`; a
   // journal that is not the one recorded for the order (lost, replaced, none) is not asked.
   async function resumeDeliverableJournal(session, work, fulfilmentId) {
-    if (ownFinish.getStore()) return { status: 'held', reason: 'the seller\'s own finish sends no Deliverable' };
+    const own = ownFinish.getStore();
+    if (own && !own.prepared && session.deliverySubmitted !== undefined) return { status: 'held', reason: 'the seller\'s own finish sends no kept Deliverable' };
     if (!(session.deliverySubmitted ?? []).includes(fulfilmentId)) return { status: 'unsigned' };
     if (session.deliveryWalletJournal !== deliverableJournal.journalId) {
       return { status: 'held', reason: 'wallet_journal_changed: the wallet journal that kept this Deliverable submission is not the configured one; restore its file to resolve it' };
@@ -1928,8 +1999,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     let answer;
     try {
       // The admission is the seller's own, of the payment call running now, never taken from the retained input.
-      answer = await resumeDeliverableCreate({ logicalAddress: deliverableAddress(session.jobId), report, writer: claim, jobId: session.jobId, expectedJournalId: session.deliveryWalletJournal,
-        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, work, fulfilmentId), paymentCreateAdmission: readPaymentCreateAdmission()?.mode }, heldFor(session.jobId));
+      const resumeKept = () => resumeDeliverableCreate({ logicalAddress: deliverableAddress(session.jobId), report, writer: claim, jobId: session.jobId, expectedJournalId: session.deliveryWalletJournal,
+        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, report, fulfilmentId), paymentCreateAdmission: readPaymentCreateAdmission()?.mode }, heldFor(session.jobId));
+      answer = await (own?.prepared ? preparedDelivery.resume(session.jobId, own.prepared, resumeKept) : resumeKept());
     } catch (error) { return { status: 'held', reason: `${error?.code ?? 'wallet_journal_error'}: ${String(error?.message ?? error).slice(0, 180)}` }; }
     // The journal's bounded cause is kept with the held outcome: a refused or
     // timed-out broadcast, or a supersession, is told apart from a lost answer.
@@ -1959,15 +2031,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // adapter's miss is a plain absence too: it is asked only to send the same bytes.
   const isDeliverableMiss = (error) => deliverableJournal !== null && NATIVE_READ_MISSES.includes(error?.observation);
 
-  // A lost response after the native Deliverable CREATE has applied leaves the
-  // SDK's durable delivery WAL at an intent. Before re-entering that runner,
-  // authenticate the exact original public projection and retain only the
-  // fulfilment binding the runner already returned. Absence/indeterminate
-  // readback is deliberately non-authoritative here: it must never turn a
-  // caller retry into another seller approval or CREATE. The one exception is
-  // an absence the reader proved (a shutdown cut the approval before anything
-  // was signed): the runner then reconciles its WAL, reads the same absence
-  // and submits again, which asks the operator again.
+  // Authenticate an applied Deliverable before recovering the fulfilment binding. The runner may also
+  // revisit a proven absence, a proven non-execution or the retained signed CREATE with an unsent
+  // history. A read that cannot establish one of these leaves the delivery held.
   async function recoverNativeDeliveryBinding(session, work) {
     if (!nativeDelivery || session.deliveryReady) return { status: 'not-needed' };
     const result = session.deliveryHold?.result;
@@ -1978,11 +2044,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!result.consumedPaymentAuthorization || canonicalize(result.consumedPaymentAuthorization) !== canonicalize(authorization)) {
       return { status: 'held', reason: 'retained SDK delivery recovery authority differs from the native payment intake' };
     }
-    const report = deliveryReport(session, work.intake.settlementId);
-    const binding = nativeDeliveryBinding(session, work, result.fulfilmentId);
+    const { currentReport, deliveryBinding } = deliveryReports(session, work);
+    const report = currentReport(), binding = deliveryBinding(result.fulfilmentId, report);
     if (session.deliveryAdapter && (session.deliveryAdapter.fulfilmentId !== result.fulfilmentId ||
         !session.deliveryAdapter.deliveryBinding ||
         canonicalize(session.deliveryAdapter.deliveryBinding) !== canonicalize(binding))) {
+      if (!session.deliverySentReport && deliverableProducer && session.deliveryAdapter.deliveryBinding?.payloadHash !== binding.payloadHash) {
+        tellOpenReportProblem(session.jobId, 'report-invalid', Buffer.byteLength(canonicalize(report)));
+      }
       return { status: 'held', reason: 'retained native delivery recovery binding differs from the SDK fulfilment intent' };
     }
     // An explicit resume of a withheld Deliverable goes on to the runner, whose submission reconciliation sends it under a fresh fence.
@@ -1995,7 +2064,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${String(error?.message ?? error).slice(0, 180)}` };
       read = { status: 'absent' };
     }
-    if (mayPublishAgain(read)) return { status: 'askable' };
+    if (mayPublishAgain(read) || canContinueCreate(read)) return { status: 'askable' };
     if (read?.status === 'absent' && deliverableJournal) {
       const asked = await resumeDeliverableJournal(session, work, result.fulfilmentId);
       return asked.status === 'unsigned' ? { status: 'askable' } : { status: 'held', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
@@ -2011,22 +2080,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { status: 'present' };
   }
 
-  // Runs the SDK delivery runner over this job's retained fulfilment. A lost
-  // response after the native Deliverable CREATE leaves the SDK's delivery WAL
-  // at an intent; the runner re-enters it through reconcileDeliverySubmission
-  // below, which only reads the Deliverable back. Absence or an unavailable
-  // read never causes another CREATE: only an absence the reader proved (or a
-  // submission this seller never made) lets the runner submit again.
+  // Reconcile the retained fulfilment under a current lease. The runner reads back possible sends,
+  // continues eligible unsent bytes and asks for a new CREATE only on proof of absence or non-execution.
   async function runSdkDeliveryReady(session, work, paymentRead) {
     if (!deliveryContext || !session.demDeliveryContext || !fulfilmentStore) {
       return { status: 'not-ready', reason: 'authenticated DEM delivery context is unavailable' };
     }
     const terms = agreementTerms(session.agreement);
-    const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(session.jobId, ...found); };
-    // Every step of the delivery makes the report again until one is sent, so each tells the operator when the module gives none.
-    const currentReport = () => {
-      try { return deliveryReport(session, work.intake.settlementId); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; }
-    };
+    const { tellOperator, currentReport, deliveryBinding } = deliveryReports(session, work);
     const paymentRef = signedFixtureRef(work.address, work.intake.evidenceHash);
     recordPhase(session, terms.paymentPhaseIndex, work.intake.evidenceInput.observedAt, {
       ok: true,
@@ -2039,16 +2100,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const auditSource = fulfilmentAuditSource(session, paymentRef);
     const request = { agreementRef: agreement.ref, agreementHash: agreement.contentHash, commitmentRef: agreement.commitment.ref,
       deliveryPhaseIndex: protocolSupport(listing).phases.delivery, paymentPermitId: work.intake.permitId };
-    const deliveryBinding = (fulfilmentId) => nativeDeliveryBinding(session,work,fulfilmentId);
-    // With an unused payments resume and a job that holds a withheld Deliverable, sends that CREATE once under the Deliverable's pass, only until the runner's
-    // lease (`fence`'s) ends as it was read here: a later heartbeat never extends it. Resolves null to go on to the readback, or the
-    // runner's indeterminate answer when the resume was refused or failed, which keeps the submission's intent for a later explicit
-    // resume. The error is kept on the hand-off for the route to answer.
-    const resumeWithheldDeliverable = async (fulfilmentId, fence) => {
-      if (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable'))) return null;
-      const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId);
+    // A continuation holds the same fulfilment revision and the lease as read here. A later heartbeat never extends it.
+    const resumeWithheldDeliverable = async (fulfilmentId, fence, read) => {
+      if (!read && (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable')))) return null;
+      const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId, currentReport());
       const pass = jobCreatePass(session.jobId, canonicalize(binding), (current) => current.deliveryAdapter && canonicalize(current.deliveryAdapter.deliveryBinding)).currentAuthorization;
       const currentAuthorization = () => { if (!(now() < until)) throw new SellerAgentError('fulfilment_fence_expired', 'the fulfilment lease this resume was admitted under has ended', 503); return pass(); };
+      if (read) return continueJobCreate(read, currentAuthorization, { expectedAgreementHash: binding.agreementHash });
       try {
         await resumeWithheldCreate({ paths: PAYMENT_PATHS, logicalAddress: deliverableAddress(session.jobId), artifactKind: 'Deliverable', currentAuthorization,
           expectedAgreementHash: binding.agreementHash, expectedDeliveryBinding: binding });
@@ -2062,10 +2120,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const valid = expectedSigner === claim && signature?.signer === claim && verifyComponent({ signedBytes, signature });
       return { disposition: valid ? 'valid' : 'invalid', ...(valid ? {} : { reason: 'signature is not the seller/orchestrator component' }) };
     };
-    const readDelivery = async (logicalAddress, fulfilmentId=session.deliveryAdapter?.fulfilmentId) => {
-      if (!fulfilmentId) return null;
-      const report=currentReport();
-      const result=await readNativeDemDelivery(nativeDelivery,{jobId:session.jobId,logicalAddress,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:deliveryBinding(fulfilmentId)});
+    const readDelivery = async (logicalAddress, fulfilmentId, report) => {
+      const result=await readNativeDemDelivery(nativeDelivery,{jobId:session.jobId,logicalAddress,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:deliveryBinding(fulfilmentId, report)});
       if(result.status==='present')return{status:'present',artifact:result.artifact,receipt:result.receipt,signedProjection:result.signedProjection,demosEvidence:result.demosEvidence};
       if(result.status==='rejected')throw new SellerAgentError('delivery_readback_invalid',result.reason,503);
       // An absent read is an answer; any other non-present read is an outage whose bounded cause is not proof the Deliverable is gone.
@@ -2101,11 +2157,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
           }
         }
-        committedDeliverableDiagnostics.delete(jobId);
         return { status: 'prepared', delivery: { artifact: { kind: phase, cleartextPayload: report, anchoredValue: report, access: { model: 'public' } } } };
       },
       submitDelivery: async (input) => {
-        if (ownFinish.getStore()) return { status: 'indeterminate', reason: 'the seller\'s own finish submits no Deliverable' };
+        if (finishingEvidenceOnly()) return { status: 'indeterminate', reason: 'the seller\'s own finish submits no Deliverable' };
         // Past the permit nothing answers 'rejected': the SDK would keep it as a final outcome. An
         // indeterminate answer keeps the intent, and the next holder reconciles it from the retained candidate.
         if (!await validCurrentFulfilmentFence(input.fence, session.jobId)) return { status: 'indeterminate', reason: 'delivery effect fence is not current' };
@@ -2113,12 +2168,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             canonicalize(input.artifact.cleartextPayload) !== canonicalize(input.artifact.anchoredValue)) return { status: 'indeterminate', reason: 'delivery candidate differs from the exact report' };
         const report=structuredClone(input.artifact.anchoredValue);
         // Check now and through the capability's guarded submission right before signing. A throw keeps the SDK
-        // intent pending; authoritative unsigned absence permits one retry.
+        // intent pending for reconciliation with the retained write.
         heldFor(session.jobId)?.();
         if (session.deliveryWalletJournal !== deliverableJournal?.journalId) return { status: 'indeterminate', reason: 'wallet_journal_changed: this order\'s Deliverable is signed only through the wallet journal recorded for it; restore it to resolve' };
-        // Retain before submission: only authenticated readback or proven unsigned absence settles this intent.
+        // Retain before submission: reconcile this intent with the original journal.
+        // A candidate this run did not prepare was retained when the permit was consumed; it is bound as it is, without asking the producer.
+        const binding=preparedCanonical===null?nativeDeliveryBinding(session, report, input.fulfilmentId):deliveryBinding(input.fulfilmentId, report);
         session.deliverySentReport={settlementId:work.intake.settlementId,canonical:canonicalize(report)};
-        const binding=deliveryBinding(input.fulfilmentId);
         session.deliverySubmitted=[...new Set([...(session.deliverySubmitted??[]),input.fulfilmentId])];
         session.deliveryAdapter={fulfilmentId:input.fulfilmentId,artifactHash:input.artifactHash,deliveryBinding:binding,substrate:'source-native-delivery'};
         persist(session);
@@ -2134,7 +2190,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // Only the journal recorded for this order (runSdkDeliveryReady) signs it, and the journal refuses any other id too; the admission is the seller's own, of the call running now.
         try{answer=await submitNativeDemDelivery(nativeDelivery,{...input,report,receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding,writer:claim,
           ...(deliverableJournal?{expectedJournalId:session.deliveryWalletJournal,paymentCreateAdmission:readPaymentCreateAdmission()?.mode}:{})},authorize);}
-        finally{release?.();}
+        catch (error) {
+          // A pending commitment blocks the source lane before the Deliverable has an intent.
+          if (error?.code !== 'indeterminate' || typeof error.pendingCommitment !== 'string' || !/^[0-9a-f]{64}$/.test(error.pendingCommitment)) throw error;
+          return { status: 'indeterminate', reason: `${WALLET_NUMBER_HELD}: pending commitment ${error.pendingCommitment}` };
+        } finally { release?.(); }
         if(answer.status==='rejected')return {status:'indeterminate',reason:`native delivery refused: ${String(answer.reason ?? 'no reason').slice(0,160)}`};
         if(answer.status!=='accepted')return answer;
         session.deliveryAdapter={fulfilmentId:input.fulfilmentId,artifactHash:input.artifactHash,deliveryBinding:binding,reconciliationId:answer.reconciliationId,substrate:'source-native-delivery'};
@@ -2145,18 +2205,18 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // the runner goes on to its submission, whose fenced reconciliation (reconcileDeliverySubmission) alone sends it.
         if(unusedResumeFor(PAYMENT_PATHS)&&await withheldKind(session.jobId,'Deliverable'))return{status:'absent',reason:'the withheld Deliverable CREATE was never transmitted'};
         const report=currentReport();
-        const binding=deliveryBinding(input.fulfilmentId);
+        const binding=deliveryBinding(input.fulfilmentId, report);
         let answer;
         try{answer=await reconcileNativeDemDelivery(nativeDelivery,{...input,jobId:session.jobId,logicalAddress:deliverableAddress(session.jobId),report,
           receiptContentHash:sha256Hex(canonicalize(report)),deliveryBinding:binding});}
         catch(error){if(!isDeliverableMiss(error))throw error;answer={status:'absent',reason:String(error?.message??error).slice(0,180)};}
         // A submitted CREATE is not on the chain: the wallet journal sends the kept bytes again,
         // and only its `unsigned` leaves the absence to the SDK (which then submits, through the same journal).
-        if(answer.status==='absent'&&deliverableJournal){
+        if(answer.status==='absent'&&deliverableJournal&&!ownFinish.getStore()?.replacing){
           const asked=await resumeDeliverableJournal(session,work,input.fulfilmentId);
           if(asked.status!=='unsigned')return{status:'pending',reason:asked.reason};
           // The journal proved why nothing it signed can still land (superseded
-          // under the nonce rule): keep that cause in the held outcome, while
+          // on the chain's proof): keep that cause in the held outcome, while
           // the absence itself is unchanged and authorizes nothing by itself.
           if(asked.reason)answer={...answer,reason:asked.reason};
         }
@@ -2172,14 +2232,16 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (logicalAddress !== deliverableAddress(session.jobId) || jobId !== session.jobId || phaseIndex !== protocolSupport(listing).phases.delivery || phase !== 'deliver-storage-program') {
           return { status: 'rejected', reason: 'delivery read scope differs' };
         }
-        const record = await readDelivery(logicalAddress,session.deliveryAdapter?.fulfilmentId);
+        const fulfilmentId = session.deliveryAdapter?.fulfilmentId;
+        if (!fulfilmentId) return { status: 'indeterminate', reason: 'canonical delivery is absent' };
+        const report = currentReport();
+        const record = await readDelivery(logicalAddress, fulfilmentId, report);
         if (!record) return { status: 'indeterminate', reason: 'canonical delivery is absent' };
         if (record.status === 'indeterminate') return { status: 'indeterminate', reason: `canonical delivery readback is unavailable: ${record.reason}` };
-        if (!reportMatches(record.artifact, session, work.intake.settlementId)) return { status: 'rejected', reason: 'canonical delivery bytes differ' };
+        if (canonicalize(record.artifact) !== canonicalize(report)) return { status: 'rejected', reason: 'canonical delivery bytes differ' };
         // The read is authenticated whole: its signed projection must prove the receipt it arrived with, not only the bytes.
-        const report = currentReport();
         const verdict = await verifyNativeDemDeliveryReceipt(nativeDelivery, { jobId: session.jobId, logicalAddress, report, receipt: record.receipt,
-          receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId),
+          receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(session.deliveryAdapter?.fulfilmentId, report),
           ...(record.signedProjection ? { signedProjection: record.signedProjection } : {}) });
         if (verdict !== 'valid') return { status: 'indeterminate', reason: `native delivery receipt is ${receiptVerdictText(verdict)} against the bytes read back` };
         return { status: 'verified', value: { artifact: { kind: phase, cleartextPayload: structuredClone(record.artifact), anchoredValue: structuredClone(record.artifact), access: { model: 'public' } }, anchorReceipt: structuredClone(record.receipt) } };
@@ -2189,7 +2251,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         const fulfilmentId=session.deliveryAdapter?.fulfilmentId;
         if(!fulfilmentId)return{disposition:'indeterminate',reason:'native delivery fulfilment binding is unavailable'};
         const report=currentReport();
-        const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId)});
+        const verdict=await verifyNativeDemDeliveryReceipt(nativeDelivery,{jobId:session.jobId,logicalAddress:ref.anchor.locator,report,receipt,receiptContentHash:ref.contentHash,deliveryBinding:deliveryBinding(fulfilmentId, report)});
         // Any other verdict can also mean a block that is not readable yet, which says nothing about the delivery.
         return verdict==='valid'?{disposition:'valid'}:{disposition:'indeterminate',reason:`native delivery receipt is ${receiptVerdictText(verdict)} at its last check`};
       },
@@ -2206,7 +2268,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       },
       evidenceSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => signDeliveryEvidence(session, bytes) },
       auditSourceCommitmentSigner: { algorithm: 'ed25519', signer: claim, sign: (bytes) => {
-        if (ownFinish.getStore()) throw ownFinishRefused('the delivery was never prepared');
+        if (finishingEvidenceOnly()) throw ownFinishRefused('the delivery was never prepared');
         return sign(bytes, { jobId: session.jobId, resumesAfterStop: true });
       } },
       verifyEvidenceSignature: verifySellerComponent,
@@ -2225,28 +2287,27 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       reconcilePayloadAttestation: async () => ({ status: 'absent', reason: 'storage-program delivery has no payload attestation' }),
       reconcileDeliverySubmission: async (input) => {
         if (!await validCurrentFulfilmentFence(input.fence, session.jobId)) return { status: 'indeterminate', reason: 'delivery reconciliation fence is not current' };
-        // The runner submits again only on an absence that is authoritative: this seller never asked the
-        // capability for this fulfilment, or the reader proved nothing was signed. A name index miss or an
-        // unavailable read is no proof (CORE §5.1): a CREATE that landed would be made twice.
+        // The runner waits for proof that no earlier submission of this fulfilment can land.
         if (!(session.deliverySubmitted ?? []).includes(input.fulfilmentId)) return { status: 'absent', reason: 'this seller never submitted the Deliverable for this fulfilment' };
         const resumeRefused = await resumeWithheldDeliverable(input.fulfilmentId, input.fence);
         if (resumeRefused) return resumeRefused;
         const report = currentReport();
         let read;
-        try { read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: input.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(input.fulfilmentId) }, deliverableResendFor(session.jobId)); }
+        try { read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: input.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: deliveryBinding(input.fulfilmentId, report) }, deliverableResendFor(session.jobId)); }
         catch (error) {
           if (!isDeliverableMiss(error)) return { status: 'indeterminate', reason: `native delivery readback is unavailable: ${String(error?.code ?? 'unknown').slice(0, 64)}: ${String(error?.message ?? error).slice(0, 180)}` };
           read = { status: 'absent' };
         }
+        if (!ownFinish.getStore() && canContinueCreate(read)) read = await resumeWithheldDeliverable(input.fulfilmentId, input.fence, read);
         if (mayPublishAgain(read)) return { status: 'absent', reason: read.reason || 'the reader proved nothing signed for the Deliverable can still land' };
         if (read?.status === 'absent' && deliverableJournal) {
           const asked = await resumeDeliverableJournal(session, work, input.fulfilmentId);
           return asked.status === 'unsigned' ? { status: 'absent', reason: asked.reason || 'the wallet journal keeps no signed Deliverable CREATE that can still land' } : { status: 'indeterminate', reason: asked.reason, ...(asked.sendUnresolved ? { sendUnresolved: true } : {}) };
         }
         if (read?.status !== 'present') return { status: 'indeterminate', reason: `a submitted Deliverable CREATE did not read back: ${read?.reason ?? read?.status ?? 'missing'}` };
-        if (!reportMatches(read.artifact, session, work.intake.settlementId)) return { status: 'indeterminate', reason: 'canonical delivery bytes differ' };
+        if (canonicalize(read.artifact) !== canonicalize(report)) return { status: 'indeterminate', reason: 'canonical delivery bytes differ' };
         // Older intents may lack the adapter checkpoint. Restore it from the authenticated read before the runner resolves delivery in this call.
-        session.deliveryAdapter = { fulfilmentId: input.fulfilmentId, deliveryBinding: deliveryBinding(input.fulfilmentId), reconciliationId: read.receipt.transactionRef.value, substrate: 'source-native-delivery-recovered-readonly' };
+        session.deliveryAdapter = { fulfilmentId: input.fulfilmentId, deliveryBinding: deliveryBinding(input.fulfilmentId, report), reconciliationId: read.receipt.transactionRef.value, substrate: 'source-native-delivery-recovered-readonly' };
         persist(session);
         return { status: 'accepted', reconciliationId: read.receipt.transactionRef.value };
       },
@@ -2318,6 +2379,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const authenticatedReceipt = work.nativeReceipt ? structuredClone(work.nativeReceipt) : structuredClone(authenticated.receipt);
     const authenticatedProjection = retainedProjection ? structuredClone(retainedProjection) : structuredClone(authenticated.signedProjection);
     work.nativeReceipt ??= structuredClone(authenticatedReceipt);
+    delete work.anchorError;
+    delete work.anchorRetryError;
     work.publicSignedProjectionJson ??= JSON.stringify(authenticatedProjection);
     delete work.publicSignedProjection;
     session.stage = session.deliveryReady ? session.stage : 'native-payment-evidenced';
@@ -2361,7 +2424,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const read = await nativeEvidence.readEvidence({ agreement: session.agreement, writer: claim, txHash: hash,
       blockNumber: intake.settlementIdentity.blockNumber, committedAt: session.commitment.committedAt, retainedReceipt:work.nativeReceipt,
       ...(projection ? { signedProjection: projection } : {}) });
-    if (read.disposition !== 'present') return read;
+    if (read.disposition !== 'present') {
+      if (projection && isEvidenceMissing(read) && ownFinish.getStore()) {
+        return held('the wallet journal keeps signed payment evidence');
+      }
+      return read;
+    }
     if (contentHash(read.artifact) !== intake.evidenceHash || canonicalize(read.artifact) !== canonicalize(work.evidence)) return held('seller_native_evidence_artifact_readback_mismatch', 'rejected');
     if (work.nativeReceipt && !sameNativeDeliveryReceipt(work.nativeReceipt, read.receipt)) return held('seller_native_evidence_receipt_readback_mismatch', 'rejected');
     if (work.publicSignedProjection && !sameNativeEvidenceProjection(work.publicSignedProjection,read.signedProjection)) return held('seller_native_evidence_projection_readback_mismatch', 'rejected');
@@ -2370,14 +2438,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return { ...read, retainedProjection };
   }
 
-  // Whether a Deliverable submission that ended ambiguous only waits: its ask ended unanswered, or an open sign line holds the wallet's
-  // number, and the reader proves that nothing was signed. That is progress: the claim answers `held` and the next claim asks again.
+  // An unanswered ask or an earlier write holding the wallet number can wait for the next claim
+  // only when the reader proves that this Deliverable was never signed.
   async function deliverableAskUnanswered(session, work, { fulfilmentId, reasons }) {
-    if (![OPERATOR_CLOSING, 'sign-authorization-open'].some((waiting) => reasons?.[0]?.startsWith(`${waiting}:`))) return false;
+    if (![OPERATOR_CLOSING, 'sign-authorization-open', WALLET_NUMBER_HELD].some((waiting) => reasons?.[0]?.startsWith(`${waiting}:`))) return false;
     const report = deliveryReport(session, work.intake.settlementId);
     try {
       return isProvenUnsignedAbsence(await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
-        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, work, fulfilmentId) }, PASSIVE_RETAINED_READ));
+        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: nativeDeliveryBinding(session, report, fulfilmentId) }, PASSIVE_RETAINED_READ));
     } catch { return false; }
   }
 
@@ -2406,32 +2474,38 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return nativeEvidenceResponse(work, { status: 'held', reason: delivery.reason });
     }
     const result = delivery.ready.result, deliveredHash = sha256Hex(canonicalize(result.artifact.anchoredValue));
+    const retainedSignature = ownFinish.getStore()?.retainedSignature;
+    if (retainedSignature && retainedSignature !== result.evidence.signature.value) throw ownFinishRefused('the delivery evidence differs from the completed signature');
     session.deliveryReady = { fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress, contentHash: deliveredHash,
       anchorReceipt: structuredClone(result.anchorReceipt), evidenceHash: result.evidenceHash, evidence: structuredClone(result.evidence), paymentPermitId: work.intake.permitId,
       finalisation: structuredClone(delivery.ready.finalisation), auditSource: structuredClone(delivery.auditSource),
-      ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, work, result.fulfilmentId), substrate: 'source-native-one-node-delivery' } : { substrate: 'loopback-sr2-fixture' }) };
+      ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId), substrate: 'source-native-one-node-delivery' } : { substrate: 'loopback-sr2-fixture' }) };
     session.stage = 'delivery-ready';
     persist(session);
-    return finishDeliveryEvidence(session, work, { status: 'delivery-ready', fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress,
+    return finishDeliveryEvidence(session, work, result.artifact.anchoredValue, { status: 'delivery-ready', fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress,
       contentHash: deliveredHash, anchorReceipt: result.anchorReceipt, evidenceHash: result.evidenceHash,
-      ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, work, result.fulfilmentId) } : {}),
+      ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId) } : {}),
       substrate: nativeDelivery ? nativeDeliverySubstrate : 'mixed-test-native-payment-plus-loopback-sr2-delivery', evidencePublication: 'deferred-to-explicit-sdk-finaliser' });
   }
 
   // Reads the persisted native Deliverable again and checks it against the retained delivery-ready result. `resend` is the read's options
-  // (`PASSIVE_RETAINED_READ` for a read that never sends again). Resolves with `{ ready, binding, reread, problem }`; `problem` is null when it authenticates.
+  // (`PASSIVE_RETAINED_READ` for a read that never sends again). Resolves with `{ ready, report, binding, reread, problem }`; `problem` is null when it authenticates.
   async function checkPersistedNativeDelivery(session, work, resend) {
     const ready = session.deliveryReady, report = deliveryReport(session, work.intake.settlementId);
-    const binding = nativeDeliveryBinding(session, work, ready.fulfilmentId);
+    const binding = nativeDeliveryBinding(session, report, ready.fulfilmentId);
+    if (!session.deliverySentReport && binding.payloadHash !== ready.contentHash) {
+      if (deliverableProducer) tellOpenReportProblem(session.jobId, 'report-invalid', Buffer.byteLength(canonicalize(report)));
+      return { problem: 'the service report differs from the retained delivery hash' };
+    }
     const reread = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: ready.logicalAddress, report, receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: binding }, resend);
     const valid = reread.status === 'present' && reread.artifact && canonicalize(reread.artifact) === canonicalize(report) && ready.paymentPermitId === work.intake.permitId && ready.contentHash === sha256Hex(canonicalize(report)) &&
       canonicalize(ready.deliveryBinding) === canonicalize(binding) && sameNativeDeliveryReceipt(reread.receipt, ready.anchorReceipt) &&
       await verifyNativeDemDeliveryReceipt(nativeDelivery, {jobId:session.jobId,logicalAddress:ready.logicalAddress,report,receipt:reread.receipt,receiptContentHash:ready.contentHash,deliveryBinding:binding,signedProjection:reread.signedProjection}) === 'valid';
-    return { ready, binding, reread, problem: valid ? null : reread.reason ?? 'persisted SDK delivery-ready result did not authenticate on fresh native read' };
+    return { ready, report, binding, reread, problem: valid ? null : reread.reason ?? 'persisted SDK delivery-ready result did not authenticate on fresh native read' };
   }
 
   async function readPersistedNativeDelivery(session, work, paymentRead) {
-    const { ready, binding, reread, problem } = await checkPersistedNativeDelivery(session, work);
+    const { ready, report, binding, reread, problem } = await checkPersistedNativeDelivery(session, work);
     if (problem) return nativeEvidenceResponse(work, { status: 'held', reason: problem });
     // A delivery-ready session retained before this seller kept its own copy
     // (below) has only the evidence hash. The exact signed evidence is still in
@@ -2442,7 +2516,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const recovered = await recoverRetainedDeliveryEvidence(session, work, paymentRead);
       if (recovered.reason) return nativeEvidenceResponse(work, { status: 'held', reason: recovered.reason });
     }
-    return finishDeliveryEvidence(session, work, { status: 'delivery-ready', fulfilmentId: ready.fulfilmentId, logicalAddress: ready.logicalAddress,
+    return finishDeliveryEvidence(session, work, report, { status: 'delivery-ready', fulfilmentId: ready.fulfilmentId, logicalAddress: ready.logicalAddress,
       contentHash: ready.contentHash, anchorReceipt: reread.receipt, evidenceHash: ready.evidenceHash, deliveryBinding: binding,
       substrate: nativeDeliverySubstrate, evidencePublication: 'deferred-to-explicit-sdk-finaliser' });
   }
@@ -2461,67 +2535,146 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
   }
 
-  // What the seller's own finish needs proven, read only: the payment evidence and exactly this order's Deliverable are on chain, and the
-  // delivery evidence is either on chain too, or this seller's records show that none was ever signed, approved or sent. Resolves
-  // `{ problem }`, or `{ first }`, true when the evidence was never signed. A record that is missing, from before it was kept, or that
-  // cannot be read proves nothing.
-  async function readOpenDelivery(session, work) {
+  // What the seller's own finish needs proven before reservation and again under the claim. A signed
+  // payment checkpoint records an unanswered approval. A missing projection alone proves nothing.
+  // The anchor's journal proof includes the approval ledger and wallet lane when it has them.
+  // Never substitute a plain miss, or a weaker read when the journal cannot give its proof.
+  async function unsignedCreate(logicalAddress, artifactKind) {
+    const query = { logicalAddress, artifactKind };
+    return isProvenUnsignedAbsence(await (nativeArtifactAnchor.unsignedProof
+      ? nativeArtifactAnchor.unsignedProof(query)
+      : readRetainedBounded(nativeArtifactAnchor, { ...query, fresh: true, proofOfNoIntent: true }, PASSIVE_RETAINED_READ)));
+  }
+  async function openProblem(jobId, afterSession) {
+    const session = sessionView(durable?.loadSession(jobId)), work = session?.nativeEvidenceWork;
+    if (!work) return 'no payment work is retained';
+    return (await deliverySweep.run(session, jobSlotReleased, () => readOpenDelivery(session, work, afterSession))).problem ?? null;
+  }
+  async function readOpenDelivery(session, work, afterSession = false) {
     if (!nativeDelivery || !deliveryContext || !deliveryEvidenceEnabled) return { problem: 'this seller finishes no delivery evidence' };
     const { jobId } = session, address = deliveryEvidenceAddress(jobId);
     const paid = await readNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
-    if (paid.disposition !== 'present') return { problem: 'the payment evidence is not read back' };
-    if (session.deliveryReady) {
-      const { problem } = await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ);
+    const unstarted = session.deliveryReady === undefined && session.deliveryAdapter === undefined &&
+      session.deliverySubmitted === undefined && session.deliverySentReport === undefined && session.deliveryJournalUnsigned === undefined;
+    const retry = async (proof, query) => {
+      const recorded = session.deliveryWalletJournal;
+      const sameJournal = deliverableJournal
+        ? (unstarted && recorded === undefined) || recorded === deliverableJournal.journalId
+        : recorded === undefined && hasDevnetPurchasedReportReader(nativeDelivery);
+      if (!sameJournal) return { problem: 'wallet_journal_changed: restore the recorded Deliverable journal' };
+      const logicalAddress = deliverableAddress(jobId);
+      const replacing = Boolean(deliverableJournal && proof);
+      if (deliverableJournal && (!unstarted || paid.disposition !== 'present')) {
+        const signed = await deliverableJournal.readSignedProjection({ logicalAddress });
+        if (replacing && deliverySweep.proven(proof, logicalAddress, query.receiptContentHash, signed, query.deliveryBinding)) {
+          preparedDelivery.pin(jobId, signed.hash);
+        } else if (replacing || signed !== null) return { problem: 'the Deliverable journal needs proof for its signed CREATE' };
+      }
+      if (unstarted) {
+        if ((nativeArtifactAnchor.unsignedProof || paid.disposition !== 'present') && !await unsignedCreate(logicalAddress, 'Deliverable')) {
+          return { problem: 'the Deliverable CREATE may have been signed before' };
+        }
+        const unsigned = await readUnsignedStep({ paid, session, work, walletJournal, deliverableJournal, deliverableAddress: logicalAddress,
+          readUnasked: () => readRetainedBounded(nativeArtifactAnchor, { logicalAddress, artifactKind: 'Deliverable', proofOfNoIntent: true, fresh: true }, PASSIVE_RETAINED_READ) });
+        if (unsigned.problem) return unsigned;
+        const permit = await rawReceiptStore.inspectPermit(work.intake.permitId);
+        const consumedHere = permit.status === 'already-consumed' && paid.disposition === 'present' &&
+          permit.claim?.jobId === jobId && permit.claim.settlementId === work.intake.settlementId;
+        if (permit.status !== 'available' && !consumedHere) return { problem: 'the delivery permit is not available' };
+        if (paid.disposition === 'present' &&
+            !await verifyDeliverableBeforeSigning({ jobId, agreement: session.agreement, committed: true, settlementId: work.intake.settlementId })) {
+          return { problem: 'the report is not ready for delivery' };
+        }
+      }
+      if (work.deliveryEvidenceRecord !== 1 || session.deliveryReady || session.deliveryEvidenceSigning || session.deliveryEvidenceWork ||
+          (deliveryEvidenceEnabled && !await unsignedCreate(address, 'SettlementEvidence'))) {
+        return { problem: 'the delivery evidence may have been signed before' };
+      }
+      return { payment: true, first: true, replacing, needsEvidence: paid.disposition !== 'present' };
+    };
+    if (paid.disposition !== 'present') {
+      // Every attempt is saved before approval. Only the original journal can rule out a kept CREATE.
+      if (work.evidenceSigning !== undefined) return { problem: 'the wallet was asked to sign the payment evidence' };
+      const problem = paymentEvidenceProblem(work.anchorError);
       if (problem) return { problem };
+      if (!afterSession && ['operator_closing', 'approval_ask_expired'].includes(work.anchorError?.code)) {
+        return { problem: 'the buyer can still request payment approval' };
+      }
+      if (isEvidenceMissing(paid) && !work.nativeReceipt && !work.publicSignedProjection && !work.publicSignedProjectionJson &&
+          unstarted && !session.deliveryHold &&
+          work.journalVersion === 1 && walletJournal && work.walletJournal === walletJournal.journalId &&
+          work.anchorOutcome === 'not-sent' && !work.anchorAnswer && Number.isSafeInteger(work.anchorAttempts) &&
+          work.anchorAttempts >= 0) return retry();
+      return { problem: 'the payment evidence is not read back' };
+    }
+    // A verified payment can precede both the saved receipt and the first delivery attempt.
+    if (unstarted) return retry();
+    if (session.deliveryReady) {
+      const { problem, reread } = await checkPersistedNativeDelivery(session, work, PASSIVE_RETAINED_READ);
+      if (problem) return { problem: reread ? 'the retained Deliverable did not authenticate on readback' : problem };
     } else {
       const fulfilmentId = session.deliveryAdapter?.fulfilmentId;
       if (!fulfilmentId || canonicalize(session.deliverySubmitted ?? null) !== canonicalize([fulfilmentId])) return { problem: 'no single submitted Deliverable is retained' };
       const report = deliveryReport(session, work.intake.settlementId), receiptContentHash = sha256Hex(canonicalize(report));
-      const query = { jobId, logicalAddress: deliverableAddress(jobId), report, receiptContentHash, deliveryBinding: nativeDeliveryBinding(session, work, fulfilmentId) };
-      const read = await readNativeDemDelivery(nativeDelivery, query, PASSIVE_RETAINED_READ);
+      const query = { jobId, logicalAddress: deliverableAddress(jobId), report, receiptContentHash, deliveryBinding: nativeDeliveryBinding(session, report, fulfilmentId) };
+      const { read, open } = await preparedDelivery.inspect(deliverableJournal, session, query, afterSession, {
+        readDelivery: () => readNativeDemDelivery(nativeDelivery, query, PASSIVE_RETAINED_READ), isMiss: isDeliverableMiss,
+        released: jobSlotReleased, evidenceReady: () => !deliveryEvidenceEnabled || unsignedCreate(address, 'SettlementEvidence'),
+      });
+      if (open) return open;
+      if (session.deliverySentReport?.settlementId === work.intake.settlementId &&
+          canonicalize(session.deliveryAdapter.deliveryBinding) === canonicalize(query.deliveryBinding)) {
+        if (deliverySweep.proven(read, query.logicalAddress, receiptContentHash)) return retry(read, query);
+        if (isProvenUnsignedAbsence(read) && await unsignedCreate(query.logicalAddress, 'Deliverable')) return retry();
+      }
       if (read?.status !== 'present' || canonicalize(read.artifact) !== canonicalize(report) ||
           await verifyNativeDemDeliveryReceipt(nativeDelivery, { ...query, receipt: read.receipt, signedProjection: read.signedProjection }) !== 'valid') return { problem: 'the Deliverable is not read back' };
     }
-    const kept = session.deliveryEvidenceWork;
-    const read = await readRetainedBounded(nativeArtifactAnchor, { logicalAddress: address, artifactKind: 'SettlementEvidence', proofOfNoIntent: true }, PASSIVE_RETAINED_READ);
-    if (kept) return read?.status === 'present' ? { first: false } : { problem: 'the delivery evidence that was sent is not read back' };
-    if (work.deliveryEvidenceRecord !== 1 || session.deliveryReady || session.deliveryEvidenceSigning || !isProvenUnsignedAbsence(read)) return { problem: 'the delivery evidence may have been signed before' };
-    return { first: true };
+    if (!deliveryEvidenceEnabled && (!deliverableJournal || session.deliveryWalletJournal !== deliverableJournal.journalId ||
+        session.deliveryEvidenceWork)) return { problem: 'this seller finishes no delivery evidence' };
+    if (session.deliveryEvidenceWork) {
+      const read = await readRetainedBounded(nativeArtifactAnchor, { logicalAddress: address, artifactKind: 'SettlementEvidence', proofOfNoIntent: true }, PASSIVE_RETAINED_READ);
+      if (read?.status === 'present') return { first: false };
+      if (await unsignedDeliveryEvidence(session, work, address, read, unsignedCreate)) return { first: true };
+      return { problem: 'the delivery evidence that was sent is not read back' };
+    }
+    const ready = session.deliveryReady, signing = session.deliveryEvidenceSigning;
+    const retainedSignature = !ready && signing ? deliverySignature(signing) : null;
+    const retained = ready ? ready.evidence && contentHash(ready.evidence) === ready.evidenceHash : !signing || retainedSignature;
+    if (work.deliveryEvidenceRecord !== 1 || !retained || (deliveryEvidenceEnabled && !await unsignedCreate(address, 'SettlementEvidence'))) return { problem: 'the delivery evidence may have been signed before' };
+    return { first: true, retainedSignature };
   }
 
-  // Finishes a payment this seller accepted, with nobody asking: it never pays, delivers or sends anything again. Runs under the job lock
-  // and the attempt's claim, whose check is asked again before each signature and send.
-  async function finishOpenDelivery(request) {
-    const { jobId } = request;
+  // The job lock and payment claim are checked again before each signature and send.
+  async function finishOpenDelivery({ jobId }) {
     await commit({ jobId }, { readbackOnly: true, checkReport: false });
-    const session = sessions.get(jobId), work = session.nativeEvidenceWork;
-    await assertPaymentStillVerifies(session, work);
-    const open = await readOpenDelivery(session, work);
+    const session = sessions.get(jobId);
+    await assertPaymentStillVerifies(session, session.nativeEvidenceWork);
+    return deliverySweep.run(session, jobSlotReleased, () => finishPaidDelivery(session, session.nativeEvidenceWork));
+  }
+  async function finishPaidDelivery(session, work) {
+    const { jobId } = session, { txHash, payerPayingKey } = work;
+    const open = await readOpenDelivery(session, work, true);
     if (open.problem) return nativeEvidenceResponse(work, { status: 'held', reason: open.problem });
-    const read = await reduceNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
+    if (open.needsEvidence) return ownFinish.run(open, () => submitNativePaymentEvidence({
+      session, jobId, txHash, payerPayingKey, requestedEvidence: NATIVE_PAYMENT_EVIDENCE,
+    }));
+    const read = await reduceNativeEvidenceWork(session, work, { jobId, txHash, payerPayingKey });
     if (read.disposition !== 'present') return heldNativeEvidence(work, read);
-    return ownFinish.run({ first: open.first }, () => advanceAuthenticatedNativeDelivery(session, work, read));
+    return ownFinish.run(open, () => advanceAuthenticatedNativeDelivery(session, work, read));
   }
 
   // The option only gates new publication; retained work is always read back.
   const drivesDeliveryEvidence=(session)=>deliveryEvidenceEnabled||Boolean(session.deliveryEvidenceWork);
 
-  async function finishDeliveryEvidence(session, work, pointer) {
+  async function finishDeliveryEvidence(session, work, report, pointer) {
     if(!drivesDeliveryEvidence(session))return nativeEvidenceResponse(work,pointer);
-    const ready=session.deliveryReady,report=deliveryReport(session,work.intake.settlementId),address=deliveryEvidenceAddress(session.jobId),evidence=ready.evidence;
+    const ready=session.deliveryReady,address=deliveryEvidenceAddress(session.jobId),evidence=ready.evidence;
     const held=(reason)=>nativeEvidenceResponse(work,{...pointer,evidencePublication:'held-readback-only',reason});
     if(!isNativeDeliveryEvidence(evidence,claim,address)||contentHash(evidence)!==ready.evidenceHash||evidence.deliverableContentHash!==sha256Hex(canonicalize(report)))return held('retained delivery evidence differs from the verified Deliverable');
     const check=await verifySettlementEvidence(evidence,{orchestrator:claim,agreement:{amount:agreementTerms(session.agreement).price.amount,currency:'DEM'},attestationRef:signedFixtureRef(address,ready.evidenceHash),result:{ok:true},expectedAnchorLocator:deliverableAddress(session.jobId)},ed25519Deps);
     if(check.decision!=='pass')return held('delivery evidence verifier refused the retained evidence');
-    // No-resend: the artifact anchor journals its CREATE intent before it asks
-    // the wallet. A retained intent (sent, lost, denied or unknown) is only
-    // ever read back. Only an absence the capability itself proves unsigned (a
-    // branded no-intent verdict, as the shipped artifact anchor returns for
-    // proofOfNoIntent), or a refused CREATE it marks dead (its nonce passed and
-    // it can no longer be included), permits the write again; a plain absent (a lagging name
-    // index, or a verdict that lost its proof) does not establish that nothing
-    // was signed, so it holds instead of asking a non-idempotent capability for
-    // a second CREATE at the same address.
+    // The sweep checks the saved evidence and the anchor's proof again under the payment claim.
     let read;
     const evidencePass=jobCreatePass(session.jobId,ready.evidenceHash,(current)=>current.deliveryEvidenceWork?.evidenceHash);
     // An explicit resume sends the withheld evidence CREATE of exactly this verified Deliverable, under the job's Agreement, once; the
@@ -2532,17 +2685,18 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         expectedAgreementHash:session.agreementHash===contentHash(session.agreement)?session.agreementHash:null});
     }
     const own=ownFinish.getStore();
+    const publish=()=>nativeArtifactAnchor.publish({logicalAddress:address,artifact:evidence,artifactKind:'SettlementEvidence',...(own?{resend:false}:{}),authorize:heldFor(session.jobId),authorizeSigning:heldFor(session.jobId),...evidencePass});
     try{
       if(!session.deliveryEvidenceWork){
         if(own&&!own.first)return held('the delivery evidence may have been signed before');
         session.deliveryEvidenceWork={address,evidenceHash:ready.evidenceHash};persist(session);
-        read=await nativeArtifactAnchor.publish({logicalAddress:address,artifact:evidence,artifactKind:'SettlementEvidence',...(own?{resend:false}:{}),authorize:heldFor(session.jobId),authorizeSigning:heldFor(session.jobId),...evidencePass});
+        read=await publish();
       }else{
         if(session.deliveryEvidenceWork.address!==address||session.deliveryEvidenceWork.evidenceHash!==ready.evidenceHash)return held('retained delivery evidence work differs from the verified Deliverable');
         // Only a seller that publishes delivery evidence may send its retained CREATE again,
         // and only while the check that authorized signing it still holds.
         read=await readRetainedBounded(nativeArtifactAnchor,{logicalAddress:address,artifactKind:'SettlementEvidence',proofOfNoIntent:true},own?PASSIVE_RETAINED_READ:{resend:deliveryEvidenceEnabled,authorizeResend:heldFor(session.jobId)});
-        if(!own&&deliveryEvidenceEnabled&&mayPublishAgain(read))read=await nativeArtifactAnchor.publish({logicalAddress:address,artifact:evidence,artifactKind:'SettlementEvidence',authorize:heldFor(session.jobId),authorizeSigning:heldFor(session.jobId),...evidencePass});
+        if(deliveryEvidenceEnabled && (own ? own.first && await unsignedDeliveryEvidence(session, work, address, read, unsignedCreate) : mayPublishAgain(read) || canContinueCreate(read))) read=await publish();
       }
     }catch(error){return held(String(error?.message??error).slice(0,240));}
     if(read?.status!=='present')return held(read?.reason??'original delivery evidence CREATE requires authenticated readback; no resend');
@@ -2584,15 +2738,20 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const observation = await nativeEvidence.observeDemosTransfer(txHash);
     const review = late !== undefined && observation?.status === 'unavailable' && observation.code === 'hash-only-signature'
       ? { status: 'unavailable', code: 'hash-only-signature', payer: observation.payer, payee: observation.payee } : null;
-    if (late !== undefined) assertLateClaim(jobId, txHash, observation?.includedAt, late, review);
+    if (late !== undefined) {
+      const unreadable = observation?.status === 'unavailable' && observation.code === 'amount-unreadable';
+      assertLateClaim(jobId, txHash, observation?.includedAt, late, review, unreadable);
+      if (unreadable) return observation;
+    }
     await afterPaymentObservation?.({ jobId, txHash, observation });
     if (review) assertLateClaim(jobId, txHash, undefined, late, review);
     return review ?? observation;
   });
   // Review requires a live report and an uncontested order. A claim also requires timely inclusion.
-  function assertLateClaim(jobId, txHash, includedAt, late, review) {
+  function assertLateClaim(jobId, txHash, includedAt, late, review, unreadable = false) {
     const id = canonicalSellerSettlementId({ kind: 'demos', txHash });
-    late.refused = !review && !Number.isSafeInteger(includedAt) ? 'late_payment_unproven' : !review && includedAt >= late.includedBefore ? 'late_payment_after_end'
+    const needsTime = !review && !(unreadable && includedAt === undefined);
+    late.refused = needsTime && !Number.isSafeInteger(includedAt) ? 'late_payment_unproven' : needsTime && includedAt >= late.includedBefore ? 'late_payment_after_end'
       : durable.keptSettlementClaim(id) !== null && !hasSettlementCredit(id, jobId) ? 'late_payment_other_order' : late.claimable(review) ? null : 'late_payment_read_timeout';
     if (late.refused !== null) throw new SellerAgentError(late.refused, 'the late payment report is not taken', 408);
   }
@@ -2603,14 +2762,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     try { await change(join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY)); }
     catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
   }
-  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late }) {
+  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, requestedEvidence, late }) {
     let step = 'commitment-readback';
     try {
       await commit({ jobId }, { readbackOnly: true, checkReport: false });
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId, late) });
-      if (intake.disposition === 'indeterminate' && (intake.reason === hashOnly || (intake.reason === AMOUNT_UNREADABLE && late === undefined))) {
+      if (intake.disposition === 'indeterminate' && (intake.reason === hashOnly || intake.reason === AMOUNT_UNREADABLE)) {
         await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now(), code: intake.reason }));
       }
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
@@ -2618,6 +2777,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       network.assertWrite();
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
+      // A refused report must leave the order unchanged. Keep the authenticated
+      // report and its signed end only for the verified claim, before signing.
+      if (late) {
+        const latePaymentReport = { jobId, txHash: hash, payerPayingKey, nativePaymentEvidence: requestedEvidence, includedBefore: late.includedBefore };
+        persist({ ...session, latePaymentReport });
+        session.latePaymentReport = latePaymentReport;
+      }
       step = 'evidence-signing';
       const evidence = await signEvidence(jobId, structuredClone(intake.evidenceInput));
       if (contentHash(evidence) !== intake.evidenceHash) throw new SellerAgentError('evidence_hash_mismatch', 'SDK signed evidence hash differs', 500);
@@ -2628,6 +2794,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const work = session.nativeEvidenceWork = { txHash: hash, payerPayingKey, agreementHash: contentHash(session.agreement), commitmentHash: contentHash(session.commitment.record),
         listingPin: pin, intake: JSON.parse(JSON.stringify(intake)), evidence, address: paymentEvidenceAddress(jobId, terms.rail, terms.paymentPhaseIndex),
         walletJournal:walletJournal.journalId,journalVersion:1, anchorAttempts:0, anchorOutcome:'not-sent',
+        evidenceSignRecord:1, // From here on `evidenceSigning` keeps that the wallet was asked to sign this evidence's CREATE.
         deliveryEvidenceRecord:1 }; // From here on the session keeps each delivery evidence signature (signDeliveryEvidence).
       session.stage = 'native-payment-evidence-held'; persist(session);
       return { work };
@@ -2647,24 +2814,35 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ||canonicalize(current.evidenceInput)!==canonicalize(work.intake.evidenceInput))throw new SellerAgentError('payment_readback_required',current.reason??'payment is not freshly authenticated',503);
   }
 
+  function recordAnchorError(work, error) {
+    const reason = saveAnchorError(work, error), jobId = work.evidence.jobId;
+    if (reason) tellOnce(jobId, reason, `seller-payment: ${jobId} ${reason}`);
+  }
   async function ensureNativePaymentEvidence(session,work) {
     durable.assertHeld(session.jobId);assertSettlementCredit(session.jobId);
     // Bind only an older checkpoint that demonstrably predates its first call.
-    if(!work.walletJournal&&work.anchorOutcome==='not-sent'&&!work.anchorAttempts&&!work.anchorAnswer){work.walletJournal=walletJournal.journalId;persist(session);}
+    if(!work.walletJournal&&work.evidenceSigning===undefined&&work.anchorOutcome==='not-sent'&&!work.anchorAttempts&&!work.anchorAnswer){work.walletJournal=walletJournal.journalId;persist(session);}
     if(work.walletJournal!==walletJournal.journalId)throw new SellerAgentError('wallet_journal_changed','restore the original evidence journal',503);
     await assertPaymentStillVerifies(session,work);
     durable.assertHeld(session.jobId);assertSettlementCredit(session.jobId);
-    work.anchorAttempts=(work.anchorAttempts??0)+1;persist(session);
+    work.anchorAttempts = (work.anchorAttempts ?? 0) + 1;
+    // A buyer retry keeps a refusal that needs review until the wallet answers successfully, and clears any stale retry error before persisting.
+    if (!paymentEvidenceProblem(work.anchorError)) delete work.anchorError;
+    delete work.anchorRetryError;
+    persist(session);
     try {
       // The transfer is read again after the wallet's own reads and signing, right before the evidence is sent.
       const answer=await walletJournal.ensureEvidence({expectedJournalId:work.walletJournal,recheck:()=>assertPaymentStillVerifies(session,work),
+        beforeSignature: () => {
+          if (work.evidenceSigning === undefined) { work.evidenceSigning = true; persist(session); }
+        },
         authorize:()=>{assertSettlementCredit(session.jobId);return heldFor(session.jobId)();},logicalAddress:work.address,artifact:structuredClone(work.evidence),writer:claim,artifactKind:'SettlementEvidence',jobId:session.jobId,
         receiptContentHash:work.intake.evidenceHash,...(work.journalVersion===1?{}:{attempt:{outcome:work.anchorOutcome,answer:structuredClone(work.anchorAnswer??null)}})});
-      work.journalVersion=1;work.anchorAnswer=walletAnswer(answer);work.anchorOutcome='sent';delete work.anchorError;
+      work.journalVersion=1;work.anchorAnswer=walletAnswer(answer);work.anchorOutcome='sent';delete work.anchorError;delete work.anchorRetryError;
     } catch(error) {
-      work.anchorError={code:String(error?.code??'unknown').slice(0,64),message:String(error?.message??error).slice(0,240)};
+      recordAnchorError(work, error);
       // The answer of a sent write can be lost. Only the wallet's journal can show that it keeps none; it takes no attempt from version 1 on.
-      if(work.journalVersion===1&&work.anchorOutcome==='not-sent'&&await mayBeSent(work))work.anchorOutcome='unknown';
+      if(work.journalVersion===1&&work.anchorOutcome==='not-sent'&&(error?.txHash || await mayBeSent(work)))work.anchorOutcome='unknown';
     }
     persist(session);
   }
@@ -2690,7 +2868,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // Continue on its checkpoint so later wallet answers are persisted.
       work = session.nativeEvidenceWork;
     } else {
-      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late });
+      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, requestedEvidence, late });
       if (!started.work) return started.answer;
       work = started.work;
     }
@@ -2700,25 +2878,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.
     let read = await reduceNativeEvidenceWork(session, work, { jobId, txHash: hash, payerPayingKey });
-    const missing=read.disposition==='absent'||read.disposition==='indeterminate'&&['name-index-miss','native-address-miss'].includes(read.nativeObservation);
-    if(missing&&!work.nativeReceipt) {
+    if (isEvidenceMissing(read) && !work.nativeReceipt) {
+      // Only a buyer command can ask the journal to send retained evidence again.
+      if (ownFinish.getStore() &&
+          (work.evidenceSignRecord !== 1 || work.evidenceSigning !== undefined || work.journalVersion !== 1 ||
+           work.anchorOutcome !== 'not-sent' || work.anchorAnswer || work.walletJournal !== walletJournal.journalId)) {
+        return heldNativeEvidence(work, read);
+      }
       try {await ensureNativePaymentEvidence(session,work);}
-      catch(error){work.anchorError={code:String(error?.code??'unknown').slice(0,64),message:String(error?.message??error).slice(0,240)};persist(session);}
+      catch(error){recordAnchorError(work, error);persist(session);}
       read=await reduceNativeEvidenceWork(session,work,{jobId,txHash:hash,payerPayingKey});
     }
     if(read.disposition==='absent')read={...read,disposition:'indeterminate',reason:'native-payment-evidence-not-read-back'};
     if (read.disposition === 'present') return advanceAuthenticatedNativeDelivery(session, work, read);
     return heldNativeEvidence(work, read);
   }
-  function heldNativeEvidence(work, read) {
-    return { status: read.disposition === 'rejected' ? 'rejected' : 'held', reason: read.reason ?? 'native-evidence-readback-incomplete',
-      ...(work.anchorError ? { anchorError: work.anchorError } : {}), ...(work.reconcileError ? { reconcileError: work.reconcileError } : {}),
-      evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, intake: 'pinned-SDK-verified-on-owned-fixture', readback: read.disposition,
-      ...(read.nativeReadStatus ? { nativeReadStatus:read.nativeReadStatus } : {}), ...(read.code ? { nativeReadCode:read.code } : {}), anchorAttempt: work.anchorAttempt, anchorAttempts: work.anchorAttempts,
-      anchorOutcome: work.anchorOutcome ?? 'unknown',
-      limits: 'fixture Listing admission/rail/commitment; SDK one-node included view, not independent finality; delivery/Vet/ST11/completion held' };
-  }
-
   // ---- DACS-5: completed two-sided bundle ----
   // DACS-5 §10.3.1 ST-11 and CORE §5.1 SR2-9: a completed bundle is signed
   // only after every required record (both Vet records, the commitment, the
@@ -2844,8 +3018,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (reconciliation.status === 'held') throw new SellerAgentError('seller_reconciliation_required', 'an anchor outcome remains unknown', 503);
     if (session.countersignatureWork && !session.sellerCopy) return countersign({ jobId, buyerSignature: session.countersignatureWork.buyerSignature });
     if (session.paymentWork && !session.payment) return submitPayment({ jobId, txHash: session.paymentWork.txHash, payerPayingKey: session.paymentWork.payerPayingKey });
-    if (session.nativeEvidenceWork && (!session.deliveryReady || drivesDeliveryEvidence(session))) return submitPayment({ jobId, txHash: session.nativeEvidenceWork.txHash,
-      payerPayingKey: session.nativeEvidenceWork.payerPayingKey, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+    if (session.nativeEvidenceWork && (!session.deliveryReady || drivesDeliveryEvidence(session))) return continuingPayment(jobId, () => submitPayment({ jobId, txHash: session.nativeEvidenceWork.txHash,
+      payerPayingKey: session.nativeEvidenceWork.payerPayingKey, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }));
     if (session.commitCreatedAt && !session.commitment) return commit({ jobId });
     return { status: 'retained', stage: session.stage };
   }
@@ -2879,32 +3053,41 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
   // the stored signed request of an earlier call, which the wire answers as a replay (peer_request_replayed, peer_expired) when that
   // call reached it: the comparison is then left to the journal, which makes it again before any send.
-  async function withPaymentResume({ jobId, scope, resent = false }, work) {
+  async function withPaymentResume({ jobId, scope, resent = false, recoverOnly = false }, work) {
     if (scope !== null && !resent) {
       const query = retainedCreateQuery(jobId);
       if (query === null) throw new SellerAgentError('session_scope_refused', 'the job keeps no Deliverable CREATE to resume', 403);
       await deliverableJournal.requireWithheldCreateScope({ ...query, scope });
     }
-    return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, work);
+    return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope, recoverOnly }, work);
   }
-  // A payment that the buyer reports after its approval ended (seller-delegated-command.mjs): the ordinary payment entry, once the chain shows
-  // the transfer in a block before `includedBefore`, the end the buyer's wallet signed, and `claimable()`, asked last, still answers true.
-  // A late report may send the kept bytes of a prepared CREATE after approval. It refuses a live marker of 'withheld'
-  // and only reads back finished work. A failed read can leave a prepared CREATE for another report.
-  async function latePayment({ includedBefore, claimable, ...payment }) {
+  // A late claim continues the job's own unsent CREATE only after the payment verifies before the signed end.
+  async function latePayment({ includedBefore, claimable, recoverOnly = false, ...payment }) {
     const { jobId } = payment, late = { includedBefore, claimable, refused: null };
     const refuseLate = (code) => { throw new SellerAgentError(code, 'the late payment report is not taken', 408); };
     if (!durable || !nativeProfile) refuseLate('late_payment_unproven');
     const scope = await retainedPaymentCreate(jobId);
-    if (scope !== null && deliverableJournal.withheldMarkerOf(retainedCreateQuery(jobId)) === 'withheld') refuseLate('late_payment_withheld');
     const session = sessionFor(jobId), work = session.nativeEvidenceWork;
+    if (recoverOnly) {
+      const includedAt = work?.intake?.settlementIdentity?.includedAt;
+      if (!session.latePaymentReport || canonicalize(session.latePaymentReport) !== canonicalize({ ...payment, includedBefore })
+        || work?.txHash !== payment.txHash || work?.payerPayingKey !== payment.payerPayingKey
+        || !Number.isSafeInteger(includedBefore) || !Number.isSafeInteger(includedAt) || includedAt < 0 || includedAt >= includedBefore
+        || !claimable()) refuseLate('late_payment_unproven');
+      // Recheck under the job lock in case an intervening buyer request was refused.
+      const problem = paymentEvidenceProblem(work.anchorError);
+      if (problem) return { status: 'held', reason: problem };
+      if (scope !== null && deliverableJournal.withheldMarkerOf(retainedCreateQuery(jobId)) !== 'prepared') {
+        return { status: 'held', reason: 'the withheld Deliverable needs a buyer request' };
+      }
+    }
     if (work && session.deliveryReady && (!drivesDeliveryEvidence(session) || session.deliveryEvidenceWork?.receipt)) {
       if (!claimable()) refuseLate('late_payment_read_timeout');
     } else if (work) {
       await assertPaymentStillVerifies(session, work);
       assertLateClaim(jobId, work.txHash, work.intake.settlementIdentity.includedAt, late);
     }
-    const answer = await withPaymentResume({ jobId, scope }, () => submitPayment(payment, { late }));
+    const answer = await withPaymentResume({ jobId, scope, recoverOnly }, () => continuingPayment(jobId, () => submitPayment(payment, { late })));
     if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
     if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
     return answer;
@@ -2973,6 +3156,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // A delegated session's payment command entry, inside the delegated admission its command made (withPaymentResume).
     submitDelegatedPayment: gated('submitDelegatedPayment', recoveryCall(delegatedPayment)),
     // A payment reported after its approval ended (latePayment), under the job's lock and the same admission checks as any payment.
+    // Candidates only. Recovery reloads the authenticated session under the same job lock as a buyer report.
+    latePaymentReports: () => [...sessions.values()].filter(session => session.latePaymentReport?.jobId === session.jobId
+      && session.nativeEvidenceWork && (!session.deliveryReady || (drivesDeliveryEvidence(session) && !session.deliveryEvidenceWork?.receipt)))
+      .map(session => structuredClone(session.latePaymentReport)),
     submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment)),
     withPaymentResume,
     retainedPaymentCreate,
@@ -3015,13 +3202,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const session = verifiedRetainedSession(jobId), work = session?.nativeEvidenceWork ?? session?.paymentWork;
       return Boolean(work) && work.txHash === paymentTxHash(txHash) && work.payerPayingKey === payerPayingKey;
     },
-    // Why the seller cannot finish the job's open delivery on its own now, or null when `reconcileTransport` with `ownRun: true` may
-    // try. It reads the retained session and the chain, takes no job lock and signs, sends and saves nothing.
-    openDeliveryProblem: async (jobId) => {
-      const session = sessionView(durable?.loadSession(jobId)), work = session?.nativeEvidenceWork;
-      if (!work) return 'no payment work is retained';
-      return (await readOpenDelivery(session, work)).problem ?? null;
-    },
+    firstDiagnostic,
+    // Both checks can record an operator notice. The second also considers unanswered approvals after the session.
+    openDeliveryProblem: (jobId) => openProblem(jobId, false),
+    openPaymentProblem: (jobId) => openProblem(jobId, true),
     // Whether this seller retains any payment work for the job (fixture or native work, or a completed payment), whatever claim asks:
     // the transport then never ends a payment attempt with no outcome. Synchronous and read only.
     // Throws seller_state_unverified (503) for a retained session it cannot verify.

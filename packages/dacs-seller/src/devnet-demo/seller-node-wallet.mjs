@@ -21,10 +21,12 @@ import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from 
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
 import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS, SELLER_POLICY_WINDOW_MS } from './operator-approval.mjs';
 import { runAheadApproval } from './create-operation.mjs';
+import { FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT } from '@kynesyslabs/dacs/substrate';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
 import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
+import { provenWithheldVet } from './withheld-vet.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
 // The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
@@ -157,9 +159,8 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
       try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
-      // Nothing of this process works on a transaction it gave to a node to confirm and did not send, or on a Vet write its key was
-      // asked for: its line is handed to the proof, which ends it only once the chain shows that nothing signed for it can run.
-      if ((attempt.left || vetKeyAsked(attempt, request)) && !attempt.sent) announceWalletAsk(request);
+      // Hand every transaction given to a node for confirmation to readback, along with unsent Vet writes that reached the key.
+      if (attempt.left || (vetKeyAsked(attempt, request) && !attempt.sent)) announceWalletAsk(request);
     }
   }
   // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
@@ -259,7 +260,10 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
       return attempt.capture ?? { answer };
     },
     // Releases what a request's earlier decision left held and unsent.
-    async releaseUnsent(request) { await approve.releaseUnsent?.(request); },
+    async releaseUnsent(request) {
+      if (provenWithheldVet(request)) await approve.releaseUnsent?.(request, 'never-executed');
+      else await approve.releaseUnsent?.(request);
+    },
     // Decides a request again after releasing what its earlier decision left held.
     async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
@@ -338,15 +342,14 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network)
     } });
     return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt, network), approveAhead: aheadApproval(wallet, approvalAttempt, stopped, network),
       // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact
-      // request, resolved as approveAhead resolves it. With { preReleased: true } the caller already released what the earlier
-      // decision left held (releaseRecordedUnsent), so the decision is asked with nothing released here.
+      // request, resolved as approveAhead resolves it. With preReleased the caller has checked unused lines under lock.
       approveRecorded: async (request, { preReleased = false } = {}) => {
         network.assertWrite();
         assertKitOperationAdmitted('approveRecorded');
         assertNotStoppedNow(stopped);
         return preReleased ? approvalAttempt.decide(request, JSON.stringify(request)) : approvalAttempt.redecide(request);
       },
-      // Releases the open, unsent sign lines a recorded request's earlier decision left, for a resume that proved it unsent.
+      // Releases unused lines, or an asked line during its proven Vet cleanup.
       releaseRecordedUnsent: async (request) => { network.assertWrite(); assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
   };
 }
@@ -360,12 +363,56 @@ const passWithRequestCheck = (effectPass, check, network) => options => {
 };
 
 // The client's payment-evidence adapter with the kit operation guard and network guard checked at each effect call; its two reads are passive.
-function kitGuardedAdapter(adapter, network) {
+function kitGuardedAdapter({ paymentEvidenceAdapter: adapter, internalCauseOf }, network) {
+  let reported, held;
+  // Only the proof's own build and transaction identify this hold. Keep node replies out of diagnostics.
+  function buildHold(error, hash) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return;
+    const proof = error?.cause?.cause;
+    if (proof?.code !== FATE_UNPROVEN || proof.cause?.message !== `the node build ${QUALIFIED_LEGACY_ROOM1_COMMIT} has no last block for a signed write, so ${hash} stays held there`) return;
+    const message = `Build e6af8f4 has no last block for a signed write. Keep the data directory. Check hash ${hash} until it runs or a qualified build proves its end.`;
+    if (reported !== hash) {
+      process.stderr.write(`Seller wallet held. ${message}\n`);
+      reported = hash;
+    }
+    if (proof.unsentHash !== hash && proof.closedHash !== hash) return new OperationError(FATE_UNPROVEN, message);
+    // A refusal of the retained bytes, never sent or closed after a send, still reports the build and the exact hash.
+    held = { hash, message, closed: proof.closedHash === hash };
+    return undefined;
+  }
+  // The caller keeps its code and the refusal as the cause; only the text names the build.
+  function withBuildReason(error, hash) {
+    const codes = ['confirm_rejected', 'outcome_unknown', ...(held?.closed ? ['retained_transaction_invalid'] : [])];
+    if (held === undefined || held.hash !== hash || !codes.includes(error.code)) return error;
+    return Object.defineProperty(new OperationError(error.code, held.message, error.details), 'cause', { value: error });
+  }
   return Object.freeze({ ...adapter,
-    approveAhead: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead'); return adapter.approveAhead(...args); },
+    async readTransactionState(...args) {
+      const answer = await adapter.readTransactionState(...args);
+      held = undefined;
+      const cause = answer.state === 'pending' && buildHold(internalCauseOf(answer), args[0]?.txHash);
+      if (held) Object.defineProperty(answer, 'confirmationWaitReason', { value: held.message });
+      return cause ? Object.defineProperty(answer, 'cause', { value: cause }) : answer;
+    },
+    async approveAhead(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead');
+      try { return await adapter.approveAhead(...args); } catch (error) {
+        if (error?.code === 'signer_lane_busy') buildHold(error.cause, error.details?.hash);
+        throw error;
+      }
+    },
     signCreate: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.signCreate'); return adapter.signCreate(...args); },
-    approveSendAhead: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead'); return adapter.approveSendAhead(...args); },
-    broadcast: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
+    async approveSendAhead(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead');
+      try { return await adapter.approveSendAhead(...args); } catch (error) { throw withBuildReason(error, args[0]?.txHash); }
+    },
+    async broadcast(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast');
+      try { return await adapter.broadcast(...args); } catch (error) { throw withBuildReason(error, args[0]?.txHash); }
+    } });
 }
 
 // The composition's withheld-broadcast reopen with the kit operation guard checked at `register`, `registerListingSignedHeld` and
@@ -430,7 +477,7 @@ async function composeWallet(options, opened) {
     runInEffectPass: (handle, work) => commitments.run(() => composition.runInEffectPass(handle, work)),
     artifactJournal,
     journalRoom: createWalletJournalRoom({ transportJournal: compositionJournal, artifactJournal, dataDirectory, artifactKinds: publications?.demoArtifactPublication?.artifactKinds ?? [] }),
-    paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter, network),
+    paymentEvidenceAdapter: kitGuardedAdapter(composition, network),
     withheldReopen: kitGuardedReopen(composition.withheldReopen, network),
     qualify,
     readBalance: () => readBalanceOf(composition.transport, address),

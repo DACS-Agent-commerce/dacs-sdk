@@ -55,6 +55,23 @@ const assertPending = async (w, answer, label) => {
   await w.verifyPeer(answer.text, answer.peerHeader);
 };
 
+test('the evidence broadcast waits for its own block while blocks are running', HELD, async (t) => {
+  let accepted;
+  const w = await pendingWorld(t, { nativeOptions: { onEvent(step, event) {
+    if (step === 'broadcastAccepted') accepted = event.txHash;
+  } } });
+  const { node } = w.native, { included } = node, reads = [];
+  t.mock.method(node, 'included', async (hash) => {
+    await included(hash);
+    reads.push([hash, node.transactionState(hash)]);
+  });
+  w.mining();
+  await assertReceipt(w, await w.pay('first'));
+  assert.ok(accepted);
+  assert.deepEqual(reads, [[accepted, 'applied']]);
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+});
+
 test('a payment still pending when its request runs out, and shown as executed to the read of the same call, is finished once', HELD, async (t) => {
   const w = await pendingWorld(t);
   let atRunOut = null;
