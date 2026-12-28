@@ -177,9 +177,9 @@ function refuseUnreadableSend(transaction) {
  * `keyCallStarts()` and then the session's own `keyCallStarts(content)` run in the same synchronous run, right before the key.
  */
 export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, clock, journal, projectPaidWrite, EmbeddedWalletError }) {
-  // The records a later one-use approval checks against, keyed by the handle; the composition's own identity and each view's token bind them.
+  // The records a later one-use approval checks against, keyed by the handle; this composition's own maps and each view's token bind them.
   // A record moves prepared → checking → authorized → inFlight → consumed → signed → closed, and never back; `permits` maps each minted permit to its record.
-  const ownerSession = Object.freeze({}), preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
+  const preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
   const network = rememberNetwork();
   const calls = { called: new Set(), closed: new Set() };
   const refusePaid = (code, cause) => new EmbeddedWalletError(code, REFUSALS[code], cause === undefined ? {} : { cause });
@@ -198,7 +198,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     const create = typeof transaction?.kind === 'string';
     await refuseUncertainLanes({ transport, anchorJournal, address, create });
     const { signedContent, ...projection } = await project({ copy, address, feeCeilingOs }), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { ownerSession, viewToken, requestCanonical, copy, address, ...projection, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, timer, state: 'prepared' });
+    preparedRecords.set(prepared, { viewToken, requestCanonical, copy, address, ...projection, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, timer, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(projection.callbackCanonical), signedContent: frozenCopy(strictPaidJson(signedContent)), prepared, expiresAt: timer.expiresAt });
   }
   // The network information the contents are built from. Before the permit, an answer that no longer reports the fork, or names another signature form than
