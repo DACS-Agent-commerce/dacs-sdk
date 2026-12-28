@@ -88,7 +88,7 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
       case 'getNetworkInfo': return clone(script.networkInfo ?? INACTIVE_FORK_NETWORK_INFO);
       case 'getTransactionStatus': {
         const hash = String(data.hash).toLowerCase(), found = transactionRecord(message, hash);
-        if (!found) return waitingFor(hash) ? { state: 'pending', checkedThroughBlock: blocks.length - 1 } : { state: 'not-found' };
+        if (!found) return waitingFor(hash) ? { state: 'pending', checkedThroughBlock: blocks.length - 1 } : { state: 'unknown' };
         if (found.status === 'failed') return { state: 'failed', blockNumber: found.blockNumber };
         // The next block commits an included transaction's result. A node of single blocks reports that block with the inclusion.
         const height = waiting === null ? found.blockNumber + 1 : blocks.length - 1, committed = height > found.blockNumber;
