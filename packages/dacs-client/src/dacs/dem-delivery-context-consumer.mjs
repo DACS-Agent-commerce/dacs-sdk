@@ -121,9 +121,9 @@ const capabilityFor = (value) => {
 };
 
 function vetRefProblem(ref, jobId, party, seller, role) {
-  if (!exactKeys(ref, ['anchor', 'contentHash', 'signer']) || !exactKeys(ref.anchor, ['kind', 'locator'])) return `${role} Vet ref is not an exact orchestrator-signed record ref`;
+  if (!exactKeys(ref, ['anchor', 'contentHash', 'signer']) || !exactKeys(ref.anchor, ['kind', 'locator']) || !HEX64.test(ref.contentHash)) return `${role} Vet ref is not an exact orchestrator-signed record ref`;
   if (ref.anchor.kind !== 'storage-program' || ref.anchor.locator !== compositeVerificationAddress(jobId, party)) return `${role} Vet ref is not at the canonical composite address`;
-  if (!HEX64.test(ref.contentHash) || ref.signer !== seller) return `${role} Vet ref is not signed by the bound phase orchestrator`;
+  if (ref.signer !== seller) return `${role} Vet ref is not signed by the bound phase orchestrator`;
   return null;
 }
 
