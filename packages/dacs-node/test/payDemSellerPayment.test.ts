@@ -21,6 +21,8 @@ import {
 import { identityBundleHash } from "@kynesyslabs/dacs/identity";
 import {
   createFsSellerReceiptStore,
+  createInMemorySellerReceiptStore,
+  verifySellerPaymentIntake,
   type DemosTransferObservation,
   type SellerListingAtCommitResolution,
   type SellerReceiptStore,
@@ -72,21 +74,25 @@ const PROTOCOL: FixedPricePayDemProtocolBinding = {
   },
 };
 
-const ORDER: FixedPricePayDemOrderInput = {
-  jobId: JOB_ID,
-  buyer: BUYER,
-  seller: SELLER,
-  protocol: PROTOCOL,
-  sdkJobs: {
-    role: "seller",
-    agreement: `seller:agreement:${JOB_ID}`,
-    payment: `seller:payment:${JOB_ID}`,
-    paymentEvidence: `seller:payment-evidence:${JOB_ID}`,
-    fulfilment: `seller:delivery:${JOB_ID}`,
-    deliveryEvidence: `seller:delivery-evidence:${JOB_ID}`,
-    audit: `seller:audit:${JOB_ID}`,
-  },
-};
+function orderFor(jobId: string): FixedPricePayDemOrderInput {
+  return {
+    jobId,
+    buyer: BUYER,
+    seller: SELLER,
+    protocol: PROTOCOL,
+    sdkJobs: {
+      role: "seller",
+      agreement: `seller:agreement:${jobId}`,
+      payment: `seller:payment:${jobId}`,
+      paymentEvidence: `seller:payment-evidence:${jobId}`,
+      fulfilment: `seller:delivery:${jobId}`,
+      deliveryEvidence: `seller:delivery-evidence:${jobId}`,
+      audit: `seller:audit:${jobId}`,
+    },
+  };
+}
+
+const ORDER = orderFor(JOB_ID);
 
 function identity(primary: string): IdentityBundle {
   return {
@@ -101,7 +107,7 @@ function identity(primary: string): IdentityBundle {
   };
 }
 
-function fixture(receiptStore: SellerReceiptStore) {
+function fixture(receiptStore: SellerReceiptStore, jobId = JOB_ID) {
   const buyerBundle = identity(BUYER);
   const sellerBundle = identity(SELLER);
   const railRef: PaymentRailRef = {
@@ -185,7 +191,7 @@ function fixture(receiptStore: SellerReceiptStore) {
   };
   const agreement: Record<string, unknown> = {
     payeeBoundAgreementVersion: "1",
-    jobId: JOB_ID,
+    jobId,
     listingRef,
     parties: [
       {
@@ -238,9 +244,9 @@ function fixture(receiptStore: SellerReceiptStore) {
         agreementHash,
         commitment: {
           finality: "finalized" as const,
-          ref: `dacs3:commit:${JOB_ID}`,
+          ref: `dacs3:commit:${jobId}`,
           contentHash: "5".repeat(64),
-          jobId: JOB_ID,
+          jobId,
           agreementHash,
           listingRef,
           committedAt: 1_000,
@@ -294,13 +300,15 @@ function success(): FixedPricePayDemTrackOperation {
 }
 
 function retainedNotice(input: Readonly<{
+  jobId?: string;
   agreementHash: string;
   orderBindingHash: string;
   orderLocalBindingHash: string;
 }>): Readonly<DacsRetainedPayDemPaymentNoticeV1> {
+  const jobId = input.jobId ?? JOB_ID;
   const notice = createDacsPayDemPaymentNoticeV1({
     authorityVersion: "1",
-    jobId: JOB_ID,
+    jobId,
     phaseIndex: PAYMENT_PHASE_INDEX,
     railId: PROTOCOL.rail.railId,
     railVersion: PROTOCOL.rail.railVersion,
@@ -316,7 +324,7 @@ function retainedNotice(input: Readonly<{
     paymentInputVersion: "1",
     orderBindingHash: input.orderBindingHash,
     orderLocalBindingHash: input.orderLocalBindingHash,
-    settlementKey: `demos-native:DEM:${JOB_ID}:${PAYMENT_PHASE_INDEX}`,
+    settlementKey: `demos-native:DEM:${jobId}:${PAYMENT_PHASE_INDEX}`,
   }, {
     ok: true,
     txHash: TX_HASH,
@@ -365,6 +373,155 @@ describe("native DEM seller payment track", () => {
     databases.push(database);
     return database;
   }
+
+  async function evidenceHash(jobId: string) {
+    const { intakeDeps } = fixture(createInMemorySellerReceiptStore(), jobId);
+    const result = await verifySellerPaymentIntake({
+      jobId,
+      phaseIndex: PAYMENT_PHASE_INDEX,
+      railId: PROTOCOL.rail.railId,
+      payerPayingKey: BUYER,
+      receipt: { kind: "pay-dem", txHash: TX_HASH },
+    }, {
+      ...intakeDeps,
+      resolvePayerAddress: vi.fn(),
+      resolvePayeeDestination: vi.fn(),
+      observeX402Transfer: vi.fn(),
+      verifyX402ReceiptExtensions: vi.fn(),
+      classifyX402SettlementChain: vi.fn(),
+    });
+    if (result.disposition !== "verified" || !result.evidenceHash) throw new Error(result.reason);
+    return result.evidenceHash;
+  }
+
+  const otherJob = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
+
+  async function submit(
+    database: DacsNodeSqliteDatabase,
+    jobId: string,
+    receiptStore: SellerReceiptStore,
+    observation?: DemosTransferObservation,
+  ) {
+    const order = orderFor(jobId);
+    putDacsLiveOrderInputV1({ database, order, application: {} });
+    const { agreementHash, intakeDeps } = fixture(receiptStore, jobId);
+    const coordinator = createFixedPricePayDemSellerCoordinator({
+      store: database.createPayDemCoordinatorStore("seller"),
+      workerId: `seller-orders-${jobId}`,
+      operations: {
+        agreement: success(),
+        payment(operation) {
+          return createDacsPayDemSellerPaymentTrackV1({
+            database,
+            workerId: `seller-payment-${jobId}`,
+            noticeRuntime: { load: () => retainedNotice({
+              jobId, agreementHash, orderBindingHash: operation.order.bindingHash,
+              orderLocalBindingHash: BUYER_LOCAL_BINDING_HASH,
+            }) },
+            resolvePayerPayingKey: () => BUYER,
+            intakeDeps: observation === undefined ? intakeDeps
+              : { ...intakeDeps, observeDemosTransfer: async () => observation },
+          })(operation);
+        },
+      },
+    });
+    await coordinator.startOrder(order);
+    await coordinator.resumePendingOrders({ limit: 4 });
+    return (await coordinator.getOrderStatus(jobId))?.tracks.payment;
+  }
+
+  describe.each(["sequential", "overlapping", "restart"])("%s orders", (mode) => {
+    it.each(["lower", "higher"])(
+      "keeps the first verified order when the second evidence hash sorts %s",
+      async (priority) => {
+        const a = await evidenceHash(JOB_ID);
+        const b = await evidenceHash(otherJob);
+        expect(a).not.toBe(b);
+        const [lower, higher] = a < b ? [JOB_ID, otherJob] as const : [otherJob, JOB_ID] as const;
+        const first = priority === "lower" ? higher : lower;
+        const second = priority === "lower" ? lower : higher;
+        const root = mkdtempSync(join(tmpdir(), "dacs-pay-dem-orders-"));
+        roots.push(root);
+        const path = join(root, "seller.sqlite");
+        const dir = join(root, "receipts");
+        let database = await open(path);
+        let receipts = await createFsSellerReceiptStore({ dir });
+        const claims: string[] = [];
+        let firstPermit: string | undefined;
+        const observedStore = (): SellerReceiptStore => ({
+          ...receipts,
+          async claim(candidate) {
+            claims.push(candidate.jobId);
+            if (mode === "overlapping" && candidate.jobId === first) {
+              // Run the other worker after verification, before the first receipt write.
+              await submit(await open(path), second, observedStore());
+            }
+            const result = await receipts.claim(candidate);
+            if (candidate.jobId === first && result.status === "claimed") {
+              firstPermit = result.permitId;
+            }
+            return result;
+          },
+        });
+
+        await submit(database, first, observedStore());
+        if (mode === "restart") {
+          database.close();
+          databases.splice(databases.indexOf(database), 1);
+          database = await open(path);
+          receipts = await createFsSellerReceiptStore({ dir });
+        }
+        if (mode !== "overlapping") await submit(database, second, observedStore());
+
+        const delivered: Array<{ jobId: string; permitId: string }> = [];
+        const coordinator = createFixedPricePayDemSellerCoordinator({
+          store: database.createPayDemCoordinatorStore("seller"),
+          workerId: "seller-delivery",
+          operations: {
+            async delivery({ order, fence }) {
+              await fence.assertCurrent();
+              const { authorization, result } = await loadDacsPayDemSellerPaymentAuthorizationForOrderV1({
+                role: "seller", authority: SELLER, peerAuthority: BUYER, database,
+                commerceStores: { role: "seller", sellerReceipts: receipts },
+              } as never, order);
+              delivered.push({ jobId: authorization.jobId, permitId: result.permitId });
+              return { status: "final", outcome: "success", reference: order.jobId };
+            },
+          },
+        });
+        await coordinator.resumePendingOrders({ limit: 4 });
+        await coordinator.resumePendingOrders({ limit: 4 });
+        expect(firstPermit).toBeDefined();
+        expect(delivered).toEqual([{ jobId: first, permitId: firstPermit }]);
+        expect((await coordinator.getOrderStatus(first))?.tracks.payment)
+          .toMatchObject({ state: "final", outcome: "success" });
+        expect((await coordinator.getOrderStatus(second))?.tracks.payment)
+          .toMatchObject({ state: "operator-action", reasonCode: "pay-dem-settlement-identity-replay" });
+        expect(claims).toEqual([first]);
+      },
+    );
+  });
+
+  it.each([
+    { field: "payer", change: { payer: "dd".repeat(32) }, state: "operator-action" },
+    { field: "payee", change: { payee: "dd".repeat(32) }, state: "operator-action" },
+    { field: "block", change: { blockNumber: 89 }, state: "indeterminate" },
+  ])("leaves the transfer available after a $field mismatch", async ({ change, state }) => {
+    const root = mkdtempSync(join(tmpdir(), "dacs-pay-dem-parties-"));
+    roots.push(root);
+    const database = await open(join(root, "seller.sqlite"));
+    const receipts = await createFsSellerReceiptStore({ dir: join(root, "receipts") });
+    const claim = vi.fn(receipts.claim);
+    const store = { ...receipts, claim };
+    const transfer = await fixture(store).intakeDeps.observeDemosTransfer();
+    expect(await submit(database, otherJob, store, { ...transfer, ...change }))
+      .toMatchObject({ state, reasonCode: state === "operator-action"
+        ? "pay-dem-demos-transfer-party-or-identity-mismatch" : "pay-dem-receipt-claim-invalid" });
+    expect(claim).not.toHaveBeenCalled();
+    expect(await submit(database, JOB_ID, store))
+      .toMatchObject({ state: "final", outcome: "success" });
+    expect(claim).toHaveBeenCalledTimes(1);
+  });
 
   it("recovers a committed permit after receipt acknowledgement is lost", async () => {
     const root = mkdtempSync(join(tmpdir(), "dacs-pay-dem-seller-"));
