@@ -7,6 +7,7 @@ import { test } from 'node:test';
 import { jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 
 const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
+const { liveFromEnvironment } = await import('./helpers/live-node-forwarder.mjs');
 const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
 setPurchaseAdmission('held');
 
@@ -78,12 +79,18 @@ const evidenceIsAt = (world, job) => (row) => world.evidenceAddress(job.jobId) =
 // The claim of `job` started, once the operator holds its next evidence ask.
 const claimUntilAsked = async (world, job, txHash) => {
   const asked = world.nextAsk(job.jobId), claim = job.claim(txHash);
-  return { claim, ask: await asked };
+  const ask = await Promise.race([asked, claim.then(answer => {
+    assert.fail(`payment claim returned before the operator was asked (${answer.status}, ${answer.error ?? answer.reason})`);
+  })]);
+  return { claim, ask };
 };
 
 test('a host closed while the journal waits for the operator\'s payment-evidence approval finishes without the operator\'s answer and holds no journal lock: a wait for a new signature signs and keeps nothing, and a wait to send a kept CREATE sends nothing and leaves that CREATE kept; an answer given after the close is not used, and after reopening the same evidence is approved again and signed or sent once', { timeout: 2 * ROW_TIMEOUT_MS }, async (t) => {
+  // A failed child test does not stop its siblings. Refuse an invalid live
+  // configuration before starting either the live or the scripted world.
+  const live = await liveFromEnvironment();
   await t.test('a wait for a new signature', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live });
     const [job] = world.jobs, txHash = await job.pay();
     const { claim, ask } = await claimUntilAsked(world, job, txHash);
     await bounded(world.host.close(), 'the host close');
@@ -127,9 +134,13 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
     assert.deepEqual([anchorRetryError.code, anchorRetryError.message], ['operator_closing', KEPT_UNSENT]);
     assert.deepEqual(world.evidenceRows(job.jobId), kept, 'the kept row and its hash are unchanged');
 
-    // The first broadcast was refused. On 0.9.8 only an explicit drop of these bytes
-    // and a current lookup allow the seller's one retry after the saved wait.
+    // The manual approval first needs the node's unknown status for the kept hash.
+    // A drop is a different answer. Supply it with the current body lookup only
+    // when the approved resend checks its authority to dispatch on 0.9.8.
     world.advanceSession(600_001);
+    await world.reopen();
+    const third = await claimUntilAsked(world, job, txHash);
+    assert.equal(world.counts(job.jobId).resends, 0);
     const { hash } = kept[0], reply = world.node.reply;
     world.node.reply = (row) => {
       const call = row.body?.params?.[0];
@@ -140,10 +151,9 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
       }
       return reply(row);
     };
-    await world.reopen();
-    const third = await claimUntilAsked(world, job, txHash);
     world.answer(job.jobId, true);
-    assert.equal((await third.claim).status, 'payment-evidenced');
+    deliveredClaim(await third.claim);
+    assert.equal(world.deliveries(job.jobId), 1);
     const after = world.counts(job.jobId);
     assert.deepEqual([after.transactionSignatures, after.broadcasts, after.resends], [1, 1, 1], 'the kept bytes are sent once more, with no second signature');
     assert.equal(world.asked(job.jobId), 3);

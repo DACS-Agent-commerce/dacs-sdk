@@ -272,6 +272,23 @@ test('payment signing refuses once the saved seller session has ended between pr
       stampBlocks(world);
       const buyer = await openWithSeparateLatch(t, world);
       let movedTo = null;
+      // The scripted poll delay advances only the run clock. After payment, let
+      // the buyer and seller see that same time between checks. Otherwise an
+      // undecided late lookup's saved five-second pause never ages.
+      const { verifyDeal } = buyer.service;
+      let previousPoll, elapsed = 0, firstPaidPollOffset;
+      buyer.service.verifyDeal = (input) => {
+        if (!world.node.broadcasts.some(isNative)) return verifyDeal(input);
+        firstPaidPollOffset ??= world.wall.offsetMs;
+        const now = world.clock.now();
+        if (previousPoll !== undefined) {
+          const gap = now - previousPoll;
+          world.wall.offsetMs += gap;
+          elapsed += gap;
+        }
+        previousPoll = now;
+        return verifyDeal(input);
+      };
       onPaymentPrompt(world, () => {
         const row = readStatus(world.options.stateDir, world.prepared[0].id);
         const p = JSON.parse(row.state).protocol;
@@ -281,11 +298,13 @@ test('payment signing refuses once the saved seller session has ended between pr
         world.wall.offsetMs = movedTo;
       });
       const { record } = await world.run();
-      assert.ok(movedTo !== null && world.wall.offsetMs === movedTo, 'the clock was moved at the payment prompt');
+      assert.ok(movedTo !== null && world.wall.offsetMs === movedTo + elapsed, 'only the prompt and subsequent verification polls moved the clock');
       if (expectedCode === null) {
+        assert.equal(firstPaidPollOffset, movedTo, 'the clock stayed at the prompt time through the native payment');
         assert.equal(world.nativeSignatures.length, 1);
         assert.equal(world.node.confirms.filter(isNative).length, 1);
         assert.equal(world.node.broadcasts.filter(isNative).length, 1);
+        assertPaidResult(world, record);
       } else {
         await assertRefusedBeforeKey(world, buyer, record, expectedCode);
       }
