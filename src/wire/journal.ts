@@ -5,7 +5,7 @@
 // one name exactly one publishes it), and the directory synced before the call returns. No other user can rename or replace the directory or any directory above
 // it, so the path cannot be swapped under a publish. Each effect is a durable state machine keyed by its operation (one per seller, job and route, derived here
 // from those three, never from a request body). The first attempt records the operation's binding (profile, buyer and Agreement hash); every later request must
-// carry the same one, or gets peer_operation_mismatch (409), never a second effect.
+// carry the same one. A verified mismatch gives peer_operation_mismatch (409).
 //   no attempt         -> attempt 0 is published: "new" (run the effect)
 //   attempt n live     -> "pending" (seller_effect_pending, 503: the same signed request is now refused as peer_request_replayed; sign a new one with a new nonce)
 //   attempt n ended    -> attempt n+1 is published: "recover" (an earlier attempt may have acted: reconcile first)
@@ -13,7 +13,9 @@
 // Attempt n ends exactly once, by publishing its end entry: completeWireEffect publishes it with the attempt's outcome (or null), and a request that finds the
 // lease run out publishes it as superseded. Whichever is published first stands. Attempt n+1 is published only after an end with no outcome, and the outcome
 // only after the attempt's own end, so a superseded attempt never records one and no attempt starts after it. An attempt is issued only if its lease still runs
-// when its publication is done. Every request's nonce key is published too: the same signed request again is peer_request_replayed (409).
+// when its publication is done. A mismatch verified during the initial read precedes nonce publication. Other read errors are
+// reported after publication. A worker that loses the first publication race also publishes its key. Key reuse at publication
+// gives peer_request_replayed (409).
 import { randomBytes } from "node:crypto";
 import { selectedRig } from "../internal/rig-context.js";
 import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
@@ -344,17 +346,30 @@ function attemptCount(store: Store, operationId: string): number {
   return upper;
 }
 
-/** Reserve one effect request (envelope.ts): its nonce key, then its operation's next state. */
+/** Check the existing binding, then reserve the nonce key and the operation's next state. */
 export function reserveEffect(storeHandle: object, reservation: EffectReservation): WireEffect {
   const store = storeHandle as Store;
   const { key, binding, requestHash } = reservation;
   if (!isHash(key) || !isHash(binding) || !isHash(requestHash)) fail("wire_input_invalid", 500);
   const operationId = operationOf(reservation);
+  // Validate a completed outcome first. Only a binding mismatch refuses before publishing the nonce key;
+  // any other read error is thrown after publication so damaged entries still consume the request's key.
+  // The binding is checked again after publication in case another worker won attempt 0.
+  let recorded: WireEffectOutcome | undefined;
+  let readFailure: unknown;
+  try {
+    recorded = exists(store, outcomeName(operationId)) ? readOutcome(store, operationId) : undefined;
+    if (recorded !== undefined || exists(store, attemptName(operationId, 0))) assertBinding(store, operationId, binding);
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === "peer_operation_mismatch") throw error;
+    readFailure = error;
+  }
   if (!publish(store, `k-${key}`, canonicalize({ key, operationId, binding, requestHash }))) fail("peer_request_replayed", 409);
+  if (readFailure !== undefined) throw readFailure;
   const at = now(store);
   const lease = (attempt: number, superseded = 0) => canonicalize({ operationId, attempt, requestHash, leaseUntil: at + store.leaseMs, binding, superseded });
   const completed = (): WireEffect => {
-    const outcome = readOutcome(store, operationId);
+    const outcome = recorded ?? readOutcome(store, operationId);
     assertBinding(store, operationId, binding);
     return deepFreeze({ state: "completed" as const, operationId, outcome });
   };

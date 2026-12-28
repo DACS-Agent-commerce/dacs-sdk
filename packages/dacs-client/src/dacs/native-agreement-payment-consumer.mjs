@@ -69,7 +69,7 @@ export function nativeAgreementPaymentConfig(value, { walletConfig, sellerSr2Com
     // With the purchase cache on, the short TTL also keys the exact scope bytes (Demos signs JSON.stringify bytes).
     const ttlKey=readbackCache?{...cacheKey,scope:{...cacheKey.scope,bytes:sha256Hex(JSON.stringify(cacheKey.scope))}}:cacheKey;
     if(sourceCapability&&reuseVerified&&immutable.get(ttlKey)){await sourceCapability.observeBinding();return;}
-    const request = { logicalAddress: a.ref.anchor.locator, writer: claimForAddress(op.terms.buyer.wallet), agreementHash: a.hash, signedProjection: a.signedProjection };
+    const request = { logicalAddress: a.ref.anchor.locator, writer: claimForAddress(op.terms.buyer.wallet), agreementHash: a.hash, signedProjection: a.signedProjection, savedAgreement: a.artifact };
     const readVerified = () => reader.readAgreement(request);
     const checkCurrent = !reuseVerified ? async (hit) => { const current = await reader.recheckAgreement({ ...request, receipt: hit.native.receipt }); return current.disposition === 'present' ? undefined : current; }
       : async () => { await sourceCapability.observeBinding(); };

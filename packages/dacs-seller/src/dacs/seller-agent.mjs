@@ -59,7 +59,8 @@ import { agreementInput, agreementTerms, commitmentReader, commitmentSession, co
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
-
+import { assertNewText } from '../util/combining.mjs';
+import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
 /** A seller refusal with its stable code and HTTP status (422 by default). */
 export class SellerAgentError extends Error {
   constructor(code, message, status = 422, options = {}) {
@@ -653,7 +654,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     writeDiagnosticLine(`seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
   };
   const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
-    : ['deliverable_producer_invalid', 'deliverable_report_invalid'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
+    : ['deliverable_producer_invalid', 'deliverable_report_invalid', 'canonical.combining_mark_limit'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
   const reportProblemDetail = (problem) => (problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch');
   const schemaProblem = (verdict) => (isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable');
   // Runs the native deliverable producer once for the exact Agreement, reusing
@@ -662,7 +663,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // diagnostics and throws deliverable_unavailable with no module text for the buyer.
   // For an already-committed or possibly-committed order (`committed: true`), never
   // throws or changes state; logs the operator diagnostic once per failure state.
-  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false }) {
+  // `checkText` enforces the combining-mark limit only at proposal time.
+  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false, checkText = !committed }) {
     noteDeliverableChecked(jobId);
     const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
     const fail = (detail, { measuredBytes, cause } = {}) => {
@@ -676,7 +678,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       throw error;
     };
     let report;
-    try { report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID); } catch (cause) { return fail(producerProblem(cause), { cause }); }
+    try {
+      report = deliveryReport({ jobId, agreement }, PLACEHOLDER_SETTLEMENT_ID);
+      if (checkText) assertNewText(report);
+    } catch (cause) { return fail(producerProblem(cause), { cause }); }
     let measuredBytes, problem;
     try {
       measuredBytes = Buffer.byteLength(canonicalize(report), 'utf8');
@@ -758,7 +763,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   async function checkDeliverableBeforeResume(jobId, agreement) {
     if (!nativeProfile || !deliverableProducer || !unusedResumeFor(COMMITMENT_PATHS)) return;
     const notWithheld = (await readWithheldKind(jobId, 'FinalityCommitmentRecord')) === false;
-    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: notWithheld }); } catch (error) { if (!notWithheld) throw refuseResume(error); }
+    try { await verifyDeliverableBeforeSigning({ jobId, agreement, committed: notWithheld, checkText: false }); } catch (error) { if (!notWithheld) throw refuseResume(error); }
   }
   // The withheld answer for an unfinished result of a resume route that used no resume while the job holds such a withheld CREATE.
   // A job whose settlement credit is contested keeps its own failure: no resume can send for it.
@@ -1249,9 +1254,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // The buyer-anchored Agreement and the reference that names it: the
   // fixture-substrate write by default, or the buyer's authenticated native
   // SR-2 CREATE with the opt-in capability (its receipt kept as `native`).
-  async function readBuyerAgreement(agreementAddress,buyer,agreementHash,signedProjection) {
+  async function readBuyerAgreement(agreementAddress,buyer,agreementHash,signedProjection,savedAgreement) {
     const reader=agreementAnchor??anchors,method=agreementAnchor?'readAgreement':'read';let read,returnedAgreementCause;
-    const input=agreementAnchor?{logicalAddress:agreementAddress,writer:buyer,agreementHash,...signedProjection===undefined?{}:{signedProjection}}:agreementAddress;
+    const input=agreementAnchor?{logicalAddress:agreementAddress,writer:buyer,agreementHash,...(signedProjection===undefined?{}:{signedProjection}),...(savedAgreement===undefined?{}:{savedAgreement})}:agreementAddress;
     try {read=await readAdmissionCapability({read:async(query,limits)=>{
       const value=await reader[method](query,limits);returnedAgreementCause=value?.cause;
       // A reader's diagnostic Error is kept separately from its bounded JSON
@@ -1266,14 +1271,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(status==='rejected'||status==='invalid')throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor does not authenticate the buyer write',422,{cause:returnedAgreementCause??read});
     if(status!=='present')throw new SellerAgentError('substrate_unavailable','SR-2 Agreement readback is unavailable',503,{cause:returnedAgreementCause??read});
     if(agreementAnchor){
-      // The capability's present answer is caller data: hash it before any
-      // commitment effect so malformed bytes are a definite refusal, not an
-      // uncertain transport outcome after a write.
-      try{contentHash(read.artifact);}catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor artifact is malformed',422,{cause});}
+      // The capability's present answer is caller data: check combining marks and
+      // hash it before any commitment effect so malformed bytes are a definite
+      // refusal, not an uncertain transport outcome after a write.
+      try{assertUnsavedText(read.artifact,savedAgreement);contentHash(read.artifact);}catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor artifact is malformed',422,{cause});}
       return{agreement:read.artifact,ref:read.ref,native:read.native};
     }
     let verdict;
-    try{verdict=verifyFixtureRecord(read,{logicalAddress:agreementAddress,expectedWriter:buyer});}
+    try{assertUnsavedText(read.artifact,savedAgreement);verdict=verifyFixtureRecord(read,{logicalAddress:agreementAddress,expectedWriter:buyer});}
     catch(cause){throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor is malformed',422,{cause});}
     if(verdict!=='valid')throw new SellerAgentError('agreement_anchor_invalid','Agreement anchor is not the buyer write');
     return{agreement:read.artifact,ref:fixtureRef(agreementAddress,contentHash(read.artifact)),native:null};
@@ -1369,7 +1374,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     }
     const { agreement, ref: agreementRef, native } = early
       ? { agreement: candidate, ref: fixtureRef(agreementAddress, session.agreementHash), native: null }
-      : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection);
+      : await readBuyerAgreement(agreementAddress, session.buyerBundle.presentedBy, session.agreementHash, projection, savedAgreementOf(session));
     if (contentHash(agreement) !== session.agreementHash) throw new SellerAgentError('agreement_substituted', 'anchored Agreement differs from the one the seller contributed to');
     // A fresh publication needs time for signing and inclusion. The wallet checks retained sends. Passive reads remain available.
     let commitmentRefusal = null;
@@ -1387,7 +1392,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       && !session.signatureCommitmentAttempt && !session.commitmentPublishAsked && !session.signatureCommitmentHeld;
     let checkedCommitAgreementHash = null;
     if (nativeProfile && deliverableProducer && firstCommitmentAttempt) {
-      await verifyDeliverableBeforeSigning({ jobId, agreement });
+      await verifyDeliverableBeforeSigning({ jobId, agreement, checkText: false });
       // The schema verifier may take its whole time limit, so the clock is read again.
       assertBeforeDeadline();
       checkedCommitAgreementHash = session.agreementHash;
@@ -1468,7 +1473,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
               }
               if (!readbackOnly && nativeProfile && deliverableProducer && checkedCommitAgreementHash !== session.agreementHash) {
                 try {
-                  await verifyDeliverableBeforeSigning({ jobId, agreement });
+                  await verifyDeliverableBeforeSigning({ jobId, agreement, checkText: false });
                   checkedCommitAgreementHash = session.agreementHash;
                 } catch (error) {
                   commitmentRefusal = error;

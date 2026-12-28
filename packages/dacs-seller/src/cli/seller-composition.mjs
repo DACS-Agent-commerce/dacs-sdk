@@ -13,7 +13,7 @@ import { DEVNET_DELIVERY_POLICY, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT
   tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { createEffectHistory } from '../dacs/effect-history.mjs';
-import { attachIdentityPresentation, attachListingSignature, listingSigningMessage } from '../dacs/listing.mjs';
+import { attachIdentityPresentation, attachListingSignature, storedListingMessage } from '../dacs/listing.mjs';
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
@@ -380,7 +380,7 @@ export async function assertRetainedKitSignaturesReusable({ dataDirectory, stage
   const intent = stage(1), draft = stage(3)?.draft, { read } = createEffectHistory({ dataDirectory });
   const operation = `listing-presentation-${intent.bundleHash}`;
   const presentation = heldSignature((await kitLaneRecords(read, LISTING_PRESENTATION_LANE)).filter((record) => record.operationId === operation));
-  const listing = draft === undefined ? null : heldSignature(await kitLaneRecords(read, `listing-signature-${sha256Hex(listingSigningMessage(draft))}`));
+  const listing = draft === undefined ? null : heldSignature(await kitLaneRecords(read, `listing-signature-${sha256Hex(storedListingMessage(draft))}`));
   if (presentation === null && listing === null) return;
   const history = await readCreateHistory(listingAddress(intent.unsignedIdentityBundle.presentedBy, intent.terms.listingId, intent.listingVersion));
   if (history.signed !== null || history.records.length > 0 || history.submission !== null) throw retainedSignature();

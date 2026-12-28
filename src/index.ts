@@ -302,6 +302,7 @@ export {
 } from "./substrate/demosWriteJournal.js";
 export {
   createFsDemosWriteJournal,
+  readFsDemosWriteJournal,
   type FsDemosWriteJournalOptions,
 } from "./substrate/demosWriteJournalFs.js";
 export {

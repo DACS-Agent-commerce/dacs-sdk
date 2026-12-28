@@ -1771,7 +1771,7 @@ test('no payment is sent while an answered payment candidate exists', async (t) 
   assert.deepEqual(paymentEffects(b, p), before, 'the settled purchase sent nothing more');
 });
 
-test('a lost answer to a payment re-ask is asked again under a new command ID with the same payload and no second transfer', async (t) => {
+test('a payment re-ask reads its saved answer before the next linked report and keeps one transfer', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), { p } = await paidPurchase(b), { script } = b.native.node;
   // The seller cannot read back its native payment evidence, so its signed payments answer is not final.
   script.programRead = (record) => {
@@ -1795,16 +1795,25 @@ test('a lost answer to a payment re-ask is asked again under a new command ID wi
   const [, [lostId, lost]] = payments();
   assert.deepEqual([lost.stage, lost.reaskOf, payloadOf(lost)], ['pending', firstId, payloadOf(first)], 'the re-ask names the first command and carries its payload');
 
-  // Once the evidence reads again, the lost re-ask is asked again under a new ID and the purchase reaches its Deliverable.
+  // A lookup reads the pending command's own answer before a further report.
   script.programRead = null;
+  b.restart();
+  const delegated = b.host.counts.delegatedSignatures;
+  await p.call('protocolRecheck');
+  const [report, lookup] = commandsTo(b, PAYMENTS, lostId);
+  assert.deepEqual(lookup.body, report.body);
+  assert.equal(lookup.headers['x-dacs-replay-only'], '1');
+  assert.equal(b.host.counts.delegatedSignatures, delegated);
+  const read = payments();
+  assert.deepEqual([read.length, read[1][0], read[1][1].stage, isReady(read[1][1])], [2, lostId, 'answered', false]);
   await p.call('protocolRecheck');
   const entries = payments(), [newestId, newest] = entries.at(-1);
   assert.equal(entries.length, 3);
   assert.deepEqual([newestId === lostId, newest.reaskOf, payloadOf(newest), newest.stage, isReady(newest)], [false, firstId, payloadOf(first), 'answered', true],
     'the newest re-ask has a new ID, names the first command, carries its payload and was answered with a ready delivery');
-  assert.equal(entries.find(([requestId]) => requestId === lostId)[1].stage, 'pending', 'the lost re-ask stays pending');
+  assert.deepEqual(entries.find(([requestId]) => requestId === lostId), read[1], 'the verified lookup stays saved');
   const sent = b.commandSends(PAYMENTS).map(({ requestId }) => requestId);
-  assert.deepEqual([sent.length, sent.filter((requestId) => requestId === lostId).length], [3, 1], 'three payments commands, the lost one sent once');
+  assert.deepEqual(sent, [firstId, lostId, lostId, newestId], 'three payment commands and one lookup');
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['settled_verified', 'delivered'], 'the purchase reached its Deliverable');
   assert.equal(b.signatures(), signed, 'no wallet call, so no second transfer');
 });

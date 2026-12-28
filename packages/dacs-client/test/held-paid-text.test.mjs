@@ -5,8 +5,9 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 
-const { committedPurchase, outcomeOf, paidReportLost, protocolOf, recheck, viewOf } = await import('./helpers/paid-access-world.mjs');
-const { assertReceiptHeld } = await import('./helpers/paid-receipt-steps.mjs');
+const { committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { assertReceiptHeld, paymentHeaders, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { REASK_GAP_MS } = await import('../src/dacs/delegated-commands.mjs');
 
 const held = (why) => `paid, delivery not confirmed yet; do not pay again (held: ${why})`;
 const POINTED = held('the last check failed for the reason in lastAttempt; ask again later');
@@ -56,6 +57,14 @@ test('a paid purchase that its approval holds says that it is paid and held, why
 
 test('a paid purchase that is held before the seller is asked says so too, and the buyer is pointed to a reason that may hold words of the node', async (t) => {
   const { b, p } = await paidReportLost(t, { approved: 8, paid: 9 }), sent = b.commandSends().length, { sessionCommandCapability } = protocolOf(b, p), { script } = b.native.node;
+  const [report] = sentOn(b, PAYMENTS), [{ requestId }] = b.commandSends(PAYMENTS), paidAt = b.now();
+  const signatures = b.signatures(), approvals = b.approvalSignatures();
+  const checkRequests = (flags) => {
+    assert.deepEqual(paymentHeaders(b).map(headers => headers['x-dacs-replay-only']), flags);
+    assert.deepEqual(b.commandSends(PAYMENTS).map(command => command.requestId), flags.map(() => requestId));
+    assert.deepEqual(sentOn(b, PAYMENTS), flags.map(() => report));
+    assert.deepEqual([b.host.counts.buyerTransfers, b.signatures(), b.approvalSignatures()], [1, signatures, approvals]);
+  };
   const isHeld = async (code, why, next) => {
     await recheck(b, p);
     const { reason } = protocolOf(b, p).attempts.at(-1), view = viewOf(b, p);
@@ -70,7 +79,14 @@ test('a paid purchase that is held before the seller is asked says so too, and t
   b.restart();
   await isHeld('agreement_unverified', 'fresh native Agreement/projection readback did not verify', POINTED);
   script.programRead = null;
-  await recheck(b, p);
+  await p.call('protocolRecheck');
+  assert.deepEqual([b.now(), b.stored(p.id).status, protocolOf(b, p).stage, effectsOf(b, p).evidenceSigned],
+    [paidAt, 'settled_verified', 'payment-observed', 0]);
+  assert.equal(protocolOf(b, p).paymentProgress?.pause, REASK_GAP_MS);
+  checkRequests([undefined, '1']);
+  b.advanceBoth(REASK_GAP_MS);
+  await p.call('protocolRecheck');
+  checkRequests([undefined, '1', '1', undefined]);
   assertReceiptHeld(b, p);
 });
 

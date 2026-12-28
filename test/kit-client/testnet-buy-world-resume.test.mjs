@@ -322,6 +322,7 @@ test('stop while settled and not delivered resumes delivery without touching the
   const paymentReportsBefore = tracker.paymentReports;
 
   w.holdDelivery(false);
+  w.advanceTime(5_000);
   await w.reopen();
   const op = w.operation();
   const resumeRecord = createRunRecord(new Date().toISOString());
@@ -454,6 +455,8 @@ test('host stop inside verifyDeal at settled_verified saves writes_stopped and t
   const suspensionId = suspendedOp.state.protocol.sellerSuspension.id;
 
   w.holdDelivery(false);
+  // The first run's report got no answer. It is sent again five seconds after that send, on the buyer's clock.
+  w.advanceTime(5_000);
   await w.reopen();
   const secondLatch = createRunLatch();
   globalThis.__testnetBuyStopped = secondLatch.stopped;
@@ -647,6 +650,8 @@ for (const targetStatus of ['awaiting_approval', 'approved', 'payment_handoff', 
     }
 
     w.holdDelivery(false);
+    // A payment report without an answer is sent again five seconds after that send, on the buyer's clock.
+    if (targetStatus === 'broadcast_reported' || targetStatus === 'settled_verified') w.advanceTime(5_000);
     await w.reopen();
     const secondLatch = createRunLatch();
     globalThis.__testnetBuyStopped = secondLatch.stopped;

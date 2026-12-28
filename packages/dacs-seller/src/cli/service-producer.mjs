@@ -4,7 +4,7 @@ import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { canonicalize, compositeVerificationAddress, deriveFixedPriceAgreement } from '@kynesyslabs/dacs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { buildListingDraft, buildUnsignedIdentityBundle, identityBundleAtSignedSize } from '../dacs/listing.mjs';
+import { buildUnsignedIdentityBundle, identityBundleAtSignedSize, rebuildListingDraft } from '../dacs/listing.mjs';
 import { agreementInput } from '../dacs/purchase-protocol.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../devnet-demo/deliverable.mjs';
@@ -56,7 +56,7 @@ function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeB
   const sellerAddress = addressForClaim(sellerClaim), notBefore = sample.presentedAt - SAMPLE_LEAD_MS;
   const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt, sessionNonce: sample.sessionNonce });
   const terms = listingTermsFromConfig(config, sellerClaim, version, expectedSizeBytes);
-  const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(sellerUnsigned),
+  const draft = rebuildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(sellerUnsigned),
     listingVersion: version, notBefore, notAfter: notBefore + SAMPLE_VALIDITY_MS });
   const sig = sampleSig(sample.sigByte);
   const listing = { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer: sellerClaim, value: sig } };

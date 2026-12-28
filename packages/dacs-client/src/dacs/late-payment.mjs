@@ -25,8 +25,9 @@ function remainingWait(start, duration, time) {
 // Returns the rebased pause and send times when the clock moved behind a saved wait, else null.
 export function rebaseLatePayment(p, payload, time) {
   const pause = p.paymentProgress;
-  let paymentProgress, sellerRequests;
+  let paymentProgress, sellerRequests, first;
   for (const { id, entry } of matching(p, payload)) {
+    if (!entry.refusedUnsent) first ??= entry.reaskOf ?? id;
     if (pause?.requestId === id && pause.pause >= REASK_GAP_MS && Number.isSafeInteger(pause.received) && time < pause.received) {
       paymentProgress = { ...pause, received: time };
     }
@@ -36,6 +37,8 @@ export function rebaseLatePayment(p, payload, time) {
       sellerRequests[key] = { ...record, sentAt: time };
     }
   }
+  // Keep the same gap for all linked sends after a signed answer without a result.
+  if (first) reaskHeldBack(sellerRequests ? { ...p, sellerRequests } : p, first, time, (records) => { sellerRequests = records; });
   if (!paymentProgress && !sellerRequests) return null;
   return { ...(paymentProgress ? { paymentProgress } : {}), ...(sellerRequests ? { sellerRequests } : {}) };
 }
