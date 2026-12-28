@@ -351,7 +351,7 @@
   },
   "packages/dacs-seller/src/dacs/seller-agent.mjs": {
     "no-unused-vars": {
-      "count": 14
+      "count": 9
     }
   },
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {

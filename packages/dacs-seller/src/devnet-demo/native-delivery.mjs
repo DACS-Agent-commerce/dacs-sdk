@@ -90,7 +90,7 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
         input.seller!==anchor.writer) return {status:'rejected',reason:'native purchased-report reader scope differs'};
     const value=await anchor.readRetained({logicalAddress:input.logicalAddress,artifactKind:'Deliverable'},PASSIVE_RETAINED_READ);
     if(value.status!=='present')return value;
-    const retainedBinding=value.deliveryBinding??value.artifact?.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
+    const retainedBinding=value.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
     if(!retainedBinding || canonicalize(retainedBinding)!==canonicalize(input.deliveryBinding)) return {status:'rejected',reason:'native purchased-report fulfilment binding differs'};
     if(!isDevnetPurchasedReport(value.artifact,{jobId:input.jobId,agreementHash:input.agreementHash,producer:input.seller}) ||
         canonicalize(value.artifact.listing)!==canonicalize(input.listing) || value.artifact.settlementId!==input.settlementId ||
