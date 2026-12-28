@@ -2171,7 +2171,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         heldFor(session.jobId)?.();
         if (session.deliveryWalletJournal !== deliverableJournal?.journalId) return { status: 'indeterminate', reason: 'wallet_journal_changed: this order\'s Deliverable is signed only through the wallet journal recorded for it; restore it to resolve' };
         // Retain before submission: reconcile this intent with the original journal.
-        const binding=deliveryBinding(input.fulfilmentId, report);
+        // A candidate this run did not prepare was retained when the permit was consumed; it is bound as it is, without asking the producer.
+        const binding=preparedCanonical===null?nativeDeliveryBinding(session, report, input.fulfilmentId):deliveryBinding(input.fulfilmentId, report);
         session.deliverySentReport={settlementId:work.intake.settlementId,canonical:canonicalize(report)};
         session.deliverySubmitted=[...new Set([...(session.deliverySubmitted??[]),input.fulfilmentId])];
         session.deliveryAdapter={fulfilmentId:input.fulfilmentId,artifactHash:input.artifactHash,deliveryBinding:binding,substrate:'source-native-delivery'};

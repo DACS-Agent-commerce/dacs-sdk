@@ -462,7 +462,10 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     signedCreates.set(logicalAddress, node.create(sellerKey, { logicalAddress, artifact, artifactKind: 'SettlementEvidence' }));
     written.set(logicalAddress, clone(artifact));
   };
-  const openJournal = (file = 'wallet-journal.sqlite') => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, file), ...(walletClock ? { now: () => clock() } : {}),
+  // `passConfirmationWait()` lets the ten minutes pass after which the wallet may send the same signed record again.
+  let walletWaitedMs = 0;
+  const passConfirmationWait = () => { walletWaitedMs += 600_000; };
+  const openJournal = (file = 'wallet-journal.sqlite') => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, file), now: () => (walletClock ? clock() : Date.now()) + walletWaitedMs,
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
       effects.signCreate.push(logicalAddress);
       const fault=faults.signCreate.shift();
@@ -795,7 +798,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const overtakeWallet = () => node.create(sellerKey, { logicalAddress: 'dacs4:TEST-other-write', artifact: { TEST: 'another write of the seller wallet' }, artifactKind: 'TEST-other' });
   // The running host agent's own view of a job's session, read with the host still serving.
   const liveDurableSession = (jobId) => hostAgent.durableSessionOf(jobId);
-  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
+  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, passConfirmationWait, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
     host: () => host, capabilities, dataDirectory, loseJobLock, contestSettlementOf, createsAt, signedCreate, writtenAt, sellerKey, buyerKey, listing, rails, otherRail: () => railSteward().railAuthority(), agentFor, signedClaim, refreshPayment, wireState, advance, editRetainedSession,
     unguardedCapability: () => deliveryCapability(false), useGuardedDelivery: (guarded) => { guardedStart = guarded; },
     useDeliveryJournal: (on) => { journalInUse = on; } };
@@ -991,6 +994,7 @@ test('a readback outage on the buyer\'s retry keeps the paid order a retry: once
     assert.match(down.reason, /^(seller-commitment-readback-unavailable: |SR-2 observation unavailable: )/, `${label}: the cause is kept`);
     assert.equal(typeof down.nativeReadCode, 'string', label);
     if (restart) await w.restart();
+    w.passConfirmationWait();
     let answer = down;
     for (let claim = 0; claim < 3 && answer.status !== 'payment-evidenced'; claim++) answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', `${label}, restart ${restart}: ${shown(answer)}`);
@@ -1013,6 +1017,7 @@ test('a payment claim a crash left reserved and unfinished is not stranded: the 
     assert.equal((await p.claim(tx)).status, 'held', label);
     await w.crashMidClaim(p, tx);
     w.beforeRetry();
+    w.passConfirmationWait();
     let answer = { status: 'not-claimed' };
     for (let claim = 0; claim < 3 && answer.status !== 'payment-evidenced'; claim++) answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', `${label}: ${shown(answer)}`);
@@ -1041,6 +1046,7 @@ test('a paid outside buyer recovers an uncertain payment after access closes and
   w.restartWallet();
   await w.crashMidClaim(p, tx);
   w.beforeRetry();
+  w.passConfirmationWait();
   assert.equal(w.capabilities().buyerAccess.allowsWallet(w.buyerKey.address), false);
   const signed = await w.signedClaim(p, tx);
   const response = await w.hostFetch(`${w.host().url}/dacs/v1/payments`, { method: 'POST',
@@ -1151,6 +1157,7 @@ test('the shipped wallet journal takes a paid order to delivery with one CREATE 
     if (fault !== 'lost') assert.equal(first.status, 'held', `${label}: ${shown(first)}`);
     w.restartWallet();
     await w.restart();
+    w.passConfirmationWait();
     let answer = first;
     for (let claim = 0; claim < 3 && answer.status !== 'payment-evidenced'; claim++) answer = await p.claim(tx);
     assert.equal(answer.status, 'payment-evidenced', `${label}: ${shown(answer)}`);
@@ -1481,14 +1488,21 @@ test('a Deliverable the producer does not bind to this job, Agreement and settle
 // still the exact report the producer answers for this job and settlement.
 // With a schema the SDK's schema verifier compares it too; without one, the
 // seller's check at submission is the only one.
-// The producer is asked once per preparation: the bytes it answered then are
-// the ones delivered, whatever it answers later, with one CREATE (the order is
-// never stranded at delivery-rejection-unreconciled).
-test('a producer that answers differently on every call is delivered once with the bytes it prepared, also after a restart', async (t) => {
+// A producer must answer the same text each time for one purchase. While it does not, the paid order stays
+// open and nothing is sent. Once it does, the bytes prepared at the first claim are delivered, with one CREATE.
+test('a producer that answers differently on every call holds the paid order, and once corrected the bytes it prepared are delivered once, also after a restart', async (t) => {
   for (const schemaUrl of [true, false]) for (const restart of [false, true]) {
-    let answers = 0;
-    const w = await world(t, { schemaUrl, deliverableProducer: (input) => report({ body: [`TEST report, answer ${String(++answers).padStart(8, '0')}`] })(input) });
+    let answers = 0, corrected = false;
+    const w = await world(t, { schemaUrl, deliverableProducer: (input) => report({ body: [`TEST report, answer ${corrected ? 'the same' : String(++answers).padStart(8, '0')}`] })(input) });
     const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`, label = `schema ${schemaUrl}, restart ${restart}`;
+    for (const claim of ['first', 'second']) {
+      const held = await p.claim(tx);
+      assert.notEqual(held.delivery?.status, 'delivery-ready', `${label}, ${claim}: ${shown(held)}`);
+      assert.deepEqual(w.effects.deliverySubmit, [], `${label}, ${claim}: nothing is sent`);
+      assert.equal(w.createsAt(deliverable), 0, `${label}, ${claim}`);
+      if (restart) await w.restart();
+    }
+    corrected = true;
     const done = await p.claim(tx);
     assert.equal(done.delivery?.status, 'delivery-ready', `${label}: ${shown(done)}`);
     assert.equal(core.sha256Hex(core.canonicalize(w.writtenAt(deliverable))), done.delivery.contentHash, label);
@@ -3857,7 +3871,7 @@ for(const [kind,fault] of [['signCreate','throw'],['broadcast','drop']])test(`a 
  const signed=w.effects.signCreate.length,broadcasts=w.effects.broadcast.length;w.node.faults.transactionDown=hash=>hash===tx;
  const retry=await p.claim(tx);assert.equal(retry.status,'held',shown(retry));assert.equal(retry.anchorError?.code,'payment_readback_required');
  assert.equal(w.effects.signCreate.length,signed);assert.equal(w.effects.broadcast.length,broadcasts);assert.equal(w.createsAt(address),0);
- w.node.faults.transactionDown=()=>false;await w.restart();const done=await p.claim(tx);assert.equal(done.status,'payment-evidenced',shown(done));assert.equal(w.createsAt(address),1);assertDeliveryStage(done,w);
+ w.node.faults.transactionDown=()=>false;await w.restart();w.passConfirmationWait();const done=await p.claim(tx);assert.equal(done.status,'payment-evidenced',shown(done));assert.equal(w.createsAt(address),1);assertDeliveryStage(done,w);
 });
 
 test('a plain evidence signer failure preserves its bounded stage before any wallet effect',async t=>{

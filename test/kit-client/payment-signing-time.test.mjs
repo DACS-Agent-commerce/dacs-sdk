@@ -149,14 +149,24 @@ async function checkExpiredLease(t, world, buyer) {
   const { accountId, operationId, token } = buyer.soleRetainedPurchase();
   const payment = world.signedTransactions.find(isNative);
   const { key } = paymentLane(seams.walletTransport, payment.content);
-  const assertHeld = async (current, status) => {
-    const saved = current.service.status(accountId, operationId, token);
-    assert.equal(saved.operation.status, status);
-    assert.equal(saved.coordinates.reportedTxHash, null);
-    assert.deepEqual(await seams.walletTransport.journal.get(key), { stage: 'key-called' });
+  const { protocol } = JSON.parse(readStatus(world.options.stateDir, operationId).state);
+  const keyRow = () => seams.walletTransport.journal.get(key);
+  const { requestId } = await keyRow();
+  assert.match(requestId, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  const called = { stage: 'key-called', operationId, requestId, requestHash: protocol.nativePaymentRequestHash,
+    createHash: protocol.agreement.anchorReceipt.transactionRef.value, hash: payment.hash, nonce: payment.content.nonce,
+    referenceBlock: payment.content.reference_block, contentJson: JSON.stringify(payment.content) };
+  const unsent = () => {
     assert.deepEqual([...world.nativeSignatures], [payment.hash]);
     assert.equal(world.node.confirms.filter(isNative).length, 0);
     assert.equal(world.node.broadcasts.filter(isNative).length, 0);
+  };
+  const assertHeld = async (current, status, expected = called) => {
+    const saved = current.service.status(accountId, operationId, token);
+    assert.equal(saved.operation.status, status);
+    assert.equal(saved.coordinates.reportedTxHash, null);
+    assert.deepEqual(await keyRow(), expected);
+    unsent();
   };
   const recheck = (current) => assert.rejects(current.service.protocolRecheck({ operationId, token }),
     { code: 'payment_recovery_uncertain', details: { operationId, keyCalled: true } });
@@ -168,20 +178,42 @@ async function checkExpiredLease(t, world, buyer) {
   advance(EXECUTION_WINDOW_BLOCKS);
   const first = await buyer.service.cancel({ accountId, operationId });
   assert.equal(first.cancelled, false);
-  await assertHeld(buyer, 'payment_uncertain');
+  const number = called.referenceBlock + EXECUTION_WINDOW_BLOCKS;
+  const closing = { build: '1.0.0-rc.33', block: { number, hash: world.node.blockHash(number) } };
+  const marked = { ...called, closing };
+  await assertHeld(buyer, 'payment_uncertain', marked);
   await assert.rejects(buyer.service.prepare({ ...world.selection(buyer), idempotencyKey: 'TEST-after-expired-lease' }),
     { code: 'unresolved_payment' });
 
   await buyer.close();
-  advance(2 * EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+  const end = 2 * EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+  advance(end - 1);
   const reopened = await composeTestnetBuyer({ ...world.options, mode: 'resume', latch: createRunLatch() });
   t.after(() => reopened.close());
   assert.deepEqual(reopened.soleRetainedPurchase(), { accountId, operationId, token });
-  await assertHeld(reopened, 'payment_uncertain');
+  await assertHeld(reopened, 'payment_uncertain', marked);
   await recheck(reopened);
   const again = await reopened.service.cancel({ accountId, operationId });
   assert.equal(again.cancelled, false);
-  await assertHeld(reopened, 'payment_uncertain');
+  await assertHeld(reopened, 'payment_uncertain', marked);
+
+  // Even with a high enough head, an unreadable closing block keeps the original hold.
+  advance(end);
+  const read = world.node.intercept;
+  world.node.intercept = row => {
+    const call = row.body?.params?.[0];
+    return call?.message === 'getBlockByNumber' && call.data.blockNumber === number ? Response.json(ok(null)) : read(row);
+  };
+  try {
+    assert.equal((await reopened.service.cancel({ accountId, operationId })).cancelled, false);
+    await assertHeld(reopened, 'payment_uncertain', marked);
+  } finally { world.node.intercept = read; }
+
+  const final = await reopened.service.cancel({ accountId, operationId });
+  assert.equal(final.cancelled, true);
+  assert.equal(readStatus(world.options.stateDir, operationId).status, 'cancelled');
+  assert.deepEqual(await keyRow(), { ...called, closing: { ...closing, proof: { numberUsedBy: null, sameLogicalAddress: false } } });
+  unsent();
 }
 
 test('payment signing checks the saved time at the key and needs a live lease to confirm and broadcast', async (t) => {

@@ -4,7 +4,7 @@
 // source module loads, so every one of them is imported after it.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 
 const { paymentEvidenceHostWorld, evidenceCut, within } = await import('./helpers/payment-evidence-host-world.mjs');
 const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
@@ -105,7 +105,7 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
   });
 
   await t.test('a wait to send a kept CREATE', async (t) => {
-    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual' });
+    const world = await paymentEvidenceHostWorld(t, { approvalMode: 'manual', live: null });
     const [job] = world.jobs, txHash = await job.pay();
     world.refuseNext(evidenceIsAt(world, job));
     const first = await claimUntilAsked(world, job, txHash);
@@ -127,6 +127,19 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
     assert.deepEqual([anchorRetryError.code, anchorRetryError.message], ['operator_closing', KEPT_UNSENT]);
     assert.deepEqual(world.evidenceRows(job.jobId), kept, 'the kept row and its hash are unchanged');
 
+    // The first broadcast was refused. On 0.9.8 only an explicit drop of these bytes
+    // and a current lookup allow the seller's one retry after the saved wait.
+    world.advanceSession(600_001);
+    const { hash } = kept[0], reply = world.node.reply;
+    world.node.reply = (row) => {
+      const call = row.body?.params?.[0];
+      if (call?.data?.hash === hash && !world.node.applied.has(hash)) {
+        if (call.message === 'getTransactionStatus') return jsonResponse(ok({ state: 'dropped' }));
+        if (call.message === 'getTxByHash') return jsonResponse({ result: 404, require_reply: false,
+          response: null, extra: { reason: 'not_found', checkedThroughBlock: world.node.head } });
+      }
+      return reply(row);
+    };
     await world.reopen();
     const third = await claimUntilAsked(world, job, txHash);
     world.answer(job.jobId, true);
@@ -134,6 +147,7 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
     const after = world.counts(job.jobId);
     assert.deepEqual([after.transactionSignatures, after.broadcasts, after.resends], [1, 1, 1], 'the kept bytes are sent once more, with no second signature');
     assert.equal(world.asked(job.jobId), 3);
+    assert.deepEqual(world.node.broadcasts.filter((tx) => tx.hash === hash), Array(2).fill(JSON.parse(kept[0].signedTransaction)));
   });
 });
 

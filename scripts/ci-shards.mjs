@@ -1024,7 +1024,7 @@ export const TEST_WEIGHTS = {
     "a readback that is not this payment's evidence is refused before delivery": 1.3,
     "a native payment is delivered: the Deliverable CREATE reads back bound to the Agreement and the settlement": 2.7,
     "a Deliverable the producer does not bind to this job, Agreement and settlement is not sent": 3.9,
-    "a producer that answers differently on every call is delivered once with the bytes it prepared, also after a restart": 10.2,
+    "a producer that answers differently on every call holds the paid order, and once corrected the bytes it prepared are delivered once, also after a restart": 10.2,
     "a capability refusal after the permit is spent is not final: the same candidate is delivered once on the next claim (restart=false)": 2.8,
     "a capability refusal after the permit is spent is not final: the same candidate is delivered once on the next claim (restart=true)": 3,
     "without a schema in the Listing, a native payment is delivered": 2.1,

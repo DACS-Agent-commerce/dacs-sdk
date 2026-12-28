@@ -207,6 +207,8 @@ const writtenKind = (write) => JSON.parse(write.signedTransaction).content.data[
 async function startPurchaseWorld(t) {
   const app = preparedConsumer(), work = privateDirectory(t), defer = closeInReverse(t);
   const { node, world, listenerPort, fixtureRecord } = await prepareStartWorld({ app, directory: join(work, 'world'), defer, publicOrigin: PUBLIC_ORIGIN });
+  // Evidence readback checks the node's complete block, including its identity columns.
+  node.serveCompleteHeaders();
   const qualificationUrl = checkFixtureRecord({ app, fixtureRecord, node });
   const { dataDirectory, listing } = world, sellerClaim = listing.seller.identity.presentedBy, buyer = testWallet(BUYER_SEED_BYTE), nodePort = Number(new URL(node.rpcUrl).port);
   const entries = preparePaidPurchase({ node, sellerClaim, buyerClaim: buyer.claim });

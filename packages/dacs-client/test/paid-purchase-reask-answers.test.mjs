@@ -505,12 +505,19 @@ test('a slow declined resume followed by an undecided report offers the report f
   const view = protocolView(b.stored(p.id), { now: b.now });
   assert.deepEqual([view.sellerSuspension, view.resumeSuspensionId], [undefined, plainId]);
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 2]);
+  const scope = await b.withheldScope(p.jobId);
+  assert.deepEqual(scope, resumed.explicitResumeScope);
+  const report = b.sellerCommandRows().find(row => row.requestId === plainId);
+  assert.deepEqual([report.state, report.pointer, report.resumedBy], ['pending', null, null]);
   // The earlier resume answered in progress. Its signed request still owns
   // the retained CREATE until it expires, even after the buyer restarts.
   b.advanceBoth(DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs);
   assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
   await p.call('protocolRecheck', { resumeSuspensionId: plainId });
-  assert.equal(entriesOn(b, p).at(-1)[1].resumeOf, plainId);
+  const [, retry] = entriesOn(b, p).at(-1);
+  assert.equal(retry.resumeOf, plainId);
+  assert.deepEqual(retry.explicitResumeScope, scope);
+  assert.equal(b.approval.decisions, 3);
   assert.notEqual(firstId, plainId);
   // The seller of this world sends its Deliverable through the send wallet, which keeps the signed CREATE, and publishes no delivery evidence.
   b.host.lookupWith(async ({ artifactKind }) => (artifactKind === 'Deliverable' ? b.keptDeliverable(p.jobId) : null));
@@ -518,6 +525,7 @@ test('a slow declined resume followed by an undecided report offers the report f
   const { stage, delivery, nativeEvidence } = protocolOf(b, p);
   assert.deepEqual([b.stored(p.id).status, stage, delivery?.status, nativeEvidence?.nativeReadback], ['settled_verified', 'delivery-ready', 'delivery-ready', 'present']);
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable], [1, 1]);
+  assert.deepEqual(b.native.node.applied.filter(tx => tx.artifactKind === 'Deliverable').map(tx => tx.hash), [scope.hash]);
 });
 
 test('a late report of an indeterminate payment records one send and waits after an unsigned undecided answer', async (t) => {

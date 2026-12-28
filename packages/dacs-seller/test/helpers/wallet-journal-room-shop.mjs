@@ -61,6 +61,7 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
   async function sentTwice(record) {
     const { node } = world, before = node.reply;
     await seedPendingCreate(world, record);
+    if (record.artifactKind === 'FinalityCommitmentRecord') await options.afterCommitmentSeed?.(world, node.broadcasts.at(-1).hash);
     const missing = node.reply;
     node.reply = (row) => {
       if (callOf(row)?.extra === 'broadcastTx') node.reply = before;

@@ -16,13 +16,14 @@ import { createReferenceBlockNode } from '../../../test/helpers/reference-block-
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
+import { commitment, droppedAt, retainCommitment, sendThenDrop } from './helpers/windowed-commitment.mjs';
 import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 const { classifyDispatchHistory } = await import('../src/wallet/native-dispatch-history.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
-const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
+const CHILD = fileURLToPath(new URL('./helpers/windowed-commitment-child.mjs', import.meta.url));
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE, GAP = 10 * MINUTE;
 const intentKey = (tx) => `devnet/native-transfer/${tx.hash}`;
 const rowsOf = async (journal, world, tx) => [await journal.get(intentKey(tx)), await journal.get(world.laneKey)];
@@ -31,10 +32,11 @@ const reasonOf = async (world, tx) => {
   assert.deepEqual(answer, { disposition: 'pending', hash: tx.hash, noResend: true });
   return reason;
 };
+const dropped = droppedAt();
 const envelope = (result, response, extra) => ({ result, response, require_reply: false, extra });
 // A world whose node took one CREATE at `nonce` and forgot it.
 async function lostWrite(t, { nonce = 1, ...options } = {}) {
-  const c = await boundedCreateWorld(t, options), { tx } = await c.send(JOB_IDS[0], nonce);
+  const c = await boundedCreateWorld(t, options), tx = await sendThenDrop(c, 1, nonce);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
   return { c, tx };
 }
@@ -59,7 +61,7 @@ test('nothing is confirmed or sent inside the gap, also after a restart', async 
 
 test('a write signed before the signature domain activates and in no block is held: it is not confirmed or sent again, also after a restart', async (t) => {
   const { c, tx } = await lostWrite(t);
-  c.answer = (message) => (message === 'getNetworkInfo' ? envelope(200, networkInfo(true, 7, 1), null) : undefined);
+  c.answer = (message) => (message === 'getNetworkInfo' ? envelope(200, releaseNetworkInfo(true, 7, 1), null) : dropped(message));
   for (const [restart, elapsedMs] of [[false, GAP], [true, 3 * GAP]]) {
     if (restart) c.restart();
     c.elapsedMs = elapsedMs;
@@ -75,9 +77,9 @@ test('a clock set back starts the gap again and a clock set forward sends the sa
   // One refused try at +10 minutes; then the clock goes back to +1, so the last try lies nine minutes ahead.
   const back = await lostWrite(t), set = MINUTE;
   back.c.elapsedMs = GAP;
-  back.c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, { valid: false }) : undefined);
+  back.c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, { valid: false }) : dropped(message));
   assert.equal(await reasonOf(back.c.world, back.tx), 'resend_not_confirmed');
-  back.c.answer = null;
+  back.c.answer = droppedAt();
   back.c.elapsedMs = set;
   assert.deepEqual((await back.c.world.readback(back.tx.hash)).tries, { count: 1, nextAt: NOW + set }, 'a try can start at once, to save the new time');
   let asked = 0;
@@ -120,23 +122,25 @@ const UNCLEAR = [
   ['a status error', { answer: lookups.status(envelope(503, 'TEST-unavailable', null)) }],
   ['a status read that fails', { fails: 'getTransactionStatus', reason: 'not_sent_again' }],
   ['a pending status', { answer: lookups.status(envelope(200, { state: 'pending' }, '')) }],
-  ['a dropped status', { answer: lookups.status(envelope(200, { state: 'dropped' }, '')) }],
+  ['a drop with only a heightless miss', { answer: lookups.body(() => envelope(400, 'error', null)) }],
+  ['a drop with an extra member', { answer: lookups.status(envelope(200, { state: 'dropped', code: 1 }, '')) }],
+  ['a drop one block short of the head', { answer: lookups.body(notFound(REFERENCE - 1)) }],
   ['a status with one more member', { answer: lookups.status(envelope(200, { state: 'unknown', code: 1 }, '')) }],
   ['a body that is found', { answer: lookups.body((call) => envelope(200, { hash: call.data.hash }, null)) }],
   ['a body read that is unavailable', { answer: lookups.body(() => envelope(503, null, null)) }],
-  ['a body searched one block short', { answer: lookups.body(notFound(LAST - 1)) }],
+  ['a body through R+10 ahead of the head', { answer: lookups.body(notFound(LAST - 1)) }],
   ['a 400 with a named reason', { answer: lookups.body(() => envelope(400, 'error', { reason: 'not_found' })) }],
   ['an account number that is unreadable', { answer: lookups.number(envelope(200, { nonce: 0 }, null)) }],
   ['an account number that is used', { answer: lookups.number(envelope(200, 1, null)) }],
   ['an account number with a gap before the write', { nonce: 2 }],
 ];
-test('a lookup that is not a clear unknown sends nothing and counts no try', async (t) => {
+test('only a drop checked through the current head permits a try inside the window', async (t) => {
   for (const [label, { answer = null, fails = null, nonce = 1, reason = 'write_not_clearly_unknown' }] of UNCLEAR) {
     const c = await boundedCreateWorld(t);
-    c.referenceBlock = REFERENCE;
-    const { tx } = await c.send(JOB_IDS[0], nonce), rows = await rowsOf(c.journal, c.world, tx);
+    const tx = await sendThenDrop(c, REFERENCE, nonce), rows = await rowsOf(c.journal, c.world, tx);
     c.elapsedMs = GAP;
-    c.answer = answer;
+    const valid = c.answer;
+    c.answer = (message, call) => answer?.(message, call) ?? valid(message);
     c.nodeHook = async (message) => { if (message === fails) throw new Error('TEST-timeout'); };
     assert.equal(await reasonOf(c.world, tx), reason, label);
     assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, label);
@@ -144,13 +148,19 @@ test('a lookup that is not a clear unknown sends nothing and counts no try', asy
   }
   for (const [label, answer] of [['searched far enough', lookups.body(notFound(LAST))], ['the answer without a block', null]]) {
     const c = await boundedCreateWorld(t);
-    c.referenceBlock = REFERENCE;
-    const { tx } = await c.send(JOB_IDS[0], 1);
+    const tx = await sendThenDrop(c, REFERENCE), rows = await rowsOf(c.journal, c.world, tx);
     c.elapsedMs = GAP;
     c.answer = answer;
-    assert.equal(await reasonOf(c.world, tx), 'sent_again', label);
-    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, label);
+    assert.equal(await reasonOf(c.world, tx), 'write_not_clearly_unknown', label);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, label);
+    assert.deepEqual(await rowsOf(c.journal, c.world, tx), rows, label);
   }
+  const c = await boundedCreateWorld(t);
+  const tx = await sendThenDrop(c, REFERENCE);
+  c.elapsedMs = GAP;
+  assert.equal(await reasonOf(c.world, tx), 'sent_again');
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
+  assert.deepEqual(c.world.sent.broadcasts, [tx.hash, tx.hash]);
 });
 
 const FEE_VIEW = { fees: { network_fee: '0', rpc_fee: '0', additional_fee: '0' } };
@@ -165,11 +175,11 @@ test('a changed fee or refused confirmation stops the resend and the next gap as
   for (const [label, changed] of REFUSED_CONFIRMATIONS) {
     const { c, tx } = await lostWrite(t);
     c.elapsedMs = GAP;
-    c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, changed(call.data)) : undefined);
+    c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, changed(call.data)) : dropped(message));
     assert.equal(await reasonOf(c.world, tx), 'resend_not_confirmed', label);
     assert.equal(await reasonOf(c.world, tx), 'resend_not_due', label);
     assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 }, label);
-    c.answer = null;
+    c.answer = droppedAt();
     c.elapsedMs = 3 * GAP;
     assert.equal(await reasonOf(c.world, tx), 'sent_again', label);
     assert.deepEqual(c.calls, { confirmTx: 3, broadcastTx: 2 }, label);
@@ -198,13 +208,13 @@ test('two processes that are both due send once', async (t) => {
   const directory = mkdtempSync(join(tmpdir(), 'native-resend-spacing-')), path = join(directory, 'journal.sqlite');
   const journal = openDurableWalletJournal({ path, mode: 'create' });
   t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
-  const world = createWorld({ journal }), tx = await world.makeCreate(JOB_IDS[0], 1);
-  await world.retain(tx, 'broadcast-accepted', { signed: true });
+  const world = createWorld({ journal }), tx = await commitment(world);
+  await retainCommitment(world, journal, tx);
   const children = [recoveringChild(t, path), recoveringChild(t, path)];
   await Promise.all(children.map(({ ready }) => ready));
   for (const { child } of children) child.send('go');
   const reports = await Promise.all(children.map(({ recovered }) => recovered));
-  assert.deepEqual(reports.map(({ reason }) => reason).sort(), ['resend_not_due', 'sent_again']);
+  assert.deepEqual(reports.map(({ reason }) => reason).sort(), ['not_sent_again', 'sent_again']);
   assert.deepEqual(reports.flatMap(({ sent }) => sent.confirms), [tx.hash], 'one confirmation in both processes');
   assert.deepEqual(reports.flatMap(({ sent }) => sent.broadcasts), [tx.hash], 'one send in both processes');
   assert.deepEqual((await journal.get(world.laneKey)).storageWriteTries, { count: 1, lastAt: NOW });
@@ -215,8 +225,9 @@ const UNMARKED = [['no member', null], ['a negative count', { count: -1, lastAt:
 test('a write saved before the rule is read back and never sent, and a native transfer is refused', async (t) => {
   for (const stage of ['broadcast-started', 'broadcast-answered', 'broadcast-accepted']) {
     for (const [label, tries] of UNMARKED) {
-      const c = await boundedCreateWorld(t), tx = await c.world.makeCreate(JOB_IDS[0], 1);
-      await c.world.retain(tx, stage, { signed: true, tries });
+      const c = await boundedCreateWorld(t), tx = await commitment(c.world);
+      c.answer = droppedAt();
+      await retainCommitment(c.world, c.journal, tx, stage, { signed: true, tries });
       const rows = await rowsOf(c.journal, c.world, tx);
       c.elapsedMs = 60 * DAY;
       assert.equal(await reasonOf(c.world, tx), 'saved_before_resend_rule', `${stage}: ${label}`);
@@ -230,17 +241,26 @@ test('a write saved before the rule is read back and never sent, and a native tr
 });
 
 test('a write that never lands keeps the history small', async (t) => {
-  const { c, tx } = await lostWrite(t), before = (await c.states(tx)).length;
+  // Compare a node that keeps refusing confirmation with one that forgets even the permitted resend.
+  const refused = await lostWrite(t), forgotten = await lostWrite(t);
+  const before = (await refused.c.states(refused.tx)).length;
+  const beforeForgotten = (await forgotten.c.states(forgotten.tx)).length;
+  refused.c.answer = (message, call) => message === 'confirmTx' ? confirmation(call.data, { valid: false }) : dropped(message);
   // A read every minute for a day; later gaps are a day long, so the reads around each end of a gap are the ones that can send.
   const minutes = [...Array(24 * 60).keys()].map((minute) => minute + 1);
   for (let day = 1; day < 30; day += 1) for (let minute = -3; minute <= 3; minute += 1) minutes.push(...[0, 370, 1110].map((offset) => day * 24 * 60 + offset + minute));
   for (const minute of minutes.filter((value) => value > 0).sort((left, right) => left - right)) {
-    c.elapsedMs = minute * MINUTE;
-    if ((await c.world.readback(tx.hash)).tries.nextAt <= NOW + c.elapsedMs) await c.world.recover(tx);
+    for (const { c, tx } of [refused, forgotten]) {
+      c.elapsedMs = minute * MINUTE;
+      if ((await c.world.readback(tx.hash)).tries.nextAt <= NOW + c.elapsedMs) await c.world.recover(tx);
+    }
   }
-  const tries = c.calls.broadcastTx - 1;
+  const tries = refused.c.calls.confirmTx - 1;
   assert.ok(tries >= 25 && tries <= 40, `${tries} tries in 30 days`);
-  assert.ok((await c.states(tx)).length - before <= 6 * tries, 'at most six history records for each try');
+  assert.equal(refused.c.calls.broadcastTx, 1);
+  assert.ok((await refused.c.states(refused.tx)).length - before <= 6 * tries, 'at most six history records for each try');
+  assert.deepEqual(forgotten.c.calls, { confirmTx: 2, broadcastTx: 2 });
+  assert.equal((await forgotten.c.states(forgotten.tx)).length - beforeForgotten, 6, 'one resend in 30 days');
 });
 
 test('recoverStorageWrite uses one clock reading for its due decision and keeps the write pending without saving when the clock is invalid', async (t) => {
@@ -248,8 +268,8 @@ test('recoverStorageWrite uses one clock reading for its due decision and keeps 
   const journal = openDurableWalletJournal({ path, mode: 'create' });
   t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
   let clock = () => NOW;
-  const world = createWorld({ journal, now: () => clock() }), tx = await world.makeCreate(JOB_IDS[0], 1);
-  await world.retain(tx, 'broadcast-accepted', { signed: true, tries: { count: 0, lastAt: NOW } });
+  const world = createWorld({ journal, now: () => clock(), answer: droppedAt() }), tx = await commitment(world);
+  await retainCommitment(world, journal, tx, 'broadcast-accepted', { signed: true, tries: { count: 0, lastAt: NOW } });
 
   // A clock that ticks from NOW - 1 to NOW between two readings must still make one consistent decision (not resend inside the gap).
   let reads = 0;

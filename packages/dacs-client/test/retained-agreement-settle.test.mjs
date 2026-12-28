@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const laneRow = ([key]) => key.startsWith('sr2/wallet/');
 

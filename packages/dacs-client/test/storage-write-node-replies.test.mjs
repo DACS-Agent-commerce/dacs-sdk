@@ -10,9 +10,11 @@ import { test } from 'node:test';
 import { classifyStorageWriteSubmission, storageWriteAbsent } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
+import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
+import { droppedAt, sendCommitment } from './helpers/windowed-commitment.mjs';
 import { REFERENCE, sentCreate } from './helpers/used-number-node.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 // The kept reference block, and the last block that could run the write: no signed network record is selected here, so the longer window counts.
 const HASH = 'a'.repeat(64), R = 41, LAST = R + 11;
@@ -91,7 +93,7 @@ async function sendAnswered(t, broadcastReply, referenceBlock = R) {
   c.sentBytes = [];
   c.nodeHook = (message, call) => { if (message === 'broadcastTx') c.sentBytes.push(JSON.stringify(call.data.response.data.transaction)); };
   c.answer = (message, call) => (message === 'broadcastTx' ? broadcastReply(call.data.response.data.transaction.hash) : undefined);
-  const { tx } = await c.send(JOB_IDS[0], 1);
+  const tx = await sendCommitment(c, R);
   return { c, tx };
 }
 
@@ -101,43 +103,46 @@ async function sentAgainAfterGap(c, tx) {
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, 'nothing is sent inside the gap');
   c.elapsedMs = GAP;
   assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'));
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'resend_not_due'));
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'one resend in this gap');
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'not_sent_again'));
+  c.elapsedMs += 2 * GAP;
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'not_sent_again'));
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'one resend across both gaps');
   assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(tx)], 'the same signed bytes');
 }
 
-test('a mempool reply naming the sent hash is kept as accepted, and a not-found lookup through R+11 lets recovery resend once per gap', async (t) => {
+test('a mempool reply naming the sent hash is kept as accepted, and an in-window drop lets recovery resend once', async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
   for (const row of await rows(c, tx)) assert.deepEqual([row.stage, row.storageWriteSubmission, row.storageWriteReferenceBlock], ['broadcast-accepted', 'accepted', R]);
-  c.answer = (message, call) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST })
-    : message === 'broadcastTx' ? mempoolReply(call.data.response.data.transaction.hash) : undefined);
+  const dropped = droppedAt(R);
+  c.answer = (message, call) => message === 'broadcastTx' ? mempoolReply(call.data.response.data.transaction.hash) : dropped(message);
   await sentAgainAfterGap(c, tx);
 });
 
-for (const [index, [label]] of unboundMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} stays unknown, and recovery sends the same bytes again one gap later`, async (t) => {
+for (const [index, [label]] of unboundMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} stays unknown, and recovery sends the same bytes again on a drop one gap later`, async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => unboundMempoolReplies(hash)[index][1]);
   for (const row of await rows(c, tx)) assert.equal(row.storageWriteSubmission, 'unknown');
-  c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST }) : undefined);
+  c.answer = droppedAt(R);
   await sentAgainAfterGap(c, tx);
 });
 
-for (const [index, [label]] of takenMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} is kept as accepted, and recovery sends the same bytes again one gap later`, async (t) => {
+for (const [index, [label]] of takenMempoolReplies(HASH).entries()) test(`a mempool reply with ${label} is kept as accepted, and recovery sends the same bytes again on a drop one gap later`, async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => takenMempoolReplies(hash)[index][1]);
   for (const row of await rows(c, tx)) assert.deepEqual([row.stage, row.storageWriteSubmission], ['broadcast-accepted', 'accepted']);
-  c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST }) : undefined);
+  c.answer = droppedAt(R);
   await sentAgainAfterGap(c, tx);
 });
 
-test('a node that is not a staked validator refuses the broadcast: the refusal is recorded, and recovery sends the same bytes again one gap later', async (t) => {
+test('a node that is not a staked validator refuses the broadcast: the refusal is recorded, and recovery sends the same bytes again on a drop one gap later', async (t) => {
   const { c, tx } = await sendAnswered(t, () => notValidatorReply());
   for (const row of await rows(c, tx)) assert.deepEqual([row.stage, row.storageWriteSubmission], ['broadcast-answered', 'refused-not-validator']);
-  c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST }) : undefined);
+  c.answer = droppedAt(R);
   await sentAgainAfterGap(c, tx);
 });
 
 for (const [label, answer] of nonProofs) test(`a not-found lookup with ${label} is no absence proof and recovery sends nothing`, async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
-  c.answer = (message) => (message === 'getTxByHash' ? answer : undefined);
+  const dropped = droppedAt(R);
+  c.answer = message => message === 'getTxByHash' ? answer : dropped(message);
   c.elapsedMs = GAP;
   assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
@@ -147,8 +152,11 @@ test('a not-found lookup is no absence proof for a write whose confirmation carr
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash), null);
   c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: Number.MAX_SAFE_INTEGER }) : undefined);
   c.elapsedMs = GAP;
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'not_sent_again'));
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  for (const row of await rows(c, tx)) assert.equal(row.storageWriteReferenceBlock, null);
+  const replacement = await proveAndReplace(c, tx, LAST);
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(replacement)]);
 });
 
 const currentUnknownStatus = (checkedThroughBlock) => ({
@@ -187,6 +195,65 @@ test('storageWriteAbsent accepts a current 404 unknown status only when checkedT
   }
 });
 
+// A sent CREATE closes at the head observed after its window. Only its own full
+// proof allows another signature for the same job, address and account number.
+async function proveAndReplace(c, tx, last, closingHead = last) {
+  const before = { ...c.calls };
+  const { address, signHex } = c.world.wallet;
+  const chain = createReferenceBlockNode({ head: last - 1, notFoundMode: '404', address, signHex });
+  c.answer = (message, call) => {
+    if (['confirmTx', 'broadcastTx'].includes(message) || (message === 'getBlockByNumber' && call.data.blockNumber === 0)) return undefined;
+    return chain.handle({ method: 'nodeCall', params: [call] });
+  };
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  for (const row of await rows(c, tx)) assert.equal(row.closing, undefined);
+  chain.later(closingHead - last + 1);
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  for (const row of await rows(c, tx)) assert.equal(row.closing.block.number, closingHead);
+  c.restart();
+  chain.later(15);
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  await assert.rejects(c.world.lease(), { code: 'outcome_unknown' });
+  chain.later(1);
+  assert.deepEqual(await c.world.readback(tx.hash), {
+    disposition: 'failed', hash: tx.hash, nonce: 1, noResend: true, resolved: true, neverExecuted: true,
+  });
+  assert.deepEqual(c.calls, before, 'proof and restart did not dispatch');
+  c.referenceBlock = chain.head;
+  c.world.syncAuthClock();
+  const replacement = await sendCommitment(c, chain.head);
+  assert.notEqual(replacement.hash, tx.hash);
+  assert.equal(replacement.content.to, tx.content.to);
+  assert.equal(replacement.content.nonce, tx.content.nonce);
+  assert.deepEqual(chain.makeBlock([replacement]).executed, [replacement.hash]);
+  chain.later();
+  c.storageProgram = nodeStorageAnswer(replacement, { createdByTx: replacement.hash, interactionTxs: [replacement.hash] });
+  const included = await c.world.readback(replacement.hash);
+  assert.equal(included.disposition, 'included');
+  assert.equal(included.receipt.hash, replacement.hash);
+  assert.deepEqual(c.calls, { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 });
+  return replacement;
+}
+
+test('a forgotten resend holds through the higher confirmation window and its replacement lands once', async t => {
+  const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));
+  c.referenceBlock = R + 4;
+  c.answer = droppedAt(c.referenceBlock);
+  await sentAgainAfterGap(c, tx);
+  const replacement = await proveAndReplace(c, tx, LAST + 4);
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(tx), JSON.stringify(replacement)]);
+});
+
+test('the older unknown status and a miss through R+11 still require proof from the closing head', async t => {
+  const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));
+  c.elapsedMs = GAP;
+  c.answer = message => message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST }) : undefined;
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  const replacement = await proveAndReplace(c, tx, LAST, LAST + 2);
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(replacement)]);
+});
+
 test('recovery searches through the signed reference plus 11 when the confirmation is lower', async (t) => {
   const c = await boundedCreateWorld(t), sent = [];
   c.referenceBlock = R;
@@ -200,13 +267,13 @@ test('recovery searches through the signed reference plus 11 when the confirmati
   assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
   through++;
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'));
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'resend_not_due'));
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
-  assert.deepEqual(sent, [JSON.stringify(tx), JSON.stringify(tx)]);
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  const replacement = await proveAndReplace(c, tx, through);
+  assert.deepEqual(sent, [JSON.stringify(tx), JSON.stringify(replacement)]);
 });
 
-test('recovery resends once per gap on a current 404 status at R+11 and refuses below R+11 and on near misses', async (t) => {
+test('a current 404 at R+11, a shorter search and near misses all hold the write until its own proof allows one replacement', async (t) => {
   const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
   c.elapsedMs = GAP;
   c.answer = (message) => (message === 'getTransactionStatus' ? currentUnknownStatus(LAST - 1)
@@ -224,10 +291,10 @@ test('recovery resends once per gap on a current 404 status at R+11 and refuses 
   c.answer = (message, call) => (message === 'getTransactionStatus' ? currentUnknownStatus(LAST)
     : message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST })
     : message === 'broadcastTx' ? mempoolReply(call.data.response.data.transaction.hash) : undefined);
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'));
-  assert.deepEqual(await c.world.recover(tx), answered(tx, 'resend_not_due'));
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'one resend in this gap');
-  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(tx)], 'the same signed bytes');
+  assert.deepEqual(await c.world.recover(tx), answered(tx, 'write_not_clearly_unknown'));
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  const replacement = await proveAndReplace(c, tx, LAST);
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(replacement)]);
 });
 
 test('a storage write that appears after two current 404 misses is read back pending twice and then included once without resending', async (t) => {
@@ -333,22 +400,23 @@ test('a storage write whose block has no recorded result yet stays pending until
 });
 
 test('an unclear reply to a resend does not overwrite the saved submission or stage', async (t) => {
-  const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
-  const [beforeLane, beforeIntent] = await rows(c, tx);
-  assert.deepEqual([beforeLane.stage, beforeLane.storageWriteSubmission, beforeLane.storageWriteSubmissionProfile],
-    ['broadcast-accepted', 'accepted', beforeIntent.storageWriteSubmissionProfile]);
   const unclearReplies = [
-    ['an unbound mempool reply', () => unboundMempoolReplies(tx.hash)[0][1]],
+    ['an unbound mempool reply', hash => unboundMempoolReplies(hash)[0][1]],
     ['a non-validator refusal', () => notValidatorReply()],
     ['an unrecognized 200 body', () => ({ result: 200, response: { message: 'TEST-unclear' }, require_reply: false, extra: null })],
   ];
-  let gap = GAP;
   for (const [label, reply] of unclearReplies) {
-    c.answer = (message) => (message === 'getTxByHash' ? notFound({ reason: 'not_found', checkedThroughBlock: LAST })
-      : message === 'broadcastTx' ? reply() : undefined);
-    c.elapsedMs += gap;
-    gap *= 2;
+    const { c, tx } = await sendAnswered(t, (hash) => mempoolReply(hash));
+    const [beforeLane, beforeIntent] = await rows(c, tx);
+    assert.deepEqual([beforeLane.stage, beforeLane.storageWriteSubmission, beforeLane.storageWriteSubmissionProfile],
+      ['broadcast-accepted', 'accepted', beforeIntent.storageWriteSubmissionProfile]);
+    const dropped = droppedAt(R);
+    c.answer = message => message === 'broadcastTx' ? reply(tx.hash) : dropped(message);
+    c.elapsedMs = GAP;
     assert.deepEqual(await c.world.recover(tx), answered(tx, 'sent_again'), label);
+    c.elapsedMs += 2 * GAP;
+    assert.deepEqual(await c.world.recover(tx), answered(tx, 'not_sent_again'), label);
+    assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(tx)], label);
     for (const row of await rows(c, tx)) {
       assert.deepEqual([row.stage, row.storageWriteSubmission, row.storageWriteSubmissionProfile],
         ['broadcast-accepted', 'accepted', beforeIntent.storageWriteSubmissionProfile], `${label}: saved submission stays accepted`);

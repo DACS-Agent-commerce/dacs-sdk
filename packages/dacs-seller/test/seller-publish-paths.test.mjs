@@ -60,7 +60,12 @@ test('the publish trace counts a direct seller CREATE pass over the real session
 
   assertReadsClassified(trace, { since });
   const windows = trace.createWindows(OPERATION_ID, { since });
-  assertCalibratedTail(windows);
+  assertCalibratedTail(windows, { phases: ['confirmTx', 'broadcastTx'] });
+  // The direct key path checks current authorization twice more than the two transmissions.
+  const signing = windows.sign;
+  assert.equal(signing.filter(event => event === 'kit-read').length, 1);
+  assert.deepEqual(signing.slice(signing.indexOf('kit-read') + 1),
+    ['node:getBlockByNumber', 'stop', 'ca', 'ca', 'ca', 'ca', 'sign']);
   for (const phase of GATED_PHASES) assert.equal(windows[phase].at(-1), phase === 'sign' ? 'sign' : `node:${phase}`, `the ${phase} window closes at its effect`);
 
   const events = trace.events(), details = trace.eventDetails();

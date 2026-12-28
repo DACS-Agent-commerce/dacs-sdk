@@ -102,6 +102,8 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   // Two independent passes can race over the same commands and wire journal under the host's single directory lease.
   const wrap = {
     hostSource: (source) => (commitOnSignature ? signatureCommitmentSource(source) : source)
+      // A test that moves the clock after restart can wait for the real startup pass first.
+      .replace('    finishOpenPayments();', '    agent.initialPaymentPass = finishOpenPayments();')
       .replace('createOpenPaymentPass({ agent, wire,', 'makePaymentPass({ agent, wire,')
       .replace('const finishOpenPayments =', 'const makePaymentPass = options => { agent.newPaymentPass = () => createOpenPaymentPass(options); return agent.newPaymentPass(); }; const finishOpenPayments ='),
     endpointProof: (create, options) => create({ ...options,

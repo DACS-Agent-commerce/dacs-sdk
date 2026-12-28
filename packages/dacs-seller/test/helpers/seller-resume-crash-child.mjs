@@ -5,6 +5,7 @@
 //   request (with `payment`, the logical address of a withheld payments CREATE, a payments request over that CREATE instead) with an
 //   explicit resume proof of `nonce`, and is killed as the sync of the proof ledger's directory completes after the proof's file was
 //   linked there: the proof is durably used and nothing was registered yet. Exits 1 if it was never killed;
+//   With `windowed: true` the node names its reference block window (asked-line-deployment.mjs);
 // - 'host-stop': the input is `{ jobId }`; drives a new job to its commitment request with KILL written into the data directory as
 //   the node answers the commitment CREATE's first confirmTx, reports the answer the buyer then loses, the world's snapshot and the
 //   commitment's history, and is killed;

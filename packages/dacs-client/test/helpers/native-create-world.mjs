@@ -3,6 +3,7 @@
 // killed child agree on the address and on every signed byte. The connection
 // fence queues, as a real shared connection would. No network, chain or funds.
 import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; // first: it installs the purchase-admission hook before any source module loads
+import { signedCreateContent } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createPrivateKey, createPublicKey, sign } from 'node:crypto';
 import { contentHash, finalityCommitmentAddress, FINALITY_COMMITMENT_SEPARATOR, logicalToStorageProgramName, signComponentArtifact } from '@kynesyslabs/dacs';
@@ -123,6 +124,14 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
 
   /** The signed admitted CREATE of one job at one account nonce. */
   async function makeCreate(jobId, nonce, signedReference) {
+    return buildCreate(jobId, nonce, signedReference);
+  }
+
+  async function makeCreateAt(jobId, nonce, referenceBlock) {
+    return buildCreate(jobId, nonce, undefined, referenceBlock);
+  }
+
+  async function buildCreate(jobId, nonce, signedReference, referenceBlock) {
     const logicalAddress = finalityCommitmentAddress(jobId);
     const artifact = await signComponentArtifact({ finalityCommitmentVersion: '1', jobId, agreementHash: 'a'.repeat(64),
       listingRef: { listingId: 'lock-order', version: 1, contentHash: 'b'.repeat(64) }, parties: [`did:demos:agent:${'b'.repeat(64)}`, wallet.claim],
@@ -134,6 +143,7 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
     Object.assign(tx.content.data[1].metadata, { artifactKind: 'FinalityCommitmentRecord', contentHash: contentHash(artifact),
       networkBinding: structuredClone(capability.profile('https://wallet.test').transportBinding),
       artifactBinding: { version: '1', policy: DEVNET_DEMO_ARTIFACT_POLICY, authority: capability.profile('https://wallet.test').demoArtifactPublication.authority, artifactKind: 'FinalityCommitmentRecord', jobId, logicalAddress, writer: wallet.claim } });
+    if (referenceBlock !== undefined) tx.content = signedCreateContent(tx.content, { referenceBlock });
     tx.hash = sha(JSON.stringify(tx.content));
     tx.signature = { type: 'ed25519', data: wallet.signHex(tx.hash) };
     return tx;
@@ -141,6 +151,13 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
 
   return {
     capability, wallet, owner, sent, laneKey, reservationKey, makeCreate,
+    makeCreateAt,
+    /** Seed matching rows and history after a confirmation at the given block. */
+    async retainConfirmed(tx, stage, referenceBlock) {
+      await this.retain(tx, stage, { signed: true, confirmedReference: referenceBlock });
+    },
+    /** Bring subsequent authenticated requests up to the test clock after advancing it. */
+    syncAuthClock() { stamp = Math.max(stamp, now() - NOW); },
     /** Seeds the lane and intent rows of an issued `tx` as a prior run left them; with `signed` the boundary's history also holds its signed bytes.
      * `tries` is the rows' `storageWriteTries`, by default one that is due at once; `null` leaves it out, as rows from before the member have it. */
     async retain(tx, stage, { signed = false, tries = { count: 0, lastAt: 0 }, confirmedReference } = {}) {

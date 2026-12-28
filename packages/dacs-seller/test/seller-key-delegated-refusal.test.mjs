@@ -239,10 +239,10 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/helpers/seller-resume-host-world.mjs': 1 + 1,
     'packages/dacs-seller/test/helpers/kit-guard-admitted-worlds-start-resume.mjs': 1,
     'packages/dacs-seller/test/helpers/kit-guard-admitted-worlds-withheld-recorded.mjs': 2,
-    'packages/dacs-seller/test/helpers/seller-resume-crash-child.mjs': 1,
+    'packages/dacs-seller/test/helpers/seller-resume-crash-child.mjs': 1 + 1, // Windowed wrapper and its call.
     'packages/dacs-seller/test/cli-approvals.test.mjs': 1,
     'packages/dacs-seller/test/paid-claim-approval-wait.test.mjs': 1 + 1,
-    'packages/dacs-seller/test/seller-commitment-resume.test.mjs': 19,
+    'packages/dacs-seller/test/seller-commitment-resume.test.mjs': 19 + 1 + 1, // Windowed wrapper and the no-window control.
     'packages/dacs-seller/test/seller-delivery-resume.test.mjs': 21,
     'packages/dacs-seller/test/seller-explicit-resume.test.mjs': 2,
     'packages/dacs-seller/test/seller-resume-hint.test.mjs': 2,
@@ -571,7 +571,7 @@ test('the buyer verifies the saved commitment replay and waits before asking und
   const { effectBoundary } = testEffectBoundary({ binding });
   const store = f.store();
   const context = createWireContext({ binding, agent, signer, effectBoundary, store, journal, tp1Network: { connection: () => LOCAL },
-    now, ready: () => true, requireDelegation: true, readCommitmentReceipt: assert.fail, reservations: { reserveCoordinated: f.reserve } });
+    now, ready: () => true, stopped: () => false, requireDelegation: true, readCommitmentReceipt: assert.fail, reservations: { reserveCoordinated: f.reserve } });
   const auth = wireAuthenticator(context, agent);
   await f.reserve(await f.admit(f.payload({ agreementHash, listingPin })));
 

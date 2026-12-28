@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { readFileSync } from 'node:fs';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { nodeHistoryPage, nodeStorageAnswer, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
@@ -15,7 +16,7 @@ async function prepared(t, stop, delivery) {
     },
     readAgreementDelivery: delivery === 'unconfigured' ? undefined : ({ operationId }) => {
       reads += 1;
-      assert.equal(w.db.isTransaction, true);
+      assert.equal(inTransaction(w.db), true);
       if (delivery === 'unreadable') throw new Error('delivery unavailable');
       const row = w.db.prepare('SELECT state, hash AS requestHash FROM requests WHERE id = ?').get(operationId);
       return { operationId, complete: true, delivery: row ? { ...row } : null };

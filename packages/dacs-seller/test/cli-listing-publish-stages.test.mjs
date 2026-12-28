@@ -13,7 +13,7 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { chainFile, commandWorld, fixtureIdentity, openedPublication, stopCallKind, storeDraft, storeIntent } from './helpers/listing-publish-command-world.mjs';
-import { losingNode } from './helpers/lost-write-node.mjs';
+import { losingNode, reportDropped } from './helpers/lost-write-node.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 
 const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
@@ -646,10 +646,12 @@ test('a receiver that accepts the CREATE and loses the answer leads to readback,
 });
 
 test('listing publish sends a lost Listing again when it is due, with no new signature or approval', async (t) => {
-  const realNow = Date.now, MINUTE = 60_000;
+  const realNow = Date.now, MINUTE = 60_000, deployment = windowDeployment(t);
   for (const lost of ['forgotten', 'refused']) {
     let offset = 0;
-    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t), control = losingNode(w, { next: lost });
+    const clock = t.mock.method(Date, 'now', () => realNow() + offset), w = await commandWorld(t, { deployment });
+    Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
+    const control = losingNode(w, { next: lost });
     // The node lists no program for a write it does not have.
     const losing = w.node.reply;
     w.node.reply = (row) => (w.node.applied.size === 0 && row.body?.params?.[0]?.message === 'searchStoragePrograms' ? jsonResponse(ok([])) : losing(row));
@@ -667,6 +669,10 @@ test('listing publish sends a lost Listing again when it is due, with no new sig
     assert.ok(wait > 9 * MINUTE && wait <= 10 * MINUTE, `${lost}: ten minutes after the first send`);
     assert.deepEqual(effectsOf(w), ONE_OF_EACH, `${lost}: nothing is signed or sent before that`);
     offset = 10 * MINUTE;
+    // Unknown is insufficient even when due. Only a drop with a search through this head permits the resend.
+    assert.equal((await runCommand(w)).error?.code, 'listing_publication_unresolved');
+    assert.deepEqual(effectsOf(w), ONE_OF_EACH, lost);
+    reportDropped(w.node, first.hash);
     control.next = 'lands';
     const landed = await runCommand(w);
     assert.equal(landed.error, null, lost);

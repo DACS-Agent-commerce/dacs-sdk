@@ -1,11 +1,11 @@
-// A storage CREATE reads the chain before it asks for confirmation. After the confirmation the node receives only its
-// broadcast (or a recovery's resend), plus one getNetworkInfo read for the signature-domain check when the kept
-// answer is past its lifetime by then. The confirmation's reference block is kept with the write and handed back. The
-// real transport, boundary and durable journal run against a scripted TEST node. No network, chain or funds.
+// First broadcast may need a fresh signature domain. A dropped commitment also repeats the node's drop,
+// index, nonce and window checks after confirmation. The real transport, boundary and durable journal run
+// against a scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { completePaymentPasses } from '../src/wallet/native-dispatch-history.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
+import { assertIncluded, droppedAt, sendCommitment } from './helpers/dropped-create.mjs';
 import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 
 // The transport reuses an inactive signature-domain answer for 60 s and a lease lasts 30 s: the second lease starts
@@ -13,7 +13,16 @@ import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 const ANSWER_LIFETIME_MS = 60_000, SECOND_LEASE_AT_MS = 31_000;
 // A recovery sends the same bytes again no sooner than one gap after the last send.
 const GAP = 10 * 60_000;
-const FIRST_REFERENCE_BLOCK = 41, RECONFIRMED_REFERENCE_BLOCK = 57, LATER_REFERENCE_BLOCK = 73;
+const FIRST_REFERENCE_BLOCK = 41, RECONFIRMED_REFERENCE_BLOCK = 43, LATER_REFERENCE_BLOCK = 45;
+const dropChecks = ['getTransactionStatus', 'getTxByHash', 'getAddressNonce', 'getNetworkInfo', 'getLastBlockNumber'];
+
+async function droppedCommitment(t, first = FIRST_REFERENCE_BLOCK) {
+  const c = await boundedCreateWorld(t);
+  c.answer = droppedAt(first);
+  const tx = await sendCommitment(c, JOB_IDS[0], first);
+  c.answer = droppedAt(Math.max(first, RECONFIRMED_REFERENCE_BLOCK));
+  return { c, tx };
+}
 
 // Records every request the TEST node receives, in order. `atConfirmation()` runs when the node is asked to confirm.
 function recordNodeRequests(c, atConfirmation = () => {}) {
@@ -22,7 +31,7 @@ function recordNodeRequests(c, atConfirmation = () => {}) {
   return seen;
 }
 const after = (seen, message) => seen.slice(seen.indexOf(message) + 1);
-// All the node may receive after a confirmation: the one write, preceded by a getNetworkInfo read only when the kept
+// All the node may receive after a first confirmation: the one write, preceded by a getNetworkInfo read only when the kept
 // signature-domain answer is past its lifetime by then.
 const afterConfirmation = (stale) => (stale ? ['getNetworkInfo', 'broadcastTx'] : ['broadcastTx']);
 const rows = async (c, tx) => [await c.journal.get(c.world.laneKey), await c.journal.get(`devnet/native-transfer/${tx.hash}`)];
@@ -47,15 +56,15 @@ for (const stale of [false, true]) {
     for (const row of await rows(c, tx)) assert.equal(row.storageWriteReferenceBlock, FIRST_REFERENCE_BLOCK);
   });
 
-  test(`a CREATE recovery reads the node before its confirmation and after it sends only the resend, ${stale ? 'with one getNetworkInfo read as the kept answer is past its lifetime' : 'with no read while the kept answer is current'}`, async (t) => {
-    const c = await boundedCreateWorld(t), { tx } = await c.send(JOB_IDS[0], 1);
+  test(`a CREATE recovery checks the drop before confirmation and again before the resend, ${stale ? 'with one domain refresh after expiry' : 'with no domain refresh while current'}`, async (t) => {
+    const { c, tx } = await droppedCommitment(t);
     c.referenceBlock = RECONFIRMED_REFERENCE_BLOCK;
     c.elapsedMs = GAP;
     const seen = recordNodeRequests(c, () => { if (stale) c.elapsedMs = GAP + ANSWER_LIFETIME_MS; });
     assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'sent_again' });
     assert.equal(c.calls.broadcastTx, 2, 'the resend is sent');
-    assert.ok(seen.includes('getTransactionStatus') && seen.includes('getAddressNonce'), 'the absence reads still happen');
-    assert.deepEqual(after(seen, 'confirmTx'), afterConfirmation(stale), 'nothing else reaches the node after the confirmation');
+    assert.deepEqual(seen.slice(seen.indexOf('getTransactionStatus'), seen.indexOf('confirmTx')), [...dropChecks, 'getNetworkInfo']);
+    assert.deepEqual(after(seen, 'confirmTx'), [...(stale ? ['getNetworkInfo'] : []), ...dropChecks, 'broadcastTx']);
     for (const row of await rows(c, tx)) assert.equal(row.storageWriteReferenceBlock, RECONFIRMED_REFERENCE_BLOCK, 'the kept reference block is the reconfirmation\'s');
   });
 }
@@ -108,9 +117,7 @@ test('a storage CREATE confirmed without a reference block reports it absent and
 });
 
 test('a CREATE recovery replaces the kept reference block with its exact-byte reconfirmation', async (t) => {
-  const c = await boundedCreateWorld(t);
-  c.referenceBlock = FIRST_REFERENCE_BLOCK;
-  const { tx } = await c.send(JOB_IDS[0], 1);
+  const { c, tx } = await droppedCommitment(t);
   c.referenceBlock = RECONFIRMED_REFERENCE_BLOCK;
   c.elapsedMs = GAP;
   await c.world.recover(tx);
@@ -120,9 +127,7 @@ test('a CREATE recovery replaces the kept reference block with its exact-byte re
 });
 
 test('a CREATE recovery whose confirmation fails its checks keeps the first reference block', async (t) => {
-  const c = await boundedCreateWorld(t);
-  c.referenceBlock = FIRST_REFERENCE_BLOCK;
-  const { tx } = await c.send(JOB_IDS[0], 1);
+  const { c, tx } = await droppedCommitment(t);
   c.referenceBlock = -1;
   c.elapsedMs = GAP;
   assert.equal((await c.world.recover(tx)).reason, 'resend_not_confirmed');
@@ -140,21 +145,22 @@ test('a storage CREATE whose chain read fails before its confirmation sends no c
   assert.equal(c.calls.broadcastTx, 0);
 });
 
-test('a crash between the count of a resend on the intent and on the lane leaves readback with the reconfirmed reference block, and the bytes wait for the next gap', async (t) => {
-  const c = await boundedCreateWorld(t);
-  c.referenceBlock = FIRST_REFERENCE_BLOCK;
-  const { tx } = await c.send(JOB_IDS[0], 1);
+test('a crash between the count of a resend on the intent and on the lane leaves readback with the reconfirmed reference block, and consumes the only resend', async (t) => {
+  const { c, tx } = await droppedCommitment(t);
   c.referenceBlock = RECONFIRMED_REFERENCE_BLOCK;
   c.putFault = (key, value) => key.startsWith('devnet/native-wallet/') && value.storageWriteResends === 1;
   c.elapsedMs = GAP;
   await c.world.recover(tx);
   c.restart();
   assert.equal((await c.world.readback(tx.hash)).referenceBlock, RECONFIRMED_REFERENCE_BLOCK);
-  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'resend_not_due' });
-  assert.equal(c.calls.broadcastTx, 1, 'the counted resend is not sent inside the next gap');
-  c.elapsedMs = 3 * GAP;
-  assert.equal((await c.world.recover(tx)).reason, 'sent_again');
-  assert.equal(c.calls.broadcastTx, 2);
+  assert.deepEqual((await rows(c, tx)).map(row => row.storageWriteResends ?? 0), [0, 1]);
+  for (const elapsed of [GAP, 3 * GAP]) {
+    c.elapsedMs = elapsed;
+    assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'not_sent_again' });
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 }, 'a counted resend never goes out again');
+  }
+  await assertIncluded(c, tx, RECONFIRMED_REFERENCE_BLOCK + 1);
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
 });
 
 test('a CREATE confirmation retained before a restart keeps its reference block and the restart broadcasts nothing', async (t) => {
@@ -219,9 +225,7 @@ test('a payment dispatch needs its latest confirmation to be acknowledged', () =
 
 test('a CREATE resend keeps the highest confirmed reference block', async t => {
   for (const height of [null, FIRST_REFERENCE_BLOCK]) {
-    const c = await boundedCreateWorld(t);
-    c.referenceBlock = LATER_REFERENCE_BLOCK;
-    const { tx } = await c.send(JOB_IDS[0], 1);
+    const { c, tx } = await droppedCommitment(t, LATER_REFERENCE_BLOCK);
     c.referenceBlock = height;
     c.elapsedMs = GAP;
     const answer = await c.world.recover(tx);

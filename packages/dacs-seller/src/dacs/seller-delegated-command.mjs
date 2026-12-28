@@ -327,12 +327,23 @@ function pendingPaymentId(tx, row, { now, inFlight, seller }, { signed, pending,
   // An ordinary report can recover the wire after a resume stops. Link the ended
   // report to its predecessor through the two recorded attempts under this lock.
   function reportedAgain(payment, holder) {
-    if (payment.state !== 'resuming' || payment.text !== null || payment.pointer !== null ||
+    const unanswered = payment.state === 'resuming' && payment.text === null;
+    const progress = payment.state === 'completed' && holder.progress === 1;
+    if (!(unanswered || progress) || payment.pointer !== null ||
         holder.envelope === null || holder.expiresAt > time || last.state !== 'ended' || !(last.attempt > 0)) return false;
     const report = [...signed, ...pending].find(other => other.pointer === null && other.resumedBy === null &&
       matches(other) && attemptHash(other) === last.requestHash);
     if (!report || active(report.requestId) || !(report.state === 'suspended' && report.scope === pointer ||
         report.state === 'pending' && report.text === null && report.scope === null)) return false;
+    // A slow resume can answer with signed progress before the operator declines.
+    // An unanswered report cannot replace that owner until both requests expire.
+    // Require the same two recorded attempts as for an interrupted dispatch.
+    if (progress && report.state !== 'pending') return false;
+    if (holder.progress === 1 && report.state === 'pending' &&
+        (signed.length || payment.nonce !== commandNonce(payment) || report.revision !== 2 ||
+          report.status !== null || report.peerHeader !== null || report.derivedHeader !== null ||
+          !Number.isSafeInteger(report.expiresAt) || report.expiresAt <= 0 || report.expiresAt > time ||
+          !available.some(candidate => candidate.requestId === report.requestId))) return false;
     const recorded = (command, attempt) => {
       const request = JSON.parse(command.envelope).payload;
       if (request.seller !== seller || command.nonce !== commandNonce(command) || wireOperationBinding(request) !== last.binding) return false;

@@ -1,3 +1,4 @@
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import fs from 'node:fs';
@@ -5,13 +6,30 @@ import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, T0, fixtureClaim, jsonResponse, sellerPublications } from './helpers/seller-node-wallet-world.mjs';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
+import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
+import { storeOver } from './helpers/suspension-world.mjs';
 import { seamedSellerHost } from './helpers/delegated-custody-fixture.mjs';
 
+const { composeSellerApproval, createExactOperatorApproval } = await import('../src/devnet-demo/operator-approval.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const limited = { timeout: 300_000 };
+
+// The replay node defaults to a heightless miss. Only the absent original gets
+// rc.33's two answers through the current head. Let every other read reach the node.
+function reportMissingCreate(r, hash) {
+  r.world.addReply(({ body }) => {
+    const call = body.params?.[0], checkedThroughBlock = r.node.head;
+    if (call?.data?.hash !== hash || r.node.applied.has(hash)) return undefined;
+    if (call.message === 'getTransactionStatus') return jsonResponse({ result: 404, require_reply: false,
+      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+    if (call.message === 'getTxByHash') return jsonResponse({ result: 404, require_reply: false,
+      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+    return undefined;
+  });
+}
 
 // Put KILL in place at the stop read after the transport durably claimed the broadcast, before its request.
 async function stopAtSend(t, r, jobId, address, stop) {
@@ -46,7 +64,7 @@ for (const mode of ['late report', 'seller recovery', 'stop in force']) {
   test(`a paid Deliverable held at the last send check follows the current stop on ${mode} after restart`, limited, async (t) => {
     let agent;
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
-    const r = await resumeHostWorld(t, { startHost: host.startSellerHost });
+    const r = await resumeHostWorld(t, { deployment: windowDeployment(t), startHost: host.startSellerHost });
     const jobId = resumeJob(601), address = deliverableAddress(jobId);
     const stop = join(r.files.dataDirectory, 'KILL');
     if (mode === 'seller recovery') await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
@@ -77,7 +95,7 @@ for (const mode of ['late report', 'seller recovery', 'stop in force']) {
 
 for (const addressFor of [deliverableAddress, deliveryEvidenceAddress]) {
   test(`a paid claim continues the signed ${addressFor.name} after a confirmation outage`, limited, async (t) => {
-    const r = await resumeHostWorld(t), jobId = resumeJob(603), address = addressFor(jobId);
+    const r = await resumeHostWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(603), address = addressFor(jobId);
     const remove = r.world.addReply(({ body }) => {
       const call = body.params?.[0];
       if (call?.extra === 'confirmTx' && call.data.content.data[1].metadata?.logicalAddress === address) throw new Error('TEST no confirmation');
@@ -102,7 +120,7 @@ for (const addressFor of [deliverableAddress, deliveryEvidenceAddress]) {
 }
 
 test('a stop before confirmation holds the signed Deliverable for a scoped resume', limited, async (t) => {
-  const r = await resumeHostWorld(t), jobId = resumeJob(604), address = deliverableAddress(jobId);
+  const r = await resumeHostWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(604), address = deliverableAddress(jobId);
   const stop = join(r.files.dataDirectory, 'KILL'), stat = fs.lstatSync;
   let signed;
   const hook = t.mock.method(fs, 'lstatSync', (path, ...args) => {
@@ -142,7 +160,7 @@ for (const mode of ['late report', 'seller recovery']) {
   test(`an ordinary claim between a withheld stop and ${mode} still delivers the replacement once after the window`, limited, async (t) => {
     let agent;
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
-    const r = await resumeHostWorld(t, { startHost: host.startSellerHost });
+    const r = await resumeHostWorld(t, { deployment: windowDeployment(t), startHost: host.startSellerHost });
     const jobId = resumeJob(mode === 'late report' ? 605 : 606), address = deliverableAddress(jobId);
     const stop = join(r.files.dataDirectory, 'KILL');
     await stopAtSend(t, r, jobId, address, stop);
@@ -152,8 +170,10 @@ for (const mode of ['late report', 'seller recovery']) {
     r.node.head = closing;
     r.clock.advance(PAST_LEASE_MS + 600_000);
     await r.restart();
+    reportMissingCreate(r, signed.hash);
     // First pass after the window saves the closing block; after the proof window the ordinary claim records an unsigned replacement.
     await r.payment(jobId);
+    assert.deepEqual(r.broadcasts(jobId, address), []);
     r.node.head = closing + 16;
     r.clock.advance(PAST_LEASE_MS);
     const ordinary = await r.payment(jobId);
@@ -171,11 +191,51 @@ for (const mode of ['late report', 'seller recovery']) {
   });
 }
 
+// The commitment fixture projects an unpaid order. Here the policy must see the
+// buyer's included transfer and the same Agreement after the driver restarts.
+async function paidPolicyWorld(t, startHost) {
+  const seller = await fixtureClaim(), purchases = new Map(), hashes = new Map();
+  let r;
+  const approval = (directory) => {
+    const sourceBinding = {};
+    let pin = null;
+    const policy = createExactOperatorApproval({ now: () => r?.clock.now() ?? T0, maxTotalOs: '50000000000',
+      evidencePath: join(directory, APPROVAL_LEDGER), sellerApproval: { mode: 'policy' },
+      policy: { seller, address: '0x' + seller.slice('did:demos:agent:'.length), sourceBinding,
+        artifactAuthority: sellerPublications().demoArtifactPublication.authority, listingPin: () => pin,
+        paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3, deliveredPayloadHash: (id) => hashes.get(id) ?? null,
+        resolvePurchase: async (jobId) => {
+          const state = r?.world.driver.state(jobId);
+          if (state?.agreement) purchases.set(jobId, state);
+          const order = purchases.get(jobId);
+          if (!order) return null;
+          const { agreement, agreementHash, amountOs, txHash } = order;
+          const { listingId, version, contentHash } = agreement.listingRef;
+          pin = { listingId, version, contentHash };
+          const transfer = txHash && new Map(r.snapshot().paid.payments.transfers).get(txHash);
+          return { jobId, seller, buyer: buyer.claim, listingPin: pin, sourceBinding: { ...sourceBinding },
+            verifiedAgreementBinding: { ...sourceBinding }, agreementHash, amountOs, paymentObserved: Boolean(transfer),
+            paymentTxRef: transfer ? { kind: 'demos', txHash, blockNumber: transfer.blockNumber } : null, prePaymentOpen: true };
+        } } });
+    t.after(() => policy.stop());
+    const composed = composeSellerApproval({ mode: 'policy', policy, manual: async () => true });
+    const approve = Object.assign(async (request) => {
+      if (!Object.keys(sourceBinding).length) Object.assign(sourceBinding, request.content.networkBinding);
+      const accepted = await composed(request);
+      if (accepted === true && request.content.artifactKind === 'Deliverable') hashes.set(request.content.jobId, request.content.deliveryBinding.payloadHash);
+      return accepted;
+    }, composed);
+    return { approve, approvalMode: 'policy' };
+  };
+  r = await resumeHostWorld(t, { deployment: windowDeployment(t), approval, startHost });
+  return r;
+}
+
 for (const mode of ['late report', 'seller recovery']) {
   test(`an ordinary claim after an unwithheld stop ends its approval lets ${mode} clear the suspension and deliver once`, limited, async (t) => {
     let agent;
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
-    const r = await resumeHostWorld(t, { approval: 'policy', startHost: host.startSellerHost });
+    const r = await paidPolicyWorld(t, host.startSellerHost);
     const jobId = resumeJob(mode === 'late report' ? 607 : 608), address = deliverableAddress(jobId);
     const stop = join(r.files.dataDirectory, 'KILL'), stat = fs.lstatSync;
     let saved = false;
@@ -197,7 +257,18 @@ for (const mode of ['late report', 'seller recovery']) {
       if (call?.extra === 'confirmTx' && call.data.content.data[1].metadata?.logicalAddress === address) throw new Error('TEST no confirmation');
     });
     syncBuiltinESMExports();
-    try { await r.pay(jobId); } finally {
+    let operationId;
+    try {
+      await r.pay(jobId);
+      const history = await r.history(jobId, address);
+      assert.equal(history.at(-1).state, 'confirm-unknown');
+      operationId = history.at(-1).operationId;
+      // A failed confirmation can end the first pass before its next stop read.
+      // Enter the same operation under KILL so its real fence records the stop.
+      await assert.rejects(r.world.port.runCreate({ operationId, lane: 'seller-wallet', operationClass: 'job-create',
+        currentAuthorization: () => true }, () => assert.fail('the stopped pass ran')), { code: 'seller_stopped' });
+      assert.equal((await storeOver(r.files.dataDirectory).latest(operationId)).state, 'suspended');
+    } finally {
       remove();
       hook.mock.restore();
       syncBuiltinESMExports();
@@ -211,6 +282,7 @@ for (const mode of ['late report', 'seller recovery']) {
     r.node.head = closing;
     r.clock.advance(PAST_LEASE_MS + 600_000);
     await r.restart();
+    reportMissingCreate(r, signed.hash);
     await r.world.port.artifactAnchor.reconcileApprovals();
     r.node.head = closing + 16;
     await r.world.port.artifactAnchor.reconcileApprovals();
@@ -224,6 +296,7 @@ for (const mode of ['late report', 'seller recovery']) {
     assert.equal(sent.length, 1);
     assert.notEqual(sent[0].hash, signed.hash);
     assert.equal((await r.world.port.artifactAnchor.readRetained({ logicalAddress: address, artifactKind: 'Deliverable' })).status, 'present');
+    assert.equal((await storeOver(r.files.dataDirectory).latest(operationId)).state, 'resumed');
     const before = r.effects();
     await ask();
     assert.deepEqual(r.effects(), before);

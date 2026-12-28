@@ -11,6 +11,7 @@ import * as core from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_DOMAINS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, evidenceInput, inWalletPass, jsonResponse, privateDataDirectory, replyTo, runWalletChild, sellerApproval, sellerWalletWorld,
   spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { answerDropped } from './helpers/dropped-write-node.mjs';
 import { walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { approvingChainJournal, causeCodes, heldOperator, holdableStop, journalOverAdapter, journalOverPass, manualSellerApproval,
@@ -1467,8 +1468,13 @@ test('the payment-evidence lane sends again only the exact retained CREATE under
   assert.ok((await settled(evidenceAt(journal, input))).error, 'the node\'s chain check refuses before sending');
   world.node.reply = searchedThroughHead(world.node);
   assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx, broadcastTx: before.broadcastTx }, 'nothing was sent');
+  await assert.rejects(evidenceAt(journal, input), { code: 'retained_transaction_invalid' }, 'unknown is not a drop on this build');
+  assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx });
+  assert.deepEqual(await journal.readSignedProjection(input), kept);
+  answerDropped(world.node);
+  const dropped = counts();
   assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: kept.hash }, 'under fresh checks the kept CREATE goes out again');
-  assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 }, 'once');
+  assert.deepEqual(executeCounts(world.node), { confirmTx: dropped.confirmTx + 1, broadcastTx: dropped.broadcastTx + 1 }, 'once');
   assert.deepEqual(world.node.broadcasts.at(-1), kept, 'as its exact bytes');
   let duplicates = 0;
   replyTo(world.node, 'broadcastTx', () => { duplicates++; return jsonResponse({ result: 400, response: 'TEST-duplicate' }); });
@@ -1575,6 +1581,7 @@ test('a failed or lost commit between signCreate and the stored row sends nothin
   const kept = await journal.readSignedProjection(input);
   assert.ok(kept, 'the stored bytes are kept');
   assert.deepEqual({ asked: ledger.prepared.length, signatures: signatures.length }, { asked, signatures: 1 }, 'no ledger ask and no new signature');
+  answerDropped(world.node);
   assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: kept.hash }, 'the committed row is sent again under fresh authorization');
   assert.deepEqual(world.node.broadcasts, [kept, kept], 'as the identical CREATE each time');
   assert.equal(signatures.length, 1);

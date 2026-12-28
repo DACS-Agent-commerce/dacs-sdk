@@ -78,7 +78,7 @@ test('a new order without room is refused before anything is stored or signed, t
   assert.equal((await r.commit(B)).body.status, 'committed');
 });
 
-test('the journal waits for retired slots and has room for the next order after restart', async (t) => {
+test('retiring slots leaves the signed rows charged and the next order needs room beside them after restart', async (t) => {
   const r = await hostWithRoom(t, ORDER_ROWS);
   assert.equal((await r.pay(A)).body.delivery.status, 'delivered');
   const { dataDirectory } = r.files;
@@ -95,10 +95,16 @@ test('the journal waits for retired slots and has room for the next order after 
   assert.equal(slotsRetired(), false);
   assert.deepEqual(r.historyRows(), { used: ORDER_ROWS_USED, kept: 0 });
   r.clock.advance(2 * HOUR);
-  assert.deepEqual(await r.ready(), READY);
+  // Retirement returns the slots, but the history is still stored and counts toward the limit.
+  assert.deepEqual(await r.ready(), NO_ROOM);
   assert.equal(slotsRetired(), true);
-  await r.restart();
-  assert.deepEqual([r.historyRows(), journalRows(r.files.dataDirectory).history], [{ used: 0, kept: 0 }, signed]);
+  const retained = [{ used: ORDER_ROWS_USED, kept: 0 }, signed];
+  for (const extra of [0, ORDER_ROWS_USED - 1, ORDER_ROWS_USED]) {
+    setJournalLimits({ maxRecords: ORDER_ROWS + extra });
+    await r.restart();
+    assert.deepEqual([r.historyRows(), journalRows(dataDirectory).history], retained);
+    assert.deepEqual(await r.ready(), extra === ORDER_ROWS_USED ? READY : NO_ROOM);
+  }
   assert.equal((await r.commit(B)).body.status, 'committed');
 });
 

@@ -6,7 +6,7 @@ import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { test } from 'node:test';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
+import { commitment, droppedAt, retainCommitment } from './helpers/windowed-commitment.mjs';
 
 const sha = (value) => createHash('sha256').update(value).digest('hex');
 // The CREATE below is signed with a 1 DEM network fee and a 1 DEM rpc fee.
@@ -16,11 +16,12 @@ const SIGNED_DEBIT_OS = '3000000000';
 // under `feeCeilingOs`.
 async function recovered(t, feeCeilingOs) {
   const c = await boundedCreateWorld(t, { feeCeilingOs });
-  const tx = await c.world.makeCreate(JOB_IDS[0], 1);
+  const tx = await commitment(c.world);
+  c.answer = droppedAt();
   tx.content.transaction_fee = { ...tx.content.transaction_fee, network_fee: 1, rpc_fee: 1 };
   tx.hash = sha(JSON.stringify(tx.content));
   tx.signature = { type: 'ed25519', data: c.world.wallet.signHex(tx.hash) };
-  await c.world.retain(tx, 'broadcast-accepted', { signed: true });
+  await retainCommitment(c.world, c.journal, tx);
   const outcome = await c.world.recover(tx);
   return { c, tx, outcome, lane: await c.journal.get(c.world.laneKey) };
 }

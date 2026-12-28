@@ -995,18 +995,18 @@ test('in a fresh child in the seller consumer, the client entry resolved through
     const demosdkAtRefusal = demosdkModules();
     // The offline native-send control of the client's own packed test, through the client the seller resolves.
     const { generateWalletMnemonic } = await import(${JSON.stringify(installedSellerFile(app, 'src/cli/node-identity.mjs'))});
-    const rows = new Map(), journal = { get: async key => rows.get(key) ?? null, put: async (key, value) => rows.set(key, structuredClone(value)), entries: async () => [...rows],
-      withWalletLock: async (key, work) => work(), withOwnedOrAcquiredLane: async (key, work) => work(),
-      appendUnderLock: async (lane, key, value) => { if (rows.has(key)) throw Object.assign(new Error('exists'), { code: 'journal-key-exists' }); rows.set(key, structuredClone(value)); } };
+    // The durable journal commits the intent and its wallet lane together before dispatch.
+    const { openDurableWalletJournal } = await import(pathToFileURL(fromSeller.resolve('@kynesyslabs/dacs-client/wallet/durable-journal')).href);
+    const journal = openDurableWalletJournal({ path: process.argv[1], mode: 'create' });
     const session = await client.createNodeWalletSession({ admission, owner, journal, key: new TextEncoder().encode(await generateWalletMnemonic()), approve: async () => true,
       clock: { now: () => T0 }, stopped: async () => false, feeCeilingOs: '50000000000' });
     const from = session.wallet.getPublicAccount().address, to = '0x' + '2'.repeat(64), amount = '2500000000';
     const content = { type: 'native', from, to, amount, data: ['native', { nativeOperation: 'send', args: [to, amount] }], nonce: 1, timestamp: T0,
       transaction_fee: { network_fee: '0', rpc_fee: '0', additional_fee: '0', rpc_address: null } };
     const sent = await session.wallet.request({ method: 'sendTransaction', params: [{ content, signature: null, hash: '', status: '', blockNumber: null }] });
-    await session.close(); owner.close();
+    await session.close(); journal.close(); owner.close();
     console.log(JSON.stringify({ factory, demosdkAtRefusal, demosdkAfterControl: demosdkModules() > 0, sent: sent.success, broadcasts: node.broadcasts.length,
-      clientEntry: clientEntry.startsWith(realpathSync('node_modules') + '/') }));`, { nodeOptions: kitGuardLoaderOptions(app, work, { initial: 'off' }) });
+      clientEntry: clientEntry.startsWith(realpathSync('node_modules') + '/') }));`, { nodeOptions: kitGuardLoaderOptions(app, work, { initial: 'off' }), args: [join(work, 'wallet.sqlite')] });
   assert.deepEqual(answer, { factory: 'kit_operation_guard_off', demosdkAtRefusal: 0, demosdkAfterControl: true, sent: true, broadcasts: 1, clientEntry: true });
 });
 
@@ -1136,6 +1136,8 @@ test('in the installed consumer, through the documented test seams, a payment-ev
     console.log(JSON.stringify({ sent: sent.status, signPhase: passed.filter(step => step.endsWith(':sign')), stopped: stopped.includes('TEST-stopped'), stoppedSteps,
       unpassed: unpassed.includes('effect_pass_required'), kept: kept.map(row => row !== null), confirms: node.confirms.length, broadcasts: node.broadcasts.length,
       nodeOptions: process.env.NODE_OPTIONS ?? null }));`, { nodeOptions: loaderOptions, args: [dataDirectory] });
-  assert.deepEqual(answer, { sent: 'submitted', signPhase: ['authority:sign', 'stop:sign', 'check-1:sign', 'check-2:sign'], stopped: true, stoppedSteps: ['authority:sign', 'stop:sign'],
+  // The key-call journal write separates two synchronous checks of the same signing pass.
+  const checks = ['check-1:sign', 'check-2:sign'];
+  assert.deepEqual(answer, { sent: 'submitted', signPhase: ['authority:sign', 'stop:sign', ...checks, ...checks], stopped: true, stoppedSteps: ['authority:sign', 'stop:sign'],
     unpassed: true, kept: [true, false, false], confirms: 1, broadcasts: 1, nodeOptions: loaderOptions });
 });

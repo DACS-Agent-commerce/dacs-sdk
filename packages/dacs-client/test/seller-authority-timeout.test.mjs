@@ -196,7 +196,10 @@ for (const [name, route, at] of [['Agreement proposal', routes.proposals], ['com
       assertUndecidedAnswer(b, p, route, /^409 peer_request_replayed$/, { dispatches });
       const id = JSON.parse(first).requestId, retry = protocolOf(b, p).sellerRequests[sessionRequestKey(id)];
       assert.equal(dispatches.at(-1).request.requestId, id);
-      assert.equal(b.host.asked.length, beforeAsks, 'the replay stopped before another signing request');
+      // Rechecking the Agreement also asks the key about other commands. No commitment or replay may reach it.
+      const asked = b.host.asked.slice(beforeAsks);
+      assert.deepEqual(asked.filter(({ request }) => request.route === route || request.requestId === id), [],
+        'the replay stopped before another signing request for the commitment');
       assert.deepEqual([retry.undecided, retry.sentAt], [true, sent + GAP]);
       advanceTo(b, retry.sentAt + GAP - 1);
       await p.call('protocolRecheck');

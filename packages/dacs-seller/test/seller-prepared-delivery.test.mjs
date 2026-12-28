@@ -6,6 +6,7 @@ import test, { mock } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { deserialize, serialize } from 'node:v8';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { createDeliverableWalletJournal } from '../src/dacs/deliverable-wallet-journal.mjs';
 import { deliverySweep } from '../src/devnet-demo/delivery-sweep.mjs';
@@ -44,16 +45,16 @@ async function world(t, nativeOptions, wait) {
   t.after(() => journal.close());
   const read = async ({ logicalAddress, deliveryBinding }) => {
     const signedProjection = await journal.readSignedProjection({ logicalAddress });
-    if (!signedProjection) return { status: 'absent' };
+    if (!signedProjection) return { status: 'absent', reason: 'the journal has no signed Deliverable' };
     const { node, sellerKey } = host.native;
     const result = await node.reader.read(logicalAddress, { expectedWriter: sellerKey.claim, expectedArtifactKind: 'Deliverable', expectedDeliveryBinding: deliveryBinding, signedProjection });
-    return result.status === 'present' ? { ...result, signedProjection } : { status: 'absent' };
+    return result.status === 'present' ? { ...result, signedProjection } : { status: 'absent', reason: 'the Deliverable is not yet visible' };
   };
   const nativeDemDelivery = createNativeDemDeliveryCapability({
     authority: 'TEST-delivery-journal', submitAuthorized: journal.submitAuthorized, read,
     reconcile: async input => {
       const result = await read(input);
-      return result.status === 'present' ? { status: 'complete', reconciliationId: result.receipt.transactionRef.value, observedAt: result.receipt.observedAt } : result;
+      return result.status === 'present' ? { status: 'complete', reconciliationId: result.receipt.transactionRef.value, observedAt: result.receipt.blockRef.timestamp } : result;
     },
     verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) =>
       host.native.node.reader.verifyReceipt({ logicalAddress, artifact: report, receipt, receiptContentHash, deliveryBinding,
@@ -71,7 +72,8 @@ if (process.argv[2] === 'prepare') {
   for (const route of [paths.proposals, paths.commitments]) assert.equal((await ask(route)).status, 200);
   w.paymentTransfer(session);
   const payment = ask(paths.payments);
-  await waiting.promise;
+  const early = await Promise.race([waiting.promise, payment]);
+  assert.equal(early, undefined, 'payment returned before send approval');
   w.advance(PAYMENT_ANSWER_WAIT_MS);
   assert.equal((await payment).json.result.answer.reason, 'payment_in_progress');
   writeFileSync(join(options.directories.wallet, 'checkpoint'), serialize({ jobId, retained: w.native.retain(), counts: w.countsOf() }));
@@ -114,8 +116,10 @@ async function droppedDelivery(t, mode) {
   const path = join(privateDirectory(t), 'dropped.sqlite'), signed = [], sent = [], approvals = [];
   let w, journal, reference, reads = 0, readable = true;
   const node = () => w.native.node, seller = () => w.native.sellerKey;
-  const over = () => node().blockHeight() >= reference + 15 &&
-    node().retain().blocks.slice(reference, reference + 16).every(b => b.status === 'confirmed' && !b.content.ordered_transactions.includes(signed[0].hash));
+  // One execution window to the close, then a second window and the safety margin.
+  const proofHeight = () => reference + 2 * EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+  const over = () => node().blockHeight() >= proofHeight() &&
+    node().retain().blocks.slice(reference, proofHeight() + 1).every(b => b.status === 'confirmed' && !b.content.ordered_transactions.includes(signed[0].hash));
   const open = () => createDeliverableWalletJournal({
     path, readNetworkInfo: readInactiveForkNetworkInfo, now: () => w.native.clock(),
     readAccountNonce: async () => ({ nonce: node().accountNonce(seller().address), blockHeight: node().blockHeight() }),
@@ -150,12 +154,12 @@ async function droppedDelivery(t, mode) {
   t.after(() => journal?.close());
   const read = async ({ logicalAddress, deliveryBinding, report }) => {
     const signedProjection = await journal.readSignedProjection({ logicalAddress });
-    if (!signedProjection) return { status: 'absent' };
+    if (!signedProjection) return { status: 'absent', reason: 'the journal has no signed Deliverable' };
     if (node().hasTransaction(signedProjection.hash)) {
       const result = await node().reader.read(logicalAddress, { expectedWriter: seller().claim, expectedArtifactKind: 'Deliverable', expectedDeliveryBinding: deliveryBinding, signedProjection });
       return { ...result, signedProjection };
     }
-    if (!over() || mode === 'miss') return { status: 'absent' };
+    if (!over() || mode === 'miss') return { status: 'absent', reason: 'no Deliverable was found at this address' };
     if (mode === 'no proof') return deadRefusedCreate('no window review', logicalAddress);
     const input = { logicalAddress, artifactKind: 'Deliverable', artifact: report, deliveryBinding };
     const other = mode === 'other hash' || (mode === 'changed at claim' && ++reads > 1);
@@ -169,8 +173,8 @@ async function droppedDelivery(t, mode) {
       authority: 'TEST-dropped-delivery', submitAuthorized: journal.submitAuthorized, read,
       reconcile: async input => {
         const result = await read(input);
-        if (isDeadRefusedCreate(result)) return { status: 'absent' };
-        return result.status === 'present' ? { status: 'complete', reconciliationId: result.receipt.transactionRef.value, observedAt: result.receipt.observedAt } : result;
+        if (isDeadRefusedCreate(result)) return { status: 'absent', reason: result.reason };
+        return result.status === 'present' ? { status: 'complete', reconciliationId: result.receipt.transactionRef.value, observedAt: result.receipt.blockRef.timestamp } : result;
       },
       verifyReceipt: async ({ logicalAddress, report, receipt, receiptContentHash, deliveryBinding, signedProjection }) =>
         node().reader.verifyReceipt({ logicalAddress, artifact: report, receipt, receiptContentHash, deliveryBinding,
@@ -190,7 +194,8 @@ async function droppedDelivery(t, mode) {
   await pass();
   assert.deepEqual([signed.length, sent.length], [1, 1]);
   if (mode === 'included') node().receive(sent[0]);
-  for (let i = 0; i < 15; i++) node().nextBlock()();
+  for (let height = node().blockHeight(); height < proofHeight(); height++) node().nextBlock()();
+  assert.ok(node().blockHeight() >= proofHeight());
   w.advance(3_600_001);
   await (mode === 'concurrent' ? Promise.all([pass(), pass()]) : pass());
   return { w, sent, signed, approvals, reads };

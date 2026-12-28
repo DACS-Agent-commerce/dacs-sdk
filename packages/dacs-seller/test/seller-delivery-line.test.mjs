@@ -1,3 +1,4 @@
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { contentHash } from '@kynesyslabs/dacs';
@@ -14,22 +15,26 @@ const { sourceBinding } = await import('./helpers/d5-policy-fixtures.mjs');
 for (const cut of ['started', 'sending']) {
   test(`an approved delivery waits for its own transport proof after a stop at ${cut}`, { timeout: 300_000 }, async t => {
     const files = sellerFiles(t), jobId = JOBS[0];
-    await killedSeller(t, files, cut, 'delivery');
+    await killedSeller(t, files, cut, 'delivery', { windowed: true });
     const [line] = openLines(files.directory);
     assert.equal(line.walletAsked, true);
-    let unavailable = false;
-    const seller = await openSignLineWorld(t, files, { open: true, now: () => T0 + 600_000, script(node) {
+    let unavailable = false, missed = 0;
+    const seller = await openSignLineWorld(t, files, { open: true, deployment: windowDeployment(t), now: () => T0 + 600_000, script(node) {
+      Object.assign(node, { version: '1.0.0-rc.33', room10: true });
       losingNode({ node }, { next: 'lands', unsent: node.confirms[0].hash });
       const reply = node.reply;
       node.reply = row => {
-        if (unavailable && row.body?.params[0]?.message === 'getBlockByNumber') throw new Error('TEST awaiting a confirmed block');
+        if (unavailable && row.body?.params[0]?.message === 'getBlockByNumber' && row.body.params[0].data.blockNumber > 0) {
+          missed++;
+          throw new Error('TEST awaiting a confirmed block');
+        }
         return reply(row);
       };
     } });
     await seller.pay(jobId);
     const { delivery } = await seller.records(jobId), { node } = seller;
-    const [first] = node.confirms, anchor = seller.world.port.artifactAnchor;
-    const saved = () => seller.session.transport.journal.get(`devnet/native-transfer/${first.hash}`);
+    const [first] = node.confirms;
+    const saved = () => seller.world.session.transport.journal.get(`devnet/native-transfer/${first.hash}`);
     const held = () => {
       assert.deepEqual(openLines(files.directory).map(row => row.reservationId), [line.reservationId]);
       assert.deepEqual([node.confirms, node.broadcasts], [[first], []]);
@@ -37,21 +42,23 @@ for (const cut of ['started', 'sending']) {
     held();
     const session = { jobId, stage: 'native-payment-evidenced', nativeEvidenceWork: { nativeReceipt: {} } };
     await deliverySweep.run(session, () => false, async () => {
-      const read = () => anchor.readRetained(delivery);
+      const read = () => seller.world.port.artifactAnchor.readRetained(delivery);
       await passWindow(node, read);
       const closing = (await saved()).closing.block;
       assert.equal(closing.number, node.head - 16);
       node.head--;
-      await anchor.reconcileApprovals();
+      // Starting the wallet reconciles its ledger against the live transport and chain.
+      await seller.world.restart();
       held();
       node.head++;
       assert.equal(deliverySweep.proven(await read(), delivery.logicalAddress, contentHash(delivery.artifact)), true);
       assert.equal((await saved()).failure.blockNumber, closing.number);
       unavailable = true;
-      await anchor.reconcileApprovals();
+      await seller.world.restart();
       held();
+      assert.ok(missed > 0);
       unavailable = false;
-      await anchor.reconcileApprovals();
+      await seller.world.restart();
       assert.deepEqual(signLines(files.directory).ended, [{ reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' }]);
       assert.equal((await seller.publish(delivery)).status, 'present');
     });
@@ -64,7 +71,7 @@ for (const cut of ['started', 'sending']) {
 }
 
 for (const used of [false, true]) test(`a dispatched delivery at ${used ? 'a used' : 'an unused'} number ends only on the build its transport row names`, async t => {
-  const seller = await askedLineSeller(t), { chain } = seller, tx = seller.ownWrite(), told = toldLines(t), key = `devnet/native-transfer/${tx.hash}`;
+  const seller = await askedLineSeller(t, { searched: true }), { chain } = seller, tx = seller.ownWrite(), told = toldLines(t), key = `devnet/native-transfer/${tx.hash}`;
   const number = REFERENCE_BLOCK + 11, { network, chainIdentity } = sourceBinding, reason = used ? 'number-used' : 'chain-unproven';
   seller.saveSigned(tx, 'TEST-operation-delivery');
   if (used) chain.include(seller.otherWrite(), REFERENCE_BLOCK);

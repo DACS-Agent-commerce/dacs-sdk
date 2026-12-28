@@ -258,8 +258,26 @@ test('the automatic pass waits when a confirmed block lists the delivery write',
   assert.deepEqual([writes, approvals, room()], [[content.nonce], [content.nonce], 'live']);
 });
 
+// The host starts its own pass as it returns. Do not expire its lease or change the
+// chain response under it while setting up the next independent payment claim.
+async function restartAndSettle(w) {
+  await w.restart();
+  const startup = w.agent().initialPaymentPass;
+  assert.equal(typeof startup?.then, 'function');
+  await startup;
+}
+
+// The fixture is one lease (300,001 ms) past a refused write. Its own full window
+// proof is necessary but does not shorten the ten-minute confirmation interval.
+async function reachConfirmation(w, pass, writes, approvals) {
+  const before = [writes.slice(), approvals.slice()];
+  await pass();
+  assert.deepEqual([writes, approvals], before, 'a lease alone does not make the next approval due');
+  w.advance(PAST_LEASE_MS);
+}
+
 test('an interrupted delivery evidence approval needs fresh window proof after restart and leaves one live write', HELD, async t => {
-  const { w, writes, controls, over, pass } = await pendingDelivery(t, 'SettlementEvidence');
+  const { w, writes, approvals, controls, over, pass } = await pendingDelivery(t, 'SettlementEvidence');
   const [number] = writes;
   let checked = 0;
   controls.runCreate = Object.assign((operation, work) => {
@@ -268,13 +286,14 @@ test('an interrupted delivery evidence approval needs fresh window proof after r
     };
     return passThroughRunCreate(operation, work);
   }, { recordStoppedBeforePass: () => {} });
-  await w.restart();
+  await restartAndSettle(w);
   await over();
+  await reachConfirmation(w, pass, writes, approvals);
   await pass();
   assert.ok(checked > 0);
   assert.deepEqual(writes, [number]);
   controls.runCreate = undefined;
-  await w.restart();
+  await restartAndSettle(w);
   assert.ok(await w.agent().openDeliveryProblem(w.s.jobId));
   assert.deepEqual(writes, [number]);
   controls.proofRead = undefined;
@@ -287,17 +306,20 @@ test('an interrupted delivery evidence approval needs fresh window proof after r
 });
 
 test('the seller counts approved delivery writes from the retained history across restarts', HELD, async t => {
-  const { w, writes, approvals, pass, over, room } = await pendingDelivery(t, 'SettlementEvidence', 3);
+  const { w, writes, approvals, signed, pass, over, room } = await pendingDelivery(t, 'SettlementEvidence', 3);
   const [number] = writes;
   for (const count of [2, 3]) {
     await over();
+    await reachConfirmation(w, pass, writes, approvals);
     await pass();
     assert.equal(writes.length, count);
-    await w.restart();
+    await restartAndSettle(w);
     w.advance(PAST_LEASE_MS);
   }
   await over();
   await pass();
+  const [, kept] = (await w.native.anchors.journal.entries()).find(([, row]) => row.input?.artifactKind === 'SettlementEvidence');
+  assert.deepEqual([...kept.supersedes.earlier, kept.supersedes.hash], signed.slice(0, 2).map(tx => tx.hash));
   assert.deepEqual([writes, approvals], [Array(3).fill(number), Array(3).fill(number)]);
   assert.deepEqual([room(), w.effects()], ['live', delivered]);
 });
@@ -307,12 +329,14 @@ test('both delivery records share the paid order replacement limit across restar
   const [number] = writes;
   for (const count of [2, 4, 5]) {
     await over();
+    await reachConfirmation(w, pass, writes, approvals);
     await pass();
     assert.equal(writes.length, count);
-    await w.restart();
+    await restartAndSettle(w);
     w.advance(PAST_LEASE_MS);
   }
   await over();
+  await reachConfirmation(w, pass, writes, approvals);
   await pass();
   assert.deepEqual(writes, [number, number, number, number + 1, number + 1]);
   assert.deepEqual(approvals, writes);
@@ -333,7 +357,7 @@ for (const restart of [false, true]) {
     await pass();
     assert.deepEqual([await state(), approvals, room()], ['suspended', [number], 'live']);
     rmSync(join(directory, 'KILL'));
-    if (restart) await w.restart();
+    if (restart) await restartAndSettle(w);
     w.advance(PAST_LEASE_MS);
     await pass();
     w.advance(3_600_001);

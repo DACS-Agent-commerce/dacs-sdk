@@ -152,16 +152,27 @@ test('a Deliverable CREATE whose dispatch history has a gap once it is approved 
   const {w,input,capability}=await composed(),marks=[],lane=nativeWalletLaneKey(w.source.pins,w.owner);
   w.controls.request=refuse('internal_error');
   w.controls.runCreate=Object.assign(async(op,work)=>{marks.push(op.resumesUnsigned);return work({guardedSigner:sign=>sign});},{recordStoppedBeforePass:()=>{}});
+  const other=signedTransaction({from:w.owner,nonce:1,reference_block:1});
   w.controls.approval=async()=>{
-   const [[key,{operationId,...record}]]=signedHistory(signedTransaction({from:w.owner,nonce:1}),{lane,operationId:'demo/artifact/TEST-other',states:['signed']});
+   const [[key,{operationId,...record}]]=signedHistory(other,{lane,operationId:'demo/artifact/TEST-other',states:['signed']});
    await w.sourceJournal.put(key,gap?record:{...record,operationId});
   };
   await submitNativeDemDelivery(capability(w.open()),input);
   assert.deepEqual(marks,[!gap],`gap: ${gap}`);
   if(gap)await assert.rejects(submitNativeDemDelivery(capability(w.open()),input),{code:'indeterminate',message:/^it is unknown whether this CREATE was signed/},'opened again');
   else {
+   // A complete history proves this operation unsigned. The other signature still owns the number.
+   w.source.binding=async()=>({disposition:'pending'});
+   const held=await submitNativeDemDelivery(capability(w.open()),input);
+   assert.equal(held.status,'indeterminate');
+   assert.match(held.reason,new RegExp(other.hash));
+   assert.deepEqual(marks,[true]);
+   assert.equal(w.captured.length,1);
+   w.controls.nonce=1;
+   w.source.binding=async({hash})=>{assert.equal(hash,other.hash);return {disposition:'included',receipt:{hash},nonce:1};};
    await submitNativeDemDelivery(capability(w.open()),input);
    assert.deepEqual(marks,[true,true],'opened again');
+   assert.deepEqual(w.captured.map(({transaction})=>transaction.content.nonce),[1,2]);
   }
  }
 });

@@ -11,6 +11,9 @@
 // - `crash-3-i` and `crash-3-ii`: the CREATE is first left pending (`seedPendingCreate`), then its resend is cut at the
 //   recovery's first RPC-authentication signature, or at the node's receipt of the resent broadcast, before it is applied.
 // A publish that ends without reaching its cut exits with code 3.
+import { lostDeployment } from './lost-write-release-world.mjs';
+import { reportDropped } from './lost-write-node.mjs';
+import { mirrorSeededTry } from './seller-publish-seeder.mjs';
 import { mock } from 'node:test';
 import { closeSync, fsyncSync, openSync, writeSync } from 'node:fs';
 import { replayNode, settlingApproval } from './seller-node-wallet-world.mjs';
@@ -61,11 +64,18 @@ function killAtBroadcastOf(node, hash) {
 }
 
 const testContext = { after() {}, mock };
-const { world, listing } = await listingWorld(testContext, { directory, node: replayNode(stateFile),
+const scripted = replayNode(stateFile);
+const { world, listing } = await listingWorld(testContext, { directory, node: scripted,
+  ...(cut.startsWith('crash-3-') ? { options: lostDeployment(testContext, scripted), manualOperator: async () => true } : {}),
   ...(cut === 'crash-2' ? { approve: approvalKilledAtWriteSettlement() } : {}) });
 trace = world.trace;
 if (cut === 'crash-3-i' || cut === 'crash-3-ii') {
+  // Keep the seeder's five-second bound on publication independent of loading the SDK in this fresh process.
+  const { createNodeWalletSession } = await import('@kynesyslabs/dacs-client/node-wallet');
+  await createNodeWalletSession.prepareSdk();
   const seeded = await seedPendingCreate(world, listing);
+  await mirrorSeededTry(world.session, seeded.hash);
+  reportDropped(world.node, seeded.hash);
   appendLog({ seeded });
   trace.mark('seeded');
   if (cut === 'crash-3-i') trace.onEvent({ event: 'rpc-sign', operationId: `demo/recovery/${seeded.hash}` }, () => killHere(cut));

@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { createWorld, NOW, JOB_IDS } from './helpers/native-create-world.mjs';
+import { commitment, droppedAt, retainCommitment } from './helpers/windowed-commitment.mjs';
+import { createWorld, NOW } from './helpers/native-create-world.mjs';
 import { api, world, T0 } from './helpers/tp1-node-fixture.mjs';
 
 test("two requests in the same millisecond get strictly increasing stamps and both are accepted", async t => {
@@ -21,8 +22,8 @@ for(const mode of ['auth-refuse','auth-stale']) { const w=await world(t); w.node
 });
 
 test("a transport recovery stamp comes from the session's sequencer, so it is above the stamp the session just used and the recovery is not refused for a collision", async t => {
-const stamps=api.createRpcStampSource({now:()=>NOW}), sessionWorld=await world(t); const w=createWorld({journal:sessionWorld.journal(),stamps});t.after(()=>w.capability.close());
-const tx=await w.makeCreate(JOB_IDS[0],1);await w.retain(tx,'broadcast-accepted',{signed:true});
+const stamps=api.createRpcStampSource({now:()=>NOW}), sessionWorld=await world(t); const w=createWorld({answer:droppedAt(),journal:sessionWorld.journal(),stamps});t.after(()=>w.capability.close());
+const tx=await commitment(w);await retainCommitment(w,sessionWorld.journal(),tx);
 const identity=`ed25519:${w.wallet.address}`,timestamp=String(stamps.next(identity));
 const signature=w.wallet.signText(createHash('sha256').update(`${identity}:${timestamp}`).digest('hex'));
 await w.capability.walletBinding({phase:'bind',address:w.wallet.address},{identity,timestamp,signature});
@@ -32,8 +33,8 @@ assert.deepEqual(w.sent.confirms,[tx.hash],'the recovery authenticated and reach
 });
 
 test("a transport recovery stamp colliding with a session stamp ends pending with noResend and no second send", async t => {
-const sessionWorld=await world(t); const w=createWorld({journal:sessionWorld.journal()});t.after(()=>w.capability.close());
-const tx=await w.makeCreate(JOB_IDS[0],1);await w.retain(tx,'broadcast-accepted',{signed:true});
+const sessionWorld=await world(t); const w=createWorld({answer:droppedAt(),journal:sessionWorld.journal()});t.after(()=>w.capability.close());
+const tx=await commitment(w);await retainCommitment(w,sessionWorld.journal(),tx);
 const identity=`ed25519:${w.wallet.address}`,stamps=api.createRpcStampSource({now:()=>NOW}),timestamp=String(stamps.next(identity));
 const signature=w.wallet.signText(createHash('sha256').update(`${identity}:${timestamp}`).digest('hex'));
 await w.capability.walletBinding({phase:'bind',address:w.wallet.address},{identity,timestamp,signature});

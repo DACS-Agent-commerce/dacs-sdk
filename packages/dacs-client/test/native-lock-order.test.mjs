@@ -14,10 +14,12 @@ import { setPurchaseAdmission } from './helpers/effect-boundary-fixture.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { commitment, droppedAt, retainCommitment, sendThenDrop } = await import('./helpers/windowed-commitment.mjs');
 const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
 const { createWorld, JOB_IDS, NOW, operation } = await import('./helpers/native-create-world.mjs');
 
 const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
+const RECOVERY_CHILD = fileURLToPath(new URL('./helpers/windowed-commitment-child.mjs', import.meta.url));
 const SETTLED = () => {};
 // The first gap before a lost CREATE's same bytes may go out again.
 // A storage CREATE takes its account number lock inside the lane and outside the send lock.
@@ -40,7 +42,7 @@ function tempJournal(t, options = {}) {
 async function killedChild(t, { path, scenario }) {
   const env = { ...process.env, DACS_LOCK_ORDER_JOURNAL: path, DACS_LOCK_ORDER_SCENARIO: scenario };
   delete env.NODE_TEST_CONTEXT;
-  const child = fork(CHILD, [], { env, execArgv: [] });
+  const child = fork(scenario === 'recovery' ? RECOVERY_CHILD : CHILD, [], { env, execArgv: [] });
   t.after(() => child.kill('SIGKILL'));
   const reports = [];
   child.on('message', (message) => reports.push(message));
@@ -76,9 +78,9 @@ test('a real child killed at broadcast-started, and separately after recovery co
   }
   {
     const { path, journal } = tempJournal(t);
-    const world = createWorld({ journal });
-    const retained = await world.makeCreate(JOB_IDS[0], 1);
-    await world.retain(retained, 'broadcast-accepted', { signed: true });
+    const world = createWorld({ journal, answer: droppedAt() });
+    const retained = await commitment(world);
+    await retainCommitment(world, journal, retained);
     const crashed = await killedChild(t, { path, scenario: 'recovery' });
     assert.equal(crashed.signal, 'SIGKILL');
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
@@ -89,7 +91,7 @@ test('a real child killed at broadcast-started, and separately after recovery co
     assert.deepEqual([lane.storageWriteResends, lane.storageWriteTries], [1, { count: 1, lastAt: NOW }], 'the resend was counted before the kill');
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
-      assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true, reason: 'resend_not_due' });
+      assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true, reason: 'not_sent_again' });
     }
     assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[numberKey, 'exited'], [sendKey, 'exited']]);
     assert.deepEqual(await journal.get(world.laneKey), lane, 'the lane record is untouched');
@@ -122,11 +124,15 @@ async function boundedOverlap(t, { name, arrival, change = () => {} }) {
   let lanes;
   const c = await boundedCreateWorld(t, { journalOptions: { lockTimeoutMs: 300 }, events, wrap: (journal) => (lanes = countingLanes(journal, events)) });
   c.nodeHook = async (message, call) => { await hooks[message]?.(call); };
-  const retained = await c.world.makeCreate(JOB_IDS[0], 1), leased = await c.world.makeCreate(JOB_IDS[1], 2);
+  const retained = name === 'recovery' ? await commitment(c.world) : await c.world.makeCreate(JOB_IDS[0], 1);
+  const leased = await c.world.makeCreate(JOB_IDS[1], 2);
   if (name === 'readback') await c.world.retain(retained, 'observed');
   if (name === 'recovery') { const first = await c.world.lease(); await c.world.confirm(retained); await c.world.release(first); }
   const lease = await c.world.lease();
-  if (name === 'recovery' && arrival === 'confirmation') await c.world.retain(retained, 'broadcast-accepted');
+  if (name === 'recovery' && arrival === 'confirmation') {
+    await retainCommitment(c.world, c.journal, retained, 'broadcast-accepted', { signed: false });
+    c.answer = droppedAt();
+  }
   let other;
   const outsideLocks = AsyncLocalStorage.snapshot();
   const trigger = arrival === 'confirmation' ? 'confirmTx' : 'broadcastTx';
@@ -146,7 +152,7 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   const events = [];
   let lanes;
   const whole = await boundedCreateWorld(t, { events, wrap: (journal) => (lanes = countingLanes(journal, events)) });
-  const { tx } = await operation.run('send', () => whole.send(JOB_IDS[0], 1));
+  const tx = await operation.run('send', () => sendThenDrop(whole));
   whole.elapsedMs = GAP;
   await operation.run('recovery', () => whole.world.recover(tx));
   assert.deepEqual(lanes.reacquired, []);

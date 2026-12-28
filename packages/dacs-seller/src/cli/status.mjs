@@ -132,9 +132,10 @@ async function paymentsSection(dataDirectory, now) {
 }
 
 async function walletSection(dataDirectory, now) {
-  const { state, write, orderReviews } = await readHeldWrite(dataDirectory);
+  const { state, write, paymentWait, orderReviews } = await readHeldWrite(dataDirectory);
   const lines = [header('wallet', state, write === undefined ? [] : [['write', text(write.hash)], ['kind', text(write.kind)], ['number', integer(write.nonce)],
-    ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)]])];
+    ['tries', integer(write.tries)], ['last-try', ageOf(now, write.lastTryAt)], ['reason', text(write.reason)],
+    ...(paymentWait ? [['waiting-order', text(paymentWait.jobId)]] : [])])];
   if (!orderReviews) return lines;
   const { ledger, rows, total } = orderReviews;
   lines.push(ledger ? `${boundedFailure('orders-to-review', ledger)[0]} source=${SELLER_APPROVAL_LEDGER_FILE}`

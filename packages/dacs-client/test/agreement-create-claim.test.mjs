@@ -2,9 +2,10 @@
 // after its purchase closed. The purchase store and the wallet journal are real SQLite files (helpers/agreement-create-world.mjs).
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { fork } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
 const { createAgreementCreateClaim } = await import('../src/dacs/agreement-create-claim.mjs');
@@ -822,11 +823,11 @@ for (const permit of [true, false]) for (const limited of [true, false]) {
     const seen = [], onAgreementCreateClaimed = input => { seen.push(input); };
     const w = agreementCreateWorld(t, { serviceBridge: !permit, onAgreementCreateClaimed }), id = w.purchase();
     const row = w.row(id), { jobId } = row.terms.protocol;
-    let walletRequest, inTransaction;
+    let walletRequest, transactionOpen;
     w.at = (stage, request) => {
       if (stage === 'handoff') {
         walletRequest = request;
-        inTransaction = w.db.isTransaction;
+        transactionOpen = inTransaction(w.db);
         throw new Error('TEST stop at wallet request');
       }
     };
@@ -840,7 +841,7 @@ for (const permit of [true, false]) for (const limited of [true, false]) {
         isStopped: () => false, sameProgress: () => true, nextProgress: () => ({}), onAgreementCreateClaimed });
       await assert.rejects(createPathOf(w.packagedBridge({ permit })).anchor(walletAnchor, create => api.claim(current, create)), /TEST stop at wallet request/);
     }
-    assert.deepEqual([seen.length, w.host.questions, w.wallet.requests, inTransaction], [1, Number(permit), 1, false]);
+    assert.deepEqual([seen.length, w.host.questions, w.wallet.requests, transactionOpen], [1, Number(permit), 1, false]);
     const [input] = seen, [event] = w.events(id, CLAIMED);
     assert.deepEqual(input, { operationId: id, accountId: w.accountId, jobId, planId: event.planId, nonce: event.nonce, nativeAddress: event.nativeAddress,
       requestHash: agreementRequestHash(walletRequest.params[0]), ...(limited ? { feeCeilingOs: '46999999999' } : {}), request: walletRequest });

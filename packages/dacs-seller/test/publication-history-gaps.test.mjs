@@ -13,7 +13,7 @@ import { isProvenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consume
 import { readListingCreateHistory } from '../src/cli/seller-composition.mjs';
 import { LISTING_RESUME_ACTION } from '../src/devnet-demo/retained-resume.mjs';
 import { NEVER_ASKED, NOT_SAID, askedOf, replacementIdOf, signedHashOf } from '../src/devnet-demo/retained-create-recovery.mjs';
-import { anchorFixture } from './helpers/anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
 import { seller } from './helpers/protocol-fixture.mjs';
 import { messageHistory, historyRow, signedHistory, signedTransaction } from './helpers/signed-history.mjs';
@@ -65,10 +65,20 @@ for (const stage of ['unsigned', 'intent', null]) test(`with a whole history, a 
   for (const beside of [false, true]) {
     const w = await commitmentWorld(stage), asked = w.asked();
     if (beside) {
-      await w.put([...w.rowsOf({ operationId: 'demo/artifact/TEST-other' }), ...messageHistory({ pinVersion: networkIdentityRecord().pinVersion })]);
+      const other = signedTransaction({ from: w.owner, nonce: 1, reference_block: 1 });
+      w.source.binding = async ({ hash }) => {
+        assert.equal(hash, other.hash);
+        return w.controls.nonce === 0 ? { disposition: 'pending' } : { disposition: 'included', receipt: { hash } };
+      };
+      await w.put([...signedHistory(other, { lane: w.lane, operationId: 'demo/artifact/TEST-other' }), ...messageHistory({ pinVersion: networkIdentityRecord().pinVersion })]);
     }
     for (const round of ['at once', 'opened again']) for (const [name, read] of Object.entries(reads(w))) {
       if (stage !== null || name !== 'readRetained') assert.equal(isProvenUnsignedAbsence(await read()), true, `${name} ${round}`);
+    }
+    if (beside) {
+      assert.match((await w.open().publish(w.input)).reason, /wallet-number-held/);
+      assert.equal(w.asked(), asked, 'the other signature still holds the number');
+      w.controls.nonce = 1;
     }
     assert.equal((await w.open().publish(w.input)).status, 'indeterminate');
     assert.equal(w.asked(), asked + 1, 'the wallet is asked once more');
@@ -236,12 +246,14 @@ async function firstOrder(w, replaced, bound) {
     return work({ guardedSigner: (sign) => sign });
   }, { recordStoppedBeforePass: () => {} });
   w.source.binding = async () => ({ disposition: 'pending' });
+  if (replaced) recordCommitmentApprovals(w);
   const { use, over } = provableEnds(w);
   w.controls.request = async ({ transaction }) => {
     const intent = (await w.journal.entries()).find(([key]) => key.startsWith('demo/artifact/'))[1];
     assert.deepEqual(intent.signatureDomain, { activated: bound, chainId: bound ? 42 : null });
     assert.equal(intent.stage, 'intent');
-    const tx = signedTransaction({ ...transaction.content, reference_block: 1 }, seller, bound ? 'demos-tx:v1:42:' : '');
+    const writer = bound ? { signBytes: (hash) => seller.signBytes(Buffer.concat([Buffer.from('demos-tx:v1:42:'), hash])) } : seller;
+    const tx = await signSdkCreate(transaction, { writer, referenceBlock: hashes.length ? 28 : 1 });
     hashes.push(tx.hash);
     for (const entry of signedHistory(tx, { lane, operationId })) await w.sourceJournal.put(...entry);
     if (!replaced) return { success: false, error: { code: 'internal_error' } };
@@ -261,7 +273,7 @@ async function firstOrder(w, replaced, bound) {
   const rows = await w.journal.entries(), [key, row] = rows.find(([name]) => name.startsWith('demo/artifact/'));
   assert.equal(replaced ? row.supersedes.hash : row.stage, replaced ? hashes[0] : 'unsigned');
   assert.equal(rows.some(([, value]) => value.hash === hashes[0]), false);
-  return { anchor, key, row };
+  return { anchor, key, row, over, lastHash: hashes.at(-1) };
 }
 
 for (const replaced of [false, true]) for (const restart of [false, true]) for (const form of ['chain', 'bare hash', 'different chain']) {
@@ -276,14 +288,19 @@ for (const replaced of [false, true]) for (const restart of [false, true]) for (
     let w = await open('create');
     const close = () => { w.sourceJournal.close(); w.journal.close(); };
     try {
-      const { anchor, key, row } = await firstOrder(w, replaced, form !== 'bare hash');
+      const { anchor, key, row, over, lastHash } = await firstOrder(w, replaced, form !== 'bare hash');
       if (form === 'different chain') await w.journal.put(key, { ...row, signatureDomain: { activated: true, chainId: 43 } });
       if (restart) {
         close();
         w = await open('open');
         w.controls.nonce = replaced ? 2 : 0;
+        w.source.binding = async () => ({ disposition: 'pending' });
         w.controls.readNetworkInfo = async () => networkInfo(form !== 'bare hash');
       }
+      // Only the replacement was accepted. Its account number alone proves no inclusion.
+      const readBack = w.source.binding;
+      if (replaced) w.source.binding = async (query) => query.hash === lastHash
+        ? { disposition: 'included', receipt: { hash: lastHash } } : readBack(query);
       const current = restart ? w.open() : anchor, requests = [];
       w.controls.request = async ({ jobId }) => { requests.push(jobId); return { success: false, error: { code: 'internal_error' } }; };
       if (form === 'different chain') {
@@ -298,9 +315,16 @@ for (const replaced of [false, true]) for (const restart of [false, true]) for (
           assert.deepEqual(await w.sourceJournal.entries(), history);
           assert.deepEqual(await w.journal.get(key), row);
           assert.deepEqual(requests, [], 'the signed CREATE is not requested twice');
+          assert.match((await w.publish(current, NEXT)).reason, /wallet-number-held/);
+          assert.deepEqual(requests, [], 'a failed confirmation still holds the number');
+          const signed = history.find(([, record]) => record.state === 'signed')[1];
+          const tx = JSON.parse(Buffer.from(signed.bytes, 'base64'));
+          await w.sourceJournal.put('source/' + tx.hash, { stage: 'signed', hash: tx.hash, signedTransaction: tx });
+          if (restart) await provableEnds(w).over(); else await over();
         }
-        assert.equal((await w.publish(current, NEXT)).status, 'indeterminate');
-        assert.deepEqual(requests, [NEXT]);
+        const next = await w.publish(current, NEXT);
+        assert.equal(next.status, 'indeterminate');
+        assert.deepEqual(requests, [NEXT], next.reason);
       }
     } finally { close(); }
   });

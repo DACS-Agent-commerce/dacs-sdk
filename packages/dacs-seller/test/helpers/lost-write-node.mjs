@@ -107,3 +107,6 @@ export function losingNode(world, { next = 'forgotten', notFound = NOT_FOUND.sea
   };
   return control;
 }
+
+// Listing and commitment fixtures share the same hash-specific drop and height-covered lookup.
+export { showDrop as reportDropped } from './dropped-create.mjs';

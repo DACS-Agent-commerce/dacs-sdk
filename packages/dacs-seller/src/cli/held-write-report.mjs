@@ -4,6 +4,7 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { keptCreates } from '../devnet-demo/artifact-projection-check.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
+import { withEvidenceWait } from './payment-evidence-wait.mjs';
 import { heldConfirmation } from '../devnet-demo/job-create-continuation.mjs';
 import { approvalsOf } from '../devnet-demo/retained-resume.mjs';
 import { readLedger, readStatusApprovals } from './approvals.mjs';
@@ -35,8 +36,10 @@ export async function readHeldWrite(dataDirectory) {
     import('@kynesyslabs/dacs-client/wallet/durable-journal'), import('@kynesyslabs/dacs-client/wallet/effect-history')]);
   const entries = (path, wanted) => readDurableWalletJournalUsage({ path, describe: (key, value) => (wanted(key, value) ? value : undefined) })
     .rows.filter(({ facts }) => facts !== undefined).map(({ key, facts }) => [key, facts]);
-  const sourceRows = entries(transport, (key, value) => key.startsWith('eb/') || isNativeWalletLaneKey(key)
-    || (value !== null && typeof value === 'object' && (value.signedTransaction != null || value.hash != null)));
+  const transportWrite = (key, value) => key.startsWith('eb/') || isNativeWalletLaneKey(key)
+    || (value !== null && typeof value === 'object' && (value.signedTransaction != null || value.hash != null));
+  const evidenceRows = entries(transport, (key, value) => transportWrite(key, value) || key.startsWith('devnet/signer-reservation/'));
+  const sourceRows = evidenceRows.filter(([key, value]) => transportWrite(key, value));
   const artifactRows = entries(artifacts, (key) => key.startsWith('demo/wallet/') || key.startsWith('demo/artifact/') || key.startsWith('demo/recovery/'));
   const report = findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf });
   let ledger, lines;
@@ -61,7 +64,8 @@ export async function readHeldWrite(dataDirectory) {
     }
   }
   const pending = await heldConfirmation(sourceRows, artifactRows, matchingApprovals, (row, hash) => signed.set(row, hash));
-  const result = report.state === 'held' ? report : pending ?? report;
+  const held = report.state === 'held' ? report : pending ?? report;
+  const result = withEvidenceWait(dataDirectory, held, evidenceRows, isNativeWalletLaneKey, artifactRows);
   const released = new Set(sourceRows.filter(([, row]) => isReleasedRow(row)).map(([, row]) => row.hash));
   const rows = [];
   let total = 0;

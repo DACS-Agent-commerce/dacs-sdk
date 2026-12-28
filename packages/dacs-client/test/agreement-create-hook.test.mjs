@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createAgreementCreateClaim } from '../src/dacs/agreement-create-claim.mjs';
 import { DemosSr2BridgeError } from '../src/dacs/demos-sr2-wallet-bridge.mjs';
@@ -34,9 +35,9 @@ test('the synchronous hook sees the saved claim and stores a separate request wi
   const a = purchase(t), b = purchase(t), seen = [];
   const next = a.targets((input) => {
     const { row, events } = a.read();
-    seen.push([a.db.isTransaction, row.state.protocol.walletAnchorClaimed, events.at(-1).type, events.at(-1).data.requestHash, input]);
+    seen.push([inTransaction(a.db), row.state.protocol.walletAnchorClaimed, events.at(-1).type, events.at(-1).data.requestHash, input]);
     a.write(input);
-    queueMicrotask(() => seen.push(a.db.isTransaction));
+    queueMicrotask(() => seen.push(inTransaction(a.db)));
   }).claim(a.operation, create);
   const control = b.targets().claim(b.operation, create);
   const expected = { operationId: a.operation.id, accountId: 'account', jobId: scope.jobId, ...identity, request };
