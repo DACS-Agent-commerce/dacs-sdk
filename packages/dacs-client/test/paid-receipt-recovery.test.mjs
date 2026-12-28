@@ -442,6 +442,28 @@ test('a paid handoff keeps looking up its request across restart when its send r
   assertReceiptHeld(b, p);
 });
 
+test('a buyer reads a saved payment after session expiry with no send record', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await report(b, p);
+  const [[id, entry]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), signatures = b.signatures();
+  const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
+  const key = sessionRequestKey(id);
+  assert.ok(sellerRequests[key]);
+  delete sellerRequests[key];
+  b.seedProtocol(p.id, { sellerRequests });
+  const runs = b.host.counts.baseCalls.submitDelegatedPayment;
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  assert.ok(protocolOf(b, p).sessionCommandCapability.expiresAt < b.now());
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assertLookups(b, [[id, entry]]);
+  assert.equal(protocolOf(b, p).sellerRequests[key], undefined);
+  assert.deepEqual(entriesOn(b, p), [[id, entry]]);
+  assert.equal(b.signatures(), signatures);
+  assert.equal(b.host.counts.baseCalls.submitDelegatedPayment, runs);
+});
+
 test('a released purchase with an untimed payment report uses the saved command after lookup', async (t) => {
   const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
   b.gate(PAYMENTS, 'lose-request');
@@ -622,13 +644,13 @@ test('a payment made before the Agreement deadline is delivered once after it, a
 
 // Let the caller's monotonic clock spend the budget only on the pauses and the seller's waits. Each command still goes through
 // the delegated buyer, its store, the loopback connector, the seller and both signature checks.
-test('a full payment budget spaces progress checks with one transfer', (t) => countedProgress(t, PAYMENT_BUDGET_MS, 33));
-test('five minutes of immediate payment progress answers use one saved command', (t) => countedProgress(t, 300_000, 40));
+test('a full payment budget spaces progress checks with one transfer', (t) => countedProgress(t, PAYMENT_BUDGET_MS, 13));
+test('five minutes of immediate payment progress answers use one saved command', (t) => countedProgress(t, 300_000, 15));
 
 async function countedProgress(t, budget, asksExpected) {
   const options = budget === PAYMENT_BUDGET_MS ? {} : { configure: (settings) => ({ ...settings, sellerRequestTimeoutMs: budget }) };
   const { b, p, held, outlast } = await heldPayment(t, options);
-  const expected = [1_000, 2_000, 4_000, ...Array(asksExpected - 4).fill(8_000)];
+  const expected = [1_000, 2_000, 4_000, 8_000, 16_000, ...Array(budget === PAYMENT_BUDGET_MS ? 6 : 8).fill(30_000), 28_000];
   const txHash = b.buyerPays(p), before = b.host.counts.delegatedSignatures, wallet = b.signatures();
   const records = b.records(p.id).length, events = b.events(p.id).length;
   const timer = globalThis.setTimeout, pauses = [];
@@ -679,6 +701,68 @@ async function countedProgress(t, budget, asksExpected) {
     maxAnswer: Math.max(...entries.map(([, entry]) => Buffer.byteLength(canonicalize(entry.answer)))) }));
   held.release();
 }
+
+test('short checks look up the same payment and link one report per lease', async (t) => {
+  const { paymentLookup, pollPayment } = await import('../src/dacs/payment-progress.mjs');
+  const { b, p } = await retainedProgress(t);
+  const [[first, entry]] = entriesOn(b, p), payload = savedCommandBody(entry).body.payload;
+  const progress = JSON.parse(b.relayed(PAYMENTS)[1].host.body).result.answer;
+  let saved = { sessionBegin: protocolOf(b, p).sessionBegin, delegatedCommandHandoffs: { [first]: entry },
+    sellerRequests: { ['session:' + first]: { sentAt: 0 } }, paymentProgress: { requestId: first, received: 0, pause: 1_000, lookup: false } };
+  let asks = 0, due = 1_000, id = first;
+  const cycle = [2_000, 4_000, 8_000, 16_000, ...Array(8).fill(30_000), 29_000, 30_000, 1_000];
+  const check = (time) => pollPayment({ protocol: () => saved, route: PAYMENTS, payload, now: () => time, budget: 1_000, minimum: 1_000,
+    remember: (paymentProgress) => { saved = structuredClone({ ...saved, paymentProgress }); },
+    ask: () => {
+      const lookup = paymentLookup(saved, id);
+      assert.equal(lookup, asks % cycle.length !== cycle.length - 1);
+      if (!lookup) {
+        id = 'linked-' + asks;
+        saved.delegatedCommandHandoffs[id] = { ...entry, revision: entry.revision + asks + 1, reaskOf: first };
+        saved.sellerRequests['session:' + id] = { sentAt: time };
+      }
+      asks++;
+      return progress;
+    } });
+  for (let index = 0; index < 40; index++) {
+    const pause = cycle[index % cycle.length];
+    assert.deepEqual(await check(due - 1), IN_PROGRESS);
+    assert.equal(asks, index);
+    assert.deepEqual(await check(due), IN_PROGRESS);
+    assert.deepEqual([asks, saved.paymentProgress.received, saved.paymentProgress.pause], [index + 1, due, pause]);
+    assert.equal(saved.paymentProgress.requestId, id);
+    due += pause;
+  }
+});
+
+async function retainedProgress(t) {
+  const { b, p, held, outlast } = await heldPayment(t);
+  const finish = held.retainForLookup(t, b, p, progressTimer);
+  const call = report(b, p).catch(() => {});
+  await outlast();
+  await until(() => b.relayed(PAYMENTS).length === 1, 'the first progress answer');
+  await finish();
+  await call;
+  assertLookups(b, entriesOn(b, p));
+  assert.equal(b.relayed(PAYMENTS).length, 2);
+  for (const { host } of b.relayed(PAYMENTS)) assert.deepEqual(JSON.parse(host.body).result.answer, IN_PROGRESS);
+  assert.equal(protocolOf(b, p).paymentProgress.pause, 2_000);
+  b.native.node.script.programRead = null;
+  return { b, p };
+}
+
+test('a retained payment gets one linked report after the lease and a buyer restart', async (t) => {
+  const { b, p } = await retainedProgress(t);
+  const signatures = b.signatures(), records = b.records(p.id).length;
+  b.restart();
+  b.advanceBoth(2_000);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.equal(entriesOn(b, p).length, 2);
+  assertReasks(entriesOn(b, p));
+  assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
+  assert.deepEqual([b.commandSends(PAYMENTS).length, b.records(p.id).length, b.signatures()], [3, records + 1, signatures]);
+});
 
 for (const status of [500, 502, 504]) {
   test(`an unsigned ${status} lookup after the payment lease leads to one spaced report`, async (t) => {

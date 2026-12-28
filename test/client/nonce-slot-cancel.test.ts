@@ -55,7 +55,7 @@ const CREATE_CONTENT = { from: WALLET, transaction_fee: { network_fee: 1, rpc_fe
 const CREATE_HASH = createHash('sha256').update(JSON.stringify(CREATE_CONTENT)).digest('hex');
 const AGREEMENT = { signedProjection: { hash: CREATE_HASH, content: CREATE_CONTENT }, anchorReceipt: { transactionRef: { value: CREATE_HASH } } };
 const store = { transaction, isUniqueViolation }, purposes = { APPROVE_PURCHASE: 'approve-purchase' };
-const ok = (response: any) => new Response(JSON.stringify({ result: 200, response }), { headers: { 'content-type': 'application/json' } });
+const ok = (response: any, extra?: string) => new Response(JSON.stringify({ result: 200, response, extra }), { headers: { 'content-type': 'application/json' } });
 
 function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'nonce-slot-'));
@@ -117,7 +117,11 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     }
     if (message === 'getNetworkInfo') return ok(await getNetworkInfo());
     if (message === 'getAddressNonce') return ok(chain.nonce);
-    if (message === 'getTransactionStatus') { const a = byHash(data.hash); return ok(a ? { state: a.failed ? 'failed' : 'included', blockNumber: 10 } : { state: 'not-found' }); }
+    if (message === 'getTransactionStatus') {
+      const a = byHash(data.hash);
+      if (!a) return ok({ state: 'unknown' }, '');
+      return ok({ state: a.failed ? 'failed' : 'included', blockNumber: 10 });
+    }
     if (message === 'getTxByHash') {
       const a = byHash(data.hash); if (!a) return ok(null);
       const content = a.body ? structuredClone(a.body.content) : project(a);

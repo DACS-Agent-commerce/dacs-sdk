@@ -22,6 +22,7 @@ const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs')
 const { openSellerKey } = await import('../../src/seller-key.mjs');
 const { deriveWalletIdentity, validateMnemonic } = await import('../../src/cli/node-identity.mjs');
 const { paymentEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
+const { lastNewOrderAt } = await import('../../src/devnet-demo/deployment-qualification.mjs');
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { contestSettlement } = await import('./settlement-contest.mjs');
 
@@ -303,11 +304,13 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const barrier = observationBarrier(rowCallback);
     t.after(() => barrier.releaseAll());
     const hostCallback = () => (observationHolds ? barrier.callback : rowCallback.current);
-    let currentPort = null;
-    const open = async ({ buyerAccess, now, hostAdvancedMs }) => {
+    let currentPort = null, newOrdersUntil;
+    const open = async ({ buyerAccess, now, hostAdvancedMs, listing }) => {
       hostClock = { now, hostAdvancedMs };
       const options = await portOptions(node, async () => keyRecordBytes(liveRun?.sellerMnemonic), { signer, buyerAccess, approve: approveFor(), approvalMode,
         journalMode: ports === 0 ? 'create' : 'open', clock: portClock, ...liveEndpoint });
+      // The last new order time, as the shipped composition computes it: from the port's own deployment evidence and the Listing's deadline.
+      newOrdersUntil = await lastNewOrderAt({ readDeploymentEvidence: options.readDeploymentEvidence, deadlineSecAfterCommit: listing.terms.deadlineSecAfterCommit });
       ports += 1;
       currentPort = createSellerWalletSession(options);
       return currentPort;
@@ -317,7 +320,7 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     const startWithPort = async ({ dataDirectory, buildCapabilities }) => {
       const added = addedOnce;
       addedOnce = {};
-      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), afterPaymentObservation: hostCallback(), ...added }) });
+      return startHost({ dataDirectory, buildCapabilities: async (lease) => ({ ...(await buildCapabilities(lease)), newOrdersUntil, afterPaymentObservation: hostCallback(), ...added }) });
     };
     const walletSession = { signer, roles, open, startHost: startWithPort, pay: liveRun ? liveRun.pay : transfers.pay, buyer: liveRun?.buyer ?? null };
     // A live node checks request stamps against real time, so a live world's clock ticks from the run's start.

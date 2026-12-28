@@ -66,3 +66,39 @@ test('the reader refuses a missing file and one that is not a journal', (t) => {
   assert.throws(() => readDurableWalletJournalUsage({ path, describe: nameOf }), { code: 'journal-integrity' });
   assert.deepEqual(readdirSync(directory), ['wallet.sqlite']);
 });
+
+for (const name of ['node2-transport', 'seller-artifacts']) {
+  test(`${name} updates the active budget without rescanning filed rows between local writes`, async (t) => {
+    const { directory } = journalFile(t);
+    const open = (file) => openDurableWalletJournal({ path: join(directory, file + '.sqlite'), mode: 'create', maxRecords: 2 });
+    const transport = open('node2-transport');
+    const journal = name === 'node2-transport' ? transport : open(name);
+    t.after(() => { journal.close(); transport.close(); });
+    await journal.put('filed', true);
+    const path = transport.path, key = 'archive/' + journal.journalId + '/job';
+    const raw = new DatabaseSync(journal.path);
+    const value = JSON.stringify([raw.prepare("SELECT digest FROM records WHERE key = 'filed'").get().digest]);
+    raw.close();
+    const peer = new DatabaseSync(path);
+    t.after(() => peer.close());
+    peer.prepare('INSERT INTO meta VALUES (?, ?)').run(key, value);
+    await journal.put('one', 1);
+
+    const scans = [], { prepare } = DatabaseSync.prototype;
+    t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+      if (/json_each|FROM meta WHERE key (NOT )?GLOB|FROM records(?! WHERE key =)/i.test(sql)) scans.push(sql);
+      return prepare.call(this, sql);
+    });
+    await journal.put('two', 2);
+    await journal.put('two', 22);
+    await journal.put('eb/one', 1);
+    assert.deepEqual(scans, []);
+    await assert.rejects(journal.put('filed', false), { code: 'journal-capacity' });
+    peer.prepare('UPDATE meta SET value = ? WHERE key = ?').run('[null]', key);
+    await assert.rejects(journal.put('three', 3), { code: 'journal-integrity' });
+    peer.prepare('UPDATE meta SET value = ? WHERE key = ?').run(value, key);
+    await journal.put('one', 11);
+    await assert.rejects(journal.put('three', 3), { code: 'journal-capacity' });
+    assert.equal(await journal.get('filed'), true);
+  });
+}

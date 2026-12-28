@@ -11,14 +11,22 @@ type Transaction = {
   hash: string;
   blockNumber: number;
   status: string;
-  content: { type: string; nonce: number | string; from_ed25519_address: string; to: string };
+  content: {
+    type: string;
+    nonce: number | string;
+    from_ed25519_address: string;
+    to: string;
+    amount: string | number;
+    data: [string, { args: [string, string] }];
+    reference_block?: number;
+  };
   attrs: { reference_block: number };
   signature?: { type: string; data: string };
 };
 type Reads = {
   getTransactionStatus: unknown;
   getTxByHash: Transaction;
-  getBlockByNumber: { content: { timestamp?: number } };
+  getBlockByNumber: { number: number; content: { timestamp?: number } };
   getNetworkInfo: unknown;
 };
 
@@ -81,6 +89,39 @@ for (const [label, source] of [["bare hash", bare], ["chain ID", tagged]] as con
   });
 }
 
+it("reports a failed transfer from its signed record in a confirmed block", async () => {
+  for (const source of [bare, tagged]) {
+    const { transaction, reads, observe } = payment(source);
+    const { blockNumber } = transaction;
+    for (const state of ["failed", "rejected"]) {
+      reads.getTransactionStatus = { state, blockNumber };
+      transaction.status = "failed";
+      assert.equal((await observe()).status, "failed");
+      transaction.status = "confirmed";
+      assert.equal((await observe()).status, "unavailable");
+    }
+  }
+});
+
+it("waits for the signed failed transaction and the block that records its result", async () => {
+  const { transaction, reads, observe } = payment(tagged);
+  const { blockNumber } = transaction;
+  transaction.status = "failed";
+  reads.getTransactionStatus = { state: "failed", blockNumber, checkedThroughBlock: blockNumber, resultCommittedInBlock: null };
+  assert.equal((await observe()).status, "pending");
+  reads.getTransactionStatus = { state: "failed", blockNumber, checkedThroughBlock: blockNumber + 1, resultCommittedInBlock: blockNumber + 1 };
+  assert.equal((await observe()).status, "failed");
+  const block = reads.getBlockByNumber;
+  reads.getBlockByNumber = { ...block, content: {} };
+  assert.equal((await observe()).status, "unavailable");
+  reads.getBlockByNumber = block;
+  transaction.content.nonce = "123456789";
+  assert.equal((await observe()).status, "unavailable");
+  transaction.content.nonce = tagged.getTxByHash.content.nonce;
+  delete transaction.signature;
+  assert.equal((await observe()).status, "unavailable");
+});
+
 function* changedLeaves(value: unknown, path = ""): Generator<[string, unknown]> {
   if (value !== null && typeof value === "object") {
     for (const [key, child] of Object.entries(value)) {
@@ -123,6 +164,15 @@ const changes: [string, (reads: Reads) => void][] = [
   ["a different transaction type", ({ getTxByHash: tx }) => { tx.content.type = "storageProgram"; }],
   ["an extra content member", ({ getTxByHash: tx }) => { Object.assign(tx.content, { extra: true }); }],
   ["a different payer", ({ getTxByHash: tx }) => { tx.content.from_ed25519_address = bare.getTxByHash.content.from_ed25519_address; }],
+  ["a different recipient", ({ getTxByHash: tx }) => { tx.content.to = tx.content.from_ed25519_address; }],
+  ["a different send recipient", ({ getTxByHash: tx }) => { tx.content.data[1].args[0] = tx.content.from_ed25519_address; }],
+  ["a different amount", ({ getTxByHash: tx }) => { tx.content.amount = "1000000001"; }],
+  ["a different send amount", ({ getTxByHash: tx }) => { tx.content.data[1].args[1] = "1000000001"; }],
+  ["a different reference block", ({ getTxByHash: tx }) => { tx.content.reference_block = tx.blockNumber; }],
+  ["an additional memo", ({ getTxByHash: tx }) => { Object.assign(tx.content, { memo: "order" }); }],
+  ["a block behind the reported height", ({ getBlockByNumber: block }) => { block.number -= 1; }],
+  ["a failed status alone", (reads) => { reads.getTransactionStatus = { state: "failed" }; }],
+  ["a rejected status alone", (reads) => { reads.getTransactionStatus = { state: "rejected" }; }],
   ["an unreadable signature", ({ getTxByHash: tx }) => { tx.signature = { type: "ed25519", data: "01" }; }],
   ["a signature in the alternate slot only", ({ getTxByHash: tx }) => {
     Object.assign(tx, { ed25519_signature: tx.signature!.data, signature: { type: "other", data: "01" } });
@@ -144,6 +194,17 @@ for (const [label, change] of changes) {
     assert.equal((await observe()).status, "included");
   });
 }
+
+it("verifies the same signed transfer when the node reverses the content field order", async () => {
+  for (const source of [bare, tagged]) {
+    const { transaction, observe } = payment(source);
+    const expected = await observe();
+    assert.equal(expected.status, "included");
+    const reversed = Object.fromEntries(Object.entries(transaction.content).reverse());
+    Object.assign(transaction, { content: reversed });
+    assert.deepEqual(await observe(), expected);
+  }
+});
 
 it("checks an older payment against an explicit domain and leaves an unknown domain open", async () => {
   const recorded = JSON.parse(readFileSync(new URL("../fixtures/demos-node2-records.json", import.meta.url), "utf8")) as {

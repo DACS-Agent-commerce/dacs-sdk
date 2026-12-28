@@ -12,6 +12,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { COSIGNATURE_ANSWER } from '../src/dacs/cosignature-answer.mjs';
 import { listingPin } from '../src/dacs/purchase-protocol.mjs';
+import { requestChainCheck } from '../src/dacs/request-chain-check.mjs';
 import { DELEGATED_COMMAND_ROUTES } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from '../src/dacs/seller-http.mjs';
 import { sellerContextScopeHash, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
@@ -198,6 +199,17 @@ test('an ordinary host serves direct Base requests and has no command route', as
     assert.equal(w.counts.enter, 1, `${path} reaches the wire`);
   }
   assert.deepEqual([(await post(w, commandBody())).status, (await post(w, commandBody())).json.error], [404, 'not_found']);
+});
+
+test('each delegated command keeps its own request through the handler', async t => {
+  const w = await commandWorld(t), seen = [];
+  w.hooks.command = async () => {
+    seen.push([requestChainCheck(), await Promise.resolve().then(requestChainCheck)]);
+    throw new SellerTransportError('session_scope_refused', 403);
+  };
+  for (const id of [1, 2]) assert.equal((await post(w, commandBody(id))).status, 403);
+  for (const [first, second] of seen) assert.ok(first && first === second);
+  assert.notEqual(seen[0][0], seen[1][0]);
 });
 
 test('a handler given delegated commands needs a wire that requires delegation', async (t) => {

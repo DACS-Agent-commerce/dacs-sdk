@@ -9,9 +9,11 @@ import { DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_HTTP_LIMITS, isTp1WireProf
 import { provenUnpaid } from './abandoned-purchase.mjs';
 import { createSellerChallengeLedger } from './seller-challenge-ledger.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { bindPaymentAttempts } from './payment-attempts.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
 import { closedUnstartedContext, unstartedOnly, unstartedReservation } from './unstarted-reservations.mjs';
 import { dropEmptyObsoleteTables } from './seller-obsolete-store-tables.mjs';
+import { UNPAID_LINE_TABLE, lineKeeps } from './unpaid-order-line.mjs';
 
 const MAX_TRANSPORT_LIFETIME_MS = 60_000;
 const HASH = /^[0-9a-f]{64}$/;
@@ -252,6 +254,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     CREATE TABLE IF NOT EXISTS kit_reservations (key TEXT PRIMARY KEY, buyer TEXT NOT NULL, jobId TEXT NOT NULL REFERENCES kit_job_holds(jobId),
       operationId TEXT NOT NULL, route TEXT NOT NULL, allocationId TEXT, class TEXT NOT NULL, requestHash TEXT NOT NULL,
       at INTEGER NOT NULL, state TEXT NOT NULL, code TEXT, rev INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS kit_payment_attempts (key TEXT PRIMARY KEY REFERENCES kit_reservations(key) ON DELETE CASCADE,
+      binding TEXT NOT NULL, attempt INTEGER NOT NULL, leaseUntil INTEGER NOT NULL, holder TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);
     CREATE INDEX IF NOT EXISTS kit_reservations_buyer_at ON kit_reservations(buyer, at);
     CREATE INDEX IF NOT EXISTS kit_reservations_job ON kit_reservations(jobId);
@@ -260,6 +264,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       source TEXT NOT NULL CHECK (source IN ('cleanup', 'effect-path', 'session-observer')));
     CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);`);
   if (delegatedKeys) db.exec(DELEGATED_KEY_TABLES);
+  db.exec(UNPAID_LINE_TABLE);
   try { dropEmptyObsoleteTables(db, STORE_VERSION); } catch (error) { db.close(); throw error; }
   // rollback: always roll back (a read-only run, such as contextHoldState). A result that is a Promise or thenable rolls back too.
   function immediate(fn, rollback = false) {
@@ -426,6 +431,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   // Every read runs in the caller's transaction.
   const reservationLedger = Object.freeze({
     recordCountWithin: (time) => retainedReservationCount(time),
+    reservationCountedWithin: (key, time) => {
+      const { where, cutoff } = retainedReservationRead({ nonceWindowMs, nowMs: time });
+      return Boolean(get(`SELECT 1 FROM kit_reservations WHERE key = ? AND ${where}`, key, cutoff));
+    },
     buyerUnitsWithin: (buyer, time) => get(`SELECT COUNT(*) AS n FROM (${ledgerSources('buyerUnits').join(' UNION ALL ')})
       WHERE buyer = ? AND at > ?`, buyer, time - nonceWindowMs).n,
     jobHeldWithin: (jobId) => Boolean(get(`SELECT job FROM (${retainedJobs()}) WHERE job = ?`, jobId)),
@@ -442,6 +451,8 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return db.prepare(`SELECT buyer, seller, pin FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ?`)
         .all(p.jobId).some(row => row.buyer !== p.buyer || row.seller !== p.seller || canonicalize(JSON.parse(row.pin)) !== canonicalize(p.listingPin));
     },
+    // Whether a request's nonce key is spent: its accounting row, or the line that took the place of its order's rows, keeps it.
+    requestKeptWithin: key => get('SELECT key FROM kit_reservations WHERE key = ?', key) !== undefined || lineKeeps(db, key),
     jobRetiredWithin: jobId => Boolean(get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', jobId)),
     jobClosedWithin: p => get('SELECT closed FROM kit_job_owners WHERE job = ?', p.jobId)?.closed === 1 && !wireHoldsWithin(p),
     // Only a job row establishes a purchase; its kept tuple, or null for an old-path job kept without one.
@@ -611,6 +622,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     now, limits: { maxRecords, maxJobs, maxContextRecords, maxNoncesPerBuyerPerWindow },
     contextRecords: contextRecords ?? (() => admissionCounts().contextRecords),
   });
+  bindPaymentAttempts(reservationAccounting, db, dirname(parent));
   const network = rememberNetwork();
   const store = {
     reservationAccounting,

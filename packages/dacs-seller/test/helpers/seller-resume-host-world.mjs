@@ -121,7 +121,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, newOrdersUntil, keyed });
+    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.

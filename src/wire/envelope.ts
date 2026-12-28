@@ -508,10 +508,10 @@ export function wireOperationBinding(request: Pick<WireRequestPayload, "profile"
 }
 
 /** Reserves the operation's next state for a request its caller admitted. */
-export function reserveEffectRequest(request: WireRequestPayload, store: object): WireEffect {
+export function reserveEffectRequest(request: WireRequestPayload, store: object, previousAttempt?: number): WireEffect {
   const { buyer, seller, profile, nonce, jobId, path } = request;
   return reserveEffect(store, { key: sha256Hex(canonicalize({ buyer, seller, profile, nonce })), seller, jobId, path,
-    binding: wireOperationBinding(request), requestHash: wireRequestHash(request) });
+    binding: wireOperationBinding(request), requestHash: wireRequestHash(request) }, previousAttempt);
 }
 
 /**

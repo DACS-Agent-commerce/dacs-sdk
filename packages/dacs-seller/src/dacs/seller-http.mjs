@@ -28,6 +28,7 @@ import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { createSellerEffectRoutes } from './seller-effect-routes.mjs';
 import { COSIGNATURE_ANSWER } from './cosignature-answer.mjs';
 import { carryResumeHeader, carryResumeScope, EXPLICIT_RESUME_SCOPE_HEADER, resumeRequired, resumeRouteKinds } from './explicit-resume.mjs';
+import { asOneRequest } from './request-chain-check.mjs';
 import { carryReplayOnly, createDelegatedCommands, DELEGATED_COMMANDS_PATH, REPLAY_ONLY_HEADER } from './seller-delegated-commands.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { createRequestPlaces } from './seller-request-places.mjs';
@@ -50,7 +51,7 @@ export const SELLER_HTTP_MAX_SCOPES = 2 * SELLER_HTTP_MAX_CONCURRENT + OPEN_REQU
 const MAX_RESPONSE_LIST = 256;
 // A refusal whose string `cause` names what the buyer can act on carries it in its answer's message.
 const CAUSE_ANSWERED_REFUSALS = new Set(['context_challenge_failed', 'seller_stopped', 'seller_source_unavailable']);
-/** A refusal answer's `message`: `message`, then ` (cause: <cause>)` when there is a cause. The read-only role signs a refusal body of exactly `{ error, message }`. */
+/** A refusal answer's `message`: `message`, then ` (cause: <cause>)` when there is a cause. A direct refusal carries `{ error, message }`. */
 export const refusalMessage = (message, cause) => (cause === undefined ? message : `${message} (cause: ${cause})`);
 // The longest client deadline a Node timer holds (2^31 - 1 ms).
 const MAX_CLIENT_TIMEOUT_MS = 2 ** 31 - 1;
@@ -672,8 +673,8 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
       }
       // A session route carries no wire envelope: its buyer proof is in the body, and its answer's proof is the session answer header.
       if (sessionHandler !== null) return await serveSession(sessionHandler, res, rawBody, body);
-      if (commandRoute) return await delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly });
-      return await runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} });
+      if (commandRoute) return await asOneRequest(() => delegated.serve(res, rawBody, body, { explicitResumeScope, replayOnly }));
+      return await asOneRequest(() => runRoute(res, { path: req.url, method: req.method, header: req.headers[DACS_SELLER_HTTP_HEADER], rawBody, body, resumeHeader, onOpened: () => {} }));
     } catch (error) {
       if (awaitingLookup) {
         place = places.take(null);

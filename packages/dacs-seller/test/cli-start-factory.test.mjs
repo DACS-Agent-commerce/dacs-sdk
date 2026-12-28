@@ -26,6 +26,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, contentHash, finalityCommitmentAddress, identityBundleHash } from '@kynesyslabs/dacs';
 import { address, agreementHash, artifactAuthority, buyer, deliveredHashFor, JOBS, PAYMENT_TX_REF, pin, requestFor, seller, sourceBinding, T0, transportBinding } from './helpers/d5-policy-fixtures.mjs';
+import { DEPLOYMENT_OBSERVED_AT } from './helpers/recorded-testnet-node.mjs';
 import { approverCalls, installFactoryStandIns, resolutions, resolverBuilds, sellerAgentCalls, sessionBuilds, walletSessionCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
 // Registered before the composition module is first imported: the session capabilities the factory's hook builds, the
@@ -300,6 +301,7 @@ async function initializedDirectory(t) {
  * fresh one holding only that Listing's stage 5, adopted, and no journal at all.
  */
 async function publishedWorld(t, { journals = true } = {}) {
+  t.mock.method(Date, 'now', () => DEPLOYMENT_OBSERVED_AT);
   const publisher = await commandWorld(t);
   await publisher.run();
   let { dataDirectory } = publisher;

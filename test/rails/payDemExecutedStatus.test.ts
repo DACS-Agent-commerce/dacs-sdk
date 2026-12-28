@@ -712,6 +712,14 @@ describe("pay-dem waits until the next block has recorded the result of the incl
     expect(sdk.broadcast).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps polling for a readable failed status before consulting the transfer record", async () => {
+    sdk.nodeCall.mockResolvedValue({ state: "failed", blockNumber: BLOCK, detail: "waiting" });
+    await expect(settle(await waiting())).resolves.toEqual(NOT_INCLUDED);
+    expect(statusReads()).toBeGreaterThan(1);
+    expect(sdk.getTxByHash).not.toHaveBeenCalled();
+    expect(sdk.broadcast).toHaveBeenCalledTimes(1);
+  });
+
   it.each(forms.withoutResult)("settles at the inclusion on a node that answers %j", async (status) => {
     sdk.nodeCall.mockResolvedValue(status);
     await expect(settle(await waiting())).resolves.toMatchObject({ ok: true, blockNumber: BLOCK });

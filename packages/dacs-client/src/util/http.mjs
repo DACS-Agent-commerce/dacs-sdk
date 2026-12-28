@@ -1,4 +1,9 @@
 import { admitRawJson, RawJsonAdmissionError } from '@kynesyslabs/dacs/canonical';
+
+// Count the original response bytes across pages, including whitespace and escapes.
+const responseBytes = new WeakMap();
+export const responseBytesOf = answer => responseBytes.get(answer);
+
 // Bounded outbound JSON requests: fixed origin, no redirects, hard timeout,
 // post-decompression byte cap, no ambient credentials. Failures are typed so
 // callers can distinguish "timeout" and "unavailable" from "invalid". A
@@ -135,7 +140,9 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
   try {
     // Use the same budget for the stream and exact-byte CF-5 admission:
     // Directory permits 10,000,000 bytes; RPC and other reads use less.
-    return admitRawJson(bytes, { maxBytes });
+    const answer = admitRawJson(bytes, { maxBytes });
+    if (answer !== null && typeof answer === 'object') responseBytes.set(answer, bytes.byteLength);
+    return answer;
   } catch (cause) {
     if (cause instanceof RawJsonAdmissionError) {
       const error = new OutboundError('invalid', cause.message);

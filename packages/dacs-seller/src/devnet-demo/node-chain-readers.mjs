@@ -10,6 +10,7 @@ import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { observedTransferMatches } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
+import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 import { verifyRevocationMarkerProof } from '../dacs/revocation-absence-proof.mjs';
 import { REPLY_LIMIT_CODE, SELLER_PROFILE } from '../dacs/session-admission.mjs';
 import { OperationError } from '../operations.mjs';
@@ -201,7 +202,7 @@ export function createNodeChainReaders(inputs) {
     const rpcUrl = selectedNodeEndpoint(transport.pins.endpoint, { chainIdentity: binding.profile.chainIdentity });
     if (rpcUrl === null) throw new OperationError('node_endpoint_refused', 'the bound node endpoint is not a canonical node root');
     const adapter = createDemosSr2Adapter({ rpcUrl, journal: createReadOnlyDemosSr2Journal(), sourceCapability: transport, binding, observeIdentity,
-      ownWriter: claim(), now: () => clock.now() });
+      ownWriter: claim(), now: () => clock.now(), chainCheck: requestChainCheck });
     adapters.set(transport, adapter);
     return adapter;
   }
@@ -300,7 +301,9 @@ export function createNodeChainReaders(inputs) {
     const txHash = work.txHash, committedAt = session.commitment?.committedAt;
     if (typeof txHash !== 'string' || typeof retained.txHash !== 'string' || retained.txHash.toLowerCase() !== txHash) throw paymentUnverified('the retained payment reference does not name its transfer');
     if (!Number.isSafeInteger(committedAt)) throw paymentUnverified('the retained commitment has no time');
-    const observed = await transport.chainReader().observeTransfer(txHash, { signal });
+    // Each reading checks the chain itself, once for all its node reads, and shares no check with the request or an earlier reading.
+    const thisReading = Object.freeze({});
+    const observed = await transport.chainReader({ chainCheck: () => thisReading }).observeTransfer(txHash, { signal });
     if (observed?.status !== 'included' || observed.blockNumber !== retained.blockNumber
       || !observedTransferMatches(observed, { txHash, terms: agreementTerms(session.agreement), committedAt })) {
       throw paymentUnverified(`the payment transfer is not the Agreement's executed payment (${observed?.status ?? 'no answer'})`);

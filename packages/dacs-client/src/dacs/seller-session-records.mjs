@@ -14,7 +14,7 @@ export const sessionRequestKey = (requestId) => `${SESSION_KEY_PREFIX}${requestI
 /** The seller's request ID rule: 1 to 128 ASCII letters, digits, `_` or `-`. */
 const REQUEST_ID = /^[A-Za-z0-9_-]{1,128}$/;
 const MAX_REQUEST_BYTES = DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes;
-/** The most session requests one purchase keeps; nothing is evicted. */
+/** The most session requests one purchase keeps after combining superseded payment progress checks. */
 const MAX_SESSION_RECORDS = 1024;
 /** The most characters of stored session strings one purchase keeps, so its row stays readable. */
 const SESSION_RECORDS_MAX_BYTES = 16 * 1024 * 1024;

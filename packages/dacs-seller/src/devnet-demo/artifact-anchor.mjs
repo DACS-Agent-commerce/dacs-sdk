@@ -39,6 +39,7 @@ import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_HTTP_PATHS, rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
+import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
 import { RELEASE_NOT_ALLOWED, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedHashOf } from './retained-create-recovery.mjs';
 import { artifactRowSuppression, blockingSourceRows, expiredCommitment, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
@@ -225,7 +226,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   const claim=owner ? `did:demos:agent:${owner.slice(2)}` : null;
   const checker=createAnchorProjectionChecker({owner,sourceCapability,readNetworkInfo,domainLatch,readsNode:readNetworkInfo!==null||isDevnetDemoTransport(sourceCapability)||Boolean(activeRig())});
   const projectionAuthentic=(projection,receipt,options)=>checker.projectionAuthentic(projection,receipt,options);
-  const reader=ports.reader ?? createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),sourceCapability,binding,observeIdentity,ownWriter:claim,now});
+  const reader=ports.reader ?? createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),sourceCapability,binding,observeIdentity,ownWriter:claim,now,chainCheck:requestChainCheck});
   // The same node and connection read without the source's lock and fence, which a CREATE holds until it is in a block.
   const boundChain=async limits=>{const seen=await passiveSource.observeIdentity(limits);if(seen!==sourceCapability.transportBinding.chainIdentity) throw new Error('the observed chain identity is not the bound one');return seen;};
   const passiveReader=passiveSource===null?null:createDemosSr2Adapter({rpcUrl:sourceCapability.pins.endpoint,journal:createInMemoryDemosSr2Journal(),identityRecord:networkIdentityRecord(),
@@ -419,7 +420,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(!retained.signedTransaction) {retained={...retained,hash,signedTransaction:projection};if(resend)await journal.put(keyFor(input.logicalAddress),retained);}
     const cacheable=cachedKinds.has(input.artifactKind),cacheKey=cacheScope(input,projection,retained.receipt ?? null);
     const cached=cacheable&&!fresh?immutable.get(cacheKey):null;
-    if(cached){await sourceCapability.observeBinding();return cached;}
+    if(cached){await sourceCapability.observeBinding({chainCheck:requestChainCheck()});return cached;}
     let included=await observeSource(hash,projection,writeProof,{resend,release,authorizeResend,currentAuthorization});
     if(watch) included=await watch(included,hash,projection,()=>observeSource(hash,projection,writeProof,{resend:false}));
     // A replacement is never replaced again: publish asks for one new signature once.
@@ -783,7 +784,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(bound.artifactKind!==artifactKind || bound.jobId!==requestJob) return 'invalid';
     const input={logicalAddress,artifact:clone(artifact),artifactKind,writer,receiptContentHash:contentHash(artifact),...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
     const cacheable=cachedKinds.has(artifactKind),cacheKey=cacheScope(input,projection,receipt);
-    if(cacheable&&!fresh&&immutable.get(cacheKey)){await sourceCapability.observeBinding();return 'valid';}
+    if(cacheable&&!fresh&&immutable.get(cacheKey)){await sourceCapability.observeBinding({chainCheck:requestChainCheck()});return 'valid';}
     const request={receipt,logicalAddress,artifact,expectedWriter:writer,artifactKind,...(deliveryBinding?{deliveryBinding}:{}),receiptContentHash:contentHash(artifact),signedProjection:projection,isKept};
     const verdict=await (passively?passiveVerdict(request,{onIndeterminate}).catch(leftOpen):reader.verifyReceipt(request,{onIndeterminate}));
     if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
