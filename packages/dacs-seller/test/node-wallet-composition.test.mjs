@@ -268,8 +268,13 @@ test('a storage CREATE for an artifact and for payment evidence signs under the 
 
 test('a wallet without paid approvals signs with the same reads as before', async t => {
   const keyRows = entries => entries.filter(([key]) => key.startsWith('sr2/wallet/') && JSON.parse(key.slice('sr2/wallet/'.length)).length === 4);
+  const directStage = async (journal, request) => {
+    const { network, chainIdentity, from, to } = request.params[0].transaction.content;
+    return (await journal.get(JSON.stringify([network, chainIdentity, from, to])))?.stage;
+  };
   // The node reads and sends in order, without the genesis reads that prove the connection. Demos itself reads the height. The gate reads it once
-  // more for a payment evidence, whose signed height it compares, and adds no read to any other write.
+  // more for a payment evidence, whose signed height it compares, and adds no read to any other write. A payment evidence that still holds its
+  // account number is read back by its own hash, status and body, before the next write is sent. The account number is not read for it.
   const calls = names => names.filter(name => name !== 'getBlockByNumber').join(' ');
   const PREPARED = 'getNetworkInfo getAddressNonce getNetworkParameters getNetworkInfo getAddressNonce getNetworkParameters getLastBlockNumber getNetworkInfo';
   const SENT = 'getNetworkInfo getNetworkInfo';
@@ -284,8 +289,9 @@ test('a wallet without paid approvals signs with the same reads as before', asyn
   const request = await agreementRequest({ session: { wallet }, node: world.node });
   reads.length = 0;
   assert.equal((await inWalletPass(world, () => wallet.request(request), { context: api.passContext({ operationClass: 'job-create', currentAuthorization: () => true }) })).success, true);
-  assert.equal(calls(reads), `${PREPARED} ${SENT} getNetworkInfo confirmTx getNetworkInfo getAddressNonce getAddressNonce getNetworkInfo broadcastTx getTransactionStatus getTxByHash`);
+  assert.equal(calls(reads), `${PREPARED} ${SENT} getNetworkInfo confirmTx getNetworkInfo getTransactionStatus getTxByHash getNetworkInfo broadcastTx getTransactionStatus getTxByHash`);
   assert.deepEqual(keyRows(await world.wallet.artifactJournal.entries()), []);
+  assert.equal(await directStage(world.wallet.artifactJournal, request), 'key-called');
   // A buyer's session without paid approvals signs on a node whose height rule is unknown.
   const answers = [[{ feeCeilingOs: '1' }, 'write-fee-cap', PREPARED],
     [undefined, undefined, `${PREPARED} getNetworkInfo confirmTx getNetworkInfo broadcastTx getTransactionStatus getTxByHash readback`]];
@@ -297,6 +303,7 @@ test('a wallet without paid approvals signs with the same reads as before', asyn
     const before = w.node.calls.length, answer = await w.session.wallet.request(create, limit);
     assert.deepEqual([answer.error?.code, calls(w.node.calls.slice(before).map(({ body }) => (body ? body.params[0].message || body.params[0].extra : 'readback')))], [code, expected], version);
     assert.deepEqual(keyRows(await w.journal.entries()), [], version);
+    assert.equal(await directStage(w.journal, create), code ? 'request-taken' : 'key-called', version);
   }
 });
 

@@ -72,7 +72,7 @@ async function asksSection(pending) {
 // Reads the regular ledger file at `path` to its end, never following a link: its size is checked first, and one read may return
 // fewer bytes than asked before the end, so only a read of 0 bytes ends it. More than REPORT_LEDGER_MAX_BYTES is OVER_BOUND, and
 // no prefix is kept. Resolves `{ state: 'ok', text }`, MISSING, OVER_BOUND or `{ state: 'unreadable', cause }`.
-async function readLedger(path) {
+export async function readLedger(path) {
   let handle;
   try {
     handle = await open(path, LEDGER_READ_FLAGS);
@@ -93,6 +93,14 @@ async function readLedger(path) {
   } finally {
     await handle?.close().catch(() => {});
   }
+}
+
+// Status must also check ended approvals before reporting a signed CREATE as held.
+export async function readStatusApprovals(dataDirectory, snapshot) {
+  const read = snapshot ?? await readLedger(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+  if (read.state === 'missing') return [];
+  if (read.state !== 'ok') throw new Error('seller approval ledger is unreadable');
+  return parsePolicyLedger(read.text).rows;
 }
 
 // The held attempts not yet finished: open attempts and sign-authorized held reservations, one entry per attempt.

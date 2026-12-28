@@ -398,7 +398,7 @@ test('after CREATE transmission before Listing readback, SIGTERM refuses without
     const recovery = createRetainedCreateRecovery({ journal: { withWalletLock: (key, work) => work(), get: async () => null, put: async () => {} },
       sourceCapability: { demoArtifactPublication: { authority: 'TEST-authority' }, recoverStorageWrite: async () => ({ resent: true }) }, runCreate,
       stopped: () => { reads += 1; if (reads === stopAt) throw stopError(); return false; }, qualify: async () => {}, signRpc: async () => 'TEST-signature',
-      claim: 'TEST-claim', keyFor: (address) => `demo/artifact/${address}`, projectionAuthentic: () => true, lane: 'seller-wallet' });
+      claim: 'TEST-claim', keyFor: (address) => `demo/artifact/${address}`, projectionAuthentic: () => true, lane: 'seller-wallet', canResend: async () => true });
     await recovery.resendIfEligible(signedTransaction.hash, signedTransaction, { disposition: 'pending' }, { resend: true, refused: false, authorizeResend: async () => true,
       currentAuthorization: () => true });
     assert.deepEqual({ reads, passes: passes.length, queued: queued.length }, { reads: stopAt, passes: 0, queued: recorded }, label);

@@ -94,18 +94,19 @@ const assertNotAuthorized = answer => {
   assert.equal(answer.error?.code, 'not-authorized', JSON.stringify(answer));
 };
 
-test('every walletFactory view of the composed seller wallet says guardsSigning is true, and a CREATE whose authorize answers true is asked once as its approval answer returns and once more at its signature, after the wallet\'s network and nonce reads, then signed, confirmed and broadcast once and settled spent', async t => {
+test('every walletFactory view guards signing and a CREATE checks authorization at approval and on both sides of recording the key call, then signs, confirms, broadcasts and settles spent once', async t => {
   const signatures = await spyTransactionSignatures(t.mock);
   const world = await loggedWorld(t);
   assert.equal(world.wallet.walletFactory().guardsSigning, true);
   assert.equal(world.wallet.walletFactory({ anchorJournal: world.wallet.artifactJournal }).guardsSigning, true);
   const hostCheck = ({ phase }) => { world.events.push({ step: `host ${phase}` }); };
   const checks = Object.freeze([hostCheck]);
-  const answer = await checkedWrite(world, [true, true], signatures, checks);
+  const answer = await checkedWrite(world, [true, true, true], signatures, checks);
   assert.equal(answer.success, true, JSON.stringify(answer));
-  assert.deepEqual(stepsOf(world), ['approval', 'authorize', 'host sign', 'authorize', 'host confirmTx', 'host broadcastTx'],
-    'asked after the approval and after the pass\'s own check at the signature, never at confirmTx or broadcastTx');
-  const [atApproval, atSignature] = authorizeCalls(world);
+  assert.deepEqual(stepsOf(world), ['approval', 'authorize', 'host sign', 'authorize', 'host sign', 'authorize', 'host confirmTx', 'host broadcastTx'],
+    'the pass checks twice at sign, and neither transmission asks for a new signature');
+  const [atApproval, atSignature, atKey] = authorizeCalls(world);
+  assert.deepEqual(atKey, atSignature, 'the saved key call adds no node read, signature or confirmation');
   assert.equal(atApproval.reads, approvalReads(world), 'the first ask comes before any post-approval read');
   assert.equal(atSignature.nonceReads, atApproval.nonceReads + 1, 'the second ask comes after the wallet\'s post-approval nonce read');
   assert.deepEqual({ confirms: atSignature.confirms, signatures: atSignature.signatures }, { confirms: 0, signatures: 0 });

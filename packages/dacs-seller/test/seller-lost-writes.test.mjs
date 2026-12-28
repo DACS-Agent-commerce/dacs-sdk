@@ -1,12 +1,14 @@
 // What a paid order keeps when a seller write is lost, cut off or repeated: one payment gives one piece of seller work. The host runs
 // over the production wallet session and a scripted node, and the buyer asks over real HTTP. seller-node-wallet-world.mjs comes
 // first: it installs the purchase hold before any wallet module loads.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import DatabaseSync from 'better-sqlite3';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { ENDPOINT, jsonResponse, ok, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { ENDPOINT, jsonResponse, ok, replayNode, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { dueDrop, showDrop } from './helpers/dropped-create.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
 import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
@@ -220,29 +222,33 @@ const oldRecord = (profile) => async (session, hash) => {
 
 // The rows record what the seller does today.
 const LOST_LISTINGS = [
-  { title: 'the node clearly misses it and takes the resend', sends: 2, landed: true },
-  { title: 'the node clearly misses it and loses the resend too', sends: 2 },
+  { title: 'the node reports it dropped and takes the resend', sends: 2, landed: true },
+  { title: 'the node reports it dropped and loses the resend too', sends: 2 },
   { title: 'the new confirmation names a fee and the first named none', sends: 1, answer: namesFee },
   { title: 'the first confirmation named a fee and the new one names none', sends: 1, first: namesFee },
   { title: 'its transaction number was used meanwhile', sends: 1, answer: numberUsed },
   { title: 'the lookup of its hash is empty', sends: 1, answer: emptyLookup },
-  { title: 'the status is unknown but the lookup finds it', sends: 1, answer: foundButUnknown },
+  { title: 'the status is unknown but the lookup finds it', sends: 1,
+    answer: (call, tx) => lookupOf(call, tx, 'getTransactionStatus') ? ok({ state: 'unknown' }) : foundButUnknown(call, tx) },
   { title: 'the kept record names no submission format', sends: 1, record: oldRecord(undefined) },
   { title: 'the kept record names an older submission format', sends: 1, record: oldRecord('hash-or-validator-relay/v2') },
 ];
 for (const { title, sends, landed = false, first = () => undefined, answer = () => undefined, record = async () => {} } of LOST_LISTINGS) {
-  test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once per due try, unchanged,' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
-    const { world, session, listing } = await listingWorld(t), { node } = world;
+  test(`a lost Listing CREATE is ${sends === 2 ? 'sent again once, unchanged,' : 'not sent again'} and never signed again when ${title}`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
+    const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+    const { world, session, listing } = await listingWorld(t, { node, options: windowDeployment(t) });
     const endFirst = answerAbout(node, null, first);
     const { hash } = await seedPendingCreate(world, listing), [lost] = structuredClone(node.broadcasts);
     endFirst();
     const signatures = () => world.trace.events().filter((event) => event === 'sign').length;
+    await dueDrop(world, hash);
     await record(session, hash);
     answerAbout(node, lost, landed ? takesResend(node) : answer);
     const expected = landed ? 'present' : 'indeterminate';
     for (const restart of [false, true, false]) {
       if (restart) await world.restart();
-      assert.equal((await publishListing(world, listing, () => true)).status, expected);
+      const published = await publishListing(world, listing, () => true);
+      assert.equal(published.status, expected, published.reason);
       assert.deepEqual(node.broadcasts, Array(sends).fill(lost), 'every send is the same signed CREATE');
     }
     assert.equal(signatures(), 1, 'the seller signed it once');
@@ -274,7 +280,7 @@ async function saveWithout(world, jobId, fields) {
 
 // The rows record what the seller does today.
 const LOST_PAYMENT_RECORDS = [
-  { title: 'the node clearly misses it' },
+  { title: 'the node reports it dropped through the head' },
   { title: 'the new confirmation names a fee, until one names none again', held: namesFee },
   { title: 'an older version saved the order without a journal version', missing: ['journalVersion'] },
   { title: 'an older version saved the order without naming its wallet journal', missing: ['journalVersion', 'walletJournal'], resent: false },
@@ -291,14 +297,24 @@ for (const { title, held = null, missing = null, resent = true } of LOST_PAYMENT
     assert.equal((await job.claimOnWire(txHash)).body.status, 'held', 'the payment is not recorded yet');
     assert.equal(dropped(), true);
     const [lost] = structuredClone(recordSends());
+    // Even a positive drop cannot bypass the saved ten-minute confirmation wait.
+    showDrop(node, lost.hash);
+    const gap = 10 * 60_000;
+    assert.equal((await job.claimOnWire(txHash)).body.status, 'held');
+    assert.deepEqual(recordSends(), [lost]);
+    world.advanceSession(gap);
     if (held !== null) {
+      const confirmations = () => node.confirms.filter(tx => tx.hash === lost.hash).length;
+      const before = confirmations();
       const clear = answerAbout(node, lost, held);
       for (const restart of [false, true]) {
         if (restart) await world.reopen();
         assert.equal((await job.claimOnWire(txHash)).body.status, 'held');
         assert.deepEqual(recordSends(), [lost], 'nothing is sent under the changed fee');
       }
+      assert.equal(confirmations(), before + 1, 'one changed confirmation, then the saved wait survives restart');
       clear();
+      world.advanceSession(gap);
     }
     if (missing !== null) await saveWithout(world, job.jobId, missing);
     for (const restart of [false, true]) {

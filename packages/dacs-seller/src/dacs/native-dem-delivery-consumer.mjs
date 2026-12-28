@@ -2,6 +2,7 @@
 // limit after the capability returns it; wire bytes inside a capability's own transport are not
 // capped here. Reconcile, read and verify also run under a deadline; a submit does not.
 // A missed deadline never proves that no write occurred.
+import { checkedContinuation } from '../devnet-demo/job-create-continuation.mjs';
 import { isTp1AuthorityToken } from '@kynesyslabs/dacs-client/node-wallet';
 import { admitKitCapabilityAuthority } from './capability-authority.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -62,8 +63,8 @@ export function isProvenUnsignedAbsence(value) {
 
 const deadRefusedCreates = new WeakMap();
 /**
- * The `rejected` answer for a lost CREATE that can no longer be included (the chain proves that another transaction used
- * its account nonce), so publishing it again cannot make a second CREATE. Only this object's identity carries the proof.
+ * The `rejected` answer for a lost CREATE whose own execution window has passed with chain proof that it
+ * never ran. Publishing it again cannot make a second CREATE. Only this object's identity carries the proof.
  */
 export function deadRefusedCreate(reason, logicalAddress) {
   const value = { status: 'rejected', reason, noResend: true };
@@ -75,7 +76,7 @@ export function isDeadRefusedCreate(value) {
   return deadRefusedCreates.has(value) && value.status === 'rejected';
 }
 
-/** True when a read proves nothing signed for the address can still land (never signed, or its nonce is used), so publishing it again makes no second CREATE. */
+/** True when a read proves nothing signed for the address can still land (never signed, or proven never to have run through its own window), so publishing it again makes no second CREATE. */
 export const mayPublishAgain = (value, logicalAddress) =>
   (isProvenUnsignedAbsence(value) && (logicalAddress === undefined || provenUnsigned.get(value) === logicalAddress))
   || (isDeadRefusedCreate(value) && (logicalAddress === undefined || deadRefusedCreates.get(value) === logicalAddress));
@@ -109,7 +110,7 @@ function boundedReply(reply, indeterminate) {
   try {
     const plain = JSON.parse(JSON.stringify(reply));
     boundedResolutionValue(plain, NATIVE_DEM_DELIVERY_LIMITS);
-    if (!isProvenUnsignedAbsence(reply) && !isDeadRefusedCreate(reply)) return plain;
+    if (!isProvenUnsignedAbsence(reply) && !isDeadRefusedCreate(reply)) return checkedContinuation(reply, plain);
     const measured = boundedResolutionValue({ ...reply, reason: measuredProofReason(reply.reason) }, NATIVE_DEM_DELIVERY_LIMITS);
     const checked = JSON.parse(JSON.stringify(measured));
     if (isProvenUnsignedAbsence(reply)) provenUnsigned.set(checked, provenUnsigned.get(reply));

@@ -1,9 +1,10 @@
 // A CREATE the node refused is retried from its stored bytes while its nonce is free, and holds every other CREATE until then. It is
-// replaced by one new signature once the source proves that another transaction used its nonce; a passed nonce alone replaces nothing.
+// replaced by one new signature once the chain proves for its own hash that it can never run; a used nonce replaces nothing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
-import {countTries,releaseUsedNumbers} from './helpers/transport-tries.mjs';
+import {finalityCommitmentAddress} from '@kynesyslabs/dacs';
+import {recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 // A resend is on only where the caller passes the check in.
@@ -20,13 +21,20 @@ const METHODS={
 //  ambiguous: signs, journals the bytes, the outcome is unknown
 //  accepted: signs, journals the bytes, the CREATE is included
 //  crash-unsigned / crash-signed: the process dies before / after signing
-async function refusedWorld(outcomes,{resendLands=false,now}={}){
- const w=await anchorFixture({signRpc:async()=> 'TEST rpc authentication',now}),resends=[],signed=[],included=new Set();
+// The wallet's approvals are recorded, and a kept CREATE waits ten minutes for its next try. publish() signs a job's artifact once and
+// lets that wait pass after each call. With restamped, each publish signs it at the current time, and only advance() moves the clock.
+async function refusedWorld(outcomes,{resendLands=false,restamped=false}={}){
+ const w=await recoveryFixture({signRpc:async()=> 'TEST rpc authentication'}),resends=[],signed=[],included=new Set(),artifacts=new Map();
+ const artifactOf=async job=>{if(restamped)return w.artifact(job);if(!artifacts.has(job))artifacts.set(job,await w.artifact(job));return artifacts.get(job);};
+ const publish=async(anchor,job)=>{
+  try{return await anchor.publish({logicalAddress:finalityCommitmentAddress(job),artifact:await artifactOf(job),artifactKind:'FinalityCommitmentRecord'});}
+  finally{if(!restamped)w.advance();}
+ };
  w.source.observeBinding=async()=>{};
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  // A resend that lands uses its account number.
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));if(resendLands){included.add(signedTransaction.hash);w.controls.nonce=signedTransaction.content.nonce;}};
- const tries=countTries(w.source),{use}=releaseUsedNumbers(w);
+ const tries=countTries(w.source),{use,over}=provableEnds(w);
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
   return {status:'present',artifact:row.input.artifact,receipt:{contentHash:row.input.receiptContentHash,transactionRef:{value:'a'.repeat(64)}},demosEvidence:{}};
@@ -36,7 +44,7 @@ async function refusedWorld(outcomes,{resendLands=false,now}={}){
   const outcome=outcomes.shift();
   if(outcome==='crash-unsigned')throw new Error('TEST wallet died before signing');
   if(outcome==='refused-unsigned')return {success:false,error:{code:'broadcast_rejected'}};
-  const signedTransaction=await signSdkCreate(request.transaction),{hash}=signedTransaction;
+  const signedTransaction=await signSdkCreate(request.transaction,{referenceBlock:1}),{hash}=signedTransaction;
   signed.push(signedTransaction);
   const accepted=outcome==='accepted'||outcome==='crash-signed';
   await w.journal.put('demo/wallet/lane',{stage:accepted?'broadcast-accepted':'broadcast-started',hash,signedTransaction});
@@ -50,7 +58,7 @@ async function refusedWorld(outcomes,{resendLands=false,now}={}){
  const artifactRow=job=>[...w.journal.rows.values()].find(row=>row.input?.artifact.jobId===job);
  // Why the source still holds the refused CREATE of `job`, as its recovery row keeps it.
  const reason=async()=>(await w.journal.get(`demo/recovery/${signed[0].hash}`))?.reason;
- return {...w,resends,tries,use,reason,signed,included,artifactRow,input:job=>artifactRow(job).input};
+ return {...w,publish,resends,tries,use,over,reason,signed,included,artifactRow,input:job=>artifactRow(job).input};
 }
 const requestedNonces=(w)=>w.captured.map(request=>request.transaction.content.nonce);
 
@@ -83,6 +91,15 @@ for(const method of ['read','readRetained'])test(`a passive ${method} never rese
  for(let i=0;i<2;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),{resend:false})).status,'indeterminate');
  assert.equal(w.resends.length,0);
 });
+for(const method of ['read','readRetained'])test(`${method} sends a refused CREATE again only once its first ten minutes have passed`,async()=>{
+ const w=await refusedWorld(['refused'],{resendLands:true,restamped:true});
+ await w.publish(w.open(),JOBS[0]);w.advance(599_999);
+ assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'indeterminate');
+ assert.equal(w.resends.length,0);
+ w.advance(1);
+ assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'present');
+ assert.deepEqual(w.resends,[w.signed[0]]);assert.equal(w.captured.length,1);
+});
 test('publishing another artifact first sends a refused CREATE whose readback is pending again, unchanged, while its nonce is free',async()=>{
  const w=await refusedWorld(['refused','accepted'],{resendLands:true});
  await w.publish(w.open(),JOBS[0]);
@@ -95,6 +112,9 @@ test('no other CREATE is asked for or signed at the nonce of a refused CREATE un
  for(let i=0;i<2;i++)await assert.rejects(w.publish(w.open(),JOBS[1]),{code:'indeterminate',message:/wallet CREATE requires readback \(pending\)/});
  assert.equal(w.captured.length,1);assert.deepEqual(w.resends,[w.signed[0]]);
  w.use(1);
+ for(let i=0;i<2;i++)await assert.rejects(w.publish(w.open(),JOBS[1]),{code:'indeterminate',message:/wallet CREATE requires readback \(pending\)/},'a used nonce releases nothing');
+ assert.equal(w.captured.length,1);
+ await w.over();
  assert.equal((await w.publish(w.open(),JOBS[1])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);assert.equal(w.resends.length,1);
 });
@@ -119,10 +139,13 @@ test('a retained wallet CREATE row without a hash still fences publishing anothe
  assert.equal(w.captured.length,0);
 });
 
-test('a refused CREATE whose nonce another transaction used is replaced by exactly one new signature, then answered from the new row',async()=>{
+test('a refused CREATE whose nonce another transaction used is held, and once the chain proves it over replaced by exactly one new signature, then answered from the new row',async()=>{
  const w=await refusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);
  const [original]=w.signed;w.use(1);
+ for(let i=0;i<2;i++)assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
+ assert.equal(w.captured.length,1);assert.equal(await w.reason(),'number_used_proof_refused');
+ await w.over();
  const result=await w.publish(w.open(),JOBS[0]);
  assert.equal(result.status,'present');
  assert.equal(w.captured.length,2);assert.deepEqual(requestedNonces(w),[1,2]);assert.equal(w.resends.length,0);
@@ -131,9 +154,11 @@ test('a refused CREATE whose nonce another transaction used is replaced by exact
  assert.equal((await w.open().readRetained(w.input(JOBS[0]))).status,'present');
  assert.equal(w.captured.length,2);assert.equal(w.signed.length,2);
 });
-for(const method of ['read','readRetained'])test(`${method} on a refused CREATE whose nonce another transaction used neither asks the wallet nor replaces the row`,async()=>{
+for(const method of ['read','readRetained'])test(`${method} on a refused CREATE whose nonce another transaction used, and later on the proven one, neither asks the wallet nor replaces the row`,async()=>{
  const w=await refusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);w.use(1);
+ for(let i=0;i<2;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'indeterminate');
+ await w.over();
  for(let i=0;i<2;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'rejected');
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
  assert.equal(w.artifactRow(JOBS[0]).stage,'rejected');assert.equal(w.artifactRow(JOBS[0]).supersedes,undefined);
@@ -163,18 +188,18 @@ test('a refusal with no retained signed bytes has nothing to resend or prove and
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
 });
-test('a replacement that is refused too stays rejected: the wallet is asked once',async()=>{
+test('a replacement that is refused too stays rejected and held once its nonce is used: the wallet is asked once',async()=>{
  const w=await refusedWorld(['refused','refused','accepted']);
- await w.publish(w.open(),JOBS[0]);w.use(1);
+ await w.publish(w.open(),JOBS[0]);w.use(1);await w.over();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
  w.use(2);
- for(let i=0;i<3;i++)assert.equal((await w.publish(w.open(),JOBS[0])).status,'rejected');
+ for(let i=0;i<3;i++)assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
  assert.equal(w.captured.length,2);assert.equal(w.resends.length,0);
  assert.equal(w.artifactRow(JOBS[0]).stage,'rejected');
 });
 test('a wallet that dies before signing the replacement is asked again from the same replacement row',async()=>{
  const w=await refusedWorld(['refused','crash-unsigned','accepted']);
- await w.publish(w.open(),JOBS[0]);w.use(1);
+ await w.publish(w.open(),JOBS[0]);w.use(1);await w.over();
  await assert.rejects(w.publish(w.open(),JOBS[0]),/died before signing/);
  assert.equal(w.artifactRow(JOBS[0]).stage,'intent');
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
@@ -182,7 +207,7 @@ test('a wallet that dies before signing the replacement is asked again from the 
 });
 test('a wallet that dies after signing the replacement is not asked again',async()=>{
  const w=await refusedWorld(['refused','crash-signed','accepted']);
- await w.publish(w.open(),JOBS[0]);w.use(1);
+ await w.publish(w.open(),JOBS[0]);w.use(1);await w.over();
  await assert.rejects(w.publish(w.open(),JOBS[0]),/died after signing/);
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.equal(w.captured.length,2);assert.equal(w.signed.length,2);
@@ -290,25 +315,28 @@ test('a resend that throws counts as sent',async()=>{
 });
 
 // A refused CREATE the source released is answered `rejected` and marked: the marked answer (never a copy of it) is the callers'
-// proof that publishing it again cannot make a second CREATE. Only an active read searches for that proof.
-for(const method of ['read','readRetained'])test(`${method} releases a refused CREATE whose number another transaction used`,async()=>{
+// proof that publishing it again cannot make a second CREATE. Only an active read looks up which transaction used its number.
+for(const method of ['read','readRetained'])test(`${method} holds a refused CREATE whose number another transaction used, and releases it once the chain proves it over`,async()=>{
  const w=await refusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);w.use(1);
  const {chainReader}=w.source;let searches=0;
  w.source.chainReader=()=>{searches++;return chainReader();};
  const held=await w.open()[method](w.input(JOBS[0]));
  assert.equal(held.status,'indeterminate');assert.equal(isDeadRefusedCreate(held),false);assert.equal(searches,0,'a passive read does not search');
+ const used=await w.open()[method](w.input(JOBS[0]),allowResend());
+ assert.equal(used.status,'indeterminate');assert.equal(isDeadRefusedCreate(used),false);assert.equal(searches,1);
+ await w.over();
  const result=await w.open()[method](w.input(JOBS[0]),allowResend());
  assert.equal(result.status,'rejected');assert.equal(isDeadRefusedCreate(result),true);
  assert.equal(isDeadRefusedCreate({...result}),false,'a copy confers no proof');
  assert.equal(isDeadRefusedCreate(await w.open()[method](w.input(JOBS[0]))),true,'a passive read then reads it released');assert.equal(searches,1);
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);assert.equal(w.artifactRow(JOBS[0]).stage,'rejected');
 });
-test('a wallet journal that fails during the proof fails the read and keeps no reason',async()=>{
+test('a wallet journal that fails while the used number is looked up fails the read and keeps no reason',async()=>{
  const w=await refusedWorld(['refused']);
  await w.publish(w.open(),JOBS[0]);w.use(1);
- const {binding}=w.source,broken=Object.assign(new Error('TEST the wallet journal is closed'),{code:'journal-closed'});
- w.source.binding=async query=>{if(query.consumedByHash)throw broken;return binding(query);};
+ const broken=Object.assign(new Error('TEST the wallet journal is closed'),{code:'journal-closed'});
+ w.source.chainReader=()=>({findTransferAtNonce:async()=>{throw broken;}});
  await assert.rejects(w.open().readRetained(w.input(JOBS[0]),allowResend()),error=>error===broken||error.cause===broken);
  assert.equal(await w.reason(),undefined);assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);
 });
@@ -324,26 +352,26 @@ test('a refused CREATE whose nonce passed is not marked dead while the transacti
  const result=await w.open().readRetained(w.input(JOBS[0]),allowResend());
  assert.equal(result.status,'indeterminate');assert.equal(isDeadRefusedCreate(result),false);
 });
-test('a replacement that was refused too is never marked dead: the wallet is asked once',async()=>{
+test('a replacement that was refused too is not marked dead when its nonce is used: the wallet is asked once',async()=>{
  const w=await refusedWorld(['refused','refused','accepted']);
- await w.publish(w.open(),JOBS[0]);w.use(1);
+ await w.publish(w.open(),JOBS[0]);w.use(1);await w.over();
  await w.publish(w.open(),JOBS[0]);w.use(2);
  const result=await w.open().readRetained(w.input(JOBS[0]),allowResend());
- assert.equal(result.status,'rejected');assert.equal(isDeadRefusedCreate(result),false);
+ assert.equal(result.status,'indeterminate');assert.equal(isDeadRefusedCreate(result),false);
  assert.equal(w.captured.length,2);
 });
 
 // The seller re-derives some fields on each attempt (the commitment's createdAt), so a retry's input can differ from the
 // retained intent's. A dead refused CREATE is replaced all the same; a live or uncertain one keeps the conflict.
-const CLOCK_START=1800000000000,LATER_MS=1000;
+const CLOCK_START=1800000000000,LATER_MS=600_000;
 const clockedRefusedWorld=async(outcomes)=>{
- const clock={time:CLOCK_START},w=await refusedWorld(outcomes,{now:()=>clock.time});
- return {...w,clock,advance:()=>{clock.time+=LATER_MS;}};
+ const w=await refusedWorld(outcomes,{restamped:true}),{advance}=w;
+ return {...w,advance:()=>advance(LATER_MS)};
 };
 test('a dead refused CREATE is replaced by one signature when the retry input carries a later createdAt',async()=>{
  const w=await clockedRefusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);const [original]=w.signed;
- w.use(1);w.advance();
+ w.use(1);await w.over();w.advance();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);assert.equal(w.resends.length,0);
  assert.equal(w.artifactRow(JOBS[0]).supersedes.hash,original.hash);
@@ -353,9 +381,10 @@ test('a dead refused CREATE is replaced by one signature when the retry input ca
 });
 test('a dead refused CREATE whose retry input changed is replaced after a resend too',async()=>{
  const w=await clockedRefusedWorld(['refused','accepted']);
- await w.publish(w.open(),JOBS[0]);
+ await w.publish(w.open(),JOBS[0]);w.advance();
  await w.open().readRetained(w.input(JOBS[0]),allowResend());
- w.use(1);w.advance();
+ assert.equal(w.resends.length,1,'the refused bytes were sent again');
+ w.use(1);await w.over();w.advance();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);
 });
@@ -363,7 +392,7 @@ test('a dead refused CREATE is not replaced by an artifact that differs beyond t
  const w=await clockedRefusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);
  const address=w.input(JOBS[0]).logicalAddress;
- w.use(1);w.advance();
+ w.use(1);await w.over();w.advance();
  // Another job's record, signed by the same seller, at this job's address: only createdAt and the signature may change.
  await assert.rejects(w.open().publish({logicalAddress:address,artifact:await w.artifact(JOBS[1]),artifactKind:'FinalityCommitmentRecord',authorize:async()=>true}),{code:'conflict'});
  assert.equal(w.captured.length,1);assert.equal(w.artifactRow(JOBS[0]).supersedes,undefined);
@@ -374,7 +403,8 @@ const CHANGED_INPUT_KEPT={
  'its nonce is still free':async()=>{},
  'the transaction that used its nonce is not found':async w=>{w.controls.nonce=1;},
  'its refused bytes were sent again and the transaction that used its nonce is not found':async w=>{
-  await w.open().readRetained(w.input(JOBS[0]),allowResend());w.controls.nonce=1;
+  w.advance();await w.open().readRetained(w.input(JOBS[0]),allowResend());w.controls.nonce=1;
+  assert.equal(w.resends.length,1,'the refused bytes were sent again');
  },
 };
 for(const [label,arrange] of Object.entries(CHANGED_INPUT_KEPT))test(`a different artifact for the address is a conflict while ${label}`,async()=>{
@@ -383,26 +413,28 @@ for(const [label,arrange] of Object.entries(CHANGED_INPUT_KEPT))test(`a differen
  await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'conflict'});
  assert.equal(w.captured.length,1);assert.equal(w.artifactRow(JOBS[0]).supersedes,undefined);
 });
-test('a different artifact for the address is a conflict while the signed CREATE is ambiguous, until another transaction is proven to have used its nonce',async()=>{
+test('a different artifact for the address is a conflict while the signed CREATE is ambiguous, also once another transaction used its nonce, until the chain proves it over',async()=>{
  const w=await clockedRefusedWorld(['ambiguous','accepted']);
  await w.publish(w.open(),JOBS[0]);w.controls.nonce=1;w.advance();
  await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'conflict'});
  assert.equal(w.captured.length,1);
  w.use(1);
+ await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'conflict'});
+ assert.equal(w.captured.length,1);
+ await w.over();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);
 });
 test('a replacement that was refused too is not replaced again for a later createdAt',async()=>{
  const w=await clockedRefusedWorld(['refused','refused','accepted']);
- await w.publish(w.open(),JOBS[0]);w.use(1);w.advance();
+ await w.publish(w.open(),JOBS[0]);w.use(1);await w.over();w.advance();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
  w.use(2);w.advance();
  await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'conflict'});
  assert.equal(w.captured.length,2);
 });
 
-// Once the refused bytes were sent again, the resend itself may have used the nonce: a replacement needs the source's proof that a
-// named other transaction did.
+// Once the refused bytes were sent again, the resend itself may have used the nonce: a replacement needs the proof for its own hash.
 const resentRefusedWorld=async()=>{
  const w=await refusedWorld(['refused','accepted']);
  await w.publish(w.open(),JOBS[0]);
@@ -425,24 +457,60 @@ test('a resent refused CREATE is not marked dead while the transaction that used
  const result=await w.open().readRetained(w.input(JOBS[0]),allowResend());
  assert.equal(result.status,'indeterminate');assert.equal(isDeadRefusedCreate(result),false);
 });
-// What the source answers when it is asked for the proof, and the reason the refused CREATE is held for.
+// What the wallet's history shows at the used nonce, and the reason the refused CREATE is held for.
+const readbackOf=(w,answer)=>{const {binding}=w.source;w.source.binding=async(query)=>answer(query,await binding(query));};
 const NO_PROOF={
- 'the source refuses the proof':['number_used_proof_refused',()=>{throw Object.assign(new Error('TEST refused'),{code:'readback_unverified'});}],
- 'the proof ends without a release':['number_used_proof_refused',()=>({disposition:'pending',tries:{count:1,nextAt:0}})],
- 'a proof read fails':['number_used_read_failed',()=>{throw new Error('TEST read failed');}],
+ 'the history names another transaction and the source refuses a proof by it':['number_used_proof_refused',(w)=>readbackOf(w,(query,answer)=>{if(query.consumedByHash!==undefined)throw Object.assign(new Error('TEST proof refused'),{code:'readback_unverified'});return answer;})],
+ 'the history names another transaction and the source answers without a release':['number_used_proof_refused',(w)=>readbackOf(w,(query,answer)=>({...answer,resolved:false,consumedByHash:w.controls.usedBy.get(1)}))],
+ 'the history read fails':['number_used_read_failed',(w)=>{w.source.chainReader=()=>({findTransferAtNonce:async()=>{throw new Error('TEST read failed');}});}],
  'the history names the refused CREATE itself':['write_seen_in_history',(w)=>w.controls.usedBy.set(1,w.signed[0].hash)],
 };
 for(const [label,[reason,prove]] of Object.entries(NO_PROOF))test(`a resent refused CREATE is not replaced when ${label}`,async()=>{
- const w=await resentRefusedWorld(),{binding}=w.source;
- w.use(1);
- if(reason==='write_seen_in_history')prove(w);
- else w.source.binding=async(query)=>query.consumedByHash?prove():binding(query);
+ const w=await resentRefusedWorld();
+ w.use(1);prove(w);
  for(let i=0;i<2;i++)assert.equal((await w.publish(w.open(),JOBS[0])).status,'indeterminate');
  assert.equal(w.captured.length,1);assert.equal(w.resends.length,1);assert.equal(await w.reason(),reason);
 });
-test('a resent refused CREATE is replaced once when another transaction used its nonce',async()=>{
+// What the node answers one read of the proof with, once the transport proved the refused CREATE over.
+const NOT_PROVEN_AGAIN={
+ 'a block cannot be read':[()=>(message,data)=>message==='getBlockByNumber'&&data.blockNumber===20?{result:500,response:null,require_reply:false,extra:null}:undefined,/the node did not answer getBlockByNumber/],
+ 'the last block is not reached':[()=>(message)=>message==='getLastBlockNumber'?{result:200,response:27,require_reply:false,extra:null}:undefined,/once block 28 is confirmed/],
+ 'the node shows the CREATE as pending':[(w)=>(message,data)=>message==='getTransactionStatus'&&data.hash===w.signed[0].hash?{result:200,response:{state:'pending'},require_reply:false,extra:''}:undefined,/does not clearly show/],
+};
+for(const [label,[answer,missing]] of Object.entries(NOT_PROVEN_AGAIN))test(`a refused CREATE that was proven over is not replaced when ${label} right before the replacement, and is replaced once after a full read`,async()=>{
  const w=await resentRefusedWorld();
- w.use(1);
+ await w.over();w.controls.proofRead=answer(w);
+ for(let i=0;i<2;i++)await assert.rejects(w.publish(w.open(),JOBS[0]),error=>error.code==='indeterminate'&&missing.test(error.message)&&/stays held and nothing was signed$/.test(error.message));
+ assert.equal(w.captured.length,1);
+ w.controls.proofRead=null;
+ assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
+ assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
+ assert.deepEqual(requestedNonces(w),[1,1]);
+});
+// A node whose confirmed block 5 lists the refused CREATE as failed; `parts` changes one of its answers.
+const failedRecord=(w,parts={})=>(message,data)=>{
+ const {hash,content,signature}=w.signed[0],own=data?.hash===hash,answer=response=>({result:200,response,require_reply:false,extra:null});
+ const always={activated:true,activationHeight:0};
+ if(message==='getNetworkInfo')return answer({nodeVersion:{version:'1.0.0-rc.33'},forks:{referenceBlockRoom10:always,...(parts.fork===false?{}:{nonceEnforcement:always})}});
+ if(own&&message==='getTransactionStatus')return answer({state:parts.state??'failed',blockNumber:5});
+ if(own&&message==='getTxByHash')return answer({hash,content,signature:parts.signature??signature,status:parts.body??'failed',blockNumber:5});
+ if(message==='getBlockByNumber'&&data.blockNumber===5)return answer({number:5,status:'confirmed',hash:'5'.padStart(64,'b'),content:{previousHash:'4'.padStart(64,'b'),ordered_transactions:parts.listed===false?[]:[hash]}});
+};
+for(const [label,parts] of [['its status is not failed',{state:'included'}],['its body is not failed',{body:'confirmed'}],['its body has another signature',{signature:{type:'ed25519',data:'00'}}],['the block does not list it',{listed:false}],
+ ['the build does not say that a listed hash is never applied again',{fork:false}]])
+ test(`a CREATE that a confirmed block shows as failed is not replaced when ${label}, and is replaced once at the number the node names next when status, body and block agree`,async()=>{
+  const w=await resentRefusedWorld();
+  await w.over();w.controls.proofRead=failedRecord(w,parts);
+  for(let i=0;i<2;i++)await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'indeterminate',message:/stays held and nothing was signed$/});
+  assert.equal(w.captured.length,1);
+  w.controls.proofRead=failedRecord(w);
+  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
+  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
+  assert.deepEqual(requestedNonces(w),[1,1],'the failed CREATE gave its number back');
+ });
+test('a resent refused CREATE is replaced once when the chain proves it over, at the next nonce when another transaction used its own',async()=>{
+ const w=await resentRefusedWorld();
+ w.use(1);await w.over();
  assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),true);
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);assert.equal(w.artifactRow(JOBS[0]).supersedes.hash,w.signed[0].hash);
@@ -457,7 +525,7 @@ for(const [label,nonce] of [['an extra field',{nonce:1,blockHeight:10,extra:1}],
   assert.equal(result.status,'indeterminate');assert.equal(isDeadRefusedCreate(result),false);
   assert.equal(w.captured.length,1);assert.equal(w.resends.length,0);assert.equal(await w.reason(),'number_used_read_failed');
  });
-test('a refused CREATE whose resend never went out is released by the same proof',async()=>{
+test('a refused CREATE whose resend never went out is released by the same proof only',async()=>{
  const w=await refusedWorld(['refused','accepted']);
  w.source.recoverStorageWrite=async({signedTransaction})=>{w.resends.push(signedTransaction.hash);return {resent:false};};
  await w.publish(w.open(),JOBS[0]);
@@ -465,5 +533,7 @@ test('a refused CREATE whose resend never went out is released by the same proof
  w.controls.nonce=1;
  assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),false,'the nonce alone proves nothing');
  w.use(1);
+ assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),false,'nor does the transaction that used it');
+ await w.over();
  assert.equal(isDeadRefusedCreate(await w.open().readRetained(w.input(JOBS[0]),allowResend())),true);
 });

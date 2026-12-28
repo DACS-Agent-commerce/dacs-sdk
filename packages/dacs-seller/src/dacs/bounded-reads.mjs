@@ -1,3 +1,4 @@
+import { checkedContinuation } from '../devnet-demo/job-create-continuation.mjs';
 import { readAdmissionCapability, REPLY_LIMIT_CODE } from './session-admission.mjs';
 import { isProvenUnsignedAbsence, provenUnsignedAbsence, isDeadRefusedCreate, deadRefusedCreate } from './native-dem-delivery-consumer.mjs';
 
@@ -19,12 +20,14 @@ const addresses = new WeakMap();
 export function readRetainedBounded(anchor, query, options = {}) {
   const { logicalAddress, artifactKind, proofOfNoIntent, fresh } = query;
   const passive = options.resend === false && fresh === true && proofOfNoIntent === true && artifactKind === 'FinalityCommitmentRecord';
+  let original;
   let unsignedProven = false;
   let deadRefused = false;
   const retained = {
     readRetained: async (input, limits) => {
       if (input.logicalAddress !== logicalAddress || input.artifactKind !== artifactKind) throw new Error('retained query changed');
       const reply = await anchor.readRetained(input, { ...options, ...limits });
+      original = reply;
       unsignedProven = isProvenUnsignedAbsence(reply);
       deadRefused = isDeadRefusedCreate(reply);
       if (unsignedProven || deadRefused) {
@@ -38,7 +41,7 @@ export function readRetainedBounded(anchor, query, options = {}) {
   };
   return readAdmissionCapability(retained, 'readRetained', query).then(reply => {
     const address = passive ? logicalAddress : undefined;
-    if (!unsignedProven && !deadRefused) return reply;
+    if (!unsignedProven && !deadRefused) return checkedContinuation(original, reply);
     const proof = unsignedProven ? provenUnsignedAbsence(reply.reason, address) : deadRefusedCreate(reply.reason, address);
     addresses.set(proof, logicalAddress);
     return proof;
