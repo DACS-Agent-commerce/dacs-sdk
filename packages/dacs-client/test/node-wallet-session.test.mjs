@@ -329,6 +329,14 @@ test('unsupported DACS domains and malformed Agreement or VerifyResult messages 
   assert.deepEqual(w.innerSigns, []);
 });
 
+test('the refusal of a write without a transport names the method and no Demos SDK version', async () => {
+  const { createSdkWalletSession } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
+  const { error } = await createSdkWalletSession({ DemosCtor: class {} }).request({ method: 'sendTransaction', params: [] });
+  assert.equal(error.code, 'not_configured');
+  assert.match(error.message, /^sendTransaction is not available in the embedded wallet: the Demos SDK sends it/);
+  assert.doesNotMatch(error.message, /\d+\.\d+/);
+});
+
 test('a parameterless Web2 proof is unsupported even with an identities provider and never reaches approval', async () => {
   const { createSdkWalletSession } = await import('../src/public/portal/embedded-wallet/sdk-provider.mjs');
   const { Demos, validateMnemonic } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();

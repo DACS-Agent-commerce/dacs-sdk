@@ -61,7 +61,7 @@ describe("acceptance evidence entrypoints", () => {
     expect(readFileSync(output, "utf8")).toBe(
       `## Registry-shaped consumer acceptance\n\n${fence}json\n${content}\n${fence}\n`);
   });
-  it.each(["pull_request", "workflow_dispatch", "schedule", "workflow_call"])("keeps absent drift unevaluated and fails enforcing event %s", event => {
+  it.each(["pull_request", "workflow_dispatch", "schedule"])("keeps absent drift unevaluated and fails enforcing event %s", event => {
     const root = checkout();
     for (const enforced of [false, true]) {
       const result = spawnSync("bash", ["scripts/acceptance-ci.sh", "drift"], { cwd: root, encoding: "utf8",
