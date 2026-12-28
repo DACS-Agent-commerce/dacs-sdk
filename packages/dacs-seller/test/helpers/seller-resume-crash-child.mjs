@@ -26,7 +26,7 @@
 // - 'challenge-then-die': the input is `{ kept, jobId, retiredJob, advanceMs, deadlineSecAfterCommit }`; opens the saved world,
 //   advances the clock by `advanceMs`, answers a challenge for `jobId`, reports the status, row counts for `retiredJob` before
 //   and after the challenge, and the world's snapshot, and is killed with the database left open;
-// - 'policy-resume': the input is `{ kept, jobId, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
+// - 'policy-resume': the input is `{ kept, jobId, scope, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
 //   request with an explicit resume proof and reports the answer and the node's counts, or the code by which the directory was not opened.
 // The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
 import { runCreateHooks } from './anchor-run-create-spy.mjs';
@@ -145,8 +145,9 @@ if (mode === 'policy-resume') {
   const { answerLastBlock } = await import('./seller-resume-host-world.mjs');
   const r = await ownKeyWorld(context, { files, stateFile, kept: input.kept, approval: 'policy' }).catch((error) => { report({ notOpened: error.code ?? error.message }); process.exit(0); });
   answerLastBlock(r, input);
-  const answer = await r.commit(input.jobId, { resume: true });
-  report({ answer: { status: answer.status, cause: answer.body.cause }, broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
+  const answer = await r.commit(input.jobId, { resume: input.scope });
+  report({ answer: { status: answer.status, cause: answer.body.cause }, proofUsed: r.ledgerHas(answer.proof),
+    broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
   process.exit(0);
 }
 

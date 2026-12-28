@@ -317,6 +317,11 @@ export const ownKeyWorld = (t, options) => resumeHostWorld(t, { ...options, keye
 export async function assertWithheld(r, jobId, answer, address = undefined) {
   assert.deepEqual([answer.status, answer.body.error, answer.body.cause, answer.buyerClass], [503, 'seller_stopped', 'explicit_resume_required', 'suspended'], JSON.stringify(answer.body));
   assert.match(answer.body.message, /^explicit_resume_required: .*once this attempt's lease has ended/);
+  return assertNeverTransmitted(r, jobId, address);
+}
+
+// The dispatch history stays withheld even after the policy line can no longer be resumed.
+export async function assertNeverTransmitted(r, jobId, address = undefined) {
   assert.deepEqual(r.broadcasts(jobId, address), [], 'the withheld CREATE was not broadcast');
   const states = (await r.history(jobId, address)).map((record) => record.state);
   assert.ok(states.includes('confirm-acknowledged') && !states.includes('broadcast-started'), `the withheld history: ${states}`);

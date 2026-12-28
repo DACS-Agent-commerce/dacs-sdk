@@ -495,7 +495,13 @@ async function assertNeverSentAgain(r, jobId) {
   // Give the ordinary retry and the passive read the same drop, after the window, for this hash only.
   r.node.head = PROVEN_AT;
   reportDropped(r.node, r.withheldTransaction(jobId).hash);
-  await assertWithheld(r, jobId, await r.commit(jobId));
+  // The approval ended. A drop cannot prove the replacement is safe or authorize a resume.
+  const retry = await r.commit(jobId);
+  assert.deepEqual([retry.status, retry.signed, retry.body, retry.buyerClass], [503, true, {
+    error: 'operation_uncertain',
+    message: 'A retained operation needs authenticated reconciliation; its outcome is not established.',
+  }, 'unknown']);
+  await resumeWorlds.assertNeverTransmitted(r, jobId);
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
   assert.deepEqual([read.status, read.noResend], ['indeterminate', true]);
   assert.match(read.reason, /^the original demo CREATE has no authenticated inclusion readback \(pending:/);
@@ -507,6 +513,8 @@ async function assertNeverSentAgain(r, jobId) {
 
 test('in policy approval mode, once the chain has proved that a withheld commitment never ran and its approval line has ended, no resume, retry or read sends it: not the resume that ends the line, not a later one, none after a restart of the host and none of a second process over the same directory', RESUME_TEST, async (t) => {
   const jobId = resumeJob(18), { r, shared, chain } = await leftWithheld(t, jobId), before = r.effects();
+  // The other process must target these same bytes even if the closed line is no longer listed.
+  const scope = await r.scope(jobId);
   chain.head = PROVEN_AT;
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
   assert.deepEqual(endsOf(r, jobId), FREED, 'the resume found the proof complete, ended the line and refused');
@@ -516,12 +524,14 @@ test('in policy approval mode, once the chain has proved that a withheld commitm
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
   await assertNeverSentAgain(r, jobId);
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
-  const resumeElsewhere = () => forkResumeChild(t, 'policy-resume', shared, { kept: r.snapshot(), jobId, head: chain.head });
+  const resumeElsewhere = () => forkResumeChild(t, 'policy-resume', shared, { kept: r.snapshot(), jobId, scope, head: chain.head });
   const beside = await resumeElsewhere();
   assert.deepEqual([beside.code, beside.report], [0, { notOpened: 'seller_state_locked' }], beside.stderr);
   await r.world.close();
   const after = await resumeElsewhere();
   assert.deepEqual([after.code, after.report?.answer, after.report?.broadcasts], [0, { status: 503, cause: 'not_resumable' }, 0], after.stderr);
+  assert.equal(after.report.proofUsed, true, 'the new process used its fresh proof');
+  assert.deepEqual(after.report.effects, before, 'the new process confirmed and sent nothing');
   assert.deepEqual(endsOf(r, jobId), FREED, 'the line ended once');
 });
 

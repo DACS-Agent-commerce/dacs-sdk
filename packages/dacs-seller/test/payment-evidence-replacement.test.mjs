@@ -222,11 +222,18 @@ test('a missing replacement without a drop waits for its own window, then delive
   assert.equal(await s.ask(), 'retained_transaction_invalid');
   const before = { signatures: 2, sends: 2, records: 0, deliveries: 0 };
   assert.deepEqual(s.counts(), before);
-  Date.now.mock.mockImplementation(() => at + 86_400_000);
+  const closingTime = at + 86_400_000;
+  Date.now.mock.mockImplementation(() => closingTime);
   await closeAndAdvance(s);
   assert.deepEqual(s.counts(), before);
-  // The claim at the closing block asked the node; the next ask is due after the confirmation interval.
-  Date.now.mock.mockImplementation(() => at + 86_405_000);
+  // The failed retry at the close reserved another ten minutes for this hash.
+  // Its window proof alone cannot authorize a new signature during that wait.
+  for (const elapsed of [5_000, 599_999]) {
+    Date.now.mock.mockImplementation(() => closingTime + elapsed);
+    assert.equal(await s.ask(), 'outcome_unknown');
+    assert.deepEqual(s.counts(), before);
+  }
+  Date.now.mock.mockImplementation(() => closingTime + 600_000);
   assert.equal(await s.ask(), 'submitted');
   assert.equal(await s.ask(), 'recorded');
   assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
