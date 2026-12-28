@@ -400,7 +400,11 @@ export interface DemosTransferResult {
   blockNumber?: number;
   /** Transfer amount plus the fee the chain debits, as the node's record of the execution shows it, in integer OS. */
   totalDebitOs?: string;
-  /** The fee the confirmed record declares (`transaction_fee`), in integer OS; sent only with `totalDebitOs`. */
+  /**
+   * The confirmation's fee in integer OS: `gas_operation.fees`, or
+   * `transaction_fee` only when `gas_operation` is null/undefined.
+   * Malformed present gas-operation data is refused. Sent only with `totalDebitOs`.
+   */
   recordFeeOs?: string;
   message?: string;
 }
@@ -842,7 +846,7 @@ export async function payDemSettleCore(
     blockNumber: blockNumber as number,
     txRefKind: "demos",
     // networkFeeOs is what the chain debits beyond the amount; recordFeeOs is
-    // the fee the record declares, which can differ.
+    // the fee the confirmation declares, which can differ.
     ...(totalDebitOs === undefined ? {} : { networkFeeOs: (totalDebitOs - amountOs).toString() }),
     ...(typeof recordFeeOs === "string" ? { recordFeeOs } : {}),
     ...(typeof messageProperty.value === "string" ? { message: messageProperty.value } : {}),
@@ -1425,11 +1429,15 @@ export function payDemConfirmedNonceSlot(record: unknown, expected: Readonly<{
   return recipients.includes(payee) ? "pays-payee" : "other";
 }
 
-/** The confirmed transfer's real total debit and the fee its record declares, both in OS. */
+/** The confirmed transfer's real total debit and the fee the confirmation declares, both in OS. */
 interface ConfirmedDebit {
   /** Amount plus what the chain debits as fee: the payer's balance removals. */
   totalDebitOs: bigint;
-  /** `transaction_fee` network + rpc + additional fee, as the record declares it. */
+  /**
+   * Network + rpc + additional fee from `gas_operation.fees`, or from
+   * `transaction_fee` only when `gas_operation` is null/undefined.
+   * Malformed present gas-operation data is refused.
+   */
   recordFeeOs: bigint;
 }
 
