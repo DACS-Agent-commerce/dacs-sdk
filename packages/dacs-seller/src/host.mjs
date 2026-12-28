@@ -677,7 +677,7 @@ export async function startSellerHost(options) {
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
     // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
-    let delegatedCommands = null;
+    let delegatedCommands = null, releaseOpenUnits;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
         admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
@@ -688,12 +688,13 @@ export async function startSellerHost(options) {
       });
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
         sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows, trackWork: contextWork.track, releaseUnits });
-      delegatedCommands = { command, releaseUnits, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
+      releaseOpenUnits = releaseUnits;
+      delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const hostClosing = () => closeCalled || phases.phase() === 'closed';
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now: () => performance.now(), explicitResume, sessionRoutes,
       delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
-    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, releaseUnits: delegatedCommands.releaseUnits, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
+    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, releaseUnits: releaseOpenUnits, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;
