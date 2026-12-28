@@ -12,7 +12,7 @@ export const PURCHASE_STATUS_HELP = {
   payment_failed: 'The chain reports the transfer failed. Prepare a new purchase if you still want it.',
   payment_mismatch: 'A transaction was found but it does not match the approved terms. Nothing was accepted as settlement.',
   expired: 'The approval window expired before approval. Prepare a new purchase.',
-  terms_changed: 'The listing changed or failed re-verification after approval; nothing was sent. Prepare a new purchase.',
-  superseded: 'The transaction at this wallet number settled another operation. See supersededBy in the payment observation. This purchase cannot be paid and was not charged.',
+  terms_changed: 'The listing changed or failed re-verification. Prepare a new purchase to see the current terms.',
+  superseded: 'This purchase has ended. See supersededBy in the payment observation for the settled operation. Do not send this payment.',
   cancelled: 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.',
 };

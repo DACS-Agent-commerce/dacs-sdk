@@ -384,9 +384,14 @@ test('start with default limits returns committed orders to capacity on complete
   node.head = mark + 16;
   await sweep();
   assert.deepEqual((await proofs()).map(proof => Boolean(proof.digest)), jobs.map(() => true));
-  // Retirement returns the place and unused room. The two Vet writes and the commitment
-  // still occupy their six history rows each, just as they did before the sweep.
-  assert.deepEqual(taken(), { ...held, places: 0, live: 0, kept: 0, charged: 0, stored: 0 });
+  // The two Vet writes and the commitment now keep a signature and an observed outcome each.
+  // That already makes room, so the capacity check leaves retirement to the next regular sweep.
+  const shortened = { ...held, written: 6 * n };
+  assert.deepEqual(taken(), shortened);
+  assert.ok(room().ordersFit > 0);
+  assert.deepEqual(writes(), before);
+  await sweep();
+  assert.deepEqual(taken(), { ...shortened, places: 0, live: 0, kept: 0, charged: 0, stored: 0 });
   assert.equal(count('kit_slot_retirements WHERE job_retired = 1 AND context_retired = 1'), n);
   assert.deepEqual(writes(), before);
   assert.ok(room().ordersFit > 0);

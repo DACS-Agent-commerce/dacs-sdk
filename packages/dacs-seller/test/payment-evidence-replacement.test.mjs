@@ -658,6 +658,33 @@ for (const [third, live, refusal] of [['live', true, HELD], ['ended', false, HEL
   });
 }
 
+test('with three saved proofs a held claim can deliver at 1.4 s per read', async (t) => {
+  const { s, node, claim } = await slowClaims(t, { live: false });
+  node.readMs = 3_000;
+  const { ms, afterAskMs } = await claim();
+  assert.ok(ms <= LEASE_MS, `${ms} ms in all`);
+  assert.deepEqual([afterAskMs, s.counts()], [null, THREE_SIGNED]);
+  node.readMs = SLOWER_READ_MS;
+  const next = await claim();
+  assert.ok(next.ms <= LEASE_MS);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 43_400, DELIVERED]);
+});
+
+test('a claim asks for approval once its remaining time covers the signing checks', async (t) => {
+  const { s, node, claim } = await slowClaims(t, { used: 3 });
+  node.readMs = 3_000;
+  const { answer, ms, afterAskMs } = await claim();
+  assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
+  assert.ok(ms <= LEASE_MS, `${ms} ms`);
+  node.readMs = HELD_READ_MS;
+  const next = await claim();
+  assert.ok(next.ms <= LEASE_MS);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 62_000, DELIVERED]);
+  node.readMs = SLOW_READ_MS;
+  assert.equal((await claim()).answer, 'recorded');
+  assert.deepEqual(s.counts(), DELIVERED);
+});
+
 test('a claim whose shared time cannot cover the proofs again before the signature is held before the operator is asked', async (t) => {
   const { s, node, claim } = await slowClaims(t, { used: 3, legacy: true });
   node.readMs = HELD_READ_MS;

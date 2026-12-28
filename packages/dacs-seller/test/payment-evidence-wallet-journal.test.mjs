@@ -819,6 +819,7 @@ test('overlapping retries across handles reuse the winning signature and answer'
   release();
   const answers = await settled;
   assert.equal(signatures, 1);
+  assert.ok(answers.some(answer => answer.status === 'fulfilled' && answer.value.status === 'submitted'));
   // The winner's send starts the interval of these bytes. An overlapping call answers for them or waits; it sends nothing.
   const [winner, ...others] = answers;
   assert.equal(winner.status, 'fulfilled');
@@ -828,6 +829,12 @@ test('overlapping retries across handles reuse the winning signature and answer'
     else assert.ok(reason.code === 'outcome_unknown' && /waiting for its next confirmation/.test(reason.message), reason.message);
   }
   assert.equal(w.calls.broadcast.length, 1);
+  for (const [index, reply] of answers.entries()) {
+    if (reply.status === 'rejected') {
+      const journal = index === 2 ? second : first;
+      assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash });
+    }
+  }
   for (const journal of [first, second]) assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash });
   assert.deepEqual([signatures, w.calls.broadcast.length], [1, 1]);
 });

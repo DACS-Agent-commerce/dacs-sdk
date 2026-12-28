@@ -1385,7 +1385,7 @@ test('retireBlocker refuses when a direct call has no storage address', async t 
   assert.deepEqual(await w.journal.get(key), row);
 });
 
-test('retireSignedCreate reads neither the number nor the transaction that used it, and enforces early included and delivery checks', async t => {
+test('retireSignedCreate checks history for contradictions without reading the account number and enforces early inclusion and delivery checks', async t => {
   // 1. Window before closing: an earlier closing block cannot finish until head passes lastRunBlock.
   {
     const { w, id, intent, record } = await signedStop(t, 'issued');
@@ -1410,12 +1410,14 @@ test('retireSignedCreate reads neither the number nor the transaction that used 
     assert.deepEqual(await w.retire(id), { retired: true });
     assert.equal(nonceReads, 0);
   }
-  // 3. a committed competing spend: it is not looked up, and the CREATE stays held beside it until its own blocks end it.
+  // 3. Check the history page for contradictions without looking up the competing transaction itself.
   {
     const stopped = await signedStop(t, 'issued'), { w, id, plan } = stopped;
     const other = await otherSpend(stopped), otherHash = other.anchorParent.content.ordered_transactions[0];
     const prev = w.node.readSpend, pages = [], lookups = [];
+    let nonceReads = 0;
     w.node.readSpend = request => {
+      if (request?.message === 'getAddressNonce') nonceReads += 1;
       if (request?.message === 'getTransactionHistory') pages.push(request.data);
       if (request?.data?.hash === otherHash) lookups.push(request.message);
       return prev?.(request);
@@ -1427,6 +1429,7 @@ test('retireSignedCreate reads neither the number nor the transaction that used 
     assert.deepEqual(await w.retire(id), { retired: true });
     assert.equal((await w.planOf(id)).retirement.proof.neverExecuted, true);
     assert.deepEqual(pages, [{ address: plan.owner, type: 'all', start: 0, limit: 10 }]);
+    assert.equal(nonceReads, 0);
     assert.deepEqual(lookups, []);
   }
   // 4. early included: a CREATE that is on the chain directs caller to settleRetainedAgreement.

@@ -109,8 +109,10 @@ supported recovery procedure. Accounted holds release their active slots through
 work is absent or terminal and its nonce and context-start retention windows have elapsed. An ended order also needs
 a completed payment answer, a verified delivery or proof that it was unpaid and can no longer be paid. A late report
 or an earlier store can leave delivery in the seller's records alone. Where the seller publishes delivery evidence,
-the receipt must be present. A pending attempt, including a commitment signature, keeps the place. An ended attempt
-with work left for a retry keeps it too. If the order record is missing, the host checks the wire journal for
+the receipt must be present. A pending attempt keeps the place. For a commitment or commitment signature,
+the host treats the attempt as ended for retirement only when its lease has lapsed and the seller has proof
+that the commitment ended. The wire journal keeps the original attempt for replay. An ended attempt with work
+left for a retry keeps the place too. If the order record is missing, the host checks the wire journal for
 completed proposals, commitments, commitment signatures and payments. Any such answer rules out proof of
 nonpayment, as does a `peer_effect_jobs` entry other than the matching `peer_context_admissions` effect.
 The host checks `kit_reservations` separately for outstanding work and retention windows. Retirement preserves ownership

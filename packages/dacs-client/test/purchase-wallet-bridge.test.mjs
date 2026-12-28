@@ -1901,10 +1901,15 @@ test("an issued or denied handoff, a signed record, another wallet's plan, chang
       await assert.rejects(issued.service.retireUnsentAgreementPlan(issued.request), error => {
         assert.ok(error instanceof OperationError && error.cause instanceof DemosSr2Error);
         assert.equal(error.code, 'agreement_handoff_issued');
+        assert.match(error.message, /settleRetainedAgreement/);
         return true;
       });
       const reads = issued.w.node.calls.slice(before.nodes);
       assert.equal(reads.length, 9);
+      assert.deepEqual(reads.map(row => row.body?.params?.[0]?.message ?? 'storage'), [
+        'getBlockByNumber', 'getBlockByNumber', 'getNetworkInfo', 'getBlockByNumber', 'getBlockByNumber',
+        'getTransactionStatus', 'getTxByHash', 'getBlockByNumber', 'storage',
+      ]);
       assert.ok(reads.some(call => call.body?.params?.[0]?.message === 'getTransactionStatus'));
       assert.ok(reads.every(call => call.body === null || call.body.method === 'nodeCall'));
       assert.deepEqual(issued.marks(), { ...before, nodes: before.nodes + reads.length });
