@@ -1236,6 +1236,18 @@ test('a wallet that threw before signing is asked its journal: nothing signed, s
   }
 });
 
+// A successful submission starts the wallet's own wait. Restarting the host or losing
+// the HTTP answer cannot shorten it, even when the node dropped the submission.
+async function waitForDroppedAnchor(w, p, tx, signed) {
+  const early = await p.claim(tx);
+  assert.deepEqual([early.status, early.anchorError?.code], ['held', 'outcome_unknown'], shown(early));
+  assert.deepEqual(w.effects.signed, [signed.hash]);
+  assert.deepEqual(w.effects.broadcast, [JSON.stringify(signed)]);
+  assert.equal(w.createsAt(paymentAddress(p)), 0);
+  assert.deepEqual(w.effects.deliverySubmit, []);
+  w.passConfirmationWait();
+}
+
 test('a sent anchor the node dropped is broadcast again as the same signed transaction, never signed anew: one CREATE, then delivery', async (t) => {
   const w = await world(t);
   const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
@@ -1246,8 +1258,10 @@ test('a sent anchor the node dropped is broadcast again as the same signed trans
   assert.equal(w.createsAt(address), 0, 'the node did not apply it');
   const signed = w.signedCreate(address);
   await w.restart();
+  await waitForDroppedAnchor(w, p, tx, signed);
   const pending = await p.claim(tx);
   assert.equal(pending.status, 'payment-evidenced', 'the retained CREATE is freshly authenticated after broadcast');
+  assertDeliveryStage(pending, w);
   assert.equal(w.effects.broadcast.length, 2, 'the journal broadcast it again');
   assert.equal(w.createsAt(address), 1, 'the same signed CREATE landed');
   assert.deepEqual(w.signedCreate(address), signed, 'the exact signed bytes, not a new transaction');
@@ -1256,6 +1270,7 @@ test('a sent anchor the node dropped is broadcast again as the same signed trans
   assert.deepEqual(w.effects.signCreate, [address], 'the wallet is asked to sign once');
   assert.equal(new Set(w.effects.broadcast).size, 1, 'every broadcast is the same signed bytes');
   assert.equal(w.createsAt(address), 1);
+  assertDeliveryStage(answer, w);
 });
 
 
@@ -4135,6 +4150,7 @@ test('wire-payment-retained-work-before-finish', async (t) => {
     if (checkpoint === 'delivery-checkpoint') assert.ok(retained.deliveryReady, 'delivery checkpoint precedes HTTP finish');
     await w.restart();
     w.beforeRetry();
+    if (checkpoint === 'evidence-create') await waitForDroppedAnchor(w, p, tx, w.signedCreate(address));
     let result;
     for (let attempt = 0; attempt < 3; attempt++) { result = await p.claim(tx); if (result.status === 'payment-evidenced') break; }
     assert.equal(result.status, 'payment-evidenced', `${checkpoint}: ${shown(result)}`);
@@ -4142,6 +4158,7 @@ test('wire-payment-retained-work-before-finish', async (t) => {
     assert.equal(w.wireState(p).state, 'completed', 'recovery publishes the final wire outcome');
     assert.equal(w.createsAt(address), 1, `${checkpoint}: same payment evidence`);
     assert.equal(w.effects.signed.length, 1, `${checkpoint}: one evidence signature`);
+    assert.equal(w.effects.broadcast.length, checkpoint === 'evidence-create' ? 2 : 1, `${checkpoint}: only a dropped submission is retried`);
     assert.equal(new Set(w.effects.broadcast).size, 1, `${checkpoint}: exact retained broadcast`);
     const delivered = w.effects.deliverySubmit.length;
     await w.restart();

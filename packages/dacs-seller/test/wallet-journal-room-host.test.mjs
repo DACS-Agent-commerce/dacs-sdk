@@ -105,7 +105,12 @@ test('retiring slots leaves the signed rows charged and the next order needs roo
     assert.deepEqual([r.historyRows(), journalRows(dataDirectory).history], retained);
     assert.deepEqual(await r.ready(), extra === ORDER_ROWS_USED ? READY : NO_ROOM);
   }
-  assert.equal((await r.commit(B)).body.status, 'committed');
+  // B's Agreement starts two hours after A's. Its commitment block must also
+  // reflect that time for the Listing's deadline to cover the new Agreement.
+  r.node.blockAt = r.clock.now();
+  const next = await r.commit(B);
+  assert.equal(next.body.status, 'committed', JSON.stringify(next.body));
+  assert.equal(r.broadcasts(B).length, 1);
 });
 
 test('of two new orders at the same moment with room for one, one is accepted', async (t) => {

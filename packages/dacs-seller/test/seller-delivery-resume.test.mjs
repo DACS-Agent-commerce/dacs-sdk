@@ -374,6 +374,25 @@ async function evidencePastItsRequest(t) {
   assert.deepEqual([r.effects(), signatureCount(r)], [sent, signatures], 'the new request signed, confirmed and sent nothing');
 }
 
+// A windowed reopen also asks getNetworkInfo before dispatch to check the
+// reference block. Pair only the broadcast gate's own qualification with its
+// authority read. Both reads must follow this CREATE's dispatch-started.
+async function atDeliveryReopen(r, jobId, address, point, hook) {
+  if (point === 'reopen') return atReopen(r, jobId, address, point, hook);
+  assert.equal(point, 'authority');
+  let qualified = false, fired = false;
+  const remove = r.world.addReply(async (row) => {
+    const message = row.body?.params?.[0]?.message;
+    const authority = qualified && message === 'getBlockByNumber';
+    qualified = message === 'getNetworkInfo' && (await r.history(jobId, address)).at(-1)?.state === 'dispatch-started';
+    if (!authority || fired) return;
+    fired = true;
+    remove();
+    await hook();
+  });
+  return { fired: () => fired, remove };
+}
+
 // A contest of the settlement, made at the first node request after the reopen's dispatch started or while the
 // reopen's final authority read is pending: the explicit resume answers 503 operation_uncertain with zero broadcasts and no new
 // signature, evidence or delivery.
@@ -386,7 +405,7 @@ async function contestInsideResume(t) {
       await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
       r.clock.advance(PAST_CONFIRMATION_MS);
       const before = r.effects(), signatures = signatureCount(r);
-      const contest = await atReopen(r, jobId, address, point, () => r.world.contestSettlement(jobId));
+      const contest = await atDeliveryReopen(r, jobId, address, point, () => r.world.contestSettlement(jobId));
       const answer = await r.payment(jobId, { resume: true, address });
       contest.remove();
       observed.push({ lane: lane.name, point, contested: contest.fired(), answer: [answer.status, answer.body.error, answer.buyerClass], proofUsed: r.ledgerHas(answer.proof),
@@ -394,7 +413,7 @@ async function contestInsideResume(t) {
     }
   }
   // The contest lands after the proof was used and the reopen registered: the pass's current-authorization check finds the settlement
-  // contested and refuses before the broadcast. At the final authority read that check runs as the broadcast's RPC header is signed,
+  // contested and refuses before the broadcast. At the final authority read that check runs in the wallet's broadcast gate,
   // after the transport marked the send started, so the CREATE then reads back only.
   const eligibility = { reopen: 'never-transmitted', authority: 'earlier-possible' };
   assert.deepEqual(observed, LANES.flatMap((lane) => REOPEN_POINTS.map((point) => ({ lane: lane.name, point, contested: true, answer: [503, 'operation_uncertain', 'unknown'], proofUsed: true,
@@ -453,8 +472,8 @@ async function fenceLost(t) {
   assert.deepEqual(observed, expected);
 }
 
-// A lane's lease that ends at the reopen's last node request before its broadcast, the kit's final authority read awaited as the
-// broadcast's RPC header is signed, is seen there: nothing is sent and the expired request gets no signed answer, and as the transport
+// A lane's lease that ends during the kit's final authority read in the wallet's broadcast gate is seen there:
+// nothing is sent and the expired request gets no signed answer, and as the transport
 // had marked that send started, the CREATE reads back only from then on.
 async function leaseEndsAtAuthorityRead(t) {
   const observed = [], expected = [];
@@ -463,7 +482,7 @@ async function leaseEndsAtAuthorityRead(t) {
     const jobId = resumeJob(188 + index);
     const { address } = await withheldPayment(r, jobId, lane);
     expected.push({ lane: lane.name, fired: true, answer: OUTLIVED, proofUsed: true, broadcasts: 0, eligibility: 'earlier-possible' });
-    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atReopen(r, jobId, address, 'authority', () => r.clock.advance(lane.pastLeaseMs)), r.effects()) });
+    observed.push({ lane: lane.name, ...await resumeWith(r, jobId, address, () => atDeliveryReopen(r, jobId, address, 'authority', () => r.clock.advance(lane.pastLeaseMs)), r.effects()) });
   }
   assert.deepEqual(observed, expected);
 }
