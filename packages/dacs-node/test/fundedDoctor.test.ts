@@ -538,7 +538,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { raw } = adapter;
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     vi.spyOn(raw, "getAddress").mockReturnValue(WALLET);
-    vi.spyOn(raw, "getAddressInfo").mockResolvedValue({ balance: 1_000_000_000_000n } as never);
+    vi.spyOn(raw, "getAddressInfo").mockResolvedValue({ balance: 1_000_000_000_000n, nonce: 0 } as never);
     const networkInfo = {
       forks: {
         osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },

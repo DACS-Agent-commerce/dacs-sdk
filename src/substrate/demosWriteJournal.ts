@@ -79,10 +79,12 @@ export interface DemosWriteJournalRecord {
   /** Canonical portable encoding of the signed Demos transaction envelope. */
   signedTransaction?: string;
   signedTransactionHash?: string;
-  /** Highest reference block named by confirmation, when present. */
-  confirmedReference?: number;
+  /** Highest reference block named by confirmation. Null means named but unreadable. */
+  confirmedReference?: number | null;
   /** Saved under the wallet lease before checking the complete execution window. */
   closingBlock?: { number: number; hash: string };
+  /** Exact node version observed at closing. Older records have none. */
+  closingBuild?: string;
   /** Last checked block before the closing block, with any listing in the checked range. */
   proofProgress?: {
     number: number;
