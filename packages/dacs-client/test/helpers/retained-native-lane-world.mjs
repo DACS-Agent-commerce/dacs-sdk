@@ -4,6 +4,7 @@
 // chain reads, the seller endpoint and the two fresh chain readbacks (retained-native-readback-stand-ins.mjs) are
 // stand-ins. The service's chain reads transfers through the native source's own chain reader over the passive node.
 // Import it after installing those stand-ins.
+import { BARE_HASH_DOMAIN } from '../../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -138,7 +139,8 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       if (holds.failEntries) { holds.failEntries = false; throw new Error('TEST-entries-failed'); }
       return durable.entries();
     } };
-    const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message) => {
+    const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message, signal, data) => {
+      if (world.readNode) return world.readNode(message, data, signal);
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
       if (message === 'getNetworkInfo') return Response.json({ result: 200, response: world.networkInfo });
       // The source's node reports the same payer nonce as the service's chain, unless `sourceNonce` is set.
@@ -218,7 +220,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     standIns.agreements.set(logicalAddress, receipt);
     standIns.commitments.set(jobId, { contentHash: sellerCommitment.contentHash, signer: sellerCommitment.signer, committedAt: sellerCommitment.committedAt });
     const lane = walletLane({ network: 'testnet', chainIdentity: IDENTITY, address: wallet.address });
-    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
+    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
     world.chainNonce = createNonce;
     return { operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), key: lane, txHash, createNonce };
   };
@@ -302,12 +304,12 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     if (!laneOnly) await world.durable.put(`devnet/native-transfer/${hash}`, row);
     return row;
   };
-  // Appends `[passId, state]` records of one signed transaction to the payer lane's dispatch history, as the effect boundary does.
+  // Appends `[passId, state, confirmation]` records of one signed transaction to the payer lane's dispatch history, as the effect boundary does.
   world.recordPasses = async (transaction, passes, { operationId = 'TEST-lease', signedUnder = world.native.source.pins.pinVersion } = {}) => {
     const history = createEffectHistory({ journal: world.durable }), text = JSON.stringify(transaction);
-    for (const [passId, state] of passes) {
+    for (const [passId, state, confirmation] of passes) {
       await history.append({ lane: nativeWalletLaneKey(world.native.source.pins, wallet.address), artifactHash: sha256Hex(text), passId, state, operationId, pinVersion: signedUnder,
-        ...(state === 'signed' ? { bytes: Buffer.from(text).toString('base64') } : {}) });
+        ...(state === 'signed' ? { bytes: Buffer.from(text).toString('base64') } : {}), ...(confirmation ? { confirmation } : {}) });
     }
   };
   // A live signature-lease claim on the purchase's transfer, as the transport keeps it for a lease.

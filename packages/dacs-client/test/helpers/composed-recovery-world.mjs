@@ -44,6 +44,7 @@ const { createDemosSr2Adapter: clientSr2Adapter, createInMemoryDemosSr2Journal: 
 const { createDevnetNativeCommitmentCapability } = await import('../../src/devnet-demo/commitment-consumer.mjs');
 const { createDevnetDemoDeliveryCapability: clientDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { walletLane } = await import('../../src/wallet/wallet-lane.mjs');
 const { signedGasAndFeesOs } = await import('../../src/wallet/signed-write-fees.mjs');
 const transport = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -353,7 +354,7 @@ function buyerWallet(world) {
       if (method !== 'sendTransaction' || approved?.kind !== transport.DEVNET_AGREEMENT_KIND || approved.owner !== world.buyer.claim) return refused('TEST-request-refused');
       if (typeof feeCeilingOs !== 'string' || WRITE_COST_OS > BigInt(feeCeilingOs)) return refused('write-fee-cap');
       const signed = await signSdkCreate(approved.transaction, { postFork: true, writer: world.buyer });
-      const record = { stage: 'broadcast-started', approved, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
+      const record = { lane, stage: 'broadcast-started', approved, signatureDomain: BARE_HASH_DOMAIN, hash: signed.hash, nonce: signed.content.nonce, signedTransaction: signed };
       await anchorJournal.put(lane, record);
       signedFor.set(approved.jobId, signed);
       waiters.get(approved.jobId)?.(signed);

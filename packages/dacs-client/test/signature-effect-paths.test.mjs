@@ -17,6 +17,7 @@ import { world as wireWorld, request, setPurchaseAdmission, JOB } from './helper
 // Loaded after the fixtures that install the admission hook, so the modules under test see the double.
 const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
 const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
+const { droppedAt, sendCommitment } = await import('./helpers/dropped-create.mjs');
 const { createSellerHttpsClient } = await import('../src/dacs/seller-http.mjs');
 const { SELLER_ANSWER_CLASS } = await import('../src/dacs/seller-response-class.mjs');
 const { createSourceDemoSellerTransport } = await import('../src/dacs/source-demo-seller-transport.mjs');
@@ -84,7 +85,8 @@ const GAP = 10 * 60_000;
 async function recoveryWorld(t, options) {
   const events = [];
   const c = await boundedCreateWorld(t, { events, ...options });
-  const { tx } = await c.send(JOB_IDS[0], 1);
+  c.answer = droppedAt();
+  const tx = await sendCommitment(c, JOB_IDS[0]);
   c.elapsedMs = GAP;
   const headers = [];
   const signRpc = async message => { const signature = c.world.wallet.signHex(message); headers.push(signature); return signature; };

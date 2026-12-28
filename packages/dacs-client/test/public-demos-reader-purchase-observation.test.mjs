@@ -1,7 +1,9 @@
 // The public reader has no retained native source, so it never settles a native purchase.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fakeNode, TESTNET_IDENTITY } from './helpers/public-demos-reader-node.mjs';
+import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-observer';
+import { observedTransaction, observeTransaction } from '../src/dacs/transfer-record.mjs';
+import { fakeNode, RPC_URL, TESTNET_IDENTITY } from './helpers/public-demos-reader-node.mjs';
 import { HASH, WALLET, paymentAnswers, paymentBody, purchaseWorld } from './helpers/public-demos-reader-purchase.mjs';
 
 const NO_SOURCE = { status: 'unavailable', reason: 'native source evidence unavailable from public reader' };
@@ -21,10 +23,28 @@ test('observeTransfer returns the same included transfer unchanged', async () =>
   assert.equal(Object.hasOwn(result, 'sourceDisposition'), false);
 });
 
+test('the observer receives a null transaction reply unchanged and retains no body', async () => {
+  const node = fakeNode({ answer: paymentAnswers() });
+  let received;
+  const observer = (read) => createPayDemSellerObserver({
+    rpc: RPC_URL,
+    fetchImpl: async (url, init) => {
+      const response = await read(url, init);
+      if (JSON.parse(init.body).params[0].message === 'getTxByHash') received = await response.clone().json();
+      return response;
+    },
+  });
+  const result = await observeTransaction(HASH, undefined, observer, node.fetchImpl, async () => null);
+  assert.equal(received, null);
+  assert.equal(result.status, 'unavailable');
+  assert.equal(observedTransaction(result), null);
+});
+
 const inconsistent = paymentBody({ destination: WALLET });
 // Each node answer and the observation status it gives.
 for (const [status, answers, detail = ''] of [
   ['failed', paymentAnswers({ state: 'failed', body: { ...paymentBody(), status: 'failed' } })],
+  ['unavailable', paymentAnswers({ state: 'failed' }), ' for a confirmed body under a failed status'],
   ['pending', paymentAnswers({ state: 'pending' })],
   ['not-found', paymentAnswers({ state: 'unknown' })],
   ['invalid', paymentAnswers({ body: inconsistent })],
@@ -53,4 +73,52 @@ test('a native purchase read through the public reader stays unresolved and reco
   assert.equal(state.coordinate.reportedTxHash, HASH, 'the hash stays for a later readback');
   assert.equal(state.consumed, 0, 'no wallet nonce is recorded as consumed');
   assert.equal(node.requests.includes('getTxByHash'), true, 'the transfer itself was observed');
+});
+
+test('purchase verification waits for execution in the observed block and records the signed nonce once', async t => {
+  const body = paymentBody();
+  const node = fakeNode({ answer: paymentAnswers({ body }) });
+  let extraReads = 0;
+  const chain = { ...node.reader(), getTransaction: async () => {
+    extraReads++;
+    return { ...body, status: 'confirmed' };
+  } };
+  const world = purchaseWorld(t, { chain, chainIdentity: TESTNET_IDENTITY });
+  body.status = 'included';
+  await world.verify();
+  assert.equal(world.state().consumed, 0);
+  assert.equal(world.state().coordinate.verifiedAt, null);
+  assert.equal(world.state().coordinate.reportedTxHash, HASH);
+  body.status = 'confirmed';
+  const { verification } = await world.verify();
+  assert.equal(verification.outcome, 'verified');
+  assert.equal(verification.observation.execution, 'executed');
+  assert.equal(verification.observation.nonce, Number(body.content.nonce));
+  assert.equal(verification.slotBlockNumber, body.blockNumber);
+  assert.equal(world.state().consumed, 1);
+  assert.equal((await world.verify()).verification.outcome, 'verified');
+  assert.equal(world.state().consumed, 1);
+  assert.equal(extraReads, 0);
+  assert.equal(node.requests.filter(name => name === 'getTxByHash').length, 2);
+});
+
+test('purchase verification reads failure and ownership from the signed transfer in its block', async t => {
+  for (const state of ['included', 'failed']) {
+    const body = { ...paymentBody(), status: 'failed' };
+    const node = fakeNode({ answer: paymentAnswers({ state, body }) });
+    let extraReads = 0;
+    const chain = { ...node.reader(), getTransaction: async () => {
+      extraReads++;
+      return { ...body, status: 'confirmed', content: { ...body.content, nonce: 8 } };
+    } };
+    const world = purchaseWorld(t, { chain, chainIdentity: TESTNET_IDENTITY });
+    const { verification } = await world.verify();
+    assert.equal(verification.outcome, 'execution_failed');
+    assert.equal(verification.txNonce, Number(body.content.nonce));
+    assert.equal(world.state().coordinate.observation.txStatus, 'failed');
+    assert.equal(world.state().coordinate.reportedTxHash, HASH);
+    assert.equal(world.state().operation.status, 'payment_uncertain');
+    assert.equal(world.state().consumed, 0);
+    assert.equal(extraReads, 0);
+  }
 });

@@ -22,6 +22,7 @@ const { buyer, seller: writer } = await import('../../../dacs-seller/test/helper
 const { FIXTURE_ENDPOINT: sellerOrigin } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor-isolated-fixture.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
@@ -86,7 +87,8 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     const tx = structuredClone(approved.transaction);
     tx.content.from_ed25519_address = buyer.address;
     const signed = await signSdkCreate(tx, { writer: buyer, postFork: true });
-    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce, networkBinding: await source.observeBinding() };
+    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce,
+      signatureDomain: BARE_HASH_DOMAIN, networkBinding: await source.observeBinding() };
     await journal.put(walletLaneKey(lane), { ...row, stage: 'broadcast-started' });
     node.receive(JSON.stringify(signed));
     await journal.put('devnet/native-transfer/' + signed.hash, { ...row, stage: 'broadcast-accepted' });
@@ -238,6 +240,10 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
   return { inputs, db, protocol, operation: () => events.prepared ? ops.get(accounts.accountId, events.prepared.id) : null };
 }
 
+// Purchase expiry also reads Date.now(). Overlapping worlds share the same starting
+// time and advance independently, so restore the wall clock when the last one closes.
+let openWorlds = 0, wallNow;
+
 async function build(options = {}) {
   const t = closers();
   const closed = [];
@@ -246,6 +252,11 @@ async function build(options = {}) {
     closed.push(name);
   };
   try {
+    if (openWorlds++ === 0) {
+      wallNow = Date.now;
+      Date.now = () => WORLD_TIME;
+    }
+    t.after(() => { if (--openWorlds === 0) Date.now = wallNow; });
     options.registerCloser?.(t);
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'purchase-')));
     t.after(track('directory', () => rmSync(directory, { recursive: true, force: true })));

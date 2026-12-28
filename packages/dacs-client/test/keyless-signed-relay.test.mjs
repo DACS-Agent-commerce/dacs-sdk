@@ -388,10 +388,15 @@ test('an uncertain keyless relay outcome is durable and readback only after rest
   }
   assert.equal(posted(w, 'broadcastTx'), broadcasts, 'no second broadcast');
 
-  // A broadcast cut inside its writes, before the request: nothing is sent, and a second relay over the same journal neither signs over the
-  // lane, confirms the bytes again nor broadcasts them. The cut is the lane row, the intent write after it, or the dispatch record.
-  const cutHistory = hookedJournal(w, { put: (key, value) => { if (cutKey.on && key.startsWith(cutKey.prefix) && value?.stage === 'broadcast-started') { cutKey.on = false; throw new Error('TEST-journal-cut'); } } });
-  const cutKey = { on: false, prefix: '' };
+  // The cut leaves either no rows or a legacy lane alone. Neither permits a second send.
+  const cutKey = { on: false, ended: false, legacy: false };
+  const cutHistory = hookedJournal(w, { put: async (key, value) => {
+    if (cutKey.ended) throw new Error('TEST-journal-cut');
+    if (!cutKey.on || !key.startsWith('devnet/native-transfer/') || value?.stage !== 'broadcast-started') return;
+    Object.assign(cutKey, { on: false, ended: true });
+    if (cutKey.legacy) await w.journal().put(laneOf(w, value.signedTransaction.content.from), value);
+    throw new Error('TEST-journal-cut');
+  } });
   const cutRelay = await rw.open({ owner: restarted.owner, admission: restarted.admission, journal: cutHistory });
   const brokenAt = async (name, arm, expectedAfter) => {
     const cutWallet = buyerWallet(), cutFlow = walletFlow(cutRelay, cutWallet), otherFlow = walletFlow(relay, cutWallet);
@@ -400,18 +405,20 @@ test('an uncertain keyless relay outcome is durable and readback only after rest
     const before = posts(w);
     arm();
     await assert.rejects(cutFlow.broadcast(confirmation), error => /TEST-journal-cut/.test(`${error.message} ${error.cause?.message}`), `${name}: the cut`);
+    cutKey.ended = false;
     await assert.rejects(cutFlow.broadcast(confirmation), `${name}: a repeat in the same lease`);
     assert.deepEqual(posts(w), before, `${name}: nothing was sent`);
     await cutFlow.release(cutLease.leaseId);
     await expectedAfter(otherFlow, tx, before);
     assert.deepEqual(posts(w), before, `${name}: nothing was sent through the second relay`);
   };
-  await brokenAt('cut at the lane row', () => { cutKey.on = true; cutKey.prefix = 'devnet/native-wallet/'; }, async (otherFlow, tx) => {
+  await brokenAt('cut before both rows', () => { cutKey.on = true; }, async (otherFlow, tx, before) => {
     const again = await otherFlow.lease();
-    await assert.rejects(otherFlow.confirm(tx), isCode('eb_readback_required'), 'the acknowledged bytes are read back, never confirmed again');
+    assert.equal((await otherFlow.confirm(tx)).response.data.valid, true, 'the retained acknowledgement is the answer');
+    assert.deepEqual(posts(w), before, 'the acknowledged bytes are never confirmed again');
     await otherFlow.release(again.leaseId);
   });
-  await brokenAt('cut at the intent write', () => { cutKey.on = true; cutKey.prefix = 'devnet/native-transfer/'; }, async otherFlow => {
+  await brokenAt('cut at the intent write', () => { cutKey.on = true; cutKey.legacy = true; }, async otherFlow => {
     await assert.rejects(otherFlow.lease(), isCode('outcome_unknown'), 'the lane row refuses a new lease');
   });
   const dispatchCut = await rw.open({ owner: restarted.owner, admission: restarted.admission, journal: cutOn('dispatch-started') });

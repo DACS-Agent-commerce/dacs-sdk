@@ -9,7 +9,9 @@ import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
 const standIns = installRetainedReadbackStandIns();
-const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, transferContent } = await import('./helpers/retained-native-lane-world.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
 const { PURCHASE_STORE_FAILED_CODE, isPurchaseStoreFailure } = await import('../src/dacs/purchase-store-failure.mjs');
 
@@ -36,7 +38,7 @@ function isStoreFault(error, causePattern) {
     && (!causePattern || causePattern.test(String(error.cause?.message ?? error.cause)));
 }
 
-async function begun(t, options = {}) {
+async function begun(t, { change, ...options } = {}) {
   const relay = { read: null, close: null }, asked = [];
   const w = await retainedLaneWorld(t, standIns, {
     fileBacked: true,
@@ -48,9 +50,9 @@ async function begun(t, options = {}) {
   });
   const p = await w.issue('TEST-store-fault');
   beginPayment(w.db, p.operationId);
-  const { transfer } = await signPayment(w, p);
+  const { transfer, tx } = await signPayment(w, p, { change });
   for (const name of Object.keys(LISTS)) await putList(w, name, []);
-  return { w, p, relay, asked, transfer };
+  return { w, p, relay, asked, transfer, tx };
 }
 
 async function endedOnce(w, p) {
@@ -58,6 +60,307 @@ async function endedOnce(w, p) {
   assert.equal((await cancellations(w)).filter((entry) => entry.operationId === p.operationId).length, 1);
   assert.deepEqual([eventsOf(w, p, 'payment_close_checked').length, eventsOf(w, p, 'cancelled').length], [1, 1]);
 }
+
+async function retainedPayment(t, stage = 'observed', options) {
+  const world = await begun(t, options), { w, p, relay, transfer } = world;
+  relay.read = () => 'unsigned';
+  w.chainNonce = p.expectedNonce;
+  await putList(w, 'cancelled', [{ ...transfer, operationId: 'TEST-earlier', cancelledAt: new Date(w.clock).toISOString() }]);
+  const hash = 'b2'.repeat(32), key = `devnet/native-transfer/${hash}`;
+  const content = transferContent({ ...w.coordinates.get(p.operationId), amountOs: '1000000000' });
+  await w.durable.put(key, { stage, hash, nonce: p.expectedNonce, networkBinding: await w.native.source.observeBinding(),
+    signedTransaction: { hash, content, signature: { type: 'ed25519', data: 'TEST' } } });
+  return { ...world, key };
+}
+
+async function checkRetained({ w, p, asked }) {
+  assert.deepEqual([w.operation(p).status, asked, w.sends(), eventsOf(w, p, 'cancelled')], ['payment_handoff', [], 0, []]);
+  assert.deepEqual(eventsOf(w, p, 'cancel_deferred').map(({ data }) => data.usedNonce), [p.expectedNonce]);
+  assert.deepEqual((await cancellations(w)).map(({ operationId }) => operationId), ['TEST-earlier']);
+}
+
+async function closingPayment(t) {
+  const world = await retainedPayment(t, 'observed', { change: { reference_block: 100 } }), { w, p, tx } = world;
+  const intent = `devnet/native-transfer/${tx.hash}`, lane = nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
+  const row = { stage: 'failed', failure: { unsent: true }, hash: tx.hash, nonce: p.expectedNonce,
+    signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+  await w.durable.put(intent, row);
+  await w.durable.put(lane, row);
+  w.node.set(p, { ...tx, mode: 'not-found' });
+  w.head = 1_000_000;
+  w.native.block.number = w.head;
+  w.native.block.content.ordered_transactions = [];
+  return { ...world, intent, lane };
+}
+
+async function interruptJournal(world, member, matches, cause) {
+  const { w, p } = world, { journal } = w.native, original = journal[member];
+  let reached = false;
+  journal[member] = async (...args) => {
+    if (!reached && await matches(...args)) {
+      reached = true;
+      throw cause;
+    }
+    return original(...args);
+  };
+  try {
+    await assert.rejects(cancel(w, p), error => cause instanceof OperationError ? error === cause : isStoreFault(error) && error.cause === cause);
+  } finally { journal[member] = original; }
+  assert.equal(reached, true);
+  await checkRetained(world);
+}
+
+for (const code of ['writes_stopped', 'profile_not_admitted']) {
+  test(`cancellation preserves ${code} while reading kept rows and signed history`, async (t) => {
+    const world = await retainedPayment(t), { w, tx } = world;
+    await w.recordPasses(tx, [['p1', 'signed']]);
+    // The consumer reads first, followed by kept rows, dispatch history and the source's signed copy.
+    for (const at of [2, 3, 4]) {
+      let reads = 0;
+      await interruptJournal(world, 'entries', () => ++reads === at, new OperationError(code, 'TEST-history'));
+    }
+    await blocked(w, code);
+  });
+
+  test(`cancellation preserves ${code} during nonce consumer readback`, async (t) => {
+    const world = await retainedPayment(t, 'broadcast-accepted');
+    await interruptJournal(world, 'get', key => key === world.key, new OperationError(code, 'TEST-consumer'));
+    await blocked(world.w, code);
+  });
+
+  test(`cancellation preserves ${code} while checking history and saving a closing mark`, async (t) => {
+    const world = await closingPayment(t), { w, intent } = world;
+    const start = w.native.calls.length;
+    await interruptJournal(world, 'entries', () => w.native.calls.includes('getTransactionStatus', start), new OperationError(code, 'TEST-reference'));
+    await interruptJournal(world, 'put', (key, row) => key === intent && row.closing?.block === null, new OperationError(code, 'TEST-mark'));
+    await blocked(w, code);
+  });
+}
+
+test('an unknown payment status keeps cancellation waiting for closing history and both saved marks', async (t) => {
+  for (const [at, name] of [[1, 'reference block'], [2, 'signed copy']]) {
+    await t.test(`history for the ${name}`, async (t) => {
+      const world = await closingPayment(t), { w } = world, start = w.native.calls.length;
+      let reads = 0;
+      await interruptJournal(world, 'entries', () => w.native.calls.includes('getTransactionStatus', start) && ++reads === at,
+        new Error(`TEST-${name}`));
+      await blocked(w, name);
+    });
+  }
+  for (const mark of ['initial', 'confirmed']) {
+    for (const row of ['intent', 'lane']) {
+      for (const member of ['put', 'get']) {
+        await t.test(`${mark} mark on the ${row} row during ${member}`, async (t) => {
+          const world = await closingPayment(t), { w } = world;
+          await interruptJournal(world, member, async (key, value) => {
+            if (key !== world[row]) return false;
+            const saved = value ?? await w.durable.get(key);
+            return mark === 'initial' ? saved?.closing?.block === null : saved?.closing?.block?.number === w.head;
+          }, new Error(`TEST-${mark}-${row}-${member}`));
+          await blocked(w, `${mark}-${row}-${member}`);
+        });
+      }
+    }
+  }
+});
+
+test('cancellation waits for the kept payment rows and dispatch history', async (t) => {
+  const world = await retainedPayment(t), { w, p } = world;
+  const { journal } = w.native, { entries } = journal;
+  for (const at of [2, 3]) {
+    const cause = new Error('TEST-kept-payment');
+    let reads = 0;
+    journal.entries = async () => {
+      if (++reads === at) throw cause;
+      return entries();
+    };
+    try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+    finally { journal.entries = entries; }
+    await checkRetained(world);
+  }
+  assert.equal((await cancel(w, p)).cancelled, false);
+  await checkRetained(world);
+  await blocked(w, 'kept-payment');
+});
+
+test('cancellation waits for the signed history during source readback', async (t) => {
+  const world = await retainedPayment(t), { w, p, tx } = world;
+  await w.recordPasses(tx, [['p1', 'signed']]);
+  const { journal } = w.native, { entries } = journal, cause = new Error('TEST-signed-history');
+  let reads = 0;
+  journal.entries = async () => {
+    if (++reads === 4) throw cause; // consumer, kept rows, dispatch history, then the source checks the signed copy
+    return entries();
+  };
+  try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+  finally { journal.entries = entries; }
+  await checkRetained(world);
+  await blocked(w, 'signed-history');
+});
+
+test('cancellation waits for the latest wallet row during nonce consumer readback', async (t) => {
+  const world = await retainedPayment(t, 'broadcast-accepted'), { w } = world;
+  const lane = nativeWalletLaneKey(w.native.source.pins, w.wallet.address), before = w.counters.entries;
+  // The consumer lists the retained transfers after the initial claim check.
+  await interruptJournal(world, 'get', key => key === lane && w.counters.entries > before, new Error('TEST-latest-row'));
+  assert.equal((await w.durable.get(world.key)).stage, 'broadcast-accepted');
+  await blocked(w, 'latest-row');
+});
+
+test('cancellation waits for the retained transfer and its wallet locks', async (t) => {
+  const world = await retainedPayment(t, 'broadcast-accepted'), { w, p, key } = world;
+  const { journal } = w.native, cause = new Error('TEST-retained-readback');
+  for (const member of ['withOwnedOrAcquiredLane', 'withWalletLock', 'get']) {
+    const original = journal[member];
+    journal[member] = async (row, ...args) => {
+      if (member !== 'get' || row === key) throw cause;
+      return original(row, ...args);
+    };
+    try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+    finally { journal[member] = original; }
+    await checkRetained(world);
+  }
+  let asked = false;
+  w.readNode = (message) => {
+    if (message === 'getTransactionStatus') { asked = true; throw cause; }
+  };
+  const result = await cancel(w, p);
+  w.readNode = null;
+  assert.equal(asked, true);
+  assert.equal(result.cancelled, false);
+  assert.match(result.message, /^Not cancelled yet:/);
+  assert.equal((await w.durable.get(key)).stage, 'broadcast-accepted');
+  assert.deepEqual([w.operation(p).status, world.asked, w.sends()], ['payment_handoff', [], 0]);
+  await blocked(w, 'retained-readback');
+});
+
+test('cancellation distinguishes source read locks from nonce and status answers', async (t) => {
+  const { w, p, relay, asked, tx } = await begun(t);
+  relay.read = () => 'unsigned';
+  await w.recordPasses(tx, [['p1', 'signed']]);
+  const { journal } = w.native, { withWalletLock } = journal;
+  for (const [at, target] of [[1, 'getAddressNonce'], [2, 'getTransactionStatus']]) {
+    const cause = new Error(`TEST-${target}`);
+    let locks = 0, reached = false;
+    journal.withWalletLock = async (key, work) => {
+      if (key.startsWith('devnet/source-read/') && ++locks === at) throw cause;
+      return withWalletLock(key, work);
+    };
+    try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+    finally { journal.withWalletLock = withWalletLock; }
+    w.readNode = (message) => {
+      if (message === target) { reached = true; throw cause; }
+      if (message === 'getAddressNonce') return Response.json({ result: 200, response: w.chainNonce });
+    };
+    const { cancelled, message } = await cancel(w, p);
+    w.readNode = null;
+    assert.deepEqual([reached, cancelled, message], [true, false, HELD]);
+    assert.deepEqual([w.operation(p).status, asked, await cancellations(w), w.sends()], ['payment_handoff', [], [], 0]);
+  }
+  await blocked(w, 'source-reads');
+  w.node.set(p, { hash: tx.hash, signature: tx.signature, mode: 'not-found' });
+  assert.equal((await cancel(w, p)).cancelled, true);
+  assert.deepEqual([eventsOf(w, p, 'cancelled').length, (await cancellations(w)).length, asked, w.sends()], [1, 1, [], 0]);
+});
+
+test('cancellation waits for the source list of retained transfers', async (t) => {
+  const world = await retainedPayment(t), { w, p } = world;
+  const { journal } = w.native, { entries } = journal, cause = new Error('TEST-retained-list');
+  journal.entries = async () => { throw cause; };
+  try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+  finally { journal.entries = entries; }
+  await checkRetained(world);
+  await blocked(w, 'retained-list');
+});
+
+for (const [name, prefix] of [['workflow', 'plugin/native-payment/'], ['payment lane', 'sr2/wallet/']]) {
+  test(`cancellation waits for the wallet agreement ${name} lock`, async (t) => {
+    const { w, p, asked } = await begun(t);
+    const { withWalletLock } = w.journal;
+    const cause = new Error('TEST-agreement-lock');
+    w.journal.withWalletLock = async (key, work) => {
+      if (key.startsWith(prefix)) throw cause;
+      return withWalletLock(key, work);
+    };
+    try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+    finally { w.journal.withWalletLock = withWalletLock; }
+    assert.deepEqual([w.operation(p).status, asked, await cancellations(w), w.sends()], ['payment_handoff', [], [], 0]);
+    await blocked(w, name);
+    assert.equal((await cancel(w, p)).cancelled, true);
+    await endedOnce(w, p);
+  });
+}
+
+test('cancellation reports a busy wallet journal during a row read or save as a store failure', async (t) => {
+  const world = await closingPayment(t);
+  for (const member of ['get', 'put']) {
+    const cause = new DurableWalletJournalError('journal-busy', 'TEST-busy-row');
+    await interruptJournal(world, member, key => key === world.intent, cause);
+  }
+  await blocked(world.w, 'busy-row');
+});
+
+test('a busy or reentrant wallet lock keeps the payment unresolved', async (t) => {
+  const { w, p, asked } = await begun(t);
+  const { withWalletLock } = w.journal;
+  for (const code of ['journal-busy', 'journal-reentrant']) {
+    w.journal.withWalletLock = async () => { throw new OperationError(code, 'TEST-lock'); };
+    try {
+      const { cancelled, message } = await cancel(w, p);
+      assert.deepEqual([cancelled, message], [false, HELD], code);
+    } finally { w.journal.withWalletLock = withWalletLock; }
+    assert.deepEqual([w.operation(p).status, asked, await cancellations(w), w.sends()], ['payment_handoff', [], [], 0]);
+  }
+  await blocked(w, 'busy');
+});
+
+test('the wallet journal passes through host and admission refusals during cancellation', async (t) => {
+  const { w, p, asked } = await begun(t);
+  const { journal } = w.native, { get } = journal;
+  for (const code of ['writes_stopped', 'profile_not_admitted']) {
+    const refusal = new OperationError(code, 'TEST-journal-refusal');
+    journal.get = async () => { throw refusal; };
+    try { await assert.rejects(cancel(w, p), error => error === refusal); }
+    finally { journal.get = get; }
+    assert.deepEqual([w.operation(p).status, asked, await cancellations(w), w.sends()], ['payment_handoff', [], [], 0]);
+  }
+  await blocked(w, 'refusal');
+});
+
+test('cancellation waits for wallet history and the payer lane before closing', async (t) => {
+  const { w, p, asked } = await begun(t);
+  const { journal } = w.native;
+  for (const [member, at] of [['entries', 2], ['withWalletLock', 1]]) {
+    const original = journal[member], cause = new Error('TEST-wallet-journal');
+    let calls = 0;
+    journal[member] = (...args) => {
+      if (++calls === at) throw cause;
+      return original(...args);
+    };
+    try { await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause); }
+    finally { journal[member] = original; }
+    assert.deepEqual([w.operation(p).status, asked, await cancellations(w), w.sends()], ['payment_handoff', [], [], 0]);
+  }
+  assert.equal((await cancel(w, p)).cancelled, true);
+  await endedOnce(w, p);
+});
+
+test('cancellation waits for readback of its saved wallet entry and finishes once', async (t) => {
+  const { w, p } = await begun(t);
+  const { journal } = w.native, { put, get } = journal;
+  const cause = new Error('TEST-wallet-readback');
+  journal.put = async (key, value) => {
+    await put(key, value);
+    if (key === listKey(w, 'cancelled')) journal.get = async () => { throw cause; };
+  };
+  await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause);
+  Object.assign(journal, { put, get });
+  assert.equal((await cancellations(w)).length, 1);
+  assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'payment_close_checked'), w.sends()], ['payment_handoff', [], 0]);
+  await blocked(w, 'readback');
+  assert.equal((await cancel(w, p)).cancelled, true);
+  await endedOnce(w, p);
+});
 
 test('a store failure in endClosed after the source cancels reports purchase_store_failed, keeps the wallet held, and a repeat ends it once', async (t) => {
   const { w, p } = await begun(t), rows = w.rows();
@@ -86,6 +389,28 @@ test('a store failure in noteUsed reports purchase_store_failed, frees nothing, 
   assert.deepEqual([repeated.cancelled, repeated.message, repeated.operation.status], [false, HELD, 'payment_handoff']);
   assert.deepEqual(eventsOf(w, p, 'cancel_deferred').map((event) => event.data.usedNonce), [p.expectedNonce]);
   await blocked(w, 'after-note-repeat');
+});
+
+test('cancellation waits for purchase history when checking the saved nonce after kept payments', async (t) => {
+  const world = await retainedPayment(t), { w, p } = world;
+  const { journal } = w.native, { entries } = journal;
+  let reads = 0;
+  journal.entries = async () => {
+    const rows = await entries();
+    // The consumer, kept rows and dispatch history have been read. The nonce is already on record.
+    if (++reads === 3) w.db.exec('CREATE TEMP VIEW operation_events AS SELECT * FROM TEST_unavailable_history');
+    return rows;
+  };
+  try {
+    await assert.rejects(cancel(w, p), error => isStoreFault(error, /TEST_unavailable_history/));
+  } finally {
+    journal.entries = entries;
+    w.db.exec('DROP VIEW IF EXISTS temp.operation_events');
+  }
+  await checkRetained(world);
+  assert.equal((await cancel(w, p)).cancelled, false);
+  await checkRetained(world);
+  await blocked(w, 'saved-nonce');
 });
 
 test('a COMMIT failure in endClosed reports purchase_store_failed, rolls back, and a repeat ends the purchase once', async (t) => {

@@ -235,14 +235,21 @@ test("a purchase that has less than seven minutes of its approval left before it
   });
 });
 
-test("a payment that was handed out goes on in the last minute of the approval, after the session key has ended, and after its end the wallet is not asked and the buyer is told not to pay again", async t => {
-  for (const [name, wait, payments] of [['in the last minute', 360001, 1], ['at the end', 420000, 0]]) await t.test(name, async row => {
+test("a handed-out payment needs two minutes of approval after the session key ends, and at expiry the buyer is told not to pay again", async t => {
+  for (const [name, wait, payments] of [
+    ['with two minutes left', 300000, 1],
+    ['one millisecond below two minutes', 300001, 0],
+    ['in the last minute', 360001, 0],
+    ['at the end', 420000, 0],
+  ]) await t.test(name, async row => {
     const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
     const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(APPROVAL_MS - 420000); return challenge(...args); }),
       authorizePaidSend: async (request, ...rest) => { if (request.params[0].content.type === 'native') w.advanceTime(wait); return authorize(request, ...rest); } };
     if (payments) await drive(inputs);
     else {
-      await assert.rejects(drive(inputs), { code: 'session_key_expired', message: /may have been sent: do not pay again/ });
+      if (wait < 420000) await assert.rejects(drive(inputs), { code: 'payment_time_too_short' });
+      else await assert.rejects(drive(inputs), { code: 'session_key_expired', message: /may have been sent: do not pay again/ });
+      assert.equal(effects(w).paymentAttempts, 0);
       assert.equal(w.operation().status, 'payment_handoff');
       await w.reopen();
       await assert.rejects(drive(w.inputs), { code: 'payment_unresolved', message: /may have been sent, so do not pay again/ });

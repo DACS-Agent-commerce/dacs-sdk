@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import './helpers/wire-client-fixture.mjs';
 import { beginPayment, closePayment, signedLane } from './helpers/closing-relay.mjs';
-import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
+import { networkInfoBeforeNonceFork, networkInfoWithoutHashRule, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
 import { PAYEE, PAYER, passiveNativeWorld } from './helpers/passive-native-world.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
@@ -24,9 +24,9 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { OperationError } = await import('../src/client-errors.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
-const NUMBER_WAS_USED = 'Not cancelled: this payment failed on the chain, but its wallet transaction number was read as used. Either nothing proves that only the failed '
-  + 'payment used it, or another write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 const OTHER = 'b2'.repeat(32), OTHER_WALLET = `0x${'c3'.repeat(32)}`;
+const failureUnproven = (hash) => `Not cancelled: this payment, transaction ${hash}, failed on the chain, but either nothing proves that it is never applied again, or another `
+  + 'write of this wallet is still open. The payment stays held and the wallet cannot start another purchase. No second payment is sent for this purchase.';
 const PROOF = 'closed-before-signing';
 const iso = (ms) => new Date(ms).toISOString();
 const code = (expected) => (error) => error?.code === expected;
@@ -66,6 +66,11 @@ const stateOf = async (w) => JSON.stringify([w.rows(), w.table('TEST_relay'), aw
 async function staysHeld(w, p, why) {
   const { cancelled, message, operation, ...more } = await cancel(w, p);
   assert.deepEqual([cancelled, message, more, operation], [false, HELD, {}, w.operation(p)], why);
+}
+async function waitsForJournal(w, p) {
+  const before = w.operation(p);
+  await assert.rejects(cancel(w, p), { code: 'purchase_store_failed', message: /saving.*held/i });
+  assert.deepEqual(w.operation(p), before);
 }
 // The purchase is ended: one entry of the source, one confirmed close and one end, and the next purchase is handed out.
 async function endedOnce(w, p, why) {
@@ -195,8 +200,8 @@ const DOUBTS = [
   ['the source keeps its cancellation with other terms', list('cancelled', ({ p, transfer }) => [cancellationOf({ ...transfer, nonce: 99, payloadDigest: OTHER }, p.operationId)])],
   ['another purchase has two different cancellations', list('cancelled', ({ transfer }) => [1, 2].map((n) => cancellationOf({ ...transfer, nonce: 90 + n, payloadDigest: String(n).repeat(64) }, 'TEST-other-purchase')))],
   ['the source keeps its cancellation while the payment is open', list('cancelled', ({ p, transfer }) => [cancellationOf(transfer, p.operationId)]), 1],
-  ['the source\'s journal cannot be read', ({ w }) => { w.failEntries(); return () => {}; }],
-  ['the source\'s lists cannot be read', journalGetFails],
+  ['the source\'s journal cannot be read', ({ w }) => { w.failEntries(); return () => {}; }, 0, waitsForJournal],
+  ['the source\'s lists cannot be read', journalGetFails, 0, waitsForJournal],
   ['the relay reader throws', reads(() => { throw new Error('TEST-reader-failed'); })],
   ['the relay reader answers a promise', reads(async () => 'signed')],
   ['the relay reader answers a promise that rejects', reads(() => Promise.reject(new Error('TEST-late-reader')))],
@@ -230,12 +235,12 @@ for (const [when, doubts] of [['before the cancel', [...DOUBTS, ...FIRST]], ['be
   test(`a single doubt ${when} keeps the purchase and its wallet held with nothing written, and without one the same purchase is ended`, async (t) => {
     const world = await begun(t), { w, p, asked } = world;
     await blocked(w);
-    for (const [doubt, set, questions = 0] of doubts) {
+    for (const [doubt, set, questions = 0, check = staysHeld] of doubts) {
       await t.test(doubt, async () => {
         const saved = await stateOf(w), before = asked.length;
         let undo = null;
         if (when === 'before the cancel') undo = await set(world); else betweenPasses(w, async () => { undo = await set(world); });
-        try { await staysHeld(w, p); } finally { await undo?.(); }
+        try { await check(w, p); } finally { await undo?.(); }
         assert.equal(await stateOf(w), saved, 'nothing is written');
         assert.equal(asked.length - before, questions, 'the payment is not closed');
       });
@@ -408,9 +413,9 @@ test('only the exact confirmation ends the purchase: any other leaves the purcha
 test('an entry of the source that cannot be saved or read back ends nothing, and the next cancel finishes the same close once', async (t) => {
   const { w, p } = await begun(t), rows = w.rows(), { put } = w.native.journal;
   w.native.journal.put = async (key, value) => { await put(key, key === listKey(w, 'cancelled') ? listOf('cancelled', []) : value); };
-  await staysHeld(w, p);
+  await waitsForJournal(w, p);
   w.native.journal.put = async () => { throw new Error('TEST-put-failed'); };
-  await staysHeld(w, p);
+  await waitsForJournal(w, p);
   assert.deepEqual([w.rows(), await cancellations(w)], [rows, []]);
   w.native.journal.put = put;
   assert.equal((await cancel(w, p)).cancelled, true);
@@ -511,7 +516,7 @@ test('a stop of the host is passed on and is no answer about the payment', async
 // ---- a payment the relay never took, whose number another write used ----
 
 const { transferContent } = await import('./helpers/retained-native-lane-world.mjs');
-const REFUSED = 'native payment refused by the operator source (a cancelled payment\'s terms), and its nonce was used by another write the source read back; nothing was sent';
+const REFUSED = 'native payment refused by the operator source (a cancelled payment\'s terms), and its own signed payment is proven never executed';
 const deferred = (w, p) => eventsOf(w, p, 'cancel_deferred').map(({ data }) => data.usedNonce);
 // Puts a used number on record as a check that decided nothing does.
 const noted = (usedNonce) => event('cancel_deferred', { reason: 'the payer nonce is used and nothing is decided about it yet', usedNonce });
@@ -519,8 +524,16 @@ const usedNonces = (w, p) => eventsOf(w, p, 'payment_nonce_used').map(({ data })
 
 // A payment that its relay never took, which the source refuses for another purchase's cancelled terms. Its payer nonce is used by the
 // write OTHER in the source's journal, read back included; `write` changes that row and null leaves it out, `sameTerms` gives it the payment's own terms.
-async function overtaken(t, { write = {}, sameTerms = false, refused = true, ...options } = {}) {
-  const begin = await begun(t, { fileBacked: false, ...options }), { w, p, relay, transfer } = begin, reads = [];
+// With `own` the wallet's history keeps the payment that was signed for this purchase, and the source has proven that it can never run.
+async function overtaken(t, { write = {}, sameTerms = false, refused = true, own = false, ...options } = {}) {
+  let signed = null;
+  const proven = (source) => ({ binding: async (request) => (request.phase === 'readback' && request.hash === signed ? { disposition: 'failed', hash: signed, resolved: true, neverExecuted: true } : source.binding(request)) });
+  const begin = await begun(t, { fileBacked: false, ...(own ? { sourceMembers: proven } : {}), ...options }), { w, p, relay, transfer } = begin, reads = [];
+  if (own) {
+    const { tx } = await signPayment(w, p);
+    signed = tx.hash;
+    await w.recordPasses(tx, [['p1', 'signed']]);
+  }
   relay.read = () => { reads.push('unsigned'); return 'unsigned'; };
   const terms = transferContent({ ...w.coordinates.get(p.operationId), ...(sameTerms ? {} : { amountOs: '1000000000' }) });
   const content = { ...terms, data: ['native', { nativeOperation: 'send', args: [terms.to, terms.amount] }] };
@@ -543,13 +556,30 @@ const endsNow = async ({ w, p, asked }, why) => {
   const { cancelled } = await cancel(w, p);
   assert.deepEqual([cancelled, w.operation(p).status, eventsOf(w, p, 'cancelled').length, asked], [true, 'cancelled', 1, []], why);
 };
+// The write OTHER at its number says nothing about the payment: the purchase stays open, the answer names that write, and the wallet starts no other.
+const staysOpen = async ({ w, p, asked }, why) => {
+  const { cancelled, message } = await cancel(w, p);
+  assert.match(message, new RegExp(`^Not cancelled: transaction ${OTHER} used this payment's wallet transaction number, .* no hash of this payment is known or proven over\\. ${p.operationId} stays open\\.`), why);
+  assert.deepEqual([cancelled, w.operation(p).status, eventsOf(w, p, 'cancelled').length, asked], [false, 'payment_handoff', 0, []], why);
+  await blocked(w, why);
+};
 // Without a close the first cancel puts the used number on record, as ever.
 const onRecord = (p, options) => ('closePayment' in options ? [{ nonce: p.expectedNonce }] : []);
 
-test('a payment the relay never took ends once another write is read back at its number, as without a close, and the next purchase goes through', async (t) => {
+test('a payment the relay never took stays open when another write is read back at its number, with and without a close, also after a second cancel', async (t) => {
+  for (const options of [{}, { closePayment: undefined }]) {
+    const world = await overtaken(t, options), { w, p } = world;
+    await blocked(w);
+    for (const when of ['first', 'second']) await staysOpen(world, when);
+    assert.deepEqual([usedNonces(w, p), await cancellations(w).then((rows) => rows.filter(({ operationId }) => operationId === p.operationId))], [onRecord(p, options), []]);
+    if (!('closePayment' in options)) assert.deepEqual(deferred(w, p), [p.expectedNonce]);
+  }
+});
+
+test('a payment the relay never took ends once its own signed payment is proven over, as without a close, and the next purchase goes through', async (t) => {
   const ends = [], buyerWallet = createEphemeralWallet();
   for (const options of [{}, { closePayment: undefined }]) {
-    const world = await overtaken(t, { ...options, buyerWallet }), { w, p, reads } = world, before = w.history(p).length;
+    const world = await overtaken(t, { own: true, ...options, buyerWallet }), { w, p, reads } = world, before = w.history(p).length;
     await blocked(w);
     await endsNow(world);
     const { type, data } = w.history(p).at(-1);
@@ -557,13 +587,14 @@ test('a payment the relay never took ends once another write is read back at its
     if (!('closePayment' in options)) assert.deepEqual(deferred(w, p), [p.expectedNonce]);
     assert.deepEqual([type, data.reason, data.consumedBy, data.nonce, data.nonceFence], ['cancelled', REFUSED, OTHER, p.expectedNonce, p.createNonce]);
     ends.push([data, reads.length]);
-    await w.handOff('TEST-next', { createNonce: p.expectedNonce });
+    await assert.rejects(w.handOff('TEST-review', { createNonce: p.expectedNonce }), code('open_paid_order'));
+    await w.handOff('TEST-next', { createNonce: p.expectedNonce }, p);
   }
   assert.deepEqual(ends[0][0], ends[1][0]);
   assert.deepEqual(ends.map(([, reads]) => reads), [2, 0], 'the reader is asked for the decision and again for the end');
 });
 
-test('while the write at its number is not read back yet the purchase stays open, and it ends once that write is', async (t) => {
+test('while the write at its number is not read back yet the purchase stays open, and it stays open once that write is', async (t) => {
   const answers = [];
   for (const options of [{}, { closePayment: undefined }]) {
     const world = await overtaken(t, { write: { stage: 'submitted' }, ...options }), { w, p, saveWrite } = world;
@@ -579,7 +610,7 @@ test('while the write at its number is not read back yet the purchase stays open
       w.chainNonce = p.expectedNonce;
     }
     await saveWrite({});
-    await endsNow(world);
+    await staysOpen(world);
   }
   assert.equal(answers[0], answers[1]);
 });
@@ -624,7 +655,7 @@ test('without that write, its refusal or the exact answer the purchase is held a
       assert.deepEqual([deferred(w, p), asked], [[p.expectedNonce], []], name);
       w.chainNonce = p.expectedNonce;
     }
-    if (!saved) { await endsNow(world, name); assert.deepEqual(usedNonces(w, p), [], name); continue; }
+    if (!saved) { await staysOpen(world, name); assert.deepEqual(usedNonces(w, p), [], name); continue; }
     if (!options.write) await world.saveWrite({});
     await staysHeld(w, p, name);
     w.chainNonce = p.createNonce;
@@ -753,7 +784,8 @@ test('a readback without a hash that finds the number used puts it on record, an
     await staysHeld(w, p, `${source}, then an older answer of the node`);
     await blocked(w, source);
     w.chainNonce = p.expectedNonce;
-    assert.deepEqual([(await cancel(w, p)).cancelled, deferred(w, p), asked], [true, [p.expectedNonce], []], source);
+    await staysOpen(world, source);
+    assert.deepEqual([deferred(w, p), asked], [[p.expectedNonce], []], source);
   }
 });
 
@@ -763,7 +795,7 @@ test('an answer below the saved number shows no used number and ends nothing', a
   await staysHeld(w, p);
   assert.equal(await stateOf(w), before);
   w.chainNonce = p.expectedNonce;
-  await endsNow(world);
+  await staysOpen(world);
 });
 
 test('a number that was used while the cancel ran is judged as used and keeps the purchase held', async (t) => {
@@ -777,7 +809,7 @@ test('a number that was used while the cancel ran is judged as used and keeps th
 
 test('the reader is asked again in the transaction that ends the purchase: any answer but the same one writes nothing', async (t) => {
   for (const [name, last] of [['signed', () => 'signed'], ['unknown', () => 'unknown'], ['a promise', () => Promise.reject(new Error('TEST-late'))], ['a throw', () => { throw new Error('TEST-late'); }]]) {
-    const world = await overtaken(t), { w, p, relay } = world, unsigned = relay.read, transactionOpen = [];
+    const world = await overtaken(t, { own: true }), { w, p, relay } = world, unsigned = relay.read, transactionOpen = [];
     noted(p.expectedNonce)(world); // the first read of the used number is saved before the end is tried
     const before = await stateOf(w);
     let asks = 0;
@@ -790,17 +822,17 @@ test('the reader is asked again in the transaction that ends the purchase: any a
 });
 
 test('a change while the source is asked, or a source that cannot be read, ends nothing', async (t) => {
-  for (const [name, change] of [
+  for (const [name, change, check = staysHeld] of [
     ['a hash was named', event('payment_hash_reported', { txHash: OTHER })],
     ['the number was put on record', (world) => event('payment_nonce_used', { nonce: world.p.expectedNonce })(world)],
     ['the saved payment changed', cell('write_coordinates', 'expected_nonce', (nonce) => nonce + 1)],
     ['the status changed', cell('operations', 'status', () => 'payment_uncertain')],
-    ['the source cannot be read', () => { throw new Error('TEST-unread'); }],
+    ['the source cannot be read', () => { throw new Error('TEST-unread'); }, waitsForJournal],
   ]) {
-    const world = await overtaken(t), { w, p } = world;
+    const world = await overtaken(t, { own: true }), { w, p } = world;
     let undo;
     whileDeciding(w, async () => { undo = await change(world); });
-    await staysHeld(w, p, name);
+    await check(w, p, name);
     assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled')], [name === 'the status changed' ? 'payment_uncertain' : 'payment_handoff', []], name);
     if (!undo) {
       w.chainNonce = p.createNonce;
@@ -860,11 +892,11 @@ test('without a close, or with one the relay never needed, each cancel answers a
   }
 });
 
-
 async function reportFailure(w, p, signed) {
   w.node.set(p, { ...signed, mode: 'failed' });
   return (await w.reportPortal(p, signed.hash)).verification.outcome;
 }
+
 // A begun payment whose reported transfer the chain shows as failed. `then` runs once, after the source kept the cancelled transfer.
 async function failedPayment(t, options = {}) {
   const after = { then: null };
@@ -875,16 +907,16 @@ async function failedPayment(t, options = {}) {
     return held;
   } }), ...options }), { w, p } = world;
   const signed = w.signedTransfer(p);
-  await w.sendRecorded(p, signed);
+  await w.sendRecorded(p, { hash: signed.hash });
   assert.equal(await reportFailure(w, p, signed), 'execution_failed');
   return { ...world, after, hash: signed.hash };
 }
-const FAILED = 'native payment execution failed and used its own nonce; read again after that, it is still failed in the same block';
+const FAILED = 'native payment execution failed; its exact hash stands as failed in a confirmed block and is never applied again';
 // Its amounts and the wallet are free: the next purchase is handed out at the next number.
 const walletFree = (w) => w.handOff('TEST-next', { createNonce: w.chainNonce });
 const failureChecks = (w, p) => eventsOf(w, p, 'payment_failure_checked').map(({ data }) => data);
 // The purchase is ended by its failed transfer: the check is the event right before the end, once, and nothing was closed.
-function failedOnce({ w, p, hash, asked }) {
+function failedOnce({ w, p, asked, hash }) {
   const { nonceFence } = w.coordinates.get(p.operationId), [checked, ended] = w.history(p).slice(-2);
   assert.deepEqual([checked.type, checked.data], ['payment_failure_checked', { txHash: hash, nonceFence }]);
   assert.deepEqual([ended.type, ended.data], ['cancelled', { reason: FAILED, txHash: hash, nonceFence }]);
@@ -910,53 +942,54 @@ test('without a close a payment that failed on the chain ends as before, with no
   }
 });
 
-// The service's own chain and the source's node each read the payer number. One of them reads it as used; later answers show it unused.
-// When the source's node reads it, its fork is not active, so its answer cannot prove that the failed payment used the number.
-test('a failed payment whose number was once read as used stays held whatever its node or another one answers later, also at a higher block and after a restart', async (t) => {
+// The service's own chain and the source's node each answer the payer number. One of them answers it as used; later answers show it unused. Neither is read.
+test('a failed payment without the node\'s rule for hashes of a block stays held whatever number its node or another one answers, also at a higher block and after a restart, and ends with that rule', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     for (const [by, other] of [['chainNonce', 'sourceNonce'], ['sourceNonce', 'chainNonce']]) {
-      const { w, p, asked } = await failedPayment(t, options), why = `${by}, ${'closePayment' in options ? 'without' : 'with'} a close`;
-      if (by === 'sourceNonce') w.networkInfo = networkInfoBeforeNonceFork();
+      const { w, p, asked, hash } = await failedPayment(t, options), why = `${by}, ${'closePayment' in options ? 'without' : 'with'} a close`;
+      w.networkInfo = networkInfoWithoutHashRule();
       w[other] = p.createNonce; // the other node is behind and never sees the use
       w[by] = p.expectedNonce;
       const first = await cancel(w, p);
-      assert.deepEqual([first.cancelled, first.message], [false, NUMBER_WAS_USED], why);
-      const read = w.history(p).filter(({ data }) => data?.nonce === p.expectedNonce || data?.usedNonce === p.expectedNonce);
-      assert.ok(read.length > 0, `${why}: the number is on record`);
+      assert.deepEqual([first.cancelled, first.message], [false, failureUnproven(hash)], why);
       for (const when of ['at once', 'at a higher block', 'after a restart']) {
         if (when === 'at a higher block') w.head = 1_000_000;
         if (when === 'after a restart') await w.restart();
         w[by] = p.createNonce;
         const { cancelled, message } = await cancel(w, p);
-        assert.deepEqual([cancelled, message], [false, NUMBER_WAS_USED], `${why}, ${when}`);
+        assert.deepEqual([cancelled, message], [false, failureUnproven(hash)], `${why}, ${when}`);
         assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled'), failureChecks(w, p), asked], ['payment_uncertain', [], [], []], `${why}, ${when}`);
-        assert.equal(w.history(p).filter(({ data }) => data?.usedNonce === p.expectedNonce).length <= 1, true, `${why}, ${when}: saved once`);
+        assert.equal(w.history(p).filter(({ data }) => data?.usedNonce === p.expectedNonce).length, 0, `${why}, ${when}: no number is read`);
         await blocked(w, `${why}, ${when}`);
       }
+      w.networkInfo = by === 'sourceNonce' ? networkInfoBeforeNonceFork() : releaseNetworkInfo();
+      assert.equal((await cancel(w, p)).cancelled, true, why);
+      assert.deepEqual([w.operation(p).status, failureChecks(w, p).length], ['cancelled', 'closePayment' in options ? 0 : 1], why);
     }
   }
 });
 
-test('while the fork is not active a record that also names the block of a used reading holds the failed payment like any other', async (t) => {
+test('while the number fork is not active a record that also names the block of a used reading keeps no failed payment held', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     const { w, p } = await failedPayment(t, options);
     w.networkInfo = networkInfoBeforeNonceFork();
     event('cancel_deferred', { reason: 'the payer nonce was read as used by this block', usedNonce: p.expectedNonce, readBy: 1 })({ w, p });
     const { cancelled, message } = await cancel(w, p);
-    assert.deepEqual([cancelled, message, w.operation(p).status, eventsOf(w, p, 'cancelled')], [false, NUMBER_WAS_USED, 'payment_uncertain', []]);
-    await blocked(w);
+    assert.deepEqual([cancelled, message, w.operation(p).status, eventsOf(w, p, 'cancelled').length], [true, undefined, 'cancelled', 1]);
+    await walletFree(w);
   }
 });
 
-test('while the fork is not active a used number that another check saves while the source reads the failed payment ends nothing', async (t) => {
+test('while the number fork is not active a used number that another check saves while the source reads the failed payment changes nothing', async (t) => {
   for (const options of [{}, { closePayment: undefined }]) {
     const { w, p, after } = await failedPayment(t, options);
     w.networkInfo = networkInfoBeforeNonceFork();
     w.chainNonce = p.createNonce;
     after.then = () => event('cancel_deferred', { reason: 'TEST-other-check', usedNonce: p.expectedNonce })({ w, p });
-    assert.equal((await cancel(w, p)).cancelled, false);
-    assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled'), failureChecks(w, p)], ['payment_uncertain', [], []]);
-    await blocked(w);
+    assert.equal((await cancel(w, p)).cancelled, true);
+    assert.deepEqual([w.operation(p).status, eventsOf(w, p, 'cancelled').length, failureChecks(w, p).length], ['cancelled', 1, 'closePayment' in options ? 0 : 1]);
+    w.chainNonce = p.expectedNonce;
+    await walletFree(w);
   }
 });
 
@@ -1006,8 +1039,8 @@ test('after a failed payment is cancelled its source refuses the same terms at t
 test('a failed transaction ends a purchase only when it sends its price to its payee, and only while no other operation names its hash', async (t) => {
   const own = (w, p) => transferContent(w.coordinates.get(p.operationId)), send = (content, args) => ({ ...content, data: ['native', { nativeOperation: 'send', args }] });
   const world = await begun(t), { w, p } = world, content = own(w, p), payer = content.from;
-  const payment = w.signedTransfer(p);
-  const report = (value) => reportFailure(w, p, value === content ? payment : w.signedTransfer(p, value));
+  const ownPayment = w.signedTransfer(p);
+  const report = (name, value) => reportFailure(w, p, value === content ? ownPayment : w.signedTransfer(p, value));
   for (const [name, value] of [
     ['another amount', { ...send(content, [content.to, '1']), amount: '1' }],
     ['another payee', { ...send(content, [payer, content.amount]), to: payer }],
@@ -1016,30 +1049,30 @@ test('a failed transaction ends a purchase only when it sends its price to its p
     ['another call', { ...content, data: ['native', { nativeOperation: 'other', args: content.data[1].args }] }],
     ['another type', { ...content, type: 'storageProgram' }],
   ]) {
-    assert.equal(await report(value), 'pointer_rejected', name);
+    assert.equal(await report(name, value), 'pointer_rejected', name);
     await staysHeld(w, p, name);
     assert.deepEqual([failureChecks(w, p), w.operation(p).status], [[], 'payment_uncertain'], name);
   }
-  await w.sendRecorded(p, payment);
-  assert.equal(await report(content), 'execution_failed');
+  await w.sendRecorded(p, ownPayment);
+  assert.equal(await report('its own', content), 'execution_failed');
   world.other = await w.seedCommitted('TEST-other', { createNonce: p.createNonce });
   const reported = { ...w.db.prepare('SELECT * FROM write_coordinates WHERE operation_id = ?').get(p.operationId), operation_id: world.other.operationId, observation: null }, names = Object.keys(reported);
   sql(w, `INSERT INTO write_coordinates (${names.join()}) VALUES (${names.map(() => '?').join()})`, ...Object.values(reported));
   assert.equal((await cancel(w, p)).cancelled, false, 'it is reported on another operation');
   assert.deepEqual(failureChecks(w, p), []);
-  assert.equal(await report(content), 'pointer_rejected');
+  assert.equal(await report('reported on another operation', content), 'pointer_rejected');
   sql(w, 'DELETE FROM write_coordinates WHERE operation_id = ?', world.other.operationId);
-  assert.equal(await report(content), 'execution_failed');
-  const event = (operationId) => sql(w, "INSERT INTO operation_events (operation_id, seq, at, type, data) VALUES (?, 900, ?, 'cancelled', ?)", operationId, iso(NOW), JSON.stringify({ txHash: payment.hash }));
+  assert.equal(await report('its own, reported nowhere else', content), 'execution_failed');
+  const event = (operationId) => sql(w, "INSERT INTO operation_events (operation_id, seq, at, type, data) VALUES (?, 900, ?, 'cancelled', ?)", operationId, iso(NOW), JSON.stringify({ txHash: ownPayment.hash }));
   event(world.other.operationId);
   const refused = await cancel(w, p);
   assert.deepEqual([refused.cancelled, refused.operation.status, failureChecks(w, p)], [false, 'payment_uncertain', []], 'another operation names it');
-  assert.equal(await report(content), 'pointer_rejected');
+  assert.equal(await report('named by an event of another operation', content), 'pointer_rejected');
   sql(w, "INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) SELECT 'TEST-account', 'TEST-issuer', 'TEST-subject', created_at FROM accounts WHERE id = ?", w.accountId);
   sql(w, "UPDATE operations SET account_id = 'TEST-account' WHERE id = ?", world.other.operationId);
-  assert.equal(await report(content), 'pointer_rejected');
+  assert.equal(await report('named by an operation of another account', content), 'pointer_rejected');
   sql(w, 'DELETE FROM operation_events WHERE seq = 900');
-  assert.equal(await report(content), 'execution_failed');
+  assert.equal(await report('its own again', content), 'execution_failed');
   assert.equal((await cancel(w, p)).cancelled, true);
   assert.deepEqual([w.operation(p).status, failureChecks(w, p).length], ['cancelled', 1]);
 });
@@ -1061,7 +1094,7 @@ test('a failed transaction whose content cannot be read keeps the reported hash,
     await blocked(w, name);
   }
   const signed = w.signedTransfer(p);
-  await w.sendRecorded(p, signed);
+  await w.sendRecorded(p, { hash: signed.hash });
   assert.equal(await reportFailure(w, p, signed), 'execution_failed');
   assert.equal((await cancel(w, p)).cancelled, true);
   failedOnce({ ...world, hash: signed.hash });
@@ -1095,7 +1128,7 @@ test('a change after the failure was proven keeps the purchase held with no chec
     ['the saved observation is of another hash', observed((value) => { value.txHash = 'd4'.repeat(32); })],
     ['the saved observation is no failure', observed((value) => { value.txStatus = 'confirmed'; })],
     ['no observation is saved', cell('write_coordinates', 'observation', () => null)],
-    ['another operation names its hash', ({ w }) => { const id = w.operation(other).id; sql(w, "INSERT INTO operation_events (operation_id, seq, at, type, data) VALUES (?, 900, ?, 'cancelled', ?)", id, iso(NOW), JSON.stringify({ txHash: world.hash })); return () => sql(w, 'DELETE FROM operation_events WHERE seq = 900'); }],
+    ['another operation names its hash', ({ w, hash }) => { const id = w.operation(other).id; sql(w, "INSERT INTO operation_events (operation_id, seq, at, type, data) VALUES (?, 900, ?, 'cancelled', ?)", id, iso(NOW), JSON.stringify({ txHash: hash })); return () => sql(w, 'DELETE FROM operation_events WHERE seq = 900'); }],
   ]) {
     await t.test(change, async () => {
       let undo = null, changed = null;
@@ -1111,11 +1144,11 @@ test('a change after the failure was proven keeps the purchase held with no chec
   failedOnce(world);
 });
 
-test('a failed payment that cannot be proven failed now, or whose payer nonce moved while the fork is not active, stays open with no check saved', async (t) => {
+test('a failed payment that cannot be proven failed now, or whose node lacks the rule for hashes of a block, stays open with no check saved', async (t) => {
   for (const [name, set] of [
     ['the chain shows it executed', ({ w, p, hash }) => w.node.set(p, { hash, mode: 'executed' })],
     ['the chain does not show it', ({ w, p, hash }) => w.node.set(p, { hash, mode: 'not-found' })],
-    ['the payer nonce moved while the fork is not active', ({ w, p }) => { w.networkInfo = networkInfoBeforeNonceFork(); w.chainNonce = p.expectedNonce; }],
+    ['the node lacks the rule for hashes of a block', ({ w, p }) => { w.networkInfo = networkInfoWithoutHashRule(); w.chainNonce = p.expectedNonce; }],
     ['the source does not keep the cancelled transfer', ({ w }) => { w.native.journal.put = async () => { throw new Error('TEST-put-failed'); }; }],
   ]) {
     await t.test(name, async (t) => {
@@ -1212,4 +1245,17 @@ test('the decision and the source\'s entry hold under an own network\'s profile,
   await assert.rejects(own.run(() => source.cancelNativeTransfer({ ...input, operationId: 'TEST-later', unissued: async () => true })));
   await assert.rejects(source.cancelNativeTransfer({ ...input, operationId: 'TEST-later', unissued: async () => true }));
   assert.equal(writes.length, 1);
+});
+
+test('cancellation guidance distinguishes a closed payment from a handoff cancelled under older rules', async t => {
+  for (const older of [false, true]) {
+    const { w, p } = await begun(t);
+    if (older) {
+      w.ops.transition(p.operationId, 'payment_handoff', 'cancelled', { data: { reason: 'cancelled by account owner', nonceFence: 1 } });
+    } else assert.equal((await cancel(w, p)).cancelled, true);
+    const { next } = w.service.status(w.accountId, p.operationId, p.token);
+    if (older) assert.match(next, /A late payment can still settle it/);
+    else assert.equal(next, 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.');
+    assert.doesNotMatch(next, /nonce|account number|slot/i);
+  }
 });

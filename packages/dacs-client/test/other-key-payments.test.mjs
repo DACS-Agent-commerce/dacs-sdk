@@ -6,6 +6,7 @@ import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { buildNativeTransferPayload } = await import('../src/dacs/wallet-transactions.mjs');
@@ -40,8 +41,17 @@ const usesOf = (w, purchase) => w.db.prepare('SELECT from_address, network, nonc
 // The node holds `hash` as `purchase`'s confirmed transfer, signed by the other key, with members replaced.
 function lands(w, purchase, hash, { signer = OTHER_KEY, observation = {}, body = {}, content = {} } = {}) {
   const coords = saved(w, purchase);
-  w.node.answer(hash, { observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7, ...observation },
-    body: { hash, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), from: signer, ...content }, ...body } });
+  const amountOs = observation.amountOs ?? coords.amountOs;
+  const transaction = { hash, status: 'confirmed', blockNumber: 7,
+    content: { ...transferContent({ ...coords, amountOs }), from: signer, ...content }, ...body };
+  const seen = { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs, blockNumber: 7, ...observation };
+  if (seen.status === 'included') Object.assign(seen, { execution: 'executed', nonce: transaction.content.nonce });
+  // A failure report alone supplies no authenticated transaction.
+  w.node.answer(hash, { observation: seen.status === 'failed' ? seen : withTransaction(seen, transaction), body: transaction });
+}
+
+async function acknowledge(w, next, earlier) {
+  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] });
 }
 const MISMATCH = { observation: { amountOs: '7' } };
 const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a native transfer' } };
@@ -49,6 +59,7 @@ const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a na
 test('another transfer signed by the other key on a cancelled purchase during a handoff: the handoff is still issued', async (t) => {
   const { w, next, earlier } = await openWorld(t);
   lands(w, earlier, H1, MISMATCH);
+  await acknowledge(w, next, earlier);
   w.chain.getAddressNonce = async () => {
     assert.equal((await read(w, earlier, H1)).verification.outcome, 'mismatch_unproven');
     return STALE_NONCE;
@@ -107,6 +118,7 @@ for (const [route, change, outcome, kept] of [
     lands(w, earlier, H1, change);
     const { operation, verification } = await read(w, earlier);
     assert.deepEqual([verification.outcome, operation.status, saved(w, earlier).reportedTxHash, saved(w, earlier).verifiedAt, usesOf(w, earlier)], [outcome, 'cancelled', kept, null, []]);
+    await acknowledge(w, next, earlier);
     w.chain.getAddressNonce = async () => STALE_NONCE;
     assert.equal((await w.service.prepareHandoff({ operationId: next.operationId, token: next.token })).payload.content.nonce, USED_NONCE);
   });
