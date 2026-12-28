@@ -31,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 12, client: 8, unit: 2, "kit-client": 4 };
+export const SHARDS = { seller: 13, client: 8, unit: 2, "kit-client": 4 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -215,7 +215,7 @@ export const WEIGHTS = {
     "host-context-routes.test.mjs": 18.7,
     "host-context-vet-evidence.test.mjs": 9.5,
     "host-early-commitment.test.mjs": 7.2,
-    "host-lifecycle-ownership.test.mjs": 55,
+    "host-lifecycle-ownership.test.mjs": 144,
     "host-lifecycle.test.mjs": 11.2,
     "host-order-limit.test.mjs": 3,
     "host-readiness.test.mjs": 18.2,
@@ -380,7 +380,7 @@ export const WEIGHTS = {
     "seller-paid-continuation.test.mjs": 168,
     "seller-open-payments.test.mjs": 1026,
     "seller-payment-evidence-authority.test.mjs": 36.7,
-    "seller-payment-evidence-final-checks.test.mjs": 40,
+    "seller-payment-evidence-final-checks.test.mjs": 101,
     "seller-payment-evidence-host.test.mjs": 52,
     "seller-payment-evidence-live-selection.test.mjs": 3.5,
     "seller-payment-dispatch.test.mjs": 0.5,
@@ -398,7 +398,7 @@ export const WEIGHTS = {
     "seller-publish-crash.test.mjs": 5.2,
     "seller-publish-entry.test.mjs": 4.3,
     "seller-prepared-delivery.test.mjs": 32,
-    "seller-publish-lanes.test.mjs": 56,
+    "seller-publish-lanes.test.mjs": 120,
     "seller-publish-paths.test.mjs": 7.6,
     "seller-publish-trace.test.mjs": 0.8,
     "seller-raw-json.test.mjs": 35,
@@ -418,7 +418,7 @@ export const WEIGHTS = {
     "seller-suspension-recovery.test.mjs": 0.6,
     "seller-suspension-resume.test.mjs": 290,
     "seller-two-orders.test.mjs": 36.2, // 199.1 s locally, scaled by the seller timing ratio above.
-    "seller-vet-resume.test.mjs": 59,
+    "seller-vet-resume.test.mjs": 104,
     "seller-vet-signatures.test.mjs": 1,
     "seller-wallet-session.test.mjs": 3.4,
     "seller-wire-client-auth.test.mjs": 3.8,
@@ -1464,7 +1464,7 @@ export function checkPlan() {
       for (const [suite, count] of Object.entries(SHARDS)) {
         const shards = entries.filter((entry) => entry["node-version"] === node && entry.suite === suite)
           .map((entry) => entry.shard).sort();
-        const want = suiteRuns(suite, node) ? Array.from({ length: count }, (_, i) => `${i + 1}/${count}`) : [];
+        const want = suiteRuns(suite, node) ? Array.from({ length: count }, (_, i) => `${i + 1}/${count}`).sort() : [];
         if (JSON.stringify(shards) !== JSON.stringify(want)) failures.push(`plan ${event} node ${node} ${suite}: ${shards.join(",") || "none"}, expected ${want.join(",") || "none"}`);
       }
     }
