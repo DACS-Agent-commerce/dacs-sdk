@@ -7,6 +7,7 @@ import { readdirSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 const { DACS_SELLER_HTTP_PATHS: PATHS, inspectWireOperation, openWireRequestJournal } = await import('@kynesyslabs/dacs/wire');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
 const { jsonResponse, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -162,11 +163,18 @@ test('two paid orders, neither answered: the one that claims every minute is ask
 });
 
 test('an explicit resume whose ask stays unanswered more often than there are attempts sends nothing, and the same signed CREATE is sent once after it is approved', TEST, async (t) => {
-  const w = await approvalWorld(t, { keyed: withOwnKeyObject }), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
+  const w = await approvalWorld(t, { keyed: withOwnKeyObject, deployment: windowDeployment(t) }), { r } = w, jobId = resumeJob(30), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   const withheld = await r.withholding(jobId, () => w.claim(jobId), address);
   assert.equal(withheld.body.cause, 'explicit_resume_required', brief(withheld));
-  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address), resume = () => w.claim(jobId, { resume: { ...scope }, address });
+  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address);
+  // The host reserves the next confirmation interval before asking, even if the operator never answers.
+  let interval = 600_000;
+  const resume = () => {
+    r.clock.advance(interval - AFTER_LEASE_MS);
+    interval = Math.min(interval * 2, 86_400_000);
+    return w.claim(jobId, { resume: { ...scope }, address });
+  };
   const before = w.asks(address).length;
   // The withheld claim left its attempt open, as every withheld CREATE does; that one is spent, and no other.
   const WITHHELD = 1;
@@ -182,7 +190,7 @@ test('an explicit resume whose ask stays unanswered more often than there are at
 });
 
 test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
-  const w = await approvalWorld(t), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
+  const w = await approvalWorld(t, { deployment: windowDeployment(t) }), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   await r.withholding(jobId, () => w.claim(jobId), address);
   const scope = await r.scope(jobId, address), before = w.asks(address).length, wait = w.wait;
@@ -193,6 +201,7 @@ test('an explicit resume is asked at once while another paid order\'s ask is ope
     asked = w.asks(address).length - before;
     await wait();
   };
+  r.clock.advance(600_000 - AFTER_LEASE_MS); // The other claim advances the remainder before opening its ask.
   const held = await w.claim(other);
   assert.deepEqual([held.status, held.body.error, asked], [408, 'peer_expired', 1], brief(held));
 });

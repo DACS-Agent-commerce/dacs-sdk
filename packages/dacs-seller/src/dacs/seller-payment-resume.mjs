@@ -17,9 +17,9 @@ function admitted(admission, work) {
 /** Runs `work()` as the delegated payment of `jobId`, with `explicitResumeScope` null for a fresh payment or the frozen
  * `{ operationId, lane, hash }` of the retained CREATE the buyer resumes. Rejects session_scope_refused inside a live direct
  * admission or one of another job. */
-export function withDelegatedPaymentCreate({ jobId, explicitResumeScope }, work) {
+export function withDelegatedPaymentCreate({ jobId, explicitResumeScope, recoverOnly }, work) {
   const scope = explicitResumeScope === null ? null : Object.freeze({ operationId: explicitResumeScope.operationId, lane: explicitResumeScope.lane, hash: explicitResumeScope.hash });
-  return admitted(Object.freeze({ mode: 'delegated', jobId, explicitResumeScope: scope }), work);
+  return admitted(Object.freeze({ mode: 'delegated', jobId, explicitResumeScope: scope, ...(recoverOnly ? { recoverOnly: true } : {}) }), work);
 }
 
 /** Runs `work()` as the direct payment of `jobId`. Resolves or rejects as `work` does; rejects session_scope_refused inside a live

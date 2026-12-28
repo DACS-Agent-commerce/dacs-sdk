@@ -76,6 +76,39 @@ test('a request with the saved record publishes the saved write too, and is answ
   await assertSentOnce(w, START);
 });
 
+test('a successful continuation of a recorded replacement cannot give the saved receipt to a re-stamped request', async () => {
+  const w = await replacementWorld({ recorded: true });
+  w.cut('after the signature is recorded');
+  assert.match((await settled(w.publish())).error.message, /TEST the process ended/);
+  const [, saved] = await w.row();
+  w.clock.time += HOUR_MS;
+  w.controls.proofRead = () => undefined; // The head is still 28, within the signed reference window.
+  const { assembleArtifactAnchor: assemble } = await privateModule(new URL('../src/devnet-demo/artifact-anchor.mjs', import.meta.url),
+    ['assembleArtifactAnchor'], source => source.replace('resume:resumeRetainedCreate,', 'resume:ports.resume,'));
+  let resumed = 0;
+  const anchor = assemble({
+    runCreate: passThroughRunCreate, stopped: () => false, qualify: async () => 'TEST',
+    withheldReopen: { ...unreachableReopen(), eligibility: async () => ({ status: 'never-transmitted' }) },
+    sourceCapability: w.source, journal: w.journal, readNetworkInfo: w.controls.readNetworkInfo,
+    buyerAccess: createOperatorBuyerAccess({ openBuyerAccess: false, custodyBuyer: fixtureBuyer.claim, buyerForJob: () => fixtureBuyer.address }),
+    network: w.source.pins.network, signer: { claim: fixtureSeller.claim, sign: fixtureSeller.signBytes }, now: () => w.clock.time,
+    approvedCreateRequests: w.controls.approvedCreateRequests,
+    walletFactory: () => ({ getPublicAccount: () => ({ address: w.owner }), guardsSigning: true,
+      getWriteProfile: () => ({ demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY } }),
+      approveAhead: async () => assert.fail('no new approval'), request: async () => assert.fail('no new signature') }),
+  }, { reader: w.controls.reader, signRpc: async () => 'TEST rpc authentication', resume: async ({ continuation }) => {
+    resumed++;
+    assert.equal(continuation.projection.hash, w.keyed[0].hash);
+    return { status: 'present', receipt: { contentHash: saved.input.receiptContentHash } };
+  } });
+  const result = await anchor.publish({ ...saved.input, artifact: await w.artifact(JOB), authorize: async () => true,
+    operationClass: 'job-create', currentAuthorization: () => true, resend: true });
+  assert.equal(resumed, 1, result.reason);
+  assert.equal(result.status, 'indeterminate');
+  assert.equal(Date.parse(SAVED_SENT.exec(result.reason)?.[1]), START);
+  assert.equal(result.receipt, undefined);
+});
+
 test('a recorded signature is not made again, and one that differs from the saved content is held with that reason', async () => {
   const w = await replacementWorld({ recorded: true });
   w.cut('after the signature is recorded');

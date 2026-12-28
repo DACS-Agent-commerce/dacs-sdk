@@ -48,7 +48,7 @@ for (const restart of [false, true]) {
     r.node.head = kept.content.reference_block + EXECUTION_WINDOW_BLOCKS;
     const closing = r.node.head;
     await sweepCommitments(artifacts);
-    assert.match((await readHeldWrite(r.files.dataDirectory)).write.reason, new RegExp(`Needs block ${closing + 16}`));
+    assert.match((await readHeldWrite(r.files.dataDirectory)).write.reason, new RegExp(`Needs block ${closing + 17}`));
     if (restart) await r.restart();
     const remove = r.world.addReply(({ body }) => {
       const call = body?.params?.[0];
@@ -57,6 +57,9 @@ for (const restart of [false, true]) {
     });
     try {
       r.node.head = closing + 15;
+      await sweepCommitments(artifacts);
+      assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'held');
+      r.node.head += 1;
       await sweepCommitments(artifacts);
       assert.equal((await readHeldWrite(r.files.dataDirectory)).state, 'held');
       r.node.head += 1;
@@ -231,7 +234,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
     const key = commitmentKey(kept.content);
     await tick();
     const { needed } = (await artifacts.get(key)).commitmentClose;
-    assert.equal(needed, r.node.head + 16);
+    assert.equal(needed, r.node.head + 17);
     assert.deepEqual(allocation(), before);
     r.node.head = needed;
     await tick();

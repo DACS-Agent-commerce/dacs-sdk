@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import fs, { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
@@ -22,7 +22,7 @@ const { contextWireWorld, JOB } = await import('./helpers/context-wire-world.mjs
 const { REPORT_DIRECTORY_MAX_ENTRIES } = await import('../src/cli/report-limits.mjs');
 const { currentCreateOperation, runAheadApproval, runAheadOperation, runCreateOperation } = await import('../src/devnet-demo/create-operation.mjs');
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
-const { OPERATOR_CLOSING, parsePolicyLedger } = await import('../src/devnet-demo/operator-approval.mjs');
+const { OPERATOR_CLOSING, heldPolicyBudget, parsePolicyLedger, withContextHolds } = await import('../src/devnet-demo/operator-approval.mjs');
 const { PAST_LEASE_MS, assertRefusedBeforeRegister, assertWithheld: assertJobWithheld, ownKeyWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
 const { abortPath, abortServer, channelWorld, jobOperation, privateDirectory, requestAbort, until, watched } = await import('./helpers/approval-channel-world.mjs');
@@ -552,7 +552,7 @@ test('a retained resume asks with no lock held: another write reaches its own pr
   const other = await settled(otherPublication(r.w));
   // Its preparation reads the withheld CREATE back under the locks and is held by its account number; a held lock would be journal-busy.
   assert.deepEqual([other.error, other.value?.status, other.value?.noResend], [undefined, 'indeterminate', true], `the other write prepared under the locks while the answer waited: ${other.error?.message}`);
-  assert.match(other.value.reason, new RegExp(`^the unsent Listing ${r.retained.hash} holds account number ${r.retained.content.nonce} .*no approval was asked$`));
+  assert.match(other.value.reason, new RegExp(`^wallet-number-held: the unsent Listing ${r.retained.hash} holds account number ${r.retained.content.nonce} .*no approval was asked$`));
   assert.equal(r.w.signatures.length, signatures, 'the other write signed nothing');
   assert.equal(first.settled, false, 'the answer still waits');
   for (const second of [r.resume(), r.resume(() => true, { expectedAgreementHash: 'f'.repeat(64) })]) {
@@ -679,6 +679,7 @@ async function jobResumeWorld(t, suffix) {
   } });
   const jobId = resumeJob(suffix), retained = await assertJobWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
   await r.restart();
+  // The host reserves the next confirmation before asking. Its first ten-minute gap outlasts the wire lease.
   r.clock.advance(PAST_CONFIRMATION_MS);
   route.toChannel = true;
   const ledger = () => parsePolicyLedger(readFileSync(join(r.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
@@ -694,7 +695,73 @@ async function jobResumeWorld(t, suffix) {
     async answer({ approvalId, approvalHash }, outcome) { await cw.decide(approvalId, approvalHash); await cw.tick(); await outcome.done; return outcome.value; } });
 }
 
-test('a job-route resume in policy mode asks through the real channel for the held retained CREATE with its attempt, releases the earlier unsent sign line before the ask, and ends with the one new sign line spent and none open', { timeout: 300_000 }, async (t) => {
+test('a saved resume question shares a debit only with its exact open wallet authorization', () => {
+  const request = commitment(), requestBytes = JSON.stringify(request), totalOs = request.content.debit.totalOs;
+  const approvalHash = createHash('sha256').update(requestBytes).digest('hex');
+  const reservationId = randomUUID(), attemptId = randomUUID();
+  const sign = { format: 'dacs-node2-seller-policy-sign-authorization/v1', operationId: 'original', reservationId, approvalHash, requestBytes, totalOs, recordedAt: T0 };
+  const asked = { format: 'dacs-node2-seller-policy-wallet-asked/v1', reservationId, approvalHash, recordedAt: T0 };
+  const question = { format: 'dacs-node2-operator-approval-evidence/v1', decision: 'rejected', approvalMode: 'policy', policyReason: 'cancellation-unknown',
+    requestBytes, approvalHash, attemptId, resumeOf: reservationId, recordedAt: T0 + 600_000 };
+  const answer = { format: question.format, decision: 'approved', requestBytes, approvalHash, attemptId, recordedAt: question.recordedAt };
+  const read = (...lines) => parsePolicyLedger(lines.map(line => JSON.stringify(line)).join('\n')).rows;
+  const budget = rows => heldPolicyBudget(rows, question.recordedAt, 'before');
+  const rows = read(sign, asked, question, answer);
+  assert.deepEqual(rows.filter(row => row.policy && row.decision === 'approved').map(row => row.outcome), [null, null]);
+  assert.deepEqual(budget(rows), { writes: 1, totalOs: BigInt(totalOs) });
+  assert.deepEqual(withContextHolds(rows), [rows[0]], 'one job slot even after the manual answer');
+  assert.equal(budget(read(sign, asked, { ...question, resumeOf: undefined })).writes, 2, 'identical bytes alone do not link attempts');
+  assert.throws(() => read(sign, question), /malformed/);
+  assert.throws(() => read(sign, asked, { ...question, resumeOf: randomUUID() }), /malformed/);
+  const otherBytes = JSON.stringify(requestFor({ artifactKind: 'FinalityCommitmentRecord', nonce: 2 }));
+  assert.throws(() => read(sign, asked, { ...question, requestBytes: otherBytes, approvalHash: createHash('sha256').update(otherBytes).digest('hex') }), /malformed/);
+  const spent = { format: 'dacs-node2-seller-policy-attempt/v1', reservationId, approvalHash, outcome: 'spent', recordedAt: question.recordedAt };
+  assert.throws(() => read(sign, asked, spent, question), /malformed/);
+  assert.equal(budget(read(sign, asked, question, spent)).writes, 2, 'a question without a live reservation counts in full');
+});
+
+test('a due commitment resume counts the original debit once through the question, answer and inclusion', { timeout: 300_000 }, async (t) => {
+  const w = await jobResumeWorld(t, 65), { r, jobId } = w, signatures = r.signatures(jobId).total;
+  const [original] = w.open();
+  const budget = rows => heldPolicyBudget(rows, r.clock.now(), 'before');
+  const counted = () => withContextHolds(w.ledger().rows);
+  const before = budget(counted());
+  const outcome = w.resume(), ask = await outcome.ask();
+  const [sign, question] = w.open();
+  assert.equal(sign.walletAsked, true);
+  assert.equal(sign.reservationId, original.reservationId);
+  assert.equal(question.openAttempt, true);
+  assert.equal(question.resumeOf, sign.reservationId);
+  assert.equal(question.attemptId, w.asked[0].attemptId);
+  assert.notEqual(question.attemptId, sign.attemptId);
+  assert.deepEqual(budget(w.open()), { writes: 1, totalOs: BigInt(sign.totalOs) });
+  assert.deepEqual(budget([question]), { writes: 1, totalOs: BigInt(question.totalOs) }, 'no discount without the sign line');
+  assert.equal(budget([sign, { ...question, resumeOf: undefined }]).writes, 2, 'identical bytes alone do not link two attempts');
+  assert.deepEqual(budget(counted()), before);
+  w.afterAnswer = () => {
+    assert.deepEqual(budget(counted()), before);
+    assert.equal(counted().some(row => row.attemptId === question.attemptId), false, 'the answer consumes no second job slot');
+  };
+  const answer = await w.answer(ask, outcome);
+  assert.deepEqual([answer.status, answer.body.status], [200, 'committed'], JSON.stringify(answer.body));
+  assert.deepEqual(r.broadcasts(jobId), [w.retained]);
+  assert.equal(r.signatures(jobId).total, signatures);
+  assert.deepEqual(w.open(), []);
+  assert.deepEqual(w.spent().map(row => row.reservationId), [sign.reservationId]);
+  assert.deepEqual(budget(counted()), before);
+});
+
+async function assertOriginalHeld(w, original, signatures) {
+  const { r, jobId } = w;
+  assert.equal(original.walletAsked, true);
+  assert.equal(r.signatures(jobId).total, signatures);
+  assert.deepEqual(r.broadcasts(jobId), []);
+  assert.deepEqual(w.open(), [original]);
+  assert.deepEqual(w.spent(), []);
+  assert.deepEqual((await r.policy().reconcile()).held.map(row => row.reservationId), [original.reservationId]);
+}
+
+test('a job-route resume in policy mode asks through the real channel for the held retained CREATE with its attempt, keeps the original sign line through the ask and spends it once on inclusion', { timeout: 300_000 }, async (t) => {
   const w = await jobResumeWorld(t, 61), { r, jobId } = w, signatures = r.signatures(jobId).total;
   const [earlier, ...others] = w.open();
   assert.deepEqual([typeof earlier.attemptId, others], ['string', []], 'the withheld attempt\'s sign line is the one open before the resume');
@@ -702,46 +769,50 @@ test('a job-route resume in policy mode asks through the real channel for the he
   assert.equal(w.asked.length, 1);
   const [record] = w.asked, summary = w.cw.summary(ask.approvalId);
   assert.deepEqual([typeof record.attemptId, summary.jobId, summary.attemptId === record.attemptId, record.operation.operationClass], ['string', jobId, true, 'job-resume']);
-  assert.deepEqual(w.open().map((row) => row.attemptId), [record.attemptId], 'only the asked hold is open: the earlier attempt\'s sign line was released before the ask');
+  const [sign, question, ...extra] = w.open();
+  assert.deepEqual([sign, extra], [earlier, []]);
+  assert.equal(sign.walletAsked, true);
+  assert.deepEqual([question.attemptId, question.openAttempt, question.resumeOf], [record.attemptId, true, earlier.reservationId]);
+  assert.deepEqual(heldPolicyBudget(w.open(), r.clock.now(), 'before'), { writes: 1, totalOs: BigInt(earlier.totalOs) });
   assert.notEqual(record.attemptId, earlier.attemptId, 'the ask is a new hold');
   const answer = await w.answer(ask, outcome);
   assert.deepEqual([answer.status, answer.body.status], [200, 'committed'], JSON.stringify(answer.body));
   assert.deepEqual(r.broadcasts(jobId), [w.retained], 'one broadcast of the identical retained transaction');
   assert.equal(r.signatures(jobId).total, signatures, 'no new signature');
   assert.deepEqual(w.open(), [], 'no sign line is left open');
-  assert.equal(w.spent().length, 1, 'the resumed write is recorded spent once');
+  assert.deepEqual(w.spent().map(row => row.reservationId), [earlier.reservationId], 'the resumed write is recorded spent once');
   assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
 });
 
-test('a job-route resume whose admission is compensated while the operator answers sends and signs nothing and leaves no sign line open, spent or held', { timeout: 300_000 }, async (t) => {
+test('a job-route resume whose admission is compensated while the operator answers sends and signs nothing and keeps only the original sign line held and unspent', { timeout: 300_000 }, async (t) => {
   const w = await jobResumeWorld(t, 62), { r, jobId } = w, signatures = r.signatures(jobId).total, before = r.effects();
+  const [original] = w.open();
   const outcome = w.resume(), ask = await outcome.ask();
   w.afterAnswer = async () => { w.afterAnswer = null; await r.world.replaceK1Revision(jobId); };
   const answer = await w.answer(ask, outcome);
   await assertRefusedBeforeRegister(r, jobId, answer, 'approval_required', before);
-  assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
-  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
+  await assertOriginalHeld(w, original, signatures);
   assert.equal(w.asked.length, 1, 'the one ask was the only one');
 });
 
-test('a job-route resume whose job Agreement binding changes while the operator answers sends and signs nothing and leaves no sign line open, spent or held', { timeout: 300_000 }, async (t) => {
+test('a job-route resume whose job Agreement binding changes while the operator answers sends and signs nothing and keeps only the original sign line held and unspent', { timeout: 300_000 }, async (t) => {
   const w = await jobResumeWorld(t, 63), { r, jobId } = w, signatures = r.signatures(jobId).total, before = r.effects();
+  const [original] = w.open();
   const outcome = w.resume(), ask = await outcome.ask();
   w.afterAnswer = async () => { w.afterAnswer = null; await r.world.replaceSignedJobRevision(jobId, 'commitment'); };
   const answer = await w.answer(ask, outcome);
   await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
   assert.equal(answer.body.cause, 'approval_request_changed');
-  assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
-  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
+  await assertOriginalHeld(w, original, signatures);
 });
 
-test('a job-route resume whose buyer is no longer admitted while the operator answers refuses approval_request_changed, sends and signs nothing and leaves no sign line open, spent or held', { timeout: 300_000 }, async (t) => {
+test('a job-route resume whose buyer is no longer admitted while the operator answers refuses approval_request_changed, sends and signs nothing and keeps only the original sign line held and unspent', { timeout: 300_000 }, async (t) => {
   const w = await jobResumeWorld(t, 64), { r, jobId } = w, signatures = r.signatures(jobId).total, before = r.effects();
+  const [original] = w.open();
   const outcome = w.resume(), ask = await outcome.ask();
   w.afterAnswer = async () => { w.afterAnswer = null; r.world.withdrawBuyer(); };
   const answer = await w.answer(ask, outcome);
   r.world.withdrawBuyer(false);
   await assertRefusedBeforeRegister(r, jobId, answer, 'approval_request_changed', before);
-  assert.deepEqual([r.signatures(jobId).total, w.open(), w.spent()], [signatures, [], []], 'no signature, no open sign line and nothing spent');
-  assert.deepEqual((await r.policy().reconcile()).held, [], 'the policy holds nothing outstanding');
+  await assertOriginalHeld(w, original, signatures);
 });

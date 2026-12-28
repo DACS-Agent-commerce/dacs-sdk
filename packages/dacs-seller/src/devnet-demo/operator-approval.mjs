@@ -250,6 +250,12 @@ export function parsePolicyLedger(text,saved=undefined){
       }else if(!attempt||attempt.outcome!==null||attempt.approvalHash!==row.approvalHash||(attempt.reservation&&!(linked&&attempt.reservation===authorized))||(!policyRow&&attempt.answered))malformed();
     }
     const request=JSON.parse(row.requestBytes),declared=request?.content?.debit?.totalOs;
+    if(Object.hasOwn(row,'resumeOf')){
+      const prior=byReservationId.get(row.resumeOf);
+      if(!opened||!prior?.signAuthorized||!prior.walletAsked||prior.retained||prior.closingBlock||prior.outcome!==null
+        ||prior.approvalHash!==row.approvalHash||JSON.stringify(prior.request)!==row.requestBytes)malformed();
+      attempt.resumeOf=row.resumeOf;
+    }
     if(!opened)wrote(row,request);
     // A refusal line with a waiverId records a waivable refusal of a payment-evidence write. The operator's answer to it is
     // the one manual line that names that waiverId, which is no write of its own; any other manual line is a write.
@@ -305,8 +311,10 @@ export function parsePolicyLedger(text,saved=undefined){
   // confirmation) on, that row holds it instead.
   // originLine: the ledger line a row's write started on. Every row of a held
   // attempt keeps its opening line; any other row has its own.
-  for(const[attemptId,attempt]of attempts)if(attempt.outcome===null&&!attempt.reservation)
+  for(const[attemptId,attempt]of attempts)if(attempt.outcome===null&&!attempt.reservation){
     rows.push({decision:'approved',policy:true,held:true,openAttempt:true,jobId:attempt.jobId,artifactKind:attempt.request?.content?.artifactKind??null,totalOs:attempt.totalOs,recordedAt:attempt.recordedAt,reservationId:null,approvalHash:attempt.approvalHash,outcome:null,attemptId,request:attempt.request,originLine:attempt.originLine});
+    if(attempt.resumeOf)rows.at(-1).resumeOf=attempt.resumeOf;
+  }
   return{rows,attempts,waivers,header,written};
 }
 
@@ -345,6 +353,7 @@ function contextLedgerLine(row,rows,malformed,lineNumber){
 // `converting` is the write being decided, which has no line yet: it takes one
 // of its job's held writes instead of adding a new one.
 function contextHoldRows(ledger,converting=null){
+  ledger=distinctDebits(ledger);
   const vet=(row,jobId)=>row.decision==='approved'&&row.policy&&row.outcome!=='released'&&row.jobId===jobId&&row.artifactKind==='CompositeVerificationRecord';
   const vetJob=converting?.artifactKind==='CompositeVerificationRecord'?converting.jobId:null;
   let converted=false;
@@ -372,6 +381,16 @@ export function withContextHolds(ledger,converting=null){
   return contextHoldRows(ledger,converting).rows;
 }
 
+// A resume question and its manual answer share the open sign line's debit. Keep both in the
+// ledger. Without that exact live reservation the question still counts in full.
+function distinctDebits(rows){
+  const questions=rows.filter(row=>row.openAttempt&&row.resumeOf);
+  if(!questions.length)return rows;
+  const active=new Set(rows.filter(row=>row.signAuthorized&&row.walletAsked&&row.outcome===null).map(row=>row.reservationId));
+  const covered=new Set(questions.filter(row=>active.has(row.resumeOf)).map(row=>row.attemptId));
+  return rows.filter(row=>!covered.has(row.attemptId));
+}
+
 // Open approvals stay held, spent ones count for an hour, and released ones
 // leave immediately. A missing kind counts once in each phase.
 function hourlyRows(ledger,at,phase){
@@ -380,7 +399,7 @@ function hourlyRows(ledger,at,phase){
     &&(phase===undefined||(row.contextSlot?phase==='before':!row.artifactKind||paymentPhase(row.artifactKind)===phase)));
 }
 export function heldPolicyBudget(ledger,at,phase){
-  const held=hourlyRows(ledger,at,phase);
+  const held=hourlyRows(distinctDebits(ledger),at,phase);
   return {writes:held.length,totalOs:held.reduce((sum,row)=>sum+BigInt(row.totalOs),0n)};
 }
 
@@ -950,7 +969,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       return{outcome:'refused',reason,attemptId:null};
     }
     clearWaits(copy?.content);
-    appendRefusal(bytes,copy,reason,attemptId);
+    appendRefusal(bytes,copy,reason,attemptId,line&&attemptId?{resumeOf:line.reservationId}:{});
     if(attemptId){records.set(request,{...record,attemptId,reason});open.add(attemptId);}
     return attemptId?{outcome:'held',reason,attemptId,requestBytes:bytes}:{outcome:'refused',reason,attemptId};
   });
@@ -965,6 +984,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(attempt?.outcome!==null||attempt.reservation){await endRecord(request,record,'confirmation-refused',snapshot);return 'refused';}
     snapshot.rows=snapshot.rows.filter(row=>row.attemptId!==record.attemptId);
     const line=resumeLine(request,snapshot);
+    if(attempt.resumeOf&&line?.reservationId!==attempt.resumeOf){await endRecord(request,record,'confirmation-refused',snapshot);return 'refused';}
     const copy=JSON.parse(record.bytes),reason=await signRefusal(copy,snapshot,record.reason)??await reread(request,record);
     if(reason){
       await endRecord(request,record,'confirmation-refused',snapshot);

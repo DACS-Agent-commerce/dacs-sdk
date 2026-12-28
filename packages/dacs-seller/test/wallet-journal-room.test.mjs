@@ -12,6 +12,8 @@ import { roomShop } from './helpers/wallet-journal-room-shop.mjs';
 import { T0, evidenceInput, jsonResponse, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
 
+const { openSignLineWorld, sellerFiles, openLines, signLines } = await import('./helpers/open-sign-line-world.mjs');
+const { losingNode, passWindow, spendNumber } = await import('./helpers/lost-write-node.mjs');
 const { evidenceAt } = await import('./helpers/effect-path-controls.mjs');
 const { signInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
 
@@ -319,20 +321,45 @@ test('a Listing that is missing on the chain keeps its room while orders are acc
 // Two paid orders whose commitments are made, and a limit of just their room. Order 1's delivery then stops at its last check five
 // times, with the same bytes each time: fifteen rows, so one more pass would go past the eighteen kept for it.
 async function stoppedFiveTimes(t) {
-  const { shop, waitAfter } = await clockedShop(t);
-  for (const index of [1, 2]) { shop.accept(index); await shop.prepare(index); }
+  let at = T0, seller;
+  const waitAfter = stops => { at += 600_000 * 2 ** (stops - 1); };
+  const shop = await roomShop(t, { openWorld: async () => {
+    seller = await openSignLineWorld(t, sellerFiles(t), { now: () => at, deployment: windowDeployment(t),
+      script: node => {
+        Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+        // The default scripted block lists every applied write. Later writes must not change earlier blocks.
+        const fetch = node.fetch;
+        node.fetch = async (url, init) => {
+          const result = await fetch(url, init), call = JSON.parse(init?.body ?? 'null')?.params?.[0];
+          if (call?.message !== 'getBlockByNumber' || call.data.blockNumber === 0) return result;
+          const answer = await result.json(), block = answer.response;
+          block.content.ordered_transactions = block.content.ordered_transactions.filter(hash => node.blockOf(node.applied.get(hash)) === block.number);
+          return jsonResponse(answer);
+        };
+      } });
+    return seller.world;
+  } });
+  for (const index of [1, 2]) {
+    assert.equal(shop.accept(index), true);
+    await seller.agree(jobId(index));
+    await shop.prepare(index);
+    await seller.pay(jobId(index));
+  }
   const limit = historyRows(shop) + 2 * WRITE_ROWS;
   await shop.restart({ maxRecords: limit });
   for (let stops = 1; stops <= 5; stops += 1) { await shop.write(1, 'delivery', { stop: true }); waitAfter(stops); }
   assert.equal(historyRows(shop), limit - 2 * WRITE_ROWS + 15);
+  assert.equal(openLines(shop.world.directory).length, 1);
   return { shop, limit, waitAfter };
 }
-// Order 2 uses all eighteen of its rows: two stops, the write, and its one resend.
+// Order 2 uses all eighteen of its rows: four stops and the write. Its bytes are signed at the first stop and sent once.
 async function deliverWithEveryRow(shop, waitAfter) {
-  for (let stops = 1; stops <= 2; stops += 1) { await shop.write(2, 'delivery', { stop: true }); waitAfter(stops); }
+  const first = shop.counts();
+  for (let stops = 1; stops <= 4; stops += 1) { await shop.write(2, 'delivery', { stop: true }); waitAfter(stops); }
+  assert.deepEqual(since(shop, first), { signed: 1, sent: 0 }, 'four stops sign once and send nothing');
   const before = shop.counts();
-  assert.equal((await shop.deliver(2, { twice: true })).status, 'present', 'order 2 is delivered');
-  assert.deepEqual(since(shop, before), { signed: 1, sent: 2 });
+  assert.equal((await shop.deliver(2)).status, 'present', 'order 2 is delivered');
+  assert.deepEqual(since(shop, before), { signed: 0, sent: 1 });
 }
 
 test('an order whose write keeps stopping takes no room of another paid order', async (t) => {
@@ -340,10 +367,26 @@ test('an order whose write keeps stopping takes no room of another paid order', 
   assert.equal((await shop.write(1, 'delivery')).code, JOURNAL_FULL, 'its next pass is refused before it signs');
   assert.equal(shop.accept(3), false, 'a new order is refused');
   assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+  // Another transaction takes the number. That alone cannot free the first order's signature.
+  const { node, directory } = shop.world, original = node.confirms.at(-1);
+  const [line] = openLines(directory);
+  spendNumber(node, original.content.from);
+  losingNode({ node }, { next: 'lands', unsent: original.hash });
+  await passWindow(node, async () => {
+    const waiting = await shop.write(2, 'delivery');
+    assert.equal(waiting.status, 'indeterminate', waiting.message ?? waiting.reason);
+    assert.deepEqual(since(shop, before), { signed: 0, sent: 0 });
+    assert.equal(openLines(directory)[0]?.reservationId, line.reservationId);
+  });
+  const nextBlock = ++node.head;
+  node.blockOf = tx => tx.content.nonce > original.content.nonce ? nextBlock : 1;
   await deliverWithEveryRow(shop, waitAfter);
+  assert.equal(node.broadcasts.at(-1).content.nonce, original.content.nonce + 1);
   assert.equal(historyRows(shop), limit - 3, 'only the three rows order 1 has left are free');
   const after = shop.counts();
-  assert.equal((await shop.write(1, 'delivery')).code, JOURNAL_FULL, 'which is not a whole pass');
+  const final = await shop.write(1, 'delivery');
+  assert.equal(final.code, JOURNAL_FULL, final.message ?? final.reason ?? 'which is not a whole pass');
+  assert.equal(signLines(directory).ended.find(row => row.reservationId === line.reservationId)?.reason, 'never-executed');
   assert.deepEqual(since(shop, after), { signed: 0, sent: 0 });
 });
 
@@ -352,7 +395,7 @@ test('an order past its own room goes ahead from free room alone, and another pa
   await shop.restart({ maxRecords: limit + 3 });
   const before = shop.counts();
   assert.equal((await shop.deliver(1)).status, 'present', 'three free rows beside its last three are a whole pass');
-  assert.deepEqual(since(shop, before), { signed: 1, sent: 1 });
+  assert.deepEqual(since(shop, before), { signed: 0, sent: 1 }, 'the bytes of its first stop are sent');
   await deliverWithEveryRow(shop, waitAfter);
   assert.equal(historyRows(shop), limit + 3);
 });

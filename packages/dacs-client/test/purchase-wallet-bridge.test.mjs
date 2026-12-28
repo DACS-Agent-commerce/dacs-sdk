@@ -27,6 +27,7 @@ import { nodeTransactionAnswer, signedCreateContent, unprovedReferenceBlocks } f
 registerHooks({ resolve });
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { BARE_HASH_DOMAIN } = await import('../src/dacs/transaction-signature-domain.mjs');
 const { createLocalPurchaseAccount } = await import('../src/host/local-account.mjs');
 const { NATIVE_AGREEMENT_PAYMENT, nativeAgreementPaymentConfig } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
 const localBuyer = (db, wallet) => createLocalPurchaseAccount({ db, store: { transaction, isUniqueViolation }, wallet, now: () => T0 });
@@ -1880,7 +1881,7 @@ async function sentRecord(p, nonce) {
   const to = deriveStorageAddress(owner, programName, nonce, ''), [kind, program] = payload.content.data;
   const content = signedCreateContent({ ...payload.content, to, nonce, data: [kind, { ...program, storageAddress: to }] }, { referenceBlock: 1 });
   const hash = sha256Hex(JSON.stringify(content));
-  return { stage: 'broadcast-accepted', nonce, hash, signedTransaction: { hash, content, signature: { type: 'ed25519', data: await p.counts.signHex(hash) } },
+  return { stage: 'broadcast-accepted', nonce, hash, signatureDomain: BARE_HASH_DOMAIN, signedTransaction: { hash, content, signature: { type: 'ed25519', data: await p.counts.signHex(hash) } },
     approved: { logicalAddress, storageAddress: to, nonce } };
 }
 
@@ -1893,7 +1894,22 @@ test("an issued or denied handoff, a signed record, another wallet's plan, chang
     assert.equal(plan.stage, 'handoff-issued');
     assert.equal(issued.marks().broadcasts, denied ? 0 : 1);
     if (denied) await planAdapter(issued).retireDeniedHandoff({ ...issued.input, walletAddress: plan.owner, provesUnsigned: async () => true });
-    await issued.refused('agreement_handoff_issued');
+    if (denied) await issued.refused('agreement_handoff_issued');
+    else {
+      // The node took the signed CREATE. Retirement checks its fate but must change nothing.
+      const before = issued.marks(), snapshot = await issued.snapshot();
+      await assert.rejects(issued.service.retireUnsentAgreementPlan(issued.request), error => {
+        assert.ok(error instanceof OperationError && error.cause instanceof DemosSr2Error);
+        assert.equal(error.code, 'agreement_handoff_issued');
+        return true;
+      });
+      const reads = issued.w.node.calls.slice(before.nodes);
+      assert.equal(reads.length, 9);
+      assert.ok(reads.some(call => call.body?.params?.[0]?.message === 'getTransactionStatus'));
+      assert.ok(reads.every(call => call.body === null || call.body.method === 'nodeCall'));
+      assert.deepEqual(issued.marks(), { ...before, nodes: before.nodes + reads.length });
+      assert.equal(await issued.snapshot(), snapshot);
+    }
   }
   const p = await cancelled(t), plan = await p.plan(), journal = p.w.journal;
   for (const change of [{ writer: 'another' }, { hash: 'b'.repeat(64) }, { artifactKind: 'Deliverable' },
@@ -3263,10 +3279,17 @@ test('a refusal between the saved row and the key call closes the row and frees 
     const plan = await p.plan();
     assert.match(attemptReason(p), new RegExp(code), label);
     assert.deepEqual([countsOf(p), await keyRow(p), p.purchase.get().status], [NONE, closedRow(p.requestHash()), 'agreement_rejected'], label);
-    const byCall = label !== 'pass deadline';
+    const byCall = label === 'time limit';
     assert.deepEqual([plan.stage, plan.retirement?.reason], byCall ? ['denied-unsigned', 'refused-before-signature'] : ['handoff-issued', undefined], label);
     stopped = false;
     assert.equal(await heldPermitCode(p), 'paid_approval_used', label);
+    if (!byCall) {
+      // Retry the same purchase after the stop lifts, before any manual retirement.
+      const reopened = purchaseService(t, p.config, p.input, { share: p.purchase.share });
+      const checked = await reopened.service.recheck(reopened.get());
+      assert.equal(checked.status, 'agreement_rejected', label);
+      assert.deepEqual([await p.plan(), eventsOf(p), countsOf(p)], [retiredPlan(plan, KEY_NEVER_CALLED), ['handoff-never-signed'], NONE], label);
+    }
     assert.deepEqual(await p.retire(hostedRetire(t, p)), retired, label);
     assert.deepEqual([await p.plan(), eventsOf(p), countsOf(p)], [byCall ? plan : retiredPlan(plan, KEY_NEVER_CALLED), ['handoff-never-signed'], NONE], label);
     p.hooks.put = undefined;
@@ -3392,7 +3415,8 @@ test('a refused handoff is not retired in its call when the row says that the ke
   };
   for (const code of codes) {
     assert.deepEqual(await refusedWith(code, calledRow), ['handoff-issued', 'key-called'], code);
-    assert.deepEqual(await refusedWith(code), ['denied-unsigned', 'key-closed'], code);
+    // A stop can also be reported after signing. Without the matching closed row there is no proof.
+    assert.deepEqual(await refusedWith(code), code === 'writes_stopped' ? ['handoff-issued', undefined] : ['denied-unsigned', 'key-closed'], code);
   }
   assert.deepEqual(await refusedWith(codes[0], odd), ['handoff-issued', 'request-taken']);
   assert.deepEqual(await refusedWith(codes[0], takenRow), ['denied-unsigned', 'key-closed']);

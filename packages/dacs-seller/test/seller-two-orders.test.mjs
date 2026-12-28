@@ -6,14 +6,14 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { fixedPriceAgreementLogicalAddress, finalizeFixedPriceAgreementContributions } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
-import { blockAfterPayments, privateDataDirectory, replayNode, sellerPublications, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { jsonResponse, ok, refuseSignedConfirmation, blockAfterPayments, privateDataDirectory, replayNode, sellerPublications, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { APPROVAL_LEDGER, mnemonicSigner } from './helpers/seller-wallet-session-world.mjs';
 import { paidState } from './helpers/seller-session-host-world.mjs';
 import { policyApprovalFor } from './helpers/seller-node-wallet-ledger-world.mjs';
 import { JOBS, sourceBinding } from './helpers/d5-policy-fixtures.mjs';
 import { jobId, journalRows, roomWorld } from './helpers/wallet-journal-room-world.mjs';
 import { openSignLineWorld, sellerFiles, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
-import { losingNode, SHOWN } from './helpers/lost-write-node.mjs';
+import { losingNode, SHOWN, spendNumber } from './helpers/lost-write-node.mjs';
 import { commitmentFixture } from './helpers/commitment-fixture.mjs';
 import { buyer, JOB, NOW, fixtureRecord } from './helpers/protocol-fixture.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../src/devnet-demo/deliverable.mjs';
@@ -27,11 +27,10 @@ const A = JOBS[0], B = JOB;
 const commitment = finalityCommitmentAddress(B), payment = paymentEvidenceAddress(B, 'demos-native:DEM', 2);
 const delivery = deliverableAddress(B), evidence = deliveryEvidenceAddress(B);
 const writes = [commitment, payment, delivery, evidence];
-const address = tx => tx.content.data[1].metadata.logicalAddress;
-const now = () => NOW;
+const address = tx => tx.content.data[1].metadata?.logicalAddress;
 const windowNode = { version: '1.0.0-rc.33', room10: true };
 
-async function orders(t) {
+async function orders(t, now = () => NOW) {
   await withoutDiskWaits(t); // The stop is a single session check. Both orders run in this process.
   const directory = privateDataDirectory(t), signer = await mnemonicSigner(), { payments } = paidState();
   const node = Object.assign(replayNode(), windowNode, { blockAt: NOW, blockOf: blockAfterPayments });
@@ -73,7 +72,8 @@ async function orders(t) {
     deliverableProducer: createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => 'x'.repeat(offering.deliverable.expectedSizeBytes - size) }),
     deliveryEvidenceEnabled: true,
   });
-  const { agent, request, agreement } = await fixture.prepare();
+  const { request, agreement, agent: first } = await fixture.prepare();
+  let agent = first;
   const proposal = await fixture.proposal(agent, A);
   const accepted = await agent.receiveProposal(proposal);
   assert.equal(accepted.disposition, 'complete');
@@ -142,14 +142,22 @@ async function orders(t) {
       return tx;
     } finally { stopAfter = null; fixture.controls.agreement = saved; }
   }
-  const transfer = tx => session.transport.journal.get('devnet/native-transfer/' + tx.hash);
+  const restart = async () => {
+    agent.close();
+    const { session: reopened } = await world.restart(), anchor = world.port.artifactAnchor;
+    bindCommitmentWindow(reopened.artifactJournal, job => ({ agreementHash: purchases.get(job).agreementHash, agreement: job === B ? agreement : earlier }), now);
+    agent = await fixture.open({ nativeArtifactAnchor: anchor, nativePaymentEvidence: reopened.nativePaymentEvidence,
+      reconcilePaymentEvidence: reopened.paymentEvidence.reconcilePaymentEvidence,
+      nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: anchor.authority, anchor, deliveryEvidenceEnabled: true }) });
+  };
+  const transfer = tx => world.session.transport.journal.get('devnet/native-transfer/' + tx.hash);
   const paymentError = () => {
     const work = agent.durableSessionOf(B).nativeEvidenceWork;
     return work.anchorRetryError ?? work.anchorError;
   };
   const effects = () => ({ asks: [...asks], signs: [...signatures], confirms: node.confirms.map(address), sends: node.broadcasts.map(address),
     authorizations: signLines(directory).signed.length, payments: payments.saved().transfers.length });
-  return { node, readyFor, startA, transfer, include, effects, paymentError };
+  return { node, control, restart, directory, readyFor, startA, transfer, include, effects, paymentError };
 }
 
 for (const [kind, target] of [['FinalityCommitmentRecord', commitment], ['payment evidence', payment], ['Deliverable', delivery], ['SettlementEvidence', evidence]]) {
@@ -252,3 +260,81 @@ test('a new CREATE reads no finished transaction by hash', async t => {
   assert.ok(reads.includes(next));
   assert.equal(reads.filter(hash => finished.has(hash)).length, 0);
 });
+
+for (const target of [delivery, payment]) for (const restart of [false, true]) {
+  const name = target === delivery ? 'Deliverable' : 'payment evidence';
+  test(`reopened ${name} lost at the node, ${restart ? 'with' : 'without'} restart`, { timeout: 180_000 }, async t => {
+    let at = NOW;
+    const seller = await orders(t, () => at), { node, control, effects, transfer } = seller;
+    const claim = await seller.readyFor(payment), reply = node.reply;
+    const writesAt = list => list.filter(tx => address(tx) === target);
+    const sends = () => writesAt(node.broadcasts);
+    let refused = false, missing = null, blocked = false;
+    node.reply = async row => {
+      const call = row.body.params[0];
+      if (!refused && call.extra === 'confirmTx' && address(call.data) === target) {
+        refused = true;
+        return refuseSignedConfirmation(call.data);
+      }
+      if (call.extra === 'broadcastTx' && sends().length === 1 && address(node.broadcasts.at(-1)) === target) {
+        control.next = 'forgotten';
+        try { return await reply(row); } finally { control.next = 'lands'; }
+      }
+      if (call.message === 'getBlockByNumber' && call.data.blockNumber === missing) {
+        blocked = true;
+        return jsonResponse(ok(null));
+      }
+      return reply(row);
+    };
+    const held = async () => {
+      const answer = await claim().catch(error => {
+        assert.deepEqual([target, error.code, error.status], [delivery, 'native_delivery_reconciliation_required', 503]);
+        return null;
+      });
+      if (answer) assert.equal(answer.delivery?.status ?? answer.status, 'held', answer.anchorError?.code);
+      assert.equal(effects().payments, 1);
+      assert.equal(writesAt([...node.applied.values()]).length, 0);
+    };
+    await held();
+    const [original] = writesAt(node.confirms), signed = effects().signs;
+    assert.deepEqual([refused, sends().length], [true, 0]);
+    at += 600_000;
+    await held();
+    assert.deepEqual(writesAt(node.confirms), [original, original]);
+    assert.deepEqual(sends(), [original]);
+    if (target === delivery) assert.equal((await transfer(original)).storageWriteReopened, true);
+    else assert.ok(journalRows(seller.directory).native.some(({ value }) => value.active?.finalDispatch === original.hash));
+    if (restart) await seller.restart();
+
+    // The second confirmation gap is twenty minutes. Leave the chain inside the window.
+    at += 1_200_000;
+    await held();
+    // A different transaction taking this number cannot decide the lost hash's fate.
+    if (restart) spendNumber(node, original.content.from);
+    node.head = original.content.reference_block + EXECUTION_WINDOW_BLOCKS;
+    await held();
+    const closing = node.head;
+    node.head += EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS - 1;
+    await held();
+    node.head++;
+    missing = closing + 2;
+    await held();
+    assert.equal(blocked, true);
+    assert.deepEqual(effects().signs, signed);
+    assert.deepEqual(sends(), [original]);
+
+    missing = null;
+    // Let the interval saved by the in-window claim expire as well.
+    at += 600_000;
+    const ready = await claim();
+    assert.deepEqual([ready.status, ready.delivery?.status], ['payment-evidenced', 'delivered']);
+    assert.deepEqual((await claim()).delivery, ready.delivery);
+    assert.equal(effects().payments, 1);
+    assert.deepEqual(writesAt([...node.applied.values()]), [sends()[1]]);
+    assert.equal(sends().length, 2);
+    assert.notEqual(sends()[1].hash, original.hash);
+    assert.equal(sends()[1].content.nonce, original.content.nonce + Number(restart));
+    assert.equal(effects().signs.length, writes.length + 1);
+    for (const item of writes) assert.equal([...node.applied.values()].filter(tx => address(tx) === item).length, 1);
+  });
+}

@@ -122,7 +122,7 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
   const binding = () => (bound ??= capability.binding({ phase: 'bind', address }).then((answer) => answer.binding));
 
   /** The signed admitted CREATE of one job at one account nonce. */
-  async function makeCreate(jobId, nonce) {
+  async function makeCreate(jobId, nonce, signedReference) {
     const logicalAddress = finalityCommitmentAddress(jobId);
     const artifact = await signComponentArtifact({ finalityCommitmentVersion: '1', jobId, agreementHash: 'a'.repeat(64),
       listingRef: { listingId: 'lock-order', version: 1, contentHash: 'b'.repeat(64) }, parties: [`did:demos:agent:${'b'.repeat(64)}`, wallet.claim],
@@ -130,6 +130,7 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
     const programName = logicalToStorageProgramName(logicalAddress), storageAddress = deriveStorageAddress(address, programName, 1, '');
     const tx = buildStorageProgramCreatePayload({ from: address, storageAddress, programName, logicalAddress, signedListing: artifact, nonce, timestamp: NOW });
     tx.content.network = pins.network; tx.content.chainIdentity = pins.chainIdentity;
+    if (signedReference !== undefined) tx.content.reference_block = signedReference;
     Object.assign(tx.content.data[1].metadata, { artifactKind: 'FinalityCommitmentRecord', contentHash: contentHash(artifact),
       networkBinding: structuredClone(capability.profile('https://wallet.test').transportBinding),
       artifactBinding: { version: '1', policy: DEVNET_DEMO_ARTIFACT_POLICY, authority: capability.profile('https://wallet.test').demoArtifactPublication.authority, artifactKind: 'FinalityCommitmentRecord', jobId, logicalAddress, writer: wallet.claim } });
@@ -142,10 +143,11 @@ export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([]
     capability, wallet, owner, sent, laneKey, reservationKey, makeCreate,
     /** Seeds the lane and intent rows of an issued `tx` as a prior run left them; with `signed` the boundary's history also holds its signed bytes.
      * `tries` is the rows' `storageWriteTries`, by default one that is due at once; `null` leaves it out, as rows from before the member have it. */
-    async retain(tx, stage, { signed = false, tries = { count: 0, lastAt: 0 } } = {}) {
+    async retain(tx, stage, { signed = false, tries = { count: 0, lastAt: 0 }, confirmedReference } = {}) {
       const row = { hash: tx.hash, nonce: tx.content.nonce, stage, signedTransaction: structuredClone(tx), networkBinding: await binding(),
         storageWriteSubmission: 'accepted', storageWriteSubmissionProfile: STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteGas: null,
         ...(tries === null ? {} : { storageWriteTries: tries }) };
+      if (confirmedReference !== undefined) row.storageWriteReferenceBlock = confirmedReference;
       await journal.put(laneKey, row);
       await journal.put(`devnet/native-transfer/${tx.hash}`, row);
       // Recovery resends only what the boundary's history holds as signed; without `signed` it reads back only.

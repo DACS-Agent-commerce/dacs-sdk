@@ -8,13 +8,13 @@ import { createHash } from 'node:crypto';
 import fs, { readFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
-import { COMPOSITION_JOURNAL, jsonResponse, ok, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, jsonResponse, ok, replyTo, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { APPROVAL_LEDGER, mnemonicSigner } from './helpers/seller-wallet-session-world.mjs';
 import { listingRecord } from './helpers/wallet-journal-room-world.mjs';
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import { networkInfo, scriptedNode } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
-import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
@@ -209,8 +209,8 @@ for (const [answered, answer] of Object.entries(CONFIRMATIONS)) {
   });
 }
 
-function windowSeller(t, files, confirm) {
-  return openSignLineWorld(t, files, { deployment: windowDeployment(t), script(node) {
+function windowSeller(t, files, confirm, now) {
+  return openSignLineWorld(t, files, { now, deployment: windowDeployment(t), script(node) {
     Object.assign(node, { version: '1.0.0-rc.33', room10: true });
     const heights = new Map();
     node.blockOf = tx => heights.get(tx.hash);
@@ -270,6 +270,7 @@ for (const [answers, reply] of [
   ['confirms the write', () => undefined],
   ['refuses the write', ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST-answer', gas_operation: null, transaction: body.params[0].data } }))],
 ]) test(`a late answer that ${answers} of a freed number leaves the ledger unchanged and the next request publishes one replacement`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+  let now = T0;
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), limit = new AbortController();
   let answerLate, answered = false;
   const late = new Promise((resolve) => { answerLate = resolve; });
@@ -280,7 +281,7 @@ for (const [answers, reply] of [
     await late;
     answered = true;
     return reply(row);
-  }), chain = seller.node;
+  }, () => now), chain = seller.node;
   const limited = t.mock.method(AbortSignal, 'timeout', () => limit.signal);
   assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
   assert.deepEqual([openLines(files.directory).map(({ walletAsked }) => walletAsked), answered], [[true], false], 'the line is held, and the request has ended without its answer');
@@ -291,8 +292,10 @@ for (const [answers, reply] of [
   await new Promise(setImmediate);
   assert.equal(answered, true);
   assert.deepEqual(seen(), before);
+  now += 600_000;
+  seller.node.blockAt = now;
   const retry = await writeKind(seller, 'commitment');
-  assert.equal(retry.status, 'present');
+  assert.equal(retry.status, 'present', retry.reason);
   assert.equal(retry.signedProjection.content.nonce, 2);
   assert.deepEqual([seller.node.confirms.length, seller.sent(), openLines(files.directory)], [3, ['FinalityCommitmentRecord', 'FinalityCommitmentRecord'], []]);
   assert.deepEqual(seen()[4], [...before[4], 'spent']);

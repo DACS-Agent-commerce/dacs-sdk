@@ -8,7 +8,9 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { canonicalize } from '@kynesyslabs/dacs';
 // First, since it installs the journal's test limits before the client's journal loads.
-import { jobRecords, publish, roomWorld } from './wallet-journal-room-world.mjs';
+import assert from 'node:assert/strict';
+import { losingNode, passWindow } from './lost-write-node.mjs';
+import { jobRecords, journalRows, publish, roomWorld } from './wallet-journal-room-world.mjs';
 import { T0, privateDataDirectory, replayNode, sellerPublications } from './seller-node-wallet-world.mjs';
 import { APPROVAL_LEDGER, approvalLedgerLines, mnemonicSigner } from './seller-wallet-session-world.mjs';
 
@@ -44,6 +46,33 @@ export function signLines(directory) {
 /** The open sign lines of the ledger in `directory`, as the policy reads them. */
 export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(directory).map((line) => JSON.stringify(line)).join('\n')).rows
   .filter((row) => row.signAuthorized && row.outcome === null);
+
+// A restart with a saved Vet signature still has a live reservation. Let the
+// policy prove that hash through its full window before cleanup can retire it.
+export async function proveSavedVetUnused(seller, line) {
+  const { node, policy, world: { directory } } = seller;
+  const { history } = journalRows(directory);
+  assert.deepEqual(history.map(({ value }) => value.state), ['signed']);
+  const tx = JSON.parse(Buffer.from(history[0].value.bytes, 'base64'));
+  assert.equal(history[0].value.operationId, line.operationId);
+  assert.equal(tx.content.reference_block, line.referenceBlock);
+  assert.equal(line.walletAsked, true);
+  assert.equal(tx.content.data[1].metadata.logicalAddress, line.request.content.logicalAddress);
+  losingNode({ node }, { next: 'lands', unsent: tx.hash });
+  const held = async () => {
+    const decision = await policy.reconcile();
+    assert.deepEqual(decision.held.map(row => row.reservationId), [line.reservationId]);
+    assert.deepEqual(signLines(directory).ended, []);
+  };
+  await held();
+  await passWindow(node, held);
+  node.head--;
+  await held();
+  node.head++;
+  const decision = await policy.reconcile();
+  assert.deepEqual(decision.released.map(row => row.reservationId), [line.reservationId]);
+  assert.deepEqual([node.confirms, node.broadcasts], [[], []]);
+}
 
 /**
  * Starts the seller over `files` (sellerFiles); `open` opens the journals an earlier start created. `limits` are the policy's and

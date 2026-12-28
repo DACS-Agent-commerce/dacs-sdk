@@ -83,19 +83,21 @@ function advancingChain(world) {
  * Starts a seller with an empty order book. `deployment` (asked-line-deployment.mjs `windowDeployment(t)`), when given, is the endpoint
  * and evidence reader of a node that reports 1.0.0-rc.33 with the referenceBlockRoom10 fork before the seller's first start. Resolves:
  * - `committed()`: a new order with its Agreement committed, ready to be paid; resolves its job id;
- * - `pay(order)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks; resolves the
+ * - `pay(order, blocks)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks (20 by default); resolves the
  *   host's `{ status, body }`;
  * - `restart()`: closes the seller and starts it again over the same data directory and chain;
  * - `later(ms)`: moves the clock; the buyer reads the seller's discovery again and goes on with its orders;
  * - `answerFirst(reply)`: `reply(row)` sees each node request before the scripted node and may answer it;
  * - `addresses(order)`: `{ paymentRecord }`, the logical address of the order's payment record;
  * - `broadcasts(address)`: the writes for that address the seller sent to the node;
+ * - `dataDirectory` for journal reads, `payments` counts buyer transfers and `asks` counts requests to the operator;
  * - `executed(order)`: `{ paymentRecords, deliverables }`, how many writes of each kind the chain executed for the order.
  */
-export async function startedSeller(t, { deployment = null } = {}) {
-  const world = await purchaseWorld(t, { deployment }), chain = advancingChain(world), transfers = new Map();
+export async function startedSeller(t, { deployment = null, onSigned } = {}) {
+  const world = await purchaseWorld(t, { deployment, onSigned }), chain = advancingChain(world), transfers = new Map();
   if (deployment) Object.assign(world.node, { version: '1.0.0-rc.33', room10: true });
   const executedAt = (address) => [...world.node.applied.values()].filter((transaction) => addressOf(transaction) === address).length;
+  let payments = 0;
   let seller = await world.start();
   // The buyer reads the commitment back through the seller that runs now. A receipt reader names its chain.
   const { chainIdentity } = seller.walletSession.readCommitmentReceipt;
@@ -111,10 +113,18 @@ export async function startedSeller(t, { deployment = null } = {}) {
       jobs.push(job);
       return jobId;
     },
-    async pay(order) {
-      chain.head += BLOCKS_BETWEEN_REQUESTS;
+    dataDirectory: world.dataDirectory,
+    get payments() { return payments; },
+    get asks() { return world.manual.asked.length; },
+    async pay(order, blocks = BLOCKS_BETWEEN_REQUESTS) {
+      chain.head += blocks;
       const include = world.transfers.include;
-      if (!transfers.has(order)) world.transfers.include = (transfer) => { transfers.set(order, include(transfer)); return transfers.get(order); };
+      world.transfers.include = (transfer) => {
+        payments++;
+        const hash = include(transfer);
+        transfers.set(order, hash);
+        return hash;
+      };
       try { return await buyer.pay(order, { txHash: transfers.get(order) ?? null }); } finally { world.transfers.include = include; }
     },
     async restart() {

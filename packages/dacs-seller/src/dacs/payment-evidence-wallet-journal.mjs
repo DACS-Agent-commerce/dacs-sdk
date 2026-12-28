@@ -503,7 +503,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       broadcast(retained, options) {
         assertLiveRow({ logicalAddress: input.logicalAddress, txHash: retained.txHash });
         invoked = true;
-        return broadcast(retained, options);
+        // The confirmation transaction still holds the exact hash's reserved wait at dispatch.
+        return broadcast(retained, confirmationWait(db, retained.txHash)?.code ? { ...options, afterRefusal: true } : options);
       },
     });
     return sendEvidence(signed, permit, input, beforeSend);
@@ -521,7 +522,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const state = await read(signal => readTransactionState({ txHash, signedTransaction, nonce }, { signal, closing, executionOnly }),
       acceptState, ms, 'timed out. If the fresh chain checks take longer than one call, the write stays held on every check');
     if (closing && !['applied', NEVER_EXECUTED].includes(state.value?.state)) return { value: { state: 'unproven' } };
-    if (!closing && state.value?.proof) { network.assertWrite(); replacements.save(signed, state.value); }
+    if (!closing && state.value?.proof) state.value.saveProof = replacements.prepareSave(signed, state.value);
     return state;
   };
   const readAccount = () => read((signal) => readAccountNonce({ signal }), (value) => {
@@ -539,7 +540,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (state.value?.reason) return { alive: true, conflict: true, reason: state.value.reason };
     // An ended CREATE's nonce can be signed again only while it is not used.
     if (state.value?.state === NEVER_EXECUTED && !account.value) return { alive: true, conflict: true, reason: `the account nonce could not be read: ${account.cause}` };
-    if (state.value?.state === NEVER_EXECUTED) return { ...neverExecutedFate(signed, state.value, accountNonce), readMs: performance.now() - from };
+    if (state.value?.state === NEVER_EXECUTED) return { ...neverExecutedFate(signed, state.value, accountNonce), saveProof: state.value.saveProof, readMs: performance.now() - from };
     if (state.value?.state === 'unproven') return { alive: true, conflict: true, reason: 'the retained CREATE needs its own proof' };
     // A missing account or transaction observation cannot authorize another evidence send.
     if (!('value' in account) || !('value' in state)) {

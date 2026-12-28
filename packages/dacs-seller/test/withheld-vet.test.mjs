@@ -8,6 +8,7 @@ const { withheldVet } = await import('./helpers/withheld-vet.mjs');
 test('a Vet ends on its own complete withheld history, once across cleanup reads', async () => {
   for (const options of [{ stop: 'signed' }, { stop: 'signed-held' }, { stop: 'confirm-withheld' }, { repeat: true }]) {
     const v = await withheldVet(options);
+    if (options.repeat) assert.deepEqual(v.history().filter(row => row.state === 'signed').map(row => row.passId), ['p1', 'p2']);
     const release = v.publication.releaseRecordedUnsent;
     const approvals = [];
     v.publication.releaseRecordedUnsent = async request => { await release(request); approvals.push(request.hash); };

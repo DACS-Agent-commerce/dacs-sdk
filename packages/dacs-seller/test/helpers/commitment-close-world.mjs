@@ -64,45 +64,7 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
       },
     };
   }
-  const chainSource = {
-    observeIdentity: async () => pins.chainIdentity,
-    fetchImpl: async (url, options) => {
-      assert.ok(artifacts.get(key).commitmentClose);
-      await node.onRead?.(locked);
-      if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
-      const { message, data } = JSON.parse(options.body).params[0];
-      node.calls.push(message);
-      if (node.fail === message) throw new Error('unreadable');
-      switch (message) {
-        case 'getAddressNonce': return json(ok(node.number));
-        case 'getLastBlockNumber': return json(ok(node.head));
-        case 'getBlockByNumber': {
-          node.blocks.push({ number: data.blockNumber, locked });
-          if (node.missing === data.blockNumber) return json(ok(null));
-          if (node.unreadable === data.blockNumber && (!node.onlyLocked || locked)) throw new Error('TEST unreadable block');
-          const block = { number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
-            content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : node.entries?.get(data.blockNumber) ?? [] } };
-          node.editBlock?.(block, locked);
-          return json(ok(block));
-        }
-        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? { version: '1.0.0-rc.33' }, forks: node.forks ?? (node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } }) }));
-        case 'getTransactionStatus': {
-          assert.equal(data.hash, hash);
-          const state = node.states?.shift() ?? (node.included ? 'included' : 'unknown');
-          return json(state === 'unknown'
-            ? { result: 404, response: { state, checkedThroughBlock: node.head }, extra: { reason: 'not_found' }, require_reply: false } : ok({ state }));
-        }
-        case 'getTxByHash':
-          assert.equal(data.hash, hash);
-          if (node.failed) return json(ok({ ...tx, status: 'failed', blockNumber: node.listedAt }));
-          return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: node.head }, require_reply: false });
-        case 'searchStoragePrograms':
-          assert.equal(data.query, tx.content.data[1].programName);
-          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : []));
-        default: throw new Error(message);
-      }
-    },
-  };
+  const chainSource = closeSource(pins, tx, node, () => assert.ok(artifacts.get(key).commitmentClose), () => locked);
   function open(retryNow) {
     const connectionId = crypto.randomUUID();
     const chain = { source: { ...chainSource, currentLocal: () => ({ connectionId }) }, readQualifiedBuild: async () => ({ commit: node.commit, connectionGeneration: connectionId }) };
@@ -196,4 +158,48 @@ export function confirmedLine() {
   const key = commitmentKey(tx.content), line = { operationId: key, walletAsked: true, referenceBlock: 99, request };
   const rows = signedHistory(tx, { lane, operationId: key, states: ['signed', 'confirm-started', 'confirm-unknown'] });
   return { key, line, tx, rows, journal: { entries: async () => rows } };
+}
+
+// Same chain reads for an isolated signed approval and the full wallet world.
+export function closeSource(pins, tx, node, checkClose, isLocked) {
+  const { hash } = tx;
+  return {
+    observeIdentity: async () => pins.chainIdentity,
+    fetchImpl: async (url, options) => {
+      checkClose();
+      const locked = isLocked();
+      await node.onRead?.(locked);
+      if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
+      const { message, data } = JSON.parse(options.body).params[0];
+      node.calls.push(message);
+      if (node.fail === message) throw new Error('unreadable');
+      switch (message) {
+        case 'getAddressNonce': return json(ok(node.number));
+        case 'getLastBlockNumber': return json(ok(node.head));
+        case 'getBlockByNumber':
+          node.blocks.push({ number: data.blockNumber, locked });
+          if (node.missing === data.blockNumber) return json(ok(null));
+          if (node.unreadable === data.blockNumber && (!node.onlyLocked || locked)) throw new Error('TEST unreadable block');
+          const block = { number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
+            content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : node.entries?.get(data.blockNumber) ?? [] } };
+          node.editBlock?.(block, locked);
+          return json(ok(block));
+        case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? { version: '1.0.0-rc.33' }, forks: node.forks ?? (node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } }) }));
+        case 'getTransactionStatus': {
+          assert.equal(data.hash, hash);
+          const state = node.states?.shift() ?? (node.included ? 'included' : 'unknown');
+          return json(state === 'unknown'
+            ? { result: 404, response: { state, checkedThroughBlock: node.head }, extra: { reason: 'not_found' }, require_reply: false } : ok({ state }));
+        }
+        case 'getTxByHash':
+          assert.equal(data.hash, hash);
+          if (node.failed) return json(ok({ ...tx, status: 'failed', blockNumber: node.listedAt }));
+          return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: node.head }, require_reply: false });
+        case 'searchStoragePrograms':
+          assert.equal(data.query, tx.content.data[1].programName);
+          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : []));
+        default: throw new Error(message);
+      }
+    },
+  };
 }

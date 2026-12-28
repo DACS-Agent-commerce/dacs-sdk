@@ -26,6 +26,7 @@ import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
 import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
+import { provenWithheldVet } from './withheld-vet.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
 // The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
@@ -259,7 +260,10 @@ function createApprovalAttempt(approve, diagnostics, stopped, clock) {
       return attempt.capture ?? { answer };
     },
     // Releases what a request's earlier decision left held and unsent.
-    async releaseUnsent(request) { await approve.releaseUnsent?.(request); },
+    async releaseUnsent(request) {
+      if (provenWithheldVet(request)) await approve.releaseUnsent?.(request, 'never-executed');
+      else await approve.releaseUnsent?.(request);
+    },
     // Decides a request again after releasing what its earlier decision left held.
     async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
@@ -345,7 +349,7 @@ function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network)
         assertNotStoppedNow(stopped);
         return preReleased ? approvalAttempt.decide(request, JSON.stringify(request)) : approvalAttempt.redecide(request);
       },
-      // Releases only unused sign lines for the exact request.
+      // Releases unused lines, or an asked line during its proven Vet cleanup.
       releaseRecordedUnsent: async (request) => { network.assertWrite(); assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
   };
 }

@@ -101,6 +101,24 @@ test('only exact final policy reasons end a first Vet denial', () => {
   }
 });
 
+test('only the initial confirmation timer on a final Vet refusal permits cleanup', () => {
+  const lastAt = 1700000000000;
+  const timed = { ...denial, confirmationTries: { count: 0, lastAt } };
+  for (const reason of ['operator-fee-budget', 'write-fee-cap']) {
+    const decisions = policyHistory(reason);
+    for (const mark of [null, { count: 1, lastAt }, { count: 0, lastAt: -1 }, { count: 0, lastAt: 1.5 },
+      { count: 0, lastAt, asked: true }, { lastAt }]) {
+      assert.equal(proves(decisions, { ...timed, confirmationTries: mark }), false);
+    }
+    assert.equal(proves(decisions, { ...timed, asked: true }), false);
+    assert.equal(proves(decisions, { ...timed, signedTransaction: transaction }), false);
+    assert.equal(proves(decisions, timed), true);
+    assert.equal(proves(policyHistory('seller-record-missing', reason), timed), false);
+  }
+  assert.equal(proves(history(question('one', false)), timed), false);
+  assert.equal(proves(policyHistory('payment-already-observed'), timed), false);
+});
+
 test('a first Vet denial stays held after payment is observed', () => {
   const history = policyHistory('payment-already-observed');
   assert.equal(proves(history, denial), false);

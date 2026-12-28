@@ -274,6 +274,7 @@ for (const withProvenance of [true, false]) {
       serveRecordedAnswers(w, signed, { withProvenance, historyRows: [foreign, nodeTransactionAnswer(signed, { blockNumber: 7 })] });
       assert.deepEqual(await w.protocol.readClaimedCreate(w.row(id)), { txHash: signed.hash, nonce: claim.nonce });
       await w.submit(id);
+      assert.deepEqual(w.row(id).state.protocol.agreement.signedProjection, signed);
       assert.equal(w.row(id).state.protocol.agreement.anchorReceipt.transactionRef.value, signed.hash);
       assert.deepEqual([(await w.planOf(id)).stage, w.wallet.requests], ['verified', 0]);
     });

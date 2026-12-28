@@ -245,6 +245,19 @@ test('a legacy call holds the next CREATE and not the end of another CREATE that
   assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
 });
 
+test('an unnumbered call at another destination holds a failed CREATE whose number would be reusable', async t => {
+  const { w, id, intent } = await failedOrder(t, { used: false });
+  await w.recheck(id);
+  const old = { stage: 'key-called', hash: '1'.repeat(64), requestHash: '2'.repeat(64), requestId: 'old', referenceBlock: 3 };
+  await w.journal.put(otherCall(w), old);
+  w.node.head = 34;
+  await w.recheck(id);
+  assert.deepEqual(w.events(id, event), []);
+  assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
+  assert.deepEqual(await w.journal.get(otherCall(w)), old);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+});
+
 async function vacantNumber(t) {
   const first = await failedOrder(t, { used: false });
   const { w, id } = first;

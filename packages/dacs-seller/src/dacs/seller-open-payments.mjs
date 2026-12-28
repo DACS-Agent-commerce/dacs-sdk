@@ -115,8 +115,16 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
       try {
         if (inspectWireOperation(wire.journal, { seller: wire.signer.claim, jobId, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'none') continue;
         waitBeforeRetry(jobId);
-        const answer = await agent.submitLatePayment({ ...report, recoverOnly: true, claimable: () => { assertRunning(); return true; } });
-        if (isFinalPaymentAnswer(answer)) { releaseUnits(jobId); finished.add(jobId); waits.delete(jobId); }
+        await preparedDelivery.run(jobId, () => commands.sessionEnded(jobId, wire.now()), async () => {
+          const problem = await agent.openPaymentProblem(jobId);
+          assertRunning();
+          if (problem !== null) return tellHeld(jobId, problem);
+          const answer = await agent.submitLatePayment({ ...report, recoverOnly: true, claimable: () => { assertRunning(); return true; } });
+          if (isFinalPaymentAnswer(answer)) { releaseUnits(jobId); finished.add(jobId); waits.delete(jobId); }
+          else if (answer?.status === 'held' || answer?.delivery?.status === 'held') {
+            tellHeld(jobId, answer.delivery?.reason ?? answer.reason ?? 'late payment held');
+          }
+        });
       } catch (error) {
         assertRunning();
         tellHeld(jobId, JSON.stringify(refusalIdentity(error)));

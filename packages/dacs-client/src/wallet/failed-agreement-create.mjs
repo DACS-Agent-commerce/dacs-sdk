@@ -29,6 +29,7 @@ async function matchingCalls(stores, source, signed, requestHash, decided) {
   const lane = nativeWalletLaneKey(pins, from), anchor = walletLane({ ...pins, address: from });
   const call = keyCallLane({ ...pins, address: from, nativeAddress: to });
   const prefix = anchor.slice(0, -1) + ',', calls = [];
+  let unnumberedHeld = false;
   const check = async (tx, record) => {
     const number = storageWriteAccountNonce(tx?.content?.nonce);
     requireProof(number !== null && (number !== nonce || same(tx, signed) || decided || await endedWrite(source, tx, record)));
@@ -47,7 +48,12 @@ async function matchingCalls(stores, source, signed, requestHash, decided) {
         if (row?.stage === 'key-closed' && hashOf(row.requestHash) && Object.keys(row).length === 2) continue;
         if (Number.isSafeInteger(row?.nonce) && row.nonce > 0 && row.nonce !== nonce) continue;
         const own = key === call || key === walletLaneKey(call);
-        if (!own && (decided || destinationOnly(row))) continue;
+        if (!own && decided) continue;
+        if (!own && destinationOnly(row)) {
+          const intent = await source.journal.get('devnet/native-transfer/' + row.hash);
+          if (!endedCall({ ...row, nonce: intent?.nonce }, intent, pins)) unnumberedHeld = true;
+          continue;
+        }
         if (!own && row?.stage === 'key-called' && row.nonce === nonce && hashOf(row.hash)
           && (provedCreateEnd(row) || endedCall(row, await source.journal.get('devnet/native-transfer/' + row.hash), pins))) continue;
         requireProof(own && row?.stage === 'key-called'
@@ -67,7 +73,7 @@ async function matchingCalls(stores, source, signed, requestHash, decided) {
     }
     requireProof(records.every(record => kept.has(record.artifactHash)));
   }
-  return calls;
+  return { calls, unnumberedHeld };
 }
 
 // The retained address must be absent. The bounded index must then establish a readable
@@ -132,7 +138,7 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
     && logicalToStorageProgramName(plan.logicalAddress) === plan.programName && content.to === plan.nativeAddress && plan.owner === from
     && !row.receipt && (replaced || (!latest.receipt && (!latest.closing?.block || same(row.closing, latest.closing)))));
   return withLock(nonceLock(pins, content), async () => {
-    const calls = await matchingCalls(stores, { journal, pins }, signed, requestHash, decided);
+    const { calls, unnumberedHeld } = await matchingCalls(stores, { journal, pins }, signed, requestHash, decided);
     const connection = async () => requireProof(binding.connectionId && (await context()).connectionId === binding.connectionId);
     const missing = () => absent(plan, node, { endpoint: pins.endpoint, fetchImpl, timeoutMs });
     const readFailure = () => readFailedBlock(row, { pins, binding, context, node, readStatus, failedInBlock, verifiedInclusion, failedStorageWrite });
@@ -161,6 +167,8 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
         failed = { ...row, networkBinding: binding, stage: 'failed', closing: row.closing ?? { build, block: null }, failure: await verify() };
         await saveIntent(failed);
       } else {
+        // A failure that spent its number releases no number. Reuse needs the end of every unnumbered call.
+        requireProof(!unnumberedHeld);
         failed = await closeUnrun(from, row, latest, binding, { failedBody: first.body, verify });
         if (failed?.stage !== 'failed') return null;
       }

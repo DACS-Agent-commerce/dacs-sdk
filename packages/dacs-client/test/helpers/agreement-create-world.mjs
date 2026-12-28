@@ -114,11 +114,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }
       const record = { stage: 'broadcast-started', hash, nonce: content.nonce, signedTransaction, networkBinding: await open.source.observeBinding() };
       const lane = walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address });
-      if (world.wallet.keepDomain) {
-        await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved), signatureDomain: BARE_HASH_DOMAIN });
-      } else {
-      await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved) });
-      }
+      await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved), signatureDomain: BARE_HASH_DOMAIN });
       await world.afterLane?.();
       for (const key of [nativeWalletLaneKey(expected, buyer.address), `devnet/native-transfer/${hash}`]) await open.journal.put(key, record);
       await world.at?.('lane-record');
@@ -223,11 +219,7 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
 }
 
 // This node reports the signature fork inactive and the wallet signs the bare hash.
-export function agreementCreateWorldWithDomain(t, options) {
-  const w = agreementCreateWorld(t, options);
-  w.wallet.keepDomain = true;
-  return w;
-}
+export { agreementCreateWorld as agreementCreateWorldWithDomain };
 
 // When run as a child, stop inside the wallet lock with the claim committed and the handoff still in memory.
 if (import.meta.main && process.send) {

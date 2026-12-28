@@ -146,7 +146,12 @@ export async function reconcileUnsentNumber(anchor, { excludeHash } = {}) {
     // Inclusion spends the number. The next CREATE still checks the current account and the live lane.
     if (proof?.disposition === 'included' && proof.receipt?.hash === hash
         && (proof.hash === undefined || proof.hash === hash) && (proof.nonce === undefined || proof.nonce === entry.nonce)
-        && proof.consumedByHash === undefined && proof.neverExecuted !== true) continue;
+        && proof.consumedByHash === undefined && proof.neverExecuted !== true) {
+      if (await anchor.accountNonce() < entry.nonce) {
+        return held(`${WALLET_NUMBER_HELD}: the account nonce has not caught up with included CREATE ${hash}; no approval was asked`);
+      }
+      continue;
+    }
     if (proof?.disposition === 'failed' && proof.resolved === true && proof.noResend === true && proof.hash === hash
         && proof.nonce === entry.nonce && proof.neverExecuted === true && proof.consumedByHash === undefined
         && latestState.unused?.has(hash)) continue;

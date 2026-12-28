@@ -197,7 +197,7 @@ export function createPaymentCreateMarkers({ db, table, journalId }) {
     if (scope !== null && (!resumable || scope.hash !== live.txHash)) throw paymentScopeRefused();
     if (applied) { if (own !== null && own.disposition !== 'applied') moveMarker(input.logicalAddress, own, 'applied'); return { marker: null }; }
     if (resumable) {
-      if (scope === null) throw resumeRequired(live.txHash);
+      if (scope === null || (own.disposition === 'withheld' && readDelegatedPaymentCreate()?.recoverOnly)) throw resumeRequired(live.txHash);
       return { marker: own };
     }
     if (admission?.hash === live.txHash && readDelegatedPaymentCreate() === null) {

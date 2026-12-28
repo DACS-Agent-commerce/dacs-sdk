@@ -40,14 +40,7 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
   setJournalLimits(current);
   t.after(() => setJournalLimits());
   const signatures = await spyTransactionSignatures(t.mock), records = new Map();
-  const world = await roomWorld(t, options), { finalize } = world;
-  // As the host does at each start: every order's commitment is sent only for its own Agreement (jobRecords).
-  world.finalize = async (...args) => {
-    const finalized = await finalize(...args);
-    bindCommitmentWindow(finalized.session.artifactJournal, () => ({ agreementHash: 'a'.repeat(64), agreement: { terms: { deadline: T0 + 86_400_000 } } }), () => T0);
-    return finalized;
-  };
-  await world.finalize();
+  const world = options.openWorld ? await options.openWorld() : await openRoomWorld(t, options);
   const directory = join(world.directory, 'transport');
   mkdirSync(directory, { mode: 0o700 });
   const open = () => {
@@ -141,4 +134,16 @@ export async function roomShop(t, { limits = {}, ...options } = {}) {
     },
   };
   return shop;
+}
+
+async function openRoomWorld(t, options) {
+  const world = await roomWorld(t, options), { finalize } = world;
+  // As the host does at each start: every order's commitment is sent only for its own Agreement (jobRecords).
+  world.finalize = async (...args) => {
+    const finalized = await finalize(...args);
+    bindCommitmentWindow(finalized.session.artifactJournal, () => ({ agreementHash: 'a'.repeat(64), agreement: { terms: { deadline: T0 + 86_400_000 } } }), () => T0);
+    return finalized;
+  };
+  await world.finalize();
+  return world;
 }

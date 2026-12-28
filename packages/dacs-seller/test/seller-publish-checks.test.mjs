@@ -94,7 +94,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     const { failure, ...started } = await transport.journal.get(laneKey);
     await transport.journal.put(laneKey, { ...started, stage: 'broadcast-started' });
     const observed = await transport.binding({ phase: 'readback', address: session.address, hash });
-    assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: true, noResend: true });
+    assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: false, noResend: true });
     const repaired = await transport.journal.get(laneKey);
     assert.deepEqual({ stage: repaired?.stage, failure: repaired?.failure }, { stage: 'failed', failure }, 'readback repaired the interrupted lane write');
 
@@ -109,8 +109,8 @@ describe('through publish over the real seller session: the boundary\'s failure 
     }
     const other = { logicalAddress: 'dacs1:listing:fixture-report-b:1', artifact: fixtureListing(world.signer, { now: T0, listingId: 'fixture-report-b' }), artifactKind: 'Listing' };
     const next = await outcomeOf(publishListing(world, other, () => true));
-    assertOwnRefusal(next, 'indeterminate');
-    assert.match(next.message, /requires readback \(failed\)/, 'the prior source lane\'s failed disposition refused it');
+    assert.deepEqual([next.status, next.reason], ['indeterminate', `wallet-number-held: the unsent Listing ${hash} holds account number 1 and has not been proven unrun (failed); no approval was asked`],
+      'the prior source lane\'s failed disposition refused it');
     assertNoTransmission(world, after, 'the next seller CREATE');
   });
 

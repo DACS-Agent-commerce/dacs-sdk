@@ -202,7 +202,7 @@ test('an approval proven never to run stays free when another write uses its num
   s.node.number = 1;
   await s.open()();
   assert.equal(s.ended(), undefined);
-  s.node.head = 116;
+  s.node.head = 117;
   await s.open()();
   assert.equal(s.held().state, 'free');
   assert.deepEqual(s.saved, Array(4).fill(s.first.key));
@@ -296,6 +296,9 @@ test('a proven approval end reaches the sweep without a prior closing mark', asy
   await s.open()();
   assert.equal(s.ended(), undefined);
   s.node.head = 116;
+  await s.open()();
+  assert.equal(s.ended(), undefined);
+  s.node.head = 117;
   await s.open()();
   assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
   s.node.neverRuns = false;

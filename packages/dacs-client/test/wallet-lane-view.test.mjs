@@ -1,3 +1,4 @@
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
@@ -11,7 +12,7 @@ const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-walle
 const { nativeAgreementPaymentConfig } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
 const { createWalletLaneView, walletLane, walletLaneKey, openDurableWalletJournal, DurableWalletJournalError } = journalEntry;
 const laneInput = { network: 'testnet', chainIdentity: '1'.repeat(64), address: '0x' + '2'.repeat(64) };
-const started = { stage: 'broadcast-started', nonce: 1, hash: '3'.repeat(64), signedTransaction: { hash: '3'.repeat(64) } };
+const started = { stage: 'broadcast-started', signatureDomain: BARE_HASH_DOMAIN, nonce: 1, hash: '3'.repeat(64), signedTransaction: { hash: '3'.repeat(64) } };
 const accepted = { ...started, stage: 'broadcast-accepted' };
 
 function durableWorld(t, options = {}) {

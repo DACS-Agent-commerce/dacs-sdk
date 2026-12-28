@@ -19,6 +19,8 @@ export function vetDecisionHistory({ rows, attempts, written }, address, asked, 
     if (line.request?.content?.logicalAddress !== address) return row?.operationId ? { ...line, operationId: row.operationId } : line;
     const attempt = attempts.get(row?.attemptId);
     if (!row || row.openQuestion || row.artifactKind !== VET || !valid(row.request) || row.approvalHash !== line.approvalHash) return { ...line, vetEnd: null, pending: true };
+    // A restart ends the question, but cannot end the reservation once the wallet was asked.
+    if (row.walletAsked && row.outcome === null) return { ...line, vetEnd: null, operationId: row.operationId, pending: true };
     if (row.finalVetRefusal === true) return { ...line, vetEnd: 'refused' };
     if (!attempt) return { ...line, vetEnd: !row.policy && row.decision === 'rejected' ? 'declined' : null };
     const closed = attempt.outcome === 'released' && attempt.approvalHash === row.approvalHash;
@@ -69,7 +71,17 @@ export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
   if (!denied && !nonceChanged && (stage !== 'intent' || Object.hasOwn(retained, 'error'))) return false;
   // The mark `asked` is saved after an approval and before the last checks. The approval's own closed end, required below, says whether the key was asked.
   if (Object.hasOwn(retained, 'asked') && (denied || retained.asked !== true)) return false;
-  if (Object.keys(retained).some(name => !['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error', 'asked'].includes(name))
+  const fields = ['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error', 'asked'];
+  // The anchor saves its initial confirmation timer even on a refusal before signing.
+  // Only a final policy denial can carry that exact mark here. A retry stays held.
+  const timed = Object.hasOwn(retained, 'confirmationTries');
+  if (timed) {
+    const mark = retained.confirmationTries;
+    if (!denied || !Number.isSafeInteger(mark?.lastAt) || mark.lastAt < 0
+      || !isDeepStrictEqual(mark, { count: 0, lastAt: mark.lastAt })) return false;
+    fields.push('confirmationTries');
+  }
+  if (Object.keys(retained).some(name => !fields.includes(name))
     || !retained.signatureDomain || inputHash !== digest(canonicalize(input))
     || transaction?.signature !== null || transaction.hash !== '') return false;
   const { content } = transaction, create = content.data[1], binding = create.metadata.artifactBinding;
@@ -81,6 +93,7 @@ export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
     || (line.operationId === key && line.request.content.logicalAddress !== logicalAddress))) return false;
   const own = decisions.filter(line => line.request.content.logicalAddress === logicalAddress);
   const last = own.at(-1);
+  if (timed && last?.vetEnd !== 'refused') return false;
   if (denied && last?.vetEnd === 'refused') {
     // A policy refusal cannot account for an earlier approval, even one later released.
     if (last.approved !== false || !own.slice(0, -1).every(line => line.vetEnd === 'declined' && line.approved === false)) return false;

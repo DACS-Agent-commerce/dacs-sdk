@@ -67,8 +67,11 @@ for (const [cut, asked] of [['saved', 0], ['asked', 1]]) {
       assert.deepEqual([sent(), Object.keys(wallet.chain.signed), rows()], [[hash, hash], [hash], [{ tx_hash: hash, superseded_at: null }]]);
       return;
     }
-    // The saved time neither replaces nor delays the record's own proof.
+    // The saved time does not end the record. Once its own proof does, the replacement still waits for the rest of the interval.
     wallet.proveOver(hash);
+    await assert.rejects(ask(), { code: 'outcome_unknown', message: /previous CREATE is waiting for its next confirmation/ });
+    assert.deepEqual([sent(), Object.keys(wallet.chain.signed), rows()], [[], [hash], [{ tx_hash: hash, superseded_at: null }]]);
+    at = FIRST + GAP;
     const { txHash: next } = await ask();
     assert.notEqual(next, hash);
     assert.deepEqual([sent(), rows()], [[next], [{ tx_hash: hash, superseded_at: at }, { tx_hash: next, superseded_at: null }]]);

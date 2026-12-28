@@ -3049,13 +3049,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // CREATE `scope` names, which is compared with the journal first (session_scope_refused when it is not that CREATE). `resent` is for
   // the stored signed request of an earlier call, which the wire answers as a replay (peer_request_replayed, peer_expired) when that
   // call reached it: the comparison is then left to the journal, which makes it again before any send.
-  async function withPaymentResume({ jobId, scope, resent = false }, work) {
+  async function withPaymentResume({ jobId, scope, resent = false, recoverOnly = false }, work) {
     if (scope !== null && !resent) {
       const query = retainedCreateQuery(jobId);
       if (query === null) throw new SellerAgentError('session_scope_refused', 'the job keeps no Deliverable CREATE to resume', 403);
       await deliverableJournal.requireWithheldCreateScope({ ...query, scope });
     }
-    return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope }, work);
+    return withDelegatedPaymentCreate({ jobId, explicitResumeScope: scope, recoverOnly }, work);
   }
   // A late claim continues the job's own unsent CREATE only after the payment verifies before the signed end.
   async function latePayment({ includedBefore, claimable, recoverOnly = false, ...payment }) {
@@ -3070,6 +3070,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         || work?.txHash !== payment.txHash || work?.payerPayingKey !== payment.payerPayingKey
         || !Number.isSafeInteger(includedBefore) || !Number.isSafeInteger(includedAt) || includedAt < 0 || includedAt >= includedBefore
         || !claimable()) refuseLate('late_payment_unproven');
+      // Recheck under the job lock in case an intervening buyer request was refused.
+      const problem = paymentEvidenceProblem(work.anchorError);
+      if (problem) return { status: 'held', reason: problem };
+      if (scope !== null && deliverableJournal.withheldMarkerOf(retainedCreateQuery(jobId)) !== 'prepared') {
+        return { status: 'held', reason: 'the withheld Deliverable needs a buyer request' };
+      }
     }
     if (work && session.deliveryReady && (!drivesDeliveryEvidence(session) || session.deliveryEvidenceWork?.receipt)) {
       if (!claimable()) refuseLate('late_payment_read_timeout');
@@ -3077,7 +3083,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       await assertPaymentStillVerifies(session, work);
       assertLateClaim(jobId, work.txHash, work.intake.settlementIdentity.includedAt, late);
     }
-    const answer = await withPaymentResume({ jobId, scope }, () => continuingPayment(jobId, () => submitPayment(payment, { late })));
+    const answer = await withPaymentResume({ jobId, scope, recoverOnly }, () => continuingPayment(jobId, () => submitPayment(payment, { late })));
     if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
     if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
     return answer;

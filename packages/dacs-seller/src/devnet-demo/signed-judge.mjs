@@ -99,7 +99,9 @@ function signedTransaction(record, domains) {
   if (intent === null) throw odd('the operation has conflicting intents');
   if (intent?.hash !== undefined && intent.hash !== hash && !replacedBy(intent).includes(hash)) throw odd('the intent names another transaction');
   const named = intent && signatureDomainFromSavedRecord(intent.signatureDomain);
-  if (kept && named && !sameSignatureDomain(kept, named)) throw odd('the saved signature domains disagree');
+  // A replacement may have been signed after activation. Its domain names the new hash only.
+  const replaced = intent?.hash !== hash && replacedBy(intent).includes(hash);
+  if (kept && named && !replaced && !sameSignatureDomain(kept, named)) throw odd('the saved signature domains disagree');
   const verifies = (domain) => verifyTransactionSignature({ address: content.from, hash, signature: signature.data, domain });
   // A domain saved with the hash must verify. Without it, a bare signature needs no intent, a chain signature needs its own.
   const verified = kept ? verifies(kept) : verifies(BARE_HASH_DOMAIN) || (named && verifies(named));

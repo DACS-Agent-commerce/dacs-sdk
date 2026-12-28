@@ -4,6 +4,7 @@
 // chain reads, the seller endpoint and the two fresh chain readbacks (retained-native-readback-stand-ins.mjs) are
 // stand-ins. The service's chain reads transfers through the native source's own chain reader over the passive node.
 // Import it after installing those stand-ins.
+import { BARE_HASH_DOMAIN } from '../../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -219,7 +220,7 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     standIns.agreements.set(logicalAddress, receipt);
     standIns.commitments.set(jobId, { contentHash: sellerCommitment.contentHash, signer: sellerCommitment.signer, committedAt: sellerCommitment.committedAt });
     const lane = walletLane({ network: 'testnet', chainIdentity: IDENTITY, address: wallet.address });
-    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
+    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
     world.chainNonce = createNonce;
     return { operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), key: lane, txHash, createNonce };
   };

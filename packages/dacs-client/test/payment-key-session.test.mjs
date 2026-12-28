@@ -1,3 +1,4 @@
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
 import test from 'node:test';
@@ -29,7 +30,7 @@ async function paymentSession(t, separate = false) {
   const lane = walletLane({ ...pins, address: from }), deadline = T0 + 300_000, expiry = new Date(deadline).toISOString();
   const terms = { deadline, payoutBindings: [{ payeeAddress: to }] };
   const data = ['storageProgram', { metadata: { artifactKind: 'Agreement' }, data: { jobId, terms } }];
-  const agreement = { lane, stage: 'broadcast-accepted', hash, nonce: 1,
+  const agreement = { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, hash, nonce: 1,
     signedTransaction: { hash, content: { type: 'storageProgram', from, nonce: 1, data } } };
   if (!separate || separate === 'both') await w.journal().put(walletLaneKey(lane), agreement);
   w.node.nonce = 1;

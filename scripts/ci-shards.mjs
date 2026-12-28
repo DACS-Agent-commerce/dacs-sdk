@@ -31,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 9, client: 8, unit: 2, "kit-client": 3 };
+export const SHARDS = { seller: 9, client: 8, unit: 2, "kit-client": 4 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -289,6 +289,7 @@ export const WEIGHTS = {
     "payment-evidence-claim-progress.test.mjs": 71.7,
     "payment-evidence-number.test.mjs": 30,
     "payment-evidence-pass.test.mjs": 0.5,
+    "payment-evidence-readback.test.mjs": 3,
     "payment-evidence-replacement.test.mjs": 30,
     "payment-evidence-retry.test.mjs": 3,
     "payment-evidence-saved-refusal.test.mjs": 3,
@@ -469,6 +470,7 @@ export const WEIGHTS = {
     "vet-presence.test.mjs": 1.8,
     "vet-price-terms.test.mjs": 0.7,
     "vet-production.test.mjs": 4.1,
+    "vet-refusal-restart.test.mjs": 15,
     "vet-resume.test.mjs": 0.7,
     "vet-run-recovery.test.mjs": 1.7,
     "vet-way-back.test.mjs": 1.3,
@@ -490,6 +492,7 @@ export const WEIGHTS = {
     "wire-proposal-session-fence.test.mjs": 8.4,
     "wire-request-refusals.test.mjs": 3.5,
     "wire-signed-routes.test.mjs": 32.4,
+    "withheld-vet-ledger.test.mjs": 30,
     "withheld-vet.test.mjs": 6,
     "write-ceiling-agreement.test.mjs": 1.2,
     "write-exclusion-window.test.mjs": 2.1,
@@ -532,6 +535,7 @@ export const WEIGHTS = {
     "testnet-buy-buyer.test.mjs": 5,
     "testnet-buy-cli.test.mjs": 2,
     "testnet-buy-command.test.mjs": 13,
+    "testnet-buy-guard.test.mjs": 247,
     "testnet-buy-guards.test.mjs": 1,
     "testnet-buy-network-profile.test.mjs": 5,
     // The run was cancelled here. Estimates until a complete run is available: allow 22 s per
@@ -542,11 +546,13 @@ export const WEIGHTS = {
     "testnet-buy-paid-run.test.mjs": 154,
     "testnet-buy-paid-wallet.test.mjs": 30,
     "testnet-buy-passive.test.mjs": 30,
+    "testnet-buy-proof.test.mjs": 89,
     "testnet-buy-resume.test.mjs": 1,
     "testnet-buy-run.test.mjs": 30,
     "testnet-buy-selection.test.mjs": 30,
     "testnet-buy-seller-world.test.mjs": 44,
     "testnet-buy-seller.test.mjs": 72,
+    "testnet-buy-transfer.test.mjs": 143,
     // An estimate until a complete run is available: 17 purchases, some of them started twice.
     "testnet-buy-world-resume.test.mjs": 120,
     "vet-signer.test.mjs": 30,

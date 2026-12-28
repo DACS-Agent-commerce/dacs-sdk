@@ -86,6 +86,8 @@ export async function checkReleasedApproval(anchor, prior) {
 // A missing transport row does not establish that the node still accepts the signed block.
 // Use the bound head for admission only. Only a recorded chain proof can release the number.
 async function expiredReference(anchor, projection) {
+  const window = executionWindow();
+  if (window === null) return null;
   const limits = { maxBytes: 4096, timeoutMs: 10_000 };
   const reply = boundedResolutionValue(await resolveWithDeadline((budget) => anchor.readRpc('/', {
     method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }],
@@ -96,7 +98,7 @@ async function expiredReference(anchor, projection) {
       || !Number.isSafeInteger(head) || head < reference) {
     refused(`the signed reference block of CREATE ${projection.hash} cannot be checked`);
   }
-  return head - reference >= executionWindow();
+  return head - reference >= window;
 }
 
 const atReplacementLimit = prior => Array.isArray(prior?.earlier) && prior.earlier.length + 2 >= MAX_LISTING_CREATES;
@@ -260,7 +262,8 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
   // A replacement also checks the original operation's suspension. Only this paid job may
   // acknowledge its original's proven end, under the same stop and authorization checks.
   const released = (prior) => {
-    if (!paidResume || !publish) return { released: prior };
+    if (!publish) return { released: prior, projection };
+    if (!paidResume) return { released: prior };
     const { operationId } = scope;
     return { released: prior, resumeClosed: (currentAuthorization) => resumeClosedOperation(anchor, operationId, hash, prior, currentAuthorization) };
   };
@@ -279,7 +282,9 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
     if (!publish && !resend) proofReads.add(answer);
     return { answer };
   }
-  if (closing || ended || await anchor.accountNonce() >= projection.content.nonce || await expiredReference(anchor, projection)) {
+  const checkEnd = closing || ended || await anchor.accountNonce() >= projection.content.nonce || await expiredReference(anchor, projection);
+  if (checkEnd === null) return { answer: held(`the signed CREATE ${hash} awaits chain proof of non-execution on a node with a bounded execution window`) };
+  if (checkEnd) {
     const end = await transportEnd(anchor, retained, projection);
     if (end.released && !replacingCommitment && !confirmationDue(retained, anchor.now())) return { answer: held('the next confirmation is not due') };
     return end.released ? released(end.released) : end;
@@ -354,7 +359,8 @@ export async function continuationProjection(anchor, retained) {
 }
 
 /** Read-only status for a signed CREATE (including an unsent Listing) that has no transport row yet. */
-export async function heldConfirmation(sourceRows, artifactRows, readApprovals) {
+export async function heldConfirmation(sourceRows, artifactRows, readApprovals, noteSigned = () => {}) {
+  let pending = null;
   const operations = new Map(sourceRows.filter(([key, row]) => key.startsWith('eb/') && row?.state === 'signed')
     .map(([, row]) => [row.operationId, row]));
   for (const [key, row] of artifactRows) {
@@ -369,9 +375,10 @@ export async function heldConfirmation(sourceRows, artifactRows, readApprovals) 
     const historyStatus = classifyDispatchHistory(records).status;
     const judged = await judgeSigned([...sourceRows, ...artifactRows], { operationId, lane, address });
     if (judged.verdict !== SIGNED) throw Object.assign(new Error(judged.reason || 'the signed CREATE history cannot be verified'), { code: 'history-unreadable' });
-    const [{ hash, content }] = judged.transactions;
+    const [projection] = judged.transactions, { hash, content } = projection;
+    noteSigned(row, hash);
     if (sourceRows.some(([, entry]) => entry?.hash === hash)) continue;
-    if ((await readApprovals()).some((line) => line.neverRuns && line.operationId === operationId
+    if ((await readApprovals(row, projection)).some((line) => line.neverRuns && line.operationId === operationId
       && (line.referenceBlock == null || line.referenceBlock === content.reference_block) && signedContentDebitOs(content, line.request) !== null)) continue;
     let confirmedHeight = null;
     for (const record of records) {
@@ -383,8 +390,8 @@ export async function heldConfirmation(sourceRows, artifactRows, readApprovals) 
     const reason = !Number.isSafeInteger(content.reference_block) || content.reference_block < 0 ? missingReference
       : historyStatus !== 'never-transmitted' ? (listing ? 'stopped_before_send' : 'awaiting_chain_proof')
       : row.error === 'confirm_rejected' ? 'confirmation_refused' : 'confirmation_pending';
-    return { state: 'held', write: { hash, nonce: content.nonce, kind: row.input.artifactKind, reason,
+    pending ??= { state: 'held', write: { hash, nonce: content.nonce, kind: row.input.artifactKind, reason,
       ...(bound ? { untilBlock: bound.until } : {}) } };
   }
-  return null;
+  return pending;
 }

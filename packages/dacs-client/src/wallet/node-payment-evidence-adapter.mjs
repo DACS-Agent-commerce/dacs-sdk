@@ -42,7 +42,6 @@
 // and no longer holds the authorization open. It answers `never-executed` only when the chain proves that these bytes can never be executed; it then ends the
 // reservation holding them and settles its authorization released, so the signer is free. Every other outcome is `pending` with its cause kept. It never
 // answers `absent`.
-import { storageWriteAbsentThrough } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { activeRig, matchesRigDomain, rememberNetwork, rigNodeCurrent, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
@@ -518,8 +517,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const dropped = rpcEnvelope(status, 200, emptyOrNull) && hasKeys(status.response, ['state']) && status.response.state === 'dropped'
       && rpcEnvelope(body, 404, extra => hasKeys(extra, ['reason', 'checkedThroughBlock']) && extra.reason === 'not_found'
         && isHeight(extra.checkedThroughBlock) && extra.checkedThroughBlock >= head) && body.response === null;
-    const absent = bounded && status?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(status, body, head);
-    if (!dropped && !absent) throw refuse(RETAINED_INVALID);
+    // Two empty indexes do not establish that the node dropped this dispatch.
+    if (!dropped) throw refuse(RETAINED_INVALID);
     if (!bounded) {
       const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
       if (number !== content.nonce - 1) throw refuse(RETAINED_INVALID);
@@ -527,7 +526,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // With a taken send hold `{hold, attempt}`, the authorization is the hold's, checked again and never asked for anew, and the
   // hold must still be current right before the dispatch and in the gate's last synchronous run before the send.
-  async function replay(retained, signal, { hold = null, attempt = null } = {}) {
+  async function replay(retained, signal, { hold = null, attempt = null, afterRefusal = false } = {}) {
     assertUnlocked();
     signal.throwIfAborted();
     const held = await replayReservation(retained);
@@ -545,8 +544,16 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       } catch (cause) { throw signal.aborted ? cause : refuse('approval_required', cause); }
       signal.throwIfAborted();
       if (hold && hold.revision() === null) throw refuse('approval_required', new Error('the approval held for this send is no longer current; nothing was sent'));
-      const resend = held.active.unsentHash === tx.hash ? undefined : await requireResend(tx, held, validity.response.data.reference_block, signal);
-      return await dispatchHeld(retained, validity, signal, hold, resend, held);
+      let dispatch;
+      if (held.active.unsentHash !== tx.hash) dispatch = await requireResend(tx, held, validity.response.data.reference_block, signal);
+      else if (afterRefusal) {
+        // On a bounded build this first send after refusal is final. Save the hash before dispatch,
+        // under the same reservation lock as the reference block. Only its own proof can end it.
+        const { rule } = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
+        if (rule === 'unknown') throw refuse(RETAINED_INVALID);
+        dispatch = { finalDispatch: rule !== 'height-unchecked' };
+      }
+      return await dispatchHeld(retained, validity, signal, hold, dispatch, held);
     } finally {
       const remaining = (activeSends.get(tx.hash) ?? 1) - 1;
       if (remaining > 0) activeSends.set(tx.hash, remaining); else activeSends.delete(tx.hash);
@@ -823,10 +830,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       revocationGeneration: () => approval.revocationGeneration(), settle: releaseAttempt }) };
   }
   // Uses this adapter's current send hold for these bytes once, in the caller's pass.
-  async function broadcastWithHold(retained, hold, signal) {
+  async function broadcastWithHold(retained, hold, signal, afterRefusal) {
     const attempt = takeApprovalHold(hold, candidate => candidate.kind === 'send' && liveAttempts.has(candidate) && candidate.txHash === retained?.txHash);
     if (attempt === null) throw refuse('approval_required', new Error('the approval held for this send is gone, used, stopped, withdrawn or not this wallet\'s; nothing was read or sent'));
-    try { return await inQueue(signal, () => replay(retained, signal, { hold, attempt })); } finally {
+    try { return await inQueue(signal, () => replay(retained, signal, { hold, attempt, afterRefusal })); } finally {
       endApprovalHold(hold);
       liveAttempts.delete(attempt);
     }
@@ -855,9 +862,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       signal.throwIfAborted();
       return approveSend(retained, signal);
     },
-    async broadcast(retained, { signal = new AbortController().signal, approval: hold } = {}) {
+    async broadcast(retained, { signal = new AbortController().signal, approval: hold, afterRefusal } = {}) {
       network.assertWrite();
-      return hold === undefined ? inQueue(signal, () => replay(retained, signal)) : broadcastWithHold(retained, hold, signal);
+      return hold === undefined ? inQueue(signal, () => replay(retained, signal, { afterRefusal })) : broadcastWithHold(retained, hold, signal, afterRefusal);
     },
     async readAccountNonce({ signal = new AbortController().signal } = {}) {
       network.assertSame();

@@ -538,9 +538,10 @@ export async function checkStorageWriteFate({
         ) {
           throw unproven(`block ${blockNumber} cannot be read`);
         }
-        blocks.checkChain(blockNumber, block, block.content);
+        const { transactions } = blocks.checkChain(blockNumber, block, block.content);
+        const listed = hash !== null && transactions.includes(hash);
         if (saved && blockNumber === saved.number && (block.hash !== saved.hash ||
-            block.content.ordered_transactions.includes(hash) !== (saved.listed === blockNumber))) {
+            listed !== (saved.listed === blockNumber))) {
           throw unproven(`the saved block ${blockNumber} cannot be verified on this chain`);
         }
         if (blockNumber === closing.number && block.hash !== closing.hash) {
@@ -553,7 +554,7 @@ export async function checkStorageWriteFate({
         ) {
           throw unproven(`block ${blockNumber} does not follow its predecessor`);
         }
-        if (block.content.ordered_transactions.includes(hash)) {
+        if (listed) {
           if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
           listing.push({ number: blockNumber, hash: block.hash });
         }

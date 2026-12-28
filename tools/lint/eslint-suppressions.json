@@ -149,9 +149,6 @@
     }
   },
   "packages/dacs-client/test/sqlite-statement-boundary-regressions.test.mjs": {
-    "no-undef": {
-      "count": 1
-    },
     "require-yield": {
       "count": 6
     }

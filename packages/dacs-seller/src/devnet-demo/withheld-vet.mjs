@@ -8,6 +8,10 @@ import { expiredCommitment, isReleasedRow } from './wallet-lane-hold.mjs';
 
 export const NEVER_DISPATCHED = Object.freeze({ status: 'never-dispatched' });
 
+// Only this exact request, during the fenced cleanup below, can release an asked sign line.
+const proven = new WeakSet();
+export const provenWithheldVet = request => proven.has(request);
+
 const KIND = 'CompositeVerificationRecord';
 const invalid = () => { throw new Error('the withheld Vet and its saved dispatch history must agree'); };
 
@@ -145,13 +149,13 @@ async function close(publication, authorize, row, proof) {
   if (prior != null && (!row.vetClose || !same(prior, closed))) return false;
   if (!await consistentRows(publication, row, proof, transfer, prior)) return false;
   const approval = await publication.authenticate(row, tx);
-  if (approval.confirmed) return false;
+  // Recheck the approval even on replay of an older retirement. The key may still own the number.
+  if (approval.confirmed || !await soleApproval(publication, row.input.logicalAddress, approval)) return false;
   if (row.stage === 'retired') {
     if (!row.vetClose || !prior) invalid();
     return true;
   }
   const check = () => authorize(KIND, row.input.logicalAddress.split(':')[2]);
-  if (!await soleApproval(publication, row.input.logicalAddress, approval)) return false;
   if (!same(row, await journal.get(key))) invalid();
   check();
   const marked = { ...row, hash, vetClose };
@@ -166,7 +170,10 @@ async function close(publication, authorize, row, proof) {
   if (!same(closed, await source.get(transfer))) invalid();
   if (!await soleApproval(publication, row.input.logicalAddress, approval)) return false;
   check();
-  await publication.releaseRecordedUnsent(approval.request);
+  const request = structuredClone(approval.request);
+  proven.add(request);
+  try { await publication.releaseRecordedUnsent(request); }
+  finally { proven.delete(request); }
   if (!same(marked, await journal.get(key)) || !same(closed, await source.get(transfer))) invalid();
   check();
   const retired = { ...marked, stage: 'retired' };

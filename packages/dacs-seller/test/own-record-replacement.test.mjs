@@ -27,7 +27,10 @@ async function listing(t, options = {}) {
       const answer = await chain.handle(row.body);
       if (answer.result !== 200) return Response.json(answer);
     }
+    const unsent = call.data?.hash && w.node.confirms.some(tx => tx.hash === call.data.hash)
+      && !w.node.broadcasts.some(tx => tx.hash === call.data.hash);
     if (call.extra === 'confirmTx' || call.message === 'getLastBlockNumber'
+        || (unsent && ['getTransactionStatus', 'getTxByHash'].includes(call.message))
         || (call.message === 'getBlockByNumber' && call.data.blockNumber > 0)
         || (call.message === 'getTxByHash' && w.node.broadcasts.some(tx => tx.hash === call.data.hash))) {
       return Response.json(await chain.handle(row.body));
@@ -74,10 +77,11 @@ test('a Listing gets up to three approved replacements at its unused number acro
     assert.deepEqual(await w.held(), { state: 'free' });
     await w.world.restart();
     w.clock.time++;
-    assert.equal((await w.publish()).status, attempt <= 3 ? 'indeterminate' : 'rejected');
+    const result = await w.publish();
+    assert.equal(result.status, attempt <= 3 ? 'indeterminate' : 'rejected', result.reason);
     const replacements = Math.min(attempt, 3);
     assert.equal(w.approvals(), approvals + replacements);
-    assert.deepEqual(w.effects(), [1 + replacements, 1 + replacements]);
+    assert.deepEqual(w.effects(), [1 + replacements, 1 + replacements], result.reason);
   }
   assert.equal(new Set(chain.broadcasts.map(tx => tx.hash)).size, 4);
   assert.equal(chain.number, 0);
@@ -106,7 +110,9 @@ async function checkOrderReview(w, record, hash) {
 for (const [kind, losses] of [['delivery', 4], ['sellerVet', 1], ['commitment', 1], ['evidence', 1]]) {
   test(`the ${kind} of a live order gets ${losses > 3 ? 'up to three approved replacements' : 'an approved replacement'} at its unused number`, async t => {
     const { w, chain, first, next, publish, read, restart } = await orders(t), record = first[kind];
-    assert.equal((await publish(record)).status, 'indeterminate');
+    const original = await publish(record);
+    assert.equal(original.status, 'indeterminate');
+    assert.ok(chain.broadcasts.length, original.reason);
     const approvals = w.approvals(), signed = 1 + Math.min(losses, 3);
     for (let attempt = 1; attempt <= losses; attempt++) {
       const tx = chain.broadcasts.at(-1);
@@ -119,9 +125,10 @@ for (const [kind, losses] of [['delivery', 4], ['sellerVet', 1], ['commitment', 
       assert.deepEqual(w.effects(), [attempt, attempt], 'one block before the end nothing is signed');
       chain.later();
       if (attempt === losses) await restart();
-      assert.equal((await publish(record)).status, attempt <= 3 ? 'indeterminate' : 'rejected');
+      const result = await publish(record);
+      assert.equal(result.status, attempt <= 3 ? 'indeterminate' : 'rejected', result.reason);
       const replacements = Math.min(attempt, 3);
-      assert.deepEqual([w.approvals(), w.effects()], [approvals + replacements, [1 + replacements, 1 + replacements]]);
+      assert.deepEqual([w.approvals(), w.effects()], [approvals + replacements, [1 + replacements, 1 + replacements]], result.reason);
     }
     if (losses > 3) {
       await checkOrderReview(w, record, chain.broadcasts.at(-1).hash);
@@ -162,6 +169,7 @@ async function finalUnsentDelivery(t, options) {
 
 test('a final unsent delivery waits for its own proof and then reports the order for review', async t => {
   const { w, chain, record, claim, restart, last, approvals } = await finalUnsentDelivery(t);
+  w.clock.time += 600_000; // First confirmation interval, independent of the block window.
   chain.later(11);
   assert.equal((await claim()).status, 'indeterminate');
   await restart();
@@ -224,6 +232,7 @@ test('a replacement whose confirmation got no answer is replaced under the same 
   chain.later(16);
   assert.equal((await withoutConfirmation(w, claim)).status, 'indeterminate');
   const unsent = w.node.confirms.at(-1);
+  w.clock.time += 600_000;
   for (const blocks of [11, 15]) {
     chain.later(blocks);
     assert.equal((await claim()).status, 'indeterminate');
@@ -234,8 +243,8 @@ test('a replacement whose confirmation got no answer is replaced under the same 
     }
   }
   chain.later();
-  await claim();
-  assert.deepEqual(w.effects(), [3, 2]);
+  const replacement = await claim();
+  assert.deepEqual(w.effects(), [3, 2], replacement.reason);
   assert.deepEqual(w.node.confirms.map(tx => tx.content.nonce), [1, 1, 1]);
   const row = [...await w.world.session.artifactJournal.entries()].map(([, value]) => value).find(value => value?.input?.logicalAddress === record.logicalAddress);
   assert.deepEqual([row.supersedes.hash, row.supersedes.earlier], [unsent.hash, [original.hash]]);
@@ -264,6 +273,7 @@ test('the final unsent delivery reaches the same limit on its saved approval pro
   assert.deepEqual(await w.rows(last.hash), []);
   chain.later(27);
   await prove(last);
+  w.clock.time += 600_000;
   await restart();
   const answer = await claim();
   assert.deepEqual(answer, { status: 'rejected', reason: 'the seller CREATE replacement limit is reached', noResend: true });
@@ -341,7 +351,7 @@ for (const sent of [false, true]) test(`an original ended only in the approval l
   assert.deepEqual(await w.rows(original.hash), []);
   chain.later(27);
   await prove(original);
-  w.clock.time++;
+  w.clock.time += 600_000;
   const result = sent ? await claim() : await withoutConfirmation(w, claim);
   assert.equal(result.status, 'indeterminate');
   const effects = sent ? [2, 1] : [2, 0];
@@ -351,6 +361,7 @@ for (const sent of [false, true]) test(`an original ended only in the approval l
   assert.equal(row.supersedes.hash, original.hash);
   assert.ok(row.supersedes.approvalHash);
   assert.equal(row.supersedes.earlier, undefined);
+  if (!sent) w.clock.time += 600_000;
   chain.later(11);
   assert.equal((await claim()).status, 'indeterminate');
   assert.equal((await w.held()).orderReviews, undefined);
@@ -381,8 +392,8 @@ test('a delivery with proof and room for another automatic replacement stays off
     chain.later(16);
     assert.ok(isDeadRefusedCreate(await read(first.delivery)));
     assert.equal((await w.held()).orderReviews, undefined);
-    await publish(first.delivery);
-    assert.deepEqual(w.effects(), [attempt + 1, attempt + 1]);
+    const result = await publish(first.delivery);
+    assert.deepEqual(w.effects(), [attempt + 1, attempt + 1], result.reason);
   }
 });
 
@@ -400,6 +411,7 @@ test('an unsent replacement with proof only in its approval stays closed to anot
   assert.deepEqual(await w.rows(replacement.hash), []);
   chain.later(27);
   await prove(replacement);
+  w.clock.time += 600_000;
   await restart();
   const answer = await claim();
   assert.equal(answer.status, 'indeterminate');
@@ -423,6 +435,7 @@ test('a delivery replacement waits for the paid order to acknowledge the suspend
   const [operationId] = [...await w.world.session.artifactJournal.entries()].find(([, row]) => row?.input?.logicalAddress === record.logicalAddress);
   const suspensions = createOperationSuspensions({ dataDirectory: w.world.directory, now: Date.now });
   await suspensions.suspend({ operationId, cause: 'seller_stopped', boundary: 'EB5r' });
+  w.clock.time += 600_000;
   chain.later(11);
   assert.equal((await claim()).status, 'indeterminate');
   chain.later(16);

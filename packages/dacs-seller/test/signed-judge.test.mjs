@@ -163,6 +163,21 @@ test('each of three CREATEs of one publication is read by the intent that names 
   for (const earlier of [undefined, [], [lost], first.hash]) assert.equal((await judgeSigned(rowsWith({ hash: second.hash, earlier }), QUESTIONS.number)).verdict, 'not known');
 });
 
+test('a replacement across activation verifies the original in its own saved domain', async () => {
+  const operationId = `demo/replacement/${own.hash}`;
+  const replacement = signedTransaction({ ...own.content, note: 'new' }, seller, 'demos-tx:v1:42:');
+  const bare = { activated: false, chainId: null };
+  const transfer = [`devnet/native-transfer/${own.hash}`, { hash: own.hash, signedTransaction: own, signatureDomain: bare }];
+  const rows = [...complete, transfer, ...rowsOf(replacement, { operationId, passId: 'p2' })];
+  const check = (changes = {}) => judgeSigned([...rows, [OPERATION, { hash: replacement.hash,
+    supersedes: { hash: own.hash }, signatureDomain: saved, ...changes }]], QUESTIONS.wallet);
+  assert.deepEqual((await check()).transactions.map(tx => tx.hash), [own.hash, replacement.hash]);
+  assert.equal((await check({ supersedes: { hash: lost } })).verdict, 'not known');
+  assert.equal((await check({ signatureDomain: bare })).verdict, 'not known');
+  transfer[1].signatureDomain = saved;
+  assert.equal((await check()).verdict, 'not known', 'the original must still verify under its saved domain');
+});
+
 test('a replacement uses the domain of the intent naming the CREATE it supersedes', async () => {
   const operationId = `demo/replacement/${lost}`, rows = [...rowsOf(bound, { operationId }), [OPERATION, { signatureDomain: saved, supersedes: { hash: lost } }]];
   for (const fields of [{ ...QUESTIONS.operation, operationId }, QUESTIONS.number, QUESTIONS.wallet]) {

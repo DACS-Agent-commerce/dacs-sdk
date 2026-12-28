@@ -350,7 +350,7 @@ export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCa
   const { laneKey, adapterJournal, requestHash, keyCallRow, signedInJournal, signedInHistory } = planLane({ network, journal, sourceCapability, retryUnfetched: proof.unfetched, ownClosed: proof.ownClosed });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   const prepared = preparedRetirement(proof.hostClaim, { source: sourceCapability, requestHash, keyCallRow, signedInJournal, laneRecord: address => journal.get(laneKey(address)) });
-  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedInHistory, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined,
+  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedInHistory, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined || Boolean(proof.hostClaim),
     recordNotIssued: prepared.recordWith(recordNotIssued) });
 }
 
@@ -481,7 +481,7 @@ export async function preparedAgreementPlans({ rpcUrl, network, journal, sourceC
   const candidates = [];
   for (const plan of plans) {
     if (plan.stage === 'prepared') candidates.push(plan);
-    else if ((Boolean(readAgreementDelivery) === keyCallRow.keyless && await keyCallRow.read(plan) === 'never-called')
+    else if (((readAgreementDelivery || !keyCallRow.keyless) && await keyCallRow.read(plan) === 'never-called')
       || (readAgreementDelivery && await keyCallRow.missing(plan))) {
       candidates.push({ ...plan, requestHash: requestHash(plan) });
     }
@@ -506,7 +506,7 @@ export async function preparedAgreementPlans({ rpcUrl, network, journal, sourceC
 // Any other wallet must have `enforcesFeeCeiling: true` to be given a limit. It takes
 // `request(request, { feeCeilingOs })` and refuses before signing when gas and fees are
 // above it. Without that member the bridge refuses `paid-write-limit-unsupported`.
-export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFactory, obtainPaidWritePermit, sourceCapability = null, signer, fetchImpl = globalThis.fetch, now = () => Date.now() }) {
+export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgreementDelivery, walletFactory, obtainPaidWritePermit, sourceCapability = null, signer, fetchImpl = globalThis.fetch, now = () => Date.now() }) {
   if (!isDevnetAgreementTransport(sourceCapability)) fail('profile-held','an opaque source Agreement capability is required');
   const profile = DEVNET_AGREEMENT_PROFILE;
   const mode = 'explicit-pinned-transport-single-node';
@@ -649,7 +649,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
 
   // The host approves a read-only preview while the plan is still prepared, so a refusal burns nothing. The handoff is
   // issued only after that, and the previewed object is sent only when the issued handoff yields the same request.
-  async function sendWithPermit(input, kind, target, feeCeilingOs, claim) {
+  async function sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery) {
     const request = deepFreeze(limitedRequest(input, kind, await adapter.previewStorageAnchorHandoff(target), feeCeilingOs));
     const permit = await permitFor(request, feeCeilingOs);
     const assertApproved = (handoff) => { if (canonicalize(sendRequest(network, input, kind, handoff)) !== canonicalize(request)) fail('paid-write-request-changed', 'the issued handoff differs from the request the host approved'); };
@@ -668,8 +668,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     } catch (error) {
       // Only this call's completed write can need a retry. Neither readback failure hands the request to the wallet.
       if (issued && permits.get(target.planId) === issued) {
-        if (issued.saved) unproven.set(target.planId, () => retireHandoff(input, permit, true));
-        else permits.delete(target.planId);
+        if (!issued.saved) permits.delete(target.planId);
+        else if (!hostDelivery) unproven.set(target.planId, () => retireHandoff(input, permit, true));
       }
       throw error;
     }
@@ -692,7 +692,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
   }
 
   // `claim`, given only through the registered CREATE path, is the caller's one-use decision under the wallet lock.
-  async function anchor(raw, givenCeilingOs, claim) {
+  async function anchor(raw, givenCeilingOs, claim, hostClaim) {
+    // A wallet refusal cannot speak for a request retained by the host. Only retirement checks its delivery record.
+    const hostDelivery = hostClaim || readAgreementDelivery !== undefined;
     // A host bridge that passes on only the input still carries the limit bound to it.
     const feeCeilingOs = givenCeilingOs ?? requestFeeCeilingOf(raw);
     const input = snapshot(raw);
@@ -718,7 +720,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (feeCeilingOs !== undefined) limitedCreates.set(input.logicalAddress, limited);
     let handoff, permit, answer;
     try {
-      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs, claim));
+      if (obtainPaidWritePermit) ({ handoff, permit, answer } = await sendWithPermit(input, kind, target, feeCeilingOs, claim, hostDelivery));
       else {
         const requestOf = (issued) => limitedRequest(input, kind, issued, feeCeilingOs);
         await checkBeforeHandoff(target);
@@ -732,7 +734,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (!answer?.success) {
       const code = answer?.error?.code, refusedEarly = REFUSED_BEFORE_KEY_CODES.includes(code) || (permit !== undefined && needsPermitProof(code));
       const requestProof = needsRequestProof(code);
-      if (input.artifactKind === 'Agreement' && (refusedEarly || requestProof)) handoff = await retireRefused(input, handoff, permit, requestProof && permit === undefined);
+      if (!hostDelivery && input.artifactKind === 'Agreement' && (refusedEarly || requestProof)) handoff = await retireRefused(input, handoff, permit, requestProof && permit === undefined);
       // A stopped host can still prove exclusive possession of an unfetched request. Close this permit first.
       if (code === 'writes_stopped' && input.artifactKind === 'Agreement' && permit && claim) {
         const saved = await adapterJournal.get(plan.planId);
@@ -786,7 +788,9 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
     if (plan?.stage === 'prepared' && claim?.hostDelivery) {
       const config = { rpcUrl, network, journal, sourceCapability }, found = await readClaimedAgreementCreate(config, input, claim, { now });
       if (!found) return result('indeterminate', { code: 'agreement_delivery_unproven' });
-      return result(visible, { plan: { ...plan, stage: 'verified', transactionHash: found.txHash }, artifact: input.artifact, receipt: await settleClaimedAgreementCreate(config, input, claim, { found, now, check }) });
+      const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check });
+      return result(visible, { plan: { ...plan, stage: 'verified', transactionHash: found.txHash }, artifact: input.artifact,
+        receipt, signedProjection: claimedCreates.get(found).signedProjection });
     }
     if (!plan || plan.stage === 'prepared') return result('indeterminate', { code: 'handoff-not-issued' });
     try { return await finish(input, plan, addressForClaim(input.writer)); } catch (error) {
@@ -816,5 +820,5 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
 
   return registerCreatePath({ wallet, evidenceMode: mode, keepsFeeLimit, anchor: (raw, feeCeilingOs) => anchor(raw, feeCeilingOs), resume, retireDenied,
     read: (logicalAddress, options) => adapter.read(logicalAddress, options),
-    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor: (raw, claim, feeCeilingOs) => anchor(raw, feeCeilingOs, claim), observe });
+    verifyReceipt: (input) => adapter.verifyReceipt(input) }, { anchor: (raw, claim, feeCeilingOs, hostClaim) => anchor(raw, feeCeilingOs, claim, hostClaim), observe });
 }

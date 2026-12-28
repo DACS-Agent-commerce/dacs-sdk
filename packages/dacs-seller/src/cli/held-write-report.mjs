@@ -4,8 +4,13 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { keptCreates } from '../devnet-demo/artifact-projection-check.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
-import { recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
-import { findHeldWrite } from '../devnet-demo/wallet-lane-hold.mjs';
+import { heldConfirmation } from '../devnet-demo/job-create-continuation.mjs';
+import { approvalsOf } from '../devnet-demo/retained-resume.mjs';
+import { readLedger, readStatusApprovals } from './approvals.mjs';
+import { SELLER_APPROVAL_LEDGER_FILE } from './config.mjs';
+import { MAX_LISTING_CREATES, operationOf, recoveryKeyOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { findHeldWrite, isReleasedRow } from '../devnet-demo/wallet-lane-hold.mjs';
+import { STATUS_ROW_LIMIT } from './report-limits.mjs';
 
 const [TRANSPORT_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const SIDE_FILES = ['', '-wal', '-shm'];
@@ -30,8 +35,48 @@ export async function readHeldWrite(dataDirectory) {
     import('@kynesyslabs/dacs-client/wallet/durable-journal'), import('@kynesyslabs/dacs-client/wallet/effect-history')]);
   const entries = (path, wanted) => readDurableWalletJournalUsage({ path, describe: (key, value) => (wanted(key, value) ? value : undefined) })
     .rows.filter(({ facts }) => facts !== undefined).map(({ key, facts }) => [key, facts]);
-  const sourceRows = entries(transport, (key, value) => isNativeWalletLaneKey(key)
+  const sourceRows = entries(transport, (key, value) => key.startsWith('eb/') || isNativeWalletLaneKey(key)
     || (value !== null && typeof value === 'object' && (value.signedTransaction != null || value.hash != null)));
   const artifactRows = entries(artifacts, (key) => key.startsWith('demo/wallet/') || key.startsWith('demo/artifact/') || key.startsWith('demo/recovery/'));
-  return findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf });
+  const report = findHeldWrite({ sourceRows, artifactRows, isNativeWalletLaneKey, recoveryKeyOf });
+  let ledger, lines;
+  const signed = new Map(), ended = new Map();
+  async function matchingApprovals(row, projection) {
+    try {
+      if (!ledger) {
+        ledger = await readLedger(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+        if (ledger.state === 'ok') lines = (await readStatusApprovals(dataDirectory, ledger)).filter(line => line.signAuthorized && line.neverRuns);
+      }
+      if (!lines) return [];
+      const create = projection.content.data[1];
+      const matches = await approvalsOf({
+        claim: row.input.writer, owner: projection.content.from, approvedCreateRequests: () => lines,
+        createBinding: () => ({ jobId: create.metadata?.artifactBinding?.jobId ?? create.data?.jobId }),
+      }, row, projection);
+      ended.set(row, matches.filter(line => line.neverRuns));
+      return matches;
+    } catch {
+      ledger = { state: 'unreadable', cause: 'seller_policy_ledger_unreadable' };
+      return [];
+    }
+  }
+  const pending = await heldConfirmation(sourceRows, artifactRows, matchingApprovals, (row, hash) => signed.set(row, hash));
+  const result = report.state === 'held' ? report : pending ?? report;
+  const released = new Set(sourceRows.filter(([, row]) => isReleasedRow(row)).map(([, row]) => row.hash));
+  const rows = [];
+  let total = 0;
+  for (const [key, row] of artifactRows) {
+    const prior = row?.supersedes, kind = row?.input?.artifactKind;
+    if (!key.startsWith('demo/artifact/') || !prior || kind !== 'Deliverable' || row.stage === 'verified') continue;
+    const hash = row.hash ?? signed.get(row), { operationId } = operationOf(key, prior);
+    const approval = ended.get(row)?.some(line => !line.operationId || line.operationId === operationId);
+    if (!hash || (!approval && !released.has(hash))) continue;
+    const reason = !Array.isArray(prior.earlier) ? 'Another replacement requires a complete list of earlier CREATE hashes.'
+      : prior.earlier.length + 2 >= MAX_LISTING_CREATES ? 'CREATE replacement limit reached.'
+      : approval ? 'Closed by approval and not replaced again.' : null;
+    if (reason && ++total <= STATUS_ROW_LIMIT) rows.push({ jobId: row.input.artifact.jobId, kind, hash, reason });
+  }
+  const problem = ledger && !['ok', 'missing'].includes(ledger.state);
+  if (total || problem) result.orderReviews = { rows, total, ...(problem ? { ledger } : {}) };
+  return result;
 }

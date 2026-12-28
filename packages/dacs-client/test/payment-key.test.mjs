@@ -1,3 +1,4 @@
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -30,7 +31,7 @@ async function setup(t, { absent, issued = true } = {}) {
     source.journal.get = async key => (await get(key)) ?? null;
   }
   const create = { metadata: { artifactKind: 'Agreement' }, data: { jobId: 'job' } };
-  await source.journal.put(walletLaneKey(lane), { stage: 'broadcast-accepted', lane, hash, signedTransaction: { hash, content: { data: ['storageProgram', create] } } });
+  await source.journal.put(walletLaneKey(lane), { stage: 'broadcast-accepted', lane, signatureDomain: BARE_HASH_DOMAIN, hash, signedTransaction: { hash, content: { data: ['storageProgram', create] } } });
   const protocol = { agreement: { anchorReceipt: { transactionRef: { value: hash } } } };
   const operation = { id: 'purchase', status: 'payment_handoff', terms: { buyer: { wallet: from }, protocol: { jobId: 'job' } }, state: { protocol } };
   const purchases = { findByJobId: id => id === 'job' ? operation : null };
@@ -100,7 +101,7 @@ test('another process waits for the owner and respects the saved closure', async
         await assert.rejects(paymentKeyCall({ journal, pins: ${JSON.stringify(pins)} }, ${JSON.stringify(payload.content)},
           () => {}, () => assert.fail('payment is held')), { code: 'paid_approval_used' });
       } finally { journal.close(); }
-    `, w.source.journal.path], { encoding: 'utf8' });
+    `, w.source.journal.path], { cwd: new URL('../', import.meta.url), encoding: 'utf8' });
     assert.equal(result.status, 0, result.stderr);
   };
   const answer = await w.run(async () => { other(); assert.equal(await w.read(), null); return failure('sdk_error'); });
@@ -484,7 +485,8 @@ test('a failed history read keeps the exact request held', async t => {
   await checkHold(w);
 });
 
-for (const code of ['user_rejected', 'busy', 'locked', 'stale_plan', 'network_binding_unavailable']) {
+for (const code of ['user_rejected', 'busy', 'locked', 'stale_plan', 'network_binding_unavailable',
+  'paid_approval_height', 'tp1_authority_timeout', 'effect_pass_required']) {
   test(code + ' restores only the same uncalled request', async t => {
     const w = await setup(t), { journal } = w.source, prepared = await journal.get(w.key);
     assert.deepEqual(await w.run(() => failure(code)), failure(code));

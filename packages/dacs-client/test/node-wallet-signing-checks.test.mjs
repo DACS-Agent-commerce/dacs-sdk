@@ -1,3 +1,4 @@
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { agreementRequest, api, T0 } from './helpers/tp1-node-fixture.mjs';
@@ -43,7 +44,7 @@ async function setup(t, create = false, saved = true) {
   if (!create) {
     // The synthetic retained payment lane uses the same deadline as the approval.
     transaction.content.data[1].data.terms.deadline = later;
-    await w.journal.put(laneKey, { lane, stage: 'broadcast-accepted', hash, nonce: 1, signedTransaction: { ...transaction, hash } });
+    await w.journal.put(laneKey, { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, hash, nonce: 1, signedTransaction: { ...transaction, hash } });
     protocol.agreement = { terms: { deadline: later }, artifact: transaction.content.data[1].data, anchorReceipt: { transactionRef: { value: hash } } };
     protocol.nativePaymentLaneIssued = true;
     w.node.nonce = transaction.content.nonce;
@@ -328,7 +329,7 @@ for (const [label, delay, expected, withPass, stop] of [
     const terms = { deadline, payoutBindings: [{ payeeAddress: to }] };
     const lane = walletLane({ network, chainIdentity, address });
     const data = [null, { metadata: { artifactKind: 'Agreement' }, data: { jobId, terms } }];
-    await initial.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', hash, nonce: 1,
+    await initial.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, hash, nonce: 1,
       signedTransaction: { hash, content: { data } } });
     initial.node.nonce = 1;
     await initial.close();
@@ -383,7 +384,7 @@ for (const reader of [false, true]) {
     const lane = walletLane({ network, chainIdentity: transportBinding.chainIdentity, address: from });
     const terms = { deadline, payoutBindings: [{ payeeAddress: to }] };
     const data = [null, { metadata: { artifactKind: 'Agreement' }, data: { jobId, terms } }];
-    await w.journal().put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', hash, nonce: 1, signedTransaction: { hash, content: { data } } });
+    await w.journal().put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', signatureDomain: BARE_HASH_DOMAIN, hash, nonce: 1, signedTransaction: { hash, content: { data } } });
     w.node.nonce = 1;
     purchase = { status: 'payment_handoff', expiresAt: iso(deadline),
       terms: { buyer: { wallet: from }, approvalExpiresAt: iso(deadline), protocol: { jobId } },

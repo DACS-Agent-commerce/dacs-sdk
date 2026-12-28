@@ -404,8 +404,9 @@ for (const late of [false, true]) {
       if (!ready && input.artifactKind === 'SettlementEvidence') throw new Error('TEST awaiting publication');
       return built.artifactAnchor.publish(input);
     } } });
-    // Blocks take the clock's time, so the seller's own writes do not move it and the saved gap starts at the last send.
-    const { b, p, minute } = await committedPurchase(t, { world: { paidHost: { capabilities, stampedAt: (_kind, now) => now } } });
+    // The live gap starts at the saved report send. Mining the seller's test blocks
+    // must not advance the buyer's clock before we measure the last millisecond.
+    const { b, p, minute } = await committedPurchase(t, { world: { ownClocks: !late, paidHost: { capabilities, stampedAt: (_kind, now) => now } } });
     minute(3);
     await b.handOff(p);
     const txHash = b.buyerPays(p);

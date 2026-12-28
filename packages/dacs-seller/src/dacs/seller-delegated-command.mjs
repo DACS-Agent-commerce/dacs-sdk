@@ -8,7 +8,8 @@
 // A completed answer is sent again only after its route's replay checks pass on the current agent. A final refusal
 // (final-command-refusal.mjs) is stored before it is signed, and a repeat gets exactly that stored text.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { requestNonceKey } from './seller-reservation-accounting.mjs';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { commitmentReplay } from './commitment-replay.mjs';
@@ -288,7 +289,7 @@ function paymentRows(tx, row, { wire, seller }) {
   };
 }
 
-function pendingPaymentId(tx, row, { now, inFlight }, { signed, pending, available, last }) {
+function pendingPaymentId(tx, row, { now, inFlight, seller }, { signed, pending, available, last }) {
   const { capabilityDigest, jobId, route, wireBody, pointer } = row;
   const time = now(), active = id => inFlight.has(`${capabilityDigest}:${id}`);
   const known = last.state === 'ended' || (last.state === 'pending' && Number.isSafeInteger(last.leaseUntil));
@@ -323,6 +324,27 @@ function pendingPaymentId(tx, row, { now, inFlight }, { signed, pending, availab
     if (!paused && (holder.expiresAt > time || active(holder.requestId))) uncertain();
     return true;
   });
+  // An ordinary report can recover the wire after a resume stops. Link the ended
+  // report to its predecessor through the two recorded attempts under this lock.
+  function reportedAgain(payment, holder) {
+    if (payment.state !== 'resuming' || payment.text !== null || payment.pointer !== null ||
+        holder.envelope === null || holder.expiresAt > time || last.state !== 'ended' || !(last.attempt > 0)) return false;
+    const report = [...signed, ...pending].find(other => other.pointer === null && other.resumedBy === null &&
+      matches(other) && attemptHash(other) === last.requestHash);
+    if (!report || active(report.requestId) || !(report.state === 'suspended' && report.scope === pointer ||
+        report.state === 'pending' && report.text === null && report.scope === null)) return false;
+    const recorded = (command, attempt) => {
+      const request = JSON.parse(command.envelope).payload;
+      if (request.seller !== seller || command.nonce !== commandNonce(command) || wireOperationBinding(request) !== last.binding) return false;
+      return tx.db.prepare(`SELECT 1 FROM kit_payment_attempts a JOIN kit_reservations r ON r.key = a.key
+        WHERE r.key = ? AND r.jobId = ? AND r.route = ? AND r.operationId = ? AND r.buyer = ?
+          AND r.requestHash = ? AND r.rev = 2 AND r.state IN ('new', 'recover')
+          AND a.binding = ? AND a.attempt = ?`).get(requestNonceKey(request), jobId, route,
+        wireOperationId(request), request.buyer, attemptHash(command), last.binding, attempt) !== undefined;
+    };
+    return recorded(report, last.attempt) &&
+      (recorded(payment, last.attempt - 1) || recorded(holder, last.attempt - 1));
+  }
   // Check the held payment and its owner together, including signed suspensions.
   function checkOwner(payment, initial) {
     if (payment.scope !== pointer) scopeRefused();
@@ -343,7 +365,7 @@ function pendingPaymentId(tx, row, { now, inFlight }, { signed, pending, availab
       signed.some(other => other.state === 'suspended' && other.pointer === null && other.resumedBy === null &&
         other.scope === pointer && matches(other) && other.nonce === commandNonce(other) &&
         !active(other.requestId) && attemptHash(other) === last.requestHash);
-    if (!known || !(original || dispatched || companion || priorAttempt() || reported())) scopeRefused();
+    if (!known || !(original || dispatched || companion || priorAttempt() || reported() || reportedAgain(payment, holder))) scopeRefused();
     // An initial preparation can be replaced immediately. An unanswered row
     // already in resuming keeps its replacement preparation through expiry. A
     // signed suspension proves its own attempt stopped, so it needs no expiry.

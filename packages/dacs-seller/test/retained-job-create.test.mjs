@@ -5,12 +5,13 @@ import test from 'node:test';
 // Loaded before the wallet: it engages the fixture deployment of a node of the listed build.
 import { lostDeployment } from './helpers/lost-write-release-world.mjs';
 import { jobRecords, journalRows, listingRecord, publish, roomWorld } from './helpers/wallet-journal-room-world.mjs';
-import { JOBS, T0, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
+import { JOBS, T0, killedSeller, openLines, openSignLineWorld, proveSavedVetUnused, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
 import { jsonResponse, ok, replayNode, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { losingNode, passWindow, spendNumber } from './helpers/lost-write-node.mjs';
 import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { bindCommitmentWindow, commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
 
+const { vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
 const { readHeldWrite } = await import('../src/cli/held-write-report.mjs');
 const { continuingPayment } = await import('../src/devnet-demo/job-create-continuation.mjs');
 const { deliverySweep } = await import('../src/devnet-demo/delivery-sweep.mjs');
@@ -26,6 +27,21 @@ const openSeller = (t, files, options = {}) => openSignLineWorld(t, files, { ...
 const openRoom = (t, { node = replayNode(), options = {}, ...rest } = {}) => roomWorld(t, { ...rest, node, options: { ...lostDeployment(t, node), ...options } });
 // The node searched for the signed CREATE `hash` and does not have it; every later write lands.
 const withoutCreate = (node, hash) => losingNode({ node }, { next: 'lands', unsent: hash });
+test('ordinary seller purchase keeps the START counts for signatures, confirmations, broadcasts and node reads', limited, async t => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  const seller = await openSeller(t, sellerFiles(t));
+  const { node } = seller;
+  const counts = () => [signatures.length, node.confirms.length, node.broadcasts.length,
+    node.reads.filter(call => !['confirmTx', 'broadcastTx'].includes(call)).length];
+  const before = counts();
+  for (const kind of ['buyerVet', 'sellerVet', 'commitment', 'delivery']) {
+    const answer = await writeKind(seller, kind);
+    assert.equal(answer.status, 'present', answer.reason);
+  }
+  const totals = counts().map((n, i) => n - before[i]);
+  assert.deepEqual(totals, [4, 4, 4, 327]);
+});
+
 const attempts = (seller) => [seller.node.confirms.length, journalRows(seller.world.directory).history.length,
   signLines(seller.world.directory).signed.length];
 
@@ -50,6 +66,8 @@ for (const [outcome, answer] of [
   complete?.();
   await new Promise(setImmediate);
   const [signed] = first.node.confirms;
+  const report = await readHeldWrite(files.directory);
+  assert.deepEqual([report.state, report.write?.hash, report.write?.nonce], ['held', signed.hash, signed.content.nonce]);
   await first.stop();
   let at = T0 + gap - 1;
   const next = await openSeller(t, files, { open: true, now: () => at });
@@ -62,6 +80,14 @@ for (const [outcome, answer] of [
   assert.deepEqual(next.node.confirms, [signed, signed]);
   assert.deepEqual(next.node.broadcasts, [signed]);
   assert.deepEqual([signatures.length, openLines(files.directory)], [1, []]);
+});
+
+test('an unknown execution window gives no expiry decision even at the signed reference', async () => {
+  const { privateModule } = await import('./helpers/private-module.mjs');
+  const { expiredReference } = await privateModule(new URL('../src/devnet-demo/job-create-continuation.mjs', import.meta.url),
+    ['expiredReference'], source => source.replace("import { executionWindow } from './write-exclusion.mjs';", 'const executionWindow = () => null;'));
+  const anchor = { readRpc: async () => ok(10) };
+  assert.equal(await expiredReference(anchor, { content: { reference_block: 10 } }), null);
 });
 
 test('on a node build without an execution window a paid Deliverable with a lost confirmation stays held: nothing is signed, confirmed or sent again', limited, async (t) => {
@@ -358,29 +384,52 @@ test('a manual seller keeps the number of a checked delivery while its outcome i
   assert.deepEqual([signatures.length, world.node.confirms.length, world.node.broadcasts], [1, 1, []]);
 });
 
-async function pendingCommitment(t) {
+async function pendingCommitment(t, sent = false) {
   let at = T0;
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   const seller = await openSeller(t, files, { now: () => at });
   const { node, session: { artifactJournal } } = seller;
   node.room10 = true;
-  replyTo(node, 'confirmTx', lost);
+  replyTo(node, sent ? 'broadcastTx' : 'confirmTx', lost);
   assert.equal((await writeKind(seller, 'commitment')).status, 'indeterminate');
   node.reply = null;
   const [signed] = node.confirms, key = commitmentKey(signed.content);
   withoutCreate(node, signed.hash);
   const before = signLines(files.directory);
   assert.equal(before.asked.length, 1);
+  const sameWrite = () => assert.deepEqual([signatures.length, node.confirms, node.broadcasts], [1, [signed], sent ? [signed] : []]);
   const stillHeld = () => {
     assert.deepEqual(signLines(files.directory), before);
-    assert.deepEqual([signatures.length, node.confirms, node.broadcasts], [1, [signed], []]);
+    sameWrite();
     assert.equal(openLines(files.directory).length, 1);
   };
-  return { seller, node, artifactJournal, key, stillHeld, setTime: (time) => { at = time; } };
+  const endedOnce = () => {
+    sameWrite();
+    assert.deepEqual(signLines(files.directory), { ...before, ended: [
+      { reservationId: before.asked[0].reservationId, outcome: 'released', reason: 'never-executed' },
+    ] });
+    assert.equal(openLines(files.directory).length, 0);
+  };
+  return { seller, node, artifactJournal, key, stillHeld, endedOnce, setTime: (time) => { at = time; } };
 }
 
+test('a saved confirmation-only close from an earlier version needs a fresh head before its sent window', async () => {
+  const { shop, keepConfirmation } = await import('./helpers/commitment-close-world.mjs');
+  const s = shop();
+  keepConfirmation(s);
+  await s.open()();
+  const close = () => s.artifacts.get(s.first.key).commitmentClose;
+  assert.equal(close().closingBlock.number, 100);
+  Object.assign(close(), { sent: false, needed: 116 });
+  s.node.head = 117;
+  await s.open()();
+  assert.deepEqual([close().closingBlock.number, close().head, close().needed, close().sent], [117, 117, 134, true]);
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+});
+
 test('the commitment deadline gives its close the proof of a pending confirmation', limited, async (t) => {
-  const { seller, node, artifactJournal, key, setTime, stillHeld } = await pendingCommitment(t);
+  const { seller, node, artifactJournal, key, setTime, stillHeld, endedOnce } = await pendingCommitment(t);
   node.head = 12;
   assert.equal((await writeKind(seller, 'commitment')).status, 'indeterminate');
   assert.equal(openLines(seller.world.directory)[0].closingBlock.number, 12);
@@ -389,8 +438,29 @@ test('the commitment deadline gives its close the proof of a pending confirmatio
   assert.equal((await writeKind(seller, 'commitment')).status, 'indeterminate');
   assert.equal((await artifactJournal.get(key)).commitmentClose.hash, node.confirms[0].hash);
   stillHeld();
+  // The confirmation may have reached the node. Count the full sent window from the closing head.
+  for (node.head of [28, 44]) {
+    await sweepCommitments(artifactJournal);
+    const close = (await artifactJournal.get(key)).commitmentClose;
+    assert.deepEqual([close.hash, close.sent, close.closingBlock.number, close.needed], [node.confirms[0].hash, true, 28, 45]);
+    stillHeld();
+  }
+  node.head = 45;
+  for (let sweep = 0; sweep < 2; sweep++) {
+    await sweepCommitments(artifactJournal);
+    const close = (await artifactJournal.get(key)).commitmentClose;
+    assert.deepEqual([close.sent, close.closingBlock.number, close.proven], [true, 28, true]);
+    endedOnce();
+  }
+});
+
+test('the commitment deadline keeps a possible broadcast held at head 28', limited, async (t) => {
+  const { node, artifactJournal, key, setTime, stillHeld } = await pendingCommitment(t, true);
+  setTime(T0 + 86_400_000);
+  node.head = 28;
   await sweepCommitments(artifactJournal);
-  assert.equal((await artifactJournal.get(key)).commitmentClose.closingBlock.number, 28);
+  const close = (await artifactJournal.get(key)).commitmentClose;
+  assert.deepEqual([close.hash, close.sent, close.closingBlock.number, close.needed], [node.confirms[0].hash, true, 28, 45]);
   stillHeld();
 });
 
@@ -433,9 +503,9 @@ test('a manual seller reuses the number of a closed commitment for another order
   // The chain has passed the last block in which the signed CREATE could run.
   node.head = signed.content.reference_block + 11;
   const closing = node.head;
-  for (node.head of [closing, closing + 15]) {
+  for (node.head of [closing, closing + 15, closing + 16]) {
     await sweepCommitments(artifactJournal);
-    assert.equal((await artifactJournal.get(key)).commitmentClose.needed, closing + 16);
+    assert.equal((await artifactJournal.get(key)).commitmentClose.needed, closing + 17);
     assert.equal(await transfer() ?? null, null);
     assert.equal((await readHeldWrite(world.directory)).state, 'held');
   }
@@ -512,6 +582,9 @@ test('a lost confirmation whose CREATE actually ran is never freed', limited, as
   node.reply = null;
   const after = await publish(world, delivery);
   assert.notEqual(after.status, 'present');
+  assert.equal(after.status, 'indeterminate');
+  assert.equal(after.noResend, true);
+  assert.match(after.reason, new RegExp(signed.hash));
   assert.equal(decisions, 1, 'no operator question for a CREATE that ran');
   assert.deepEqual(node.broadcasts, []);
 });
@@ -748,6 +821,47 @@ test('a Deliverable with an unfamiliar confirmation time waits one full gap on t
   at++;
   assert.equal((await writeKind(next, 'delivery')).status, 'present');
   assert.deepEqual([next.node.confirms, next.node.broadcasts, signatures.length], [[signed, signed], [signed], 1]);
+});
+
+test('a different order can use the number only after the signed seller Vet is durably retired', limited, async t => {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, 'saved', 'sellerVet');
+  const seller = await openSeller(t, files, { open: true });
+  const [line] = openLines(files.directory);
+  const { sellerVet, buyerVet } = await seller.records(JOBS[0]);
+  const anchor = seller.world.port.artifactAnchor;
+  const cleanup = vetCleanupReader(anchor, jobId => ({ jobId, state: 'compensating', seller: anchor.writer,
+    vetAddresses: { seller: sellerVet.logicalAddress, buyer: buyerVet.logicalAddress } }));
+  await proveSavedVetUnused(seller, line);
+  assert.equal((await cleanup.readRetained(sellerVet)).status, 'never-dispatched');
+  const vet = journalRows(files.directory).artifact.find(({ value }) => value.input?.logicalAddress === sellerVet.logicalAddress);
+  assert.equal(vet.value.stage, 'retired');
+  assert.deepEqual(signLines(files.directory).ended, [
+    { reservationId: line.reservationId, outcome: 'released', reason: 'never-executed' },
+  ]);
+  assert.equal((await writeKind(seller, 'delivery', JOBS[1])).status, 'present');
+  assert.deepEqual(seller.node.broadcasts.map(tx => tx.content.nonce), [1]);
+});
+
+test('only a fully closed lost-confirmation Vet receives the cleanup refusal marker', limited, async t => {
+  const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+  let at = T0;
+  const seller = await openSeller(t, sellerFiles(t), { now: () => at });
+  const { node } = seller, anchor = seller.world.port.artifactAnchor;
+  replyTo(node, 'confirmTx', lost);
+  assert.equal((await writeKind(seller, 'buyerVet')).status, 'indeterminate');
+  const [signed] = node.confirms, { sellerVet, buyerVet } = await seller.records(JOBS[0]);
+  const cleanup = vetCleanupReader(anchor, jobId => ({ jobId, state: 'compensating', seller: anchor.writer,
+    vetAddresses: { seller: sellerVet.logicalAddress, buyer: buyerVet.logicalAddress } }));
+  node.reply = null;
+  withoutCreate(node, signed.hash);
+  for (const [head, proven] of [[12, false], [27, false], [28, true]]) {
+    at += gap;
+    node.head = head;
+    const answer = await cleanup.readRetained(buyerVet);
+    assert.equal(isDeadRefusedCreate(answer), proven, `block ${head}: ${answer.status} ${answer.reason}`);
+    assert.deepEqual([node.confirms, node.broadcasts], [[signed], []]);
+  }
 });
 
 test('the seller names the held Deliverable and its number after a confirmation refusal', limited, async t => {

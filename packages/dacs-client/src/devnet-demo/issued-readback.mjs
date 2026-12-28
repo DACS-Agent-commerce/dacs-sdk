@@ -228,7 +228,13 @@ export async function endedKeptPayments({ sourceCapability, operation, coordinat
   hashes.delete(other);
   for (const hash of hashes) {
     if (!TRANSFER_HASH.test(hash ?? '')) throw fail('a kept payment names no hash');
-    const end = await sourceCapability.binding({ phase: 'readback', address: coordinates.from, hash });
+    let end;
+    try { end = await sourceCapability.binding({ phase: 'readback', address: coordinates.from, hash }); }
+    catch (error) {
+      // A dispatch copy can precede its intent. Only this hash's positive proof can end it.
+      if (['not_issued', 'upstream_unavailable', 'network_binding_unavailable'].includes(error?.code)) return null;
+      throw error;
+    }
     if (end?.hash !== hash || end.disposition !== 'failed' || end.resolved !== true || end.neverExecuted !== true) return null;
   }
   return hashes.size > 0 ? [...hashes] : null;

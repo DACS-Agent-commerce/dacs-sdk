@@ -6,11 +6,12 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
-import { trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { markClosedCommitment, trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { bindCommitmentWindow, commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
 import { createExactOperatorApproval } from '../src/devnet-demo/operator-approval.mjs';
 import { LISTING_RESUME_ACTION, assertApprovedCreate, retainedApprovalIncluded, resumeRetainedCreate } from '../src/devnet-demo/retained-resume.mjs';
 import { confirmationFor, requestFor, sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
+import { closeSource } from './helpers/commitment-close-world.mjs';
 import { memoryJournal } from './helpers/anchor-isolated-fixture.mjs';
 
 const kinds = ['Listing', 'FinalityCommitmentRecord', 'CompositeVerificationRecord', 'Deliverable', 'SettlementEvidence'];
@@ -86,7 +87,7 @@ test('a never-executed approval mark applies only to a signature at its referenc
       { format: 'dacs-node2-seller-policy-sign-authorization/v1', reservationId: id, approvalHash, requestBytes, totalOs: request.content.debit.totalOs, recordedAt: T0, operationId: `demo/artifact/${jobId}` },
       { format: 'dacs-node2-seller-policy-wallet-asked/v1', reservationId: id, approvalHash, recordedAt: T0, nonce: mismatchedNonce ? request.content.nonce + 1 : request.content.nonce, referenceBlock: block },
     ];
-    if (closing && !mismatchedNonce) lines.push({ format: 'dacs-node2-seller-policy-wallet-closed/v1', reservationId: id, approvalHash, closingBlock: { number: block + 11, hash: 'f'.repeat(64) }, recordedAt: T0 });
+    if (closing && !mismatchedNonce) lines.push({ format: 'dacs-node2-seller-policy-wallet-closed/v1', reservationId: id, approvalHash, closingBlock: { number: block + 11, hash: sha256Hex(String(block + 11)), build: '1.0.0-rc.33 [[true,null],[null,null]]' }, recordedAt: T0 });
     if (ended) lines.push({ format: 'dacs-node2-seller-policy-attempt/v1', reservationId: id, approvalHash, outcome: 'released', reason: 'never-executed', recordedAt: T0 });
     return lines;
   };
@@ -105,7 +106,7 @@ test('a never-executed approval mark applies only to a signature at its referenc
   const s1 = projectionAt(r1), s2 = projectionAt(r2);
   const artifact = s1.content.data[1].data;
   const input = { logicalAddress, artifact, artifactKind: 'FinalityCommitmentRecord', writer: claim };
-  const key = commitmentKey(s1.content), pins = { network, chainIdentity }, lane = nativeWalletLaneKey(pins, owner);
+  const key = commitmentKey(s1.content), pins = { network, chainIdentity, endpoint: sourceBinding.endpoint }, lane = nativeWalletLaneKey(pins, owner);
   const retained = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content: s1.content } };
   const id1 = randomUUID(), id2 = randomUUID(), idLegacy = randomUUID();
   const l1EndedL2Open = await readLedger('l1-ended.jsonl', [...signLine(id1, r1, { ended: true }), ...signLine(id2, r2)]);
@@ -185,19 +186,39 @@ test('a never-executed approval mark applies only to a signature at its referenc
   const bytes = Buffer.from(JSON.stringify(s2)), artifactHash = createHash('sha256').update(bytes).digest('hex');
   for (const [list, resolved] of [[l1EndedL2Open, false], [bothEnded, true]]) {
     const artifacts = memoryJournal(), source = memoryJournal();
-    await artifacts.put(key, { ...retained, hash: s2.hash, ...(resolved ? { commitmentClose: { hash: s2.hash, nonce: s2.content.nonce, reason: 'waiting for closing block' } } : {}) });
+    await artifacts.put(key, { ...retained, hash: s2.hash });
     await source.put(`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/signed`, { lane, artifactHash, passId: 'p1', state: 'signed', operationId: key, bytes: bytes.toString('base64') });
     bindCommitmentWindow(artifacts, () => ({ agreementHash: artifact.agreementHash, agreement: { terms: { deadline: T0 } } }), () => T0);
     const approvals = { owner, claim, approvedCreateRequests: async () => list, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
+    // The approval line alone cannot close a retained hash. Give S2 its own confirmed window.
+    let locked = false, now = 0;
+    const node = { head: r2 + 10, number: s2.content.nonce - 1, known: true, calls: [], blocks: [] };
+    const sourceReads = closeSource(pins, s2, node, () => assert.equal(artifacts.rows.get(key).commitmentClose.hash, s2.hash), () => locked);
+    const chain = { source: { ...sourceReads, currentLocal: () => ({ connectionId: 'TEST' }) } };
+    const withWalletNonceLock = async (_scope, work) => {
+      locked = true;
+      try { return await work(); } finally { locked = false; }
+    };
     trackCommitments({
-      session: { address: owner, artifactJournal: artifacts, transport: { pins, journal: source, withWalletNonceLock: (_scope, work) => work() } },
-      claim, chain: {}, stateLock: { held: () => true }, approve: {},
+      session: { address: owner, artifactJournal: artifacts, transport: { pins, journal: source, withWalletNonceLock } },
+      claim, chain, stateLock: { held: () => true }, approve: {},
       withheldReopen: { eligibility: async () => ({ status: 'never-transmitted' }) },
       authenticate: (row, tx) => assertApprovedCreate(approvals, row, tx),
-    });
+    }, () => now);
+    await markClosedCommitment(artifacts, key);
+    const marked = (await artifacts.get(key)).commitmentClose;
+    assert.deepEqual([marked.resolved, marked.neverRuns, marked.reason], [undefined, undefined, 'waiting for closing block']);
     await sweepCommitments(artifacts);
-    const close = (await artifacts.get(key)).commitmentClose;
-    if (resolved) assert.deepEqual([close.resolved, close.neverRuns], [true, true]);
-    else assert.deepEqual([close.resolved, close.neverRuns, close.reason], [undefined, undefined, 'waiting for closing block']);
+    const waiting = (await artifacts.get(key)).commitmentClose;
+    assert.deepEqual([waiting.resolved, waiting.neverRuns, waiting.closingBlock], [undefined, undefined, undefined]);
+    if (resolved) {
+      node.head = r2 + 11 + 16;
+      now += 120_000;
+      await sweepCommitments(artifacts);
+      const close = (await artifacts.get(key)).commitmentClose;
+      assert.deepEqual([close.resolved, close.neverRuns, close.proven], [true, true, true], close.reason);
+      assert.equal(close.closingBlock.number, r2 + 11);
+      assert.ok(node.blocks.some(block => block.locked));
+    }
   }
 });

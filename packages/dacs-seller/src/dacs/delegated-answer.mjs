@@ -13,7 +13,7 @@ const FINAL = new Map([
     'peer_job_invalid', 'peer_job_mismatch', 'peer_listing_mismatch', 'peer_operation_mismatch', 'peer_payment_mismatch',
     'peer_proposal_mismatch', 'context_challenge_consumed', 'context_challenge_expired',
     'context_challenge_failed', 'context_challenge_mismatch', 'context_direct_expired', 'context_scope_invalid',
-    'buyer_bundle_unauthenticated', 'session_context_nonce_changed', 'seller_job_bound', 'seller_mismatch', 'job_taken',
+    'buyer_bundle_unauthenticated', 'session_context_nonce_changed', 'seller_job_bound', 'seller_mismatch',
     'agreement_deadline_passed', 'seller_native_evidence_conflict', 'native_evidence_selector_invalid',
     'native_evidence_required', 'explicit_resume_mismatch', 'explicit_resume_used', 'unsupported_inline_delivery',
   ])],

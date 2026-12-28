@@ -6,6 +6,7 @@ import { canonicalize, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslab
 import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { maySignAddress } from '../dacs/vet-signed-history.mjs';
 import { isDeadRefusedCreate } from '../dacs/native-dem-delivery-consumer.mjs';
+import { isReleasedRow } from './wallet-lane-hold.mjs';
 import { assertApprovedCreate } from './retained-resume.mjs';
 import { closeWithheldVet, NEVER_DISPATCHED } from './withheld-vet.mjs';
 import { OperationError } from '../operations.mjs';
@@ -23,7 +24,7 @@ async function soleRefusedCreate(reads, address, tx) {
   if (!names(tx) || metadata.artifactKind !== VET_KIND || metadata.artifactBinding?.writer !== reads.writer
     || intent?.input?.logicalAddress !== address || intent.input.writer !== reads.writer || intent.input.artifactKind !== VET_KIND
     || intent.inputHash !== sha256Hex(canonicalize(intent.input)) || intent.supersedes !== undefined
-    || !['intent', 'issued', 'rejected'].includes(intent.stage) || (intent.hash !== undefined && intent.hash !== tx.hash)
+    || (intent.hash !== undefined && intent.hash !== tx.hash)
     || canonicalize(intent.transaction.content.data) !== canonicalize(tx.content.data)
     || canonicalize(intent.input.artifact) !== canonicalize(data) || intent.input.receiptContentHash !== metadata.contentHash) return false;
 
@@ -42,6 +43,11 @@ async function soleRefusedCreate(reads, address, tx) {
   const history = await createEffectHistoryReader({ entries: async () => sourceRows }).readOperation({ lane, operationId: key });
   if (!history.some(row => row.state === 'signed') || history.some(row => row.artifactHash !== artifactHash
     || (row.state === 'signed' && row.bytes !== bytes))) return false;
+
+  // A lost confirmation can precede both transport rows. The publisher then saved 'unsigned'
+  // even though the same operation's signed bytes and later transport proof are now present.
+  if (!['intent', 'issued', 'rejected'].includes(intent.stage)
+    && !(intent.stage === 'unsigned' && isReleasedRow(source) && history.some(row => row.state === 'confirm-unknown'))) return false;
 
   // The seller-scoped view verifies the exact approved request and fees. The address view also
   // includes decisions outside that scope, including approvals whose request bytes are unavailable.

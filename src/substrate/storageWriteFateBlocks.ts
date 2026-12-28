@@ -13,13 +13,13 @@ interface Block {
   number: number;
   hash: unknown;
   previousHash: unknown;
-  transactions: readonly unknown[];
+  transactions: readonly string[];
+  canonical: boolean;
 }
 
 interface LinkedBlock extends Block {
   hash: string;
   previousHash: string;
-  transactions: readonly string[];
 }
 
 interface Window {
@@ -85,8 +85,7 @@ function keep(chain: Chain, window: Window): void {
 function retainable(block: Block): block is LinkedBlock {
   return typeof block.hash === "string" && HEX64.test(block.hash) &&
     typeof block.previousHash === "string" && HEX64.test(block.previousHash) &&
-    block.transactions.length <= MAX_TRANSACTIONS &&
-    block.transactions.every((tx) => typeof tx === "string" && HEX64.test(tx));
+    block.canonical && block.transactions.length <= MAX_TRANSACTIONS;
 }
 
 function sameBlock(saved: LinkedBlock, block: Block): boolean {
@@ -169,7 +168,7 @@ export function storageWriteFateBlocks(
     }
   }
 
-  function checkChain(number: number, block: Record<string, unknown>, content: Record<string, unknown>): void {
+  function checkChain(number: number, block: Record<string, unknown>, content: Record<string, unknown>) {
     if (!onChain(block) || !onChain(content)) mismatch(`block ${number} belongs to another chain`);
     // Both the linked scan and the resumable scan compare against a canonical hash.
     const entries = content.ordered_transactions;
@@ -178,7 +177,8 @@ export function storageWriteFateBlocks(
       if (typeof tx !== "string" || !/^(?:0x)?[0-9a-f]{64}$/i.test(tx)) mismatch(`block ${number} cannot be read`);
       return tx.slice(-64).toLowerCase();
     });
-    if (hashes.some((tx, i) => tx !== entries[i])) content.ordered_transactions = hashes;
+    // Compare aliases as the same hash, but only reuse lists received in canonical form.
+    return { transactions: hashes, canonical: hashes.every((tx, i) => tx === entries[i]) };
   }
 
   function identify(connection: unknown, info: Record<string, unknown>, rule: string): void {
@@ -209,12 +209,12 @@ export function storageWriteFateBlocks(
         !isRecord(block.content) || !Array.isArray(block.content.ordered_transactions)) {
       mismatch(`block ${number} cannot be read`);
     }
-    checkChain(number, block, block.content);
+    const checked = checkChain(number, block, block.content);
     if (number === closing.number && block.hash !== closing.hash) {
       mismatch(`the saved closing block ${number} cannot be verified on this chain`);
     }
     const value = {
-      number, hash: block.hash, transactions: [...block.content.ordered_transactions],
+      number, hash: block.hash, ...checked,
       previousHash: Object.hasOwn(block.content, "previousHash") ? block.content.previousHash ?? null : undefined,
     };
     const prior = heights.get(number);

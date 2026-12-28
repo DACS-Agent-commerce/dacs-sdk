@@ -4,6 +4,7 @@ import assert from 'node:assert/strict';
 import { rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
@@ -42,6 +43,25 @@ async function stopAt({ r, moments, newJob }, moment, stop) {
 
 // The order stopped before its send comes last: its signed CREATE holds the account's next nonce.
 const STOPS = ['evidence', 'evidenceCreate', 'answer', 'evidenceSend'];
+
+// The evidence send was marked before KILL reached the last gate. Only the window node
+// can report a search through its head for these exact bytes, which it never received for broadcast.
+function searchStoppedEvidence(r, jobId) {
+  const address = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
+  const tx = r.withheldTransaction(jobId, address);
+  assert.ok(tx);
+  assert.deepEqual(r.broadcasts(jobId, address), []);
+  return r.world.addReply(({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    if (data?.hash !== tx.hash || r.node.applied.has(tx.hash)) return undefined;
+    const checkedThroughBlock = r.node.head;
+    if (message === 'getTransactionStatus') return Response.json({ result: 404, require_reply: false,
+      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+    if (message === 'getTxByHash') return Response.json({ result: 404, require_reply: false,
+      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+    return undefined;
+  });
+}
 for (const [title, stops, restart] of [
   ['in the same process', STOPS, null],
   ['after one restart', STOPS, 'KILL removed'],
@@ -49,7 +69,8 @@ for (const [title, stops, restart] of [
   ['also when it came at the signatures inside the delivery evidence', ['auditCommitment', 'deliveryEvidence'], null],
 ]) {
   test(`a paid claim stopped by KILL delivers with one signature and one send per record once KILL is removed, ${title}`, TEST, async (t) => {
-    const w = await stopWorld(t), jobs = [];
+    const stoppedSend = stops.includes('evidenceSend');
+    const w = await stopWorld(t, stoppedSend ? { deployment: windowDeployment(t) } : {}), jobs = [];
     for (const moment of stops) {
       if (jobs.length > 0) w.lift();
       jobs.push(await stopAt(w, moment, w.kill));
@@ -57,7 +78,8 @@ for (const [title, stops, restart] of [
     if (restart === 'KILL present') await w.moments.restart();
     w.lift();
     if (restart === 'KILL removed') await w.moments.restart();
-    w.r.clock.advance(AFTER_LEASE_MS);
+    if (stoppedSend) searchStoppedEvidence(w.r, jobs.at(-1));
+    w.r.clock.advance(stoppedSend ? 600_000 : AFTER_LEASE_MS);
     // The order that holds the next nonce goes on first.
     for (const jobId of jobs.reverse()) w.moments.assertDelivered(jobId, await w.r.payment(jobId));
     assert.deepEqual(await suspended(w.directory), [], 'no step of a paid order is suspended');

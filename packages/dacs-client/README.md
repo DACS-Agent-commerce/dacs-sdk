@@ -127,7 +127,7 @@ The seller is reached only at the verified chain Listing's `publicEndpoint`. `pr
 
 A delegated purchase can recover its authenticated saved command answer. The contribution must match the fresh state read and verify against the planned Agreement before the result is saved and anchoring starts.
 
-Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `retireUnsentAgreementPlan`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
+Active: `holdChainReadback`, `prepareTerms`, `sessionBeginRequest`, `sessionBeginAccept`, `identityRequest`, `agreementDelegation`, `sessionIdentityAccept`, `sessionContextAccept`, `planRequest`, `runningPlan`, `planRunning`, `planFlightsRunning`, `signRequest`, `submitAgreement`, `retireUnsentAgreementPlan`, `retryRejectedAgreement`, `recheckCommitment`, `nativePaymentClaimed`, `nativePaymentTermsCancelled`, `nativePaymentRefused`, `cancelNativePayment`, `nativePaymentFailed`, `nativePaymentSuperseded`, `nativeIntentsSupersededBy`, `withNativePaymentLane`, `readNativePaymentLane`, `readIssuedPaymentForHandoff`, `checkDelivery`, `recheck`, `countersignRequest`, `countersign`
 
 `prepareTerms` does not return `terms.jobId`; the create path adds it.
 

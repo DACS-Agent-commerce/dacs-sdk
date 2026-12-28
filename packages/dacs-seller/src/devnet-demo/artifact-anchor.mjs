@@ -356,7 +356,11 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // reads again passively (never a resend) while that is pending; its answer replaces the readback.
   async function observe(input,retained,writeProof,{fresh=false,resend=false,release=resend,authorizeResend,currentAuthorization,watch}={},onRefusal) {
     const kept=await retainedJobCreate(resumeParts,retained,{resend});
-    if(kept) return kept.answer??deadRefusedCreate('the chain proves that the retained CREATE can never run');
+    if(kept) {
+      if(kept.answer) return kept.answer;
+      if(kept.released&&onRefusal&&retained.supersedes===undefined) await onRefusal(kept.projection);
+      return deadRefusedCreate('the chain proves that the retained CREATE can never run');
+    }
     let hash=retained.hash;
     if(!hash) {
       const hashes=(await snapshot()).addressHashes.get(input.logicalAddress);
@@ -704,7 +708,10 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     // The operator may take minutes to answer, so no lock is held while the approval is asked: the intent is prepared and
     // stored under the locks, which are taken again for the issue, whose checks find any change made meanwhile.
     const prepared=await journal.withWalletLock(approvalQueueKey,()=>underPublicationLocks(logicalAddress,prepare));
-    if(Object.hasOwn(prepared,'answer')) return resend?continueJobCreate(prepared.answer,currentAuthorization,{authorize,awaitInclusion}):prepared.answer;
+    if(Object.hasOwn(prepared,'answer')) {
+      const answer=resend?await continueJobCreate(prepared.answer,currentAuthorization,{authorize,awaitInclusion}):prepared.answer;
+      return savedReplacementAnswer(answer,input,requestHash);
+    }
     const {operationId}=operationOf(keyFor(logicalAddress),prepared.intent.supersedes);
     const ahead=await runAheadOperation({operationId,operationClass,currentAuthorization},
       ()=>wallet.approveAhead(createWalletRequest(prepared.transaction),authorizeSigning?{authorize:authorizeSigning}:undefined));

@@ -5,6 +5,7 @@ import { createClaimTransaction } from './agreement-create-hook.mjs';
 import { approvalWindowElapsed, expireElapsed } from '../host/purchase-ops.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { claimForAddress } from '../signatures.mjs';
+import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { createPathOf, DemosSr2BridgeError } from './demos-sr2-wallet-bridge.mjs';
 import { awaitsProof } from './prepared-create-end.mjs';
@@ -197,10 +198,13 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
     } catch { return operation; }
     return saveReceipt(operation, result, { anchor: row => {
       progressCheck(operation)();
+      const publish = row.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION;
+      if (publish && (!result.signedProjection || result.signedProjection.hash !== result.receipt.transactionRef.value)) return row;
       const { artifact, logicalAddress, receiptContentHash: hash } = intent;
       const ref = { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: hash };
       return note(row, 'agreement', 'anchored', null, { stage: 'agreement-anchored',
-        agreement: { artifact, hash, ref, anchorReceipt: plainJson(result.receipt), terms: agreementTerms(artifact) } });
+        agreement: { artifact, hash, ref, anchorReceipt: plainJson(result.receipt), terms: agreementTerms(artifact),
+          ...(publish ? { signedProjection: plainJson(result.signedProjection) } : {}) } });
     } });
   }
 
@@ -210,6 +214,14 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   async function readBackClosed(operation, withdrawn = false) {
     let result;
     try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return operation; }
+    // A stop can close the key request before the rejected purchase can retire
+    // its handoff. On ordinary recheck, run the full proof under its Agreement lock.
+    if (operation.status === 'agreement_rejected' && result.neverSigned === true
+      && result.plan?.stage === 'handoff-issued' && !stopped()) {
+      try { await retire(operation, null, work => work()); }
+      catch { /* An incomplete proof leaves the handoff for a later check. */ }
+      return latest(operation);
+    }
     return saveReceipt(operation, result, { withdrawn });
   }
 

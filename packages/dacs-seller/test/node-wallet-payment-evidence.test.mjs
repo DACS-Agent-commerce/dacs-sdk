@@ -1,13 +1,14 @@
 // The payment-evidence journal the seller's Node wallet builds over the client's payment-evidence adapter: the journal's
 // replay rules hold through the composition, with the adapter's readback (which never answers `absent`, so nothing is
 // superseded) and the reservation's settlement of the retained authorization by id.
+import { restartOnWindowBuild } from './helpers/window-evidence-world.mjs';
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { api, COMPOSITION_JOURNAL, createSellerNodeWallet, evidenceInput, inWalletPass, jsonResponse, keyRecordBytes, nodeConnection, ok, privateDataDirectory, replayNode,
-  replyTo, persistedApproval, sellerApproval, restartedWorld, runWalletChild, sellerWalletWorld, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+  replyTo, restartedWorld, runWalletChild, sellerWalletWorld, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { losingNode } from './helpers/lost-write-node.mjs';
 import { listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
 import { evidenceInput as chainEvidenceInput, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
@@ -69,22 +70,6 @@ test('an address is signed once and the kept CREATE is rebroadcast as the same b
   assert.equal(new Set(sentBytes(world)).size, 1, 'every broadcast is the same signed bytes');
   assert.deepEqual(spentIds(world), ['TEST-ledger-1'], 'the readback settled the authorization spent, by id');
 });
-
-async function restartOnWindowBuild(t, directory, stateDirectory, deployment = windowDeployment(t)) {
-  const node = Object.assign(replayNode(join(stateDirectory, 'chain.json')), { version: '1.0.0-rc.33', room10: true });
-  node.reply = row => {
-    const { message, data } = row.body.params[0];
-    if (!data?.hash || data.hash !== node.confirms[0]?.hash || node.applied.has(data.hash)) return undefined;
-    const checkedThroughBlock = node.head;
-    if (message === 'getTransactionStatus') return jsonResponse({ result: 404, require_reply: false,
-      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
-    if (message === 'getTxByHash') return jsonResponse({ result: 404, require_reply: false,
-      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
-    return undefined;
-  };
-  return sellerWalletWorld(t, { directory, node, deployment,
-    options: { journalMode: 'open', approve: sellerApproval(persistedApproval(join(stateDirectory, 'approval.json'))) } });
-}
 
 // The stopped signer did not bind its bytes. Keep its approval until the node proves the whole unused-number window.
 async function keyCallWindow(world, height, signatures) {
@@ -161,10 +146,12 @@ test('a process killed at any point of an evidence write leaves at most one sign
       : await restartedWorld(t, directory, stateDirectory);
     const asked = world.approval.entries.length;
     assert.deepEqual([signatures.length - before, world.approval.prepared.length], [0, 0], `${mode}: the start signs and asks nothing`);
-    assert.deepEqual([...world.approval.settled.values()], newSignatures === 1 ? Array(asked).fill('released') : [], `${mode}: an approval without bytes is released`);
-    // A block came before the next call.
-    const height = world.node.head = (signedAt ?? 1) + 1;
+    assert.deepEqual([...world.approval.settled.values()], newSignatures === 1 && !signedAt ? Array(asked).fill('released') : [], `${mode}: only an approval before a key call is released`);
+    if (signedAt) await keyCallWindow(world, signedAt, signatures);
+    else world.node.head = 2;
+    const height = world.node.head;
     const answer = await (['anchor:kept', 'qualify:3'].includes(mode) ? anchorAfterInterval(world, mode, signatures) : anchor(world)), sent = world.node.broadcasts[0];
+    if (signedAt) assert.deepEqual([...world.approval.settled.values()], ['released'], 'the earlier approval ends after its own window');
     assert.ok(['submitted', 'rebroadcast', 'applied'].includes(answer.status), `${mode}: ${JSON.stringify(answer)}`);
     assert.deepEqual([signatures.slice(before), world.approval.prepared.length], [Array(newSignatures).fill(1), newSignatures], `${mode}: asked and signed again only with no kept bytes, at the same nonce`);
     assert.deepEqual([sent.hash, sent.content.reference_block], [answer.txHash, newSignatures === 1 ? height : 1], mode);
@@ -379,7 +366,7 @@ test('withdraw evidence authorization during nonce read and pre-broadcast microt
   assert.deepEqual(unhandled, [], 'both refusals were handled: the process survives');
 });
 
-test('a sent record on recorded e6af8f4 network info keeps its refusal codes, and each refusal names the build and the held hash, also after a restart', async t => {
+test('a sent record on e6af8f4 names the build and hash on readback and cannot be sent on approval alone, also after a restart', async t => {
   const { createHash } = await import('node:crypto');
   const { shippedEvidenceReader } = await import('./helpers/shipped-build-evidence.mjs');
   const { ENDPOINT } = await import('./helpers/seller-node-wallet-world.mjs');
@@ -405,16 +392,15 @@ test('a sent record on recorded e6af8f4 network info keeps its refusal codes, an
   const sent = await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input));
   await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(sent));
   const message = `Build e6af8f4 has no last block for a signed write. Keep the data directory. Check hash ${sent.txHash} until it runs or a qualified build proves its end.`;
-  const refusal = { code: 'retained_transaction_invalid', message };
   for (const at of [111, 127]) {
     head = at;
     const adapter = world.wallet.paymentEvidenceAdapter, state = await adapter.readTransactionState(sent);
-    assert.deepEqual([state, state.cause, state.confirmationWaitReason], [{ state: 'pending' }, undefined, message]);
-    await assert.rejects(inWalletPass(world, () => adapter.approveSendAhead(sent)), refusal);
-    await assert.rejects(inWalletPass(world, () => adapter.broadcast(sent)), error => {
-      assert.deepEqual([error.code, error.message, error.cause.code], [refusal.code, message, refusal.code]);
-      return true;
-    });
+    assert.deepEqual([state, state.cause?.code, state.cause?.message, state.confirmationWaitReason],
+      [{ state: 'pending' }, 'storage_write_fate_unproven', message, undefined]);
+    const { approval } = await adapter.approveSendAhead(sent);
+    assert.ok(approval);
+    await assert.rejects(inWalletPass(world, () => adapter.broadcast(sent, { approval })),
+      { code: 'retained_transaction_invalid', message: 'retained_transaction_invalid' });
     // The reason stands for these bytes only.
     await assert.rejects(inWalletPass(world, () => adapter.approveSendAhead({ ...sent, txHash: 'f'.repeat(64) })), error => error.message !== message);
     assert.deepEqual(notices.splice(0), [`Seller wallet held. ${message}\n`]);
@@ -462,7 +448,7 @@ test('seller wallet keeps a payment evidence CREATE held on recorded e6af8f4 net
   await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(first));
   assert.equal(world.node.broadcasts.length, 1);
 
-  // At head = 111, readback closes the bytes and keeps them held.
+  // At head = 111, readback cannot prove an end on this build. The bytes stay held.
   head = 111;
   assert.deepEqual(await world.wallet.paymentEvidenceAdapter.readTransactionState(first), { state: 'pending' });
   await assert.rejects(inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(first)), { code: 'retained_transaction_invalid' });
@@ -488,9 +474,10 @@ test('seller wallet keeps a payment evidence CREATE held on recorded e6af8f4 net
   assert.equal(broadcasts.length, 1);
   const held = await world.wallet.paymentEvidenceAdapter.readTransactionState(first);
   assert.deepEqual(held, { state: 'pending' });
-  assert.equal(held.cause, undefined);
-  assert.match(held.confirmationWaitReason, /Build e6af8f4 has no last block.*Keep the data directory.*hash/);
-  assert.ok(held.confirmationWaitReason.includes(first.txHash));
+  assert.equal(held.confirmationWaitReason, undefined);
+  assert.equal(held.cause?.code, 'storage_write_fate_unproven');
+  assert.match(held.cause.message, /Build e6af8f4 has no last block.*Keep the data directory.*hash/);
+  assert.ok(held.cause.message.includes(first.txHash));
   assert.ok(evidenceReads > readsBefore, 'the verified evidence was read');
   assert.deepEqual(await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input)), first, 'the kept bytes are answered, never new ones');
   assert.deepEqual([world.approval.prepared.length, world.node.broadcasts.length], [1, 1], 'nothing more is signed or sent');

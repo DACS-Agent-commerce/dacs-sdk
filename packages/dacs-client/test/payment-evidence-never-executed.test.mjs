@@ -41,6 +41,16 @@ async function signedOnce({ before = () => {}, journal } = {}) {
 const dropped = chain => { chain.onBroadcast = () => 'dropped'; };
 const droppedStatus = hash => (message, data) => message === 'getTransactionStatus' && data.hash === hash
   ? { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false } : undefined;
+// A missing transaction in the fixture indexes is not a dropped status. Model the
+// node's explicit answer for this dispatch only, preserving injected read failures.
+function reportDropForResend(chain, kept) {
+  const reply = chain.reply;
+  chain.reply = async (message, data) => {
+    const answer = await reply(message, data);
+    if (answer !== undefined || message !== 'getTransactionStatus' || data.hash !== kept.txHash || chain.broadcasts.length !== 1) return answer;
+    return { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false };
+  };
+}
 const WAYS = [
   { title: 'refused at its confirmation because its reference block is too old', before: chain => chain.later(11), sent: 'outcome_unknown', sends: 0 },
   { title: 'accepted and never put in a block', before: dropped, sent: 'accepted', sends: 1 },
@@ -1086,7 +1096,7 @@ for (const { title, before, code } of [
   { title: 'accepted and never put in a block', before: dropped, code: 'transaction_not_executed' },
   { title: 'recorded in a block as failed', before: chain => { chain.onBroadcast = () => 'fails'; }, code: 'readback_unverified' },
 ]) {
-  test(`old rule: a sent record ${title} is closed and held, and every readback names the build and the held hash, also after a restart`, async () => {
+  test(`old rule: a sent record ${title} stays held, and every readback names the build and the held hash, also after a restart`, async () => {
     const LEGACY_COMMIT = 'e6af8f4023fa4e77f482503dae97f1ca00834bf9', chain = evidenceChain({ head: REFERENCE, rule: 'old' });
     let shown = true;
     const readQualifiedBuild = async () => (shown ? { commit: LEGACY_COMMIT, connectionGeneration: chain.connection } : null);
@@ -1101,6 +1111,7 @@ for (const { title, before, code } of [
         chain.head = head;
         assert.deepEqual(await wallet.adapter.readTransactionState(kept), PENDING);
         const cause = wallet.causes.at(-1), proof = cause.cause.cause;
+        // Missing and failed dispatches both stay fenced. Only an explicit drop can allow replay.
         assert.deepEqual([cause.code, proof.code, proof.closedHash, proof.unsentHash], [code, 'storage_write_fate_unproven', kept.txHash, undefined]);
         assert.equal(proof.cause.message, `the node build ${LEGACY_COMMIT} has no last block for a signed write, so ${kept.txHash} stays held there`);
         const { active } = await wallet.reservation();
@@ -1181,6 +1192,7 @@ test('a bounded resend requires fresh absence of the retained evidence through t
     ['getTxByHash', reply(404, null, { reason: 'not_found', checkedThroughBlock: REFERENCE - 1 })],
     ['getTxByHash', reply(503, null)],
     ['getTransactionStatus', reply(200, { state: 'dropped' })],
+    ['getTransactionStatus', reply(404, { state: 'unknown', checkedThroughBlock: REFERENCE }, { reason: 'not_found' })],
     ['getTransactionStatus', undefined],
   ]) {
     const r = await signedOnce({ before: dropped }), hashes = [];
@@ -1189,9 +1201,10 @@ test('a bounded resend requires fresh absence of the retained evidence through t
       if (['getTransactionStatus', 'getTxByHash'].includes(method)) hashes.push(data.hash);
       return method === message ? answer : undefined;
     };
+    reportDropForResend(r.chain, r.kept);
     const accepted = !answer || answer.response?.state === 'dropped';
     assert.equal(await outcome(r.wallet.adapter.broadcast(r.kept)), accepted ? 'accepted' : 'retained_transaction_invalid');
-    assert.deepEqual(hashes, [r.kept.txHash, r.kept.txHash]);
+    assert.deepEqual(hashes, Array(accepted ? 4 : 2).fill(r.kept.txHash));
     assert.deepEqual(r.counts(), { signatures: 1, sends: accepted ? 2 : 1 });
     for (const tx of r.chain.broadcasts) assert.equal(JSON.stringify(tx), r.kept.signedTransaction);
   }
@@ -1208,6 +1221,7 @@ test('two holders that both saw absence resend the retained evidence once', asyn
     if (++lookups === 2) barrier.resolve();
     await barrier.promise;
   };
+  reportDropForResend(chain, kept);
   chain.onBroadcast = () => {};
   const results = await Promise.all([wallet, other].map(holder => outcome(holder.adapter.broadcast(kept))));
   assert.deepEqual(results.sort(), ['accepted', 'retained_transaction_invalid']);
@@ -1221,6 +1235,7 @@ test('a resend requires both hash indexes to answer inside the send locks', asyn
     const r = await signedOnce({ before: dropped });
     let reads = 0;
     r.chain.reply = name => name === message && ++reads === 2 ? { result: 503 } : undefined;
+    reportDropForResend(r.chain, r.kept);
     await assert.rejects(r.wallet.adapter.broadcast(r.kept), { code: 'retained_transaction_invalid' });
     assert.equal(reads, 2);
     assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
@@ -1240,6 +1255,7 @@ test('a resend requires the same known version and reference block rule inside t
       if (change === 'unknown') return { result: 200, response: { nodeVersion: { version: 'TEST-unknown' }, forks: {} }, extra: null, require_reply: false };
       if (change === 'unreadable') return { result: 503 };
     };
+    reportDropForResend(r.chain, r.kept);
     await assert.rejects(r.wallet.adapter.broadcast(r.kept), { code: 'retained_transaction_invalid' });
     assert.equal(checked, true);
     assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
@@ -1257,6 +1273,7 @@ test('a resend stops when the head reaches the boundary after the hash lookup', 
       r.chain.head = CLOSE_AT;
     }
   };
+  reportDropForResend(r.chain, r.kept);
   await assert.rejects(r.wallet.adapter.broadcast(r.kept), { code: 'retained_transaction_invalid' });
   assert.equal(checked, true);
   assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
@@ -1273,6 +1290,7 @@ test('a final head read distinguishes a refusal from an abort before resending',
       if (change === 'behind') r.chain.head = REFERENCE - 1;
       if (change === 'unreadable') return { result: 503 };
     };
+    reportDropForResend(r.chain, r.kept);
     await assert.rejects(r.wallet.adapter.broadcast(r.kept, { signal: stop.signal }),
       change === 'abort' ? /TEST-stop/ : { code: 'retained_transaction_invalid' });
     assert.deepEqual(r.counts(), { signatures: 1, sends: 1 });
@@ -1609,6 +1627,7 @@ test('a bounded resend rechecks the head after the locked lookups', async () => 
         return { result: 200, response: after, extra: null, require_reply: false };
       }
     };
+    reportDropForResend(chain, kept);
     await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
     assert.equal(checked, true);
     assert.deepEqual(calls, [REFERENCE]);

@@ -7,7 +7,7 @@ import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mj
 // Registered before the composition module is first imported.
 installFactoryStandIns();
 
-const { jsonResponse, ok, setPurchaseAdmission } = await import('./helpers/seller-node-wallet-world.mjs');
+const { jsonResponse, ok, refuseSignedConfirmation, setPurchaseAdmission } = await import('./helpers/seller-node-wallet-world.mjs');
 const { TOO_OLD, addressOf, assertDelivered, brief, callOf, refusedConfirmation, startedSeller, transactionIn } = await import('./helpers/started-seller-orders.mjs');
 const { nodeBroadcastAnswer, nodeTransactionAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
 
@@ -221,3 +221,77 @@ test('an order whose payment record was refused at its confirmation does not kee
   assertDelivered(await r.pay(other), 'the other order once the margin after closing has passed');
   assert.deepEqual(r.executed(other), ONCE, 'what the chain executed for the other order');
 });
+
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { journalRows } = await import('./helpers/wallet-journal-room-world.mjs');
+
+// The first confirmation fails. The next one succeeds, but the node accepts the write into its pool and loses it.
+// Keep asking about the original payment over HTTP. Neither the seller nor the buyer receives a resume instruction.
+for (const kind of ['Deliverable', 'payment evidence']) for (const restart of [false, true]) {
+  test(`a paid order loses the first send of its ${kind} after refusal, ${restart ? 'with' : 'without'} restart`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
+    const signed = [], confirms = [];
+    const r = await startedSeller(t, { deployment: windowDeployment(t), onSigned: (tx) => signed.push(tx) });
+    const order = await r.committed(), delivery = deliverableAddress(order), { paymentRecord } = r.addresses(order);
+    const address = kind === 'Deliverable' ? delivery : paymentRecord;
+    const signatures = () => signed.filter(tx => addressOf(tx) === address);
+    const sends = () => r.broadcasts(address);
+    const held = { paymentRecords: Number(address === delivery), deliverables: 0 };
+    let lost, missing = null, blocked = false;
+    r.answerFirst(row => {
+      const confirm = transactionIn(row, 'confirmTx'), sent = transactionIn(row, 'broadcastTx'), call = callOf(row);
+      if (addressOf(confirm) === address && confirms.push(confirm) === 1) {
+        return refuseSignedConfirmation(confirm);
+      }
+      if (!lost && addressOf(sent) === address) {
+        lost = sent;
+        return jsonResponse(nodeBroadcastAnswer(sent.hash));
+      }
+      if (call?.message === 'getBlockByNumber' && call.data.blockNumber === missing) {
+        blocked = true;
+        return jsonResponse(ok(null));
+      }
+      return undefined;
+    });
+    const askHeld = async blocks => {
+      const answer = await r.pay(order, blocks);
+      if (answer.status === 503) assert.equal(address, delivery, brief(answer));
+      else assert.equal(answer.body?.delivery?.status ?? answer.body?.status, 'held', brief(answer));
+      assert.deepEqual(r.executed(order), held);
+      assert.equal(signatures().length, 1);
+      assert.equal(r.payments, 1);
+    };
+    await askHeld(100);
+    assert.deepEqual([confirms.length, sends().length], [1, 0]);
+    await r.later(600_000);
+    await askHeld(0);
+    assert.deepEqual(sends(), [confirms[0]]);
+    assert.deepEqual(confirms, [lost, lost]);
+    const { native } = journalRows(r.dataDirectory);
+    if (address === delivery) assert.ok(native.some(({ value }) => value.hash === lost.hash && value.storageWriteReopened));
+    else assert.ok(native.some(({ value }) => value.active?.finalDispatch === lost.hash));
+    if (restart) await r.restart();
+
+    const close = closeAt(lost.content.reference_block), over = overAt(close);
+    await r.later(1_200_000);
+    await askHeld(0);
+    await askHeld(close - 101);
+    await askHeld(over - close - 1);
+    // Even at the proof height one missing block keeps this exact write open.
+    missing = close + 2;
+    await askHeld(1);
+    assert.equal(blocked, true);
+    assert.deepEqual(sends(), [lost]);
+    missing = null;
+    await r.later(600_000);
+    const delivered = await r.pay(order, 0);
+    assertDelivered(delivered, 'the complete proof');
+    const again = await r.pay(order, 0);
+    assertDelivered(again, 'a repeated claim');
+    assert.deepEqual(again.body.delivery, delivered.body.delivery);
+    assert.deepEqual([r.payments, r.asks, r.executed(order)], [1, 0, ONCE]);
+    assert.deepEqual([signatures().length, sends().length], [2, 2]);
+    assert.equal(sends()[0].hash, lost.hash);
+    assert.notEqual(sends()[1].hash, lost.hash);
+    assert.equal(r.broadcasts(address === delivery ? paymentRecord : delivery).length, 1);
+  });
+}

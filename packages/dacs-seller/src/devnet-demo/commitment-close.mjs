@@ -70,7 +70,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (same(kept)) include(kept.storageWriteReferenceBlock);
     }
     return { scope: { operationId, lane, hash }, tx, request, wallets, transfer, current, neverRuns, observed,
-      referenceBlock, historyStatus: classifyDispatchHistory(records).status };
+      referenceBlock, historyStatus: classifyDispatchHistory(records).status,
+      confirmationAsked: records.some(record => record.state === 'confirm-started') };
   }
 
   // The proof is saved before retiring any reservation. Every step is repeatable.
@@ -223,7 +224,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (row.commitmentClose.proven !== true || nonce !== tx.content.nonce || !Number.isSafeInteger(referenceBlock) || referenceBlock < 0
         || !Number.isSafeInteger(closingBlock?.number) || closingBlock.number < referenceBlock + EXECUTION_WINDOW_BLOCKS || !/^[0-9a-f]{64}$/.test(closingBlock.hash)
         || !windowVersion(String(closingBlock.build).split(' ')[0])
-        || kept.historyStatus === 'unavailable' || (kept.historyStatus === 'earlier-possible' && sent !== true)
+        || kept.historyStatus === 'unavailable' || ((kept.confirmationAsked || kept.historyStatus === 'earlier-possible') && sent !== true)
         || !Number.isSafeInteger(needed) || needed !== closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + (sent ? 1 : 0)
         || !Number.isSafeInteger(head) || head < needed) invalid();
     }
@@ -234,8 +235,12 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       return;
     }
     if (turn && !turn.read) return;
+    // Older confirmation-only closes may have saved reference + 11 before recording their send status.
+    const stale = () => kept.confirmationAsked && kept.historyStatus === 'never-transmitted'
+      && row.commitmentClose.closingBlock && row.commitmentClose.sent !== true;
     const proof = (sent, record, checkpoint) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
-      closingBlock: row.commitmentClose.closingBlock, checked: row.commitmentClose.checked, save: record, checkpoint }, turn.signal);
+      closingBlock: stale() ? undefined : row.commitmentClose.closingBlock,
+      checked: row.commitmentClose.checked, save: record, checkpoint }, turn.signal);
     const checkpoint = status => checked => recheck(async () => {
       await save({ checked });
       turn.progress();
@@ -280,15 +285,18 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (!turn) return;
 
     // The durable mark fences every send throughout these unlocked reads.
-    const sent = status === 'earlier-possible';
+    const sent = kept.confirmationAsked || status === 'earlier-possible';
     const result = await turn.read(() => proof(sent, (closingBlock, needed) => {
       turn.check();
       return recheck(async () => {
-        await save(needed === undefined ? { closingBlock } : { closingBlock, needed, head: closingBlock.number, sent });
+        if (stale()) needed ??= closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + 1;
+        await save(needed === undefined ? { closingBlock, sent } : { closingBlock, needed, head: closingBlock.number, sent });
         turn.progress();
       }, status);
     }, checkpoint(status)));
     turn.check();
+    // Never relabel a saved pre-upgrade block when a read failed before recording the new head.
+    if (stale()) return;
     const change = { sent, reason: result.reason ?? 'proof recorded', head: result.head ?? null, needed: result.needed ?? null, proven: result.proven === true };
     if (result.proven) return recheck(() => finish(sent, change), status);
     if (Object.keys(change).some(field => row.commitmentClose[field] !== change[field])) await recheck(async () => {

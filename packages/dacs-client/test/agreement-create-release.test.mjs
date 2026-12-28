@@ -4,6 +4,7 @@ import { nativePaymentContent, signedTransaction } from '../../../test/helpers/n
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { BLOCK_SECONDS } from './helpers/agreement-create-node.mjs';
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const { createPurchaseService } = await import('../src/purchases.mjs');
@@ -120,7 +121,7 @@ test('a different CREATE using the same number keeps the next Agreement held aft
   await createEffectHistory({ journal: w.journal }).append({ lane: nativeWalletLaneKey(pins, plan.owner), operationId: `TEST-${artifactHash}`,
     kind: 'create', artifactHash, passId: 'TEST-pass', state: 'signed', bytes: bytes.toString('base64') });
   const key = walletLaneKey(walletLane({ ...pins, address: plan.owner }));
-  await w.journal.put(key, { stage: 'broadcast-accepted', nonce: plan.nonce, hash: other.hash, signedTransaction: other });
+  await w.journal.put(key, { stage: 'broadcast-accepted', nonce: plan.nonce, hash: other.hash, signatureDomain: BARE_HASH_DOMAIN, signedTransaction: other });
   const second = w.purchase();
   await w.submit(second);
   assert.deepEqual([await w.planOf(first), await w.planOf(second), w.node.broadcasts], [plan, undefined, 0]);
@@ -734,13 +735,14 @@ async function signedStop(t, at = 'history', readAgreementDelivery, expired = fa
   const signedTransaction = { hash, content: JSON.parse(contentJson), signature: { type: 'ed25519', data: w.buyer.signHex(hash) } };
   const bytes = Buffer.from(JSON.stringify(signedTransaction)), lane = nativeWalletLaneKey(pins, address);
   const wallet = walletLaneKey(walletLane({ ...pins, address })), intent = 'devnet/native-transfer/' + hash;
-  const record = { hash, nonce, signedTransaction, stage: 'broadcast-started', networkBinding: await w.source.observeBinding() };
+  const issued = { hash, nonce, signedTransaction, stage: 'broadcast-started', networkBinding: await w.source.observeBinding() };
+  const record = { ...issued, signatureDomain: BARE_HASH_DOMAIN };
   if (at !== 'wallet') await createEffectHistory({ journal: w.journal }).append({ lane, artifactHash: sha256Hex(bytes),
     passId: 'p1', operationId: 'TEST-' + hash, kind: 'create', pinVersion: pins.pinVersion, state: 'signed', bytes: bytes.toString('base64') });
   if (at !== 'history') await w.journal.put(wallet, record);
   if (at === 'issued') {
-    await w.journal.put(lane, record);
-    await w.journal.put(intent, record);
+    await w.journal.put(lane, issued);
+    await w.journal.put(intent, issued);
   }
   if (expired) w.ops.transition(id, 'agreement_pending', 'expired');
   else await w.cancel(id);

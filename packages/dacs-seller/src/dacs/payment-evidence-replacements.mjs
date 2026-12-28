@@ -59,14 +59,17 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
       if (Number.isSafeInteger(block.number) && block.number >= 0 && TX_HASH.test(block.hash) && windowVersion(build) && value === mark(signed, proof)) return proof;
     } catch { /* An unreadable mark needs a fresh proof. */ }
   }
-  function save(signed, answer) {
+  // Validate while reading. Only the writer consuming this observation may persist it.
+  function prepareSave(signed, answer) {
     if (!provesEnd(answer) || !answer.proof) return;
     const value = mark(signed, answer.proof);
     if (!finished(signed, value)) throw conflict(ROW_CHANGED);
-    const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta SELECT ?, ? FROM ${table}
-      WHERE tx_hash = ? AND signed_transaction = ? AND nonce = ? AND logical_address = ? AND superseded_at IS ?`)
-      .run(MARK_PREFIX + signed.txHash, value, signed.txHash, signed.signedTransaction, signed.nonce, signed.logicalAddress, signed.superseded ?? null);
-    if (saved.changes !== 1) throw conflict(ROW_CHANGED);
+    return () => {
+      const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta SELECT ?, ? FROM ${table}
+        WHERE tx_hash = ? AND signed_transaction = ? AND nonce = ? AND logical_address = ? AND superseded_at IS ?`)
+        .run(MARK_PREFIX + signed.txHash, value, signed.txHash, signed.signedTransaction, signed.nonce, signed.logicalAddress, signed.superseded ?? null);
+      if (saved.changes !== 1) throw conflict(ROW_CHANGED);
+    };
   }
   // The live or first unfinished CREATE has its own deadline. The other two share one read budget across both rounds.
   const claims = new WeakMap(), sharedMs = readTimeoutMs;
@@ -94,7 +97,8 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
   const isEnded = (logicalAddress, txHash) => ended(logicalAddress).some((row) => row.txHash === txHash && row.marked);
 
   // Ends the live CREATE `txHash` (compare-and-swap on its live row), and marks it when its fate `checked` is the chain's proof.
-  function supersede(logicalAddress, txHash, { neverExecuted = false, nonceFree = false }) {
+  function supersede(logicalAddress, txHash, { neverExecuted = false, nonceFree = false, saveProof }) {
+    saveProof?.();
     const swap = db.prepare(`UPDATE ${table} SET superseded_at = ?, nonce_free = ? WHERE logical_address = ? AND tx_hash = ? AND superseded_at IS NULL`).run(now(), nonceFree ? 1 : 0, logicalAddress, txHash);
     if (swap.changes !== 1) throw conflict(ROW_CHANGED);
     if (neverExecuted) db.prepare('INSERT OR IGNORE INTO journal_meta VALUES (?, ?)').run(`${MARK_PREFIX}${txHash}`, ENDED);
@@ -110,18 +114,20 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
   async function readBack(candidates, kept, checked, beforeSigning = true) {
     const read = hashesOf(candidates), share = claimShare(), unread = checked?.applied ? [] : [...candidates].reverse();
     unread.sort((a, b) => Number(!!finished(a)) - Number(!!finished(b)));
+    const saves = [];
     let unclear = null;
     for (const [place, signed] of unread.entries()) {
       const newest = kept === null && place === 0, from = performance.now();
       const answer = await (newest ? readState(signed) : readInShare(signed, share));
+      if (answer?.saveProof) saves.push(answer.saveProof);
       if (newest && !beforeSigning && performance.now() - from >= readTimeoutMs / 2) unclear = signed.txHash;
-      if (answer?.state === 'applied') return { read, landed: signed.txHash, unclear: null };
+      if (answer?.state === 'applied') return { read, saves, landed: signed.txHash, unclear: null };
       if (provesEnd(answer)) share.over.add(signed.txHash); else unclear ??= signed.txHash;
     }
     // Reserve time for the hash checks before signing, including the deadline of the last read.
-    if (!beforeSigning && share.leftMs <= sharedMs / 2) unclear ??= candidates[0]?.txHash ?? null;
+    if (!beforeSigning && !checked?.alive && share.leftMs <= sharedMs / 2) unclear ??= candidates[0]?.txHash ?? null;
     if (!beforeSigning && checked?.readMs >= readTimeoutMs / 2) unclear ??= kept.txHash;
-    return { read, landed: null, unclear };
+    return { read, saves, landed: null, unclear };
   }
 
   // The execution that restored a Deliverable remains authoritative across reopen and later inconclusive reads.
@@ -150,7 +156,8 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
       return kept;
     }
     if (checked?.applied) return null;
-    const candidates = ended(logicalAddress), { landed, unclear } = hint?.read === hashesOf(candidates) ? hint : await readBack(candidates, kept, checked);
+    const candidates = ended(logicalAddress), { landed, unclear, saves } = hint?.read === hashesOf(candidates) ? hint : await readBack(candidates, kept, checked);
+    for (const save of saves) save();
     if (landed !== null) return restore(logicalAddress, landed);
     if (checked?.conflict) throw conflict(checked.reason);
     if (unclear !== null) throw conflict(`an earlier signed CREATE of this address, ${unclear}, has no clear answer from the chain; nothing is signed again. If the fresh reads exceed one call, the write stays held on every check`);
@@ -174,5 +181,5 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
     if (attempt <= MAX_REPLACEMENTS + 1) return attempt;
     throw Object.assign(new Error(`the record of this order was signed ${attempt - 1} times and the chain executed none of them. Nothing more is signed. The order stays open: a person must check the seller's node and wallet, then decide`), { code: PERSON_REQUIRED });
   }
-  return Object.freeze({ finished, save, live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
+  return Object.freeze({ finished, prepareSave, live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
 }

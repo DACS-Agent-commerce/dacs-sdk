@@ -636,7 +636,7 @@ it("starts a full scan after an HTTP refusal and resumes after an interrupted re
 });
 
 it("reuses only hash lists within the per-block limit", async () => {
-  for (const list of [[other], ["short"], [other.toUpperCase()], Array<string>(10_001).fill(other)]) {
+  for (const list of [[other], [other.toUpperCase()], ["0x" + other], Array<string>(10_000).fill(other), Array<string>(10_001).fill(other)]) {
     const prove = await freshProof();
     const write = { block: (n: number) => linked(n, n === 103 ? list : []) };
     await interrupted(prove, write);
@@ -645,6 +645,21 @@ it("reuses only hash lists within the per-block limit", async () => {
     assert.equal(resumed.blocks.includes(103), list[0] !== other || list.length > 10_000);
     assert.ok(!resumed.blocks.includes(101));
   }
+});
+
+it("refuses a short transaction hash before the deadline and discards the entire prefix", async () => {
+  const prove = await freshProof();
+  const write = { block: (n: number) => linked(n, n === 103 ? ["short"] : []) };
+  const failure = { ...held, cause: new Error("block 103 cannot be read") };
+  await assert.rejects(attempt(prove, { ...write, budget: 45_000 }).result, failure);
+  const resumed = attempt(prove, write);
+  await assert.rejects(resumed.result, failure);
+  await assert.rejects(attempt(await freshProof(), write).result, failure);
+  assert.ok(resumed.blocks.includes(103));
+  assert.ok(resumed.blocks.includes(101));
+  const repaired = attempt(prove);
+  assert.deepEqual(await repaired.result, proof);
+  assert.deepEqual(repaired.blocks, full);
 });
 
 it("reads the final margin afresh inside a longer confirmed range", async () => {

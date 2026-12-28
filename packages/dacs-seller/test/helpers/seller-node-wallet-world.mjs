@@ -62,6 +62,13 @@ const answer = value => new Response(JSON.stringify(value), { headers: { 'conten
 const confirmation = tx => ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: tx },
   signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
 
+/** The same signed transaction and envelope as a positive confirmation, with a refusal at its own height. */
+export function refuseSignedConfirmation(transaction) {
+  const reply = confirmation(transaction);
+  Object.assign(reply.response.data, { valid: false, message: 'TEST-refused', reference_block: transaction.content.reference_block });
+  return jsonResponse(reply);
+}
+
 // The client's scripted node answers getNetworkInfo without a build; the serving node also reports the `nodeVersion` recorded from
 // the testnet node. An answer that already carries nodeVersion (a test's own reply) is left as it is.
 async function withReviewedVersion(init, response) {

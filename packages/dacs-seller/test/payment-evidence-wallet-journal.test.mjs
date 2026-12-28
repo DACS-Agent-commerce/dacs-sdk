@@ -819,10 +819,17 @@ test('overlapping retries across handles reuse the winning signature and answer'
   release();
   const answers = await settled;
   assert.equal(signatures, 1);
-  assert.ok(answers.every((answer) => answer.status === 'fulfilled'));
-  assert.equal(new Set(answers.map(answer => answer.value.txHash)).size, 1);
-  assert.ok(answers.every(answer => ['submitted', 'applied'].includes(answer.value.status)));
-  assert.equal(new Set(w.calls.broadcast).size, 1);
+  // The winner's send starts the interval of these bytes. An overlapping call answers for them or waits; it sends nothing.
+  const [winner, ...others] = answers;
+  assert.equal(winner.status, 'fulfilled');
+  const { txHash } = winner.value;
+  for (const { status, value, reason } of [winner, ...others]) {
+    if (status === 'fulfilled') assert.ok(value.txHash === txHash && ['submitted', 'applied'].includes(value.status));
+    else assert.ok(reason.code === 'outcome_unknown' && /waiting for its next confirmation/.test(reason.message), reason.message);
+  }
+  assert.equal(w.calls.broadcast.length, 1);
+  for (const journal of [first, second]) assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash });
+  assert.deepEqual([signatures, w.calls.broadcast.length], [1, 1]);
 });
 
 // CREATEs the SDK never signs, each the SDK's own signed CREATE changed by a

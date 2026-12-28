@@ -2,6 +2,7 @@
 // deployment evidence must match a reviewed build of the shipped QUALIFIED_NODE_BUILDS, the bound endpoint and chain, and be
 // current; the node's own version answer must agree on an unchanged connection. The client effect gate runs the check first in
 // every pass, before each transaction signature and each confirmTx and broadcastTx; the artifact anchor runs it as a preflight.
+import { restartOnWindowBuild } from './helpers/window-evidence-world.mjs';
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
@@ -633,18 +634,22 @@ test('kill during post-intent qualification then reopen under drift and preserve
   const killed = await runWalletChild('qualify:3', directory, stateDirectory);
   assert.equal(killed.signal, 'SIGKILL', killed.stderr);
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await restartedWorld(t, directory, stateDirectory);
-  const history = await compositionHistory(world.wallet);
-  const sentBefore = world.node.broadcasts.length;
-  assert.equal(sentBefore, 0, 'the child was killed before its broadcast');
-  const confirmed = world.node.confirms.length;
-  nodeVersionReply(world.node, OTHER_VERSION);
-  const drifted = await reconcileEvidence(world).then((answer) => ({ answer }), (error) => ({ error }));
-  assert.ok(drifted.error ? qualificationRefusal(drifted.error)?.details === 'node_build_drift' : drifted.answer.status === 'pending', JSON.stringify(drifted.answer ?? causeChain(drifted.error).map((link) => link.code)));
-  assert.equal(world.node.broadcasts.length, sentBefore, 'nothing is sent under drift');
-  assert.equal(signatures.length, 0, 'nothing is signed again');
-  assert.deepEqual((await compositionHistory(world.wallet)).filter((row) => history.includes(row)), history, 'the earlier dispatch history is kept');
-  world.node.reply = null;
+  let confirmed;
+  // Check drift on the shipped deployment. Close it before reopening on the window build.
+  await t.test('the drifted build cannot send the kept evidence', async t => {
+    const world = await restartedWorld(t, directory, stateDirectory);
+    const history = await compositionHistory(world.wallet);
+    const sentBefore = world.node.broadcasts.length;
+    assert.equal(sentBefore, 0, 'the child was killed before its broadcast');
+    confirmed = world.node.confirms.length;
+    nodeVersionReply(world.node, OTHER_VERSION);
+    const drifted = await reconcileEvidence(world).then((answer) => ({ answer }), (error) => ({ error }));
+    assert.ok(drifted.error ? qualificationRefusal(drifted.error)?.details === 'node_build_drift' : drifted.answer.status === 'pending', JSON.stringify(drifted.answer ?? causeChain(drifted.error).map((link) => link.code)));
+    assert.equal(world.node.broadcasts.length, sentBefore, 'nothing is sent under drift');
+    assert.equal(signatures.length, 0, 'nothing is signed again');
+    assert.deepEqual((await compositionHistory(world.wallet)).filter((row) => history.includes(row)), history, 'the earlier dispatch history is kept');
+  });
+  const world = await restartOnWindowBuild(t, directory, stateDirectory);
   const held = await reconcileEvidence(world);
   assert.equal(held.status, 'pending');
   assert.match(held.reason, /waiting for its next confirmation/);
