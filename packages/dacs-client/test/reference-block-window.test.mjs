@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { referenceBlockWindow } from '../src/wallet/reference-block-window.mjs';
+import { lastRunBlock, namesReferenceBlockRule, referenceBlockWindow } from '../src/wallet/reference-block-window.mjs';
 
 const recorded = JSON.parse(readFileSync(new URL('../../dacs-seller/test/fixtures/testnet-network-info.json', import.meta.url), 'utf8')).response;
 const answer = (version, forks = {}) => ({ forks: { osDenomination: { activated: true, currentHeight: 100 }, ...forks }, nodeVersion: { version } });
@@ -34,4 +34,20 @@ test('the window answers yes only when it is certain', () => {
   const moved = structuredClone(recorded);
   for (const fork of Object.values(moved.forks)) fork.currentHeight = 5000;
   assert.deepEqual(accepted(referenceBlockWindow(moved)), [100]);
+});
+
+test('closure requires a single known reference block fork', () => {
+  for (const active of [true, false]) {
+    const info = answer('1.0.0-rc.33', room10(active));
+    assert.equal(namesReferenceBlockRule(info), true);
+    info.forks.referenceBlockRoom20 = { activated: false };
+    assert.equal(namesReferenceBlockRule(info), false);
+  }
+});
+
+test('lastRunBlock counts from the later of the signed and confirmed reference blocks', () => {
+  assert.equal(lastRunBlock(100, 105), 116);
+  assert.equal(lastRunBlock(100, 95), 111);
+  assert.equal(lastRunBlock(100, null), 111);
+  assert.equal(lastRunBlock(null, 105), null);
 });

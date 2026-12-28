@@ -32,7 +32,7 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * The signed content of the transaction `hash` of the wallet `address`, or null when the node's `getTxByHash` answer
  * `transaction` does not prove it. The content is rebuilt from the answer and has exactly that hash. It counts when
  * - the wallet's journal keeps it: `rows` are the rows the journal has for `hash` (absent ones are left out), each under the
- *   network and chain identity of `pins`, which are the held write's; or
+ *   network and chain identity of `pins`, with the wallet's valid signature for this block; or
  * - the wallet signed both transactions in the form required by the block that includes `hash`. Before activation or while the
  *   signature domain is inactive, both signatures cover the bare hash. From the activation height on, both cover the hash
  *   with the same chain id. A signature over the hash alone in a block of the
@@ -41,8 +41,8 @@ function walletSignature({ signature, ed25519_signature: beside }, content, addr
  * refuses the answer, however the transaction is signed. A transaction whose `from` is another
  * signing key always needs the wallet's signature. `held` is the signed held write, `{ hash, signature }`. `blockNumber` is the
  * height of the block that includes `hash`; the content counts only while the caller also finds `hash` in that confirmed block.
- * `readNetworkInfo` reads the node's `getNetworkInfo`; it is called at most once, after the node named that block and only for a
- * transaction the journal does not keep, and its errors propagate. Whether the transaction used an account number is for the caller
+ * `readNetworkInfo` reads the node's `getNetworkInfo`; it is called at most once, after the node named that block and its
+ * errors propagate. Whether the transaction used an account number is for the caller
  * to read from the content.
  */
 export async function provenUsedNumberContent({ transaction, hash, blockNumber, held, address, pins: { network, chainIdentity }, rows, readNetworkInfo }) {
@@ -51,7 +51,11 @@ export async function provenUsedNumberContent({ transaction, hash, blockNumber, 
   if (content === undefined || kept.some((row) => sha256Hex(JSON.stringify(row.signedTransaction?.content ?? null)) !== hash)) return null;
   const sameBinding = ({ networkBinding }) => networkBinding?.network === network && networkBinding.chainIdentity === chainIdentity;
   if (!kept.every(sameBinding)) return null;
-  if (content.from === address && kept.length > 0) return content;
+  if (content.from === address && kept.length > 0) {
+    const domain = await namedDomain(readNetworkInfo);
+    return kept.every(({ signedTransaction: tx }) => tx.hash === hash && tx.signature?.type === 'ed25519'
+      && verifyTransactionSignature({ address, hash, signature: tx.signature.data, domain, blockNumber })) ? content : null;
+  }
   const signature = walletSignature(transaction, content, address);
   if (signature === undefined || !Number.isSafeInteger(blockNumber) || blockNumber < 0) return null;
   const domain = await namedDomain(readNetworkInfo);

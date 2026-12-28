@@ -3,11 +3,18 @@
 // key are stand-ins; the clock of the waits is the test's. The same path on a real host is tested in dacs-client/test/late-payment-report.test.mjs.
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { reserveEffectRequest } from '../../../dist/wire/envelope.js';
+import { journalStore } from '../../../dist/wire/journal.js';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
+import { createOpenPaymentPass } from '../src/dacs/seller-open-payments.mjs';
+import { asOneRequest, requestChainCheck } from '../src/dacs/request-chain-check.mjs';
 import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const ENDPOINT = 'https://seller.invalid', BUYER = 'did:demos:agent:TEST-buyer', SELLER = 'did:demos:agent:TEST-seller';
 const { payments: PAYMENTS, commitments: COMMITMENTS } = DACS_SELLER_HTTP_PATHS;
@@ -128,6 +135,25 @@ test('a proven payment has no read limit any more: after ten seconds it is answe
   assert.deepEqual(w.seen.released, ['one']);
 });
 
+test('a late report shares its command check only until the in-progress answer', async t => {
+  const runs = heldRuns(), seen = [];
+  const w = lateHost(t, { run: async input => {
+    seen.push(requestChainCheck());
+    const result = await runs.run(input);
+    seen.push(requestChainCheck());
+    return result;
+  } });
+  const asked = asOneRequest(() => w.ask(reportOf('one')));
+  await settle();
+  assert.ok(seen[0]);
+  assert.equal(runs.prove('one'), true);
+  await w.pass(PAYMENT_LIMITS.answer);
+  assert.deepEqual(paidOf(await asked), IN_PROGRESS);
+  await runs.finish('one');
+  assert.deepEqual(seen, [seen[0], undefined]);
+  assert.deepEqual(w.seen.released, ['one']);
+});
+
 test('units are given back only for a final answer, and a release that fails changes no answer', async (t) => {
   const held = { status: 'held', reason: 'native-evidence-readback-incomplete' }, w = lateHost(t, { run: async () => held });
   assert.deepEqual([paidOf(await w.ask(reportOf('one'))), w.seen.released], [held, []]);
@@ -223,4 +249,85 @@ test('late authority timeouts through two causes give an unsigned undecided refu
   failure = error('session_scope_refused', 403);
   assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
   assert.deepEqual([w.seen.runs, w.seen.released, w.seen.entered], [[], [], 0]);
+});
+
+// One accepted command. The wire journal owns its attempt and the test supplies the seller's saved payment and clock.
+function openPayment(t) {
+  const dir = fs.mkdtempSync(join(tmpdir(), 'TEST-open-payment-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const jobId = '01J8N4YV7YVYQ4DB7M8T4C7W0A', wireBody = JSON.stringify({ jobId, txHash: HASH });
+  const payload = { version: '1', kind: 'request', method: 'POST', path: PAYMENTS, jobId, bodyHash: sha256Hex(wireBody),
+    seller: 'did:demos:agent:' + '1'.repeat(64), buyer: 'did:demos:agent:' + '2'.repeat(64), profile: FIXTURE_PROFILE,
+    agreementHash: HASH, listingPin: { listingId: 'TEST', version: 1, contentHash: HASH }, nonce: Buffer.alloc(32, 1).toString('base64url'), expiresAt: END };
+  const row = { wireBody, envelope: JSON.stringify({ payload, delegation: { payload: { expiresAt: END } } }), includedBefore: END };
+  const w = { row, at: END - 1000, ended: true, work: { intake: { settlementIdentity: { includedAt: END - 1 } } },
+    reads: 0, checks: 0, finishes: 0, lines: [] };
+  const now = () => w.at, journal = openWireRequestJournal(dir, { clock: now });
+  const attempt = reserveEffectRequest(payload, journalStore(journal));
+  w.at = NOW;
+  const notices = new Set();
+  t.mock.method(fs, 'write', (_fd, line, done) => { w.lines.push(line); done(null); });
+  const agent = {
+    durableSessionOf() { w.reads++; return { nativeEvidenceWork: w.work }; },
+    holdsRecordedPayment: () => Boolean(w.work),
+    openDeliveryProblem() { w.checks++; return null; },
+    firstDiagnostic(id, reason) {
+      const key = JSON.stringify([id, reason]);
+      if (notices.has(key)) return false;
+      notices.add(key);
+      return true;
+    },
+  };
+  const pass = createOpenPaymentPass({ agent, wire: { journal, now, stopped: () => false, signer: { claim: payload.seller } },
+    commands: { jobs: () => [jobId], ofJob: () => [row], sessionEnded: () => w.ended },
+    trackWork: start => start(), finishAccepted() { w.finishes++; } });
+  w.sweep = (ms = 0) => { w.at += ms; return pass(); };
+  w.endAttempt = () => completeWireEffect(journal, attempt, null);
+  w.view = () => inspectWireOperation(journal, payload);
+  return w;
+}
+
+for (const [label, hold, reason] of [
+  ['payment at the signed end', w => { w.work.intake.settlementIdentity.includedAt = END; }, 'payment at or after the delegation end needs manual review'],
+  ['payment awaiting saved work', w => { w.work = undefined; }, 'no payment work is retained'],
+  ['payment without a saved inclusion time', w => { w.work = {}; }, 'the payment inclusion time could not be verified'],
+  ['payment without a recorded delegation end', w => { w.row.includedBefore = null; }, 'the payment delegation end could not be verified'],
+  ['payment with a different recorded delegation end', w => { w.row.includedBefore++; }, 'the payment delegation end could not be verified'],
+]) {
+  test(`a ${label} stays held with one notice and increasing waits after the session`, async t => {
+    const w = openPayment(t), before = w.view();
+    hold(w);
+    w.ended = false;
+    await w.sweep();
+    assert.deepEqual([w.lines.length, w.reads], [0, 1]);
+    w.ended = true;
+    await w.sweep();
+    assert.equal(w.lines.length, 1);
+    assert.ok(w.lines[0].includes(reason), w.lines[0]);
+    for (const [ms, reads] of [[59_999, 2], [1, 3], [60_000, 3], [60_000, 4]]) {
+      await w.sweep(ms);
+      assert.equal(w.reads, reads);
+    }
+    assert.deepEqual([w.lines.length, w.checks, w.finishes], [1, 0, 0]);
+    assert.deepEqual(w.view(), before);
+  });
+}
+
+test('an ended attempt waits for a recorded payment before giving a notice and checks in-time work when due', async t => {
+  const w = openPayment(t), work = w.work;
+  w.endAttempt();
+  w.work = undefined;
+  await w.sweep();
+  assert.equal(w.lines.length, 0);
+  w.work = {};
+  await w.sweep();
+  assert.equal(w.lines.length, 1);
+  w.row.includedBefore = null;
+  await w.sweep(60_000);
+  assert.equal(w.lines.length, 2);
+  assert.deepEqual([w.checks, w.finishes], [0, 0]);
+  w.row.includedBefore = END;
+  w.work = work;
+  await w.sweep(120_000);
+  assert.deepEqual([w.lines.length, w.checks, w.finishes], [2, 1, 1]);
 });

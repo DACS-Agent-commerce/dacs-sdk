@@ -19,6 +19,7 @@ import { boundaryWorld, createEffectBoundary, cutAppend, flush, refusedAfterCont
 // Loaded after the admission hook, so everything under test sees the admission double.
 const { NetworkBindingError } = await import('../src/dacs/network-binding.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { sendThenDrop } = await import('./helpers/windowed-commitment.mjs');
 const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
 const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
 const { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
@@ -468,7 +469,7 @@ const SENDS = [
     return { outcome, sent: w.node.broadcasts.length, atNode: atNode.value };
   }],
   ['recovery resend', async (t, changeAt) => {
-    const c = await boundedCreateWorld(t), reads = changeConnectionAtRead(c, c.bound, changeAt), { tx } = await c.send(JOB_IDS[0], 1), atNode = { value: null };
+    const c = await boundedCreateWorld(t), reads = changeConnectionAtRead(c, c.bound, changeAt), tx = await sendThenDrop(c), atNode = { value: null };
     c.elapsedMs = RESEND_GAP_MS;
     c.nodeHook = message => { if (message === 'broadcastTx') atNode.value ??= reads.count; };
     const outcome = await settled(c.world.recover(tx));
@@ -513,7 +514,7 @@ test('the approved record signs and transmits once on each native path', async t
   assert.equal(w.node.confirms, 1);
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
   assert.deepEqual(states(await w.records(tx)), ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started', 'dispatch-acknowledged']);
-  const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+  const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
   assert.deepEqual(c.calls, NOTHING_SENT);
   c.elapsedMs = RESEND_GAP_MS;
   assert.deepEqual(await c.world.recover(create), { disposition: 'pending', hash: create.hash, noResend: true, reason: 'sent_again' });
@@ -595,7 +596,7 @@ test('no host ceiling refuses fee_ceiling_required; a send whose fees are within
   }
 });
 
-test('a native send is broadcast once and stays readback-only across restart; a recovery resend happens at most once per gap and never under a stop or a re-hold', async t => {
+test('a native send is broadcast once and stays readback-only across restart; a dropped commitment is resent only once and never under a stop or a re-hold', async t => {
   const w = world(t, { bound: await bindFixture() });
   w.open({});
   const { tx } = await w.send(1);
@@ -603,7 +604,7 @@ test('a native send is broadcast once and stays readback-only across restart; a 
   await assert.rejects(w.lease(), { code: 'outcome_unknown' });
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
 
-  const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1), pending = reason => ({ disposition: 'pending', hash: create.hash, noResend: true, reason });
+  const c = await boundedCreateWorld(t), create = await sendThenDrop(c), pending = reason => ({ disposition: 'pending', hash: create.hash, noResend: true, reason });
   c.elapsedMs = RESEND_GAP_MS;
   c.stopped = true;
   assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
@@ -614,10 +615,12 @@ test('a native send is broadcast once and stays readback-only across restart; a 
   setPurchaseAdmission('testnet-tp1');
   assert.deepEqual(await c.world.recover(create), pending('sent_again'));
   assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'once admitted, recovery resends once');
-  assert.deepEqual(await c.world.recover(create), pending('resend_not_due'));
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
   c.restart();
-  assert.deepEqual(await c.world.recover(create), pending('resend_not_due'));
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'neither a repeat nor a restart resends inside the gap');
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
+  c.elapsedMs += 2 * RESEND_GAP_MS;
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'neither a repeat nor a restart permits a second resend');
 });
 
 test('while held, every native path refuses profile_not_admitted with zero signer, fence and transport calls', async t => {
@@ -666,7 +669,7 @@ test("with the real transport's final getContext() held pending, a stop, a re-ho
     assert.equal(states(await w.records(other)).at(-1), 'dispatch-withheld');
 
     setPurchaseAdmission('testnet-tp1');
-    const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+    const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
     c.elapsedMs = RESEND_GAP_MS;
     outcome = await refusedAfterContext(c, mutate => cutAppend(c, 'recovery-confirm-started', { mutate }), () => c.world.recover(create), () => change(c));
     assert.equal(outcome.value?.disposition, 'pending');
@@ -676,7 +679,7 @@ test("with the real transport's final getContext() held pending, a stop, a re-ho
   }
   for (const [label, code, change] of CHANGES) {
     setPurchaseAdmission('testnet-tp1');
-    const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+    const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
     c.elapsedMs = RESEND_GAP_MS;
     const outcome = await refusedAfterContext(c, rearm => c.world.capability.onStorageWriteResend(rearm), () => c.world.recover(create), () => change(c));
     assert.equal(outcome.value?.disposition, 'pending');
@@ -1027,7 +1030,8 @@ for (const [label, expected] of Object.entries(LOST_EVIDENCE)) {
       if (call?.message === 'searchStoragePrograms') return reply(200, [], null);
       if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 0) return reply(200, { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, '');
       if (call?.message === 'getTransactionStatus') return waited.delete(call.data.hash) ? reply(503, 'TEST-unavailable', null) : reply(200, { state: 'unknown' }, '');
-      return call?.message === 'getTxByHash' ? reply(404, null, { reason: 'not_found', checkedThroughBlock: 3 }) : undefined;
+      // Block 12 is the last one that could run a write confirmed under block 1, without a signed network record.
+      return call?.message === 'getTxByHash' ? reply(404, null, { reason: 'not_found', checkedThroughBlock: 12 }) : undefined;
     };
     const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success', observedAt: start,
       paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 }], paymentAmount: { amount: '2.5', currency: 'DEM' }, settlementFinality: { model: 'bft-final', finalityObservedAt: start } },

@@ -302,3 +302,31 @@ test("a payment withheld before sending can be cancelled and a second purchase p
     assert.equal(w.counts().payments, 0);
   });
 });
+
+test('a completed payment is read back after the approval ends and the buyer reopens', async t => {
+  const w = await openWorld(t);
+  const completed = await drive(w.inputs);
+  assert.equal(w.operation().status, 'settled_verified');
+  assert.equal(w.counts().payments, 1);
+  const before = w.counts();
+  w.advanceTime(1_800_001);
+  await w.reopen();
+  assert.deepEqual(await drive(w.inputs), completed);
+  assert.deepEqual(w.counts(), before);
+  assert.deepEqual(w.events.calls.slice(-3), ['prepare', 'portalOperation', 'verifyDeal']);
+});
+
+test('a payment awaiting confirmation stays held after the approval ends and the buyer reopens', async t => {
+  const w = await openWorld(t);
+  w.withholdPayment({ passes: [['p1', 'signed'], ['p1', 'confirm-started']] });
+  await assert.rejects(drive(w.inputs), { code: 'payment_recovery_uncertain' });
+  const first = w.operation(), before = w.counts();
+  assert.equal(first.status, 'payment_uncertain');
+  assert.equal(before.attempts, 1);
+  w.advanceTime(1_800_001);
+  await w.reopen();
+  await assert.rejects(drive(w.inputs), { code: 'payment_recovery_uncertain' });
+  const held = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
+  assert.deepEqual([held.cancelled, held.operation.status], [false, 'payment_uncertain']);
+  assert.deepEqual(w.counts(), before);
+});

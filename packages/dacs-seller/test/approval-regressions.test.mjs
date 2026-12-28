@@ -395,7 +395,7 @@ for(const [label,change] of [['message',v=>{v.response.data.message='x'.repeat(2
 });
 
 // The closed manual table, for every write kind and every reason a policy can give.
-const REASONS=['request-shape','debit','write-fee-cap','create-bytes','artifact','logical-address','purchase','purchase-closed','payment-not-observed','payment-already-observed',
+const REASONS=['request-shape','debit','write-fee-cap','create-bytes','artifact','artifact-structure','logical-address','purchase','purchase-closed','payment-not-observed','payment-already-observed',
  'seller-record-missing','cancellation-unknown','evaluated-party','listing','agreement','parties','payment-amount','payment-tx','deliverable','delivery-binding','request-changed',
  'sign-authorization-open','operator-fee-budget','job-write-limit','hourly-write-limit','hourly-dem-limit'];
 const MANUAL_TABLE={before:['seller-record-missing','cancellation-unknown'],after:['write-fee-cap','job-write-limit','hourly-write-limit','hourly-dem-limit']};

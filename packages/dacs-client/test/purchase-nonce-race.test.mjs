@@ -1,3 +1,4 @@
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
@@ -90,8 +91,9 @@ function publication(w, purchase, status, { key = status, domain = purchase.term
 
 async function settle(w, purchase, signer = w.wallet.address) {
   const coords = w.coordinates.get(purchase.id);
-  w.chain.observeTransfer = async () => included(coords);
-  w.chain.getTransaction = async () => ({ hash: PAYMENT, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), from: signer } });
+  const body = { hash: PAYMENT, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), from: signer } };
+  w.chain.observeTransfer = async () => withTransaction({ ...included(coords), execution: 'executed', nonce: coords.expectedNonce }, body);
+  w.chain.getTransaction = async () => body;
   const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: purchase.id, txHash: PAYMENT });
   assert.equal(verification.outcome, 'verified');
   assert.equal(operation.status, 'settled_verified');
@@ -101,19 +103,7 @@ async function settle(w, purchase, signer = w.wallet.address) {
   assert.equal(w.chain.broadcasts, 0);
 }
 
-function assertMismatch(w, id, purchase, before) {
-  const { operation, coordinates, history } = snapshot(w, id);
-  assert.equal(operation.status, 'publication_mismatch', before.operation.status);
-  assert.deepEqual(history.slice(0, -1), before.history);
-  assert.equal(history.at(-1).type, 'publication_mismatch');
-  assert.deepEqual(history.at(-1).data, { supersededBy: purchase.id, txHash: PAYMENT });
-  assert.equal(coordinates.observation.supersededBy, purchase.id);
-  assert.equal(coordinates.observation.txHash, PAYMENT);
-  assert.equal(coordinates.reportedTxHash, before.coordinates.reportedTxHash);
-  assert.equal(coordinates.verifiedAt, null);
-}
-
-test('late settlement ends handoff, broadcast and uncertain publications at the same wallet nonce and domain', async (t) => {
+test('late settlement leaves handoff, broadcast and uncertain publications at the same wallet nonce and domain open', async (t) => {
   const { w, purchase } = await cancelledPurchase(t);
   const ids = PUBLICATION_STATES.map(status => publication(w, purchase, status));
   const before = ids.map(id => snapshot(w, id));
@@ -121,10 +111,10 @@ test('late settlement ends handoff, broadcast and uncertain publications at the 
   const untouched = snapshot(w, other);
   await settle(w, purchase);
   assert.deepEqual(snapshot(w, other), untouched);
-  ids.forEach((id, index) => assertMismatch(w, id, purchase, before[index]));
+  assert.deepEqual(ids.map(id => snapshot(w, id)), before);
 });
 
-test('late settlement preserves publications with a different chain, a different mode or no domain', async (t) => {
+test('late settlement preserves publications with a different chain, a different mode, no domain or the same one', async (t) => {
   const { w, purchase } = await cancelledPurchase(t);
   const { domain } = purchase.terms;
   const domains = [{ ...domain, chainIdentity: 'd4'.repeat(32) }, { ...domain, mode: 'simulated-fixture' }, null];
@@ -133,7 +123,7 @@ test('late settlement preserves publications with a different chain, a different
   const matching = publication(w, purchase, 'publication_handoff'), same = snapshot(w, matching);
   await settle(w, purchase);
   assert.deepEqual(ids.map(id => snapshot(w, id)), before);
-  assertMismatch(w, matching, purchase, same);
+  assert.deepEqual(snapshot(w, matching), same);
 });
 
 test('late settlement signed by another key leaves purchase and publication reservations open for the wallet', async (t) => {
@@ -158,21 +148,21 @@ async function prepareFresh(w, key) {
   return operation.id;
 }
 
-test('a directly stored publication permits a fresh purchase after settlement and also while uncertain', async (t) => {
+test('a directly stored publication permits a fresh purchase only while uncertain, before and after a settlement at its number', async (t) => {
   for (const status of PUBLICATION_STATES) {
     const { w, purchase } = await cancelledPurchase(t);
     const id = publication(w, purchase, status, { direct: true }), before = snapshot(w, id);
-    if (status === 'publication_uncertain') {
-      // The account allows one unpaid purchase at a time.
-      const operationId = await prepareFresh(w, 'TEST-before');
-      assert.equal((await w.service.cancel({ accountId: w.accountId, operationId })).cancelled, true);
-    } else {
-      await assert.rejects(w.prepare('TEST-before'), error => error.code === 'unresolved_payment'
-        && error.details.operationId === id && error.details.status === status);
+    for (const key of ['TEST-before', 'TEST-after']) {
+      if (key === 'TEST-after') await settle(w, purchase);
+      if (status === 'publication_uncertain') {
+        // The account allows one unpaid purchase at a time.
+        const operationId = await prepareFresh(w, key);
+        assert.equal((await w.service.cancel({ accountId: w.accountId, operationId })).cancelled, true);
+      } else {
+        await assert.rejects(w.prepare(key), error => error.code === 'unresolved_payment'
+          && error.details.operationId === id && error.details.status === status);
+      }
+      assert.deepEqual(snapshot(w, id), before);
     }
-    assert.deepEqual(snapshot(w, id), before);
-    await settle(w, purchase);
-    assertMismatch(w, id, purchase, before);
-    await prepareFresh(w, 'TEST-after');
   }
 });

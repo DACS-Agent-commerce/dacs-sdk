@@ -9,6 +9,7 @@ import { createPayDemSellerObserver } from '@kynesyslabs/dacs/seller/pay-dem-obs
 import { selectedDirectoryPolicy } from '@kynesyslabs/dacs/listing/read-only';
 import { DEMOS_CCI_RESPONSE_LIMITS, assertDemosCciResponseBounds } from '@kynesyslabs/dacs/identity';
 import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
+import { observeTransaction } from './transfer-record.mjs';
 import { emptyOrNull } from '../util/node-read-envelope.mjs';
 import { normalizeDemosAddress } from './read-only-address.mjs';
 
@@ -371,17 +372,14 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   }
 
   const transferObserver = (fetcher) => createPayDemSellerObserver({ rpc: base, timeoutMs, maxResponseBytes: NODE_CALL_MAX_BYTES, fetchImpl: fetcher });
-  const observer = transferObserver(observingFetch);
+
+  transferObserver(observingFetch); // Validate the RPC and limits when the reader is constructed.
 
   // Each request keeps its own timeoutMs; there is no whole-observation
   // deadline. A caller's signal is added to every request of a per-call
   // observer; once aborted, the observation rejects with its reason.
   async function observeTransfer(hash, { signal } = {}) {
-    if (!signal) return observer.observeDemosTransfer(hash);
-    signal.throwIfAborted();
-    const result = await transferObserver((input, init) => observingFetch(input, { ...init, signal: AbortSignal.any([init.signal, signal]) })).observeDemosTransfer(hash);
-    signal.throwIfAborted();
-    return result;
+    return observeTransaction(hash, signal, transferObserver, observingFetch, nodePayload);
   }
 
   return {

@@ -1,10 +1,15 @@
-import { canonicalize, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, plainJson } from './purchase-protocol.mjs';
 import { assertRetainedProofUnchanged } from './retained-native-lane-proof.mjs';
 import { settleClaimedAgreementCreate } from './demos-sr2-wallet-bridge.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
+import { paymentWindow } from './retained-payment-end.mjs';
+import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 
 const contexts = new WeakMap();
+
+/** The payment reader for the same active protocol and wallet that issued the Agreement. */
+export const retainedPaymentWindow = (protocol, stores) => paymentWindow(contexts.get(protocol), stores);
 
 /** Associate an internal protocol with the locks and store it uses to submit Agreements. */
 export function registerAgreementSettlement(protocol, context) {
@@ -76,7 +81,7 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
   const context = contexts.get(protocol);
   const { operation, read, readRows, owner, signal, unavailable, assertPurchaseOpen } = request;
   if (receiptOf(operation)) return settleSaved(context, request);
-  if (!context || !['agreement_pending', 'expired', 'cancelled', 'agreement_rejected'].includes(operation.status)) return unavailable;
+  if (!context || !['agreement_pending', 'expired', 'cancelled', 'agreement_rejected', 'terms_changed'].includes(operation.status)) return unavailable;
   const { walletConfig, nativePayment, withAgreementLock, createClaim, note, now } = context;
   const snapshot = () => ({ snapshot: canonicalize([readRows().snapshot, createClaim.soleClaimOf(owner()), createClaim.isWithdrawn(operation)]) });
   let before;
@@ -95,9 +100,20 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
     if (receiptOf(latest)?.transactionRef?.value === txHash) return verified(latest);
     check();
     const intent = latest.state.protocol.walletAnchor, claim = createClaim.soleClaimOf(latest);
-    let receipt;
+    let receipt, signedProjection;
     try {
       receipt = await settleClaimedAgreementCreate(walletConfig, intent, claim, { found: answer.found, signal, now, check });
+      if (latest.status === 'agreement_pending' && latest.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION) {
+        const proof = decodeDemosAnchorReceiptProof(receipt);
+        const records = (await walletConfig.journal.entries()).filter(([key, r]) => key.startsWith('sr2/adapter/')
+          && r.stage === 'verified' && r.authorizationProfile === 'embedded-storage-anchor-create'
+          && r.logicalAddress === receipt.logicalAddress && r.writer === receipt.writer
+          && r.transactionHash === receipt.transactionRef.value && r.hash === intent.receiptContentHash);
+        if (records.length !== 1) throw new Error('the exact public signed CREATE is unavailable');
+        signedProjection = plainJson(records[0][1].authorizedTransaction);
+        if (signedProjection.hash !== receipt.transactionRef.value || sha256Hex(JSON.stringify(signedProjection.content)) !== signedProjection.hash
+          || demosSignedTransactionProofHash(signedProjection) !== proof.signedTransactionHash) throw new Error('the public signed CREATE differs from the native receipt');
+      }
     } catch {
       check();
       return unavailable;
@@ -106,7 +122,8 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
       const { artifact, logicalAddress, receiptContentHash: hash } = intent;
       const ref = { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: hash };
       return note(row, 'agreement', 'anchored', null, { stage: 'agreement-anchored',
-        agreement: { artifact, hash, ref, anchorReceipt: plainJson(receipt), terms: agreementTerms(artifact) } });
+        agreement: { artifact, hash, ref, anchorReceipt: plainJson(receipt), terms: agreementTerms(artifact),
+          ...(signedProjection === undefined ? {} : { signedProjection }) } });
     };
     return verified(createClaim.saveReceipt(latest, { status: 'native-read-visible', receipt }, { anchor, check }));
   });

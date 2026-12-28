@@ -62,7 +62,7 @@ test('open custody and start the composed host while admitted, then re-hold it: 
   // Readback through the agent the custody roles sign for: the commitment's anchor is written and read back while admitted; after the
   // re-hold the same readback authenticates it again and records its completion with the integrity role alone, and that record verifies.
   const records = await countedKeyRoles(t);
-  const a = await agentFixture({ lifecycle: true, roles: { effectSigner: records.effectSigner, integritySigner: records.integritySigner } });
+  const a = await agentFixture({ roles: { effectSigner: records.effectSigner, integritySigner: records.integritySigner } });
   t.after(() => a.close());
   await a.agent.commit({ jobId: JOBS[0] });
   guard.setKitOperationGuardForTest('off');

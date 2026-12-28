@@ -185,10 +185,3 @@ test('retained proposal authenticates the context references actually stored by 
  const resumed=await f.open(),answer=await resumed.receiveProposal(request);assert.equal(answer.disposition,'complete');
  assert.deepEqual(answer.contribution,first.contribution);
 });
-
-test('retained proposal authenticates the context references actually stored by this phase',async t=>{
- const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),request=await f.proposal(agent);
- const first=await agent.receiveProposal(request);assert.equal(first.disposition,'complete');agent.close();
- const resumed=await f.open(),answer=await resumed.receiveProposal(request);assert.equal(answer.disposition,'complete');
- assert.deepEqual(answer.contribution,first.contribution);
-});

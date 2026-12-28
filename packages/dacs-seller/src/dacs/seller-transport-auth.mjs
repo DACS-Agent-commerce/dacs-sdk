@@ -13,9 +13,11 @@ import { bindPaymentAttempts } from './payment-attempts.mjs';
 import { createReservationAccounting } from './seller-reservation-accounting.mjs';
 import { closedUnstartedContext, unstartedOnly, unstartedReservation } from './unstarted-reservations.mjs';
 import { dropEmptyObsoleteTables } from './seller-obsolete-store-tables.mjs';
-import { UNPAID_LINE_TABLE, lineKeeps } from './unpaid-order-line.mjs';
+import { UNPAID_LINE_TABLE, closeUnpaidOrderWithin, lineCompleted, lineKeeps } from './unpaid-order-line.mjs';
 
 const MAX_TRANSPORT_LIFETIME_MS = 60_000;
+// The answer of a store that is given no reader of the seller's commitments, which cannot tell a committed order from another.
+const NO_COMMITMENT_READER = () => true;
 const HASH = /^[0-9a-f]{64}$/;
 const isHash = value => typeof value === 'string' && HASH.test(value);
 const PROPOSAL = '/dacs/v1/agreements/proposals';
@@ -202,14 +204,15 @@ export function retainedReservationRead({ nonceWindowMs, nowMs }) {
  * `retainsCommitmentWork(jobId)`, `holdsPayment(jobId)` and `retainsOrder(jobId)` are the seller's synchronous readers of its own
  * records: whether it retains commitment work, retains or recorded a payment, and has a record of the order at all. An ended job gives
  * its place back on a completed payments operation, the host's verified delivery (`delivered: true` on a payment view with no
- * open attempt), or proof it was unpaid (`provenUnpaid`). The default readers prove nothing.
+ * open attempt), or proof it was unpaid (`provenUnpaid`). The default readers prove nothing. A store given `retainsCommitmentWork`
+ * also keeps the capacity's units of an ended committed order until that delivery or that proof.
  * `delegatedKeys: true` adds the delegated session key tables; a store made without it has none.
  * Returns the store, whose `challenges` is the ledger. Throws on an unusable option or storage.
  */
 export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs = maxRecords, maxChallenges = maxRecords, maxContextRecords = maxRecords, contextSessionState: readSessionState = () => null,
   contextStartLimits = SELLER_CONTEXT_START_LIMITS, generation = randomBytes(16).toString('hex'), ready = () => true, stopped = () => false,
   maxNoncesPerBuyerPerWindow = 120, nonceWindowMs = DEFAULT_NONCE_WINDOW_MS, now = () => Date.now(), contextRecords, wireOperationView = () => null, retainsUnfinishedWork = () => true, keepsPurchase = () => false,
-  retainsCommitmentWork = () => true, holdsPayment = () => true, retainsOrder = () => false, delegatedKeys = false }) {
+  retainsCommitmentWork = NO_COMMITMENT_READER, holdsPayment = () => true, retainsOrder = () => false, delegatedKeys = false }) {
   if (typeof path !== 'string' || !isAbsolute(path) || !uint(maxRecords) || maxRecords === 0) throw new Error('a persistent absolute path and positive store capacity are required');
   if (!uint(maxJobs) || maxJobs === 0) throw new Error('positive job capacity required');
   if (!uint(maxChallenges) || maxChallenges === 0 || typeof readSessionState !== 'function') throw new Error('positive challenge capacity and seller session-state reader required');
@@ -266,15 +269,16 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   if (delegatedKeys) db.exec(DELEGATED_KEY_TABLES);
   db.exec(UNPAID_LINE_TABLE);
   try { dropEmptyObsoleteTables(db, STORE_VERSION); } catch (error) { db.close(); throw error; }
-  // rollback: always roll back (a read-only run, such as contextHoldState). A result that is a Promise or thenable rolls back too.
+  // rollback: always roll back (a read-only run, such as contextHoldState), or a function that says so for the result.
+  // A result that is a Promise or thenable rolls back too.
   function immediate(fn, rollback = false) {
     db.exec('BEGIN IMMEDIATE');
     try {
       const result = fn();
       if (typeof result?.then === 'function') { void Promise.resolve(result).then(undefined, () => {}); throw new TypeError('a store transaction is synchronous'); }
-      db.exec(rollback ? 'ROLLBACK' : 'COMMIT');
+      db.exec((typeof rollback === 'function' ? rollback(result) : rollback) ? 'ROLLBACK' : 'COMMIT');
       return result;
-    } catch (error) { db.exec('ROLLBACK'); throw error; }
+    } catch (error) { if (db.inTransaction) db.exec('ROLLBACK'); throw error; }
   }
   // The terminal observer: every DACS-5 state any reader sees goes through `contextSessionState`. A terminal name waits in
   // `pending` until `closeTerminalWithin`, the one writer of a closure, records it with the capacity's cleanup: in the commit of the work
@@ -292,6 +296,10 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     const at = now();
     if (!uint(at)) fail('peer_clock_invalid', 503);
     db.prepare('INSERT OR IGNORE INTO kit_terminal_closures VALUES (?, ?, ?, ?)').run(jobId, state, at, source);
+    // An order that waits for its final check keeps its units with its place.
+    if (!needsUnits(jobId) && !awaitsFinalCheck(jobId)) releaseWithin(jobId);
+  }
+  function releaseWithin(jobId) {
     const cleaned = cleanupWithin(jobId);
     if (typeof cleaned?.then === 'function') { void Promise.resolve(cleaned).then(undefined, () => {}); throw new TypeError('the terminal cleanup is synchronous'); }
   }
@@ -307,6 +315,20 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       if (failure !== refusal && failure instanceof Error && failure.cause === undefined) failure.cause = refusal;
       throw failure;
     }
+  }
+  // The seller's reader of an ended order's unpaid proof. An order that it names or cannot read gives back its place, units and rows
+  // only in `retireUnpaidOrder`, which alone sets `finalCheck` to that order.
+  let lineFor = null, finalCheck = null;
+  const closeUnpaidOrder = (read) => { lineFor = read; };
+  const awaitsFinalCheck = jobId => {
+    if (lineFor === null || jobId === finalCheck || reservationLedger.jobRetiredWithin(jobId)) return false;
+    try { return Boolean(lineFor(jobId)); } catch { return true; }
+  };
+  const waiting = new Set();
+  function reportHeld(jobId) {
+    if (waiting.has(jobId)) return;
+    waiting.add(jobId);
+    process.stderr.write(`Seller order ${JSON.stringify(jobId)} held: its final unpaid check did not pass. If its saved wire answers or commitment proof are missing, restore them and retry cleanup.\n`);
   }
   function transaction(fn, rollback = false) {
     if (!db.inTransaction) flushPending();
@@ -347,18 +369,27 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const readSessionStateWithin = jobId => contextSessionState({ jobId });
   // A finished delivery can have its proof in the seller's records alone. It never completes an open wire attempt.
   const delivered = view => ['none', 'ended'].includes(view?.state) && view.delivered === true;
+  const sellerOf = jobId => get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId).seller;
+  // A completed commitment step reads as closed only when its view says so and a reader of the order's unpaid proof is bound.
+  const stepState = (view, jobId) => view?.state === 'completed' && view.closed === true && lineFor?.(jobId)?.jobId === jobId
+    ? 'closed' : view?.state;
+  // Whether a commitment step answered without that proof. Without a wire reader the accounting tells which steps answered.
+  const commitmentAnswered = (jobId, seller) => [PATHS.commitments, PATHS.commitmentSignature].some(path => {
+    const view = wireOperationView({ jobId, seller, path });
+    return view ? stepState(view, jobId) === 'completed' : Boolean(get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ? AND state = 'completed' LIMIT 1", jobId, path));
+  });
   const deliveredOrUnpaid = jobId => {
     try {
-      const { seller } = get(`SELECT seller FROM (${ledgerSources('owners').join(' UNION ALL ')}) WHERE job = ? LIMIT 1`, jobId);
+      const seller = sellerOf(jobId);
       const payment = wireOperationView({ jobId, seller, path: PAYMENT });
       if (payment?.state === 'completed' || delivered(payment)) return true;
-      const operationState = target => target.path === PAYMENT ? payment?.state : wireOperationView({ ...target, seller })?.state;
+      const operationState = target => target.path === PAYMENT ? payment?.state : stepState(wireOperationView({ ...target, seller }), jobId);
       const known = retainsOrder(jobId) === true;
       // Without a wire reader the accounting ledger can independently prove completion of every reserved operation.
-      // Require a stored answer for each operation and a known unpaid order. A malformed view is never such proof.
+      // Require a stored answer for each operation and a known unpaid order with no answered commitment. A malformed view is never such proof.
       if (payment === null && known && [PROPOSAL, PATHS.commitments, PATHS.commitmentSignature].every(path => wireOperationView({ jobId, seller, path }) === null)) {
         const answers = db.prepare("SELECT MAX(state = 'completed') AS complete FROM kit_reservations WHERE jobId = ? GROUP BY operationId").all(jobId);
-        return answers.length > 0 && answers.every(row => row.complete === 1) && retainsCommitmentWork(jobId) === false && holdsPayment(jobId) === false;
+        return answers.length > 0 && answers.every(row => row.complete === 1) && !commitmentAnswered(jobId, seller) && retainsCommitmentWork(jobId) === false && holdsPayment(jobId) === false;
       }
       // Earlier stores kept the purchase steps alongside the context effect. Only the admission's own effect is context alone.
       if (!known && get(`SELECT 1 FROM peer_effect_jobs m WHERE m.job = ?
@@ -366,14 +397,25 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder: () => known });
     } catch { return false; }
   };
+  // A committed order keeps its open slots, and with them its room in the wallet journals, until its delivery is verified or complete
+  // records prove that nothing was paid, whatever ended its session. A reader that fails keeps them. A later cleanup pass gives them back.
+  const needsUnits = jobId => {
+    if (retainsCommitmentWork === NO_COMMITMENT_READER || deliveredOrUnpaid(jobId)) return false;
+    try { return retainsCommitmentWork(jobId) !== false || commitmentAnswered(jobId, sellerOf(jobId)); } catch { return true; }
+  };
   // An admitted order or a job with effects needs a terminal session and proof of delivery or nonpayment.
   // Empty bindings with no effect, admission or hold are reclaimed separately in reclaimableJobs.
-  const terminalForReclamation = jobId => {
-    try { if (!TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId))) return false; } catch (error) {
+  const sessionEnded = jobId => {
+    try { return TERMINAL_CONTEXT_STATES.has(readSessionStateWithin(jobId)); } catch (error) {
       if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
       return false;
     }
-    return deliveredOrUnpaid(jobId);
+  };
+  const terminalForReclamation = jobId => sessionEnded(jobId) && !awaitsFinalCheck(jobId) && deliveredOrUnpaid(jobId);
+  // An unpaid order has no payment step and no recorded payment. A completed, open, ended or unreadable one is no such proof.
+  const neverPaid = (jobId, seller) => {
+    const payment = wireOperationView({ jobId, seller, path: PAYMENT });
+    return payment?.state === 'none' && payment.delivered !== true && holdsPayment(jobId) === false;
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {
@@ -420,6 +462,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   // state. An operation is only {seller, jobId, path}, so a request with another context scope or Agreement hash shares
   // it and the wire would refuse it later; only the binding tells it from a retry. No reader, no view or another binding is no record.
   const wireHoldsWithin = (p) => {
+    if (READ_ROUTES.has(p.path)) return false;
     const view = wireOperationView({ seller: p.seller, jobId: p.jobId, path: p.path });
     return ![undefined, null, 'none'].includes(view?.state) && view.binding === wireOperationBinding(p);
   };
@@ -474,9 +517,16 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
       return view?.state === 'none' || (['pending', 'ended'].includes(view?.state) && view.binding === wireOperationBinding(p));
     },
     retiredReplayWithin: (p, operationId) => {
-      if (READ_ROUTES.has(p.path) || !get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', p.jobId)) return false;
+      if (READ_ROUTES.has(p.path)) return false;
+      if (!get('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1', p.jobId)) return false;
+      let completed;
+      try { completed = lineCompleted(db, p.jobId, operationId); }
+      catch (error) {
+        if (error.unreadableJob === p.jobId) fail('peer_reconciliation_conflict', 503);
+        throw error;
+      }
       // A completed row is durable proof; checked.reserve still verifies the request's binding before replay.
-      if (get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND operationId = ? AND state = 'completed'", p.jobId, operationId)) return true;
+      if (completed || get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND operationId = ? AND state = 'completed'", p.jobId, operationId)) return true;
       const view = wireOperationView({ seller: p.seller, jobId: p.jobId, path: p.path });
       return view?.state === 'completed' && view.binding === wireOperationBinding(p);
     },
@@ -539,13 +589,46 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     try { if (keepsPurchase(job) !== false) return; } catch { return; }
     run('DELETE FROM kit_purchase_profiles WHERE job = ?', job);
   };
+  const unretiredJobs = (time, jobId) => db.prepare(`SELECT job FROM (SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled' AND admittedAt <= ? UNION SELECT jobId AS job FROM kit_job_holds) candidates
+      WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`)
+    .all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId])).map(row => row.job);
+  // One order in one transaction: its place, units, rows and line change together once the final check answers true. Any other answer, or an
+  // error, rolls all of it back. Returns true, false for an order that stays held, or undefined for one that is not due yet.
+  function retireUnpaidOrder(job, time) {
+    return immediate(() => {
+      let order, unpaid = false;
+      try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(job, order.seller); } catch { /* An unreadable order stays held. */ }
+      finalCheck = job;
+      try { retireSlotsWithin(time, job, { capacity: true, jobs: [] }); } finally { finalCheck = null; }
+      if (!reservationLedger.jobRetiredWithin(job)) return undefined;
+      const finish = unpaid ? closeUnpaidOrderWithin({ db, inspect: wireOperationView }, order, () => releaseWithin(job)) : null;
+      return finish !== null && finish(retainedReservationRead({ nonceWindowMs, nowMs: time })) === true;
+    }, returned => returned !== true);
+  }
+  // Retires every ended order that is due: unpaid orders one by one, then the others together. An order that stays held neither stops nor
+  // rolls back another, and a storage error leaves only after every order has had its turn.
+  function retireProvenOrders(time, jobId) {
+    const faults = [];
+    if (lineFor !== null && uint(time)) for (const job of unretiredJobs(time, jobId).filter(awaitsFinalCheck)) {
+      try {
+        // The ended session is an observation of its own: its closure is saved before the order's transaction begins.
+        const returned = sessionEnded(job) ? retireUnpaidOrder(job, time) : undefined;
+        if (returned === true) waiting.delete(job); else if (returned === false) reportHeld(job);
+      } catch (error) { reportHeld(job); faults.push(error); }
+    }
+    return faults;
+  }
+  function retireSlots(time, jobId, plan) {
+    const faults = retireProvenOrders(time, jobId);
+    transaction(() => retireSlotsWithin(time, jobId, plan));
+    if (faults.length > 0) throw faults[0];
+  }
   function retireSlotsWithin(time, jobId, plan) {
     if (!db.inTransaction) throw new TypeError('slot retirement needs the store transaction');
     if (!uint(time)) fail('peer_clock_invalid', 503); if (jobId !== undefined) requireJobId(jobId);
     // A job retired here gives its row back in the same transaction, whatever the caller planned.
     const retired = new Set();
-    for (const { job } of db.prepare(`SELECT job FROM (SELECT jobId AS job FROM kit_context_admissions WHERE state = 'settled' AND admittedAt <= ? UNION SELECT jobId AS job FROM kit_job_holds) candidates
-      WHERE NOT EXISTS (SELECT 1 FROM kit_slot_retirements r WHERE r.job = candidates.job AND r.job_retired = 1 AND r.context_retired = 1)${jobId === undefined ? '' : ' AND job = ?'}`).all(time - CHALLENGE_RATE_WINDOW_MS, ...(jobId === undefined ? [] : [jobId]))) {
+    for (const job of unretiredJobs(time, jobId)) {
       if (get("SELECT 1 FROM kit_context_admissions WHERE jobId = ? AND (state NOT IN ('settled', 'aborted') OR admittedAt > ?)", job, time - CHALLENGE_RATE_WINDOW_MS) ||
           get("SELECT 1 FROM kit_reservations WHERE jobId = ? AND (state NOT IN ('new', 'recover', 'completed', 'refused', 'reserving') OR at > ? OR (route = ? AND at > ?))", job, time - nonceWindowMs, CONTEXT, time - CHALLENGE_RATE_WINDOW_MS) ||
           !unstartedOnly(db, job, wireOperationView) ||
@@ -561,7 +644,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
           get("SELECT 1 FROM peer_effect_jobs m LEFT JOIN peer_effects e ON e.effect = m.effect WHERE m.job = ? AND e.state IS NULL", job) ||
           get("SELECT 1 FROM peer_effects e LEFT JOIN peer_effect_jobs m ON m.effect = e.effect WHERE m.effect IS NULL OR (m.job = ? AND e.state <> 'complete')", job) ||
           (admissions() && get('SELECT 1 FROM peer_context_admissions WHERE job = ? AND admitted_at > ?', job, time - CHALLENGE_RATE_WINDOW_MS)) ||
-          (!terminalForReclamation(job) && !closedUnstartedContext(db, job, CONTEXT))) continue;
+          (!terminalForReclamation(job) && (awaitsFinalCheck(job) || !closedUnstartedContext(db, job, CONTEXT)))) continue;
       run('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?, 1, 1) ON CONFLICT(job) DO UPDATE SET job_retired = 1, context_retired = 1', job);
       run('UPDATE kit_job_owners SET closed = 1 WHERE job = ?', job);
       if (get('SELECT 1 FROM peer_jobs WHERE job = ?', job)) retired.add(job);
@@ -613,8 +696,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   // (this store's own callers), the final liveness check is a no-op: the context route passes its own. `onIssueWithin` goes to the
   // ledger unchanged, to run inside its issue transaction.
   const challenges = Object.freeze({ ...ledger,
-    issue: (request, challengeScopeHash, authorization = NO_DELEGATION, onIssueWithin) => ledger.issue({ jobId: request?.jobId, buyer: request?.buyer },
-      challengeScopeHash, authorization, onIssueWithin) });
+    issue: (request, challengeScopeHash, authorization = NO_DELEGATION, onIssueWithin) => {
+      // The challenge ledger runs its capacity read inside its own transaction.
+      if (lineFor && !db.inTransaction) {
+        const faults = retireProvenOrders(now());
+        if (faults.length) throw faults[0];
+      }
+      return ledger.issue({ jobId: request?.jobId, buyer: request?.buyer }, challengeScopeHash, authorization, onIssueWithin);
+    } });
   // Profiles retain purchase identity without holding an execution slot.
   const retainedJobs = () => ledgerJobs('jobs');
   const reservationAccounting = createReservationAccounting({
@@ -673,13 +762,13 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     },
     close: () => db.close(),
   };
-  storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
+  storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
     terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }));
   return store;
 }
 
 /**
- * The one SQLite owner behind a store that `createSellerTransportStore` returned: `{ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retainedReservationCount, limits,
+ * The one SQLite owner behind a store that `createSellerTransportStore` returned: `{ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits,
  * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }`, where `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
  * limits the ledger enforces at issue. `sessionState({ jobId }, source)` is the one observation adapter: it answers a job's closure, else the
  * port's synchronous DACS-5 name or null, and keeps a terminal name (the closure and the capacity's release) with the work that saw it or,
@@ -687,7 +776,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
  * synchronous check for purchase work: `{ terminal, state }`, with the closure committed before a terminal answer; it throws a
  * TypeError inside a transaction and the persistence error when a closure cannot be written. `flushTerminalObservations()` commits the
  * observations a failed write left pending. `bindTerminalCleanup(fn)` is called once, by the purchase capacity; the adapter throws a
- * TypeError until then.
+ * TypeError until then. `closeUnpaidOrder(read)` binds the reader `(jobId) => ({ jobId, seller, proof, proven })` of proven unpaid orders.
+ * `retireSlots(time)` runs outside a transaction. It gives back their places, each in a transaction of its own, and then runs
+ * `retireSlotsWithin`, which leaves these orders alone.
  * For the seller's own admission modules, which run their reads and writes in that store's immediate transactions; it is not a
  * public export and grants no wire or lease authority. Throws a TypeError for anything else.
  */

@@ -88,7 +88,8 @@ async function runFixturePayment({ spec, t, onEvent, keepRetaining }) {
 
 async function runNativePayment({ spec, t, onEvent, keepRetaining }) {
   const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
-  const w = await nativePaymentWorld(t, { directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent });
+  let later = 0;
+  const w = await nativePaymentWorld(t, { walletNow: () => Date.now() + later, directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent });
   keepRetaining(w.retain);
   if (spec.retained === null) {
     const p = await w.purchase(), txHash = p.pay();
@@ -98,8 +99,15 @@ async function runNativePayment({ spec, t, onEvent, keepRetaining }) {
   }
   const p = await w.purchase({ resume: spec.job.jobId });
   const workRetained = (await w.work(p)) !== undefined;
+  let waiting;
+  if (spec.waitForConfirmation) {
+    const held = await p.claim(spec.job.txHash);
+    // The fixture enters walletBroadcasts before confirming or sending anything.
+    waiting = { status: held.status, signatures: w.counts.walletSignatures, broadcasts: w.counts.walletBroadcasts, writes: w.evidenceCreates(p) };
+    later = 600_000;
+  }
   const answer = await p.claim(spec.job.txHash);
-  return { delivered: answer.status, workRetained, answer };
+  return { delivered: answer.status, workRetained, answer, waiting, broadcasts: w.counts.walletBroadcasts };
 }
 
 async function runChild(specFile) {
@@ -183,7 +191,7 @@ export async function killAndClaimForAnother(t, { order, killAt }) {
  * Throws if the first child was not killed at `killAt` or the second did not finish; the directories are removed when the test ends.
  */
 export async function killAndReopen(t, { world, killAt }) {
-  const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt });
+  const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt, waitForConfirmation: world === 'native' && killAt === 'evidenceSigned' });
   const writesAt = (role) => events.filter((event) => event.name === 'write' && event.role === role).length;
   return { killed, reopened, grants,
     writes: Object.fromEntries(WRITE_ROLES.map(([, role]) => [role, writesAt(role)])),

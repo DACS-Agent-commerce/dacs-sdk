@@ -67,7 +67,7 @@ function fakeNode() {
     confirmAnswer: confirmed,
     /** What the node answers about the wallet's balance, its unit and the fees. */
     funds: {
-      account: async (): Promise<unknown> => ({ balance: 1_000n * OS_PER_DEM }),
+      account: async (): Promise<unknown> => ({ balance: 1_000n * OS_PER_DEM, nonce: chain.size }),
       network: async (): Promise<unknown> => ({
         forks: {
           osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
@@ -562,7 +562,7 @@ describe.each(WRITES)("$kind record write and the wallet's balance", ({ write })
 
   /** The node plainly refuses to confirm a write that its wallet cannot pay for. */
   function giveBalance(world: World, balance: bigint) {
-    world.node.funds.account = async () => ({ balance });
+    world.node.funds.account = async () => ({ balance, nonce: world.node.accountNonce() });
     world.node.confirmAnswer = balance >= COST ? confirmed : async (signed) => ({
       response: { data: { valid: false, message: "balance", transaction: { hash: signed.hash } } },
     });
@@ -668,13 +668,13 @@ describe("the cost of a record", () => {
     expect(Buffer.byteLength(JSON.stringify(data), "utf8")).toBe(bytes);
     const world = await openWorld();
     world.node.funds.parameters = async () => ({ networkFee, rpcFee });
-    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM - 1n });
+    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM - 1n, nonce: world.node.accountNonce() });
     const { adapter } = await startProcess(world);
     expect((await refusal(adapter.anchorWriteOnce("record-one", data, WAIT))).message)
       .toMatch(new RegExp(`the record costs ${dem * OS_PER_DEM} OS`));
     expect(world.node.signed).toEqual([]);
 
-    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM });
+    world.node.funds.account = async () => ({ balance: dem * OS_PER_DEM, nonce: world.node.accountNonce() });
     await adapter.anchorWriteOnce("record-one", data, WAIT);
     expect(world.node.signed).toHaveLength(1);
   });

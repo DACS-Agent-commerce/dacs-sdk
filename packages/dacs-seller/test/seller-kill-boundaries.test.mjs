@@ -61,7 +61,7 @@ const { evidenceAt, executeCounts } = await import('./helpers/effect-path-contro
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
 // A retained CREATE the source reports pending, so a read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
-const { RETAINED_JOB, countedRunCreate, pendingCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
+const { RETAINED_JOB, countedRunCreate, pendingCreate: retainedCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
 
 const PROPOSALS = '/dacs/v1/agreements/proposals';
 const STATE = '/dacs/v1/agreements/state';
@@ -197,6 +197,9 @@ test('KILL after approval and before signing: zero signatures', async (t) => {
   assert.notEqual(w.reservation(job.jobId), null, 'the route admitted the request before KILL appeared');
   assert.equal(w.effects(), effects, 'the pass made no effect signature after KILL appeared');
 });
+
+// Each stop cut needs a CREATE with its approval recorded and the confirmation wait elapsed.
+const pendingCreate = (t, stopped, options) => retainedCreate(t, stopped, { ...options, resendDue: true });
 
 test('KILL after signing and before broadcast: signed-held, zero transmissions', async (t) => {
   const world = await walletSessionWorld(t);
@@ -938,7 +941,7 @@ async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stoppe
     composed.push(options);
     p.w.controls.stopped = anchorStop(options.stopped);
     p.w.controls.runCreate = countedRunCreate(options.runCreate, p.counts);
-    // The fixture holds no approval ledger, so the finalize-time reconciliation the port awaits has nothing to do.
+    // Finalize before exposing the retained fixture to read-time recovery.
     return { ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, (...args) => p.w.open()[name](...args)])), reconcileApprovals: async () => {} };
   };
   try {
@@ -1614,7 +1617,7 @@ test('a signed CREATE withheld by a stop cannot be resent by read-time recovery 
   p.w.controls.runCreate = countedRunCreate(h.runCreate, p.counts);
   // The same publication with its ordinary authorize callback, a resend-enabled read, and the prior source and wallet lanes'
   // reconcilers (run by a publication of another job) each open the resend's pass under the recovery id; it consults the publication.
-  const again = await p.w.open().publish({ logicalAddress: p.input.logicalAddress, artifact: await p.w.artifact(RETAINED_JOB), artifactKind: p.input.artifactKind, authorize: () => true });
+  const again = await p.w.open().publish({ logicalAddress: p.input.logicalAddress, artifact: p.signed.signedTransaction.content.data[1].data, artifactKind: p.input.artifactKind, authorize: () => true });
   assert.equal(again.status, 'indeterminate', JSON.stringify(again));
   assert.equal(typeof (await p.read()).status, 'string', 'the read answers its readback');
   await assert.rejects(p.w.publish(p.w.open(), OTHER_JOB), { code: 'indeterminate', message: /source transaction requires readback \(pending\)/ });

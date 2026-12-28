@@ -51,8 +51,8 @@ export function lineCompleted(db, jobId, operationId) {
 }
 
 // Check the answers and proof before returning this order's place. The proof sees the allocation cleanup in this
-// transaction. Finish the returned check in this transaction so cleanup and the line take effect together.
-// The returned function checks the accounting again after all the caller's changes, before replacing any rows.
+// transaction, which belongs to this order alone. The returned function checks the accounting again after all the caller's changes, before
+// replacing any rows. Call it in this transaction and commit only on `true`: null or any other answer rolls the whole transaction back.
 export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, proven }, release) {
   if (!db.inTransaction) throw new TypeError('an unpaid order is closed in the store transaction');
   const rows = db.prepare('SELECT DISTINCT route, state FROM kit_reservations WHERE jobId = ?').all(jobId);
@@ -65,7 +65,8 @@ export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, 
       if ((state === 'completed' || (route === paths.context && ANSWERED.includes(state))) && answer !== 'completed') return null;
     }
   } catch { return null; }
-  const rollback = () => { if (release) db.exec('ROLLBACK TO unpaid_release; RELEASE unpaid_release'); };
+  // SQLite can end the whole transaction on a storage error, and the savepoint with it.
+  const rollback = () => { if (release && db.inTransaction) db.exec('ROLLBACK TO unpaid_release; RELEASE unpaid_release'); };
   if (release) {
     db.exec('SAVEPOINT unpaid_release');
     try { release(); } catch (error) { rollback(); throw error; }

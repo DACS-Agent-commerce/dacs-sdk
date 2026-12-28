@@ -101,7 +101,7 @@ function assertDeliveredOnce(own, record) {
   assertPaymentOnly(record.readback);
   // No approval names a block: the wallet fills it in while it signs.
   const approvals = own.run(() => world.ledger()).rows.filter(({ signAuthorized, artifactKind }) => signAuthorized && artifactKind === 'SettlementEvidence');
-  assert.deepEqual(approvals.map(({ retained, confirmed, outcome }) => [retained, confirmed, outcome]), [[true, 'approved', null]]);
+  assert.deepEqual(approvals.map(({ retained, confirmed, outcome }) => [retained, confirmed, outcome]), [[true, 'approved', 'spent']]);
   for (const { request } of own.run(() => world.ledger()).rows.filter((row) => row.request)) assert.equal(Object.hasOwn(request.content, 'referenceBlock'), false);
 }
 

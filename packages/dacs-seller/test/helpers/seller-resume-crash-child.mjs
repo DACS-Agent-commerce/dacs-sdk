@@ -5,6 +5,7 @@
 //   request (with `payment`, the logical address of a withheld payments CREATE, a payments request over that CREATE instead) with an
 //   explicit resume proof of `nonce`, and is killed as the sync of the proof ledger's directory completes after the proof's file was
 //   linked there: the proof is durably used and nothing was registered yet. Exits 1 if it was never killed;
+//   With `windowed: true` the node names its reference block window (asked-line-deployment.mjs);
 // - 'host-stop': the input is `{ jobId }`; drives a new job to its commitment request with KILL written into the data directory as
 //   the node answers the commitment CREATE's first confirmTx, reports the answer the buyer then loses, the world's snapshot and the
 //   commitment's history, and is killed;
@@ -25,7 +26,7 @@
 // - 'challenge-then-die': the input is `{ kept, jobId, retiredJob, advanceMs, deadlineSecAfterCommit }`; opens the saved world,
 //   advances the clock by `advanceMs`, answers a challenge for `jobId`, reports the status, row counts for `retiredJob` before
 //   and after the challenge, and the world's snapshot, and is killed with the database left open;
-// - 'policy-resume': the input is `{ kept, jobId, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
+// - 'policy-resume': the input is `{ kept, jobId, scope, head }`; in policy mode over a node whose last block is `head`, sends the job's commitment
 //   request with an explicit resume proof and reports the answer and the node's counts, or the code by which the directory was not opened.
 // The anchor's runCreate spy is loaded first, so the resume pass's input can be wrapped where the anchor is assembled.
 import { runCreateHooks } from './anchor-run-create-spy.mjs';
@@ -81,13 +82,18 @@ if (mode === 'resumed-write-die') {
   syncBuiltinESMExports();
 }
 
-const { ownKeyWorld, resumeHostWorld } = await import('./seller-resume-host-world.mjs');
+// With `windowed` in the input, the world runs on a listed node build with an execution window. That module loads before the wallet.
+const windowed = input.windowed === true ? await import('./asked-line-deployment.mjs') : null;
+const worlds = await import('./seller-resume-host-world.mjs');
 // The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
 const context = { after() {}, mock };
+const ownKeyWorld = (t, options) => worlds.ownKeyWorld(t, { ...listed, ...options });
+const resumeHostWorld = (t, options) => worlds.resumeHostWorld(t, { ...listed, ...options });
 const files = { dataDirectory, vetDirectory };
+const deployment = windowed?.windowDeployment(context), listed = windowed ? { deployment } : {};
 
 if (RESUME_CUTS.includes(mode)) {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deployment });
   const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
   report({ killed: false, answer: { status: answer.status, body: answer.body } });
   process.exit(1);
@@ -97,7 +103,7 @@ if (mode === 'included-before-settlement') {
   const { PAST_LEASE_MS } = await import('./seller-resume-host-world.mjs');
   const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy', prePaymentOpen: input.prePaymentOpen });
   await r.commit(input.jobId, { withhold: true });
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(input.windowed === true ? 2 * PAST_LEASE_MS : PAST_LEASE_MS);
   const policy = r.policy(), settle = policy.settle;
   policy.settle = async (request, outcome, ...rest) => {
     if (request.content.jobId === input.jobId && request.content.artifactKind === 'FinalityCommitmentRecord' && outcome === 'spent') {
@@ -118,7 +124,7 @@ if (mode === 'withheld-then-die') {
 }
 
 if (mode === 'challenge-then-die') {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deadlineSecAfterCommit: input.deadlineSecAfterCommit });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deadlineBlock: input.deadlineBlock, deadlineSecAfterCommit: input.deadlineSecAfterCommit });
   const db = new Database(join(dataDirectory, 'transport', 'transport.sqlite'));
   const jobRows = (job) => ({
     job: db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(job),
@@ -139,13 +145,14 @@ if (mode === 'policy-resume') {
   const { answerLastBlock } = await import('./seller-resume-host-world.mjs');
   const r = await ownKeyWorld(context, { files, stateFile, kept: input.kept, approval: 'policy' }).catch((error) => { report({ notOpened: error.code ?? error.message }); process.exit(0); });
   answerLastBlock(r, input);
-  const answer = await r.commit(input.jobId, { resume: true });
-  report({ answer: { status: answer.status, cause: answer.body.cause }, broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
+  const answer = await r.commit(input.jobId, { resume: input.scope });
+  report({ answer: { status: answer.status, cause: answer.body.cause }, proofUsed: r.ledgerHas(answer.proof),
+    broadcasts: r.broadcasts(input.jobId).length, effects: r.effects() });
   process.exit(0);
 }
 
 if (mode === 'claim-then-die') {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deployment });
   const resume = { nonce: input.nonce };
   const answer = input.payment ? await r.payment(input.jobId, { resume, address: input.payment }) : await r.commit(input.jobId, { resume });
   report({ killed: false, answer: { status: answer.status, body: answer.body }, ledger: r.ledgerFiles() });
@@ -168,7 +175,7 @@ if (mode === 'vet-die') {
   process.exit(1);
 }
 
-const r = await resumeHostWorld(context, { files, stateFile, vetResume: mode === 'vet-stop' });
+const r = await resumeHostWorld(context, { files, stateFile, vetResume: mode === 'vet-stop', deployment });
 const stoppedAt = mode === 'vet-stop' ? compositeVerificationAddress(input.jobId, r.world.signer.claim) : finalityCommitmentAddress(input.jobId);
 let stopped = false;
 r.world.addReply((row) => {

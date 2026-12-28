@@ -636,7 +636,7 @@ function withSessionHook(capabilities, hook) {
  * client's purchases again.
  */
 export async function createSellerSessionHostWorld(t, settings = {}) {
-  const { keyed = (built) => built, now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+  const { startHost = startSellerHost, keyed = (built) => built, now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
     receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
     deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined,
     producedText = () => 'A report bought from the seller session host world.' } = settings;
@@ -720,7 +720,7 @@ export async function createSellerSessionHostWorld(t, settings = {}) {
     others.push(another);
     return another;
   };
-  host = await startSellerHost({ dataDirectory, buildCapabilities });
+  host = await startHost({ dataDirectory, buildCapabilities });
   holds = authorityHolds({ addresses, trace: publishTrace, replies });
   const driverInputs = { host, listing, signer, now, port, anchored, payments, addresses, evidence: paid.evidence };
   // The buyer's jobs; renewBuyer() starts them again, with a fresh discovery proof, once the test clock has moved on.

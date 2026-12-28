@@ -5,6 +5,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_SESSION_PATHS, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { signerReservationKey } from '../../packages/dacs-client/src/wallet/signer-reservation.mjs';
@@ -44,13 +45,21 @@ test('one installed seller with delegated sessions delivers two successive purch
   assert.ok(last.logicalAddress.startsWith(`dacs4:payment:${secondJob}:`));
   const journal = openDurableWalletJournal({ path: join(dataDirectory, SELLER_ISSUANCE_JOURNALS[0]), mode: 'open' });
   try {
-    const { active } = await journal.get(signerReservationKey(TP1_APPROVED_IDENTITY_RECORD, last.from));
-    assert.equal(active?.operationKey, last.logicalAddress, 'the second job still holds the signer');
-    assert.equal(active.signed.txHash, last.hash, 'the reservation holds the second evidence CREATE');
+    const { active, floor } = await journal.get(signerReservationKey(TP1_APPROVED_IDENTITY_RECORD, last.from));
+    assert.deepEqual([active, floor], [null, last.nonce + 1], 'executed evidence advances the signer past its nonce');
     const { rows } = parsePolicyLedger(readFileSync(join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE), 'utf8'));
-    const approval = rows.find(row => row.retained && row.reservationId === active.approvalId);
-    assert.equal(approval?.jobId, secondJob);
-    assert.equal(approval.outcome, null, 'the second evidence approval is still open');
+    const approvals = rows.filter(row => row.retained && row.signAuthorized && row.artifactKind === 'SettlementEvidence');
+    assert.deepEqual(approvals.map(row => [row.jobId, row.request.content.logicalAddress, row.request.content.nonce, row.confirmed, row.outcome]),
+      evidence.map((tx, i) => [i === 0 ? result.outcome.jobId : secondJob, tx.logicalAddress, tx.nonce, 'approved', 'spent']));
+    // The signer has finished. The evidence journal still identifies both exact signed CREATEs.
+    const db = new DatabaseSync(join(dataDirectory, 'seller-payment-evidence.sqlite'), { readOnly: true });
+    try {
+      const kept = db.prepare('SELECT tx_hash, signed_transaction FROM evidence_creates WHERE logical_address = ? AND superseded_at IS NULL');
+      for (const tx of evidence) {
+        const saved = kept.get(tx.logicalAddress);
+        assert.deepEqual([saved.tx_hash, JSON.parse(saved.signed_transaction).hash], [tx.hash, tx.hash]);
+      }
+    } finally { db.close(); }
   } finally { journal.close(); }
 
   // Discovery reads can recur as the buyer refreshes its proof; every other exchange uses a session route, and a begin answered 200.

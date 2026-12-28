@@ -9,6 +9,7 @@ import { gateWorld, openPass } from './helpers/effect-gate-world.mjs';
 import { adapterWorld, assertNothingSent, evidenceInput, recordOf, releasedIds } from './helpers/payment-evidence-adapter-world.mjs';
 const { Demos } = await (await import('../src/wallet/node-demos-loading.mjs')).loadNodeDemos();
 const { createPaymentEvidenceCreateAdapter } = await import('../src/wallet/node-payment-evidence-adapter.mjs');
+const { networkIdentityRecord } = await import('../src/util/network-selection.mjs');
 
 const settle = () => new Promise(resolve => setImmediate(resolve));
 const carries = expected => error => causeChain(error).some(link => link.code === expected);
@@ -68,7 +69,7 @@ for (const [title, change, refusal] of CHANGES) {
 
   test(`the payment-evidence adapter refuses to sign, ask or send ${title}, before it looks at the input`, async t => {
     const own = await ownNetwork(t), other = await ownNetwork(t);
-    const adapter = own.run(() => createPaymentEvidenceCreateAdapter({ demos: { getAddress: () => `0x${'1'.repeat(64)}` }, transportBinding: {}, isWalletLocked: () => false }));
+    const adapter = own.run(() => createPaymentEvidenceCreateAdapter({ pins: networkIdentityRecord(), demos: { getAddress: () => `0x${'1'.repeat(64)}` }, transportBinding: {}, isWalletLocked: () => false }));
     await assert.rejects(own.run(() => adapter.signCreate({})), { code: 'signer_input_invalid' }, 'under its own profile the input is what is refused');
     if (change === 'ended') await own.close();
     for (const member of ['signCreate', 'approveAhead', 'approveSendAhead', 'broadcast']) {

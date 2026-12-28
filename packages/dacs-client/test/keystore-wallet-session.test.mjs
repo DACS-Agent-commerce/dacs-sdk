@@ -301,7 +301,10 @@ test('a real keystore native and CREATE request without a permit refuse before e
   for (const view of views) {
     for (const request of [w.request(), create]) {
       for (const send of [() => view.request(request), () => view.request(request, { paidApproval: {} }), () => inPlainPass(w, () => view.request(request, { paidApproval: {} }))]) {
-        assert.deepEqual(await send(), { success: false, data: null, error: { code: 'paid_approval_required', message: 'a keystore paid write needs a one-use approval of its prepared content; nothing was signed or sent' } });
+        const message = request === create
+          ? 'a keystore paid write needs a one-use approval of its prepared content; nothing was signed or sent'
+          : 'a keystore paid write needs a one-use approval of its prepared content. The payment outcome is open. Check the original purchase and do not pay again.';
+        assert.deepEqual(await send(), { success: false, data: null, error: { code: 'paid_approval_required', message } });
       }
     }
   }

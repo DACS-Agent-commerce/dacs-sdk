@@ -56,6 +56,20 @@ export function receiptBlockNumber(receipt) {
 }
 
 /**
+ * Extracts every `{ hash, signatureDomain }` pair saved on a journal row,
+ * including top-level fields, `active.signed`, `expiredCommitment` and `withheldVet`.
+ */
+export function savedSignatureDomainEntries(row) {
+  if (!row || typeof row !== 'object') return [];
+  const entries = [];
+  if (row.signatureDomain !== undefined) entries.push({ hash: row.hash, signatureDomain: row.signatureDomain });
+  if (row.active?.signed?.signatureDomain !== undefined) entries.push({ hash: row.active.signed.txHash, signatureDomain: row.active.signed.signatureDomain });
+  if (row.expiredCommitment?.signatureDomain !== undefined) entries.push({ hash: row.expiredCommitment.hash, signatureDomain: row.expiredCommitment.signatureDomain });
+  if (row.withheldVet?.signatureDomain !== undefined) entries.push({ hash: row.withheldVet.hash, signatureDomain: row.withheldVet.signatureDomain });
+  return entries;
+}
+
+/**
  * Indexes kept signature domains by transaction hash from source and wallet journal rows.
  * A hash whose kept domain is malformed or disagrees across rows maps to `null` (refused).
  * Rows without a `signatureDomain` field are omitted and default to `BARE_HASH_DOMAIN` on lookup.
@@ -71,10 +85,7 @@ export function indexKeptSignatureDomains(sourceRows, walletRows) {
     else if (prior === null || !sameSignatureDomain(prior, parsed)) domains.set(hash, null);
   };
   for (const [, row] of [...sourceRows, ...walletRows]) {
-    if (row && typeof row === 'object') {
-      record(row.hash, row.signatureDomain);
-      record(row.active?.signed?.txHash, row.active?.signed?.signatureDomain);
-    }
+    for (const entry of savedSignatureDomainEntries(row)) record(entry.hash, entry.signatureDomain);
   }
   return domains;
 }
@@ -90,7 +101,7 @@ export const keptCreates = (readRows) => (projection, logicalAddress) => async (
   try {
     const rows = (await readRows()).filter(([, row]) => row !== null && typeof row === 'object'), { hash, content } = projection, write = content.data?.[1];
     const [intent, ...others] = rows.filter(([key, row]) => key.startsWith('demo/artifact/') && row.input?.logicalAddress === logicalAddress).map(([, row]) => row);
-    if (!intent || others.length > 0 || (intent.hash ?? hash) !== hash || intent.supersedes?.hash === hash) return false;
+    if (!intent || others.length > 0 || (intent.hash ?? hash) !== hash || intent.supersedes?.hash === hash || intent.supersedes?.earlier?.includes(hash)) return false;
     const form = indexKeptSignatureDomains(rows, [['intent', { ...intent, hash }]]).get(hash);
     const signed = rows.filter(([, row]) => row.hash === hash && row.signedTransaction).map(([, row]) => canonicalize(row.signedTransaction));
     return (form === undefined || form === BARE_HASH_DOMAIN) && signed.length > 0 && signed.every((bytes) => bytes === canonicalize(projection))
@@ -147,9 +158,17 @@ export function createAnchorProjectionChecker({ owner, sourceCapability, readNet
   }
 
   function domainFromRow(row, hash) {
-    if (row && Object.hasOwn(row, 'signatureDomain')) {
-      try { return signatureDomainFromSavedRecord(row.signatureDomain); }
-      catch { return null; }
+    const entries = savedSignatureDomainEntries(row).filter((entry) => hash === undefined || entry.hash === undefined || entry.hash === hash);
+    if (entries.length > 0) {
+      let domain;
+      try {
+        for (const entry of entries) {
+          const parsed = signatureDomainFromSavedRecord(entry.signatureDomain);
+          if (domain === undefined) domain = parsed;
+          else if (!sameSignatureDomain(domain, parsed)) return null;
+        }
+      } catch { return null; }
+      return domain;
     }
     const kept = hash ? keptDomains.get(hash) : undefined;
     return kept === undefined ? BARE_HASH_DOMAIN : kept;

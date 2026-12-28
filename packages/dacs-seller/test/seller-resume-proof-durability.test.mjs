@@ -1,5 +1,6 @@
 // The explicit resume proof ledger through the real host: what it creates under the data directory, the syncs that make a used
 // proof durable before anything is registered, and every create and sync failure at startup and at a claim.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { createRequire, syncBuiltinESMExports } from 'node:module';
 import { dirname, join } from 'node:path';
@@ -103,8 +104,9 @@ test('every directory the resume composition creates for proof consumption is ma
   // unused unless its file was linked, when the same proof then answers explicit_resume_used; a fresh proof then resumes once,
   // after the claim synced the directory and its parent again, and its file is synced before anything registers. Each fault has
   // its own world: the host world's jobs commit only near its start time.
+  const deployment = windowDeployment(t);
   for (const label of ['create', 'directory sync', 'parent sync', 'file create', 'file sync', 'directory sync after the link']) {
-    const r = await ownKeyWorld(t);
+    const r = await ownKeyWorld(t, { deployment });
     const data = r.files.dataDirectory, proofs = join(data, 'resume-proofs'), fault = claimFaults(proofs, data).find(([name]) => name === label)[1];
     const jobId = resumeJob(41);
     const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));

@@ -63,7 +63,7 @@ test('P06 CI wiring: ci.yml gains exactly one `run: npm run kit-client:test` ste
   const plan = await shardPlan();
   for (const event of ['pull_request', 'push', 'merge_group', 'workflow_dispatch']) {
     assert.deepEqual(plan(event).filter((entry) => entry.suite === 'kit-client').map((entry) => [entry['node-version'], entry.shard]),
-      [['22', '1/3'], ['22', '2/3'], ['22', '3/3']], event);
+      [['22', '1/4'], ['22', '2/4'], ['22', '3/4'], ['22', '4/4']], event);
   }
   assert.equal(stepsRunning(SELLER_STEP, jobs.flatMap((job) => job.steps)).length, 1);
   const { steps } = jobs.find((job) => job.steps.includes(harness[0]));

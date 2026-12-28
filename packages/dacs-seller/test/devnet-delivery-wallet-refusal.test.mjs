@@ -7,12 +7,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
-import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
 import {anchorFixture} from './helpers/anchor-isolated-fixture.mjs';
 import {ebWorld} from './helpers/effect-boundary-fixture.mjs';
 import {privateModule} from './helpers/private-module.mjs';
+import {signedHistory,signedTransaction} from './helpers/signed-history.mjs';
+import {nativeWalletLaneKey} from '@kynesyslabs/dacs-client/wallet/effect-history';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
 import {createDevnetDemoDeliveryCapability} from '../src/devnet-demo/native-delivery.mjs';
 import {isProvenUnsignedAbsence,readNativeDemDelivery,submitNativeDemDelivery} from '../src/dacs/native-dem-delivery-consumer.mjs';
@@ -108,12 +109,10 @@ test('a Deliverable CREATE stopped before its signature is signed after the stop
   const submit=()=>submitNativeDemDelivery(capability(w.open()),input).then(()=>null,(error)=>error.code);
   eb.control.stopped=true;
   assert.equal(await submit(),'seller_stopped');
-  if(kept){
-   const lane=nativeWalletLaneKey(w.source.pins,w.owner),bytes=Buffer.from(JSON.stringify({hash:'a'.repeat(64)})),artifactHash=core.sha256Hex(bytes),passId='TEST-pass';
-   await w.sourceJournal.put(`eb/${encodeURIComponent(lane)}/${artifactHash}/${passId}/signed`,{lane,artifactHash,passId,state:'signed',operationId,bytes:bytes.toString('base64')});
-  }
+  if(kept)await w.sourceJournal.put(...signedHistory(signedTransaction({from:w.owner,nonce:1}),{lane:nativeWalletLaneKey(w.source.pins,w.owner),operationId,states:['signed']})[0]);
   eb.control.stopped=false;
-  assert.equal(await submit(),kept?'seller_stopped':null);
+  // The kept signature is no CREATE of this delivery: it is refused before anybody is asked, and the stop stays.
+  assert.equal(await submit(),kept?'indeterminate':null);
   assert.deepEqual([(await suspensions.latest(operationId)).state,walletRequests],kept?['suspended',0]:['resumed',1],`signature kept: ${kept}`);
  }
 });
@@ -145,6 +144,36 @@ test('a Deliverable CREATE stopped before its signature refuses indeterminate an
   eb.control.stopped=false;
   assert.equal(await submit(),'indeterminate',label);
   assert.deepEqual([(await suspensions.latest(operationId)).state,walletRequests],['suspended',0],label);
+ }
+});
+
+test('a Deliverable CREATE whose dispatch history has a gap once it is approved does not clear its suspension, and one with a whole history does', async () => {
+ for (const gap of [true, false]) {
+  const {w,input,capability}=await composed(),marks=[],lane=nativeWalletLaneKey(w.source.pins,w.owner);
+  w.controls.request=refuse('internal_error');
+  w.controls.runCreate=Object.assign(async(op,work)=>{marks.push(op.resumesUnsigned);return work({guardedSigner:sign=>sign});},{recordStoppedBeforePass:()=>{}});
+  const other=signedTransaction({from:w.owner,nonce:1,reference_block:1});
+  w.controls.approval=async()=>{
+   const [[key,{operationId,...record}]]=signedHistory(other,{lane,operationId:'demo/artifact/TEST-other',states:['signed']});
+   await w.sourceJournal.put(key,gap?record:{...record,operationId});
+  };
+  await submitNativeDemDelivery(capability(w.open()),input);
+  assert.deepEqual(marks,[!gap],`gap: ${gap}`);
+  if(gap)await assert.rejects(submitNativeDemDelivery(capability(w.open()),input),{code:'indeterminate',message:/^it is unknown whether this CREATE was signed/},'opened again');
+  else {
+   // A complete history proves this operation unsigned. The other signature still owns the number.
+   w.source.binding=async()=>({disposition:'pending'});
+   const held=await submitNativeDemDelivery(capability(w.open()),input);
+   assert.equal(held.status,'indeterminate');
+   assert.match(held.reason,new RegExp(other.hash));
+   assert.deepEqual(marks,[true]);
+   assert.equal(w.captured.length,1);
+   w.controls.nonce=1;
+   w.source.binding=async({hash})=>{assert.equal(hash,other.hash);return {disposition:'included',receipt:{hash},nonce:1};};
+   await submitNativeDemDelivery(capability(w.open()),input);
+   assert.deepEqual(marks,[true,true],'opened again');
+   assert.deepEqual(w.captured.map(({transaction})=>transaction.content.nonce),[1,2]);
+  }
  }
 });
 

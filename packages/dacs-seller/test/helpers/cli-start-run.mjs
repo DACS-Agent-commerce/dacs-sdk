@@ -19,14 +19,14 @@ export const { startEvidence } = await import('./cli-start-evidence-stand-in.mjs
 export { fixtureIdentity, runStart };
 
 /**
- * Until `t` ends, `Date.now` answers the fixture clock and `fetch` answers the fixture node's endpoint from `world.node`, passing
- * every other URL (the host's loopback) through. Both are plain functions: the kit refuses a proxied clock, which a node:test
- * mock is.
+ * Until `t` ends, `Date.now` answers the fixture clock and `fetch` answers the fixture node's endpoint, or that of
+ * `startEvidence.deployment`, from `world.node`, passing every other URL (the host's loopback) through. Both are plain functions: the
+ * kit refuses a proxied clock, which a node:test mock is.
  */
 export function useWorldNode(t, world) {
-  const { now } = Date, loopback = globalThis.fetch;
-  Date.now = () => T0;
-  globalThis.fetch = (url, init) => (String(url).startsWith(ENDPOINT) ? world.node.fetch(url, init) : loopback(url, init));
+  const { now } = Date, loopback = globalThis.fetch, endpoint = startEvidence.deployment?.endpoint ?? ENDPOINT;
+  Date.now = () => T0 + (world.wall?.offsetMs ?? 0);
+  globalThis.fetch = (url, init) => (String(url).startsWith(endpoint) ? world.node.fetch(url, init) : loopback(url, init));
   t.after(() => { Date.now = now; globalThis.fetch = loopback; });
 }
 

@@ -421,3 +421,50 @@ for (const switched of ['Listing', 'commitment', 'Deliverable', 'delivery eviden
     assert.equal(ctx.walletCalls(), 4, 'nothing is signed again');
   });
 }
+
+test('anchorJournal.put routes key-call and number-lock keys to shared keys over a real file while keeping the wallet lane prefixed', async t => {
+  const { mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { join } = await import('node:path');
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+  const dir = mkdtempSync(join(tmpdir(), 'anchor-key-row-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const path = join(dir, 'artifact.sqlite');
+  let journal = openDurableWalletJournal({ path, mode: 'create' });
+  const journalId = journal.journalId;
+  t.after(() => journal.close());
+  const f = await anchorFixture();
+  let capturedJournal;
+  assembleArtifactAnchor({
+    sourceCapability: f.source, journal, network: f.source.pins.network,
+    signer: seller, binding: {}, observeIdentity: async () => f.source.pins.chainIdentity,
+    runCreate: Object.assign(async (_op, work) => work({ guardedSigner: s => s }), { recordStoppedBeforePass: () => {} }),
+    qualify: async () => {}, stopped: () => false,
+    withheldReopen: { register: () => {}, reopen: async () => {}, eligibility: async () => ({}) },
+    walletFactory: ({ anchorJournal }) => {
+      capturedJournal = anchorJournal;
+      return {
+        request: async () => ({ success: false }),
+        getPublicAccount: () => ({ address: f.owner }),
+        getWriteProfile: () => ({ demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY } }),
+      };
+    },
+  }, { reader: f.controls.reader, signRpc: null });
+  const laneKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner]);
+  const callKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner, 'stor-' + '1'.repeat(40)]);
+  const lockKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner, 7]);
+  const callRow = { stage: 'request-taken', requestHash: 'a'.repeat(64), nonce: 7, requestId: 'r1' };
+  const walletRow = { stage: 'broadcast-started', hash: 'b'.repeat(64), nonce: 7 };
+  await capturedJournal.withWalletLock(lockKey, () => capturedJournal.put(callKey, callRow));
+  assert.deepEqual(await capturedJournal.get(callKey), callRow);
+  assert.deepEqual(await journal.get(callKey), callRow);
+  assert.equal(await journal.get(`demo/wallet/${callKey}`), undefined);
+  await capturedJournal.withWalletLock(laneKey, () => capturedJournal.put(laneKey, walletRow));
+  assert.deepEqual(await capturedJournal.get(laneKey), walletRow);
+  assert.deepEqual(await journal.get(`demo/wallet/${laneKey}`), walletRow);
+  assert.equal(await journal.get(laneKey), undefined);
+  journal.close();
+  journal = openDurableWalletJournal({ path, mode: 'open', expectedJournalId: journalId });
+  assert.deepEqual(await journal.get(callKey), callRow);
+  assert.deepEqual(await journal.get(`demo/wallet/${laneKey}`), walletRow);
+});

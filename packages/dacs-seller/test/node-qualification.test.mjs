@@ -2,6 +2,8 @@
 // deployment evidence must match a reviewed build of the shipped QUALIFIED_NODE_BUILDS, the bound endpoint and chain, and be
 // current; the node's own version answer must agree on an unchanged connection. The client effect gate runs the check first in
 // every pass, before each transaction signature and each confirmTx and broadcastTx; the artifact anchor runs it as a preflight.
+import { restartOnWindowBuild } from './helpers/window-evidence-world.mjs';
+import { showDrop } from './helpers/dropped-create.mjs';
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
@@ -12,9 +14,10 @@ import { installNoNetworkTrap } from './helpers/no-network-trap.mjs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { api, ENDPOINT, evidenceInput, finalization, inWalletPass, jsonResponse, ok, preparedWrite, privateDataDirectory, replayNode, replyTo, restartedWorld,
   runWalletChild, sellerApproval, sellerWalletWorld, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { answerDropped } from './helpers/dropped-write-node.mjs';
 import { mnemonicSigner, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
-import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
+import { makeResendDue, mirrorSeededTry } from './helpers/seller-publish-seeder.mjs';
 import { journalOverAdapter, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { EVIDENCE_MAX_AGE_MS, qualificationInputs, signedDeploymentRecord, testDeployerKey } from './helpers/qualification-inputs.mjs';
@@ -123,8 +126,11 @@ async function listingPath(world, chain) {
     }
   };
   const retained = async () => (await transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction)?.[1].signedTransaction;
-  const resend = async (signedTransaction) => {
-    await makeResendDue({ transport }, signedTransaction.hash);
+  const resend = async (signedTransaction, { dropped = true } = {}) => {
+    const session = { transport, address: world.wallet.address };
+    await makeResendDue(session, signedTransaction.hash);
+    await mirrorSeededTry(session, signedTransaction.hash);
+    if (dropped) showDrop(world.node, signedTransaction.hash);
     return chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
       signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
   };
@@ -456,9 +462,15 @@ test('payment-evidence signing and its confirm and broadcast transmissions, arti
   assert.ok(signedTransaction, 'the transport retained the signed CREATE');
   const recoverySeen = [];
   recovering.controls.onRead = () => { recoverySeen.push([recovering.signatures.length, recovering.node.confirms.length, recovering.node.broadcasts.length]); };
+  const unknown = await listing.resend(signedTransaction, { dropped: false });
+  assert.equal(unknown?.reason, 'write_not_clearly_unknown', 'a missing Listing alone does not permit a resend');
+  assert.deepEqual(recoverySeen, [], 'an unknown status stops recovery before qualification');
   assert.equal((await listing.resend(signedTransaction))?.disposition, 'pending');
   assert.deepEqual(recoverySeen, [[1, 1, 1], [1, 2, 1]], 'recovery: before its confirmation and before its resend, with nothing signed again');
   assert.equal(recovering.node.broadcasts.length, 2);
+  assert.deepEqual(recovering.node.broadcasts, [signedTransaction, signedTransaction]);
+  assert.equal((await listing.resend(signedTransaction))?.noResend, true, 'another drop cannot permit a third send');
+  assert.deepEqual([recovering.signatures.length, recovering.node.confirms.length, recovering.node.broadcasts.length], [1, 2, 2]);
 
   // The publish-entry check is the same step run outside any pass: its answer authorizes no later pass.
   const preflighted = await gatedWorld(t);
@@ -577,7 +589,7 @@ test('on real confirm/broadcast and recovery egress, revoke a participant or cha
     // The first broadcast's answer is lost: it may have been dispatched.
     loseBroadcastAnswer(world);
     await refusalOf(chain.ensure());
-    world.node.reply = null;
+    answerDropped(world.node);
     const kept = await chain.kept();
     assert.ok(kept, `${label}: the signed bytes are kept`);
     const before = { ...world.effects(), history: await world.history() };
@@ -632,20 +644,34 @@ test('kill during post-intent qualification then reopen under drift and preserve
   const killed = await runWalletChild('qualify:3', directory, stateDirectory);
   assert.equal(killed.signal, 'SIGKILL', killed.stderr);
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await restartedWorld(t, directory, stateDirectory);
-  const history = await compositionHistory(world.wallet);
-  const sentBefore = world.node.broadcasts.length;
-  assert.equal(sentBefore, 0, 'the child was killed before its broadcast');
-  nodeVersionReply(world.node, OTHER_VERSION);
-  const drifted = await reconcileEvidence(world).then((answer) => ({ answer }), (error) => ({ error }));
-  assert.ok(drifted.error ? qualificationRefusal(drifted.error)?.details === 'node_build_drift' : drifted.answer.status === 'pending', JSON.stringify(drifted.answer ?? causeChain(drifted.error).map((link) => link.code)));
-  assert.equal(world.node.broadcasts.length, sentBefore, 'nothing is sent under drift');
-  assert.equal(signatures.length, 0, 'nothing is signed again');
-  assert.deepEqual((await compositionHistory(world.wallet)).filter((row) => history.includes(row)), history, 'the earlier dispatch history is kept');
-  world.node.reply = null;
-  const replay = await reconcileEvidence(world);
+  let confirmed;
+  // Check drift on the shipped deployment. Close it before reopening on the window build.
+  await t.test('the drifted build cannot send the kept evidence', async t => {
+    const world = await restartedWorld(t, directory, stateDirectory);
+    const history = await compositionHistory(world.wallet);
+    const sentBefore = world.node.broadcasts.length;
+    assert.equal(sentBefore, 0, 'the child was killed before its broadcast');
+    confirmed = world.node.confirms.length;
+    nodeVersionReply(world.node, OTHER_VERSION);
+    const drifted = await reconcileEvidence(world).then((answer) => ({ answer }), (error) => ({ error }));
+    assert.ok(drifted.error ? qualificationRefusal(drifted.error)?.details === 'node_build_drift' : drifted.answer.status === 'pending', JSON.stringify(drifted.answer ?? causeChain(drifted.error).map((link) => link.code)));
+    assert.equal(world.node.broadcasts.length, sentBefore, 'nothing is sent under drift');
+    assert.equal(signatures.length, 0, 'nothing is signed again');
+    assert.deepEqual((await compositionHistory(world.wallet)).filter((row) => history.includes(row)), history, 'the earlier dispatch history is kept');
+  });
+  const world = await restartOnWindowBuild(t, directory, stateDirectory);
+  const held = await reconcileEvidence(world);
+  assert.equal(held.status, 'pending');
+  assert.match(held.reason, /waiting for its next confirmation/);
+  assert.deepEqual([world.node.confirms.length, signatures.length, world.node.broadcasts.length], [confirmed, 0, 0]);
+  const { clock } = world.options;
+  clock.now = () => T0 + 600_000;
+  showDrop(world.node, world.node.confirms[0].hash);
+  const replay = await inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(evidenceInput(world)),
+    { deadline: clock.now() + 10_000 });
   assert.equal(replay.status, 'rebroadcast', JSON.stringify(replay));
   assert.equal(signatures.length, 0, 'the replay sends the kept bytes');
+  assert.deepEqual(world.node.broadcasts, [world.node.confirms[0]]);
   assert.equal(world.node.broadcasts.length, 1);
 });
 
@@ -682,7 +708,7 @@ test('a payment-evidence broadcast with signed bytes retained and evidence older
   const chain = productionChain(world);
   loseBroadcastAnswer(world);
   await refusalOf(chain.ensure());
-  world.node.reply = null;
+  answerDropped(world.node);
   const kept = await chain.kept();
   assert.ok(kept, 'the signed bytes are kept');
   const sent = world.effects();

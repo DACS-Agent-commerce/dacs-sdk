@@ -1,0 +1,68 @@
+// Read the effect records from the same journal snapshot as the payment intents.
+import { isDeepStrictEqual } from 'node:util';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { decodeSignedTransaction } from '../wallet/devnet-native-transport.mjs';
+import { createEffectHistory, nativeWalletLaneKey, operationMetadata } from '../wallet/effect-history.mjs';
+import { classifyDispatchHistory, closedEnd, completePaymentPasses, provenEnd, stoppedAtItsRows, withheldRow } from '../wallet/native-dispatch-history.mjs';
+
+function withheld(row) {
+  if (row.closing === undefined) return withheldRow(row);
+  // A finished closing records the proven block and nonce fence in place of the temporary marker.
+  const block = row.closing?.block;
+  return closedEnd(row) !== null && row.closing?.stage === undefined
+    && Number.isSafeInteger(block?.number) && block.number >= 0 && typeof block.hash === 'string' && /^[a-f0-9]{64}$/.test(block.hash)
+    && isDeepStrictEqual(row.failure, { blockNumber: block.number, nonceFence: row.nonce - 1 });
+}
+
+// Each operation and transaction hash must name just one artifact on this lane.
+// Read every signed pass before using its records as evidence for a payment.
+export function laneArtifacts(records, address) {
+  const artifacts = new Map(), operations = new Map(), hashes = new Map();
+  for (const record of records) {
+    const { artifactHash, operationId, passId, state, bytes } = record;
+    if (typeof operationId !== 'string' || !operationId) return null;
+    if (operations.has(operationId) && operations.get(operationId) !== artifactHash) return null;
+    operations.set(operationId, artifactHash);
+    if (!artifacts.has(artifactHash)) artifacts.set(artifactHash, { records: [], passes: new Map() });
+    const artifact = artifacts.get(artifactHash);
+    if (state === 'signed') {
+      const tx = decodeSignedTransaction(bytes);
+      const text = JSON.stringify(tx);
+      if (Buffer.from(text).toString('base64') !== bytes || sha256Hex(text) !== artifactHash
+        || tx?.content?.from !== address || !Number.isSafeInteger(tx.content.nonce) || typeof tx.hash !== 'string' || !/^[a-f0-9]{64}$/.test(tx.hash)) return null;
+      if (hashes.has(tx.hash) && hashes.get(tx.hash) !== artifactHash) return null;
+      hashes.set(tx.hash, artifactHash);
+      if (artifact.passes.has(passId)) return null;
+      artifact.passes.set(passId, operationMetadata(record));
+    } else if (!isDeepStrictEqual(artifact.passes.get(passId), operationMetadata(record))) return null;
+    artifact.records.push(record);
+  }
+  return artifacts;
+}
+
+export async function withheldPayments({ rows, intents, laneRow }, pins, address) {
+  const proofs = new Map();
+  const broadcastEnded = row => row.hash === laneRow?.hash && ['broadcast-started', 'broadcast-answered'].includes(row.closing?.stage)
+    && provenEnd(row, row.signedTransaction, pins, row.nonce) && provenEnd(laneRow, row.signedTransaction, pins, row.nonce);
+  if (!intents.some(([, row]) => withheld(row) || broadcastEnded(row))) return proofs;
+  const lane = nativeWalletLaneKey(pins, address);
+  const history = createEffectHistory({ journal: { entries: () => rows } });
+  const artifacts = laneArtifacts(await history.readLane({ lane }), address);
+  if (!artifacts) return proofs;
+  for (const [, row] of intents) {
+    const ended = broadcastEnded(row);
+    if (!ended && (!withheld(row) || (laneRow?.hash === row.hash && !withheld(laneRow)))) continue;
+    const text = JSON.stringify(row.signedTransaction);
+    const records = artifacts.get(sha256Hex(text))?.records;
+    if (!records || !pins.pinVersion || records.some(record => record.pinVersion !== pins.pinVersion)) continue;
+    // A broadcast needs both its own completed proof and its signed confirmation history.
+    if (ended) {
+      const confirmed = reply => reply?.result === 200 && reply.response?.data?.valid === true
+        && JSON.stringify(reply.response.data.transaction) === text;
+      if (!completePaymentPasses(records, confirmed, row.closing.stage)) continue;
+    } else if (!stoppedAtItsRows(records) || classifyDispatchHistory(records).status !== 'never-transmitted') continue;
+    const bytes = Buffer.from(text).toString('base64');
+    if (records.every(record => record.state !== 'signed' || record.bytes === bytes)) proofs.set(row.hash, records);
+  }
+  return proofs;
+}

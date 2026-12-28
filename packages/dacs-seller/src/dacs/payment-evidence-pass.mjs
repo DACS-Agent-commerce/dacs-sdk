@@ -68,12 +68,12 @@ export function createPaymentEvidencePass({ runCreate, adapter }) {
       assertAuthorization(authorize);
       return askedAhead(signal, authorize, () => adapter.approveSendAhead(retained, { signal }), keptBytesAskWindow());
     },
-    async broadcast(retained, { signal, approval, authorize, jobId } = {}) {
+    async broadcast(retained, { signal, approval, authorize, jobId, afterRefusal } = {}) {
       assertKitOperationAdmitted('paymentEvidence.broadcast');
       assertAuthorization(authorize);
       assertApprovalHold(approval);
       const op = passFor(`payment-evidence-send-${retained.txHash}`, `job-${jobId}`, authorize, approval);
-      return runCreate(op, () => { signal.throwIfAborted(); return adapter.broadcast(retained, { signal, approval }); });
+      return runCreate(op, () => { signal.throwIfAborted(); return adapter.broadcast(retained, { signal, approval, ...(afterRefusal ? { afterRefusal: true } : {}) }); });
     },
     readAccountNonce: adapter.readAccountNonce,
     readTransactionState: adapter.readTransactionState,

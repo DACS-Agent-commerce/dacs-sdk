@@ -9,6 +9,14 @@ import { PURCHASE_STATUS_HELP } from '../purchase-status.mjs';
 /** The buyer's text of a refusal by the purchase approval. */
 export const NOT_AUTHORIZED = 'the current purchase approval does not authorize this seller request';
 
+/** Minimum time left before the earliest payment deadline to issue or sign a first payment. */
+export const PAYMENT_SIGN_MIN_LEFT_MS = 2 * 60 * 1000;
+
+/** Buyer-facing refusal text when less than PAYMENT_SIGN_MIN_LEFT_MS remains for a first payment. */
+export function paymentSignTooShortMessage() {
+  return `Less than ${PAYMENT_SIGN_MIN_LEFT_MS / 60000} minutes remain before the earliest applicable deadline for this payment.`;
+}
+
 const holds = new WeakMap();
 const isGeneration = value => Number.isSafeInteger(value) && value >= 0;
 
@@ -30,7 +38,7 @@ export function assertNotStoppedNow(stopped) {
   createHostStop(() => stopped()).assert();
 }
 
-// The purchase steps ask for each signature in one status only: submitAgreement for the CREATE, nativePaymentLane for the payment.
+// submitAgreement requests the CREATE signature. The buyer requests the payment signature with wallet.request({ method: 'sendTransaction', ... }).
 const CREATE_STATUS = 'agreement_pending', PAYMENT_STATUS = 'payment_handoff';
 
 /**

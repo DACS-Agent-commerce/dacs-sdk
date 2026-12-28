@@ -25,7 +25,7 @@ import { HOST_CONTEXT_CALLBACKS } from './helpers/host-context-callbacks.mjs';
 import { EXPORT_CLASSIFICATION, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { NOW, buyer, seller } from './helpers/protocol-fixture.mjs';
 import { privateModule } from './helpers/private-module.mjs';
-import { assertUndecided } from './helpers/undecided-answer.mjs';
+import { assertClientAsksAgain, assertUndecided } from './helpers/undecided-answer.mjs';
 import { authorityReader } from './helpers/wire-authority-fixture.mjs';
 import { receiptReader, wireContinuationFixture, wireRouteFixture } from './helpers/wire-continuation-fixture.mjs';
 
@@ -599,6 +599,19 @@ const carriesBinding = (answer, hash, leg) => {
   assert.deepEqual(request, requestOf(answer), leg);
 };
 const commitment = (s, requestId, hash) => effectCommand(s, COMMITMENTS, requestId, { jobId: s.jobId }, hash);
+// A pending request with retained commitment work reaches the Base once per retry and keeps its row unchanged.
+const retryRetainedCommitment = async (w, body, rows) => {
+  w.reset();
+  const before = w.order(body.body.jobId), answer = await send(w, body);
+  refused(answer, 503, 'operation_uncertain', answer.text);
+  assert.deepEqual(answer.json, { error: 'operation_uncertain', message: 'operation_uncertain' });
+  assert.deepEqual(effectsOf(w), [0, 1, 0, 0, 0, 0, 0]);
+  assert.deepEqual(commandRows(w), rows);
+  assert.deepEqual(w.asked, []);
+  assert.deepEqual(w.order(body.body.jobId), before);
+  await assertClientAsksAgain({ seller: w.seller, body, answer }, 'a retained commitment');
+  return sentAnswer(answer);
+};
 const payment = (s, requestId, hash) => effectCommand(s, PAYMENTS, requestId, { jobId: s.jobId, txHash: sha256Hex(`TEST payment ${s.jobId}`), payerPayingKey: buyer.claim }, hash);
 const stateRead = (s, request, requestId, hash) => effectCommand(s, STATE, requestId, { transportIdentity: request.transportIdentity }, hash);
 /**
@@ -872,14 +885,16 @@ test('a retried delegated commitment, or a payment cut before dispatch, never re
   const dispatched = await retried(commitment(early, 'TEST-commit-1', earlyHash), 'stopped before the dispatch');
   assert.deepEqual([dispatched.status, w.spy.dispatches, baseCalls(w, 'commit')], [200, 1, 1], dispatched.text);
 
-  // Stopped after the Base effect, before the row completes: the stored signed request sent again makes no second commitment, and
-  // a new request ID gets the Base's recorded answer.
+  // After the Base commits, a pending command waits on retry. A new request ID gets the recorded answer.
   const late = await mint(w, 2), { h: lateHash } = await proposeAndAnchor(w, late), commits = w.base.commits.length;
   w.reset();
   stopCompletion();
   refused(await send(w, commitment(late, 'TEST-commit-2', lateHash)), 503, 'seller_command_store_unavailable', 'stopped before the row completes');
-  assert.deepEqual([rowOf(w, 'TEST-commit-2').state, baseCalls(w, 'commit')], ['pending', 1]);
-  await retried(commitment(late, 'TEST-commit-2', lateHash), 'stopped before the row completes', [409, 'peer_request_replayed']);
+  const pending = rowOf(w, 'TEST-commit-2'), rows = commandRows(w);
+  assert.deepEqual([pending.state, pending.status, baseCalls(w, 'commit')], ['pending', null, 1]);
+  await restart(w, paid);
+  assert.equal(w.base.agent.retainsCommitmentWork(late.jobId), true);
+  await retryRetainedCommitment(w, commitment(late, 'TEST-commit-2', lateHash), rows);
   assert.deepEqual([baseCalls(w, 'commit'), w.base.commits.length - commits], [0, 1]);
   w.reset();
   const recorded = await send(w, commitment(late, 'TEST-commit-2-again', lateHash));
@@ -998,7 +1013,7 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
     assert.deepEqual([pointer.lookups, w.spy.answerSigns, w.spy.dispatches], [[], 0, 0], requestId);
   }
 
-  // Regression coverage of the mount's credit guard: a refused credit check after the commit is an undecided 503, which is not signed, never a 200.
+  // The credit check leaves the commitment pending with an unsigned answer.
   const unpaid = await mint(w, 3), { h: unpaidHash } = await proposeAndAnchor(w, unpaid), unpaidCommit = commitment(unpaid, 'TEST-commit-3', unpaidHash);
   // The order as the commit left it, at the credit check.
   let made = null;
@@ -1006,15 +1021,10 @@ test('a delegated commitment reaches its Base route with a decorated signed answ
   assert.deepEqual([w.spy.answerSigns, baseCalls(w, 'commit')], [1, 1]);
   await assertUndecided(w, { body: unpaidCommit, answer: uncredited.answer, base: [503, 'operation_uncertain'], before: made }, 'the refused credit check');
   assert.deepEqual([uncredited.row.state, uncredited.row.status], ['pending', null]);
+  assert.equal(w.base.agent.retainsCommitmentWork(unpaid.jobId), true);
   const rows = commandRows(w);
-  // The same request ID again is the Base's peer_request_replayed, not signed either, with no second commit or signature; a new request
-  // ID is answered by the Base's own pending effect, again undecided and with no second commit.
-  for (const leg of ['the same request ID', 'the same request ID again']) {
-    w.reset();
-    await assertUndecided(w, { body: unpaidCommit, answer: await send(w, unpaidCommit), base: [409, 'peer_request_replayed'], before: made }, leg);
-    assert.deepEqual(effectsOf(w), [0, 1, 1, 0, 0, 0, 0], leg);
-    assert.deepEqual(commandRows(w), rows, `${leg}: every row, its own pending one too, stays as it is`);
-  }
+  const retry = await retryRetainedCommitment(w, unpaidCommit, rows);
+  assert.deepEqual(await retryRetainedCommitment(w, unpaidCommit, rows), retry);
   w.reset();
   const commits = w.base.commits.length, newCommit = commitment(unpaid, 'TEST-commit-3-new', unpaidHash);
   await assertUndecided(w, { body: newCommit, answer: await send(w, newCommit), base: [503, 'seller_effect_pending'], before: made }, 'a new request ID');

@@ -18,6 +18,7 @@ import { killAndReopen } from './helpers/payment-restart-process.mjs';
 import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
 import { countTries } from './helpers/transport-tries.mjs';
+import { recordedCreateApproval } from './helpers/recorded-create-approval.mjs';
 
 // The deadline of one bounded source read, and the bound on a test that waits for a product step to reach a hook.
 const SOURCE_READ_TIMEOUT_MS = 10000;
@@ -659,6 +660,12 @@ for (const [title, killAt, signedBeforeKill] of [
 ]) {
   test(title, async (t) => {
     const run = await killAndReopen(t, { world: 'native', killAt });
+    if (killAt === 'evidenceSigned') {
+      const { status, ...effects } = run.reopened.waiting;
+      assert.notEqual(status, 'payment-evidenced');
+      assert.deepEqual(effects, { signatures: 0, broadcasts: 0, writes: 0 });
+      assert.equal(run.reopened.broadcasts, 1);
+    }
     assertRealKillDelivered(run, killAt, { delivered: 'payment-evidenced', workRetained: true });
     assert.equal(run.signedBeforeKill, signedBeforeKill, 'the wallet had signed the CREATE before the kill, or signs it after the reopen');
     assert.equal(run.signedCreates.length, 1, 'the wallet signs the evidence CREATE once in all');
@@ -752,6 +759,12 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
     return readback === 'pending' && hidden ? { ...answer, response: answer.response - 1 } : answer;
   };
   countTries(w.anchors.source);
+  // The approval ledger keeps the complete request of each CREATE the wallet signed.
+  const asked = w.anchors.controls.approvedCreateRequests, { sourceJournal, seller: writer } = w.anchors;
+  w.anchors.controls.approvedCreateRequests = () => asked().map((line) => {
+    const signed = [...sourceJournal.rows.values()].find(({ signedTransaction }) => signedTransaction?.content.data[1].metadata.logicalAddress === line.request.content.logicalAddress);
+    return signed ? recordedCreateApproval(signed.signedTransaction, writer) : line;
+  });
   // The artifact anchor takes its source when it opens, so the seller reopens over the changed source before the payment starts.
   await w.restart();
   const send = async () => (await p.send(txHash)).body;

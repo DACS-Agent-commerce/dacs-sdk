@@ -2,6 +2,7 @@ import { canonicalize, contentHash, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { isTp1AuthorityToken } from '@kynesyslabs/dacs-client/node-wallet';
 import { admitKitCapabilityAuthority } from '../dacs/capability-authority.mjs';
 import { createNativeDemDeliveryCapability, isDeadRefusedCreate, PASSIVE_RETAINED_READ } from '../dacs/native-dem-delivery-consumer.mjs';
+import { canContinueCreate } from './job-create-continuation.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 
@@ -72,7 +73,7 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
       // A refused CREATE that can no longer be included is as absent as one that was never signed; every other refusal stays indeterminate.
       // The block's number goes with its time: the runner orders the delivery by it, not by the seller's clock.
       const height=value.receipt?.blockRef?.height;
-      return value.status==='present' ? {status:'complete',reconciliationId:value.receipt.transactionRef.value,observedAt:value.receipt.blockRef.timestamp,...(height===undefined?{}:{blockNumber:Number(height)})} : {status:value.status==='absent'||isDeadRefusedCreate(value)?'absent':'indeterminate',reason:value.reason};
+      return value.status==='present' ? {status:'complete',reconciliationId:value.receipt.transactionRef.value,observedAt:value.receipt.blockRef.timestamp,...(height===undefined?{}:{blockNumber:Number(height)})} : {status:value.status==='absent'||isDeadRefusedCreate(value)||canContinueCreate(value)?'absent':'indeterminate',reason:value.reason};
     },
     read,
     verifyReceipt:async(input)=>{
@@ -90,7 +91,7 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
         input.seller!==anchor.writer) return {status:'rejected',reason:'native purchased-report reader scope differs'};
     const value=await anchor.readRetained({logicalAddress:input.logicalAddress,artifactKind:'Deliverable'},PASSIVE_RETAINED_READ);
     if(value.status!=='present')return value;
-    const retainedBinding=value.deliveryBinding??value.artifact?.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
+    const retainedBinding=value.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
     if(!retainedBinding || canonicalize(retainedBinding)!==canonicalize(input.deliveryBinding)) return {status:'rejected',reason:'native purchased-report fulfilment binding differs'};
     if(!isDevnetPurchasedReport(value.artifact,{jobId:input.jobId,agreementHash:input.agreementHash,producer:input.seller}) ||
         canonicalize(value.artifact.listing)!==canonicalize(input.listing) || value.artifact.settlementId!==input.settlementId ||

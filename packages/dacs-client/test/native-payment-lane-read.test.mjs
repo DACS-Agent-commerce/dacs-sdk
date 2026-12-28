@@ -10,6 +10,8 @@ const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, NOW, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 const { readRetainedNativeLaneProof, sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
+const { PAYMENT_SIGN_MIN_LEFT_MS } = await import('../src/wallet/approval-hold.mjs');
+const { checkBuyerSignature } = await import('../src/wallet/buyer-signature.mjs');
 const { walletLane } = await import('../src/wallet/wallet-lane.mjs');
 
 const OTHER = 'a'.repeat(64);
@@ -457,4 +459,173 @@ test('the retained native lane proof accepts numeric millisecond committedAt and
     accountId: w.accountId,
     id: p.operationId,
   }), code('native_payment_lane_unverified'), 'NaN committedAt');
+});
+
+for (const boundary of ['approval expiry', 'Agreement deadline']) {
+  for (const [secsLeft, allowed] of [[121, true], [120, true], [119, false]]) {
+    test(`the native payment guard with ${secsLeft}s left before ${boundary} ${allowed ? 'issues once' : 'refuses without issuing'}`, async (t) => {
+      assert.equal(PAYMENT_SIGN_MIN_LEFT_MS, 120_000);
+      const w = await retainedLaneWorld(t, standIns);
+      const deadline = NOW + 1_200_000;
+      const p = await w.handOff('TEST-guard-window', boundary === 'Agreement deadline' ? { deadline } : {});
+      const handoff = w.operation(p), end = boundary === 'Agreement deadline' ? deadline : Date.parse(handoff.expiresAt);
+      const before = w.rows();
+      const readiness = w.holdJournalGet(), pending = w.protocol.readNativePaymentLane(handoff, p.key);
+      await readiness.reached;
+      const last = w.holdJournalGet();
+      readiness.release();
+      await last.reached;
+      w.clock = end - secsLeft * 1000;
+      last.release();
+      if (allowed) {
+        assert.equal((await pending).hash, p.txHash);
+        assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, true);
+        await assert.rejects(w.protocol.readNativePaymentLane(w.operation(p), p.key), code('native_payment_already_issued'));
+      } else {
+        await assert.rejects(pending, {
+          code: 'payment_time_too_short',
+          message: 'Less than 2 minutes remain before the earliest applicable deadline for this payment. This payment was already handed out and may have been sent: do not pay again.',
+        });
+        assert.equal(w.rows(), before);
+        assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, undefined);
+        assert.equal(w.sends(), 0);
+      }
+    });
+  }
+}
+
+test('waiting past the two-minute cutoff between guard issuance and signature refuses signing and keeps the wallet held until cancel proves nothing was signed', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.handOff('TEST-wait-between', { deadline });
+  const readiness = w.holdJournalGet(), pending = w.protocol.readNativePaymentLane(w.operation(p), p.key);
+  await readiness.reached;
+  const last = w.holdJournalGet();
+  readiness.release();
+  await last.reached;
+  w.clock = deadline - 125_000;
+  last.release();
+  assert.equal((await pending).hash, p.txHash);
+  assert.equal(w.operation(p).state.protocol.nativePaymentLaneIssued, true);
+  // Person waits until 119 seconds remain before signing.
+  w.clock = deadline - 119_000;
+  const coords = w.coordinates.get(p.operationId);
+  const row = structuredClone(w.operation(p));
+  row.state.protocol.agreement.terms.deadline = deadline;
+  const retained = {
+    hash: p.txHash,
+    signedTransaction: {
+      hash: p.txHash,
+      content: { data: [null, { metadata: { artifactKind: 'Agreement' }, data: { jobId: row.terms.protocol.jobId, terms: { deadline, payoutBindings: [{ payeeAddress: coords.target }] } } }] },
+    },
+  };
+  const content = { type: 'native', from: coords.from, to: coords.target };
+  assert.throws(
+    () => checkBuyerSignature({ stopped: () => false, purchases: { findByJobId: () => row } }, content, { retained }, { now: () => w.clock }),
+    (error) => error?.code === 'payment_time_too_short' && /nothing was signed or sent, and nothing was paid.*prepare a new purchase/i.test(error.message),
+  );
+  // No second guard or handoff can follow from this purchase.
+  await assert.rejects(w.protocol.readNativePaymentLane(w.operation(p), p.key), code('native_payment_already_issued'));
+  const repeat = await w.service.prepareHandoff({ operationId: p.operationId, token: p.token });
+  assert.deepEqual([repeat.refused, repeat.payload], ['native_payment_already_issued', null]);
+  // Cancel proves nothing was signed from the saved rows and ends the purchase cleanly.
+  const cancelled = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+  assert.deepEqual([cancelled.cancelled, cancelled.operation.status], [true, 'cancelled']);
+});
+
+test('a purchase whose guard was issued and whose first payment may exist cannot be cancelled even past the two-minute cutoff', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-may-exist', { deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-started', hash: tx.hash });
+  await w.recordPasses(tx, [['p1', 'signed']]);
+  w.clock = deadline - 119_000;
+  const refused = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+  assert.equal(refused.cancelled, false);
+  assert.notEqual(w.operation(p).status, 'cancelled');
+});
+
+test('readback of an already-signed payment succeeds at 1s left and past the end', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-signed-readback', { expiresAt: iso(deadline), deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-accepted', hash: tx.hash });
+  for (const time of [deadline - 1_000, deadline + 60_000]) {
+    w.clock = time;
+    assert.deepEqual(await serviceRecord(w, p)(), envelopeOf(p));
+    assert.deepEqual(await protocolRecord(w, p)(), envelopeOf(p));
+  }
+});
+
+test('reporting an already-signed payment succeeds at 1s left', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-signed-report', { expiresAt: iso(deadline), deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-accepted', hash: tx.hash });
+  w.node.set(p, { hash: tx.hash, mode: 'executed' });
+  w.clock = deadline - 1_000;
+  await w.reportPortal(p, tx.hash).catch((error) => { assert.notEqual(error?.code, 'payment_time_too_short'); });
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash], ['settled_verified', tx.hash]);
+});
+
+test('late reporting an already-signed payment succeeds past the end', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-signed-late-report', { expiresAt: iso(deadline), deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-accepted', hash: tx.hash });
+  w.node.set(p, { hash: tx.hash, mode: 'executed' });
+  w.clock = deadline + 60_000;
+  await w.reportPortal(p, tx.hash).catch((error) => { assert.notEqual(error?.code, 'payment_time_too_short'); });
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash], ['settled_verified', tx.hash]);
+});
+
+test('recovery readback of an already-signed payment succeeds at 1s left and past the end', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-signed-recovery', { expiresAt: iso(deadline), deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-accepted', hash: tx.hash });
+  w.node.set(p, { hash: tx.hash, mode: 'pending' });
+  for (const time of [deadline - 1_000, deadline + 60_000]) {
+    w.clock = time;
+    const issuedRead = await w.protocol.readIssuedPaymentForHandoff(w.operation(p));
+    assert.deepEqual([issuedRead.status, issuedRead.hash], ['issued', tx.hash]);
+    const refused = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+    assert.equal(refused.cancelled, false);
+  }
+});
+
+test('an issued payment remains readable and its guard stays used inside the last two minutes', async (t) => {
+  const w = await retainedLaneWorld(t, standIns);
+  const deadline = NOW + 1_200_000;
+  const p = await w.issue('TEST-signed-resend', { expiresAt: iso(deadline), deadline });
+  const tx = w.signedTransfer(p);
+  await w.sendRecorded(p, { stage: 'broadcast-started', hash: tx.hash });
+  await w.recordPasses(tx, [['p1', 'signed']]);
+  w.clock = deadline - 1_000;
+  await assert.rejects(w.protocol.readNativePaymentLane(w.operation(p), p.key), code('native_payment_already_issued'));
+  const issuedRead = await w.protocol.readIssuedPaymentForHandoff(w.operation(p));
+  assert.deepEqual([issuedRead.status, issuedRead.hash], ['issued', tx.hash]);
+});
+
+test('a late seller commitment stays unpaid after reopen until the buyer cancels', async t => {
+  const w = await retainedLaneWorld(t, standIns, { fileBacked: true });
+  const end = NOW + 300_000;
+  const p = await w.seedCommitted('TEST-late-commitment', { expiresAt: iso(end) });
+  const request = { operationId: p.operationId, token: p.token };
+  assert.ok(Date.parse(w.operation(p).state.protocol.commitment.committedAt) > end - 420_000);
+  await w.restart();
+  await assert.rejects(w.service.issueApprovalChallenge({ ...request, address: w.wallet.address }), code('payment_time_too_short'));
+  await assert.rejects(w.service.prepareHandoff(request), code('invalid_state'));
+  assert.equal(w.operation(p).status, 'awaiting_approval');
+  assert.equal(w.table('challenges'), '[]');
+  assert.equal(w.coordinates.get(p.operationId), null);
+  assert.equal(w.sends(), 0);
+  const cancelled = await w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+  assert.equal(cancelled.cancelled, true);
+  assert.equal(cancelled.operation.status, 'cancelled');
 });

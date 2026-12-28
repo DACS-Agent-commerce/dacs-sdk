@@ -4,7 +4,7 @@
 // resume scope; a send that may have reached the node is read back only.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { setImmediate as nextTurn } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -64,7 +64,7 @@ function walletAt(path, make = createDeliverableWalletJournal) {
       if (fault === 'throw') throw new Error('TEST the broadcast answer was lost');
     },
     readAccountNonce: async () => ({ nonce: node.accountNonce(), blockHeight: node.accountNonce() }),
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }), ...overrides });
+    readTransactionState: async ({ txHash }) => node.readState(txHash), ...overrides });
   return { node, path, steps, calls, grant, faults, marker, rewriteMarker, open, input: (extra) => deliverableInput(node.claim, extra) };
 }
 
@@ -236,6 +236,8 @@ test('an attempted broadcast is readback only after a crash or unknown result', 
   await assert.rejects(delegated(journalS, overtaken), { code: 'approval_required' });
   const scopeS = await scopeOf(journalS, overtaken);
   s.node.other();
+  await assert.rejects(delegated(journalS, overtaken, { resume: true, scope: scopeS }), { code: 'wallet_journal_conflict', message: /stays held, nothing is signed again/ }, 'a used number supersedes nothing');
+  s.node.proveOver(scopeS.hash);
   assert.equal((await delegated(journalS, overtaken, { resume: true, scope: scopeS })).status, 'unsigned');
   s.grant.send = 'open';
   await assert.rejects(delegated(journalS, overtaken, { scope: scopeS }), { code: 'session_scope_refused' }, 'a resume scope never signs anew');
@@ -673,7 +675,7 @@ test('a sending marker without its signed row blocks a new signature', async (t)
   assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
 });
 
-test('complete absence through an overtaken nonce permits a new delegated CREATE', async (t) => {
+test('a delegated CREATE waits for its own proof before replacement', async (t) => {
   const w = approvingWallet(t), input = w.input(), journal = w.open({ broadcast: async () => { w.calls.broadcast++; } });
   t.after(() => journal.close());
   w.grant.send = 'open';
@@ -681,6 +683,9 @@ test('complete absence through an overtaken nonce permits a new delegated CREATE
   assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
   assert.equal(w.marker(input.logicalAddress).disposition, 'sending');
   w.node.other();
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'wallet_journal_conflict' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+  w.node.proveOver(first.reconciliationId);
   assert.equal((await delegated(journal, input, { resume: true })).status, 'unsigned');
   assert.equal(await scopeOf(journal, input), null);
   const second = await waitForSend(journal, input);
@@ -1016,3 +1021,536 @@ test('delegated submit and resume only read back a live CREATE without its marke
   await assert.rejects(delegated(journal, input), { code: 'payment_create_unresolved' });
   assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
 });
+
+test('a delegated Deliverable reopens at each saved send decision and delivers its kept bytes once', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  const reopen = async (state) => {
+    journal.close();
+    journal = w.open();
+    assert.equal(w.marker(input.logicalAddress).disposition, state);
+    return scopeOf(journal, input);
+  };
+  w.grant.send = 'hang';
+  const waiting = new Promise((resolve) => { w.grant.waiting = resolve; });
+  const first = delegated(journal, input);
+  await Promise.race([waiting, first]);
+  journal.close();
+  await assert.rejects(first, { code: 'operator_closing' });
+  journal = w.open();
+  const scope = await scopeOf(journal, input);
+  assert.equal(w.marker(input.logicalAddress).disposition, 'prepared');
+  w.grant.send = 'declined';
+  assert.equal((await delegated(journal, input, { scope, resume: true })).status, 'pending');
+  assert.deepEqual(await reopen('withheld'), scope);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  w.grant.send = 'open';
+  assert.deepEqual(await delegated(journal, input, { scope, resume: true }), { status: 'rebroadcast', txHash: scope.hash });
+  assert.equal(await reopen('sending'), null);
+  const applied = { status: 'applied', txHash: scope.hash };
+  assert.deepEqual(await delegated(journal, input, { resume: true }), applied);
+  assert.equal(await reopen('applied'), null);
+  assert.deepEqual(await delegated(journal, input, { resume: true }), applied);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('two seller processes share one send decision for a withheld Deliverable', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input), db = new DatabaseSync(w.path, { readonly: true });
+  let signed, other;
+  try { signed = db.prepare('SELECT signed_transaction FROM deliverable_creates WHERE tx_hash = ?').get(scope.hash).signed_transaction; }
+  finally { db.close(); }
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => {
+    const child = fileURLToPath(new URL('./helpers/deliverable-resume-child.mjs', import.meta.url));
+    other = JSON.parse(execFileSync(process.execPath, [child], { input: JSON.stringify({ path: w.path, input, scope }), encoding: 'utf8', timeout: 30_000 }));
+  };
+  const waiting = await delegated(journal, input, { scope, resume: true });
+  assert.deepEqual(other, { answer: { status: 'rebroadcast', txHash: scope.hash }, sent: [signed] });
+  assert.equal(waiting.status, 'pending');
+  assert.equal(w.marker(input.logicalAddress).disposition, 'sending');
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  w.node.land(scope.hash);
+  assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: scope.hash });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('a signed replacement keeps its own send scope through restart after the first CREATE has a proven end', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const prior = await scopeOf(journal, input);
+  w.node.proveOver(prior.hash);
+  assert.equal((await delegated(journal, input, { scope: prior, resume: true })).status, 'unsigned');
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input);
+  assert.notEqual(scope.hash, prior.hash);
+  journal.close();
+  journal = w.open();
+  w.grant.send = 'open';
+  await assert.rejects(delegated(journal, input, { scope: prior, resume: true }), { code: 'session_scope_refused' });
+  assert.deepEqual(await scopeOf(journal, input), scope);
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 0 });
+  assert.deepEqual(await delegated(journal, input, { scope, resume: true }), { status: 'rebroadcast', txHash: scope.hash });
+  assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: scope.hash });
+  assert.deepEqual(w.node.chain.applied, [scope.hash]);
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 1 });
+});
+
+for (const state of ['missing', 'prior hash', 'applied', 'unknown']) {
+  test(`a kept delegated Deliverable stays on readback with a ${state} marker`, async (t) => {
+    const w = approvingWallet(t), input = w.input(), journal = w.open();
+    t.after(() => journal.close());
+    await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+    const scope = await scopeOf(journal, input), db = new DatabaseSync(w.path);
+    try {
+      const key = 'payment-create:' + input.logicalAddress, marker = w.marker(input.logicalAddress);
+      if (state === 'missing') db.prepare('DELETE FROM journal_meta WHERE key = ?').run(key);
+      else {
+        const saved = state === 'prior hash' ? { ...marker, hash: 'b'.repeat(64) } : { ...marker, disposition: state };
+        db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(JSON.stringify(saved), key);
+      }
+    } finally { db.close(); }
+    w.grant.send = 'open';
+    assert.equal(await scopeOf(journal, input), null);
+    await assert.rejects(delegated(journal, input, { scope, resume: true }), { code: 'session_scope_refused' });
+    assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+    await assert.rejects(delegated(journal, input), { code: 'payment_create_unresolved' });
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+    w.node.land(scope.hash);
+    assert.deepEqual(await delegated(journal, input, { resume: true }), { status: 'applied', txHash: scope.hash });
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  });
+}
+
+test('a saved send decision needs a live Deliverable at dispatch or a proven end before another signature', async (t) => {
+  const w = approvingWallet(t), input = w.input(), journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input);
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => {
+    const db = new DatabaseSync(w.path);
+    try { db.prepare('DELETE FROM deliverable_creates WHERE tx_hash = ?').run(scope.hash); } finally { db.close(); }
+  };
+  assert.equal((await delegated(journal, input, { scope, resume: true })).status, 'pending');
+  assert.equal(w.marker(input.logicalAddress).disposition, 'withheld');
+  assert.equal(await scopeOf(journal, input), null);
+  await assert.rejects(delegated(journal, input, { resume: true }), { code: 'payment_create_unresolved' });
+  await assert.rejects(delegated(journal, input), { code: 'payment_create_unresolved' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+function editJournal(w, sql, ...values) {
+  const db = new DatabaseSync(w.path);
+  try { assert.equal(db.prepare(sql).run(...values).changes, 1); } finally { db.close(); }
+}
+
+function otherResume(w, input, options = {}) {
+  const child = fileURLToPath(new URL('./helpers/deliverable-resume-child.mjs', import.meta.url));
+  return JSON.parse(execFileSync(process.execPath, [child], {
+    input: JSON.stringify({ path: w.path, input, scope: null, over: w.node.chain.over, ...options }), encoding: 'utf8', timeout: 30_000,
+  }));
+}
+
+test('each retained Deliverable needs its own end proof before a replacement across reopen and processes', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input);
+  journal.close();
+  editJournal(w, 'UPDATE deliverable_creates SET superseded_at = 1 WHERE tx_hash = ?', scope.hash);
+  journal = w.open();
+  await assert.rejects(direct(journal, input, { resume: true }), { code: 'wallet_journal_conflict' });
+  await assert.rejects(delegated(journal, input), { code: 'wallet_journal_conflict' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  w.node.proveOver(scope.hash);
+  const other = otherResume(w, input, { scope });
+  assert.deepEqual([other.answer.status, other.answer.txHash, other.sent], ['unsigned', scope.hash, []]);
+  assert.equal((await direct(journal, input, { resume: true })).status, 'unsigned');
+  await assert.rejects(delegated(journal, input, { scope }), { code: 'session_scope_refused' });
+  w.grant.send = 'open';
+  const next = await delegated(journal, input);
+  assert.notEqual(next.reconciliationId, scope.hash);
+  assert.deepEqual(w.node.chain.applied, [next.reconciliationId]);
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 1 });
+});
+
+test('a saved end accepts only the job, journal, lane and retained hash across processes', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input);
+  w.node.proveOver(scope.hash);
+  assert.equal((await delegated(journal, input, { scope, resume: true })).status, 'unsigned');
+  journal.close();
+  journal = w.open();
+  for (const change of [{ operationId: 'other' }, { lane: 'other' }]) {
+    const foreign = { ...scope, ...change };
+    await assert.rejects(delegated(journal, input, { scope: foreign, resume: true }), { code: 'session_scope_refused' });
+    const child = otherResume(w, input, { scope: foreign });
+    assert.deepEqual([child.code, child.sent], ['session_scope_refused', []]);
+  }
+  await assert.rejects(delegated(journal, input, { scope: { ...scope, hash: 'c'.repeat(64) }, resume: true }), { code: 'payment_create_unresolved' });
+  assert.equal((await delegated(journal, input, { scope, resume: true })).status, 'unsigned');
+  const foreign = { ...w.marker(input.logicalAddress), jobId: OTHER_JOB, hash: 'c'.repeat(64) };
+  editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', JSON.stringify(foreign), 'payment-create:' + input.logicalAddress);
+  await assert.rejects(direct(journal, input, { resume: true }), { code: 'session_scope_refused' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('a direct entry awaits readback for a delegated Deliverable without a send decision across processes', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const { hash } = await scopeOf(journal, input);
+  journal.close();
+  editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', 'payment-create:' + input.logicalAddress);
+  journal = w.open();
+  w.grant.send = 'open';
+  const child = otherResume(w, input, { direct: true });
+  assert.deepEqual([child.answer.status, child.answer.txHash, child.sent], ['pending', hash, []]);
+  assert.match(child.answer.reason, /check.*journal/i);
+  await assert.rejects(direct(journal, input), { code: 'payment_create_unresolved' });
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  editJournal(w, 'DELETE FROM deliverable_creates WHERE tx_hash = ?', hash);
+  await assert.rejects(direct(journal, input, { resume: true }), { code: 'payment_create_unresolved' });
+  await assert.rejects(delegated(journal, input), { code: 'payment_create_unresolved' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('a retained CREATE with no admission history waits for application across reopen', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(direct(journal, input), { code: 'approval_required' });
+  const { hash } = await journal.readSignedProjection(input);
+  journal.close();
+  editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', 'payment-admission:' + input.logicalAddress);
+  journal = w.open();
+  w.grant.send = 'open';
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  w.node.land(hash);
+  assert.deepEqual(await direct(journal, input, { resume: true }), { status: 'applied', txHash: hash });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('an unreadable send decision calls for the original journal across processes and a proven end', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const { hash } = await scopeOf(journal, input);
+  journal.close();
+  editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', '{', 'payment-create:' + input.logicalAddress);
+  journal = w.open();
+  const child = otherResume(w, input, { direct: true });
+  assert.deepEqual([child.code, child.sent], ['wallet_journal_unreadable', []]);
+  assert.match(child.message, /check.*journal/i);
+  w.node.proveOver(hash);
+  await assert.rejects(direct(journal, input, { resume: true }), { code: 'wallet_journal_unreadable' });
+  await assert.rejects(delegated(journal, input), { code: 'wallet_journal_unreadable' });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('the exact delegated scope still identifies an earlier prepared CREATE after reopen', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const scope = await scopeOf(journal, input);
+  journal.close();
+  editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', 'payment-admission:' + input.logicalAddress);
+  journal = w.open();
+  w.grant.send = 'open';
+  assert.deepEqual(await scopeOf(journal, input), scope);
+  await assert.rejects(direct(journal, input), { code: 'explicit_resume_required' });
+  assert.deepEqual(await delegated(journal, input, { scope, resume: true }), { status: 'rebroadcast', txHash: scope.hash });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('two processes share one approved direct send of the saved replacement after reopening', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const prior = await scopeOf(journal, input);
+  w.node.proveOver(prior.hash);
+  assert.equal((await direct(journal, input, { resume: true })).status, 'unsigned');
+  await assert.rejects(direct(journal, input), { code: 'approval_required' });
+  const signed = await journal.readSignedProjection(input);
+  assert.notEqual(signed.hash, prior.hash);
+  journal.close();
+  journal = w.open();
+  assert.equal(await scopeOf(journal, input), null);
+  assert.equal(journal.withheldMarkerOf(input), null);
+  assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  await assert.rejects(delegated(journal, input, { scope: prior, resume: true }), { code: 'session_scope_refused' });
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  let child;
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => { child = otherResume(w, input, { direct: true }); };
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual(child, { answer: { status: 'rebroadcast', txHash: signed.hash }, sent: [JSON.stringify(signed)] });
+  w.grant.atSendApproval = null;
+  journal.close();
+  journal = w.open();
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  await assert.rejects(direct(journal, input), { code: 'payment_create_unresolved' });
+  w.node.land(signed.hash);
+  assert.deepEqual(await direct(journal, input, { resume: true }), { status: 'applied', txHash: signed.hash });
+  assert.deepEqual(w.node.chain.applied, [signed.hash]);
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 0 });
+});
+
+test('direct recovery needs the saved send decision of its replacement', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  const prior = await scopeOf(journal, input);
+  w.node.proveOver(prior.hash);
+  await assert.rejects(direct(journal, input), { code: 'approval_required' });
+  journal.close();
+  editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', 'payment-create:' + input.logicalAddress);
+  journal = w.open();
+  w.grant.send = 'open';
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  await assert.rejects(direct(journal, input), { code: 'payment_create_unresolved' });
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 0 });
+});
+
+test('the seller describes the two ways to resume a kept delegated delivery after reopening', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(delegated(journal, input), { code: 'approval_required' });
+  journal.close();
+  journal = w.open();
+  const guidance = /explicit resume.*verified late payment report/;
+  await assert.rejects(direct(journal, input, { resume: true }), { code: 'explicit_resume_required', message: guidance });
+  const child = otherResume(w, input);
+  assert.deepEqual([child.code, child.sent], ['explicit_resume_required', []]);
+  assert.match(child.message, guidance);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+});
+
+test('scope guidance identifies the current payment call after a delivery broadcast across processes', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  const { reconciliationId: hash } = await delegated(journal, input);
+  journal.close();
+  journal = w.open();
+  const scope = { operationId: journal.journalId, lane: 'other', hash };
+  const message = 'the seller cannot admit this payment call for the requested job and CREATE scope';
+  await assert.rejects(delegated(journal, input, { scope, resume: true }), { code: 'session_scope_refused', status: 403, message });
+  assert.deepEqual(otherResume(w, input, { scope }), { code: 'session_scope_refused', message, sent: [] });
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('a direct CREATE without a saved send decision reports its hold across reopen', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  w.grant.send = 'open';
+  w.faults.broadcast.push('hang');
+  await assert.rejects(direct(journal, input), { code: 'wallet_broadcast_timeout' });
+  const retained = await journal.readSignedProjection(input);
+  journal.close();
+  editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', 'payment-admission:' + input.logicalAddress);
+  journal = w.open();
+  const child = otherResume(w, input, { direct: true });
+  assert.deepEqual([child.answer.status, child.answer.txHash, child.sent], ['pending', retained.hash, []]);
+  assert.match(child.answer.reason, /held for readback.*original journal/i);
+  await assert.rejects(direct(journal, input), { code: 'payment_create_unresolved', message: /held for readback/ });
+  assert.deepEqual(await journal.readSignedProjection(input), retained);
+  assert.deepEqual(w.calls, { sign: 1, broadcast: 1 });
+});
+
+test('a direct successor keeps its exact bytes through repeated send approvals and one claim after reopen', async (t) => {
+  const w = approvingWallet(t), input = w.input();
+  let journal = w.open();
+  t.after(() => journal.close());
+  await assert.rejects(direct(journal, input), { code: 'approval_required' });
+  const first = await journal.readSignedProjection(input);
+  w.node.proveOver(first.hash);
+  await assert.rejects(direct(journal, input), { code: 'approval_required' });
+  const next = await journal.readSignedProjection(input);
+  assert.notEqual(next.hash, first.hash);
+  for (const restart of [false, true]) {
+    if (restart) { journal.close(); journal = w.open(); }
+    const held = await direct(journal, input, { resume: true });
+    assert.equal(held.status, 'pending');
+    assert.match(held.reason, /operator declined/);
+    assert.deepEqual(await journal.readSignedProjection(input), next);
+    assert.equal(w.marker(input.logicalAddress).disposition, 'direct');
+    assert.equal((await delegated(journal, input, { resume: true })).status, 'pending');
+  }
+  let other;
+  w.grant.send = 'open';
+  w.grant.atSendApproval = () => { other = otherResume(w, input, { direct: true }); };
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  assert.deepEqual(other, { answer: { status: 'rebroadcast', txHash: next.hash }, sent: [JSON.stringify(next)] });
+  w.grant.atSendApproval = null;
+  journal.close();
+  journal = w.open();
+  assert.equal((await direct(journal, input, { resume: true })).status, 'pending');
+  w.node.land(next.hash);
+  assert.deepEqual(await direct(journal, input, { resume: true }), { status: 'applied', txHash: next.hash });
+  assert.deepEqual(w.calls, { sign: 2, broadcast: 0 });
+});
+
+for (const mode of ['direct', 'delegated']) {
+  test(`an applied Deliverable found during ${mode} preparation remains complete across reopen`, async (t) => {
+    const w = approvingWallet(t, { make: createSignedCreateJournal });
+    const { report, ...rest } = w.input(), input = { ...rest, artifact: report, artifactKind: 'Deliverable' };
+    let core = w.open();
+    t.after(() => core.close());
+    const submit = (admission) => {
+      const admit = admission === 'direct' ? withDirectPaymentCreate : withDelegatedPaymentCreate;
+      return admit({ jobId: input.jobId, explicitResumeScope: null }, () => core.guardedCreate({
+        ...input, paymentCreateAdmission: admission, expectedJournalId: core.journalId, authorize: allow,
+      }, { resume: false }));
+    };
+    await assert.rejects(submit('direct'), { code: 'approval_required' });
+    const { hash } = await core.readSignedProjection(input);
+    core.close();
+    core = w.open();
+    w.grant.send = 'open';
+    w.node.proveOver(hash);
+    const read = w.node.readState;
+    let reads = 0;
+    w.node.readState = (asked) => {
+      if (++reads === 2) w.node.land(hash);
+      return read(asked);
+    };
+    const done = { status: 'applied', txHash: hash };
+    assert.deepEqual(await submit(mode), done);
+    assert.equal(w.marker(input.logicalAddress), null);
+    core.close();
+    core = w.open();
+    w.node.readState = () => { throw new Error('TEST read unavailable'); };
+    assert.deepEqual(await submit('direct'), done);
+    assert.equal(w.marker(input.logicalAddress), null);
+    assert.deepEqual(w.calls, { sign: 1, broadcast: 0 });
+  });
+}
+
+// Each case reopens the retained row before recovery. The caller brings the exact delegated scope only for a live,
+// resumable decision. A saved end without a clear read stays held. A landed row has no end annotation.
+const decisions = [
+  // Decision, original entry, direct resume, delegated resume, refusal on readable chain state.
+  ['withheld', delegated, 'explicit_resume_required', 'rebroadcast'],
+  ['sending', delegated, 'pending', 'pending'],
+  ['missing', delegated, 'pending', 'pending'],
+  ['unreadable', delegated, null, null, 'wallet_journal_unreadable'],
+  ['another job', delegated, null, null, 'session_scope_refused'],
+  ['unretained hash', delegated, 'pending', 'pending'],
+  ['earlier prepared', delegated, 'explicit_resume_required', 'rebroadcast'],
+  ['earlier direct', direct, 'pending', 'pending'],
+  ['direct admission', direct, 'rebroadcast', 'pending'],
+  ['direct replacement', direct, 'rebroadcast', 'pending'],
+  ['unreadable admission', direct, null, null, 'wallet_journal_unreadable'],
+  ['prior direct admission', direct, 'pending', 'pending'],
+  ['earlier withheld with prior admission', delegated, 'pending', 'pending'],
+  ['withheld with direct admission', delegated, 'pending', 'pending'],
+];
+
+async function retainedDecision(w, input, decision, origin) {
+  const journal = w.open();
+  const marker = 'payment-create:' + input.logicalAddress, admission = 'payment-admission:' + input.logicalAddress;
+  let prior, retained;
+  try {
+    if (['direct replacement', 'prior direct admission', 'earlier withheld with prior admission'].includes(decision)) {
+      await assert.rejects(origin(journal, input), { code: 'approval_required' });
+      prior = await journal.readSignedProjection(input);
+      w.node.proveOver(prior.hash);
+    }
+    await assert.rejects(origin(journal, input), { code: 'approval_required' });
+    retained = await journal.readSignedProjection(input);
+    if (prior) assert.notEqual(retained.hash, prior.hash);
+  } finally { journal.close(); }
+  if (decision === 'sending') w.rewriteMarker(input.logicalAddress, 'sending');
+  if (decision === 'missing' || decision === 'prior direct admission') editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', marker);
+  if (decision === 'unreadable') w.rewriteMarker(input.logicalAddress, 7);
+  if (decision === 'another job' || decision === 'unretained hash') {
+    const change = decision === 'another job' ? { jobId: OTHER_JOB } : { hash: 'c'.repeat(64) };
+    const foreign = { ...w.marker(input.logicalAddress), ...change };
+    editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', JSON.stringify(foreign), marker);
+  }
+  if (decision === 'earlier prepared') w.rewriteMarker(input.logicalAddress, 'prepared');
+  if (decision === 'earlier prepared' || decision === 'earlier direct') editJournal(w, 'DELETE FROM journal_meta WHERE key = ?', admission);
+  if (decision === 'unreadable admission') editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', 'direct:', admission);
+  if (decision === 'prior direct admission' || decision === 'earlier withheld with prior admission') {
+    const mode = origin === direct ? 'direct' : 'delegated';
+    editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', mode + ':' + prior.hash, admission);
+  }
+  if (decision === 'withheld with direct admission') editJournal(w, 'UPDATE journal_meta SET value = ? WHERE key = ?', 'direct:' + retained.hash, admission);
+  return retained;
+}
+
+for (const [decision, origin, asDirect, asDelegated, refusal] of decisions) {
+  for (const [mode, enter, live] of [['direct', direct, asDirect], ['delegated', delegated, asDelegated]]) {
+    for (const state of ['live', 'ended', 'landed', 'uncertain']) {
+      test(`${mode} Deliverable recovery after reopen (${state}, ${decision})`, async (t) => {
+        const w = approvingWallet(t), input = w.input(), retained = await retainedDecision(w, input, decision, origin);
+        const { hash } = retained, signed = w.calls.sign;
+        if (state === 'ended') w.node.proveOver(hash);
+        if (state === 'landed' || state === 'uncertain') {
+          editJournal(w, 'UPDATE deliverable_creates SET superseded_at = 1 WHERE tx_hash = ?', hash);
+          if (state === 'landed') w.node.land(hash);
+          else w.node.readState = () => { throw new Error('TEST no transaction answer'); };
+        }
+        const journal = w.open();
+        t.after(() => journal.close());
+        w.grant.send = 'open';
+        const resume = (scope = null) => enter(journal, input, { resume: true, scope });
+        const endedConflict = state === 'ended' && decision === 'unretained hash';
+        const code = state === 'uncertain' ? 'wallet_journal_conflict' : endedConflict ? 'payment_create_unresolved' : refusal;
+        if (code) {
+          await assert.rejects(resume(), { code });
+          await assert.rejects(enter(journal, input), { code });
+        } else if (state === 'landed') {
+          assert.deepEqual(await resume(), { status: 'applied', txHash: hash });
+          assert.equal((await journal.readSignedProjection(input)).hash, hash);
+        } else if (state === 'ended') {
+          const ended = await resume();
+          assert.deepEqual([ended.status, ended.txHash], ['unsigned', hash]);
+          assert.deepEqual(w.calls, { sign: signed, broadcast: 0 });
+          const next = await enter(journal, input);
+          assert.notEqual(next.reconciliationId, hash);
+          assert.deepEqual(w.node.chain.applied, [next.reconciliationId]);
+          assert.deepEqual(w.calls, { sign: signed + 1, broadcast: 1 });
+          return;
+        } else {
+          const scope = { operationId: journal.journalId, lane: input.logicalAddress, hash };
+          const resumable = asDelegated === 'rebroadcast';
+          assert.deepEqual(await scopeOf(journal, input), resumable ? scope : null);
+          if (decision === 'earlier withheld with prior admission' || decision === 'withheld with direct admission') {
+            assert.equal(journal.withheldMarkerOf(input), null);
+            if (enter === delegated) await assert.rejects(resume(scope), { code: 'session_scope_refused' });
+          }
+          if (live === 'explicit_resume_required') await assert.rejects(resume(), { code: live });
+          else {
+            const answer = await resume(resumable ? scope : null);
+            assert.deepEqual([answer.status, answer.txHash], [live, hash]);
+            if (live === 'pending') await assert.rejects(enter(journal, input), { code: 'payment_create_unresolved' });
+            else assert.deepEqual(w.node.chain.applied, [hash]);
+          }
+        }
+        assert.deepEqual(w.calls, { sign: signed, broadcast: state === 'live' && live === 'rebroadcast' ? 1 : 0 });
+      });
+    }
+  }
+}

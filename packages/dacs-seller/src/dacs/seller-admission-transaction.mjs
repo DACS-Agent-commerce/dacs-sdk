@@ -166,7 +166,7 @@ function contextOutcomeClass(row, outcome) {
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
 export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
-  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin } = sellerStoreInternals(store);
+  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots } = sellerStoreInternals(store);
   if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped].every((port) => typeof port === 'function')
     || !Number.isSafeInteger(deadlines?.policyMs) || deadlines.policyMs <= 0 || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
@@ -661,7 +661,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       if (readStopPredicate(stopped).stopped) break;
       try { await sweepRow(jobId, startup); } catch (fault) { faults.push(fault); }
     }
-    const time = now(); if (Number.isSafeInteger(time) && time >= 0) transaction(() => retireSlotsWithin(time));
+    const time = now(); if (Number.isSafeInteger(time) && time >= 0) retireSlots(time);
     if (faults.length > 0) throw new AggregateError(faults, 'the sweep could not record the state of every row it visited');
   }
   // Not behind the kit operation guard: the sweep starts no effect, and with the guard off it only finishes the cleanup of rows that exist.
@@ -692,7 +692,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   function fitsNewPurchase() {
     const fits = capacity.fitsNewPurchase();
     if (fits || db.inTransaction) return fits;
-    return transaction(() => { retireSlotsWithin(clock(), undefined, { capacity: true, jobs: [] }); return capacity.fitsNewPurchase(); });
+    retireSlots(clock(), undefined, { capacity: true, jobs: [] });
+    return capacity.fitsNewPurchase();
   }
 
   const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,

@@ -10,12 +10,19 @@ import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { runAheadOperation } from '../src/devnet-demo/create-operation.mjs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { createExactOperatorApproval, parsePolicyLedger } from '../src/devnet-demo/operator-approval.mjs';
 import { acquireSellerStateLock } from '../src/devnet-demo/seller-state-lock.mjs';
 import { announceWalletAsk, recordWalletAsk } from '../src/devnet-demo/wallet-asks.mjs';
-import { address, seller, buyer, pin, sourceBinding, artifactAuthority, T0, JOBS, PAYMENT_TX_REF, deliveredHashFor, requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { buyer, pin, sourceBinding, artifactAuthority, T0, JOBS, PAYMENT_TX_REF, requestFor as policyRequest } from './helpers/d5-policy-fixtures.mjs';
+import { seller as wallet, buyer as other } from './helpers/protocol-fixture.mjs';
+import { historyRow, signedHistory, signedTransaction } from './helpers/signed-history.mjs';
+
+const { address, claim: seller } = wallet;
+const requestFor = (options) => policyRequest({ walletAddress: address, writer: seller, artifact: { producer: seller }, ...options });
+const deliveredHashFor = (job) => requestFor({ job }).content.contentHash;
 
 const OPERATION = 'TEST-operation-delivery', NONCE = 1;
 const LANE = nativeWalletLaneKey(sourceBinding, address);
@@ -23,7 +30,7 @@ const sha256 = (value) => createHash('sha256').update(value).digest('hex');
 const purchase = (jobId) => ({ jobId, seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
   paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
 const inOperation = (work, operationId = OPERATION) => runAheadOperation({ operationId, operationClass: 'job-create', currentAuthorization: () => true }, work);
-const payDem = (nonce = NONCE) => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job: JOBS[1], nonce });
+const payDem = (nonce = NONCE) => requestFor({ artifactKind: 'SettlementEvidence', phase: 'pay-dem', job: JOBS[1], nonce, editArtifact: (artifact) => { artifact.signature.signer = seller; }, artifact: {} });
 
 // A policy ledger in a directory whose seller lock this process holds; `policy(limits)` opens another approval over it.
 async function ledger(t) {
@@ -50,10 +57,9 @@ async function goneLine(l, { asked = false, announced = true } = {}) {
 }
 
 // One artifact's history rows: its signed record and what the wallet recorded of its send.
-function signedRows({ nonce = NONCE, from = address, operationId = OPERATION, change = {}, states = ['signed', 'confirmTx-started'] } = {}) {
-  const bytes = Buffer.from(JSON.stringify({ content: { from, nonce }, signature: { type: 'ed25519', data: 'TEST' } })), artifactHash = sha256(bytes);
-  return states.map((state) => [`eb/${encodeURIComponent(LANE)}/${artifactHash}/p1/${state}`,
-    { lane: LANE, artifactHash, passId: 'p1', state, operationId, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}), ...change }]);
+function signedRows({ nonce = NONCE, signer = wallet, operationId = OPERATION, change = {}, states = ['signed', 'confirmTx-started'] } = {}) {
+  const tx = signedTransaction({ from: signer.address, nonce }, signer);
+  return signedHistory(tx, { lane: LANE, operationId, states }).map(([key, record]) => [key, { ...record, ...change }]);
 }
 const elsewhere = { nonce: NONCE + 1, operationId: 'TEST-another-operation' };
 const otherLane = nativeWalletLaneKey(sourceBinding, `0x${'c'.repeat(64)}`);
@@ -61,7 +67,12 @@ const otherLane = nativeWalletLaneKey(sourceBinding, `0x${'c'.repeat(64)}`);
 for (const [label, history, openBecause] of [
   ['an empty history', [], null],
   ['a history whose signatures are all other operations\' at other numbers', signedRows(elsewhere), null],
-  ['another wallet\'s signature at the same number', signedRows({ operationId: 'TEST-another-operation', from: `0x${'b'.repeat(64)}` }), null],
+  ['another wallet\'s signature at the same number', signedRows({ operationId: 'TEST-another-operation', signer: other }), null],
+  ['a signed message of the wallet', (() => {
+    const lane = 'wallet-message:38ebf47c-8e04-4ac7-8c39-a3faa01dbff9';
+    const [key, record] = historyRow({ lane, operationId: lane, bytes: Buffer.from('ab'.repeat(64)) });
+    return [[key, { ...record, kind: 'signature', paidWrite: false, pinVersion: networkIdentityRecord().pinVersion }]];
+  })(), null],
   ['a signature under the line\'s operation at another number', signedRows({ nonce: NONCE + 1 }), 'signature-recorded'],
   ['another operation\'s signature at the line\'s number', signedRows({ operationId: 'TEST-another-operation' }), 'signature-recorded'],
   ['a journal that cannot be read', new Error('TEST the journal is busy'), 'history-unreadable'],

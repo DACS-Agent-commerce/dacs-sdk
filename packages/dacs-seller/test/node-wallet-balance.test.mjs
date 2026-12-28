@@ -49,7 +49,9 @@ test('a session write the node refuses for balance is a definite refusal; its ap
 
   world.node.reply = null;
   const retried = (await artifactWrite(world)).answer;
-  assert.equal(retried.success, true, `the lane is free for the next write: ${JSON.stringify(retried)}`);
-  assert.equal(signatures.length, 2, 'the next write is the only further signature');
-  assert.deepEqual(outcomes(world), ['released', 'spent']);
+  assert.equal(retried.success, false);
+  assert.equal(retried.error?.code, 'paid_approval_used', 'a direct request cannot replace a recorded key call');
+  assert.equal(signatures.length, 1);
+  assert.equal(world.node.broadcasts.length, 0);
+  assert.deepEqual(outcomes(world), ['released']);
 });

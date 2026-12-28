@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { rmSync } from 'node:fs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
+import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
@@ -48,10 +49,12 @@ async function crashAndRestart(t, cut) {
  const source=`
  import {writeFileSync} from 'node:fs';
  import {world} from ${JSON.stringify(new URL('./helpers/tp1-node-fixture.mjs',import.meta.url).href)};
+ import {nativeWalletLaneKey} from ${JSON.stringify(new URL('../src/wallet/effect-history.mjs',import.meta.url).href)};
  const cut=process.argv[2];
  const w=await world({after(){}},{journalWrap:journal=>({...journal,put:async(key,value)=>{
   if(key.startsWith('devnet/native-transfer/')&&value.stage==='broadcast-started'){
    if(cut==='after-hash-intent')await journal.put(key,value);
+   else await journal.put(nativeWalletLaneKey(value.networkBinding,value.signedTransaction.content.from),value);
    process.kill(process.pid,'SIGKILL');
   }
   return journal.put(key,value);
@@ -82,14 +85,27 @@ async function crashAndRestart(t, cut) {
 }
 
 test('a failed broadcast-intent write transmits nothing and restart preserves any retained native bytes', async t => {
- for(const cut of ['lane','hash']) {
-  let armed=true;
+ // Exercise a failed transaction, a legacy lane alone and a lost commit acknowledgement.
+ for(const cut of ['lane','hash','hash-once']) {
+  let armed=true,ended=false;
   const w=await world(t,{journalWrap:journal=>({...journal,put:async(key,value)=>{
-   if(armed&&value.stage==='broadcast-started'&&key.startsWith(cut==='lane'?'devnet/native-wallet/':'devnet/native-transfer/')){armed=false;throw Object.assign(new Error('TEST-intent-write-failed'),{code:'EIO'});}
+   if(ended||(armed&&value.stage==='broadcast-started'&&key.startsWith('devnet/native-transfer/'))){
+    armed=false;
+    if(cut==='hash'&&!ended)await journal.put(nativeWalletLaneKey(value.networkBinding,value.signedTransaction.content.from),value);
+    if(cut==='hash-once')await journal.put(key,value);
+    ended=cut==='hash';
+    throw Object.assign(new Error('TEST-intent-write-failed'),{code:'EIO'});
+   }
    return journal.put(key,value);
   }})});
-  await w.send();assert.equal(w.node.broadcasts.length,0);const lane=await w.lane();await w.restart();assert.equal(w.node.broadcasts.length,0);
+  await w.send();assert.equal(w.node.broadcasts.length,0);const lane=await w.lane();ended=false;await w.restart();assert.equal(w.node.broadcasts.length,0);
   if(cut==='hash'){assert.equal(lane.stage,'broadcast-started');await w.send();assert.equal(w.node.broadcasts.length,0);assert.deepEqual((await w.lane()).signedTransaction,lane.signedTransaction);}
+  else if(cut==='hash-once'){
+   assert.equal(lane.stage,'broadcast-started');
+   assert.deepEqual(await w.journal().get(`devnet/native-transfer/${lane.hash}`),lane);
+   assert.deepEqual((await w.lane()).signedTransaction,lane.signedTransaction);
+   await w.send();assert.equal(w.node.broadcasts.length,0);
+  }
   else assert.equal(await w.lane(),undefined);
  }
 });

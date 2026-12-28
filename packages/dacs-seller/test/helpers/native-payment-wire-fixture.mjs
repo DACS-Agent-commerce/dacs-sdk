@@ -299,8 +299,13 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       require_reply: false, extra: null });
     anchors.source.binding = async ({ hash }) => (node.hasTransaction(hash) ? { disposition: 'included' } : { disposition: 'pending', tries: { count: 0, nextAt: 0 } });
     anchors.source.observeBinding = async () => anchors.source.transportBinding;
+    const approvals = [];
+    anchors.controls.approvals = approvals;
+    anchors.controls.approvedCreateRequests = () => structuredClone(approvals);
     if (worldOptions.runCreate) anchors.controls.runCreate = worldOptions.runCreate;
     anchors.controls.request = async ({ transaction }) => {
+      const { logicalAddress } = transaction.content.data[1].metadata;
+      approvals.push({ request: { content: { logicalAddress } } });
       const signed = await signSdkCreate(transaction, { writer: sellerKey });
       await anchors.sourceJournal.put(`source/${signed.hash}`, { stage: 'observed', hash: signed.hash, signedTransaction: signed });
       node.apply(signed);
@@ -330,9 +335,13 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   node.script.onRead = ({ message, hash }) => steps.push({ step: message, hash, locks: lockedJobs() });
   const walletDirectory = walletSession !== null ? null : directories?.wallet ?? realpathSync(mkdtempSync(join(tmpdir(), 'TEST-native-payment-wallet-')));
   const openWallet = () => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, 'wallet-journal.sqlite'),
+    now: worldOptions.walletNow,
     ...(worldOptions.walletTimeoutMs ? { readTimeoutMs: worldOptions.walletTimeoutMs } : {}),
+    // `walletApprovals`, `{ approveAhead, approveSendAhead }`, makes the journal ask for an approval before each signature and send.
+    ...worldOptions.walletApprovals,
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
-      onEvent('workSaved');
+      const approval = onEvent('workSaved');
+      if (approval) await approval;
       // A wallet that fails before it signs: nothing is signed and nothing is sent.
       if (faults.walletSignature > 0) { faults.walletSignature--; throw new Error('TEST wallet failed before signing'); }
       counts.walletSignatures++;
@@ -342,7 +351,11 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       return { signedTransaction, txHash: signed.hash, nonce: signed.content.nonce };
     },
     readAccountNonce: async () => ({ nonce: node.accountNonce(sellerKey.address), blockHeight: node.blockHeight() }),
-    readTransactionState: async ({ txHash }) => { steps.push({ step: 'walletRead', locks: lockedJobs() }); return { state: node.transactionState(txHash), checkedThroughBlock: node.blockHeight() }; },
+    readTransactionState: async ({ txHash }) => {
+      steps.push({ step: 'walletRead', locks: lockedJobs() });
+      const state = node.transactionState(txHash);
+      return typeof state === 'string' ? { state, checkedThroughBlock: node.blockHeight() } : state;
+    },
     broadcast: async ({ signedTransaction, txHash }) => {
       steps.push({ step: 'walletBroadcast', locks: lockedJobs() });
       counts.walletBroadcasts++;
@@ -351,11 +364,16 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
       if (faults.walletBroadcast > 0) { faults.walletBroadcast--; throw new Error('TEST wallet broadcast failed'); }
       await holdHere('walletSend');
       if (JSON.parse(signedTransaction).hash === txHash) node.receive(signedTransaction);
-      // While the node makes timed blocks the send returns once the CREATE is in one, so one payment run waits for its evidence.
-      await node.included(txHash);
+      // Acceptance precedes inclusion when the node has queued the transaction for a later block.
+      onEvent('broadcastAccepted', { txHash });
+      // A test driving nextBlock itself needs the send to return before it supplies the block.
+      if (node.periodicBlocks) await node.included(txHash);
       await holdHere('walletBroadcast');
     },
-    readNetworkInfo: readInactiveForkNetworkInfo });
+    readNetworkInfo: async () => {
+      onEvent('walletNetworkInfo');
+      return readInactiveForkNetworkInfo();
+    } });
   let wallet = walletSession === null ? openWallet() : null;
   // The full derive input over the presentation the buyer's context request carries, with both parties' Vet records; the seller's
   // own record is signed by the seller, or with `vettedContext: 'independent'` by a separate verifier.
@@ -439,7 +457,9 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     let handedOff = false;
     lease.register(() => (handedOff ? undefined : port.close()));
     artifactAnchor = port.artifactAnchor;
-    const built = { ...capabilities(), walletSession: port };
+    // The test clock may predate the packaged deployment. The host also caps admission at its last safe order time.
+    const { observedAt } = JSON.parse(readFileSync(new URL('../../vectors/testnet-records/deployment-record.json', import.meta.url), 'utf8')).payload;
+    const built = { ...capabilities(), walletSession: port, newOrdersUntil: Math.max(startAt, observedAt) + DELEGATION_MS };
     handedOff = true;
     return built;
   };
@@ -635,10 +655,13 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     work: (p) => inDurableState((state) => state.withJob(p.jobId, (session) => clone(session.nativeEvidenceWork))),
     /** Saves the job's payment work as an earlier version did, without `field`; the host starts again after it. */
     workWithout: (p, field) => inDurableState((state) => state.withJob(p.jobId, (session) => { delete session.nativeEvidenceWork[field]; state.saveSession(session); })),
+    /** Keep an order's claim for a payment awaiting a readable amount. */
+    keepPaymentClaim: (p, txHash) => inDurableState((state) => state.withJob(p.jobId, () =>
+      state.bindSettlement(core.canonicalSellerSettlementId({ kind: 'demos', txHash }), p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex }))),
     /** Another payment phase of the job claims the transfer's settlement too, so the job loses its settlement credit. */
     withdrawCredit: (p) => inDurableState((state) => state.withJob(p.jobId, (session) =>
       state.bindSettlement(session.nativeEvidenceWork.intake.settlementId, p.jobId, { jobId: p.jobId, phaseIndex: p.payout.phaseIndex + 1 }))),
-    receiptsFile,
+    receiptsFile, walletFile: walletDirectory && join(walletDirectory, 'wallet-journal.sqlite'),
     wireState: (p) => { const journal = openWireRequestJournal(join(dataDirectory, 'wire-journal'), { leaseMs: JOURNAL_LEASE_MS, clock }); return inspectWireOperation(journal, { seller: sellerKey.claim, jobId: p.jobId, path: PAYMENTS_PATH }); },
     evidenceCreates: (p) => createsAt(core.paymentEvidenceAddress(p.jobId, p.payout.railId, p.payout.phaseIndex)),
     deliverableWrites: (p) => createsAt(`dacs4:deliverable:${p.jobId}`), deliveryEvidenceWrites: (p) => createsAt(`dacs4:evidence:${p.jobId}`) };

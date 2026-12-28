@@ -2,6 +2,7 @@
 // chain has proven that line over. A child process (asked-line-host-child.mjs) runs the host with the real capability factory and is killed
 // between the wallet's key and the first saved row of the second order's commitment; this process starts the host again over the same
 // files and chain, whose last block a test moves. The purchase world's stand-ins are the ones cli-start-purchase-world.mjs lists.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -18,7 +19,7 @@ installFactoryStandIns();
 
 const { buyerDriver, purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { ARTIFACT_JOURNAL, T0, jsonResponse, ok, runWalletChild } = await import('./helpers/seller-node-wallet-world.mjs');
-const { toldLines } = await import('./helpers/asked-line-world.mjs');
+const { toldLines, windowNetworkInfo } = await import('./helpers/asked-line-world.mjs');
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { fetchAsHost } = await import('./helpers/listener-host.mjs');
 const { buyer: buyerKey } = await import('./helpers/protocol-fixture.mjs');
@@ -42,15 +43,27 @@ const ATTEMPT_LIMIT = 16;
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const kindOf = (tx) => tx.content.data[1].metadata.artifactKind;
 
+function scriptHead(node, chain, windowed) {
+  const { intercept } = node;
+  node.intercept = async (row) => {
+    const message = row.body?.params?.[0]?.message;
+    if (windowed && message === 'getNetworkInfo') return jsonResponse(ok(windowNetworkInfo()));
+    if (message === 'getLastBlockNumber') return jsonResponse(ok(chain.head));
+    return intercept(row);
+  };
+}
+
 // The host started again after the kill: `orders` as the child's buyer held them, `chain.head` the node's last block, `line()` the
 // killed write's sign line, `sent()` the artifact kinds of the writes sent since the start and `newJobId()` an id no order has.
-async function restartedHost(t) {
-  const created = await purchaseWorld(t, { keepChain: true });
-  const exited = await runWalletChild('the second order\'s commitment', null, null, { child: { url: CHILD, args: [created.dataDirectory] } });
+async function restartedHost(t, windowed = false) {
+  // The killed process and the next start use the same node: its endpoint is part of the binding that the first one saved.
+  const deployment = windowed ? windowDeployment(t) : null, created = await purchaseWorld(t, { keepChain: true, deployment });
+  const exited = await runWalletChild('the second order\'s commitment', null, null, { child: { url: CHILD, args: [created.dataDirectory, ...(windowed ? ['window'] : [])] } });
   assert.equal(exited.signal, 'SIGKILL', `the child was killed at its cut\n${exited.stderr}`);
   const orders = JSON.parse(readFileSync(join(dirname(created.dataDirectory), 'orders.json'), 'utf8'));
-  const world = await purchaseWorld(t, { dataDirectory: created.dataDirectory, stewardTag: 'TEST asked line' }), chain = { head: 1 }, { node } = world, { intercept } = node, before = node.broadcasts.length;
-  node.intercept = async (row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : intercept(row));
+  const world = await purchaseWorld(t, { dataDirectory: created.dataDirectory, stewardTag: 'TEST asked line',
+    deployment }), chain = { head: 1 }, { node } = world, before = node.broadcasts.length;
+  scriptHead(node, chain, windowed);
   const [open] = world.ledger().rows.filter((row) => row.signAuthorized && row.outcome === null);
   assert.deepEqual([open.jobId, open.artifactKind, open.walletAsked, open.referenceBlock], [orders.agreed.jobId, 'FinalityCommitmentRecord', true, 1], 'the kill left the commitment\'s line open');
   const started = await world.start(), { buyer } = started;
@@ -60,7 +73,7 @@ async function restartedHost(t) {
 }
 
 test('while the line holds the number, an agreed order gets no commitment and an order committed before is held after its payment; once the line has ended both go through with one payment each', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const told = toldLines(t), { world, chain, orders, started, buyer, sent, line } = await restartedHost(t);
+  const told = toldLines(t), { world, chain, orders, started, buyer, sent, line } = await restartedHost(t, true);
   const committed = buyer.adopt(orders.committed), { agreed } = orders;
   // The buyer once the lease has lapsed: it reads the seller's endpoint proof again and goes on with both orders.
   const later = async () => {
@@ -90,10 +103,10 @@ test('while the line holds the number, an agreed order gets no commitment and an
 
 test('a paid order whose Deliverable needs the number of an open asked line has its delivery answered `held` in more claims than there are attempts, uses none of them up, and is delivered once after the line has ended', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
   await withoutDiskWaits(t); // Everything here runs in this process, and nothing stops it.
-  const told = toldLines(t), world = await purchaseWorld(t);
+  const told = toldLines(t), world = await purchaseWorld(t, { deployment: windowDeployment(t) });
   pollOnDecision(t, world);
-  const chain = { head: 1 }, { node } = world, { intercept } = node, started = await world.start();
-  node.intercept = async (row) => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(chain.head)) : intercept(row));
+  const chain = { head: 1 }, { node } = world, started = await world.start();
+  scriptHead(node, chain, true);
   const order = await started.buyer.agree(started.buyer.newJobId()), { jobId } = order;
   assert.equal((await started.buyer.commit(jobId)).body.status, 'committed');
   // The payment evidence takes the wallet's next number. An earlier process left the line of another order's commitment on the one after it.
@@ -127,7 +140,7 @@ test('a paid order whose Deliverable needs the number of an open asked line has 
 });
 
 test('once the line has ended, a new purchase is agreed, committed and paid', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const { world, chain, orders, started, buyer, newJobId, sent, line } = await restartedHost(t), committed = buyer.adopt(orders.committed);
+  const { world, chain, orders, started, buyer, newJobId, sent, line } = await restartedHost(t, true), committed = buyer.adopt(orders.committed);
   chain.head = CLOSES_AT;
   const waiting = await buyer.pay(committed.jobId);
   assert.equal(waiting.body.status, 'held', JSON.stringify(waiting));
@@ -192,7 +205,7 @@ async function deliveredPurchase(world, driver, jobId) {
 }
 
 test('a purchase refused while the line holds the number is closed at once and holds back no other order: once the number is free the next purchase is delivered with one payment, and the refused order gets a signed, final refusal', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const { world, chain, started, buyer: driver, newJobId, sent, line } = await restartedHost(t), refused = await refusedPurchase(world, started, newJobId());
+  const { world, chain, started, buyer: driver, newJobId, sent, line } = await restartedHost(t, true), refused = await refusedPurchase(world, started, newJobId());
   assert.equal(admissionState(world, refused.jobId), 'aborted', 'its own journals prove that nothing was signed or saved for it');
   assert.deepEqual(await readyOf(world, started), [200, []]);
   await assertClosedForItsBuyer(world, started, refused);
@@ -210,7 +223,7 @@ test('a purchase refused while the line holds the number is closed at once and h
 });
 
 test('after a restart that follows the refusal, the refused order stays closed and the next purchase is delivered with one payment', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const { world, chain, orders, started, newJobId } = await restartedHost(t), refused = await refusedPurchase(world, started, newJobId());
+  const { world, chain, orders, started, newJobId } = await restartedHost(t, true), refused = await refusedPurchase(world, started, newJobId());
   await started.close();
   chain.head = CLOSES_AT;
   const again = await world.start(), driver = again.buyer;
@@ -223,7 +236,7 @@ test('after a restart that follows the refusal, the refused order stays closed a
 });
 
 test('a refused order whose own record cannot be read keeps its row and holds back no other order, and the next start closes that row by the same proof', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
-  const { world, chain, started, buyer: driver, newJobId, sent } = await restartedHost(t), jobId = newJobId();
+  const { world, chain, started, buyer: driver, newJobId, sent } = await restartedHost(t, true), jobId = newJobId();
   // Another holder of the lock on the order's buyer Vet record: the host cannot read that one record.
   const { network, chainIdentity } = started.binding, held = openDurableWalletJournal({ path: join(world.dataDirectory, ARTIFACT_JOURNAL), mode: 'open' });
   t.after(() => held.close());
@@ -246,4 +259,15 @@ test('a refused order whose own record cannot be read keeps its row and holds ba
   assert.deepEqual([admissionState(world, jobId), await readyOf(world, again)], ['aborted', [200, []]], 'the next start reads the record and ends the row');
   await assertClosedForItsBuyer(world, again, refused);
   await again.close();
+});
+
+test('on the old build a purchase still waits for the asked number without signing or sending', { timeout: HOST_TEST_TIMEOUT_MS }, async (t) => {
+  const told = toldLines(t);
+  const { world, chain, started, buyer, newJobId, sent, line } = await restartedHost(t, false);
+  chain.head = OVER_AT;
+  await assert.rejects(buyer.agree(newJobId()), /the context request was refused: 503 .*operation_uncertain/);
+  assert.equal(told()[0].reason, 'wallet-asked');
+  assert.match(told()[0].says, /only a person can close it/);
+  assert.deepEqual([line().outcome, world.signatures.length, sent()], [null, 0, []]);
+  await started.close();
 });

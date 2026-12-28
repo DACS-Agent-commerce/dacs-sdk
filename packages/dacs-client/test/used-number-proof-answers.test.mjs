@@ -129,7 +129,7 @@ test('a recorded signature proves only its own transaction, and a kept row only 
   assert.equal((await prove({ ...PAYMENT, signature: CREATE.signature }, OWN_PINS, { held: CREATE, info })).content, null, 'the signature of another transaction of the wallet');
   assert.equal((await prove({ ...SENT, signature: recorded('native-payment').reads.getTxByHash.signature }, PUBLIC_PINS, { held: REFUSED })).content, null, 'a signature of another wallet');
   const kept = { networkBinding, signedTransaction: signedOf(PAYMENT, OWN_PINS) }, rows = (row) => ({ held: CREATE, rows: [undefined, row], info });
-  assert.deepEqual(await prove(unsigned, OWN_PINS, rows(kept)), { content: kept.signedTransaction.content, reads: 0 }, 'the row holds the signed bytes');
+  assert.deepEqual(await prove(unsigned, OWN_PINS, rows(kept)), { content: kept.signedTransaction.content, reads: 1 }, 'the row holds the signed bytes');
   for (const [name, row] of Object.entries({
     'a row of another network': { ...kept, networkBinding: { ...networkBinding, network: 'TEST-other' } },
     'a row of another chain': { ...kept, networkBinding: { ...networkBinding, chainIdentity: CHAIN } },

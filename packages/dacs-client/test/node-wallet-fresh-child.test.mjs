@@ -25,7 +25,18 @@ ${nodeSource}
 ${agreementSource.replaceAll("'@kynesyslabs/dacs'",JSON.stringify(import.meta.resolve('@kynesyslabs/dacs')))}
 const node=scriptedNode(),owner=api.createNodeTransportOwner({endpoint:'https://rpc.example.invalid/',transportAuthority:'vector-authority',fetchImpl:node.fetch});
 const binding=await bindTp1Profile({record:TP1_APPROVED_IDENTITY_RECORD,local:owner.local,readAuthority:async scope=>({local:scope.local,chainIdentity:TP1_APPROVED_IDENTITY_RECORD.chainIdentity,provenance:'TEST-child',sessionId:scope.sessionId,participants:[]})});
-const records=new Map(); const journal={get:async k=>records.get(k)??null,put:async(k,v)=>records.set(k,structuredClone(v)),entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
+const { nativeWalletLaneKey } = await import(${JSON.stringify(new URL('../src/wallet/effect-history-public.mjs',import.meta.url).href)});
+const records = new Map();
+const put = async (key, value) => {
+  // The initial intent and its wallet lane are saved together before the transport is called.
+  if (value?.stage === 'broadcast-started' && key === 'devnet/native-transfer/' + value.hash
+      && value.closing === undefined && value.storageWriteResends === undefined && !(value.storageWriteTries?.count > 0)) {
+    assert.equal(value.signedTransaction.hash, value.hash);
+    records.set(nativeWalletLaneKey(value.networkBinding, value.signedTransaction.content.from), structuredClone(value));
+  }
+  records.set(key, structuredClone(value));
+};
+const journal={get:async k=>records.get(k)??null,put,entries:async()=>[...records],withWalletLock:async(k,work)=>work(),
   withOwnedOrAcquiredLane:async(lane,work)=>work(),appendUnderLock:async(lane,k,v)=>records.set(k,structuredClone(v)),close(){}};
 const session=await api.createNodeWalletSession({admission:{binding,currentLocal:owner.currentLocal},owner,journal,key:new Uint8Array(JSON.parse(process.argv[2])),approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'});
 const address=session.wallet.getPublicAccount().address;

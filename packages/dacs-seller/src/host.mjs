@@ -111,6 +111,7 @@ import { expiredAgreement, sweepCommitments } from './devnet-demo/commitment-clo
 import { bindCommitmentExpiry } from './dacs/seller-durable-state.mjs';
 import { bindCommitmentWindow } from './devnet-demo/commitment-window.mjs';
 import { isSellerWalletSession } from './devnet-demo/seller-wallet-session.mjs';
+import { NEVER_DISPATCHED } from './devnet-demo/withheld-vet.mjs';
 import { vetCleanupReader } from './devnet-demo/vet-cleanup-read.mjs';
 import { createStopCheck, killState, readStopPredicate } from './kill-switch.mjs';
 import { acquireSellerStateLock } from './devnet-demo/seller-state-lock.mjs';
@@ -160,10 +161,11 @@ const SWEEP_INTERVAL_MS = 60000;
 // present Vet whose receipt for this address is finalized and verifies. Its proof that no CREATE intent was kept reads no approval ledger, so it
 // counts only from an anchor without `unsignedProof`, which the reader of the kit's own anchor (vetCleanupReader) always has. Any other answer
 // proves nothing, so the row keeps its hold and its slot.
-const vetAddressEvidence = (anchor) => (row) => Promise.all([row.vetAddresses.buyer, row.vetAddresses.seller].map(async (address) => {
+const vetAddressEvidence = (anchor, kitCleanup) => (row) => Promise.all([row.vetAddresses.buyer, row.vetAddresses.seller].map(async (address) => {
   const artifactKind = 'CompositeVerificationRecord';
   if (isProvenUnsignedAbsence(await anchor.unsignedProof?.({ logicalAddress: address, artifactKind }))) return { address, kind: 'proven-unsigned' };
   const read = await anchor.readRetained({ logicalAddress: address, artifactKind, fresh: true, proofOfNoIntent: true }, PASSIVE_RETAINED_READ);
+  if (kitCleanup && read === NEVER_DISPATCHED) return { address, kind: 'never-dispatched' };
   if (!anchor.unsignedProof && isProvenUnsignedAbsence(read)) return { address, kind: 'proven-unsigned' };
   if (isDeadRefusedCreate(read)) return { address, kind: 'retired' };
   const landed = read?.status === 'present' && read.receipt?.logicalAddress === address && read.receipt.state === 'finalized'
@@ -467,7 +469,8 @@ export async function startSellerHost(options) {
     // Set once the admission records exist, below. No reader answers on it before.
     let unpaid = null;
     const commitmentEnded = (jobId) => {
-      const hash = productionPort && expiredAgreement(session.artifactJournal, jobId);
+      const hash = productionPort && expiredAgreement(session.artifactJournal, jobId,
+        path => inspectWireOperation(journal, { jobId, seller: sellerClaim, path }));
       if (!hash) return false;
       const order = agent.durableSessionOf(jobId);
       return Boolean(order && order.agreementHash === hash && !order.commitment && !order.settlementBound
@@ -484,6 +487,9 @@ export async function startSellerHost(options) {
     // A late report or an earlier seller can finish delivery without a wire answer. Keep the actual operation state for replay.
     const wireOperationView = (target) => {
       const view = inspectWireOperation(journal, target);
+      if (view.state === 'completed' && target.seller === sellerClaim
+        && [DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path)
+        && unpaid?.ended(target.jobId) === true) return { ...view, closed: true };
       if (target.path !== DACS_SELLER_HTTP_PATHS.payments || !['none', 'ended'].includes(view.state)) return view;
       const session = agent.durableSessionOf(target.jobId);
       if (!session?.nativeEvidenceWork || !session.deliveryReady || session.settlementCredit === 'indeterminate') return view;
@@ -576,19 +582,22 @@ export async function startSellerHost(options) {
       kit_operation_guard_off: () => !kitOperationAdmitted(),
     });
     const hostReady = () => readiness.current().ready;
-    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor), inspectContextOutcome: contextOperationView(journal, sellerClaim),
+    const admission = createContextAdmissionTransaction({ store, policy: NO_HOLD_POLICY, capacity, effectEvidence: vetAddressEvidence(cleanupReads.anchor, cleanupReader !== null), inspectContextOutcome: contextOperationView(journal, sellerClaim),
       completeWire: (effect, outcome) => completeWireEffect(journal, effect, outcome), now, ready: hostReady, stopped: isStopped, deadlines: { policyMs: CONTEXT_POLICY_DEADLINE_MS } });
     admissionRecord = (jobId) => admission.admissionRecord(jobId);
     unpaid = productionPort && reconciliation.ready && contextSessionState === null
       ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
         profile: binding.profile, now, held: lock.held }) : null;
+    if (unpaid) sellerStoreInternals(store).closeUnpaidOrder(unpaid.lineFor);
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => {
-        const operation = inspectWireOperation(journal, { jobId, seller: sellerClaim, path });
+        const operation = wireOperationView({ jobId, seller: sellerClaim, path });
+        // Only the session reader counts a verified delivery as a completed payment step.
+        if (path === DACS_SELLER_HTTP_PATHS.payments && operation.delivered === true) return 'completed';
         // A proven closed commitment has no work for an expired attempt.
         if (path === DACS_SELLER_HTTP_PATHS.commitments && operation.state === 'pending'
           && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
-        return operation.state;
+        return operation.closed === true ? 'closed' : operation.state;
       },
       ...orderReaders });
     // Every effect route reserves through the coordinator and ends its attempt through the completion port. The agent's own record
@@ -615,13 +624,17 @@ export async function startSellerHost(options) {
       knownJob: null, ready: hostReady, stopped: isStopped, now, monotonicNow: () => performance.now(), trackContextWork: contextWork.track, explicitResume, newOrdersUntil });
     const context = { ...createSellerContextRoute({ listing, now, assertBuyerAccess, newOrdersUntil }), ...contextRoute };
     // A purchase whose session already ended gives its unspent units back before anything is served, unless its job holds a recorded
-    // payment and the payments operation has no completed answer: that job's paid retry still needs its session and allocation.
-    const keepPaidJobOpen = ({ jobId, seller }) => agent.holdsRecordedPayment(jobId)
-      && inspectWireOperation(journal, { jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'completed';
+    // payment and has neither a completed payments answer nor a verified delivery: that job's paid retry still needs its session and
+    // allocation. The store itself keeps the units of a committed order until its delivery or the full proof that nothing was paid.
+    const keepPaidJobOpen = ({ jobId, seller }) => {
+      if (!agent.holdsRecordedPayment(jobId)) return false;
+      const payment = wireOperationView({ jobId, seller, path: DACS_SELLER_HTTP_PATHS.payments });
+      return payment.state !== 'completed' && payment.delivered !== true;
+    };
     const checkCommitments = async (startupPass = false) => {
       if (productionPort) await sweepCommitments(session.artifactJournal, unpaid, startupPass, lease.signal);
     };
-    // Restore saved decisions locally. The first timed sweep starts the chain reads.
+    // Recheck finished proofs before cleanup. Unfinished unpaid marks wait for a timed sweep.
     await startup.step('commitments', checkCommitments(true).catch(() => {}));
     capacity.releaseTerminalAllocations(keepPaidJobOpen);
     // Rows an earlier process left unfinished are settled or fenced before any route is mounted.
@@ -664,7 +677,7 @@ export async function startSellerHost(options) {
     const endpointProof = custody === null ? null : createSellerEndpointProof({ wire, listing, publicEndpoint: listing.seller.publicEndpoint,
       readDiscovery: () => discovery.serve(), handle: custody.internals, hostLease: custody.hostLease });
     // The context and effect rows, each effect row joined with the Agreement gates of its label, join the command path and its handlers.
-    let delegatedCommands = null;
+    let delegatedCommands = null, releaseOpenUnits;
     if (custody !== null) {
       const rows = mergedCommandRows(createContextCommandRows({ context, wire, agent, listing, sessionStore, capabilityStore, lease: custody.hostLease,
         admissionRecord: (jobId) => admissionRecord(jobId), endpointProof }), createEffectCommandRows({ agent, publicSignedCreates, commitOnSignature }));
@@ -675,12 +688,13 @@ export async function startSellerHost(options) {
       });
       const { command, handlers } = createDelegatedCommand({ handle: custody.internals, hostLease: custody.hostLease,
         sessions: custody.sessions, sessionStore, capabilities: capabilityStore, listing, now, endpointProof, rows, trackWork: contextWork.track, releaseUnits });
+      releaseOpenUnits = releaseUnits;
       delegatedCommands = { command, handlers: { ...handlers, ...Object.fromEntries(Object.values(rows).map((row) => [row.path, row.handler])) } };
     }
     const hostClosing = () => closeCalled || phases.phase() === 'closed';
     const handler = createSellerHttpHandler(agent, { wire, context, listener: { mode: listenerPolicy.mode, expectedHost: listenerPolicy.expectedHost }, commitOnSignature, publicSignedCreates, now: () => performance.now(), explicitResume, sessionRoutes,
       delegatedCommands, trackPaymentWork: contextWork.track, hostClosing, publicRoutes: createPublicRoutes({ readiness, discovery, listingPin: agent.listingPin }) });
-    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
+    const finishOpenPayments = custody === null ? () => {} : createOpenPaymentPass({ agent, wire, releaseUnits: releaseOpenUnits, commands: keptPaymentCommands(custody.internals), finishAccepted: handler.finishAccepted, trackWork: contextWork.track, hostClosing }); // Runs once the host listens and with every sweep.
     // close()'s serving window, while it is open: called each time dispatched work settles or an owed response is handed off.
     let windowIdle = null;
     const servingIdle = () => connections.owedCount() === 0 && ownership.trackedCount() === 0;

@@ -433,6 +433,17 @@ function handoffFiller(w, p, payload, over) {
   const answer = {}, bodyB64 = 'A'.repeat(64 * 1024 * 1024 - needed - canonicalize(answer).length + over);
   return { ...protocol.delegatedCommandHandoffs, 'TEST-filler': { route: DACS_SELLER_HTTP_PATHS.contextChallenge, stage: 'answered', bodyB64, answer } };
 }
+function assertResumedReports(w, p, previous) {
+  const [[requestId, retry]] = resumeEntries(w, p);
+  assert.notEqual(retry.resumeOf, previous.resumeOf);
+  assert.deepEqual(retry.explicitResumeScope, previous.explicitResumeScope);
+  const rows = w.sellerCommandRows();
+  for (const id of [previous.resumeOf, retry.resumeOf]) {
+    const report = rows.find(row => row.requestId === id);
+    assert.deepEqual([report.state, report.resumedBy, report.scope], ['resumed', requestId, canonicalize(retry.explicitResumeScope)]);
+  }
+  assert.deepEqual(deliverablesOn(w).map(entry => entry.hash), [retry.explicitResumeScope.hash]);
+}
 function assertPaidResume(w, p) {
   const row = w.stored(p.id), [[, head]] = resumeEntries(w, p);
   assert.deepEqual([row.status, row.state.protocol.stage, row.state.protocol.nativeEvidence.nativeReadback, row.state.protocol.sellerSuspension], ['settled_verified', 'payment-evidenced', 'present', undefined]);
@@ -953,6 +964,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     const [[b, paid]] = resumeEntries(w, p);
     assert.notEqual(b, a);
     assert.deepEqual([paid.stage, deliverablesOn(w).length], ['answered', 1]);
+    assertResumedReports(w, p, head);
     assertPaidResume(w, p);
   });
 
@@ -987,6 +999,7 @@ test('a saved suspended handoff requires its matching buyer act across crash and
     assert.notEqual(next.id, id);
     await act(p, next.id);
     assert.equal(deliverablesOn(w).length, 1);
+    assertResumedReports(w, p, head);
     assertPaidResume(w, p);
   });
 

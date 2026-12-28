@@ -1232,7 +1232,12 @@ test('the complete factory refuses a missing enrollment pin before opening resou
 });
 
 test('before binding only retained open and settle use exact ledger state, all authorization members refuse without signatures or new approval lines, the bound policy start reaches finalize, and a second bind refuses', async (t) => {
-  const world = await purchaseWorld(t), unavailable = { code: UNAVAILABLE, capability: 'approval' };
+  const openAtSigning = [];
+  const world = await purchaseWorld(t, { async onSigned(tx) {
+    if (tx.content?.data?.[1]?.metadata?.artifactKind !== 'SettlementEvidence') return;
+    const sign = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
+    openAtSigning.push([await cell.retained.open(sign.requestBytes), await cell.retained.open(sign.requestBytes + ' ')]);
+  } }), unavailable = { code: UNAVAILABLE, capability: 'approval' };
   const ledgerLines = () => (existsSync(join(world.dataDirectory, APPROVAL_LEDGER)) ? world.ledger().lines.length : 0);
   const request = requestFor(), requestText = JSON.stringify(request), unknown = { ledgerId: 'TEST-unknown-id', requestText };
   let cell = null;
@@ -1255,7 +1260,9 @@ test('before binding only retained open and settle use exact ledger state, all a
   assert.deepEqual(writeLines(world, 'Deliverable', job.jobId).map(ledgerStep).slice(0, 3), ['sign', 'asked', 'confirmed'], 'the bound policy approves a write');
   const signLine = world.ledger().lines.find((line) => line.format === SIGN_FORMAT && line.retained === true);
   const held = { ledgerId: signLine.reservationId, requestText: signLine.requestBytes };
-  assert.deepEqual(await cell.retained.open(held.requestText), held, 'open finds the payment evidence authorization by its exact bytes');
+  assert.deepEqual(openAtSigning, [[held, null]], 'only the exact request bytes find the open authorization at signing');
+  assert.deepEqual(writeLines(world, 'SettlementEvidence', job.jobId).map(ledgerStep), ['sign', 'confirmed', 'spent']);
+  assert.equal(await cell.retained.open(held.requestText), null, 'proven execution spent the authorization');
   const approvers = (await Promise.all(approverCalls().map((call) => call.result.catch(() => null)))).find((built) => built?.approve === cell);
   assert.throws(() => approvers.bindSourceBinding(started.binding), unavailable, 'a second bind');
 });

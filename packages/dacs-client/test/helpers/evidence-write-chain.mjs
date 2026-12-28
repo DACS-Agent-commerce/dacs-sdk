@@ -21,6 +21,7 @@ const digest = text => createHash('sha256').update(text).digest('hex');
 export const pins = { network, chainIdentity, pinVersion, endpoint: ENDPOINT, transportAuthority: 'TEST-authority' };
 export const address = `0x${Buffer.from(createPublicKey(key).export({ format: 'jwk' }).x, 'base64url').toString('hex')}`;
 export const claim = `did:demos:agent:${address.slice(2)}`;
+const defaultSigner = { address, signHex: signText };
 /** The evidence of the order `label`, as the seller's journal asks the adapter about it. */
 export const evidenceOf = label => ({ logicalAddress: `dacs4:payment:TEST-job-${label}:demos-native:DEM:2`, artifact: { TEST: `evidence-${label}` }, writer: claim,
   artifactKind: 'SettlementEvidence', jobId: `TEST-job-${label}`, receiptContentHash: 'e1'.repeat(32) });
@@ -28,7 +29,7 @@ export const evidenceOf = label => ({ logicalAddress: `dacs4:payment:TEST-job-${
 export const logicalAddressOf = transaction => transaction.content.data[1].metadata.logicalAddress;
 
 /** The shared rule-enforcing test chain configured for this wallet's address and fee schedule. */
-export function evidenceChain({ head = 100, rule = 'new', room10 = rule !== 'old', notFoundMode = '400', expiredMode = 'fail' } = {}) {
+export function evidenceChain({ head = 100, rule = 'new', room10 = rule !== 'old', notFoundMode = '404', expiredMode = 'fail' } = {}) {
   return createReferenceBlockNode({ head, rule, room10, notFoundMode, expiredMode, networkFee: NETWORK_FEE, rpcFee: RPC_FEE, address, signHex: signText });
 }
 
@@ -48,7 +49,8 @@ export function memoryJournal() {
  * transaction signatures, `causes` keeps why an answer was `pending`, `reservation()` reads the signer's stored record and
  * `readNetworkInfo()` the node's answer.
  */
-export function evidenceAdapter({ chain, journal = memoryJournal(), approval = recordingApproval(), handle = chain.handle, fetchImpl = chain.fetchImpl, readQualifiedBuild }) {
+export function evidenceAdapter({ chain, journal = memoryJournal(), approval = recordingApproval(), handle = chain.handle, fetchImpl = chain.fetchImpl, readQualifiedBuild, transport, signer = defaultSigner }) {
+  const { address, signHex: signText } = signer;
   const wallet = { signatures: 0, causes: [], approval, journal };
   const demos = { rpc_url: ENDPOINT, getAddress: () => address, connect: async () => {}, signMessage: async text => ({ type: 'ed25519', data: signText(text) }),
     nodeCall: async (message, data) => (await handle({ method: 'nodeCall', params: [{ message, data }] })).response,
@@ -63,6 +65,7 @@ export function evidenceAdapter({ chain, journal = memoryJournal(), approval = r
           { type: 'nonce', operation: 'add', account: address, amount: 1, txhash: '', isRollback: false }], reference_block: height };
       const hash = digest(JSON.stringify(signed)), message = `${signatureDomain.activated ? `demos-tx:v1:${signatureDomain.chainId}:` : ''}${hash}`;
       signing.checkContent(signed, finalContent(signed), await signing.readHead(), { hash, message });
+      await signing.saveKeyCall(signed);
       signing.keyCallStarts();
       wallet.signatures += 1;
       return { hash, content: signed, signature: { type: 'ed25519', data: signText(message) } };
@@ -73,7 +76,7 @@ export function evidenceAdapter({ chain, journal = memoryJournal(), approval = r
   const observer = { observe: async () => {}, readNodeInfo: async message => (await handle({ method: 'nodeCall', params: [{ message, data: {} }] })).response };
   const adapter = createPaymentEvidenceCreateAdapter({ reservations, approval, demos, observer, journal, pins, transportBinding: { TEST: 'binding' }, clock, rpcUrl: ENDPOINT,
     isWalletLocked: () => false, owner: { getContext: async () => ({ ...pins, connectionId: chain.connection }) }, fetchImpl, stamps: { next: () => { stamp += 1; return stamp; } }, stopped: () => false,
-    recordCause: (_answer, error) => { wallet.causes.push(error); }, readQualifiedBuild, readHead: () => readSigningHead({ rpc: handle }), approvalTimer: () => startApprovalTimer(clock) });
+    recordCause: (_answer, error) => { wallet.causes.push(error); }, readQualifiedBuild, readHead: () => readSigningHead({ rpc: handle }), approvalTimer: () => startApprovalTimer(clock) }, transport);
   return Object.assign(wallet, { adapter, reservations, reservation: () => reservations.current(address), readNetworkInfo: () => observer.readNodeInfo('getNetworkInfo') });
 }
 

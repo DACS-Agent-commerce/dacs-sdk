@@ -8,6 +8,7 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 installPurchaseAdmissionHook();
 (await loadAdmissionDouble()).setPurchaseAdmission('held');
 const { createPurchaseService } = await import('../src/purchases.mjs');
+const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
 const { OFFLINE_AGREEMENT_MODE, createProtocolPurchases } = await import('../src/dacs/protocol-purchases.mjs');
@@ -151,10 +152,12 @@ function settledWorld(t) {
   w.coordinates.save({ operationId: op.id, kind: 'native-dem-transfer', network: 'testnet', from: w.wallet, nonceFence: 6, expectedNonce: 7,
     target: payee, amountOs: '1000000000', payload: { content: { nonce: 7 } } });
   assert.equal(w.coordinates.reportHash(op.id, hash), true);
+  const body = { hash, status: 'confirmed', blockNumber: 10, content: { from: w.wallet, from_ed25519_address: w.wallet, to: payee, amount: '1000000000', nonce: 7 } };
   const chain = { network: 'testnet', pinnedIdentity: chainIdentity, rpcOrigin: 'https://rpc.invalid', evidenceMode: 'TEST-stub',
     networkIdentity: async () => ({ identity: chainIdentity, mode: 'public-chain-read' }),
-    observeTransfer: async txHash => ({ status: 'included', payer: w.wallet, payee, amountOs: '1000000000', blockNumber: 10, txHash }),
-    getTransaction: async txHash => ({ hash: txHash, status: 'confirmed', blockNumber: 10, content: { from: w.wallet, from_ed25519_address: w.wallet, nonce: 7 } }) };
+    observeTransfer: async txHash => withTransaction({ status: 'included', execution: 'executed', nonce: 7,
+      payer: w.wallet, payee, amountOs: '1000000000', blockNumber: 10, txHash }, body),
+    getTransaction: async txHash => txHash === hash ? body : null };
   const protocol = { ...createProtocolPurchases({ db: w.db, ops: w.ops, coordinates: w.coordinates, store: w.store,
     fetchImpl: async (...args) => { effects.push(args); throw new Error('TEST-no-network'); } }), available: true };
   const service = createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, store: w.store, chain, protocol,

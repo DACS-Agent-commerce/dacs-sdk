@@ -1,10 +1,12 @@
 // A node's signed answer to `getParticipantEnrollmentProof`: every enrollment entry of one participant under one seller and
 // Listing pin, from one registry snapshot at a stated chain block. The reader asks with a JSON-RPC `nodeCall` whose data is
-// `{version: 1, sellerClaim, participantClaim, listingPin, nonce}` (a fresh 64-hex nonce per call). The node answers its
-// four-member envelope `{result: 200, response, require_reply: false, extra}`, where `response` is
-// `{version: 1, request, chainIdentity, height, blockHash, complete: true, entries, signature}`. The node signs the UTF-8
-// bytes of `dacs-enrollment-answer/v1\n` followed by the canonical JSON of every response member except `signature`, with
-// an Ed25519 key the operator pins. Revoked entries are answered too, and a signed complete empty set means no entry at
+// `{version: 1, sellerClaim, participantClaim, listingPin, nonce}` (a fresh 64-hex nonce per call). The verifier's `request`
+// and the signed echo `response.request` have exactly the four members `sellerClaim`, `participantClaim`, `listingPin` and
+// `nonce`, without `version`. The node answers its four-member envelope `{result: 200, response, require_reply: false, extra}`,
+// where `response` is `{version: 1, request, chainIdentity, height, blockHash, complete: true, entries, signature}`. The node
+// signs the UTF-8 bytes of `dacs-enrollment-answer/v1\n` followed by the DACS canonical JSON (`canonicalize`) of every response
+// member except `signature`, with an Ed25519 key the operator pins. That form puts string values in composed Unicode (NFC)
+// form and leaves member names unchanged. Revoked entries are answered too, and a signed complete empty set means no entry at
 // that snapshot. The signature attests the node's snapshot at that block; it is not a finality proof.
 import { canonicalize, ed25519Verify, isCanonicalBase64Url, publicKeyFromRaw } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';

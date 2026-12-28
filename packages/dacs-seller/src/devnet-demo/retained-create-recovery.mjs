@@ -2,11 +2,12 @@
 // under its own recovery id that also consults the operations the signed CREATE belongs to. The wallet's transport alone decides,
 // under its own lock, whether the bytes go out and how far apart; it keeps payment evidence to one resend.
 import { canonicalize, isCanonicalJobId, paymentEvidenceAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
+import { SIGNED, UNSIGNED, WALLET_MAY_BE_ASKED, judgeSigned } from './signed-judge.mjs';
 
 /** The recovery row's reason for a write whose used account number does not free the wallet: its kind, or a row without its tries. */
 export const RELEASE_NOT_ALLOWED = 'release_not_allowed';
@@ -18,26 +19,48 @@ const STOP_REFUSALS = new Set(['seller_stopped', 'writes_stopped']);
 const PAID_ORDER_KINDS = new Set(['Deliverable', 'SettlementEvidence']);
 const fail = (code, message) => { throw Object.assign(new Error(message), { code }); };
 
+/** The most CREATEs of one publication, a Listing's or an order record's: the first and up to three replacements. */
+export const MAX_LISTING_CREATES = 4;
+const REPLACEMENT_ROOT = 'demo/replacement/';
+// What a person can do about a history with a gap.
+const HISTORY_ADVICE = 'keep the data directory and check on the chain what this wallet sent. A history that could not be read is read again by the next try; one that stays incomplete ends only with a new data directory, which gets a new key.';
 /** The anchor journal key and kit operation id of the resends of the retained CREATE `hash`. Never throws. */
 export const recoveryKeyOf = (hash) => `demo/recovery/${hash}`;
 /** The kit operation id of the CREATE that replaces the released CREATE `hash`: one operation signs once, so one replacement. */
-export const replacementIdOf = (hash) => `demo/replacement/${hash}`;
+export const replacementIdOf = (hash) => `${REPLACEMENT_ROOT}${hash}`;
 /** The operation of the publication `key`'s CREATE, by its row's `supersedes`; a replacement also consults the publication's own. */
 export const operationOf = (key, supersedes) => (supersedes ? { operationId: replacementIdOf(supersedes.hash), suspensionOf: [key] } : { operationId: key });
 
-/** The hash of the CREATE that `operationId` signed for `owner` on the network of `pins`, from the wallet's dispatch history in `journal`; null when that history holds none.
- * A history that cannot be read or checked fails indeterminate: it is unknown whether the operation signed, so nothing may be signed. */
-export async function signedHashOf(journal, { pins, owner, operationId }) {
-  try {
-    const signed = (await createEffectHistoryReader(journal).readOperation({ lane: nativeWalletLaneKey(pins, owner), operationId })).find(({ state }) => state === 'signed');
-    return signed ? JSON.parse(Buffer.from(signed.bytes, 'base64').toString()).hash : null;
-  } catch (cause) { throw Object.assign(new Error('it is unknown whether this replacement was signed: the dispatch history cannot be read; nothing was signed', { cause }), { code: 'indeterminate' }); }
+/** What a caller's second record says of the wallet's request: it was never asked, or the record does not say whether it was. */
+export const NEVER_ASKED = 'never asked', NOT_SAID = 'not said';
+// The stages of a publication row whose approval or wallet answer ended the request without a signature.
+const ENDED_UNSIGNED = new Set(['closing', 'unsigned', 'denied']);
+/** A replacement begins after the row of its predecessor. For the same CREATE, an earlier wallet request remains possible
+ * through later approval outcomes. An intent without a mark also leaves the question open, including on older rows. */
+export function askedOf(row, supersedes) {
+  if (row && supersedes && row.supersedes?.hash !== supersedes.hash) return NEVER_ASKED;
+  if (row?.asked === true) return NOT_SAID;
+  return ENDED_UNSIGNED.has(row?.stage) ? NEVER_ASKED : NOT_SAID;
 }
+
+/** The CREATE `{ hash, content }` that `operationId` signed for `owner` on the network of `pins`, as judgeSigned reads the wallet's dispatch history in `journal`; null
+ * when nothing was signed for it. `second` is what the caller's second record says; without one an operation with no record is not known. With
+ * NOT_SAID a whole history that holds no record of the operation answers null too: the wallet saves a signature before the node sees it, so
+ * none was sent. Every gap in the history fails indeterminate: it is unknown whether the operation signed, so nothing may be signed. */
+export async function signedCreateOf(journal, { pins, owner, operationId, second }) {
+  const judged = await judgeSigned(() => journal.entries(), { lane: nativeWalletLaneKey(pins, owner), address: owner, operationId, neverAsked: second === NEVER_ASKED });
+  if (judged.verdict === SIGNED) return judged.transactions[0];
+  if (judged.verdict === UNSIGNED || (judged.reason === WALLET_MAY_BE_ASKED && second === NOT_SAID)) return null;
+  const write = operationId.startsWith(REPLACEMENT_ROOT) ? 'replacement' : 'CREATE';
+  throw Object.assign(new Error(`it is unknown whether this ${write} was signed: ${judged.reason}; this call signed nothing. A person must decide: ${HISTORY_ADVICE}`, { cause: judged.cause }), { code: 'indeterminate' });
+}
+/** The hash of signedCreateOf's CREATE, or null. */
+export const signedHashOf = async (journal, scope) => (await signedCreateOf(journal, scope))?.hash ?? null;
 
 /**
  * The read-time resend over the artifact anchor's own parts: `journal`, `sourceCapability`, `runCreate` (createSellerCreatePass's,
  * with its `recordStoppedBeforePass`), `stopped`, `qualify`, `signRpc`, `claim`, `keyFor`, `projectionAuthentic`, `lane` and `now`.
- * Returns `{ waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) }`. The latter
+ * Returns `{ readBack(address, hash, writeProof), waitsFor(hash, observed), resendIfEligible(hash, projection, observed, { resend, authorizeResend, currentAuthorization }) }`. The latter
  * resolves false, asking and sending nothing, unless the read asked for a resend, its readback `observed` is pending, there is an
  * RPC signer and `projection` is a storage CREATE, and unless the next time the readback names for a try has come (`tries.nextAt`;
  * null: never) or it says `noFurtherSend`. A stop, or the guard switched off, then also resolves false, after queuing the suspension of the recovery id (its record may still be pending when the read answers; a graceful close, the shutdown flag without KILL, records nothing, and neither does a stop of a paid
@@ -45,7 +68,7 @@ export async function signedHashOf(journal, { pins, owner, operationId }) {
  * step rejects `indeterminate` for a CREATE that does not authenticate for `hash` or belongs to no operation it can consult,
  * `invalid` for a recovery row of other bytes, and with the caller's check's or runCreate's own error.
  */
-export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane, now }) {
+export function createRetainedCreateRecovery({ journal, sourceCapability, runCreate, stopped, qualify, signRpc, claim, keyFor, projectionAuthentic, lane, now, canResend }) {
   // The host's stop check, read before a recovery pass of `hash` would start: a stop queues that recovery's suspension, except a
   // graceful close (a stop check that throws with the host-closed reason) or the stop of a paid order's CREATE, which record nothing.
   // True when stopped.
@@ -98,9 +121,10 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       if (prior && prior.projectionHash !== projectionHash) fail('invalid', 'retained recovery projection differs');
       const suspensionOf = operationsOf(hash, signedTransaction), resumesAfterStop = ofPaidOrder(hash, signedTransaction);
       // A replacement was signed under its own operation, so a suspension of that one refuses its resend too.
-      const { supersedes, commitmentClose } = await journal.get(suspensionOf[0]) ?? {};
-      if (commitmentClose) return;
+      const retained = await journal.get(suspensionOf[0]);
       const create = signedTransaction.content.data[1];
+      if (retained?.commitmentClose || retained?.vetClose || (!retained && create.metadata.artifactKind === 'CompositeVerificationRecord')) return;
+      const supersedes = retained?.supersedes;
       if (create.metadata.artifactKind === 'FinalityCommitmentRecord') {
         const window = commitmentWindow(journal, create.data);
         if (window.remaining() <= 0) return;
@@ -110,6 +134,7 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
       if (supersedes && supersedes.hash !== hash) suspensionOf.push(replacementIdOf(supersedes.hash));
       await qualify({ phase: 'recovery' });
       if (await authorizeResend() !== true) return;
+      if (!await canResend(retained, signedTransaction, create.metadata.artifactBinding === undefined)) return;
       if (stoppedBeforeRecovery(hash, signedTransaction)) return;
       let answer;
       try {
@@ -126,6 +151,15 @@ export function createRetainedCreateRecovery({ journal, sourceCapability, runCre
   }
 
   return Object.freeze({
+    // Reads the CREATE `hash` of `address` back. The process can end between the start of a send and its saved rows. The wallet then doesn't
+    // know the CREATE as sent, and only its own proof ends it: until then it stays pending and its bytes are not sent again.
+    async readBack(address, hash, writeProof) {
+      try { return await sourceCapability.binding({ phase: 'readback', address, hash, ...(writeProof ? { writeProof } : {}) }); }
+      catch (error) {
+        if (error?.code !== 'not_issued') throw error;
+        return { disposition: 'pending', hash, reason: 'it was signed and no record says that it was sent', noFurtherSend: true, noResend: true };
+      }
+    },
     // What a refusal says of the write `hash` it waits for: the hash and, when its readback names its tries, when the same bytes may
     // go out again and why the last try left it pending. A write without a count was saved before the tries were kept.
     async waitsFor(hash, { tries }, projection) {

@@ -2,6 +2,7 @@
 // resume, the seller Node wallet's withheld-broadcast reopen and its new approval of a recorded request. They join the groups of
 // kit-guard-admitted-worlds.mjs and run the same way: every module is imported inside a run, and `target` measures each call.
 // Each target is set up afresh while admitted, so its held call is made on the same world with the guard set off.
+import assert from 'node:assert/strict';
 import { isDeepStrictEqual } from 'node:util';
 import { target } from './kit-guard-world-target.mjs';
 
@@ -126,6 +127,9 @@ async function recordedApprovalGroup(context) {
   // The sign lines of the withheld commitment CREATE's recorded request, open, and every one of them.
   const linesOf = (request) => rows().filter((row) => row.signAuthorized && JSON.stringify(row.request) === JSON.stringify(request));
   const openOf = (request) => linesOf(request).filter((row) => row.outcome === null);
+  const assertStillHeld = (request, earlier) => {
+    assert.deepEqual(openOf(request).map(row => [row.reservationId, row.walletAsked]), [[earlier, true]]);
+  };
   const withheld = async () => {
     let session = null;
     r = await hosts.ownKeyWorld(context, { approval: 'policy', prePaymentOpen: null, afterFinalize: (input, members) => { session = input.session; return members; } });
@@ -139,12 +143,15 @@ async function recordedApprovalGroup(context) {
   return {
     approveRecorded: await target(context, counts, { issued: true, prepare: withheld, call: async ({ wallet, request, earlier }) => {
       const answer = await wallet.approveRecorded(request), open = openOf(request);
+      assert.equal(answer.answer?.success, false);
+      assertStillHeld(request, earlier);
       return { answers: Object.keys(answer), hold: typeof answer.approval?.revision === 'function', earlierReleased: linesOf(request).find((row) => row.reservationId === earlier)?.outcome === 'released',
         openNew: open.length === 1 && open[0].reservationId !== earlier };
     } }),
     releaseRecordedUnsent: await target(context, counts, { issued: true, prepare: withheld, call: async ({ wallet, request, earlier }) => {
       const before = openOf(request).length;
       await wallet.releaseRecordedUnsent(request);
+      assertStillHeld(request, earlier);
       return { openBefore: before, openAfter: openOf(request).length, earlierReleased: linesOf(request).find((row) => row.reservationId === earlier)?.outcome === 'released' };
     } }),
   };

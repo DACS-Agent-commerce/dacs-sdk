@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { contentHash } from '@kynesyslabs/dacs';
 import { seller } from './protocol-fixture.mjs';
-import { anchorFixture, signSdkCreate } from './anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './anchor-isolated-fixture.mjs';
 import { KEY_FORMAT, LOCAL, SELLER_SEED_BYTE, cryptoCalls, derivationDouble, discoveryPayload, importSellerKey, keyRecordBytes, mnemonicFor, testBinding, validateMnemonic, walletFor, wire } from './seller-key-fixture.mjs';
 
 const WATCHED_FS_CALLS = ['openSync', 'mkdirSync', 'lstatSync', 'realpathSync', 'writeFileSync', 'readFileSync', 'readdirSync', 'statSync'];
@@ -71,6 +71,7 @@ async function fixtureAdmits() {
 // A pending signed CREATE whose publisher died before the source journal: a read would recover it by resending.
 async function recoveryWorld() {
   const w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication' }), resends = [];
+  recordCommitmentApprovals(w);
   w.source.observeBinding = async () => {};
   w.source.binding = async () => ({ disposition: 'pending' });
   w.source.recoverStorageWrite = async ({ signedTransaction }) => { resends.push(structuredClone(signedTransaction)); };

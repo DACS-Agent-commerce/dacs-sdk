@@ -149,9 +149,6 @@
     }
   },
   "packages/dacs-client/test/sqlite-statement-boundary-regressions.test.mjs": {
-    "no-undef": {
-      "count": 1
-    },
     "require-yield": {
       "count": 6
     }
@@ -351,7 +348,7 @@
   },
   "packages/dacs-seller/src/dacs/seller-agent.mjs": {
     "no-unused-vars": {
-      "count": 14
+      "count": 9
     }
   },
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
@@ -372,11 +369,6 @@
   "packages/dacs-seller/src/devnet-demo/agreement-context.mjs": {
     "no-unused-vars": {
       "count": 6
-    }
-  },
-  "packages/dacs-seller/src/devnet-demo/artifact-anchor.mjs": {
-    "no-unused-vars": {
-      "count": 2
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {
@@ -435,11 +427,6 @@
     }
   },
   "packages/dacs-seller/test/helpers/proposal-admission-fixture.mjs": {
-    "no-unused-vars": {
-      "count": 1
-    }
-  },
-  "packages/dacs-seller/test/helpers/seller-agent-isolated-fixture.mjs": {
     "no-unused-vars": {
       "count": 1
     }

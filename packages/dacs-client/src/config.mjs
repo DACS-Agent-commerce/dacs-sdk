@@ -240,7 +240,7 @@ export function loadConfig(env = process.env) {
     throw Object.assign(new ConfigError('DACS_DEM_AMOUNT_ENCODING=dem-number is for reading only and cannot be combined with DACS_EMBEDDED_WALLET_WRITES=simulated-loopback'), { code: 'os_denomination_required' });
   }
   const nonceSlotProof = env.DACS_NONCE_SLOT_PROOF || 'off';
-  if (!['off', 'account'].includes(nonceSlotProof)) throw new ConfigError('DACS_NONCE_SLOT_PROOF must be off, or account on a network shown to count one account nonce for every key it accepts; set wrongly, a buyer can pay twice, or pay for a purchase that has already ended');
+  if (!['off', 'account'].includes(nonceSlotProof)) throw new ConfigError('DACS_NONCE_SLOT_PROOF must be off or account. Both settings require proof for the payment itself before a purchase can end.');
 
   const config = {
     publicOrigin,

@@ -29,21 +29,28 @@ async function assertRetainedBytes(w, tx) {
   assert.equal(Buffer.from(signed.bytes, 'base64').toString(), JSON.stringify(tx), 'the exact signed bytes are retained');
 }
 
-test('a broadcast cut before its lane row is written sends nothing, and a new lease cannot confirm the retained bytes again', async t => {
-  const { w, tx, confirmation } = await confirmed(t, startsBroadcast('devnet/native-wallet/'));
+test('a broadcast cut before its rows are written sends nothing, leaves both rows absent, and records a withheld pass', async t => {
+  const { w, tx, confirmation } = await confirmed(t, startsBroadcast('devnet/native-transfer/'));
   await assert.rejects(w.broadcast(confirmation), cut);
   await w.restart({});
   await assertRetainedBytes(w, tx);
   assert.deepEqual((await w.journalEntries()).filter(([key]) => key.startsWith('devnet/native-')), []);
+  assert.equal((await w.records(tx)).at(-1).state, 'dispatch-withheld');
   await w.lease();
-  await assert.rejects(w.confirm(tx), error => error.code === 'eb_persist_failed' && error.cause?.code === 'eb_history_conflict');
+  await w.confirm(tx);
   assert.equal(w.node.confirms, 1);
   assert.deepEqual(w.node.broadcasts, []);
 });
 
 test('a broadcast cut after its lane row and before its intent sends nothing, and the lane row refuses a new lease', async t => {
-  const { w, tx, confirmation } = await confirmed(t, startsBroadcast('devnet/native-transfer/'));
+  const intent = startsBroadcast('devnet/native-transfer/');
+  let legacy;
+  const { w, tx, confirmation } = await confirmed(t, (key, value) => {
+    if (intent(key, value)) legacy = value;
+    return Boolean(legacy);
+  });
   await assert.rejects(w.broadcast(confirmation), cut);
+  await w.plant((await w.records(tx))[0].lane, legacy);
   await w.restart({});
   await assertRetainedBytes(w, tx);
   const lane = (await w.journalEntries()).filter(([key]) => key.startsWith('devnet/native-wallet/'));

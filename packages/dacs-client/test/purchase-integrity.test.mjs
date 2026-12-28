@@ -1,3 +1,4 @@
+import { transferAnswers } from './helpers/transfer-answers.mjs';
 // D15 offline races. The test passes the source SQLite store as the D11
 // PurchaseStore parameter, as a host application does.
 import assert from 'node:assert/strict';
@@ -19,8 +20,7 @@ function world(t,{aStatus='included',bStatus='pending',networkIdentity=async()=>
  let enter,release;const readingA=new Promise(r=>enter=r),gate=new Promise(r=>release=r);
  const included=hash=>({status:'included',txHash:hash,payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10});
  const chain={network:'testnet',pinnedIdentity:CHAIN,rpcOrigin:'https://rpc.invalid',evidenceMode:'TEST-stub',networkIdentity,
-  async observeTransfer(hash){if(hash===A){enter();await gate;return aStatus==='included'?included(A):aStatus==='mismatch'?{...included(A),amountOs:'7'}:{status:aStatus};}return bStatus==='included'?included(B):{status:bStatus};},
-  getTransaction:async hash=>({hash,status:'confirmed',blockNumber:10,content:{from:WALLET,from_ed25519_address:WALLET,nonce:7}})};
+  ...transferAnswers(async hash => {if(hash===A){enter();await gate;return aStatus==='included'?included(A):aStatus==='mismatch'?{...included(A),amountOs:'7'}:{status:aStatus};}return bStatus==='included'?included(B):{status:bStatus};}, 7) };
  const service=()=>createPurchaseService({...active,config:{},chain,store,purposes});let purchases=service();
  const terms={buyer:{wallet:WALLET},seller:{payee:PAYEE,claim:'TEST-seller'},price:{amountOs:AMOUNT,amount:'2.5'},listing:{listingId:'TEST-listing',version:1,contentHash:CHAIN},network:'testnet',rail:'demos-native:DEM',domain:{network:'testnet',rail:'demos-native:DEM',mode:'public-chain-read',chainIdentity:CHAIN}};
  const make=(key,status)=>{
@@ -57,7 +57,8 @@ for(const restart of [false,true])for(const order of ['reported-B','observed-B']
 }
 for(const restart of [false,true])test(`D15 completion-orders${restart?'/restart':''}: B settles before included A returns`,async t=>{
  const w=world(t,{bStatus:'included'}),pending=w.verify();await w.readingA;
- try {assert.equal((await w.verify(B)).verification.outcome,'verified');assert.equal(w.state().other.status,'superseded');assert.equal(w.state().otherCoordinate.observation.txHash,B);assert.equal(w.state().otherCoordinate.observation.supersededBy,w.op.id);if(restart)w.restart();const before=w.state();w.release();await pending;const after=w.state();assert.deepEqual(after.coordinate,before.coordinate);assert.deepEqual(after.consumptions,[],'stale A cannot record consumption after B settled');}finally{w.release();await pending;}
+ const open=w.state();
+ try {assert.equal((await w.verify(B)).verification.outcome,'verified');assert.equal(w.state().other.status,'payment_handoff');assert.deepEqual(w.state().otherCoordinate,open.otherCoordinate,'B proves nothing about the payment of another purchase');if(restart)w.restart();const before=w.state();w.release();await pending;const after=w.state();assert.deepEqual(after.coordinate,before.coordinate);assert.deepEqual(after.consumptions,[],'stale A cannot record consumption after B settled');}finally{w.release();await pending;}
 });
 for(const verified of [false,true])test(`D15 coordinate CAS: stale A ${verified?'verified':'unverified'} observation cannot replace B`,t=>{
  const w=world(t);assert.equal(w.reportB(),true);w.coords().recordObservation(w.op.id,{txHash:B,status:'pending'},false);const before=w.state();w.coords().recordObservation(w.op.id,{txHash:A,status:'included'},verified);assert.deepEqual(w.state().coordinate,before.coordinate);

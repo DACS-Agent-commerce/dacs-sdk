@@ -9,6 +9,8 @@ import { fileURLToPath } from 'node:url';
 import './helpers/wire-client-fixture.mjs';
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+import { sender, signedTransfer, walletPaymentContent } from './helpers/signed-transfer.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
@@ -21,7 +23,7 @@ const { createEffectHistory } = await import('../src/wallet/effect-history.mjs')
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
 const CHILD = fileURLToPath(new URL('./fixtures/payment-relay-child.mjs', import.meta.url));
-const OTHER = 'b2'.repeat(32), OTHER_PAYER = `0x${'c3'.repeat(32)}`;
+const OTHER = 'b2'.repeat(32);
 const LEASE_AGE_MS = 60_000; // longer ago than any lease of this transport lasts
 const code = (expected) => (error) => error?.code === expected;
 const uncertain = code('payment_recovery_uncertain');
@@ -307,18 +309,29 @@ test('a relay reader that is not a function is refused when the protocol is comp
 
 // ---- signs of a payment in the purchase's own records ----
 
-// The node's included observation and body of `hash` for the purchase's payment, with the named members replaced.
-function answered(w, p, hash, { observation, content, body } = {}) {
-  const { from, target, amountOs, expectedNonce } = w.coordinates.get(p.operationId);
-  w.node.answer(hash, { observation: { status: 'included', txHash: hash, payer: from, payee: target, amountOs, blockNumber: 7, sourceDisposition: 'included', ...observation },
-    body: { hash, status: 'confirmed', blockNumber: 7, content: { from, from_ed25519_address: from, nonce: expectedNonce, ...content }, ...body } });
+function answered(w, p, signer, amount) {
+  const { payload } = w.coordinates.get(p.operationId);
+  const prepared = { ...payload.content, from: signer.address };
+  if (amount) {
+    prepared.amount = amount;
+    prepared.data = ['native', { nativeOperation: 'send', args: [prepared.to, amount] }];
+  }
+  const tx = signedTransfer(walletPaymentContent(prepared), signer);
+  const body = { ...tx, status: 'confirmed', blockNumber: 7 };
+  const observation = { status: 'included', execution: 'executed', nonce: prepared.nonce, txHash: tx.hash, payer: prepared.from,
+    payee: prepared.to, amountOs: prepared.amount, blockNumber: 7, sourceDisposition: 'included' };
+  w.node.answer(tx.hash, { observation: withTransaction(observation, body), body });
+  return tx.hash;
 }
-const NOT_THE_PAYER = { observation: { payer: OTHER_PAYER }, content: { from: OTHER_PAYER, from_ed25519_address: OTHER_PAYER } };
 const outcomeOf = async (request) => (await request).verification.outcome;
 for (const [sign, leave] of [
-  ['another transfer reported at its nonce', async (w, p) => { answered(w, p, OTHER, { observation: { amountOs: '1' } }); assert.equal(await outcomeOf(verifyDeal(w, p, OTHER)), 'mismatch_unproven'); }],
-  ['a reported hash the node calls failed and confirmed at once', async (w, p) => { answered(w, p, OTHER, { observation: { status: 'failed', reason: 'TEST-failed' } }); assert.equal(await outcomeOf(verifyDeal(w, p, OTHER)), 'failed_unconfirmed'); }],
-  ['a reported hash that was rejected', async (w, p) => { answered(w, p, OTHER, NOT_THE_PAYER); assert.equal(await outcomeOf(verifyDeal(w, p, OTHER)), 'pointer_rejected'); }],
+  ['another transfer reported at its nonce', async (w, p) => { const hash = answered(w, p, w.wallet, '1'); assert.equal(await outcomeOf(verifyDeal(w, p, hash)), 'mismatch_unproven'); }],
+  ['a reported hash the node calls failed and confirmed at once', async (w, p) => {
+    const tx = w.signedTransfer(p);
+    w.node.answer(tx.hash, { observation: { status: 'failed', reason: 'TEST-failed' }, body: { ...tx, status: 'confirmed', blockNumber: 7 } });
+    assert.equal(await outcomeOf(verifyDeal(w, p, tx.hash)), 'failed_unconfirmed');
+  }],
+  ['a reported hash that was rejected', async (w, p) => { const hash = answered(w, p, sender); assert.equal(await outcomeOf(verifyDeal(w, p, hash)), 'pointer_rejected'); }],
   ['a saved hash with no stored report', async (w, p) => { assert.ok(w.coordinates.reportHash(p.operationId, OTHER)); }],
   ['a saved hash that was detached after its readback, with no stored report', async (w, p) => {
     w.coordinates.reportHash(p.operationId, OTHER);
@@ -379,11 +392,11 @@ test('a hash that is reported and rejected while a cancel is running keeps the p
   const { w, p } = await issued(t);
   await w.claimRow(p); await w.reportWalletError(p); await w.claimRow(p, { expiresInMs: 0 });
   assert.equal(w.operation(p).status, 'payment_uncertain');
-  answered(w, p, OTHER, NOT_THE_PAYER);
+  const hash = answered(w, p, sender);
   // The report runs whole at the cancel's last durable write, before the status can move.
   let reported = null;
   const cancelTransfer = w.native.journal.put;
-  w.native.journal.put = async (key, value) => { await cancelTransfer(key, value); if (key.startsWith('devnet/cancelled-payments/')) reported = await outcomeOf(verifyDeal(w, p, OTHER)); };
+  w.native.journal.put = async (key, value) => { await cancelTransfer(key, value); if (key.startsWith('devnet/cancelled-payments/')) reported = await outcomeOf(verifyDeal(w, p, hash)); };
   const result = await cancel(w, p);
   assert.equal(reported, 'pointer_rejected');
   assert.deepEqual([result.cancelled, w.operation(p).status], [false, 'payment_uncertain']);
@@ -421,7 +434,8 @@ test('while the fork is not active a failed block entry of the payment is read n
 test('while the fork is not active a failed block entry of another transaction with the payment\'s nonce is read neither as the payment nor as a used nonce', async (t) => {
   const { w, p, request } = await confirmedThenWithheld(t);
   // The node knows only the failed entry; the payer's nonce was not used by it.
-  w.node.set(p, { hash: OTHER, mode: 'failed', content: { ...request.tx.content, amount: '1', data: ['native', { nativeOperation: 'send', args: [request.tx.content.to, '1'] }] } });
+  const other = w.signedTransfer(p, { ...request.tx.content, amount: '1', data: ['native', { nativeOperation: 'send', args: [request.tx.content.to, '1'] }] });
+  w.node.set(p, { ...other, mode: 'failed' });
   w.native.statusAnswer = { state: 'unknown' };
   Object.assign(w, { networkInfo: networkInfoBeforeNonceFork(), chainNonce: p.createNonce });
   await staysOpen(w, p);
@@ -436,8 +450,9 @@ for (const [name, report, ends] of [
   ['its own hash is reported', ({ w, p, request }) => verifyDeal(w, p, request.hash), true],
   ['a hash is reported that the node does not know', ({ w, p }) => verifyDeal(w, p, OTHER), false],
   ['the hash of another failed transaction of the same terms is reported', ({ w, p, request }) => {
-    w.node.set(p, { hash: OTHER, mode: 'failed', content: request.tx.content });
-    return verifyDeal(w, p, OTHER);
+    const other = w.signedTransfer(p, { ...request.tx.content, timestamp: request.tx.content.timestamp + 1 });
+    w.node.set(p, { ...other, mode: 'failed' });
+    return verifyDeal(w, p, other.hash);
   }, false],
 ]) {
   test(`a failed payment that used its number saves that reading, is not paid and blocks the wallet, and ${ends ? 'ends once' : 'stays held when'} ${name}`, async (t) => {
@@ -650,4 +665,17 @@ test('after a decline the help text says that no payment was sent and that the p
   assert.match(next(), /no payment was sent/i);
   assert.match(next(), /cancel/i);
   assert.doesNotMatch(next(), /Confirm it there/);
+});
+
+test('signed-only release reads the current unknown status with its checked height', async t => {
+  const { w, p } = await issued(t);
+  await SIGNED_ONLY(w, p);
+  const check = checkedThroughBlock => {
+    w.readNode = message => message === 'getTransactionStatus'
+      ? Response.json({ result: 404, require_reply: false, extra: { reason: 'not_found' }, response: { state: 'unknown', checkedThroughBlock } })
+      : message === 'getAddressNonce' ? Response.json({ result: 200, response: w.chainNonce }) : undefined;
+    return decide(w, p);
+  };
+  await assert.rejects(check(-1), uncertain);
+  assert.deepEqual(await check(7), { proof: 'signed-never-released', hash: (await signPayment(w, p)).hash });
 });
