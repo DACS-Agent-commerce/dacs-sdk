@@ -217,10 +217,10 @@ signatures and zero broadcasts. The check IDs name the tests that would prove it
 
 ## Revisions
 
-Later revisions (TP-1.1, TP-1.2, TP-1.3, and
+No later revision is recorded yet. Later revisions (TP-1.1, TP-1.2, TP-1.3, and
 TP-1.4, the candidate re-pinned to v0.5 once the Standard releases it (its latest release tag is v0.4) if v0.6 cannot be released
-by 2026-11-19) are recorded in this declaration and the register. Each names its
-base and its open L and G rows and keeps the TP-1 labels for every open row.
-Each also has its own `revision` value in the signed tuple. Until an SDK
+by 2026-11-19) will be recorded in this declaration and the register. Each will name its
+base and its open L and G rows and keep the TP-1 labels for every open row.
+Each will also have its own `revision` value in the signed tuple. Until an SDK
 release defines one, a message naming it is refused as unknown, and a purchase
 continues only under the exact tuple it was kept with.
