@@ -10,7 +10,6 @@ import { cachedArchive, packedFileSets } from "./installation-closure.mjs";
 import { referenceInstallation, installationDifferences, npmInstallContract } from "./reference-installation.mjs";
 import { RUNTIME_IMAGE_INVENTORY_SCHEMA } from "./runtime-image-inventory.mjs";
 import { atomicWriteJson, boundedEvidenceText, evidenceLines, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
-// Pure classification of observed advisory IDs against the curated baseline.
 export const ACCEPTANCE_SUMMARY_SCHEMA = "dacs-registry-container-acceptance/v1";
 export const RUNTIME_IMAGE_POLICY_SCHEMA = "dacs-runtime-image-policy/v1";
 export const POLICY_FINDINGS_SCHEMA = "dacs-registry-policy-findings/v1";
@@ -29,7 +28,7 @@ const validAssessments = entries => Array.isArray(entries) && [...entries].every
   entry !== null && typeof entry.id === "string" && advisoryId.test(entry.id) && typeof entry.assessment === "string" &&
   entry.assessment.trim() !== "") && new Set(entries.map(entry => entry.id)).size === entries.length;
 
-/** Classifies advisory IDs into sorted observed, unlisted, assessed and direct arrays.
+/** Classifies observed advisory IDs against the curated baseline, without reading or writing anything, into sorted observed, unlisted, assessed and direct arrays.
  * Direct IDs are high/critical advisories on direct consumer dependencies.
  * Throws if the baseline, observed IDs or direct IDs are malformed or inconsistent. */
 export function classifyRegistryAudit(observedAdvisories, baseline, directAdvisories = []) {
@@ -294,13 +293,14 @@ function registrySourceSpec(value) {
   } catch { return false; }
 }
 
-// The run's own registry: HTTPS, or the loopback Verdaccio the acceptance
-// script starts (reached as host.docker.internal from a non-Linux container).
+// The run's own registry: HTTPS, or HTTP to the Verdaccio container the acceptance script starts. The host reaches
+// that container on a loopback address; containers and image builds reach it as host.docker.internal, which
+// registry-container-registry.sh makes a network alias of that container on the run's own Docker network.
 export function consumerRegistry(value) {
   const registry = new URL(value);
   if (!(registry.protocol === "https:" || (registry.protocol === "http:" &&
       ["127.0.0.1", "localhost", "host.docker.internal"].includes(registry.hostname)))) {
-    throw new Error(`registry dependency policy needs an HTTPS or loopback registry, not ${value}`);
+    throw new Error(`registry dependency policy needs an HTTPS registry, or HTTP on 127.0.0.1, localhost or host.docker.internal, not ${value}`);
   }
   return { origin: registry.origin, path: registry.pathname.endsWith("/") ? registry.pathname : registry.pathname + "/" };
 }
