@@ -875,7 +875,7 @@ function candidateIntegrityErrors({ manifestText, manifest, lock, registry, cand
   ];
 }
 
-// Checks the consumer at `projectPath`, installed by npm ci --ignore-scripts
+// Checks the consumer at `projectPath`, installed by npm install --ignore-scripts
 // and unused by any package code so far (such code could change the tree
 // after extraction), and writes its registry dependency report. Every
 // installed path must be its locked archive's and every candidate copy the

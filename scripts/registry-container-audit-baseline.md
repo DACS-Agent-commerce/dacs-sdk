@@ -64,10 +64,11 @@ artifact `dacs-registry-container-275d856a1bbea2de6f666c069878277b23544ff1`:
   violation of the registry-only allowlist: each installed lock entry must
   resolve to a tarball under the run's registry with an integrity, and every
   dependency spec must be a version, range, tag or `npm:` alias.
-- `engineViolations`: 16 non-optional packages of the sigstore 5 chain
+- `engineViolations`: non-optional packages of the sigstore 5 chain
   (demosdk → sigstore → @sigstore/sign → make-fetch-happen → ...) require
   Node `^22.22.2 || ^24.15.0 || >=26.0.0`, which that run's Node 20 consumer
-  container did not meet. `--engine-strict` reports only the first. The disposition
+  container did not meet. The JSON lists each one, with those added from later
+  runs. `--engine-strict` reports only the first. The disposition
   lists them all from the generated lock: it tests every non-optional
   package's `engines.node` and `engines.npm` against the consumer
   container's recorded Node and npm versions, as npm's EBADENGINE check does.
