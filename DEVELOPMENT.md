@@ -13,6 +13,9 @@ npm run conformance:sync   # pull DACS-Standard §14 vectors into vendor/ (pinne
 npm cache add npm@11.19.0  # the release tests install this npm from npm's cache
 ```
 
+The install also fetches or builds the native `better-sqlite3` module; see the
+prerequisites in [`CONTRIBUTING.md`](./CONTRIBUTING.md#prerequisites).
+
 ## Commands
 
 | Command | What it does |

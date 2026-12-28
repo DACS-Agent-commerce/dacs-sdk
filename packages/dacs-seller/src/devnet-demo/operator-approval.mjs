@@ -674,7 +674,9 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * An absent sellerApproval is policy mode with SELLER_POLICY_DEFAULTS, so it needs the policy context too.
  * Manual mode: approve(request, undefined, {attemptId}) asks authorize (or, without it, the interactive terminal through
  * askTerminalApproval) and records the answer; an ask that `signal` (the seller's stop signal, or a function returning it)
- * or stop() ends rejects operator_closing with detail `stopped`.
+ * or stop() ends rejects operator_closing with detail `stopped`. {waiverId} instead names a policy refusal that a yes may
+ * waive: the answer is recorded only while that refusal is unanswered in the ledger, for the same bytes; otherwise it is
+ * false and writes nothing. A malformed waiverId, or one beside an attemptId, is false without asking.
  * Policy mode: an optional policy.testnetListingAdmission({jobId,listingPin,requestBytes,approvalHash,phase,signal}), read
  * at each decision, lifts the two pre-payment holds of a Vet record or finality commitment only when it answers
  * {disposition:'admitted'} for exactly that request, at phase 'sign-refusal' and 'sign-reread' before the sign line and
@@ -870,9 +872,10 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     record.reservation=ids;open.add(ids.reservationId);
   };
   const appendAttempt=(row)=>appendApprovalLedgerLine(evidencePath,{format:ATTEMPT_FORMAT,...row});
+  // Whether a waivable refusal still waits for its one manual answer, for these exact bytes.
+  const waiverOpen=(snapshot,waiverId,approvalHash)=>{const waiver=snapshot.waivers.get(waiverId);return waiver?.answered===false&&waiver.approvalHash===approvalHash;};
   // Whether a held attempt is still open with no sign line, for these exact bytes: the only state a line for it
   // (its release or manual answer) may be appended to.
-  const waiverOpen=(snapshot,waiverId,approvalHash)=>{const waiver=snapshot.waivers.get(waiverId);return waiver?.answered===false&&waiver.approvalHash===approvalHash;};
   const heldOpen=(snapshot,attemptId,approvalHash)=>{const attempt=snapshot.attempts.get(attemptId);return attempt?.outcome===null&&!attempt.reservation&&attempt.approvalHash===approvalHash;};
   // A held attempt takes one manual answer, yes or no: it is open for that answer until a line for it exists.
   const awaitingAnswer=(snapshot,attemptId,approvalHash)=>heldOpen(snapshot,attemptId,approvalHash)&&!snapshot.attempts.get(attemptId).answered;
@@ -1103,7 +1106,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       return accepted;
     };
     // A held attempt's answer is recorded only while this ledger still has that attempt open and unsigned for
-    // these bytes; an attempt that has ended (or another ledger's) gets no line and no approval. Every answer,
+    // these bytes; an attempt that has ended (or another ledger's) gets no line and no approval. An
+    // answer that names a waiverId likewise needs that refusal still unanswered for these bytes. Every answer,
     // including one with no attempt or waiver, is appended under the ledger's writer lock.
     // In every branch an answer is recorded and frozen only for the bytes the operator approved: a request changed
     // while this waited for the lock is refused, with no line and no freeze.

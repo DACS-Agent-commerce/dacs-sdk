@@ -273,6 +273,8 @@ open its retained transport store and pass that store to policy admission
 before serving requests.
 
 ```js
+// createSellerContextAdmission is internal to the kit: an installed copy of this package cannot import it. In a
+// repository checkout it comes from packages/dacs-seller/src/devnet-demo/operator-approval.mjs.
 const admission = createSellerContextAdmission({
   evidencePath, sellerApproval, transportStore: store, now,
 });
@@ -345,13 +347,16 @@ Run the seller checks from the repository root after building the core:
 
 ```sh
 npm run build
+npm run host:build
 export DACS_SELLER_SMOKE_DIR=/tmp/dacs-seller-consumer   # a new directory; an existing path is refused
 npm run seller:prepare -- "$DACS_SELLER_SMOKE_DIR"
-node --experimental-vm-modules --test --test-concurrency=1 packages/dacs-seller/test/*.test.mjs
+npm run seller:test
 ```
 
 The stock `npm test` command runs the SDK's TypeScript Vitest tests; the seller
-MJS checks use the separate Node command above.
+MJS checks use the separate `seller:test` command above. It also preloads the loader with which
+some tests switch the kit's operation guard (`test/helpers/kit-guard-fixture.mjs`). A direct
+`node --test` run lacks that loader, so those tests fail there.
 Use focused affected files during development; CI runs the complete seller set on Node 22 and 24.
 
 Native publication requires a qualified serving node build (`deployment-qualification.mjs`): the

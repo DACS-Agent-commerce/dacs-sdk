@@ -431,11 +431,6 @@
       "count": 1
     }
   },
-  "packages/dacs-seller/test/helpers/seller-agent-isolated-fixture.mjs": {
-    "no-unused-vars": {
-      "count": 1
-    }
-  },
   "packages/dacs-seller/test/host-lifecycle.test.mjs": {
     "no-unused-vars": {
       "count": 3

@@ -294,6 +294,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     try{assertBuyer(session.buyerBundle.presentedBy,jobId);return false;}
     catch(error){if(error.code==='buyer_access_closed')return true;throw error;}
   };
+  const closedAccessMessage=`this operator accepts only its configured custody buyer while openBuyerAccess is off; ${readIssued?'no unknown issued write remains to read back':'no reader of issued writes is configured, so none was read back'}`;
   const claim = effectSigner.claim;
   const signatureDomainLatch = createSignatureDomainLatch();
   const readSignatureNetworkInfo = typeof nativeArtifactAnchor?.readNetworkInfo === 'function'
@@ -493,7 +494,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const signingGates = new Map(); // settlement id -> promise settled when that submission returns
   // The SDK calls claim only after authenticating the complete payment tuple.
   // Keep that tuple before the primitive's provisional election. A payment another job keeps never reaches the primitive.
-  // The delivery runner inspects and consumes the permit before it prepares or sends the Deliverable.
+  // The delivery runner inspects the permit, prepares the Deliverable, then consumes the permit, and only then sends.
   // Each call re-checks the settlement credit: a permit whose settlement is contested is invalid,
   // never a thrown store failure (which the runner would hold as an ambiguous, retryable read).
   const permitCredit = (permit) => !['available', 'already-consumed'].includes(permit?.status) || !permit.claim || hasSettlementCredit(permit.claim.settlementId, permit.claim.jobId);
@@ -537,9 +538,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     return null;
   }
   function retainedVetRefProblem(ref, jobId, party, verifier) {
-    if (!ref || typeof ref !== 'object' || Array.isArray(ref) || Object.keys(ref).sort().join(',') !== 'anchor,contentHash,signer') return 'the retained Vet reference is not an exact signed record reference';
+    if (!ref || typeof ref !== 'object' || Array.isArray(ref) || Object.keys(ref).sort().join(',') !== 'anchor,contentHash,signer' || !/^[0-9a-f]{64}$/.test(ref.contentHash)) return 'the retained Vet reference is not an exact signed record reference';
     if (ref.anchor?.kind !== 'storage-program' || Object.keys(ref.anchor).sort().join(',') !== 'kind,locator' || ref.anchor.locator !== compositeVerificationAddress(jobId, party)) return 'the retained Vet reference is not at the job\'s canonical composite address';
-    if (!/^[0-9a-f]{64}$/.test(ref.contentHash) || !sameCanonicalClaimIdentity(ref.signer, verifier)) return 'the retained Vet reference is not signed by its counterparty verifier';
+    if (!sameCanonicalClaimIdentity(ref.signer, verifier)) return 'the retained Vet reference is not signed by its counterparty verifier';
     return null;
   }
   const retainedVetRefs=session=>session.vetCheckpoint??(session.demDeliveryContext?.input?{buyer:session.demDeliveryContext.input.buyer.vetRecordRef,seller:session.demDeliveryContext.input.seller.vetRecordRef}:null);
@@ -3126,7 +3127,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (admitted !== null && admitted.jobId !== jobId) result = { held: 'session_scope_refused' };
         else if (modeProblem) result = { held: modeProblem };
         else if (path !== '/dacs/v1/agreements/proposals' && access && session && buyerAccessClosed(session, jobId)) {
-          result = { held: await readIssued?.(jobId, { unknownOnly: true }) ? 'buyer_access_closed; issued unknown writes inspected read-only; retained outcome unchanged' : 'buyer_access_closed; no unknown issued write, nothing was read; retained outcome unchanged' };
+          result = { held: await readIssued?.(jobId, { unknownOnly: true }) ? 'buyer_access_closed; issued unknown writes inspected read-only; retained outcome unchanged' : `buyer_access_closed; ${readIssued ? 'no unknown issued write' : 'no reader of issued writes is configured'}, nothing was read; retained outcome unchanged` };
         } else {
           sessions.delete(jobId); await restore(session);
           // A live recovery runs with the request's explicit resume and the claim's check; a read-only one ignores it.
@@ -3286,14 +3287,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if(access&&session&&buyerAccessClosed(session,jobId)){
         const unknown=await readIssued?.(jobId,{unknownOnly:true});
         if(unknown)return unknown;
-        throw new SellerAgentError('buyer_access_closed','this operator accepts only its configured custody buyer while openBuyerAccess is off; no unknown issued write remains to read back',409);
+        throw new SellerAgentError('buyer_access_closed',closedAccessMessage,409);
       }
       return durable.reconcileJob(jobId, anchors);
     } : undefined,
     resume: durable ? directEntry(recoveryCall(resume,async(session,jobId)=>{
       if(access&&session?.buyerBundle&&buyerAccessClosed(session,jobId)){
         const unknown=await readIssued?.(jobId,{unknownOnly:true});if(unknown)return unknown;
-        throw new SellerAgentError('buyer_access_closed','this operator accepts only its configured custody buyer while openBuyerAccess is off; no unknown issued write remains to read back',409);
+        throw new SellerAgentError('buyer_access_closed',closedAccessMessage,409);
       }
     })) : undefined,
 

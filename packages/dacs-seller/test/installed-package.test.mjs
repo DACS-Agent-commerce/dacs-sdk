@@ -1,6 +1,7 @@
-// The seller package as a stranger gets it: pack the core and the seller,
-// install both tarballs into a temporary application outside this repository,
-// then import and host it from a clean `node` process with no test hooks.
+// The seller package as a stranger gets it. `npm run seller:prepare` has already packed
+// the core and the seller and installed the tarballs into the application directory that
+// DACS_SELLER_SMOKE_DIR names, outside this repository. These tests check that directory, then
+// import and host the package from it in a `node` process; they pack and install nothing there.
 import test, { after } from 'node:test';
 import {sellerPackFiles,staleSetupReason}from'../../../scripts/prepare-seller-consumer.mjs';
 import assert from 'node:assert/strict';

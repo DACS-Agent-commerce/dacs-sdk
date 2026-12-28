@@ -81,9 +81,10 @@ test('a record over no required claim is replayed with no presence authority and
   assert.equal(await problem({ sessionSnapshot: undefined }), null);
 });
 
-test('a presence-only requirement with a primaryClaimSelector is refused, not counted as a presence success', async () => {
-  // The SDK's exact selector replay needs a passing verified result for the
-  // selected claim; a presence-only claim has none, so the documented refusal
+test('a presence-only requirement with a did primaryClaimSelector is refused, not counted as a presence success', async () => {
+  // The SDK's exact selector replay needs proof that the presenter controls
+  // presentedBy. Only a key claim needs no more than the presentation, and
+  // vetRecordProblem supplies no proof for a did, so the documented refusal
   // is an aggregation mismatch rather than a presence pass.
   const { problem } = await fixture({ ...presence('did'), primaryClaimSelector: 'did' });
   assert.match(await problem(), /\(invalid: aggregation-mismatch\)$/);

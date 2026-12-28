@@ -92,8 +92,8 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  const input=async(agent,jobId=JOB,party=buyer,amend,challengeBuyer)=>({proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:typeof agent.url==='string'?await hostPresentation(agent,jobId):await admit(agent,jobId,party,amend,challengeBuyer)});
  // A presentation no challenge was ever attempted for: its nonce is one the ledger never issued, and nothing of it is admitted.
  const unadmitted=(jobId=JOB,party=buyer,amend)=>{const bundle=fixtureIdentityBundle(party,time);bundle.sessionNonce=randomBytes(32).toString('hex');amend?.(bundle);sign(party,bundle);return{proposal:{},transportIdentity:{jobId,buyer:party.claim,seller:sellerWallet.claim},buyerIdentityBundle:bundle};};
- const proposal=async(agent,jobId=JOB,{synthetic=false,generatedAt=time,expiresAt,buyerRecord={},sellerRecord={},sellerBundle=listing.seller.identity}={})=>{
-  const request=await input(agent,jobId,buyer,expiresAt===undefined?undefined:bundle=>{bundle.claims[0].expiresAt=expiresAt;});
+ const proposal=async(agent,jobId=JOB,{synthetic=false,generatedAt=time,buyerRecord={},sellerRecord={},sellerBundle=listing.seller.identity}={})=>{
+  const request=await input(agent,jobId);
   const base=agreementInput({jobId,listing,buyerBundle:request.buyerIdentityBundle,generatedAt});
   const buyerRef=await admission.vetRecord(jobId,buyer.claim,request.buyerIdentityBundle,{requirement:listing.buyerRequirement,...buyerRecord});
   const sellerRef=await admission.vetRecord(jobId,sellerWallet.claim,sellerBundle,{requirement:SELLER_REQUIREMENT,...orchestrated?{verifier:sellerParty}:{},...sellerRecord});
