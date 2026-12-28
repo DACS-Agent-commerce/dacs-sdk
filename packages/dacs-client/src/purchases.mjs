@@ -44,7 +44,7 @@ import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError, requestHashOf } from './client-errors.mjs';
-import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
+import { buildNativeTransferPayload, payloadHash } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
 import { OutboundError } from './util/http.mjs';
@@ -329,9 +329,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     SELECT 1 FROM named LEFT JOIN write_coordinates other ON other.operation_id = named.id LEFT JOIN write_coordinates own ON own.operation_id = @id
     WHERE named.id != @id AND (other.operation_id IS NULL OR own.operation_id IS NULL OR (other.network = own.network AND other.expected_nonce = own.expected_nonce
       AND lower(other.from_address) = lower(own.from_address) AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os)) LIMIT 1`);
-  // Whether another operation of this store may own the transfer of this one: it saved the same transfer, or it was handed out with the same
-  // price, payee and number and its saved coordinates are gone. An entry of the wallet's journal that carries that transfer could belong to either.
-  const sameTransferElsewhere = db.prepare(`SELECT 1 FROM write_coordinates own JOIN operations mine ON mine.id = own.operation_id
+  // Any match holds the payment window open. Journal recovery checks each candidate's handoff below.
+  const sameTransferElsewhere = db.prepare(`SELECT others.id, other.operation_id AS saved FROM write_coordinates own JOIN operations mine ON mine.id = own.operation_id
     JOIN operations others ON others.id != mine.id LEFT JOIN write_coordinates other ON other.operation_id = others.id
     WHERE own.operation_id = ? AND CASE WHEN other.operation_id IS NOT NULL THEN other.network = own.network AND other.expected_nonce = own.expected_nonce
         AND replace(lower(other.from_address), '0x', '') = replace(lower(own.from_address), '0x', '')
@@ -340,7 +339,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           AND coalesce(json_extract(data, '$.expectedNonce'), own.expected_nonce) = own.expected_nonce)
         AND replace(lower(json_extract(others.terms, '$.buyer.wallet')), '0x', '') = replace(lower(json_extract(mine.terms, '$.buyer.wallet')), '0x', '')
         AND replace(lower(json_extract(others.terms, '$.seller.payee')), '0x', '') = replace(lower(json_extract(mine.terms, '$.seller.payee')), '0x', '')
-        AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END LIMIT 1`);
+        AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END`);
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
   function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
@@ -2028,6 +2027,41 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
+  // A handoff identifies the unsigned payload. When its coordinates remain, require the stored bytes and hash to
+  // agree with the event and the native payload built for these terms. Wallet-added fields are outside this comparison.
+  function handoffPayloadHash(own, saved, events) {
+    const [handoff, ...more] = events.filter(event => event.type === 'payment_handoff');
+    const data = handoff?.data, hash = data?.payloadHash;
+    if (more.length || typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)
+      || data.expectedNonce !== own.expectedNonce || data.nonceFence !== own.expectedNonce - 1) return null;
+    if (!saved) return hash;
+    const timestamp = saved.payload?.content?.timestamp;
+    if (saved.kind !== 'dem-transfer' || saved.nonceFence !== data.nonceFence || saved.payloadHash !== hash
+      || !Number.isSafeInteger(timestamp) || timestamp < 0 || payloadHash(saved.payload) !== hash) return null;
+    const expected = buildNativeTransferPayload({ from: own.from, to: own.target, amountOs: own.amountOs,
+      nonce: own.expectedNonce, timestamp, encoding: config.demAmountEncoding });
+    return payloadHash(expected) === hash ? hash : null;
+  }
+
+  function anotherPossibleOwner(own, history, hash) {
+    const candidates = sameTransferElsewhere.all(own.operationId);
+    if (!candidates.length) return false;
+    try {
+      const current = handoffPayloadHash(own, own, history);
+      if (!current) return true;
+      return candidates.some(({ id, saved }) => {
+        const other = coordinates.get(id), events = ops.history(id);
+        if (Boolean(saved) !== Boolean(other) || namedHash(other?.reportedTxHash) === hash
+          || events.some(event => namedHash(event.data?.txHash) === hash)) return true;
+        const candidate = handoffPayloadHash(own, other, events);
+        return !candidate || candidate === current;
+      });
+    } catch (error) {
+      if (isPurchaseStoreFailure(error)) throw error;
+      return true;
+    }
+  }
+
   // A saved pointer with a stored source event is verified as it is. Otherwise the wallet's journal decides: with no saved
   // pointer its issued transfer is attached only where no pointer is recorded (a pointer saved meanwhile wins and is the one
   // verified); a hash the readback already rejected, or a transfer another purchase saved too, is never attached.
@@ -2035,7 +2069,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
     const found = await protocol.readIssuedPaymentForHandoff(operation);
-    if (found.status !== 'none' && sameTransferElsewhere.get(operation.id)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
+    if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
     if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
