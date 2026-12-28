@@ -639,7 +639,7 @@ for (const [third, live, refusal] of [['live', true, HELD], ['ended', false, HEL
       completeWireEffect(wire, effect, null);
       return answer;
     };
-    node.readMs = HELD_READ_MS;
+    node.readMs = 3_000; // Even with finished proofs kept, all twenty claims still hold.
     const asked = s.approval.prepared.length;
     for (let number = 1; number <= 20; number += 1) assert.equal(await request(number), refusal, `claim ${number}`);
     assert.deepEqual([lapsedAttempts(wire, operation), s.approval.prepared.length, s.counts()], [0, asked, THREE_SIGNED]);

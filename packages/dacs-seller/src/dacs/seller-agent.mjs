@@ -2761,7 +2761,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     try { await change(join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY)); }
     catch (error) { process.stderr.write(`seller-payments: ${JSON.stringify(sellerDiagnostic('seller_payment_record_failed', { jobId, fsCode: error?.code }))}\n`); }
   }
-  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late }) {
+  async function startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, requestedEvidence, late }) {
     let step = 'commitment-readback';
     try {
       await commit({ jobId }, { readbackOnly: true, checkReport: false });
@@ -2779,8 +2779,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // A refused report must leave the order unchanged. Keep the authenticated
       // report and its signed end only for the verified claim, before signing.
       if (late) {
-        session.latePaymentReport = { jobId, txHash: hash, payerPayingKey, nativePaymentEvidence: requestedEvidence, includedBefore: late.includedBefore };
-        persist(session);
+        const latePaymentReport = { jobId, txHash: hash, payerPayingKey, nativePaymentEvidence: requestedEvidence, includedBefore: late.includedBefore };
+        persist({ ...session, latePaymentReport });
+        session.latePaymentReport = latePaymentReport;
       }
       step = 'evidence-signing';
       const evidence = await signEvidence(jobId, structuredClone(intake.evidenceInput));
@@ -2866,7 +2867,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // Continue on its checkpoint so later wallet answers are persisted.
       work = session.nativeEvidenceWork;
     } else {
-      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late });
+      const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, requestedEvidence, late });
       if (!started.work) return started.answer;
       work = started.work;
     }

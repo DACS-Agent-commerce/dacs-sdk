@@ -421,7 +421,11 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       // independently of the abandoned replacement and of the other windows.
       if (progress?.length && (error instanceof ApprovalNeeded || error?.code === 'wallet_journal_conflict')) {
         network.assertWrite();
-        for (const save of progress) save();
+        try {
+          for (const save of progress) save();
+        } catch {
+          // Keep the original claim outcome. The next claim rechecks unsaved windows.
+        }
       }
       throw error;
     }

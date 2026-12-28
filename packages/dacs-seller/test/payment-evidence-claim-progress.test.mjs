@@ -157,6 +157,25 @@ test('a projection saves nothing and its finished window cannot replace a fresh 
   assert.deepEqual(s.counts(), counts(3, 1));
 });
 
+test('a failed proof save after rollback still asks for approval and leaves the remaining proofs for the next claim', async t => {
+  const { s, db, hashes } = await order(t, 2);
+  legacyMarks(db);
+  const asked = s.approval.prepared.length;
+  s.approval.script.push('refuse');
+  // Fail only the first proof, leaving the older window writable.
+  db.exec(`CREATE TRIGGER stop_save BEFORE INSERT ON journal_meta
+    WHEN NEW.key = '${PREFIX}${hashes[1]}' AND NEW.value <> 'number-unused'
+    BEGIN SELECT RAISE(ABORT, 'TEST failed proof save'); END`);
+  await s.ask();
+  assert.equal(s.approval.prepared.length, asked + 1);
+  assert.deepEqual(marks(db), []);
+  assert.deepEqual(s.counts(), counts(2));
+  db.exec('DROP TRIGGER stop_save');
+  assert.equal(await s.ask(), 'submitted');
+  assert.equal(marks(db).length, 2);
+  assert.deepEqual(s.counts(), counts(3, 1));
+});
+
 test('a saved live proof leaves the number and live row held until approval', async t => {
   const { s, db, hashes } = await order(t, 2);
   s.approval.script.push('refuse');

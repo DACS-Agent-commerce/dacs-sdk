@@ -2,6 +2,7 @@
 // that it was made for this order before the approval's end, and otherwise answers one refusal and changes nothing.
 import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
@@ -88,6 +89,35 @@ for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessi
   ]);
   assertLateDelivery(await askToEnd(b, withPayment(own, { includedBefore: 0 })), 'the request\'s own end is not read');
   assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, transfers: 3 });
+});
+
+for (const restart of [false, true]) test(`an in-time payment first reported late gets one signed payment evidence and one delivery${restart ? ' after a stop between binding and report save' : ''}`, async (t) => {
+  const { b, p, minute } = await paidReportLost(t);
+  const report = savedReport(b), order = protocolOf(b, p), includedBefore = order.sessionDelegation.payload.expiresAt;
+  assert.ok(order.transfer.includedAt < includedBefore);
+  minute(31);
+  assert.ok(b.now() > includedBefore);
+  if (restart) {
+    // Interrupt only the report save. The settlement has its own transaction.
+    const path = join(b.native.dataDirectory, 'seller', 'seller-state.sqlite');
+    withDatabase(path, db => db.exec(`CREATE TRIGGER stop_report BEFORE UPDATE ON seller_jobs
+      WHEN json_type(NEW.value, '$.payload.body.session.latePaymentReport') IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'TEST stop before report save'); END`));
+    try {
+      await assert.rejects(b.host.agent().submitLatePayment({ ...payloadOf(report), includedBefore, claimable: () => true }), { code: 'late_payment_unproven' });
+    } finally {
+      withDatabase(path, db => db.exec('DROP TRIGGER stop_report'));
+    }
+    const session = b.host.agent().durableSessionOf(p.jobId);
+    assert.equal(session.settlementBound, true);
+    assert.equal(session.latePaymentReport, undefined);
+    assert.equal(session.nativeEvidenceWork, undefined);
+    assert.equal(b.host.counts.evidenceSignatures, 0);
+    await b.host.restart();
+  }
+  assertLateDelivery(await askToEnd(b, report));
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+  assert.equal(b.host.counts.evidenceSignatures, 2, 'one payment signature and one delivery evidence signature');
 });
 
 test('work saved for a payment included after the end stays for a person, and once a person finished it the buyer reads the delivery', async (t) => {

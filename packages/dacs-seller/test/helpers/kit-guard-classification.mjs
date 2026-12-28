@@ -322,14 +322,15 @@ export const OTHER_GUARDS = Object.freeze({
   clientPurchaseHold: [['../dacs-client/src/wallet/effect-boundary.mjs', 'assertPurchaseActionsAdmitted();'],
     ['../dacs-client/src/wallet/node-wallet-session.mjs', 'assertAdmitted: assertPurchaseActionsAdmitted']],
   'artifactAnchor.resend': [['src/devnet-demo/retained-create-recovery.mjs', 'if (!kitOperationAdmitted()) {']],
-  // The reader prepares a closure. Both supersession and the ended-row loop
-  // invoke it under the writer lock. Pin the check inside it, at the INSERT.
+  // Supersession and the ended-row loop save under the writer lock. The
+  // progress loop runs after rollback. Each closure checks at the INSERT.
   'replacements.prepareSave': [
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'createReplacements({ db, table, now, network, readTimeoutMs,'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'state.value.saveProof = replacements.prepareSave(signed, state.value);'],
     ['src/dacs/payment-evidence-replacements.mjs', 'return () => {\n      network.assertWrite();\n      const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta'],
     ['src/dacs/payment-evidence-replacements.mjs', 'saveProof?.();'],
     ['src/dacs/payment-evidence-replacements.mjs', 'for (const save of saves) save();'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'for (const save of progress) save();'],
   ],
 });
 const CLIENT_HOLD = ['clientPurchaseHold'];
@@ -533,7 +534,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { guardedCreate: ['guardedCreate'] },
     pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
   'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [], effect: { prepareSave: ['replacements.prepareSave'] },
-    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede'] },
+    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede', 'takeProjected'] },
   'src/dacs/payment-create-admission.mjs#createPaymentAdmissions': { role: [], effect: {}, pure: ['keep', 'read'] },
   // The marker of a kept Deliverable CREATE: journal rows read and moved; nothing is signed or sent.
   'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [], effect: {},
