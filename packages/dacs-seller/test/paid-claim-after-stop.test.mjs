@@ -11,7 +11,7 @@ const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-mo
 const { paymentEvidenceHostWorld } = await import('./helpers/payment-evidence-host-world.mjs');
 const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
 const { suspensionState } = await import('../src/dacs/operation-suspension.mjs');
-const { deliverableAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { deliverableAddress, deliveryEvidenceAddress, paymentEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { setKitOperationGuardForTest: setGuard } = await import('../src/kit-operation-guard.mjs');
 
 const TEST = { timeout: 600_000 };
@@ -91,6 +91,58 @@ for (const [title, stops, restart] of [
     assert.deepEqual(await suspended(w.directory), [], 'no step of a paid order is suspended');
   });
 }
+
+test('a stopped paid claim whose evidence is unknown past its window delivers once after that CREATE is proven over', TEST, async t => {
+  const w = await stopWorld(t, { deployment: windowDeployment(t) }), { r } = w;
+  const jobId = await stopAt(w, 'evidenceSend', w.kill);
+  const address = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
+  const original = r.withheldTransaction(jobId, address);
+  assert.ok(original);
+  const reference = original.content.reference_block, close = reference + 11, end = close + 16;
+  const blocks = new Set(), searches = new Set();
+  r.world.addReply(({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    if (data?.hash !== original.hash || !['getTransactionStatus', 'getTxByHash'].includes(message)) return undefined;
+    searches.add(message);
+    const checkedThroughBlock = r.node.head;
+    if (message === 'getTransactionStatus') return Response.json({ result: 404, require_reply: false,
+      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+    return Response.json({ result: 404, require_reply: false,
+      response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+  });
+  w.lift();
+  const report = head => {
+    r.node.head = head;
+    r.node.reportedHeight = head;
+    r.clock.advance(600_000);
+    return r.payment(jobId);
+  };
+  for (const head of [close, end - 1]) {
+    const held = await report(head);
+    assert.notEqual(held.body?.delivery?.status, 'delivered', brief(held));
+    assert.deepEqual(r.confirms(jobId, address), [original]);
+    assert.deepEqual(r.broadcasts(jobId, address), []);
+    assert.deepEqual(r.broadcasts(jobId, deliverableAddress(jobId)), []);
+  }
+  searches.clear();
+  const delivered = await report(end);
+  assert.deepEqual([delivered.status, delivered.body?.status, delivered.body?.delivery?.status],
+    [200, 'payment-evidenced', 'delivered'], brief(delivered));
+  assert.deepEqual(searches, new Set(['getTransactionStatus', 'getTxByHash']));
+  for (let height = reference; height <= end; height++) assert.ok(blocks.has(height), `searched block ${height}`);
+  const sent = r.broadcasts(jobId, address);
+  assert.equal(sent.length, 1);
+  const [replacement] = sent;
+  assert.notEqual(replacement.hash, original.hash);
+  assert.equal(replacement.content.nonce, original.content.nonce);
+  assert.deepEqual(r.confirms(jobId, address), [original, replacement]);
+  for (const record of [deliverableAddress(jobId), deliveryEvidenceAddress(jobId)]) assert.equal(r.broadcasts(jobId, record).length, 1);
+  const effects = r.effects();
+  const again = await r.payment(jobId);
+  assert.deepEqual(again.body?.delivery, delivered.body.delivery);
+  assert.deepEqual(r.effects(), effects);
+});
 
 test('a delegated payment command stopped by KILL before the payment evidence signature signs and sends that evidence once after KILL is removed', TEST, async (t) => {
   let world = null, stops = 1;

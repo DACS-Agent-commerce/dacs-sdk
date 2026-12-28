@@ -515,6 +515,51 @@ test("signCreate refuses signer_lane_busy while the transport lane holds an issu
   assert.equal(lane.node.broadcasts.length, 1);
 });
 
+for (const [scenario, restart, refuse] of [
+  ['with the live grant', false, false],
+  ['after restart', true, false],
+  ['after restart and a refusal on the first report', true, true],
+]) {
+  test(`0.9.8: a manual seller resends the dropped evidence once ten blocks later ${scenario}`, async t => {
+    const { evidenceAdapter, evidenceChain, evidenceOf } = await import('./helpers/evidence-write-chain.mjs');
+    setPurchaseAdmission('testnet-tp1');
+    t.after(() => setPurchaseAdmission('held'));
+    const chain = evidenceChain({ rule: 'old', head: 100 });
+    chain.onBroadcast = () => 'dropped';
+    const manual = journal => evidenceAdapter({ chain, journal, approval: recordingApproval({ manual: true }) });
+    const first = manual(), kept = await first.adapter.signCreate(evidenceOf('a'));
+    const accepted = { status: 'accepted', txHash: kept.txHash };
+    assert.deepEqual(await first.adapter.broadcast(kept), accepted);
+    assert.equal(first.approval.decisions, 1);
+    const before = await first.reservation();
+    assert.equal(before.active.approvalId, null);
+    chain.later(10);
+    chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === kept.txHash
+      ? ok({ state: 'dropped' }) : undefined;
+    const seller = restart ? manual(first.journal) : first;
+    const report = async () => seller.adapter.broadcast(kept, await seller.adapter.approveSendAhead(kept));
+    if (refuse) {
+      seller.approval.script.push('refuse');
+      await assert.rejects(report(), { code: 'approval_required' });
+      assert.equal(seller.approval.decisions, 1);
+      assert.deepEqual([chain.confirms.length, chain.broadcasts.length], [1, 1]);
+      assert.deepEqual(await seller.reservation(), before);
+      chain.later(1);
+    }
+    assert.deepEqual(await report(), accepted);
+    assert.equal(seller.approval.decisions, refuse ? 2 : 1);
+    assert.equal(seller.approval.grants[0].requestText, before.active.approvalIntent);
+    assert.equal((await seller.reservation()).active.finalDispatch, kept.txHash);
+    await assert.rejects(seller.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+    chain.later(10);
+    const again = manual(first.journal);
+    await assert.rejects(again.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+    assert.equal(again.approval.decisions, 0);
+    assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction, kept.signedTransaction]);
+    assert.deepEqual([first.signatures, seller.signatures, again.signatures], [1, restart ? 0 : 1, 0]);
+  });
+}
+
 // Policy sellers check each confirmed write. A manual seller also holds the earlier
 // signed but unsent job, independently of the evidence reservation.
 const policySeller = t => adapterWorld(t, { sessionOptions: { approveConfirmedWrite: async () => true } });

@@ -1820,8 +1820,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             return rpcEnvelope(reply,200,emptyOrNull) ? reply.response : null;
           };
           const info=await read('getNetworkInfo'), rule=referenceBlockWindow(info);
-          // 0.9.8 has no closing block. Only an accepted Listing with an exact drop can repeat here,
-          // at its signed height. Never use a drop to close the write or free the number.
+          // On 0.9.8 only an accepted Listing with an exact drop can repeat here, and only while the
+          // head stays at the signed height. If it advances during the wait, the Listing stays held.
+          // There is no closing block. Never use a drop to close the write or free the number.
           const legacy=firstListingSend && rule.version==='0.9.8' && rule.rule==='height-unchecked'
             && !Object.keys(info.forks).some(name=>name.startsWith('referenceBlockRoom'));
           const build=legacy ? rule.version : closingVersion(info);

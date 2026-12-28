@@ -398,7 +398,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       const { approvalId, signed, unsentHash, finalDispatch } = held.active;
       if (cause?.code === READBACK_UNVERIFIED && cause.droppedHash === tx.hash && approvalId === null
         && unsentHash === undefined && finalDispatch === undefined && isHeight(signed.referenceBlock)) {
-        await requireResend(tx, held, signed.referenceBlock, signal);
+        const { head, bounded } = await resendWindow(tx, held, signal);
+        await requireAbsence(tx, head, bounded, signal);
         return;
       }
       throw cause;
@@ -490,9 +491,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (!validity.response.data.valid) throw refuse('confirm_rejected', new Error(validity.response.data.message));
     return validity;
   }
-  // Check again after approval, before advancing the dispatch mark. A build with no last block
-  // requires an explicit drop of these bytes and the number to be next.
-  async function requireResend(tx, held, confirmedAt, signal) {
+  // Before approval the saved reference bounds the search, but is not a fresh confirmation.
+  async function resendWindow(tx, held, signal) {
     const { content } = tx;
     const window = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
     const { rule } = window;
@@ -502,7 +502,12 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (content.data[1].metadata?.artifactKind !== 'SettlementEvidence') throw refuse(RETAINED_INVALID);
     const bounded = rule !== 'height-unchecked';
     const end = reference + EXECUTION_WINDOW_BLOCKS;
-    if (bounded ? head >= end : !window.surelyAccepted(confirmedAt, head)) throw refuse(RETAINED_INVALID);
+    if (bounded && head >= end) throw refuse(RETAINED_INVALID);
+    return { window, rule, head, bounded, end };
+  }
+  async function requireResend(tx, held, confirmedAt, signal) {
+    const { window, rule, head, bounded, end } = await resendWindow(tx, held, signal);
+    if (!bounded && !window.surelyAccepted(confirmedAt, head)) throw refuse(RETAINED_INVALID);
     await requireAbsence(tx, head, bounded, signal);
     // Keep the original boundary even if this confirmation advances the saved reference.
     const checkHead = async () => {
