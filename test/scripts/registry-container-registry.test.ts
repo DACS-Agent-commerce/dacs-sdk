@@ -496,5 +496,5 @@ return 28`);
 // The alias is admitted by the existing policy; arbitrary bridge HTTP remains refused.
 it.each(["http://fixture-registry:4873", "http://registry.invalid:4873"])("retains policy refusal for %s", registry => {
   expect(() => registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry }))
-    .toThrow("HTTPS or loopback registry");
+    .toThrow("HTTP on 127.0.0.1, localhost or host.docker.internal");
 });

@@ -1752,9 +1752,10 @@ describe("registry dependency allowlist", () => {
     expect(violationsWith({ "node_modules/x": [] })).toEqual([{ location: "node_modules/x", field: "entry", value: "[]" }]);
   });
 
-  it("refuses a registry that is neither HTTPS nor this run's loopback registry", () => {
+  it("refuses a registry that is neither HTTPS nor this run's own registry", () => {
     for (const value of ["http://registry.npmjs.org", "http://10.0.0.1:4873"]) {
-      expect(() => registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: value })).toThrow("HTTPS or loopback");
+      expect(() => registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: value }))
+        .toThrow("HTTP on 127.0.0.1, localhost or host.docker.internal");
     }
     expect(registryDependencyViolations({ manifest: {}, lock: { packages: { "": {} } }, registry: "https://registry.npmjs.org" })).toEqual([]);
   });
