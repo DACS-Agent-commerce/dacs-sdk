@@ -71,6 +71,17 @@ test('read-back CREATE guidance distinguishes the seller payment from wallet cha
   }
 });
 
+test('a suspended pending Agreement shows how to resume even with retained payment evidence', () => {
+  const protocol = { stage: 'agreement-signing', paymentEvidence: { retained: true } };
+  const operation = { status: 'agreement_pending', terms: { protocol: {} }, state: { protocol } };
+  assert.match(purchaseNext(operation), /may have been sent.*do not pay again/);
+  protocol.sellerSuspension = { id: 'TEST-stop', cause: 'seller_stopped' };
+  assert.equal(purchaseNext(operation), STAGE_HELP.suspended);
+  assert.equal(protocolView(operation).next, STAGE_HELP.suspended);
+  assert.match(STAGE_HELP.suspended, /protocolRecheck.*resumeSuspensionId.*do not pay again/i);
+  assert.match(purchaseNext({ ...operation, status: 'cancelled' }), /may have been sent.*do not pay again/);
+});
+
 test('an ended Agreement shows its saved failure or payment handoff before retirement advice', () => {
   const operation = { status: 'expired', terms: { protocol: {} }, state: { protocol: {
     stage: 'agreement-signing', sessionBegin: { scope: {} }, walletAnchorClaimed: true, walletAnchorFailure: { blockNumber: 7 },

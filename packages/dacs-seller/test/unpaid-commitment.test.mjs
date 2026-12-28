@@ -252,6 +252,10 @@ test('with the shipped limits, batches of unpaid commitments past the room of th
   // Dispatch history rows of a committed order: what its three writes left, and what it keeps for its delivery.
   const SIZE = 5, WRITTEN = 18, RETAINED = 6, KEPT = 36;
   const f = await shop(t), { r } = f;
+  // nextBatch changes the hashes at the same heights. The first proof can reject a
+  // remembered block, so let its retry delay elapse as the order clock advances.
+  const steady = performance.now.bind(performance), start = r.clock.now();
+  t.mock.method(performance, 'now', () => steady() + (r.clock.now() - start));
   assert.equal(f.room().rowsLimit, 4096);
   // Other orders leave room for one batch and one order more.
   f.openOthers(f.room().ordersFit - SIZE - 1);

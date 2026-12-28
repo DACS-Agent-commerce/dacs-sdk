@@ -384,7 +384,9 @@ export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
   const signing = p?.stage === 'agreement-signing';
   const pendingProposal = signing && p.signatures?.agreement && !p.walletAnchor && !p.walletAnchorClaimed && p.sessionBegin?.scope
     && routeEntries(p, DACS_SELLER_HTTP_PATHS.proposals)[0]?.[1].stage === 'pending';
-  if (!paid && (signing || p?.stage === 'agreement-rejected') && paymentHandedOut(p)) return HANDED_OUT;
+  if (!paid && (signing || p?.stage === 'agreement-rejected') && paymentHandedOut(p)) {
+    return p.sellerSuspension && !ENDED_STATUSES.has(operation.status) ? STAGE_HELP.suspended : HANDED_OUT;
+  }
   if (RETIRABLE_STATUSES.has(operation?.status) && (signing || p?.stage === 'agreement-rejected') && !p.notSaved) {
     if (p.walletAnchorFailure) return failedCreateHelp(p.walletAnchorFailure);
     if (pendingProposal && operation.status === 'cancelled') return 'This purchase was cancelled before payment approval.';
