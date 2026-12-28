@@ -30,6 +30,19 @@ const refused = (reason) => { throw Object.assign(new Error(reason), { code: 'in
 /** A verified late claim or the seller's own recovery may continue a stopped write of this paid job. */
 export const continuingPayment = (jobId, work) => paid.run(jobId, work);
 export const canContinueCreate = (answer) => continuations.has(answer) || proofReads.has(answer);
+
+// Only an eligible first transmission of the exact signed report can enter the payment pass.
+export function unsentDeliverableHash(answer, query) {
+  const saved = continuations.get(answer);
+  if (!saved || saved.restart || saved.withheld || saved.paidResume) return null;
+  const { input } = saved.retained;
+  if (input.artifactKind !== 'Deliverable' || input.logicalAddress !== query.logicalAddress ||
+      input.receiptContentHash !== query.receiptContentHash || input.artifact.jobId !== query.jobId ||
+      canonicalize(input.artifact) !== canonicalize(query.report) ||
+      canonicalize(input.deliveryBinding ?? null) !== canonicalize(query.deliveryBinding)) return null;
+  return saved.scope.hash;
+}
+
 export function checkedContinuation(original, copy) {
   if (copy?.status === 'indeterminate') {
     if (proofReads.has(original)) proofReads.add(copy);
