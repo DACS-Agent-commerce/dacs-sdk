@@ -706,13 +706,22 @@ test('a process killed after signing, after the signed CREATE is kept, or after 
 });
 
 
+// A successful broadcast starts the same saved interval as the first confirmation request.
+function confirmationClock() {
+  let at = Date.now();
+  return { now: () => at, advance: () => { at += 600_000; } };
+}
+
 test('nonce advancement with an unknown transaction keeps the CREATE until its indexed inclusion becomes visible', async (t) => {
   const w = wallet(t);
+  const clock = confirmationClock();
   let visible = 'absent';
-  const journal = w.open({ readAccountNonce: async () => 1, readTransactionState: async () => visible });
+  const journal = w.open({ now: clock.now, readAccountNonce: async () => 1, readTransactionState: async () => visible });
   t.after(() => journal.close());
   const first = (await journal.anchorEvidence(w.input())).txHash;
+  clock.advance();
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'rebroadcast');
+  clock.advance();
   assert.equal((await journal.anchorEvidence(w.input())).txHash, first);
   visible = 'applied';
   assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'applied');
@@ -737,8 +746,9 @@ test('the state read of a kept CREATE carries the signed bytes and nonce the jou
 
 test('a CREATE stays held through a complete absence snapshot until its own proof', async (t) => {
   const w = wallet(t);
+  const clock = confirmationClock();
   let checkedThroughBlock = 7, answer = null;
-  const journal = w.open({ readAccountNonce: async () => ({ nonce: w.chain.accountNonce, blockHeight: 8 }),
+  const journal = w.open({ now: clock.now, readAccountNonce: async () => ({ nonce: w.chain.accountNonce, blockHeight: 8 }),
     readTransactionState: async () => answer ?? { state: 'absent', checkedThroughBlock } });
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
@@ -747,6 +757,7 @@ test('a CREATE stays held through a complete absence snapshot until its own proo
   for (const coverage of [7, undefined, -1, '8']) {
     checkedThroughBlock = coverage;
     w.faults.broadcast.push('drop');
+    clock.advance();
     assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'rebroadcast', String(coverage));
   }
   const sent = w.calls.broadcast.length, held = async (label, message) => {
@@ -1132,17 +1143,19 @@ test('opening another initialized journal handle does not wait for an active sig
 
 test('a slow node read of a kept CREATE does not hold the writer lock from other handles of the journal', async (t) => {
   const w = wallet(t), node = walletChain({ state: w.chain });
+  const clock = confirmationClock();
   let release, entered, slowRead = false;
   const gate = new Promise((resolve) => { release = resolve; });
   const reading = new Promise((resolve) => { entered = resolve; });
-  const reader = w.open({ readTimeoutMs: 5_000, readAccountNonce: async () => {
+  const reader = w.open({ now: clock.now, readTimeoutMs: 5_000, readAccountNonce: async () => {
     if (slowRead) { entered(); await gate; }
     return { nonce: node.accountNonce(), blockHeight: node.accountNonce() };
   } });
-  const other = w.open();
+  const other = w.open({ now: clock.now });
   t.after(() => { reader.close(); other.close(); });
   w.faults.broadcast.push('drop');
   const kept = (await reader.anchorEvidence(w.input())).txHash;
+  clock.advance();
   slowRead = true;
   const reconciled = reader.reconcilePaymentEvidence(w.input());
   await reading;
@@ -1157,15 +1170,16 @@ test('a slow node read of a kept CREATE does not hold the writer lock from other
 
 test('a fate read before the lock is not applied to a live CREATE that replaced the one it was read for', async (t) => {
   const w = wallet(t), node = walletChain({ state: w.chain });
+  const clock = confirmationClock();
   let release, entered, firstRead = true;
   const gate = new Promise((resolve) => { release = resolve; });
   const reading = new Promise((resolve) => { entered = resolve; });
-  const reader = w.open({ readTimeoutMs: 5_000, readTransactionState: async ({ txHash }) => {
+  const reader = w.open({ now: clock.now, readTimeoutMs: 5_000, readTransactionState: async ({ txHash }) => {
     if (firstRead) { firstRead = false; entered(); await gate; }
     if (w.over.has(txHash)) return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false };
     return { state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() };
   } });
-  const other = w.open();
+  const other = w.open({ now: clock.now });
   t.after(() => { reader.close(); other.close(); });
   w.faults.broadcast.push('drop');
   const first = (await reader.anchorEvidence(w.input())).txHash;
@@ -1179,6 +1193,7 @@ test('a fate read before the lock is not applied to a live CREATE that replaced 
     assert.equal((await other.reconcilePaymentEvidence(w.input())).status, 'unsigned', 'the CREATE proven over is superseded by the other handle');
     w.faults.broadcast.push('drop');
     second = (await other.anchorEvidence(w.input())).txHash;
+    clock.advance();
   } finally { release(); }
   // The read that finds the first CREATE gone must not supersede the second.
   const answer = await reconciled;
@@ -1408,8 +1423,9 @@ for(const [read,lost] of [['nonce','withdrawn'],['state','withdrawn'],['nonce','
 });
 
 test('a broadcast is made only while authorized: a withdrawal queued by the answer that permitted it cannot come between the check and the broadcast',async t=>{
- const w=wallet(t),journal=w.open();t.after(()=>journal.close());
+ const w=wallet(t),clock=confirmationClock(),journal=w.open({now:clock.now});t.after(()=>journal.close());
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());
+ clock.advance();
  // The first answer permits the signing lease's own check; the second permits the broadcast and queues the withdrawal.
  let allowed=true,asked=0,broadcastsWithdrawn=0;
  const authorize=()=>{const answer=allowed;if(++asked===2)queueMicrotask(()=>{allowed=false;});return answer;};
@@ -1438,8 +1454,9 @@ test('evidence is re-checked after the wallet signs: a refused re-check sends no
 });
 
 test('a kept CREATE is re-checked after its fate is read, and authorized in the same step as its broadcast',async t=>{
- const w=wallet(t),journal=w.open();t.after(()=>journal.close());
+ const w=wallet(t),clock=confirmationClock(),journal=w.open({now:clock.now});t.after(()=>journal.close());
  w.faults.broadcast.push('drop');const first=await journal.anchorEvidence(w.input());
+ clock.advance();
  const order=[];
  w.faults.nonce.push(()=>{order.push('nonce');});w.faults.state.push(()=>{order.push('state');});w.faults.broadcast.push(()=>{order.push('broadcast');});
  await journal.ensureEvidence({...w.input(),expectedJournalId:journal.journalId,attempt:{outcome:'sent',answer:first},
@@ -1514,6 +1531,8 @@ test('a saved confirmation wait covers lane recovery and replacement after reope
   w.faults.broadcast.push('drop');
   const { txHash } = await firstJournal.anchorEvidence(w.input());
   const original = JSON.parse(w.calls.broadcast[0]), canSend = evidenceResendCheck(firstJournal);
+  assert.equal(canSend(original), false);
+  at += 600_000;
   assert.equal(canSend(original), true);
   assert.equal(canSend({ ...original, signature: null }), false);
   firstJournal.close();

@@ -11,7 +11,7 @@ import {join} from 'node:path';
 import * as core from '@kynesyslabs/dacs';
 import {nativeWalletLaneKey} from '@kynesyslabs/dacs-client/wallet/effect-history';
 import {requestFor,sourceBinding,transportBinding} from './helpers/d5-policy-fixtures.mjs';
-import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {anchorFixture,recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {composeSellerApproval,createExactOperatorApproval,OPERATOR_CLOSING} from '../src/devnet-demo/operator-approval.mjs';
@@ -67,7 +67,7 @@ const retainedReads={
  publish:(anchor,input)=>anchor.publish({...input,authorize:allowResend}),
 };
 async function signedFailureWorld(code='broadcast_rejected'){
- const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
+ const w=await recoveryFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
  countTries(w.source);
@@ -79,6 +79,7 @@ async function signedFailureWorld(code='broadcast_rejected'){
   return {success:false,error:{code}};
  };
  await w.publish(w.open(),JOBS[0]);
+ w.advance();
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
  return {...w,use,over,key,input:row.input,resends};
 }
@@ -135,16 +136,16 @@ for(const method of ['read','readRetained'])for(const resend of ['false',0,null]
  assert.equal(result.status,'rejected');assert.match(result.reason,/resend option/);assert.equal(w.resends.length,0);
 });
 for(const method of ['read','readRetained'])test(`${method} waits for an in-flight publisher's definitive outcome`,async()=>{
- const w=await anchorFixture({signRpc:async()=> 'rpc-auth'});
+ const w=await recoveryFixture({signRpc:async()=> 'rpc-auth'});
  let requested,finish,bindingCalls=0,resends=0;
  const inWallet=new Promise(resolve=>requested=resolve),answer=new Promise(resolve=>finish=resolve);
- w.source.binding=async()=>{bindingCalls++;return {disposition:'pending'};};
+ // The first readback takes a confirmation interval after the wallet answers.
+ w.source.binding=async()=>{if(++bindingCalls===1)w.advance();return {disposition:'pending'};};
  w.source.recoverStorageWrite=async()=>{resends++;};
+ countTries(w.source);
  const {use,over}=provableEnds(w);
  w.controls.request=async request=>{
-  const signedTransaction=structuredClone(request.transaction);signedTransaction.content.reference_block=1;
-  const hash=core.sha256Hex(JSON.stringify(signedTransaction.content));
-  signedTransaction.hash=hash;signedTransaction.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(hash)).toString('hex')};
+  const signedTransaction=await signSdkCreate(request.transaction,{referenceBlock:1}),{hash}=signedTransaction;
   await w.journal.put('demo/wallet/rejected',{stage:'broadcast-started',hash,signedTransaction});
   await w.sourceJournal.put('source/rejected',{stage:'signed',hash,signedTransaction});
   requested();await answer;
@@ -189,14 +190,18 @@ test('a host without a shared source-wallet lane cannot request a new CREATE',as
  await assert.rejects(w.publish(w.open(),JOBS[0]),{code:'nonce_lane_unavailable'});assert.equal(w.captured.length,0);
 });
 test('retained readback never resends through an unqualified deployment; qualified recovery preserves original bytes',async()=>{
- const w=await anchorFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
+ const w=await recoveryFixture({signRpc:async()=> 'rpc-auth'}),resends=[];
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>resends.push(structuredClone(signedTransaction));
  countTries(w.source);
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
- const signedTransaction=await signSdkCreate(row.transaction);
+ // The journal canonicalizes its copy. The wallet signs the field order of the request it approved.
+ const approved=w.captured[0].transaction;
+ assert.deepEqual(approved,row.transaction);
+ const signedTransaction=await signSdkCreate(approved,{referenceBlock:1});
  await w.journal.put(key,{...row,stage:'issued',hash:signedTransaction.hash});
+ w.advance();
  await w.sourceJournal.put('original',{stage:'signed',hash:signedTransaction.hash,signedTransaction});
  const qualified=w.controls.qualify;
  w.controls.qualify=async()=>{throw Object.assign(new Error('TEST unqualified node build'),{code:'deployment_unqualified'});};
@@ -204,6 +209,11 @@ test('retained readback never resends through an unqualified deployment; qualifi
  await assert.rejects(w.open().readRetained(retainedInput,RESEND),{code:'deployment_unqualified'});
  assert.equal(resends.length,0);assert.equal(w.captured.length,1);
  w.controls.qualify=qualified;
+ const approvals=w.controls.approvedCreateRequests;
+ w.controls.approvedCreateRequests=async()=>[];
+ assert.equal((await w.open().readRetained(retainedInput,RESEND)).status,'indeterminate');
+ assert.equal(resends.length,0,'a due write with no recorded approval stays held');
+ w.controls.approvedCreateRequests=approvals;
  assert.equal((await w.open().readRetained(retainedInput,RESEND)).status,'indeterminate');
  for(let i=0;i<3;i++)await w.open().readRetained(retainedInput,RESEND);
  assert.deepEqual(resends,[signedTransaction],'one resend until the next try is due, including provider restart');assert.equal(w.captured.length,1,'recovery never asks the transaction wallet again');
@@ -709,18 +719,19 @@ test('the Listing history counts the replacement and not the CREATE it replaced,
 // retains the exact signed bytes. `counts` and `resends` log every RPC effect signature and every recovery send.
 async function pendingAcceptedWorld(){
  const counts={rpcSignatures:0,recoveries:0},resends=[];
- const w=await anchorFixture({signRpc:async()=>{counts.rpcSignatures++;return 'rpc-auth';}});
+ const w=await recoveryFixture({signRpc:async()=>{counts.rpcSignatures++;return 'rpc-auth';}});
  w.source.binding=async()=>({disposition:'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{counts.recoveries++;resends.push(structuredClone(signedTransaction));return {};};
  countTries(w.source);
  w.controls.request=async request=>{
-  const signedTransaction=await signSdkCreate(request.transaction);
+  const signedTransaction=await signSdkCreate(request.transaction,{referenceBlock:1});
   await w.sourceJournal.put(`source/${request.jobId}`,{stage:'signed',hash:signedTransaction.hash,signedTransaction});
   return {success:false,error:{code:'internal_error'}};
  };
  await w.publish(w.open(),JOBS[0]);
  const [key,row]=[...w.journal.rows].find(([key])=>key.startsWith('demo/artifact/'));
  const signed=await w.sourceJournal.get(`source/${JOBS[0]}`);
+ w.advance();
  const retainedInput={logicalAddress:row.input.logicalAddress,artifactKind:row.input.artifactKind};
  return {...w,counts,resends,key,signed,input:row.input,retainedInput,journalState:()=>JSON.stringify([...w.journal.rows])};
 }

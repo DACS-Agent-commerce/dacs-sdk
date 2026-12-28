@@ -156,6 +156,13 @@ for (const { title, point, signatures, waits = false } of STEPS) {
     assert.equal(s.stopped, true, 'the replacement reached that step');
     await s.restart();
     lands(s.chain);
+    if (point === 'answer') {
+      const now = Date.now(), before = s.counts();
+      t.mock.method(Date, 'now', () => now);
+      assert.equal(await s.ask(), 'outcome_unknown');
+      assert.deepEqual(s.counts(), before);
+      Date.now.mock.mockImplementation(() => now + 600_000);
+    }
     if (waits) {
       const before = s.counts();
       assert.deepEqual([await s.ask(), await s.ask(), s.counts()], ['signer_lane_busy', 'signer_lane_busy', before], 'nothing is signed or sent before the proof');
@@ -177,7 +184,14 @@ test('a replacement stopped before the agent kept its answer is sent again as th
   s.stopAt('answer');
   await s.ask();
   await s.restart();
+  const before = s.counts();
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  assert.equal(await s.ask(), 'outcome_unknown');
+  assert.deepEqual(s.counts(), before);
+  at += 600_000;
   assert.equal(await s.ask(), 'submitted');
+  assert.deepEqual(s.chain.broadcasts.at(-1), s.chain.broadcasts[1]);
   assert.deepEqual([s.order('a').error, s.counts().signatures, new Set(s.chain.broadcasts.map(({ hash }) => hash)).size], [null, 2, 2]);
 });
 
@@ -799,8 +813,8 @@ test('after the signature switch an immediate spend of the first number, shown o
 
 
 /**
- * A seller whose order had its record replaced twice, with the third one over too: still live, or ended when `live` is false. Other writes
- * took the numbers of the first `used` records: from the first of them on the order is held, and no other record is signed for it.
+ * Without competing spends, two replacements have left the third record live or ended. With competing spends, the first
+ * number is already taken before the record's window has passed. Later requests stay inside that window.
  * `claim(atAsk)` is one payment claim, with the agent's own reads around the journal's and
  * `atAsk()` run while the operator is asked. It resolves `{ answer, ms, afterAskMs }`: how long it ran, and how long after the operator's
  * answer (null when the operator was not asked).
@@ -812,12 +826,12 @@ async function claimsBeforeRelease(t, { live = true, used = 0, readMs = 1_400 })
   for (let signed = 1; signed <= 3; signed += 1) {
     const held = used > 0 && signed > 1, answer = await s.ask();
     assert.equal(answer, held ? HELD : 'submitted', `request ${signed}`);
-    await closeAndAdvance(s);
+    if (used === 0) await closeAndAdvance(s);
+    else if (signed <= used) s.chain.spend();
     if (signed <= used || (signed === 3 && !live)) {
       const reconciled = s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt: { outcome: 'sent', answer: s.order('a').answer } });
       if (held) await assert.rejects(reconciled, { code: HELD }); else assert.equal((await reconciled).status, 'unsigned');
     }
-    if (signed <= used) s.chain.spend();
   }
   assert.deepEqual(s.counts(), used > 0 ? ONE_SIGNED : THREE_SIGNED);
   lands(s.chain);
@@ -878,8 +892,8 @@ test('a claim over a record whose number another write used is held before the o
 
 for (const used of [0, 2]) {
   test(`the proofs that let a replacement be signed are made after the operator's answer: one that is unclear ${used ? 'before it, because its number is used, is held without asking' : 'by then signs nothing'}`, async (t) => {
-    // At one unused number the newest ended record's proof stands for the earlier ones too, so that one turns unclear.
-    const { s, claim } = await claimsBeforeRelease(t, used ? { used } : { live: false }), proven = s.chain.broadcasts.at(-1);
+    // Leave enough time for both rounds of proofs so the operator's callback can change the newest answer.
+    const { s, claim } = await claimsBeforeRelease(t, used ? { used } : { live: false, readMs: 800 }), proven = s.chain.broadcasts.at(-1);
     const { answer, afterAskMs } = await claim(() => {
       s.chain.reply = (message, data) => (message === 'getTransactionStatus' && data.hash === proven.hash ? { result: 500, response: null, require_reply: false, extra: null } : undefined);
     });

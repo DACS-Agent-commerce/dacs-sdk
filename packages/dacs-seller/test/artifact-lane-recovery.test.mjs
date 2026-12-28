@@ -1,17 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
-import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
-import {provableEnds} from './helpers/transport-tries.mjs';
+import {anchorFixture,recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const jobs=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 // lands: whether a resend is included; a refused CREATE that does not land stays pending until the chain proves it over.
 async function world({sourceCopy=false,refused=false,lands=true}={}){
- const w=await anchorFixture({signRpc:async()=> 'TEST rpc authentication'}),resends=[];
+ const w=await recoveryFixture({signRpc:async()=> 'TEST rpc authentication'}),resends=[];
  let included=false;
  w.source.observeBinding=async()=>{};
  w.source.binding=async()=>({disposition:included?'included':'pending'});
  w.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(structuredClone(signedTransaction));included=lands;};
+ countTries(w.source);
  const {use,over}=provableEnds(w);
  w.controls.reader.read=async address=>{
   const row=[...w.journal.rows.values()].find(r=>r.input?.logicalAddress===address);
@@ -36,6 +37,7 @@ for(const method of ['read','readRetained','publish'])for(const sourceCopy of [f
  await assert.rejects(w.publish(w.open(),jobs[0]),/interrupted/);
  const original=(await w.journal.get('demo/wallet/lane')).signedTransaction;
  const input=[...w.journal.rows.values()].find(r=>r.input).input;
+ w.advance();
  assert.equal((await resendingCall(w.open(),method,input)).status,'present');
  assert.deepEqual(w.resends,[original]);assert.equal(w.captured.length,1);
  assert.equal((await resendingCall(w.open(),method,input)).status,'present');
@@ -97,6 +99,7 @@ for(const method of ['read','readRetained','publish'])test(`${method} opens no r
  w.controls.runCreate=Object.assign(async(op,work)=>{passes.push(op.operationId);return work({guardedSigner:sign=>sign});},{recordStoppedBeforePass:({operationId})=>passes.push(operationId)});
  let closed=true;
  w.source.binding=async query=>({...await binding(query),...(closed?{noFurtherSend:true}:{})});
+ w.advance();
  await resendingCall(w.open(),method,input);
  assert.deepEqual([passes,w.resends.length,await w.journal.get(`demo/recovery/${hash}`)],[[],0,null]);
  closed=false;
@@ -107,6 +110,7 @@ for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wa
  const w=await world({sourceCopy,refused:true,lands:false});
  await w.publish(w.open(),jobs[0]);
  const original=(await w.journal.get('demo/wallet/lane')).signedTransaction;
+ w.advance();
  await assert.rejects(w.publish(w.open(),jobs[1]),{code:'indeterminate',message:/requires readback \(pending\)/});
  assert.equal(w.captured.length,1,'the next job is not asked for at a number the refused CREATE may still use');
  assert.deepEqual(w.resends,[original]);
@@ -122,6 +126,7 @@ for(const sourceCopy of [false,true])test(`a refused ${sourceCopy?'source and wa
 test('a refused CREATE whose resend lands lets another job go on at the next number',async()=>{
  const w=await world({sourceCopy:true,refused:true});
  await w.publish(w.open(),jobs[0]);
+ w.advance();
  await assert.rejects(w.publish(w.open(),jobs[1]),/nonce RPC has not caught up/);
  assert.equal(w.resends.length,1);w.controls.nonce=1;
  await w.publish(w.open(),jobs[1]);

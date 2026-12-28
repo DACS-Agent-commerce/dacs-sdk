@@ -121,7 +121,8 @@ it("waits for the confirmation reference and the full proof after a refused broa
   node.listed = -1;
   node.proofBody = ok(null);
   await assert.rejects(recover(), held);
-  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+  const beforeRecovery = lease.snapshot.records[0];
+  assert.equal(beforeRecovery?.failureProof, undefined);
   node.proofBody = undefined;
   await recover();
   assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");

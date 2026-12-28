@@ -4,6 +4,8 @@
 //
 // Each earlier CREATE is checked by hash. A record found on chain is restored as the live one.
 // The reads share one time budget per claim and are repeated before signing.
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { windowVersion } from '@kynesyslabs/dacs/substrate';
 import { keptBytesAskWindow } from './payment-ask-turns.mjs';
 
 /** The state of a CREATE that the chain proves can never be executed. */
@@ -28,7 +30,7 @@ export function neverExecutedAnswer(value) {
   const { state, numberUsedBy, sameLogicalAddress } = value;
   const valid = typeof sameLogicalAddress === 'boolean' && (numberUsedBy === null
     || (typeof numberUsedBy === 'string' && TX_HASH.test(numberUsedBy)));
-  return valid ? { state, numberUsedBy, sameLogicalAddress } : null;
+  return valid ? { state, numberUsedBy, sameLogicalAddress, proof: value.proof } : null;
 }
 const provesEnd = (answer) => answer?.state === NEVER_EXECUTED && answer.numberUsedBy === null && answer.sameLogicalAddress === false;
 
@@ -45,12 +47,29 @@ export function neverExecutedFate({ txHash, nonce }, answer, accountNonce) {
 /**
  * Creates the replacement records over the journal's open database `db` and its CREATE `table`. `readState(signed, timeoutMs)` resolves
  * the chain's answer `{state}` for a kept CREATE, or undefined when it cannot be read in `timeoutMs` (`readTimeoutMs` by default).
- * Every write runs in the caller's transaction.
+ * The proof save is one conditional statement. Only the replacement transaction changes the live row.
  */
 export function createReplacements({ db, table, now, readState, readTimeoutMs }) {
-  // What a payment claim has left of the time its proofs of ended CREATEs share, and the hashes it proved over. The time is enough for the
-  // proofs of two ended CREATEs before the operator is asked and again before the signature, when each takes up to a third of `readTimeoutMs`.
-  const claims = new WeakMap(), sharedMs = readTimeoutMs * 4 / 3;
+  const mark = ({ txHash, signedTransaction }, proof) =>
+    JSON.stringify({ txHash, proof, digest: sha256Hex(JSON.stringify([txHash, signedTransaction, proof])) });
+  function finished(signed, value = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(MARK_PREFIX + signed.txHash)?.value) {
+    if (typeof value !== 'string' || value === ENDED) return;
+    try {
+      const { proof } = JSON.parse(value), { block, build } = proof;
+      if (Number.isSafeInteger(block.number) && block.number >= 0 && TX_HASH.test(block.hash) && windowVersion(build) && value === mark(signed, proof)) return proof;
+    } catch { /* An unreadable mark needs a fresh proof. */ }
+  }
+  function save(signed, answer) {
+    if (!provesEnd(answer) || !answer.proof) return;
+    const value = mark(signed, answer.proof);
+    if (!finished(signed, value)) throw conflict(ROW_CHANGED);
+    const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta SELECT ?, ? FROM ${table}
+      WHERE tx_hash = ? AND signed_transaction = ? AND nonce = ? AND logical_address = ? AND superseded_at IS ?`)
+      .run(MARK_PREFIX + signed.txHash, value, signed.txHash, signed.signedTransaction, signed.nonce, signed.logicalAddress, signed.superseded ?? null);
+    if (saved.changes !== 1) throw conflict(ROW_CHANGED);
+  }
+  // The live or first unfinished CREATE has its own deadline. The other two share one read budget across both rounds.
+  const claims = new WeakMap(), sharedMs = readTimeoutMs;
   function claimShare() {
     const claim = keptBytesAskWindow(), share = claims.get(claim) ?? { leftMs: sharedMs, over: new Set() };
     if (claim !== undefined) claims.set(claim, share);
@@ -65,11 +84,11 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
   // The live CREATE of an address, or null.
   function live(logicalAddress) {
     const row = db.prepare(`SELECT tx_hash, nonce, signed_transaction FROM ${table} WHERE logical_address = ? AND superseded_at IS NULL`).get(logicalAddress);
-    return row ? createOf(row) : null;
+    return row ? { ...createOf(row), logicalAddress } : null;
   }
   // The ended CREATEs of an address, oldest first, also those that ended without a mark.
-  const ended = (logicalAddress) => db.prepare(`SELECT kept.tx_hash, kept.nonce, kept.signed_transaction, mark.value FROM ${table} kept LEFT JOIN journal_meta mark ON mark.key = ? || kept.tx_hash
-    WHERE kept.logical_address = ? AND kept.superseded_at IS NOT NULL ORDER BY kept.rowid`).all(MARK_PREFIX, logicalAddress).map((row) => ({ ...createOf(row), marked: row.value === ENDED }));
+  const ended = (logicalAddress) => db.prepare(`SELECT kept.tx_hash, kept.nonce, kept.signed_transaction, kept.superseded_at, mark.value FROM ${table} kept LEFT JOIN journal_meta mark ON mark.key = ? || kept.tx_hash
+    WHERE kept.logical_address = ? AND kept.superseded_at IS NOT NULL ORDER BY kept.rowid`).all(MARK_PREFIX, logicalAddress).map((row) => ({ ...createOf(row), logicalAddress, superseded: row.superseded_at, marked: row.value === ENDED || !!finished(createOf(row), row.value) }));
   const hashesOf = (candidates) => candidates.map(({ txHash }) => txHash).join();
   // Whether this journal marked the CREATE `txHash` of the address as ended.
   const isEnded = (logicalAddress, txHash) => ended(logicalAddress).some((row) => row.txHash === txHash && row.marked);
@@ -78,27 +97,30 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
   function supersede(logicalAddress, txHash, { neverExecuted = false, nonceFree = false }) {
     const swap = db.prepare(`UPDATE ${table} SET superseded_at = ?, nonce_free = ? WHERE logical_address = ? AND tx_hash = ? AND superseded_at IS NULL`).run(now(), nonceFree ? 1 : 0, logicalAddress, txHash);
     if (swap.changes !== 1) throw conflict(ROW_CHANGED);
-    if (neverExecuted) db.prepare('INSERT OR REPLACE INTO journal_meta VALUES (?, ?)').run(`${MARK_PREFIX}${txHash}`, ENDED);
+    if (neverExecuted) db.prepare('INSERT OR IGNORE INTO journal_meta VALUES (?, ?)').run(`${MARK_PREFIX}${txHash}`, ENDED);
   }
 
   /**
-   * Reads the ended CREATEs `candidates` back, newest first, each by its own hash, given the live CREATE `kept` of the address and its fate
+   * Reads unfinished windows first, then completed CREATEs by hash, given the live CREATE `kept` of the address and its fate
    * `checked` (null for none). Resolves `{read, landed, unclear}`: the hashes decided, the one the chain executed after all or null, and the
    * hash of one without a clear answer or null. An applied live CREATE is the record, so nothing is read then.
-   * With `beforeSigning` false nothing is signed on the answer, so what this claim already proved is not proven again.
-   * Without a live CREATE the newest one's proof decides the next signature: it has the full read time, all others share the claim's.
+   * Each round checks every hash, including those checked in the projection or before approval.
+   * Without a live CREATE the first proof has the full read time, all others share the claim's.
    */
   async function readBack(candidates, kept, checked, beforeSigning = true) {
     const read = hashesOf(candidates), share = claimShare(), unread = checked?.applied ? [] : [...candidates].reverse();
+    unread.sort((a, b) => Number(!!finished(a)) - Number(!!finished(b)));
     let unclear = null;
     for (const [place, signed] of unread.entries()) {
-      if (!beforeSigning && share.over.has(signed.txHash)) continue;
-      const answer = await (kept === null && place === 0 ? readState(signed) : readInShare(signed, share));
+      const newest = kept === null && place === 0, from = performance.now();
+      const answer = await (newest ? readState(signed) : readInShare(signed, share));
+      if (newest && !beforeSigning && performance.now() - from >= readTimeoutMs / 2) unclear = signed.txHash;
       if (answer?.state === 'applied') return { read, landed: signed.txHash, unclear: null };
       if (provesEnd(answer)) share.over.add(signed.txHash); else unclear ??= signed.txHash;
     }
-    // The decision before the signature makes these proofs again: without the time for that the operator is not asked.
-    if (!beforeSigning && share.leftMs < sharedMs / 2) unclear ??= candidates[0]?.txHash ?? null;
+    // Reserve time for the hash checks before signing, including the deadline of the last read.
+    if (!beforeSigning && share.leftMs <= sharedMs / 2) unclear ??= candidates[0]?.txHash ?? null;
+    if (!beforeSigning && checked?.readMs >= readTimeoutMs / 2) unclear ??= kept.txHash;
     return { read, landed: null, unclear };
   }
 
@@ -131,18 +153,19 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
     const candidates = ended(logicalAddress), { landed, unclear } = hint?.read === hashesOf(candidates) ? hint : await readBack(candidates, kept, checked);
     if (landed !== null) return restore(logicalAddress, landed);
     if (checked?.conflict) throw conflict(checked.reason);
-    if (unclear !== null && !checked?.alive) throw conflict(`an earlier signed CREATE of this address, ${unclear}, has no clear answer from the chain; nothing is signed again. If the fresh reads exceed one call, the write stays held on every check`);
+    if (unclear !== null) throw conflict(`an earlier signed CREATE of this address, ${unclear}, has no clear answer from the chain; nothing is signed again. If the fresh reads exceed one call, the write stays held on every check`);
     return null;
   }
 
   // The signed bytes the record of the address is read back with, or null: the live CREATE's, unless the chain executed an ended one
   // and not the live one. Both are signed for the same program address, so the live one's bytes would never recognize that program. One
-  // whose end this claim proved is not read. A read: nothing is changed or signed on it.
+  // whose end this claim proved is not read. A finished live proof can be saved here without superseding the row.
   async function bytesToReadBack(logicalAddress) {
     const { over } = claimShare(), kept = live(logicalAddress), candidates = ended(logicalAddress).filter(({ txHash }) => !over.has(txHash));
-    const answer = candidates.length > 0 && kept !== null ? await readState(kept) : undefined;
-    const { landed } = await readBack(candidates, kept, { applied: answer?.state === 'applied' }, false);
-    return (candidates.find(({ txHash }) => txHash === landed) ?? kept)?.signedTransaction ?? null;
+    for (const signed of candidates.length ? [kept, ...candidates.reverse()] : []) {
+      if (signed && (await readState(signed, readTimeoutMs, signed !== kept || !!finished(signed)))?.state === 'applied') return signed.signedTransaction;
+    }
+    return kept?.signedTransaction ?? null;
   }
 
   // The number of the address's next signature, 1 for its first; refused once every replacement was used.
@@ -151,5 +174,5 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
     if (attempt <= MAX_REPLACEMENTS + 1) return attempt;
     throw Object.assign(new Error(`the record of this order was signed ${attempt - 1} times and the chain executed none of them. Nothing more is signed. The order stays open: a person must check the seller's node and wallet, then decide`), { code: PERSON_REQUIRED });
   }
-  return Object.freeze({ live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
+  return Object.freeze({ finished, save, live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
 }

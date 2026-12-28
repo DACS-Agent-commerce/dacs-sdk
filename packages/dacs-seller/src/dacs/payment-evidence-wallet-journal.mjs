@@ -437,7 +437,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const live = kept.find((row) => row.superseded_at === null);
     // A row freed for its nonce (nonce_free) can never be executed, so a new signature may take that nonce.
     const taken = kept.filter((row) => !row.nonce_free);
-    return { live: live ? { signedTransaction: live.signed_transaction, txHash: live.tx_hash, nonce: Number(live.nonce) } : null, highestNonce: taken.length ? Number(taken.at(-1).nonce) : 0 };
+    return { live: live ? { logicalAddress: input.logicalAddress, signedTransaction: live.signed_transaction, txHash: live.tx_hash, nonce: Number(live.nonce) } : null, highestNonce: taken.length ? Number(taken.at(-1).nonce) : 0 };
   };
   // Every wallet call has readTimeoutMs to settle, or `ms`. A call that does not is told to stop (its AbortSignal) and rejected with timedOut().
   const withDeadline = async (call, timedOut, ms = readTimeoutMs) => {
@@ -508,30 +508,38 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     });
     return sendEvidence(signed, permit, input, beforeSend);
   }
-  const readState = (signed, ms) => read((signal) => readTransactionState({ txHash: signed.txHash, signedTransaction: signed.signedTransaction, nonce: signed.nonce }, { signal }), (value) => {
+  const acceptState = (value) => {
     if (value?.state === 'pending' && value.cause?.code === FATE_UNPROVEN) return { state: 'pending', reason: reason(value.cause) };
     if (TX_STATES.has(value)) return { state: value, checkedThroughBlock: null };
     if (object(value) && TX_STATES.has(value.state)) {
       return { state: value.state, checkedThroughBlock: nonceOf(value.checkedThroughBlock, 0), waitReason: value.confirmationWaitReason };
     }
     return neverExecutedAnswer(value) ?? (value?.state === NEVER_EXECUTED ? { state: 'unproven' } : null);
-  }, ms, 'timed out. If the fresh chain checks take longer than one call, the write stays held on every check');
+  };
+  const readState = async (signed, ms, executionOnly = false) => {
+    const closing = !executionOnly && replacements.finished(signed), { txHash, signedTransaction, nonce } = signed;
+    const state = await read(signal => readTransactionState({ txHash, signedTransaction, nonce }, { signal, closing, executionOnly }),
+      acceptState, ms, 'timed out. If the fresh chain checks take longer than one call, the write stays held on every check');
+    if (closing && !['applied', NEVER_EXECUTED].includes(state.value?.state)) return { value: { state: 'unproven' } };
+    if (!closing && state.value?.proof) { network.assertWrite(); replacements.save(signed, state.value); }
+    return state;
+  };
   const readAccount = () => read((signal) => readAccountNonce({ signal }), (value) => {
     const nonce = nonceOf(object(value) ? value.nonce : value, 0);
     return nonce === null ? null : { nonce, blockHeight: object(value) ? nonceOf(value.blockHeight, 0) : null };
   });
-  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (signed, ms) => (await readState(signed, ms)).value });
+  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (...args) => (await readState(...args)).value });
   // Only the reader's proof for this very hash ends a kept CREATE. The account nonce, read before the transaction state, ends nothing: it
   // decides whether the kept bytes may go out again (while their nonce is free) or are held without a send (once it is used).
   async function fate(signed) {
     const account = await readAccount(), accountNonce = account.value?.nonce;
-    const state = await readState(signed);
+    const from = performance.now(), state = await readState(signed);
     // Execution is authoritative even if the account nonce is stale or unreadable.
     if ('value' in state && state.value.state === 'applied') return { alive: true, applied: true };
     if (state.value?.reason) return { alive: true, conflict: true, reason: state.value.reason };
     // An ended CREATE's nonce can be signed again only while it is not used.
     if (state.value?.state === NEVER_EXECUTED && !account.value) return { alive: true, conflict: true, reason: `the account nonce could not be read: ${account.cause}` };
-    if (state.value?.state === NEVER_EXECUTED) return neverExecutedFate(signed, state.value, accountNonce);
+    if (state.value?.state === NEVER_EXECUTED) return { ...neverExecutedFate(signed, state.value, accountNonce), readMs: performance.now() - from };
     if (state.value?.state === 'unproven') return { alive: true, conflict: true, reason: 'the retained CREATE needs its own proof' };
     // A missing account or transaction observation cannot authorize another evidence send.
     if (!('value' in account) || !('value' in state)) {
@@ -613,8 +621,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return withDeadline((signal) => { network.assertWrite(); permit(); beforeSignature(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
-  async function prepareAnchor(input, observed, permit = allow, ahead = null, beforeSignature = () => {}) {
-    let { live: signed, highestNonce, applied, pending } = await liveFor(input, observed);
+  async function prepareAnchor(input, observed, permit = allow, ahead = null, beforeSignature = () => {}, found) {
+    let { live: signed, highestNonce, applied, pending } = found ?? await liveFor(input, observed);
     if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
       if (replacements.ended(input.logicalAddress).some(({ txHash }) => !confirmationDue(txHash))) {
@@ -760,7 +768,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       const send = markers.sendDecision(input, found, scope, replacements.ended);
       if (found.live || resume) return { ...found, send };
       if (scope !== null) throw paymentScopeRefused();
-      const live = await prepareAnchor(input, observed, permit, ahead);
+      const live = await prepareAnchor(input, observed, permit, ahead, undefined, found);
       if (live.applied) return { live, applied: true, send: markers.sendDecision(input, { live, applied: true }, scope, replacements.ended) };
       return { live, send: { marker: markers.keepPrepared(input, live.txHash, mode, send.replacement) } };
     });

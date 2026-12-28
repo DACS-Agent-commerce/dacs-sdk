@@ -74,7 +74,8 @@ if (mode === 'race') {
   log(await w.publish().then(({ status }) => status, (error) => error.code ?? error.message));
   process.exit(0);
 }
-w = await lostWorld(testContext, { directory, node });
+// A resend after process loss needs the approval in the seller directory.
+w = await lostWorld(testContext, { directory, node, manualOperator: mode === 'sent' ? async () => true : null });
 await w.lose();
 await w.over();
 w.control.next = 'lands';

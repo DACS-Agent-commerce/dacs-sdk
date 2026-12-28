@@ -119,7 +119,10 @@ test('a retry that signed no commitment CREATE cannot publish after the Listing 
 // A commitment CREATE the node refused: held while its nonce is free and when another write of the seller took it, and signed once more
 // through the seller's check when the chain proves that it can never run (the real publisher, over the injected source).
 const refusedCommitment=async (t,early=false)=>{
- const publisher=await anchorFixture({now:()=>NOW,signRpc:async()=> 'TEST rpc authentication'}),f=await commitmentFixture(t,{early,publisher:publisher.open()}),{agent,agreement}=await f.prepare(),resends=[];
+ let now=()=>NOW;
+ const publisher=await anchorFixture({now:()=>now(),signRpc:async()=> 'TEST rpc authentication'}),f=await commitmentFixture(t,{early,publisher:publisher.open()});
+ now=f.config.now;
+ const {agent,agreement}=await f.prepare(),resends=[];
  // As the host does at a start: the publisher knows the deadline of the job's Agreement, and the node names its signature domain.
  bindCommitmentWindow(publisher.journal,()=>({agreementHash:core.contentHash(agreement),agreement}),f.config.now);
  const {readRpc}=publisher.source;
@@ -139,15 +142,15 @@ const refusedCommitment=async (t,early=false)=>{
  await assert.rejects(early?agent.commitOnSignature(earlyInput(agreement)):agent.commit({jobId:JOB}),e=>e.code==='commitment_failed');
  assert.equal(publisher.captured.length,1);agent.close();
  const accept=()=>{publisher.controls.request=async request=>{
-  const signed=signCreate(request),backend=readbackFixture({signedTransaction:signed,observedAt:NOW}),finalized=finalizedCommitmentReader(backend.adapter,{claim:seller.claim,sign:seller.signBytes});
-  finalized.record({logicalAddress:backend.logicalAddress,artifact:backend.artifact,signedProjection:signed,blockRef:{id:backend.state.block.hash,height:String(backend.state.block.number),timestamp:NOW}});
+  const signed=signCreate(request),observedAt=now(),backend=readbackFixture({signedTransaction:signed,observedAt}),finalized=finalizedCommitmentReader(backend.adapter,{claim:seller.claim,sign:seller.signBytes});
+  finalized.record({logicalAddress:backend.logicalAddress,artifact:backend.artifact,signedProjection:signed,blockRef:{id:backend.state.block.hash,height:String(backend.state.block.number),timestamp:observedAt}});
   Object.assign(publisher.controls.reader,finalized);await publisher.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
   return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
  };};
- return {publisher,use,over,f,resends,accept,agreement,refused:()=>refusedHash};
+ const passWindow=async()=>{await over();f.advance(600_000);};
+ return {publisher,use,over:passWindow,f,resends,accept,agreement,refused:()=>refusedHash};
 };
-// The seller reuses the signed commitment at both clock readings. The account nonce decides
-// whether a refused CREATE can be replaced.
+// The seller reuses the signed commitment. Only its own proof and a due confirmation allow replacement.
 const CLOCK_ADVANCES_MS=[0,1000];
 for(const advanceMs of CLOCK_ADVANCES_MS)test(`a refused commitment CREATE whose nonce is still free is not signed again, clock ${advanceMs} ms later`,async t=>{
  const {publisher,f}=await refusedCommitment(t);

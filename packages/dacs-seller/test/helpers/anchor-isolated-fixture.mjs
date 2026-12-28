@@ -59,6 +59,30 @@ export async function anchorFixture({journal=memoryJournal(),sourceJournal=memor
  return {owner,seller,journal,sourceJournal,captured,controls,source,open,publish,artifact};
 }
 
+// The isolated wallet approves the requested CREATE before signSdkCreate adds its execution edits and one DEM network fee.
+// Each reopened anchor reads the original decision, independently of what the journals now hold.
+export function recordCommitmentApprovals(w) {
+ const decisions=[];
+ const ask=w.controls.approval;
+ w.controls.approval=async input=>{
+  await ask?.(input);
+  const {jobId,transaction:{content:c}}=input,create=c.data[1],m=create.metadata;
+  const debit={storageFeeDem:'1',sellerAmountDem:'0',sdkGasDem:'1',networkFeeDem:'1',rpcFeeDem:'0',additionalFeeDem:'0',totalDem:'3',totalOs:'3000000000',note:'TEST'};
+  const request={method:'sendTransaction',address:w.owner,content:{kind:'devnet-demo-artifact-storage-create',artifactKind:m.artifactKind,jobId,owner:w.seller,wallet:w.owner,
+   logicalAddress:m.logicalAddress,storageAddress:c.to,programName:create.programName,contentHash:m.contentHash,envelopeHash:m.envelopeHash,exactStorageBytes:JSON.stringify(create.data),
+   exactCreate:JSON.stringify(create),nonce:c.nonce,timestamp:c.timestamp,network:c.network,chainIdentity:c.chainIdentity,debit}};
+  decisions.push({request,approved:true,approvalHash:core.sha256Hex(JSON.stringify(request))});
+ };
+ w.controls.approvedCreateRequests=async()=>structuredClone(decisions);
+}
+
+export async function recoveryFixture(options) {
+ let time=1800000000000;
+ const w=await anchorFixture({...options,now:()=>time});
+ recordCommitmentApprovals(w);
+ return {...w,advance:(ms=600_000)=>{time+=ms;}};
+}
+
 // Use the installed SDK's execution edits rather than signing the request unchanged.
 // `referenceBlock` is the block the signed bytes name, as a wallet signs them; without it they name none.
 export async function signSdkCreate(transaction,{postFork=false,writer=fixtureSeller,referenceBlock}={}){

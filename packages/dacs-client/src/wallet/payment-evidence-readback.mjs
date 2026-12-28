@@ -1,7 +1,7 @@
 // Reads the chain back for one signed payment-evidence CREATE of the seller: that the chain executed exactly its bytes, or that it never
 // can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
 // write is stored, in its reservation.
-import { closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { storageWriteAbsentThrough, SAFETY_MARGIN_BLOCKS, closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
@@ -109,10 +109,23 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (domain === undefined) throw refuse(RETAINED_INVALID);
     return domain;
   }
-  async function verifyExecution(tx, signal, savedDomain = null) {
+  async function verifyExecution(tx, signal, savedDomain = null, closing) {
+    const connection = closing && (await owner.getContext()).connectionId;
     await observer.observe({ signal });
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
+    if (closing) {
+      const state = statusAnswer?.response;
+      if (!connection || connection !== (proofConnection ??= connection) || closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== closing.build) throw refuse(FATE_UNPROVEN);
+      if (state?.state !== 'included') {
+        const body = await fateReads(tx, closing.build).call('getTxByHash', { hash: tx.hash }, signal);
+        const clear = closing.failed
+          ? sameJson(statusAnswer, closing.failed) && rpcEnvelope(body, 200, extra => extra === null || extra === '') && body.response?.blockNumber === state.blockNumber && failedMatches(body.response, tx)
+          : statusAnswer?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(statusAnswer, body, Math.max(highestConfirmed, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS));
+        if (!clear) throw refuse(FATE_UNPROVEN);
+        return addressWrite(tx, signal, connection);
+      }
+    }
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
     if (!rpcEnvelope(statusAnswer, 200, extra => extra === null || extra === '')) throw refuse('node_reply_invalid');
     const status = decodeDemosCommittedInclusion(statusAnswer.response);
@@ -124,6 +137,7 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (!await executedMatches(executed, tx, status.blockNumber, domain)) throw refuse(READBACK_UNVERIFIED);
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse(READBACK_UNVERIFIED);
     await verifyStorageProgram(tx, signal);
+    if (closing && (await owner.getContext()).connectionId !== connection) throw refuse(FATE_UNPROVEN);
   }
   // The highest block the node showed as confirmed in this process. A head below it is from a node that is behind: it may not have the block
   // that executed a write yet, so its answers do not count. A head whose block was not read is compared only within the read that got it.
@@ -139,9 +153,11 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     highestConfirmed = Math.max(highestConfirmed, blockNumber);
     return { number: blockNumber, hash: block.hash };
   }
-  const fateReads = (tx, build) => ({
+  let proofConnection;
+  const fateReads = (tx, build, proof) => ({
     call: async (message, data, signal) => {
       const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
+      if (proof && message === 'getTransactionStatus' && answer?.response?.state === 'failed') proof.failed = answer;
       if (message === 'getNetworkInfo' && build !== undefined && closingVersion(answer?.response) !== build) throw refuse(FATE_UNPROVEN);
       if (message === 'getBlockByNumber') confirmedBlock(answer, data.blockNumber);
       if (message === 'getLastBlockNumber' && Number.isSafeInteger(answer?.response)) assertNotBehind(answer.response);
@@ -171,14 +187,17 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   }
   const verifyNeverExecuted = async (tx, closing, signal, referenceBlock) => {
     if (closing != null && !windowVersion(closing.build)) throw refuse(FATE_UNPROVEN);
-    return proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, signedReference: tx.content.reference_block, referenceBlock,
-      closingBlock: closing?.block, address: signer, pins, reads: fateReads(tx, closing?.build), signal });
+    const proof = { ...closing };
+    const result = await proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, signedReference: tx.content.reference_block, referenceBlock,
+      closingBlock: closing?.block, address: signer, pins, reads: fateReads(tx, closing?.build, proof), signal });
+    return { ...result, proof };
   };
   async function addressWrite(tx, signal, connectionId) {
     const result = await writeAtAddress(() => readProgram(tx, signal), { hash: tx.hash, storageAddress: tx.content.to });
     await readHead(signal);
     if (!connectionId || (await owner.getContext()).connectionId !== connectionId) throw refuse(FATE_UNPROVEN, new Error('the connection changed during the address read'));
     signal.throwIfAborted();
+    proofConnection ??= connectionId;
     return result;
   }
   async function readHead(signal, headBefore) {

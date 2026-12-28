@@ -286,6 +286,7 @@ export const WEIGHTS = {
     "payment-ask-turns.test.mjs": 1,
     "payment-create-final-check.test.mjs": 2,
     "payment-confirmation-approval.test.mjs": 30,
+    "payment-evidence-claim-progress.test.mjs": 71.7,
     "payment-evidence-number.test.mjs": 30,
     "payment-evidence-pass.test.mjs": 0.5,
     "payment-evidence-replacement.test.mjs": 30,

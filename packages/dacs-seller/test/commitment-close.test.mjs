@@ -122,8 +122,14 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
       if (message === 'getAddressNonce') return json(ok(0));
       if (message === 'getLastBlockNumber') return json(ok(head));
       if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
-      if (message === 'getTransactionStatus') { assert.equal(data.hash, tx.hash); return json(ok({ state: 'unknown' })); }
-      if (message === 'getTxByHash') { assert.equal(data.hash, tx.hash); return json({ result: 400, response: 'error', extra: null, require_reply: false }); }
+      if (message === 'getTransactionStatus') {
+        assert.equal(data.hash, tx.hash);
+        return json({ result: 404, response: { state: 'unknown', checkedThroughBlock: head }, extra: { reason: 'not_found' }, require_reply: false });
+      }
+      if (message === 'getTxByHash') {
+        assert.equal(data.hash, tx.hash);
+        return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: head }, require_reply: false });
+      }
       assert.equal(message, 'getBlockByNumber');
       return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)),
         content: { previousHash: sha256Hex(String(data.blockNumber - 1)), ordered_transactions: [] } }));
@@ -801,7 +807,7 @@ for (const stopAt of [1, 2, 3]) {
   });
 }
 
-test('readback proving a different transaction used the number ends the close without recycling the number', async () => {
+test('a sent commitment needs its own full window after another transaction used the number', async () => {
   let time = 0;
   const s = shop(0, true), sweep = s.open(() => time);
   await sweep();
@@ -819,6 +825,13 @@ test('readback proving a different transaction used the number ends the close wi
     }
   }
   await sweep();
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.ended(), undefined);
+  s.node.head = 117;
+  // The preceding retry made no progress, so the sweep doubles the delay.
+  time += 240_000;
+  await sweep();
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose.proven, true);
   assert.equal(s.held().state, 'free');
   assert.equal(s.released(), false);
   assert.equal(s.source.get(lane).failure.supersededByHash, other);
@@ -830,13 +843,20 @@ test('readback proving a different transaction used the number ends the close wi
 });
 
 for (const end of ['numberUsedBy']) {
-  test(`the sweep restores an Agreement ended by ${end} only with its current evidence`, async () => {
+  test(`the sweep restores a proven Agreement end beside ${end} only with its current evidence`, async () => {
     const s = shop(), { key, transfer, intent } = s.first;
-    const sweep = s.open();
+    let time = 0;
+    const sweep = s.open(() => time);
     await sweep();
+    s.node.number = 1;
+    s.node.neverRuns = true;
+    assert.equal(s.ended(), undefined);
+    s.node.head = 116;
+    time += 120_000;
+    await sweep();
+    assert.equal(s.artifacts.get(key).commitmentClose.proven, true);
     const calls = s.node.calls.length;
-    if (end === 'neverRuns') s.node.neverRuns = true;
-    else for (const name of [transfer, lane]) {
+    for (const name of [transfer, lane]) {
       s.source.set(name, { ...s.source.get(name), stage: 'failed',
         failure: { supersededByHash: sha256Hex('other'), blockNumber: 101 } });
     }

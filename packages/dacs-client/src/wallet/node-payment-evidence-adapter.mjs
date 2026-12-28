@@ -595,11 +595,13 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // Returns once the chain proves the execution of exactly the retained bytes, after the reservation holding them, if any, ended (with
   // `keepExecuted` it stays); throws the cause otherwise.
-  async function endIfExecuted(asked, signal, keepExecuted) {
+  async function endIfExecuted(asked, signal, keepExecuted, closing) {
     signal.throwIfAborted();
     const retained = await retainedFor(asked), held = await reservationHolding(retained), tx = parseKept(retained, held);
     if (retained.nonce !== tx.content.nonce) throw refuse(RETAINED_INVALID);
-    await verifyExecution(tx, signal, held === null ? null : reservationDomain(held));
+    if (closing && held) throw refuse(RETAINED_INVALID);
+    const checked = await verifyExecution(tx, signal, held === null ? null : reservationDomain(held), closing);
+    if (checked) return { state: 'never-executed', ...checked };
     signal.throwIfAborted();
     if (held !== null && !keepExecuted) await consumeExecuted(held, { status: 'executed', authenticated: true, txHash: tx.hash, projectionText: retained.signedTransaction }, signal);
   }
@@ -609,10 +611,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const retained = await retainedFor(asked), holding = await reservationHolding(retained), tx = parseKept(retained, holding);
     const { held, closing } = await closingStateFor(holding, tx, readbackCode, signal);
     const { connectionId } = await owner.getContext();
-    const { numberUsedBy } = await verifyNeverExecuted(tx, closing, signal, held?.active.signed.referenceBlock);
+    const { numberUsedBy, proof } = await verifyNeverExecuted(tx, closing, signal, held?.active.signed.referenceBlock);
     const atAddress = await addressWrite(tx, signal, connectionId);
     if (held !== null) await reservations.retireNeverExecuted(held, { status: 'never-executed', build: closing.build, txHash: tx.hash, projectionText: retained.signedTransaction, numberUsedBy });
-    return { state: 'never-executed', ...atAddress };
+    return Object.defineProperty({ state: 'never-executed', ...atAddress }, 'proof', { value: proof });
   }
   // Ends the reservation on an execution or on the proof that there can be none, and returns that state; throws the cause otherwise.
   // Only a chain that shows no execution of the bytes is asked for that proof. Without it the first cause's code is thrown, with both causes.
@@ -628,8 +630,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     }
   }
   // The proven state of the bytes; `pending` with the cause kept otherwise.
-  async function transactionState(asked, signal) {
-    try { return await endOnProof(asked, signal); } catch (cause) {
+  async function transactionState(asked, signal, { closing, executionOnly }) {
+    try {
+      if (!closing && !executionOnly) return await endOnProof(asked, signal);
+      return await endIfExecuted(asked, signal, false, closing) ?? { state: 'applied' };
+    } catch (cause) {
       const answer = { state: 'pending' };
       recordCause(answer, cause);
       return answer;
@@ -850,6 +855,6 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       if (nonce === null) throw refuse('invalid_nonce');
       return nonce;
     },
-    async readTransactionState(retained, { signal = new AbortController().signal } = {}) { network.assertSame(); return transactionState(retained, signal); },
+    async readTransactionState(retained, { signal = new AbortController().signal, ...options } = {}) { network.assertSame(); return transactionState(retained, signal, options); },
   });
 }

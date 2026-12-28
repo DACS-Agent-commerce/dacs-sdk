@@ -12,6 +12,7 @@ import { DatabaseSync, StatementSync } from 'node:sqlite';
 import { test } from 'node:test';
 import { inspect } from 'node:util';
 import { jsonResponse, ok, privateDataDirectory, replayNode, setPurchaseAdmission, settlingApproval, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { scriptedNode } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { NOT_FOUND, SHOWN, passWindow, losingNode } from './helpers/lost-write-node.mjs';
 import { GAP, active, lostDeployment, lostWorld } from './helpers/lost-write-release-world.mjs';
 import { commandWorld } from './helpers/listing-publish-command-world.mjs';
@@ -22,6 +23,7 @@ import { signedHistory, signedTransaction } from './helpers/signed-history.mjs';
 import { nodeInclusionForms, nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { isDeadRefusedCreate, isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { proveCreateEnded } = await import('../src/devnet-demo/create-end-proof.mjs');
 const { journalRowFacts, walletJournalReport } = await import('../src/devnet-demo/wallet-journal-room.mjs');
 const { resumeDevnetDemoListingPublication } = await import('../src/devnet-demo/listing.mjs');
 const { dispatchRetainedListingCreate, readListingCreateHistory } = await import('../src/cli/seller-composition.mjs');
@@ -33,6 +35,32 @@ const ROW_TIMEOUT_MS = 120_000, CHILD = new URL('./helpers/lost-write-release-ch
 const STRANGER = `0x${'9'.repeat(64)}`;
 const reply = (result, response, extra = '') => jsonResponse({ result, response, require_reply: false, extra });
 const timesIn = (list, name) => list.filter((entry) => entry.startsWith(name)).length;
+
+// A dropped write is absent through the current head. Later broadcasts enter new blocks,
+// leaving every block already checked for the preceding CREATE unchanged.
+function drop(w, tx) {
+  const { node } = w, { reply: prior, blockOf } = node, heights = new Map();
+  let dropped = true;
+  node.blockOf = signed => heights.get(signed.hash) ?? blockOf(signed);
+  node.reply = async row => {
+    const call = row.body?.params?.[0];
+    if (dropped && call?.data?.hash === tx.hash) {
+      if (call.message === 'getTransactionStatus') return reply(200, { state: 'dropped' });
+      if (call.message === 'getTxByHash') return reply(404, null, { reason: 'not_found', checkedThroughBlock: node.head });
+    }
+    if (call?.extra === 'broadcastTx') {
+      const { hash } = call.data.response.data.transaction;
+      if (hash === tx.hash) dropped = false;
+      if (w.control.next === 'lands') heights.set(hash, ++node.head);
+    }
+    if (heights.size && call?.message === 'getBlockByNumber' && call.data.blockNumber > 0) {
+      const block = scriptedNode();
+      block.applied = new Map([...node.applied].filter(([, signed]) => node.blockOf(signed) === call.data.blockNumber));
+      return block.fetch(row.url, { body: JSON.stringify(row.body) });
+    }
+    return prior(row);
+  };
+}
 
 /** The next write of the seller is refused with the lost write's hash and `reason`, which the status command shows too. */
 async function assertHeld(w, lost, reason, message = reason) {
@@ -87,7 +115,17 @@ test('a lost Listing the chain proves over is replaced once and the next write g
     await w.over();
     // An active read, as the seller's start makes, frees the wallet and publishes nothing.
     const approvals = w.approvals(), freed = await w.read(active);
-    assert.ok(isDeadRefusedCreate(freed), `${form}: ${freed.reason}`);
+    if (notFound === NOT_FOUND.bare) {
+      assert.equal(freed.status, 'indeterminate');
+      assert.equal(isDeadRefusedCreate(freed), false);
+      assert.equal((await w.held()).state, 'held');
+      assert.deepEqual([w.effects(), w.approvals()], [[1, 1], approvals]);
+      await w.world.restart();
+      assert.equal((await w.read(active)).status, 'indeterminate');
+      assert.deepEqual([w.effects(), w.approvals()], [[1, 1], approvals]);
+      w.control.notFound = NOT_FOUND.searched;
+      assert.ok(isDeadRefusedCreate(await w.read(active)));
+    } else assert.ok(isDeadRefusedCreate(freed), form);
     for (const row of await w.rows(lost.hash)) assert.deepEqual([row.stage, row.failure], ['failed', { blockNumber: 12, nonceFence: 0 }], form);
     assert.deepEqual([await w.held(), w.effects(), w.approvals()], [{ state: 'free' }, [1, 1], approvals], `${form}: a read signs and asks nothing`);
     await w.world.restart();
@@ -124,15 +162,26 @@ test('a replacement is signed only right after the chain proved again that the l
     'a process that ends between two reads': [block(20, () => { throw new TypeError('TEST the process ended'); }), /can never run/],
   };
   const { head } = w.node, reset = () => { gate = null; Object.assign(w.node, { reply: base, head, room10: true }); };
+  // An inconclusive search ends reuse of the linked blocks. The next check must read block 20 again,
+  // including when the node stops answering during the approval.
+  const interruptProof = async (change) => {
+    const [row] = await w.rows(lost.hash);
+    w.control.notFound = NOT_FOUND.bare;
+    try {
+      await assert.rejects(proveCreateEnded({ source: w.world.session.transport, row, signed: lost, address: w.address }),
+        { code: 'indeterminate', message: /does not clearly show/ });
+    } finally { w.control.notFound = NOT_FOUND.searched; }
+    change();
+  };
   for (const [name, [change, message]] of Object.entries(FAULTS)) {
     const asked = w.approvals();
-    change();
+    await interruptProof(change);
     await assert.rejects(w.publish(), { code: 'indeterminate', message }, `${name}: before it is asked`);
     assert.deepEqual([w.effects(), w.approvals()], [[1, 1], asked], `${name}: nothing is asked, signed or sent`);
     reset();
     if (name.startsWith('a process')) await w.world.restart();
     // The same while the approval is open: it was asked, and nothing is signed.
-    gate = change;
+    gate = () => interruptProof(change);
     await assert.rejects(w.publish(), { code: 'indeterminate', message }, `${name}: while the approval is open`);
     assert.deepEqual([w.effects(), w.approvals()], [[1, 1], asked + 1], `${name}: nothing is signed or sent`);
     reset();
@@ -144,6 +193,7 @@ test('a replacement is signed only right after the chain proved again that the l
 
 test('a lost Listing whose resend was lost too is released by the same proof', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose();
+  drop(w, lost);
   w.clock.time += GAP;
   assert.equal((await w.publish()).status, 'indeterminate');
   assert.deepEqual([w.effects(), (await w.recovery(lost.hash)).reason], [[1, 2], 'sent_again']);
@@ -211,6 +261,7 @@ test('a landed write frees the wallet once the node shows it included, and not b
 
 test('a used number holds the wallet whatever the history shows, and says why', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose();
+  drop(w, lost);
   w.clock.time += GAP;
   await w.publish();
   const other = w.spend(), before = await w.rows(lost.hash), { stage, projectionHash } = await w.recovery(lost.hash);
@@ -267,6 +318,7 @@ test('a reason kept before the first resend does not stop that resend', { timeou
   await assertHeld(w, lost, 'number_used_read_failed');
   assert.equal((await w.recovery(lost.hash)).stage, 'held');
   w.control.number = null;
+  drop(w, lost);
   w.control.next = 'lands';
   w.clock.time += GAP;
   assert.equal((await w.publish()).status, 'present');
@@ -373,7 +425,9 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
   for (const [cut, { signed = 1, signatures = 2, sends = 2, wait = 0, end = 'present', state = 'free' }] of Object.entries(CUTS)) {
     const { directory, stateFile, logFile } = await crashAt(t, cut);
     assert.equal(signaturesIn(logFile), signed, `${cut}: signed before the crash`);
-    const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' } }), [lost] = w.node.broadcasts;
+    const w = await lostWorld(t, { next: 'lands', directory, node: replayNode(stateFile), options: { journalMode: 'open' },
+      manualOperator: cut === 'sent' ? async () => true : null }), [lost] = w.node.broadcasts;
+    if (cut === 'sent') drop(w, w.node.broadcasts.at(-1));
     w.clock.time += wait;
     for (let run = 0; run < 2; run += 1) {
       const { status, reason } = await w.publish();
@@ -382,6 +436,7 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
       if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and no record says that it was sent; it is not signed again, a person must decide$/);
     }
     assert.deepEqual([signed + w.effects()[0], w.node.broadcasts.length, (await w.held()).state], [signatures, sends, state], `${cut}: signatures, sends and wallet`);
+    if (cut === 'sent') assert.equal(w.approvals(), 0, 'the recorded approval covers the exact resend');
     assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, `${cut}: one signed replacement`);
     if (end === 'present') await assertReplacedOnce(w, lost, cut);
     else assert.equal((await w.intent()).supersedes.hash, lost.hash, cut);
@@ -657,6 +712,7 @@ test('a released write does not stand in the way of the resend of the next lost 
   await w.over();
   assert.equal((await w.publishNext()).status, 'indeterminate', 'the next write is lost too');
   const next = w.node.broadcasts.at(-1);
+  drop(w, next);
   w.control.next = 'lands';
   w.clock.time += GAP;
   assert.equal((await w.publish()).status, 'present');

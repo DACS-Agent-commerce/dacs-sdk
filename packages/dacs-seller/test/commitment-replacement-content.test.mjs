@@ -77,7 +77,7 @@ test('a request with the saved record publishes the saved write too, and is answ
 });
 
 test('a recorded signature is not made again, and one that differs from the saved content is held with that reason', async () => {
-  const w = await replacementWorld();
+  const w = await replacementWorld({ recorded: true });
   w.cut('after the signature is recorded');
   await settled(w.publish());
   const [, saved] = await w.row(), signed = w.keyed[0];
@@ -88,7 +88,7 @@ test('a recorded signature is not made again, and one that differs from the save
   }
   assert.deepEqual([w.asked.length, w.keyed.length, w.chain, (await w.row())[1]], [1, 1, [], saved], 'nothing is asked, signed or changed');
 
-  const other = await replacementWorld();
+  const other = await replacementWorld({ recorded: true });
   other.cut('while the operator is asked');
   await settled(other.publish());
   const [, kept] = await other.row(), changed = structuredClone(kept);
@@ -282,16 +282,17 @@ test('savedReplacementInput refuses a row whose receipt content hash does not ma
 });
 
 test('a signed replacement recorded for a new supersedes reports that no record says it was sent', async () => {
-  const w = await replacementWorld();
+  const w = await replacementWorld({ recorded: true });
   w.cut('after the signature is recorded');
   await settled(w.publish());
   const [key, saved] = await w.row(), rep1 = w.keyed[0];
+  w.clock.time += HOUR_MS;
   await w.journal.put(key, { ...saved, stage: 'issued', hash: rep1.hash, signedTransaction: rep1, supersedes: { ...saved.supersedes, earlier: [] } });
   await w.sourceJournal.put(`devnet/native-transfer/${rep1.hash}`, {
     stage: 'failed', hash: rep1.hash, nonce: rep1.content.nonce, signedTransaction: rep1,
-    storageWriteTries: { count: 1, nextAt: null },
-    closing: { build: '1.0.0-rc.33', block: { number: 20, hash: 'f'.repeat(64) } },
-    failure: { blockNumber: 20, nonceFence: rep1.content.nonce - 1, neverExecuted: true },
+    storageWriteTries: { count: 1, lastAt: START },
+    closing: { build: '1.0.0-rc.33', block: { number: 39, hash: '39'.padStart(64, 'b') } },
+    failure: { blockNumber: 39, nonceFence: rep1.content.nonce - 1, neverExecuted: true },
   });
   const changed = structuredClone(saved);
   changed.transaction.content.nonce = rep1.content.nonce + 1;
