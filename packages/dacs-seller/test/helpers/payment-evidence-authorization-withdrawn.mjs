@@ -1,5 +1,5 @@
 // Child process of the wallet journal's survival test, with no unhandled-rejection trap of a test runner:
-// a kept CREATE that another write of the wallet overtook is checked again, and the job's authorization is
+// a kept CREATE that the chain proves can never be executed is checked again, and the job's authorization is
 // withdrawn while the wallet reads the account nonce. Prints { signs, code }; an unhandled rejection ends it with exit code 1.
 // Usage: node payment-evidence-authorization-withdrawn.mjs JOURNAL
 import { createPaymentEvidenceWalletJournal } from '../../src/index.mjs';
@@ -14,11 +14,12 @@ const journal = createPaymentEvidenceWalletJournal({ path,
   // The node drops every broadcast, so the first CREATE stays kept and is overtaken by the other writes.
   broadcast: async () => {},
   readAccountNonce: async () => { if (withdrawOnRead) authorized = false; return { nonce: node.accountNonce(), blockHeight: node.accountNonce() }; },
-  readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }),
+  readTransactionState: async ({ txHash }) => node.readState(txHash),
   readNetworkInfo: readInactiveForkNetworkInfo });
 const first = await journal.anchorEvidence(evidenceInput(node.claim));
 node.other();
 node.other();
+node.proveOver(first.txHash);
 withdrawOnRead = true;
 let code = null;
 try {

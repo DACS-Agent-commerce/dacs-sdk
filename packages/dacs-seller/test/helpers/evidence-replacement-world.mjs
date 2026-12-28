@@ -25,6 +25,17 @@ export function openEvidenceJournal({ directory, wallet, operations = [], readTi
   return createPaymentEvidenceWalletJournal({ path: join(directory, 'evidence.sqlite'), ...pass, readNetworkInfo: () => wallet.readNetworkInfo(), readTimeoutMs });
 }
 
+// The scripted chain never applies a hash again that already stands in a block; its network answer names the fork for that rule too.
+function chainOfSeller() {
+  const chain = evidenceChain({ head: FIRST_BLOCK }), { handle } = chain;
+  chain.handle = async (body) => {
+    const answer = await handle(body);
+    if (body.params[0].message === 'getNetworkInfo' && answer?.response?.forks) answer.response.forks.nonceEnforcement ??= { activated: true, activationHeight: 0 };
+    return answer;
+  };
+  return chain;
+}
+
 /**
  * The seller of one test. `chain` is the scripted chain and `approval` the operator's ledger, both of which outlive a stop.
  * `ask(label)` is one buyer request of the order `label` and resolves the code of its refusal or the journal's status. `order(label)`
@@ -37,7 +48,7 @@ export function openEvidenceJournal({ directory, wallet, operations = [], readTi
  */
 export async function evidenceSeller(t, { readTimeoutMs } = {}) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'evidence-replacement-')));
-  const stored = memoryJournal(), chain = evidenceChain({ head: FIRST_BLOCK }), approval = recordingApproval(), orders = new Map(), operations = [], wallets = [];
+  const stored = memoryJournal(), chain = chainOfSeller(), approval = recordingApproval(), orders = new Map(), operations = [], wallets = [];
   writeFileSync(join(directory, 'reservations'), '', { mode: 0o600 });
   let journal, stop = null, stopped = false, puts = 0;
   const die = () => { stopped = true; throw new Error('TEST-the process stopped'); };

@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import { createPaymentCreateMarkers } from '../src/dacs/payment-create-markers.mjs';
 
 const input = { jobId: 'job', logicalAddress: 'lane' };
-const signed = { txHash: 'hash', signedTransaction: 'kept' };
+const signed = { txHash: 'a'.repeat(64), signedTransaction: 'kept' };
+// No CREATE of this address has ended, as the journal lists them for a send decision.
+const noneEnded = () => [];
 const busy = () => Object.assign(new Error('waiting for the store'), { code: 'SQLITE_BUSY' });
 
 function setup(t) {
@@ -16,11 +18,11 @@ function setup(t) {
   t.after(() => { db.close(); other.close(); rmSync(dir, { recursive: true, force: true }); });
   db.exec(`CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT);
     CREATE TABLE creates (logical_address TEXT, tx_hash TEXT, superseded_at INTEGER);
-    INSERT INTO creates VALUES ('lane', 'hash', NULL)`);
+    INSERT INTO creates VALUES ('lane', '${signed.txHash}', NULL)`);
   const markers = (connection) => createPaymentCreateMarkers({ db: connection, table: 'creates', journalId: 'journal' });
-  const store = markers(db), peer = markers(other), marker = store.keepPrepared(input, signed.txHash);
-  const read = () => JSON.parse(other.prepare('SELECT value FROM journal_meta').get().value);
-  const decision = () => peer.sendDecision(input, { live: signed, applied: false }, null, 'delegated');
+  const store = markers(db), peer = markers(other), marker = store.keepPrepared(input, signed.txHash, 'delegated', false);
+  const read = () => JSON.parse(other.prepare('SELECT value FROM journal_meta WHERE key = ?').get('payment-create:lane').value);
+  const decision = () => peer.sendDecision(input, { live: signed, applied: false }, null, noneEnded);
   const stop = new AbortController(), sent = [];
   function send(permit, onBroadcast, from = marker) {
     const run = store.markedSend({
@@ -51,7 +53,7 @@ test('a wait at the final check keeps the same CREATE prepared for the next repo
     assert.deepEqual(sent, []);
     if (reason === 'closing') continue;
     const scope = await peer.readWithheldCreateScope({ ...input, expectedJournalId: 'journal' });
-    const { marker } = peer.sendDecision(input, { live: signed }, scope, 'delegated');
+    const { marker } = peer.sendDecision(input, { live: signed }, scope, noneEnded);
     await send(() => {}, undefined, marker);
     assert.deepEqual(sent, [signed]);
     assert.deepEqual(decision(), { readback: true });
@@ -63,7 +65,7 @@ test('the final check respects a completed marker and a failed marker save', asy
     const { send, sent, read, other, peer } = setup(t);
     await assert.rejects(send(() => {
       if (read().disposition !== 'sending') return;
-      if (change === 'completed') peer.sendDecision(input, { live: signed, applied: true }, null, 'delegated');
+      if (change === 'completed') peer.sendDecision(input, { live: signed, applied: true }, null, noneEnded);
       if (change === 'busy') other.exec('BEGIN IMMEDIATE');
       if (change === 'retired') other.exec('UPDATE creates SET superseded_at = 1');
       throw busy();

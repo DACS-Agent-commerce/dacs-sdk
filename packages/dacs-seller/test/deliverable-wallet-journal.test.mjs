@@ -53,7 +53,7 @@ function wallet(t) {
       if (fault !== 'drop') node.land(txHash);
     },
     readAccountNonce: async () => { hooks.duringNonce?.(); return { nonce: node.accountNonce(), blockHeight: node.accountNonce() }; },
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }),
+    readTransactionState: async ({ txHash }) => node.readState(txHash),
     readNetworkInfo: readInactiveForkNetworkInfo });
   return { dir, path, node, calls, faults, hooks, open, input: (extra) => deliverableInput(node.claim, extra) };
 }
@@ -171,15 +171,18 @@ test('a Deliverable signed before the fork activates and in no block is held: no
   assert.equal(w.calls.broadcast.length, 1, 'nothing is sent again');
 });
 
-test('a CREATE another write of the account overtook is superseded: the address is unsigned again and one new CREATE is signed', async (t) => {
+test('a CREATE whose number another write of the account used is held, and once the chain proves it over the address is unsigned again and one new CREATE is signed', async (t) => {
   const w = wallet(t);
   const journal = w.open();
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
   const { reconciliationId: first } = await submit(journal, w.input());
   w.node.other();
+  for (const ask of [resume, submit]) await assert.rejects(ask(journal, w.input()), { code: 'wallet_journal_conflict', message: new RegExp(`${first} stays held, nothing is signed again`) });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1], 'nothing is signed or sent while it is held');
+  w.node.proveOver(first);
   const answer = await resume(journal, w.input());
-  assert.deepEqual([answer.status, answer.txHash], ['unsigned', first], 'it can no longer be executed');
+  assert.deepEqual([answer.status, answer.txHash], ['unsigned', first], 'it can never be executed');
   const replayed = await resume(journal, w.input());
   assert.deepEqual([replayed.status, replayed.txHash], ['unsigned', first], 'the supersession is replayed, naming the same CREATE');
   assert.equal(w.calls.broadcast.length, 1, 'the superseded CREATE is never sent again');
@@ -253,7 +256,7 @@ for (const [label, nodeFee, debitOs] of [
   await assert.rejects(submit(journal, asked), held, 'submit');
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [0, 0]);
 });
-// clearHeldWrite clears a held Deliverable CREATE only on proof from the chain: applied, or overtaken and absent.
+// clearHeldWrite clears a held Deliverable CREATE only on proof from the chain: applied, or never to be executed.
 async function keepHeldDeliverable(w) {
   const asked = w.input(), input = { ...asked, artifact: asked.report, artifactKind: 'Deliverable' };
   const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: { networkFee: 20, rpcFee: 31 } });
@@ -266,6 +269,8 @@ test('clearHeldWrite supersedes a held Deliverable CREATE the chain can no longe
   t.after(() => journal.close());
   const { asked, kept, ask } = await keepHeldDeliverable(w);
   w.node.other();
+  await assert.rejects(journal.clearHeldWrite(ask), { code: 'held_write_still_live' }, 'a used number clears nothing');
+  w.node.proveOver(kept.hash);
   const cleared = await journal.clearHeldWrite(ask);
   assert.deepEqual([cleared.status, cleared.txHash], ['superseded', kept.hash]);
   assert.equal((await resume(journal, asked)).status, 'unsigned');
@@ -308,6 +313,9 @@ test('a kept Deliverable CREATE whose whole debit is exactly the ceiling is not 
   const asked = w.input(), input = { ...asked, artifact: asked.report, artifactKind: 'Deliverable' };
   const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: CEILING_FEE });
   keepUncheckedCreate(w.path, 'deliverable_creates', input, kept);
+  const db = new DatabaseSync(w.path);
+  try { db.prepare('INSERT INTO journal_meta VALUES (?, ?)').run('payment-admission:' + input.logicalAddress, 'direct:' + kept.hash); }
+  finally { db.close(); }
   assert.equal((await submit(journal, asked)).reconciliationId, kept.hash);
   assert.equal(w.calls.broadcast.length, 1);
 });
