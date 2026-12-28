@@ -35,3 +35,41 @@ export function checkedInput(input, signer) {
   try { return { ...fields, programName: logicalToStorageProgramName(fields.logicalAddress), inputDigest: sha256Hex(canonicalize(fields)) }; }
   catch (cause) { throw refuse('signer_input_invalid', cause); }
 }
+
+// Readback takes the wallet lock first. Let the reservation unwind before the proof and claim afresh on a proven end.
+export async function claimEvidenceLane(reserve, transport, address, signal, readEvidence) {
+  const checked = new Set();
+  for (;;) {
+    try {
+      return await reserve();
+    } catch (error) {
+      const hash = error?.details?.hash;
+      if (error?.code !== 'signer_lane_busy' || typeof hash !== 'string' || !SHA256_HEX.test(hash) || checked.has(hash)) throw error;
+      checked.add(hash);
+      signal.throwIfAborted();
+      if (error.details.operation === 'payment-evidence') {
+        if (!readEvidence) throw error;
+        let proof;
+        try { proof = await readEvidence(hash); } catch (cause) {
+          signal.throwIfAborted();
+          throw new OperationError(error.code, error.message, error.details, { cause });
+        }
+        signal.throwIfAborted();
+        if (proof?.state !== 'applied' && proof?.state !== 'never-executed') throw error;
+        continue;
+      }
+      if (!transport) throw error;
+      const result = await transport.binding({ phase: 'readback', address, hash }).catch(() => null);
+      signal.throwIfAborted();
+      if (result?.disposition === 'included' && result.receipt?.hash === hash) continue;
+      if (result?.hash !== hash || result.disposition !== 'failed' || result.resolved !== true) throw error;
+      if (result.neverExecuted !== true || result.consumedByHash !== undefined) throw error;
+    }
+  }
+}
+
+export function keptNumber(hash, operation) {
+  if (typeof hash !== 'string' || !SHA256_HEX.test(hash)) return new OperationError('signer_lane_busy', 'a signed write holds the wallet and its transaction hash is unknown');
+  const details = operation === undefined ? { hash } : { hash, operation };
+  return new OperationError('signer_lane_busy', `signed write ${hash} keeps its account number`, details);
+}

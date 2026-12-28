@@ -16,7 +16,7 @@
 // send under a later reference block than the signed one, `noteReferenceBlock` stores that block with the signed bytes.
 //
 // A reservation ends in one put. `consume` ends it on an authenticated execution of the stored bytes and moves the floor past
-// the nonce; `retireUnsigned` ends one that has no signed bytes and keeps the floor, so the nonce can be chosen again;
+// the nonce; `retireUnsigned` ends one with no key call or signed bytes and keeps the floor, so the nonce can be chosen again;
 // `retireNeverExecuted` ends one on the chain's proof that its signed bytes can never be executed. Each first settles the approval
 // ledger's hold by id (`spent` or `released`), which is idempotent, so a crash between the settlement and the put is finished by
 // repeating the call. `consume` never reads the ledger to decide: a caller that has shown the ledger no longer
@@ -25,20 +25,22 @@
 // put has not committed, this instance refuses `bindSigned` for that reservation (`signer_retirement_unfinished`), and the next
 // `reserve` finishes the retirement before it claims.
 //
-// `recover` removes the lock rows of other, dead processes, which changes no record, then retires every reservation without signed
-// bytes, which no live caller can finish. It needs the host's ownership proof (the state lock is held and the journal lies inside
+// `recover` removes the lock rows of other, dead processes, which changes no record, then retires every unmarked unsigned
+// reservation, which no live caller can finish. It needs the host's ownership proof (the state lock is held and the journal lies inside
 // its directory), never uses elapsed time, and never touches the rows of a live handle in this process.
 //
 // Lock order: the kit writer lock, then the signer lock; the signer lock is never re-entered. The native transport takes the signer
 // lock inside its own lane lock to issue a write, and nothing here takes a lane lock. The payment-evidence adapter takes the signer
 // lock alone to send the bytes a reservation holds.
 import { randomUUID } from 'node:crypto';
+import { windowVersion } from '@kynesyslabs/dacs/substrate';
 import { realpathSync } from 'node:fs';
 import { isAbsolute, relative, sep } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { assertNoCallerSignatureDomain, savedSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { sha256Hex } from '../util/ids.mjs';
 import { activeRig, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
+import { keptNumber } from './payment-evidence-intake.mjs';
 import { EXECUTION_WINDOW_BLOCKS } from './storage-write-fate.mjs';
 
 const FORMAT = 'dacs-signer-reservation/v3';
@@ -59,7 +61,8 @@ const isText = (value, limit = MAX_ID_BYTES) => typeof value === 'string' && val
 const isPlain = value => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasExactKeys = (value, keys) => isPlain(value) && Object.keys(value).length === keys.length && keys.every(key => Object.hasOwn(value, key));
 const isClosingBlock = value => hasExactKeys(value, ['number', 'hash']) && isCount(value.number) && isHex64(value.hash);
-const isClosedMark = value => hasExactKeys(value, ['block']) && (value.block === null || isClosingBlock(value.block));
+const isClosedMark = value => (hasExactKeys(value, ['block']) && (value.block === null || isClosingBlock(value.block)))
+  || (hasExactKeys(value, ['block', 'build']) && isClosingBlock(value.block) && typeof value.build === 'string');
 
 /** The journal key of a signer's reservation record on this network and chain; the native transport reads it to leave a held signer alone. */
 export const signerReservationKey = ({ network, chainIdentity }, signer) => `${KEY_ROOT}/${JSON.stringify([network, chainIdentity, signer])}`;
@@ -133,6 +136,21 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     check(isCount(active.nonce) && active.nonce > 0 && active.nonce >= record.floor, 'invalid nonce');
     check(active.approvalIntent === null || isText(active.approvalIntent, MAX_TEXT_BYTES), 'invalid approval intent');
     check(active.approvalId === null || (isText(active.approvalId) && active.approvalIntent !== null), 'invalid approval id');
+    const unsent = Object.hasOwn(active, 'unsentHash'), final = Object.hasOwn(active, 'finalDispatch');
+    if (unsent || final) {
+      check(unsent !== final && isPlain(active.signed), 'invalid dispatch marks');
+      check((unsent ? active.unsentHash : active.finalDispatch) === active.signed.txHash, 'dispatch hash mismatch');
+    }
+    if (Object.hasOwn(active, 'keyCall')) {
+      const mark = active.keyCall;
+      check(active.operation === 'payment-evidence' && active.signed === null && active.approvalIntent !== null
+        && hasExactKeys(mark, ['attemptId', 'nonce', 'referenceBlock', 'closing'])
+        && mark.attemptId === active.attemptId && mark.nonce === active.nonce && isCount(mark.referenceBlock)
+        && isCount(mark.referenceBlock + EXECUTION_WINDOW_BLOCKS), 'invalid evidence key call');
+      const { closing } = mark;
+      check(closing === null || (isClosedMark(closing) && windowVersion(closing.build) && isClosingBlock(closing.block)
+        && closing.block.number >= mark.referenceBlock + EXECUTION_WINDOW_BLOCKS), 'invalid evidence closing block');
+    }
     if (active.signed === null) return;
     check(active.approvalIntent !== null, 'signed without approval intent');
     check(active.signed.referenceBlock === undefined || isCount(active.signed.referenceBlock), 'invalid reference block');
@@ -146,7 +164,9 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     if (closedBlocks === undefined) return;
     check(isPlain(closedBlocks), 'invalid closed blocks');
     for (const [txHash, entry] of Object.entries(closedBlocks)) {
-      check(isHex64(txHash) && hasExactKeys(entry, ['number', 'hash', 'nonce']) && isCount(entry.number) && isHex64(entry.hash) && isCount(entry.nonce) && entry.nonce > 0, 'invalid closed block entry');
+      check(isHex64(txHash) && (hasExactKeys(entry, ['number', 'hash', 'nonce'])
+        || (hasExactKeys(entry, ['number', 'hash', 'nonce', 'build']) && typeof entry.build === 'string'))
+        && isCount(entry.number) && isHex64(entry.hash) && isCount(entry.nonce) && entry.nonce > 0, 'invalid closed block entry');
     }
   }
   async function readRecord(signer) {
@@ -174,14 +194,15 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   // Runs `step` on the stored record under the signer's lock; a handle that is not the stored record is stale.
   // `step` returns the next `active`, UNCHANGED to return the stored record without a write, null to end the reservation
   // keeping the floor, or SPENT to end it with the floor past its nonce.
-  function nextClosedBlocks(existing, nextFloor, added = null) {
-    const entries = Object.entries({ ...(existing ?? {}), ...(added ?? {}) }).filter(([, entry]) => entry.nonce >= nextFloor);
-    return entries.length > 0 ? Object.fromEntries(entries) : undefined;
+  function nextClosedBlocks(existing, added = null) {
+    // They stay once their nonce is used: each ended write is proven over again from its own blocks only.
+    const entries = { ...(existing ?? {}), ...(added ?? {}) };
+    return Object.keys(entries).length > 0 ? entries : undefined;
   }
-  async function update(reservation, step) {
+  async function update(reservation, step, locked = false) {
     network.assertWrite();
     check(isAddress(reservation?.signer), 'reservation required');
-    return journal.withWalletLock(keyOf(reservation.signer), async () => {
+    const commit = async () => {
       const record = await readRecord(reservation.signer);
       if (!isDeepStrictEqual(record, reservation)) fail('signer_reservation_stale');
       check(record.active !== null, 'active reservation required');
@@ -191,11 +212,12 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const added = isPlain(active) && Object.hasOwn(active, RETIRED_CLOSED) ? active[RETIRED_CLOSED] : null;
       check(isCount(record.revision + 1) && (!spent || isCount(record.active.nonce + 1)), 'revision or nonce exhausted');
       const nextFloor = spent ? Math.max(record.floor, record.active.nonce + 1) : record.floor;
-      const closedBlocks = nextClosedBlocks(record.closedBlocks, nextFloor, added);
+      const closedBlocks = nextClosedBlocks(record.closedBlocks, added);
       const next = { ...record, revision: record.revision + 1, floor: nextFloor, active: spent || added !== null ? null : active };
       if (closedBlocks === undefined) delete next.closedBlocks; else next.closedBlocks = closedBlocks;
       return write(next);
-    });
+    };
+    return locked ? commit() : journal.withWalletLock(keyOf(reservation.signer), commit);
   }
 
   /**
@@ -219,7 +241,9 @@ export function createSignerReservations({ journal, pins, openApproval = refused
         unfinishedRetirements.delete(signer);
       }
       if (record?.active) {
-        if (record.active.operation !== operation || record.active.operationKey !== operationKey) fail('signer_lane_busy');
+        if (record.active.operation !== operation || record.active.operationKey !== operationKey) {
+          throw keptNumber(record.active.signed?.txHash, record.active.operation);
+        }
         return { reservation: record, nonce: record.active.nonce };
       }
       const floor = record?.floor ?? 0;
@@ -229,7 +253,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       if (!isCount(chain) || !isCount(chain + 1)) fail('invalid_nonce', `unusable chain nonce answer: ${String(chain)}`);
       const nonce = Math.max(chain + 1, floor), revision = (record?.revision ?? 0) + 1;
       check(isCount(revision), 'revision exhausted');
-      const closedBlocks = nextClosedBlocks(record?.closedBlocks, floor);
+      const closedBlocks = nextClosedBlocks(record?.closedBlocks);
       const next = { format: FORMAT, network: pins.network, chainIdentity: pins.chainIdentity, pinVersion: pins.pinVersion,
         signer, revision, floor, active: { attemptId: randomUUID(), operation, operationKey, nonce, approvalIntent: null, approvalId: null, signed: null } };
       if (closedBlocks !== undefined) next.closedBlocks = closedBlocks;
@@ -256,7 +280,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     const ledgerId = approval?.ledgerId;
     check((ledgerId === null || isText(ledgerId)) && isText(approval?.requestText, MAX_TEXT_BYTES), 'invalid approval');
     const record = await update(reservation, ({ active }) => {
-      check(active.signed === null && active.approvalIntent === approval.requestText, 'approval does not match the open intent');
+      check(!active.keyCall && active.signed === null && active.approvalIntent === approval.requestText, 'approval does not match the open intent');
       if (active.approvalId === ledgerId) return UNCHANGED;
       check(active.approvalId === null && ledgerId !== null, 'approval already bound');
       return { ...active, approvalId: ledgerId };
@@ -264,6 +288,42 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     if (ledgerId === null) manualApprovals.set(record.signer, record.revision);
     return record;
   }
+  // The adapter holds the lane and signer locks through this write and the key call.
+  const liveCalls = new WeakSet();
+  async function markKeyCallLocked(reservation, referenceBlock) {
+    network.assertWrite();
+    const { signer, revision, active } = reservation;
+    if (!isDeepStrictEqual(await readRecord(signer), reservation)) fail('signer_reservation_stale');
+    check(!active.keyCall && isCount(revision + 1) && unfinishedRetirements.get(signer) !== active.attemptId, 'key call unavailable');
+    check(active.approvalId !== null || manualApprovals.get(signer) === revision, 'approval required');
+    const keyCall = { attemptId: active.attemptId, nonce: active.nonce, referenceBlock, closing: null };
+    const marked = { ...reservation, revision: revision + 1, active: { ...active, keyCall } };
+    validateActive(marked.active, marked);
+    await write(marked);
+    if (!isDeepStrictEqual(await readRecord(signer), marked)) fail('signer_reservation_uncertain');
+    if (active.approvalId === null) manualApprovals.set(signer, marked.revision);
+    liveCalls.add(marked);
+    return marked;
+  }
+
+  // First save this attempt's closing observation. Only a later, matching proof ends it.
+  async function resolveKeyCall(reservation, readClosing, prove) {
+    return update(reservation, async ({ active }) => {
+      const mark = active.keyCall;
+      check(mark && active.signed === null, 'evidence key call required');
+      if (mark.closing === null) {
+        const closing = await readClosing();
+        const next = { ...active, keyCall: { ...mark, closing } };
+        validateActive(next, reservation);
+        return next;
+      }
+      const proof = await prove(mark.closing);
+      if (proof?.numberUsedBy !== null || proof.sameLogicalAddress !== false) fail('signer_execution_unproven');
+      await settle(active.approvalId, active.approvalIntent, 'released', 'never-executed');
+      return null;
+    });
+  }
+
   /**
    * Stores the exact signed projection `{txHash, projectionText, inputDigest, signatureDomain?}` in one write and returns
    * the reservation holding it. Refuses a stale handle, a reservation without an approval, bytes already bound, an unverified
@@ -283,7 +343,10 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       }
       const signed = keptDomain === undefined ? { txHash, inputDigest, projectionText } : { txHash, inputDigest, projectionText, signatureDomain: keptDomain };
       validateSigned(signed, signer, active.nonce);
-      return { ...active, signed };
+      // Only a new evidence signature carries positive evidence that dispatch has never started.
+      const { keyCall, ...bound } = active;
+      if (keyCall) check(liveCalls.delete(reservation) && keyCall.closing === null, 'key call no longer current');
+      return { ...bound, signed, ...(active.operation === 'payment-evidence' ? { unsentHash: txHash } : {}) };
     });
   }
 
@@ -301,15 +364,27 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   }
 
   /**
-   * Stores the highest reference block the signed bytes are sent under, before they are sent; returns the reservation. A block that
-   * is not above the stored one changes nothing. Refuses a reservation without open signed bytes.
+   * Before dispatch, consumes the unsent mark and saves the highest confirmation reference under the signer lock.
+   * Refuses a reservation without open signed bytes.
    */
-  async function noteReferenceBlock(reservation, referenceBlock) {
+  const noteReferenceBlock = (reservation, block) => saveReferenceBlock(reservation, block, false);
+  // Only for the adapter already holding the lane and signer locks through dispatch.
+  const noteReferenceBlockLocked = (reservation, block, finalDispatch) => saveReferenceBlock(reservation, block, true, finalDispatch);
+  async function saveReferenceBlock(reservation, referenceBlock, locked, finalDispatch = false) {
     check(isCount(referenceBlock), 'invalid reference block');
     return update(reservation, ({ active }) => {
       check(active.signed !== null && active.signed.closed === undefined, 'open signed bytes required');
-      return referenceBlock <= (active.signed.referenceBlock ?? -1) ? UNCHANGED : { ...active, signed: { ...active.signed, referenceBlock } };
-    });
+      if (referenceBlock <= (active.signed.referenceBlock ?? -1)) {
+        return finalDispatch ? { ...active, finalDispatch: active.signed.txHash } : UNCHANGED;
+      }
+      const next = { ...active, signed: { ...active.signed, referenceBlock } };
+      if (active.operation === 'payment-evidence') {
+        const signedAt = JSON.parse(active.signed.projectionText).content.reference_block;
+        if (finalDispatch || referenceBlock >= signedAt + EXECUTION_WINDOW_BLOCKS) next.finalDispatch = active.signed.txHash;
+        delete next.unsentHash;
+      }
+      return next;
+    }, locked);
   }
 
   /**
@@ -332,23 +407,24 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     return Math.max(signedUnder, referenceBlock) + EXECUTION_WINDOW_BLOCKS;
   }
   /**
-   * Records the last confirmed block `{number, hash}` read after the closing mark was saved, once. Refuses an unmarked
+   * Records the last confirmed block and its build read after the closing mark was saved, once. Refuses an unmarked
    * reservation, a native payment, a malformed block, a block below the last one that can execute the bytes, or any attempt to
    * replace or lower an already-saved closing block. A saved block below that last one counts as not saved.
    */
-  async function recordClosingBlock(reservation, block) {
-    check(isClosingBlock(block), 'invalid closing block');
+  async function recordClosingBlock(reservation, block, build) {
+    check(windowVersion(build) && isClosingBlock(block), 'invalid closing block');
     return update(reservation, ({ active }) => {
       check(active.signed !== null, 'signed bytes required');
       check(active.operation !== 'native', 'native payments cannot be closed');
       check(active.signed.closed !== undefined, 'closing mark required before closing block');
       const existing = active.signed.closed.block, first = firstClosingBlock(active.signed);
+      if (existing !== null) check(active.signed.closed.build === build, 'closing build differs');
       if (existing !== null && existing.number >= first) {
         if (existing.number === block.number && existing.hash === block.hash) return UNCHANGED;
         fail('signer_reservation_invalid', 'closing block already saved and cannot be replaced or lowered');
       }
       check(block.number >= first, `closing block ${block.number} is below block ${first}, the last one that can execute the signed bytes`);
-      return { ...active, signed: { ...active.signed, closed: { block: { number: block.number, hash: block.hash } } } };
+      return { ...active, signed: { ...active.signed, closed: { build, block: { number: block.number, hash: block.hash } } } };
     });
   }
   /**
@@ -356,12 +432,12 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * `record` keeps for them, and returns the stored record. `first` is the last block that can execute them. Refuses a stale record or
    * one whose signer another write holds, bytes without a kept block, a block below `first`, and a replacement of a kept block that is not.
    */
-  async function recordRetiredClosingBlock(record, { txHash, first }, block) {
-    check(isAddress(record?.signer) && isCount(first) && isClosingBlock(block), 'invalid closing block');
+  async function recordRetiredClosingBlock(record, { txHash, first }, block, build) {
+    check(isAddress(record?.signer) && isCount(first) && windowVersion(build) && isClosingBlock(block), 'invalid closing block');
     return journal.withWalletLock(keyOf(record.signer), async () => {
       const stored = await readRecord(record.signer), kept = stored?.closedBlocks?.[txHash];
       if (!isDeepStrictEqual(stored, record)) fail('signer_reservation_stale');
-      check(stored.active === null && kept !== undefined && kept.number < first && isCount(stored.revision + 1), 'closing block already saved and cannot be replaced or lowered');
+      check(stored.active === null && kept?.build === build && kept.number < first && isCount(stored.revision + 1), 'closing block already saved and cannot be replaced or lowered');
       check(block.number >= first, `closing block ${block.number} is below block ${first}, the last one that can execute the signed bytes`);
       return write({ ...stored, revision: stored.revision + 1, closedBlocks: { ...stored.closedBlocks, [txHash]: { ...kept, number: block.number, hash: block.hash } } });
     });
@@ -396,7 +472,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   }
   // Settles the approval of an unsigned reservation released, then marks the reservation unfinished until its put commits.
   async function settleRetirement(record) {
-    check(record.active.signed === null, 'signed bytes cannot be retired as unsigned');
+    check(!record.active.keyCall && record.active.signed === null, 'key calls and signed bytes cannot be retired as unsigned');
     await settle(await approvalOf(record), record.active.approvalIntent, 'released', 'unsigned-retired');
     unfinishedRetirements.set(record.signer, record.active.attemptId);
   }
@@ -420,26 +496,25 @@ export function createSignerReservations({ journal, pins, openApproval = refused
   /**
    * Ends a reservation whose signed bytes the chain proves can never be executed (storage-write-fate.mjs): `proof` is
    * `{status: 'never-executed', txHash, projectionText, numberUsedBy}` for exactly the stored bytes, read while the reservation was
-   * already this one. Settles the approval released, then in one write clears the claim. The floor stays while the nonce is unused
-   * (`numberUsedBy` null) and moves past it once another transaction used it. Anything else is `signer_execution_unproven` and
-   * changes nothing. The handle is stale afterwards. Returns the stored record.
+   * already this one. `numberUsedBy` is null: a transaction that used the nonce ends nothing here. Settles the approval released, then in one
+   * write clears the claim. The floor stays. Anything else is `signer_execution_unproven` and changes nothing. The handle is stale afterwards. Returns the stored record.
    */
   async function retireNeverExecuted(reservation, proof) {
     return update(reservation, async ({ active }) => {
       check(active.signed !== null, 'signed bytes required');
       check(active.operation !== 'native', 'native payments cannot be retired as never-executed');
-      const { txHash, projectionText, closed } = active.signed, usedBy = proof?.numberUsedBy;
-      const proven = proof?.status === 'never-executed' && proof.txHash === txHash && proof.projectionText === projectionText && (usedBy === null || (isHex64(usedBy) && usedBy !== txHash));
+      const { txHash, projectionText, closed } = active.signed;
+      const proven = proof?.status === 'never-executed' && proof.txHash === txHash && proof.projectionText === projectionText && proof.numberUsedBy === null;
       if (!proven) fail('signer_execution_unproven');
-      const closingProven = isClosingBlock(closed?.block) && closed.block.number >= firstClosingBlock(active.signed);
-      if (usedBy === null && !closingProven) fail('signer_execution_unproven', 'a closing block that ends the execution window is required before retiring an unused account number');
+      const closingProven = windowVersion(closed?.build) && proof.build === closed.build && isClosingBlock(closed?.block) && closed.block.number >= firstClosingBlock(active.signed);
+      if (!closingProven) fail('signer_execution_unproven', 'a closing block that ends the execution window is required before retiring an unused account number');
       await settle(active.approvalId, active.approvalIntent, 'released', 'never-executed');
-      return usedBy === null ? { [RETIRED_CLOSED]: { [txHash]: { ...closed.block, nonce: active.nonce } } } : SPENT;
+      return { [RETIRED_CLOSED]: { [txHash]: { ...closed.block, build: closed.build, nonce: active.nonce } } };
     });
   }
   /**
    * Removes the lock rows of dead holders (see `releaseAbandonedJournalLocks`, same proof and refusal), then retires every
-   * reservation without signed bytes. A reservation with signed bytes is kept: it ends only on the chain's proof. Signs and sends
+   * unmarked unsigned reservation. A key call or signature stays held: it ends only on the chain's proof. Signs and sends
    * nothing. Throws `state_ownership_required` or the refusal of a retirement.
    */
   async function recover({ stateOwnership } = {}) {
@@ -449,8 +524,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     for (const [key, row] of await journal.entries()) {
       if (!key.startsWith(`${KEY_ROOT}/`) || key !== keyOf(row?.signer)) continue;
       const record = await readRecord(row.signer);
-      if (record.active?.signed === null) await retireUnsigned(record);
+      if (record.active?.signed === null && !record.active.keyCall) await retireUnsigned(record);
     }
   }
-  return Object.freeze({ reserve, bindApprovalIntent, bindApproval, bindSigned, renewApproval, noteReferenceBlock, closeSigned, recordClosingBlock, recordRetiredClosingBlock, retireUnsigned, retireNeverExecuted, consume, recover, current: readRecord });
+  return Object.freeze({ reserve, markKeyCallLocked, resolveKeyCall, bindApprovalIntent, bindApproval, bindSigned, renewApproval, noteReferenceBlock, noteReferenceBlockLocked, closeSigned, recordClosingBlock, recordRetiredClosingBlock, retireUnsigned, retireNeverExecuted, consume, recover, current: readRecord });
 }
