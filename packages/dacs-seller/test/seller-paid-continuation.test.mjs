@@ -111,7 +111,13 @@ for (const mode of ['late report', 'seller recovery', 'stop in force']) {
     const before = r.effects();
     await ask();
     assert.deepEqual(r.effects(), before);
-    assert.equal((await r.pay(resumeJob(602))).status, 200);
+    // Blocks report whole seconds. Date the next commitment at the new
+    // Agreement so its deadline fits the Listing's window after finality.
+    r.clock.advance(1_000 - r.clock.now() % 1_000);
+    r.node.blockAt = r.clock.now();
+    const next = resumeJob(602);
+    assert.equal((await r.pay(next)).status, 200);
+    assert.equal(r.broadcasts(next, deliverableAddress(next)).length, 1);
   });
 }
 
@@ -217,7 +223,7 @@ for (const mode of ['late report', 'seller recovery']) {
 // buyer's included transfer and the same Agreement after the driver restarts.
 async function paidPolicyWorld(t, startHost) {
   const seller = await fixtureClaim(), purchases = new Map(), hashes = new Map();
-  let r;
+  let r, currentPolicy;
   const approval = (directory) => {
     const sourceBinding = {};
     let pin = null;
@@ -239,6 +245,7 @@ async function paidPolicyWorld(t, startHost) {
             verifiedAgreementBinding: { ...sourceBinding }, agreementHash, amountOs, paymentObserved: Boolean(transfer),
             paymentTxRef: transfer ? { kind: 'demos', txHash, blockNumber: transfer.blockNumber } : null, prePaymentOpen: true };
         } } });
+    currentPolicy = policy;
     t.after(() => policy.stop());
     const composed = composeSellerApproval({ mode: 'policy', policy, manual: async () => true });
     const approve = Object.assign(async (request) => {
@@ -250,14 +257,15 @@ async function paidPolicyWorld(t, startHost) {
     return { approve, approvalMode: 'policy' };
   };
   r = await resumeHostWorld(t, { deployment: windowDeployment(t), approval, startHost });
-  return r;
+  // Each restart gives the new policy the wallet's proof reader at finalization.
+  return { r, reconcile: () => currentPolicy.reconcile() };
 }
 
 for (const mode of ['late report', 'seller recovery']) {
   test(`an ordinary claim after an unwithheld stop ends its approval lets ${mode} clear the suspension and deliver once`, limited, async (t) => {
     let agent;
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
-    const r = await paidPolicyWorld(t, host.startSellerHost);
+    const { r, reconcile } = await paidPolicyWorld(t, host.startSellerHost);
     const jobId = resumeJob(mode === 'late report' ? 607 : 608), address = deliverableAddress(jobId);
     const stop = join(r.files.dataDirectory, 'KILL'), stat = fs.lstatSync;
     let saved = false;
@@ -305,9 +313,12 @@ for (const mode of ['late report', 'seller recovery']) {
     r.clock.advance(PAST_LEASE_MS + 600_000);
     await r.restart();
     reportMissingCreate(r, signed.hash);
-    await r.world.port.artifactAnchor.reconcileApprovals();
+    const { held } = await reconcile();
+    const original = held.find(line => line.jobId === jobId && line.artifactKind === 'Deliverable');
+    assert.equal(original?.openBecause, 'wallet-asked');
     r.node.head = closing + 16;
-    await r.world.port.artifactAnchor.reconcileApprovals();
+    const { released } = await reconcile();
+    assert.deepEqual(released.map(line => line.reservationId), [original.reservationId]);
     // Ordinary claim replaces the ended unwithheld CREATE and refuses on the original suspension.
     const ordinary = await r.payment(jobId);
     assert.notEqual(ordinary.body?.delivery?.status, 'delivered');
