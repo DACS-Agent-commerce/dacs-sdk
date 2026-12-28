@@ -14,6 +14,7 @@ import Database from 'better-sqlite3';
 import { canonicalize, generateCanonicalJobId, identityBundleHash, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { CHALLENGE_LIMIT_DEFAULTS, createSellerChallengeLedger } from '../src/dacs/seller-challenge-ledger.mjs';
 import { SELLER_PROFILE } from '../src/dacs/session-admission.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const TITLES = {
   T01: 'issue returns a fresh 64-hex nonce expiring 600,000 ms after issue',
@@ -333,7 +334,7 @@ cardTest('T11', (t) => {
     switched.quiet(() => assert.throws(() => switched.issue(), { code: 'kit_operation_guard_off', name: 'KitOperationGuardError' }));
   } finally { guard.setKitOperationGuardForTest('testnet-tp1'); }
 
-  // With the shipped constant (no fixture loader) the issue entry refuses before any callback or row.
+  // With the guard held (the held preload) the issue entry refuses before any callback or row.
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', `
     import assert from 'node:assert/strict';
     import Database from 'better-sqlite3';
@@ -344,7 +345,7 @@ cardTest('T11', (t) => {
       sessionState: never('observation'), admissionCounts: never('counts'), ready: never('ready'), stopped: never('stopped') });
     assert.throws(() => ledger.issue(), { code: 'kit_operation_guard_off', entry: 'issue' });
     assert.equal(db.prepare('SELECT count(*) AS n FROM kit_challenges').get().n, 0);
-  `], { cwd: fileURLToPath(new URL('../../../', import.meta.url)), env: { ...process.env, NODE_OPTIONS: '' }, encoding: 'utf8', timeout: 30_000 });
+  `], { cwd: fileURLToPath(new URL('../../../', import.meta.url)), env: { ...process.env, NODE_OPTIONS: heldNodeOptions() }, encoding: 'utf8', timeout: 30_000 });
   assert.equal(child.status, 0, child.stderr);
 });
 

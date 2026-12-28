@@ -14,7 +14,7 @@ async function purchase(listing = baseline) {
   const commitment = wireCommitment({ buyer: buyer.claim, seller, jobId: JOB, agreementHash: signed.agreementHash, listingPin: listing.pin, committedAt: NOW - 5000 });
   const binding = await fixtureBinder(wire)({ record: wire.TP1_APPROVED_IDENTITY_RECORD,
     local: { endpoint: "https://rpc.profile.invalid/", transportAuthority: "test", connectionId: "1" } });
-  return { signed, commitment, scope: { seller: seller.claim, listingPin: listing.pin, now: NOW, binding,
+  return { signed, commitment, scope: { seller: seller.claim, listingPin: listing.pin, binding,
     request: { jobId: JOB, agreementHash: signed.agreementHash, buyer: buyer.claim } } };
 }
 

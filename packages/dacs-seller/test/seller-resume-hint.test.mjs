@@ -5,10 +5,12 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { resumeAllSuspended } from './helpers/effect-boundary-fixture.mjs';
-import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
+import { PAST_LEASE_MS, assertWithheld, ownKeyWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
+
+const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
 test('a signed state answer carries resumeHint for exactly one withheld commitment CREATE of the authenticated job and none for no candidate, an earlier possible broadcast or another job; adding the hint preserves the same answer object\'s non-enumerable COSIGNATURE_ANSWER marker from the state read, so with and without a hint its send pass runs before the signed read answer is sent, while a stopped seller withholds that co-signature; the hint grants nothing', { timeout: 300_000 }, async (t) => {
-  const r = await resumeHostWorld(t);
+  const r = await ownKeyWorld(t);
   const jobId = resumeJob(31), otherJob = resumeJob(32);
   assert.equal((await r.commit(otherJob)).status, 200, 'another job commits');
   const plain = await r.state(otherJob);
@@ -49,4 +51,12 @@ test('a signed state answer carries resumeHint for exactly one withheld commitme
   assert.equal(await r.eligibility(jobId), 'earlier-possible');
   const after = await r.state(jobId);
   assert.deepEqual([after.status, Object.hasOwn(after.body, 'resumeHint')], [200, false], 'an earlier possible broadcast has no hint');
+});
+
+test('an anchor-held Deliverable alone gives no resume hint', { timeout: 300_000 }, async (t) => {
+  const r = await ownKeyWorld(t), jobId = resumeJob(34), deliverable = deliverableAddress(jobId);
+  await assertWithheld(r, jobId, await r.pay(jobId, { withhold: deliverable }), deliverable);
+  const answer = await r.state(jobId);
+  assert.deepEqual([answer.status, Object.hasOwn(answer.body, 'resumeHint')], [200, false],
+    'a payment\'s Deliverable CREATE is resumed from the Deliverable journal, and the anchor never keeps that CREATE');
 });

@@ -231,6 +231,7 @@ test('binding admission stop and network fee ceiling each refuse before a keyles
 test('a held keyless signed relay refuses effects and requires a synchronous per-send authorization', async t => {
   const { w, wallet, open, nonce } = await relayWorld(t);
   const relay = await open(), flow = walletFlow(relay, wallet), { address } = wallet;
+  assert.deepEqual(await relay.rpc(nodeCall('getLastBlockNumber'), {}), ok(1));
   const sent = wallet.signed(wallet.transferContent(nonce()));
   await flow.send(sent);
   setPurchaseAdmission('held');
@@ -238,7 +239,7 @@ test('a held keyless signed relay refuses effects and requires a synchronous per
   const requests = [{ phase: 'bind', address }, { phase: 'signature', address, binding: {} }, { phase: 'release', address, leaseId: 'TEST-lease' },
     { phase: 'broadcast', address, leaseId: 'TEST-lease', hash: sent.hash }, { phase: 'readback', address, hash: sent.hash }];
   for (const request of requests) await assert.rejects(relay.walletBinding(request, wallet.headers()), isCode('profile_not_admitted'), request.phase);
-  for (const message of ['getNetworkInfo', 'getNetworkParameters', 'getAddressNonce']) await assert.rejects(relay.rpc(nodeCall(message, { address }), {}), isCode('profile_not_admitted'), message);
+  for (const message of ['getNetworkInfo', 'getNetworkParameters', 'getLastBlockNumber', 'getAddressNonce']) await assert.rejects(relay.rpc(nodeCall(message, { address }), {}), isCode('profile_not_admitted'), message);
   await assert.rejects(flow.confirm(sent), isCode('profile_not_admitted'));
   assert.equal(w.node.calls.length, before, 'no node request while held');
   assert.equal((await flow.readback(sent.hash)).disposition, 'included', 'the binding readback still runs while held');

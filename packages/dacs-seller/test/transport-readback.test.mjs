@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {commitmentFixture} from './helpers/commitment-fixture.mjs';
 import {JOB} from './helpers/protocol-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
-const jobId=JOBS[0],HASH='a'.repeat(64);
+const jobId=JOBS[0],HASH=firstPayment;
 function command(w,path,body){const rawBody=Buffer.from(JSON.stringify(body));return{body,rawBody,request:{method:'POST',path,jobId,buyer:w.buyer.claim,seller:w.seller.claim,listingPin:w.pin,agreementHash:w.agent.durableSessionOf(jobId).agreementHash,bodyHash:core.sha256Hex(rawBody)}};}
 const payment=w=>({jobId,txHash:HASH,payerPayingKey:w.buyer.claim});
 

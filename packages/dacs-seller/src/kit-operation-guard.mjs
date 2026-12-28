@@ -11,7 +11,7 @@
 // a send (signOnce) or sends (anchor) is guarded.
 
 /** The kit's operation switch. Only the exact string 'testnet-tp1' admits; every other value, 'off' included, refuses. */
-export const KIT_OPERATION_GUARD = 'off';
+export const KIT_OPERATION_GUARD = 'testnet-tp1';
 
 /** Thrown while the guard is off. `code` is 'kit_operation_guard_off' and `entry` names the refused entry. */
 export class KitOperationGuardError extends Error {

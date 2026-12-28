@@ -113,6 +113,34 @@ describe("filesystem Demos write journal", () => {
     await restarted.release();
   });
 
+  it("validates the confirmation, closing block, checked range and saved decision on disk", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-proof", wallet: "0xabc" };
+    const journal = await createFsDemosWriteJournal({ dir });
+    const first = await journal.acquire(key);
+    const digest = "ab".repeat(32);
+    const closingBlock = { number: 200, hash: digest };
+    const progress = { head: 216, number: 119, hash: digest, listed: 105, build: "build", binding: digest };
+    const write = { ...record(first.generation), confirmedReference: 102, closingBlock, proofProgress: progress };
+    for (const fields of [
+      { confirmedReference: -1 }, { confirmedReference: 1.5 },
+      { closingBlock: { ...closingBlock, hash: "short" } },
+      { closingBlock: { ...closingBlock, number: -1 } },
+      { proofProgress: { ...progress, number: 200 } },
+      { proofProgress: { ...progress, listed: 120 } },
+      { proofProgress: { ...progress, binding: "short" } },
+      { failureProof: { kind: "never-executed", binding: "short" } },
+      { failureProof: { kind: "pending", binding: digest } },
+    ]) {
+      await expect(first.put({ ...write, ...fields } as DemosWriteJournalRecord)).rejects.toThrow(/invalid fields/);
+    }
+    await first.put(write);
+    await first.release();
+    const next = await (await createFsDemosWriteJournal({ dir })).acquire(key);
+    expect(next.snapshot.records).toEqual([write]);
+    await next.release();
+  });
+
   it("retains closed aggregate fee reservations and rejects malformed ones", async () => {
     const dir = await temporaryDirectory();
     const key = { chainIdentity: "genesis-budget", wallet: "0xabc" };
@@ -274,7 +302,7 @@ describe("filesystem Demos write journal", () => {
     state.records[0]!.nonce = -1;
     await writeFile(statePath, JSON.stringify(state));
 
-    await expect(journal.acquire(key)).rejects.toThrow(/record 0.*invalid fields/);
+    await expect(journal.acquire(key)).rejects.toThrow(/record 0.*invalid fields.*write-1.*number/);
   });
 
   it("never steals a stale-looking lease owned by another host", async () => {

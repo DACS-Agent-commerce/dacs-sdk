@@ -38,6 +38,7 @@ import {
   sameCanonicalClaimIdentity,
   type CciTlsnDisposition,
 } from "../identity/index.js";
+import { claimIdentityKey } from "../identity/claimReference.js";
 import { requireCanonicalJobId } from "../negotiate/jobId.js";
 import {
   isAuthenticatedRecipeDescriptor,
@@ -3390,20 +3391,18 @@ function assertSharedPartyResultFresh(
 }
 
 async function authenticateCarriedResult<TKey>(
-  bundle: Readonly<IdentityBundle>,
+  claims: ReadonlyMap<string, BundleClaim | null>,
   claimSubject: string,
   deps: CapturedPartyVetDeps<TKey>,
   now: number,
 ): Promise<"freshness" | "dealSpecific"> {
-  const matches = bundle.claims.filter((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, claimSubject)
-  );
-  if (matches.length !== 1) {
+  const key = claimIdentityKey(claimSubject);
+  const claim = key === null ? undefined : claims.get(key);
+  if (!claim) {
     throw new DacsError(
       `party Vet claim ${claimSubject} has ambiguous bundle provenance`,
     );
   }
-  const claim = matches[0]!;
   if (claim.expiresAt !== undefined && claim.expiresAt < now) {
     throw new DacsError(
       `party Vet claim ${claimSubject} has an expired presenter clamp`,
@@ -3947,20 +3946,19 @@ async function partyVetCoreCaptured<TKey>(
     throw new DacsError("party Vet IdentityBundle presentation is not authenticated");
   }
 
+  const claims = new Map<string, BundleClaim | null>();
+  for (const claim of request.identityBundle.claims) {
+    const key = claimIdentityKey(claim.ref);
+    if (key !== null) claims.set(key, claims.has(key) ? null : claim);
+  }
   let presentedClaimControlled: boolean | undefined;
-  if (request.requirement.primaryClaimSelector !== undefined) {
-    const presentedIdentity = parseCanonicalClaimReference(
-      request.identityBundle.presentedBy,
-    );
-    const presentedClaims = request.identityBundle.claims.filter((claim) =>
-      sameCanonicalClaimIdentity(claim.ref, request.identityBundle.presentedBy)
-    );
+  const selector = request.requirement.primaryClaimSelector;
+  if (selector !== undefined) {
+    const key = claimIdentityKey(request.identityBundle.presentedBy);
+    const presented = key === null ? undefined : claims.get(key);
     presentedClaimControlled = false;
     if (
-      presentedClaims.length === 1 &&
-      presentedIdentity?.identity.scheme ===
-        request.requirement.primaryClaimSelector &&
-      presentedIdentity.identity.scheme !== "key" &&
+      presented && key?.startsWith(`${selector}:`) && selector !== "key" &&
       deps.isPresentedClaimControlled
     ) {
       try {
@@ -3971,7 +3969,7 @@ async function partyVetCoreCaptured<TKey>(
               "party Vet selector-control bundle",
             ),
             claim: snapshot(
-              presentedClaims[0]!,
+              presented,
               "party Vet selector-control claim",
             ),
           }))
@@ -3991,7 +3989,7 @@ async function partyVetCoreCaptured<TKey>(
     let classification = classificationCache.get(attempt.claimSubject);
     if (!classification) {
       classification = await authenticateCarriedResult(
-        request.identityBundle,
+        claims,
         attempt.claimSubject,
         deps,
         readClock(deps.vet.nowMs, "party Vet bundle acceptance"),

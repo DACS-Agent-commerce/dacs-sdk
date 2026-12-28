@@ -60,7 +60,7 @@ const { evidenceInput, sellerWalletWorld } = await import('./helpers/seller-node
 const { evidenceAt, executeCounts } = await import('./helpers/effect-path-controls.mjs');
 const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { manualApprovalFor } = await import('./helpers/seller-wallet-session-world.mjs');
-// A retained CREATE the source reports pending, so its one read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
+// A retained CREATE the source reports pending, so a read-time resend is open (as devnet-storage-write-recovery.test.mjs builds it).
 const { RETAINED_JOB, countedRunCreate, pendingCreate, recoveryHost } = await import('./helpers/retained-create-recovery.mjs');
 
 const PROPOSALS = '/dacs/v1/agreements/proposals';
@@ -96,7 +96,7 @@ function countedRoles(counts) {
 async function killHost(t) {
   const f = await commitmentFixture(t, { vetMode: ORCHESTRATOR_MODE, publicEndpoint: FIXTURE_ENDPOINT });
   const dataDirectory = realpathSync(await mkdtemp(join(tmpdir(), 'TEST-kill-host-')));
-  // The host builds its own ledger and directory, fixes its Vet mode and has no early commit.
+  // The host builds its own ledger and directory and fixes its Vet mode; without the early commitment setting that route is unmounted.
   const { nativeArtifactAnchor, ...config } = f.config;
   for (const name of ['challengeLedger', 'durableDirectory', 'commitOnSignature', 'vetMode']) delete config[name];
   const counts = { effect: 0, integrity: 0, readOnly: 0 };
@@ -851,7 +851,7 @@ async function composedRunCreate(t, stopped) {
   return world.port.runCreate;
 }
 
-test('KILL during a read-time CREATE recovery: at each of three cuts the current read resolves with its readback and never rejects; before the intent nothing is recorded or sent, after the intent nothing is sent, the row is not unsent and the resend is never repeated; a non-stop failure of runCreate still rejects the read', async (t) => {
+test('KILL during a read-time CREATE recovery: at each of three cuts the current read resolves with its readback and never rejects; before the intent nothing is recorded or sent, after the intent nothing is sent, the row is not unsent and the next read sends nothing either; a non-stop failure of runCreate still rejects the read', async (t) => {
   // Cut 1: KILL appears while the caller's resend check runs; the anchor's check right after it sees KILL.
   {
     const stop = killDirectory(t);
@@ -890,7 +890,7 @@ test('KILL during a read-time CREATE recovery: at each of three cuts the current
     stop.removeKill();
     p.w.source.recoverStorageWrite = send;
     await p.read();
-    assert.equal(p.resends.length, 0, 'the resend is never repeated');
+    assert.equal(p.resends.length, 0, 'cut 3: the pass recorded the recovery as suspended, so the next read sends nothing');
   }
   // Through the composed host: KILL appears after the commit route's own check, as the anchor is asked to read. The shipped anchor, over
   // the host's own stop check, then refuses the resend, so none is made and no CREATE is published; the answer is signed under the
@@ -927,7 +927,7 @@ test('KILL during a read-time CREATE recovery: at each of three cuts the current
 const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt', 'reconcileApprovals'];
 // The port's own `artifactAnchor`, the handle the host is given, after the host's stages finalized the port over the host's stop
 // check for `directory`. The anchor the port composes there keeps the composition's runCreate and stop check; its source, journal and
-// wallet are a `pendingCreate` fixture's, so a retained CREATE eligible for its one resend is read through the port. `anchorStop`
+// wallet are a `pendingCreate` fixture's, so a retained CREATE eligible for a resend is read through the port. `anchorStop`
 // wraps the stop check the anchor itself reads; the port's pass keeps the composition's own.
 async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stopped } = {}) {
   const { createSellerWalletSession: spiedPort } = await importSpiedWalletSession();
@@ -952,7 +952,7 @@ async function portAnchorOverPendingCreate(t, { anchorStop = (stopped) => stoppe
   }
 }
 
-test('KILL at each read-time recovery cut, read through the port\'s own artifact anchor finalized over the host\'s stop check: each resend-enabled read resolves with its readback, nothing is sent, the recovery row is as the cut left it, and once KILL is removed the one resend is made at most once', async (t) => {
+test('KILL at each read-time recovery cut, read through the port\'s own artifact anchor finalized over the host\'s stop check: each resend-enabled read resolves with its readback, nothing is sent, the recovery row is as the cut left it, and once KILL is removed the next read sends nothing', async (t) => {
   // Cut 1: KILL appears while the caller's resend check runs; the anchor's check right after it sees KILL.
   {
     const a = await portAnchorOverPendingCreate(t);
@@ -990,7 +990,7 @@ test('KILL at each read-time recovery cut, read through the port\'s own artifact
     a.removeKill();
     a.p.w.source.recoverStorageWrite = send;
     await a.read();
-    assert.equal(a.p.resends.length, 0, 'the resend is never repeated');
+    assert.equal(a.p.resends.length, 0, 'cut 3: the port\'s pass recorded the recovery as suspended, so the next read sends nothing');
   }
 });
 
@@ -1552,7 +1552,7 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   const control = await killableListingWorld(t);
   assert.equal((await control.publish()).value?.status, 'present', 'an operation never suspended is published');
 
-  // ensureEvidence's pass through the payment-evidence pass: the stop its final check sees suspends the evidence's signature id.
+  // ensureEvidence's pass through the payment-evidence pass, a paid order's own step: the stop its final check sees suspends nothing.
   const signatures = await spyTransactionSignatures(t.mock);
   const world = await sellerWalletWorld(t), input = evidenceInput(world), evidenceKill = join(world.directory, 'KILL');
   const signal = new AbortController().signal, authorize = () => true;
@@ -1561,17 +1561,14 @@ test('startup recovery, timers and automatic continuations consult the suspensio
   writeFileSync(evidenceKill, '');
   await assert.rejects(firstRun.pass.signCreate(input, { signal, approval, authorize }), { code: 'seller_stopped' });
   rmSync(evidenceKill);
-  const [evidence] = await suspensionState(world.directory);
-  assert.deepEqual([evidence.operationId.startsWith('payment-evidence-sign-'), evidence.state, evidence.acknowledged], [true, 'suspended', true]);
+  assert.deepEqual(await suspensionState(world.directory), []);
+  assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
   // A new boundary and pass over the same directory, as after a restart; then a later continuation.
   const restarted = journalOverPass(world, { stopped: createStopCheck(world.directory) });
   for (const leg of ['after the restart', 'a later continuation']) {
-    const { error } = await settled(evidenceAt(restarted.journal, input));
-    const causes = [];
-    for (let link = error; link !== null && typeof link === 'object'; link = link.cause) causes.push(link.code, typeof link.cause === 'string' ? link.cause : null);
-    assert.ok(causes.includes('operation_suspended'), `${leg}: refused by the consult, got ${causes}`);
+    assert.equal((await settled(evidenceAt(restarted.journal, input))).error, undefined, leg);
+    assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 1, confirmTx: 1, broadcastTx: 1 }, `${leg}: signed and sent once`);
   }
-  assert.deepEqual({ signatures: signatures.length, ...executeCounts(world.node) }, { signatures: 0, confirmTx: 0, broadcastTx: 0 });
   await world.wallet.close();
 
   // Startup recovery: the read-time resend of a retained CREATE, under its recovery id. The anchor's two stop checks before the pass read
@@ -1627,7 +1624,7 @@ test('a signed CREATE withheld by a stop cannot be resent by read-time recovery 
   assert.deepEqual([p.counts.runCreates, p.counts.recoveries, recoveryRows(p)], [4, 0, []], 'each pass was refused before the recovery intent, and nothing was sent');
   assert.deepEqual((await suspensionRows(h.directory)).map(([operationId]) => operationId), [p.publicationKey], 'only the publication is suspended');
 
-  // The control: a retained CREATE with neither its recovery id nor its publication suspended makes its one resend, of the same
+  // The control: a retained CREATE with neither its recovery id nor its publication suspended is sent again, as the same
   // retained bytes. The same CREATE with its publication suspended sends nothing and writes no recovery row.
   const controlHost = await recoveryHost(t);
   const control = await pendingCreate(t, controlHost.isStopped);

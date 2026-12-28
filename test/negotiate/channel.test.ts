@@ -386,25 +386,25 @@ describe("unsigned channel message errors carry catalog codes", () => {
       name: "an empty array",
       candidate: [],
       code: "channel.message_malformed",
-      text: "unsigned channel message must omit signature",
+      text: "unsigned channel message envelope is malformed",
     },
     {
       name: "a string",
       candidate: "offer",
       code: "channel.message_malformed",
-      text: "unsigned channel message must omit signature",
+      text: "unsigned channel message envelope is malformed",
     },
     {
       name: "a number",
       candidate: 7,
       code: "channel.message_malformed",
-      text: "unsigned channel message must omit signature",
+      text: "unsigned channel message envelope is malformed",
     },
     {
       name: "null",
       candidate: null,
       code: "channel.message_malformed",
-      text: "unsigned channel message must omit signature",
+      text: "unsigned channel message envelope is malformed",
     },
   ])("$name is refused with its code", ({ candidate, code, text }) => {
     let thrown: unknown;

@@ -3,6 +3,7 @@
 // SR-2 readback fixture, answered through a registered copy of the source whose `readRpc` is the fixture's node.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { sellerWalletWorld } from './seller-node-wallet-world.mjs';
 
 // The world's client fixtures install the purchase-admission double first, so every module that reaches the client loads after it.
@@ -43,18 +44,21 @@ export function liveAdapter(world, sourceCapability, options = {}) {
     observeIdentity: productionObserveIdentity(world), now: () => NOW, timeoutMs: ADAPTER_TIMEOUT_MS, ...options });
 }
 
-/** Signs the fixture's CREATE again after `change(content)`, over `messageOf(hash)` (the bare hash by default), and updates the node's copies. */
+/** Signs the fixture's CREATE again after `change(content)`, over `messageOf(hash)` (the bare hash by default), and answers as a TP-1 node holds it. */
 export function resign(f, change = () => {}, messageOf = (hash) => hash) {
-  const op = f.signed.content.data[1];
   change(f.signed.content);
   f.signed.hash = sha256Hex(JSON.stringify(f.signed.content));
   f.signed.signature.data = `0x${seller.signBytes(Buffer.from(messageOf(f.signed.hash))).toString('hex')}`;
-  Object.assign(f.tx, structuredClone(f.signed), { status: 'confirmed', blockNumber: 1 });
-  f.native.metadata = structuredClone(op.metadata);
-  f.native.createdByTx = f.signed.hash;
-  f.native.interactionTxs = [f.signed.hash];
+  f.state.tx = f.tx = nodeTransactionAnswer(f.signed);
+  f.state.native = f.native = nodeStorageAnswer(f.signed);
   f.block.content.ordered_transactions = [f.signed.hash];
   f.block.validation_data = { simulated: true };
+}
+
+/** Answers `f`'s signed CREATE in the form it was signed in, from a program that names it: what a read without a signed CREATE needs. */
+export function answerRicher(f) {
+  f.state.tx = f.tx = { ...structuredClone(f.signed), status: 'confirmed', blockNumber: 1 };
+  Object.assign(f.native, { createdByTx: f.signed.hash, interactionTxs: [f.signed.hash] });
 }
 
 /** The readback fixture's CREATE as the artifact anchor writes it: the pinned network and chain in its content, and the source's binding in its metadata. */

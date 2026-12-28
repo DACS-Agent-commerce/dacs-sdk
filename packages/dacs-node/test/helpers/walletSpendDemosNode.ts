@@ -13,6 +13,7 @@ import {
 } from "@kynesyslabs/dacs";
 
 import { createDacsRemoteWalletSpendAuthorityV2 } from "../../src/walletSpendRemote.js";
+import { holdPorts } from "../../../../test/helpers/held-ports.mjs";
 
 /** The payer and payee of the recorded node2 transfers, bare lowercase hex. */
 export const DEMOS_PAYER = "c0a58599ceaeba18f9c450133631cce4c45f4dc7a59c8026331504da3a913c2a";
@@ -244,14 +245,6 @@ export function selfTransferRecord(hash: string, nonce: number): Record<string, 
   return record;
 }
 
-/** A history row for an incoming transfer from another account. */
-export function inboundHistoryRow(hash: string): Record<string, unknown> {
-  const sender = `0x${"cd".repeat(32)}`;
-  return { hash, status: "confirmed", blockNumber: CONFIRMED_BLOCK, content: {
-    type: "native", from: sender, from_ed25519_address: sender, to: DEMOS_WALLET, nonce: "3",
-  } };
-}
-
 const ok = (response: unknown) => ({ status: 200, body: { result: 200, response } });
 
 /** A confirmed block that lists every served record included at that height. */
@@ -287,7 +280,7 @@ function defaultAnswer(state: DemosNodeState, call: DemosNodeCall): DemosNodeAns
     case "getTxByHash":
       return state.records.has(hash) ? ok(state.records.get(hash)) : { status: 200, body: { result: 400, response: "error" } };
     case "getNetworkInfo":
-      return ok({ forks: { osDenomination: { activationHeight: 0, activated: state.forkActivated } } });
+      return ok({ forks: { osDenomination: { activationHeight: 0, activated: state.forkActivated }, signatureDomain: { activated: false } } });
     case "getAddressInfo":
       return ok({ balance: state.balance });
     case "getAddressNonce":
@@ -367,11 +360,7 @@ export async function demosNodeStub(state: DemosNodeState, options: Readonly<{
   return stub;
 }
 
-/** The address of a loopback port that nothing listens on. */
+/** The address of a loopback port that no program can listen on while this process runs. */
 export async function closedPortUrl(): Promise<string> {
-  const server = createServer();
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const { port } = server.address() as AddressInfo;
-  await new Promise((resolve) => server.close(resolve));
-  return `http://127.0.0.1:${port}/`;
+  return `http://127.0.0.1:${(await holdPorts()).closed}/`;
 }

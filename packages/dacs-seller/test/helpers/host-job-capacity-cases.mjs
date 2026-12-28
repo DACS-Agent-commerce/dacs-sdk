@@ -156,7 +156,7 @@ export function hostJobCapacityTests(world) {
     });
   }
 
-  for (const restart of [false, true]) test(`a job whose only claim found no payment frees its slot once its session ends (restart=${restart})`, async t => {
+  for (const restart of [false, true]) test(`a job whose first claim found no payment frees its slot once it is delivered and its session ends (restart=${restart})`, async t => {
     const ended = new Set();
     const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true,
       contextSessionState: ({ jobId }) => ended.has(jobId) ? 'aborted-by-other' : null });
@@ -164,6 +164,9 @@ export function hostJobCapacityTests(world) {
     assert.deepEqual(unpaid, { status: 'indeterminate', reason: 'demos-not-found' });
     assert.deepEqual(retainedRows(w.dataDirectory).settlements, [], 'no payment is recorded');
     await assert.rejects(w.purchase({ commit: false }), { code: 'peer_job_capacity', status: 503 });
+    // A committed order gives up its slot only when it is delivered.
+    const paid = await first.claim(first.pay());
+    assert.equal(paid.delivery?.status, 'delivered', JSON.stringify(paid));
     ended.add(first.jobId);
     w.advance(2 * 60 * 60 * 1000);
     if (restart) await w.restart();

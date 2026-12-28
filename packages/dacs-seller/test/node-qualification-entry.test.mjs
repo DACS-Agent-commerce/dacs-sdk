@@ -7,9 +7,10 @@ import { copyFileSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFile
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { ENDPOINT, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { ENDPOINT, replayNode, replyTo, T0 } from './helpers/seller-node-wallet-world.mjs';
 import { EVIDENCE_MAX_AGE_MS, qualificationInputs } from './helpers/qualification-inputs.mjs';
 import { importQualificationWith } from './helpers/qualified-builds-fixture.mjs';
+import { RECORDED_NETWORK_INFO_TEXT } from './helpers/recorded-testnet-node.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 
 const qualification = await import('../src/devnet-demo/deployment-qualification.mjs');
@@ -45,6 +46,18 @@ test('the shipped QUALIFIED_NODE_BUILDS equals the recorded reviewed build liter
     const refusal = await refusalOf(assertQualifiedDeployment({ phase: 'preflight', ...inputs, readDeploymentEvidence: () => ({ ...evidence, [field]: value }) }));
     assert.deepEqual([refusal.code, refusal.details], ['deployment_unqualified', 'node_build_unverified'], field);
   }
+});
+
+test('the testnet node\'s recorded getNetworkInfo answer, unedited, qualifies under the shipped reviewed entry; the same answer with the version its /version page gives is refused node_build_drift', async (t) => {
+  const node = replayNode(), { inputs } = await qualificationInputs(t, { node });
+  const answerWith = (text) => replyTo(node, 'getNetworkInfo', () => new Response(text, { headers: { 'content-type': 'application/json' } }));
+  answerWith(RECORDED_NETWORK_INFO_TEXT);
+  assert.equal(typeof await assertQualifiedDeployment({ phase: 'preflight', ...inputs }), 'string', 'the node\'s own answer qualifies');
+  const versionPageAnswer = RECORDED_NETWORK_INFO_TEXT.replace('"version":"0.9.8"', '"version":"0.9.9 RC"');
+  assert.notEqual(versionPageAnswer, RECORDED_NETWORK_INFO_TEXT);
+  answerWith(versionPageAnswer);
+  const refusal = await refusalOf(assertQualifiedDeployment({ phase: 'preflight', ...inputs }));
+  assert.deepEqual([refusal.code, refusal.details], ['deployment_unqualified', 'node_build_drift']);
 });
 
 test('the exported list, each entry and each qualifiedOperations array are frozen; an attempt to change a build\'s identity, its operation set or the list itself through the export throws or changes nothing, and qualification still refuses the unreviewed build and still admits the shipped one', async (t) => {

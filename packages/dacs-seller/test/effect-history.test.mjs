@@ -107,7 +107,10 @@ test('one table drives effect history and explicit resume proof directories unde
 test('initHistory reports a failed sync with the directory in its message and the filesystem error as cause and code', async (t) => {
   const missing = join(newDirectory(t), 'effects');
   const io = { ...DEFAULT_HISTORY_IO, mkdir: async () => {}, chmod: async () => {} };
-  await assert.rejects(initHistory(missing, io), (error) => error.message.includes(missing) && error.cause?.code === 'ENOENT' && error.code === 'ENOENT' && error.syscall === undefined && error.path === undefined);
+  // The filesystem error's own text already names the path, so it is removed first: only the wrapper's own words may supply it.
+  await assert.rejects(initHistory(missing, io), (error) => typeof error.cause?.message === 'string' && error.cause.message.length > 0 &&
+    error.message.replace(error.cause.message, '').includes(missing) && error.cause.code === 'ENOENT' && error.code === 'ENOENT' &&
+    error.syscall === undefined && error.path === undefined);
 });
 
 test('restart cuts around sequence allocation and publication: an identical existing record from our own prior run is idempotent and grants no new send, and a conflicting one refuses eb_persist_failed with zero transmissions; when a directory sync throws after the link, the record stays unacknowledged and the pass transmits nothing; retry re-syncs the existing identical record before acknowledgement, with transmission only after a successful sync; run the same failure-then-retry cut for the lane directory and its parent, counting at least one sync on each existing-record branch', async (t) => {

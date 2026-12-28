@@ -26,7 +26,9 @@ function canonicalText(value, ancestors) {
     default:
       return undefined;
   }
-  if (ancestors.includes(value)) throw new TypeError(CANONICAL_JSON_UNSUPPORTED);
+  const prototype = Object.getPrototypeOf(value);
+  const plain = Array.isArray(value) || prototype === Object.prototype || prototype === null;
+  if (!plain || ancestors.includes(value)) throw new TypeError(CANONICAL_JSON_UNSUPPORTED);
   ancestors.push(value);
   let text;
   if (Array.isArray(value)) {
@@ -47,8 +49,9 @@ function canonicalText(value, ancestors) {
  * The node's canonical JSON of a storage record or other JSON value: object keys sorted by UTF-16 code units, arrays
  * in order, strings and numbers as `JSON.stringify` spells them, with no Unicode normalization.
  * @returns {string}
- * @throws {TypeError} `canonical_json_unsupported` for a non-finite number, a bigint, a cycle, or a top-level value
- * with no JSON form (undefined, a function, a symbol).
+ * @throws {TypeError} `canonical_json_unsupported` for a non-finite number, a bigint, a non-plain object (a Map, Set,
+ * Date, typed array, class instance or the like), a cycle, or a top-level value with no JSON form (undefined, a
+ * function, a symbol).
  */
 export function nodeCanonicalJson(value) {
   const text = canonicalText(value, []);

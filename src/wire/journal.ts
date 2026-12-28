@@ -5,16 +5,20 @@
 // one name exactly one publishes it), and the directory synced before the call returns. No other user can rename or replace the directory or any directory above
 // it, so the path cannot be swapped under a publish. Each effect is a durable state machine keyed by its operation (one per seller, job and route, derived here
 // from those three, never from a request body). The first attempt records the operation's binding (profile, buyer and Agreement hash); every later request must
-// carry the same one, or gets peer_operation_mismatch (409), never a second effect.
+// carry the same one. A verified mismatch gives peer_operation_mismatch (409).
 //   no attempt         -> attempt 0 is published: "new" (run the effect)
 //   attempt n live     -> "pending" (seller_effect_pending, 503: the same signed request is now refused as peer_request_replayed; sign a new one with a new nonce)
 //   attempt n ended    -> attempt n+1 is published: "recover" (an earlier attempt may have acted: reconcile first)
 //   outcome published  -> "completed" (re-sign the stored outcome; no effect)
-// Attempt n ends exactly once, by publishing its end entry: completeWireEffect publishes it with the attempt's outcome (or null), and a request that finds the
-// lease run out publishes it as superseded. Whichever is published first stands. Attempt n+1 is published only after an end with no outcome, and the outcome
+// Attempt n ends once. completeWireEffect publishes the outcome or null. A retry can publish a superseded end after lease expiry, and the seller
+// can do so for a retained payment on proof of holder exit. The first end stands. Attempt n+1 follows only an end with no outcome, and the outcome
 // only after the attempt's own end, so a superseded attempt never records one and no attempt starts after it. An attempt is issued only if its lease still runs
-// when its publication is done. Every request's nonce key is published too: the same signed request again is peer_request_replayed (409).
+// when its publication is done. A mismatch verified during the initial read precedes nonce publication. Other read errors are
+// reported after publication. A worker that loses the first publication race also publishes its key. Key reuse at publication
+// gives peer_request_replayed (409).
 import { randomBytes } from "node:crypto";
+import { selectedRig } from "../internal/rig-context.js";
+import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";
 import { closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, opendirSync, readSync, realpathSync, statfsSync, unlinkSync, writeSync } from "node:fs";
 import { dirname, isAbsolute, join } from "node:path";
 
@@ -23,7 +27,7 @@ import { qualifyJournalRestart } from "./journalRestart.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { canonicalize } from "../canonical/jcs.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_ROUTES } from "./routes.js";
 import { admitWireJson, fail, hasKeys, isClaim, isHash, isRecord, isUint, ownedFields, uncurry, type JsonRecord } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
@@ -71,13 +75,16 @@ export interface EffectReservation {
   requestHash: string;
 }
 
-/** An operation stops after this many superseded attempts and needs an operator. Clean null ends do not count. */
+/** Ordinary requests stop after this many superseded attempts. Clean null ends do not count. */
 export const MAX_EFFECT_ATTEMPTS = 16;
 const SMALL_FILE_BYTES = 4096;
 const VOLATILE_FILESYSTEM_TYPES = new Set([0x01021994n, 0x858458f6n]); // tmpfs, ramfs: empty after a reboot, whatever is synced
 const OUTCOME_FILE_BYTES = DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes * 2 + SMALL_FILE_BYTES;
 
-type Store = { directory: string; identity: { dev: bigint; ino: bigint }; leaseMs: number; clock: () => number };
+type Store = {
+  directory: string; identity: { dev: bigint; ino: bigint }; leaseMs: number; clock: () => number;
+  paymentCounts: Record<string, { next: number; spent: number }>;
+};
 type IssuedEffect = { store: Store; operationId: string; attempt: number };
 // Methods taken at module load (see profile.ts).
 const stores = new WeakMap<object, Store>();
@@ -101,13 +108,15 @@ function syncDirectory(directory: string): void {
 
 /** Publish `name` with exactly `contents`, durably; false if it already exists. */
 function publish(store: Store, name: string, contents: string): boolean {
+  const rig = selectedRig();
+  rig?.assertWrite();
   assertSameDirectory(store);
   const temporary = join(store.directory, `tmp-${randomBytes(16).toString("hex")}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
   let published = true, primary: unknown;
   try {
     try {
-      const bytes = Buffer.from(contents, "utf8");
+      const bytes = Buffer.from(rig ? canonicalize(stampEvidence(JSON.parse(contents) as JsonRecord)) : contents, "utf8");
       for (let offset = 0; offset < bytes.length;) {
         const count = writeSync(fd, bytes, offset, bytes.length - offset);
         if (count === 0) corrupt("STORE-WRITE-NO-PROGRESS");
@@ -151,10 +160,13 @@ function readRecord(store: Store, name: string, maxBytes: number): JsonRecord | 
       if (n === 0) break;
       read += n;
     }
+    let value: unknown;
     try {
-      const value: unknown = JSON.parse(bytes.subarray(0, read).toString("utf8"));
-      return isRecord(value) ? value : undefined;
+      value = JSON.parse(bytes.subarray(0, read).toString("utf8"));
     } catch { return undefined; }
+    if (!isRecord(value)) return undefined;
+    try { return readEvidence(value); }
+    catch (error) { return fail("seller_replay_guard_invalid", 500, "NETWORK-PROFILE-MISMATCH", error); }
   } finally { closeSync(fd); }
 }
 
@@ -288,14 +300,16 @@ export function openWireRequestJournal(directory: string, options: WireRequestJo
   assertPathNotReplaceable(directory);
   if (VOLATILE_FILESYSTEM_TYPES.has(BigInt.asUintN(32, statfsSync(directory, { bigint: true }).type))) fail("seller_replay_guard_invalid", 500, "DIRECTORY-VOLATILE");
   syncPathEntries(directory);
-  const store: Store = { directory, identity: lstatSync(directory, { bigint: true }), leaseMs: leaseMs as number, clock: clock as () => number };
+  const store: Store = { directory, identity: lstatSync(directory, { bigint: true }), leaseMs: leaseMs as number, clock: clock as () => number, paymentCounts: Object.create(null) };
   const probe = `probe-${randomBytes(16).toString("hex")}`;
   const first = publish(store, probe, "{}"), second = publish(store, probe, "{}");
   unlinkSync(join(directory, probe));
   syncDirectory(directory);
   if (!first || second) fail("seller_replay_guard_invalid", 500, "PUBLISH-NOT-EXCLUSIVE");
   qualifyJournalRestart(directory);
-  const handle = Object.freeze({ directory });
+  // The host checks a payment handover against the same validated clock as reserveEffect.
+  // Keep the handle's data limited to the directory.
+  const handle = Object.freeze(Object.defineProperty({ directory }, "now", { value: () => now(store) }));
   storeSet(stores, handle, store);
   return handle;
 }
@@ -337,22 +351,60 @@ function attemptCount(store: Store, operationId: string): number {
   return upper;
 }
 
-/** Reserve one effect request (envelope.ts): its nonce key, then its operation's next state. */
-export function reserveEffect(storeHandle: object, reservation: EffectReservation): WireEffect {
+// The attempt record's superseded count paces seller continuations. After eight supersessions
+// only the seller's accepted payment can start a fresh window, one full lease after expiry.
+// Carry one forward because the earlier work still needs reconciliation.
+function recoveryCount(store: Store, path: string, spent: number, leaseUntil: number, at: number): number {
+  return path === DACS_SELLER_HTTP_PATHS.payments && spent >= MAX_EFFECT_ATTEMPTS / 2 && at - leaseUntil >= store.leaseMs ? 1 : spent;
+}
+
+// Ordinary payments count immutable superseded ends across every window, including on restart.
+// Only a payment with at least 16 attempts can need this count. Cache the counted prefix so
+// clean ends cost one additional read each. Publishing a nonce checks the directory.
+// A completed reply checks the binding on attempt zero. Before calling priorPaymentCount,
+// reserveEffect reads the latest attempt separately.
+function priorPaymentCount(store: Store, operationId: string, latest: number): number {
+  let { next, spent } = store.paymentCounts[operationId] ?? { next: 0, spent: 0 };
+  if (next > latest) corrupt("STORE-ATTEMPT-MISSING");
+  while (next < latest && spent < MAX_EFFECT_ATTEMPTS) {
+    if (readEnd(store, operationId, next).superseded) spent++;
+    next++;
+  }
+  store.paymentCounts[operationId] = { next, spent };
+  return spent;
+}
+
+/** Check the existing binding, then reserve the nonce key and the operation's next state. */
+export function reserveEffect(storeHandle: object, reservation: EffectReservation, previousAttempt?: number): WireEffect {
   const store = storeHandle as Store;
   const { key, binding, requestHash } = reservation;
   if (!isHash(key) || !isHash(binding) || !isHash(requestHash)) fail("wire_input_invalid", 500);
   const operationId = operationOf(reservation);
+  if (previousAttempt !== undefined && attemptCount(store, operationId) !== previousAttempt + 1) fail("seller_effect_pending", 503);
+  // Validate a completed outcome first. Only a binding mismatch refuses before publishing the nonce key;
+  // any other read error is thrown after publication so damaged entries still consume the request's key.
+  // The binding is checked again after publication in case another worker won attempt 0.
+  let recorded: WireEffectOutcome | undefined;
+  let readFailure: unknown;
+  try {
+    recorded = exists(store, outcomeName(operationId)) ? readOutcome(store, operationId) : undefined;
+    if (recorded !== undefined || exists(store, attemptName(operationId, 0))) assertBinding(store, operationId, binding);
+  } catch (error) {
+    if ((error as { code?: unknown })?.code === "peer_operation_mismatch") throw error;
+    readFailure = error;
+  }
   if (!publish(store, `k-${key}`, canonicalize({ key, operationId, binding, requestHash }))) fail("peer_request_replayed", 409);
+  if (readFailure !== undefined) throw readFailure;
   const at = now(store);
   const lease = (attempt: number, superseded = 0) => canonicalize({ operationId, attempt, requestHash, leaseUntil: at + store.leaseMs, binding, superseded });
   const completed = (): WireEffect => {
-    const outcome = readOutcome(store, operationId);
+    const outcome = recorded ?? readOutcome(store, operationId);
     assertBinding(store, operationId, binding);
     return deepFreeze({ state: "completed" as const, operationId, outcome });
   };
   if (exists(store, outcomeName(operationId))) return completed();
   const next = attemptCount(store, operationId);
+  if (previousAttempt !== undefined && next !== previousAttempt + 1) fail("seller_effect_pending", 503);
   if (next === 0) {
     if (publish(store, attemptName(operationId, 0), lease(0))) return issue(store, { state: "new", operationId, attempt: 0, leaseUntil: at + store.leaseMs });
     // Another worker published attempt 0 first: its binding decides.
@@ -364,15 +416,23 @@ export function reserveEffect(storeHandle: object, reservation: EffectReservatio
   if (exists(store, outcomeName(operationId))) return completed();
   const latest = next - 1;
   const { leaseUntil, superseded } = readAttempt(store, operationId, latest);
+  const ordinary = previousAttempt === undefined;
+  const prior = ordinary && reservation.path === DACS_SELLER_HTTP_PATHS.payments && next >= MAX_EFFECT_ATTEMPTS
+    ? priorPaymentCount(store, operationId, latest) : Number(superseded);
+  if (prior < Number(superseded)) corrupt("STORE-ATTEMPT-INVALID");
   if (!exists(store, endedName(operationId, latest))) {
+    if (prior >= MAX_EFFECT_ATTEMPTS) fail("seller_effect_unresolved", 500);
     if (at < (leaseUntil as number)) fail("seller_effect_pending", 503);
     // Its lease ran out: end it as superseded, unless it ended itself first (the end read next decides).
     publish(store, endedName(operationId, latest), endRecord(operationId, latest, { superseded: true, outcome: null }));
   }
   const { outcome, superseded: latestSuperseded } = readEnd(store, operationId, latest);
   if (outcome !== null) { publishOutcome(store, operationId, latest, outcome); return completed(); }
-  if (Number(superseded) + Number(latestSuperseded) >= MAX_EFFECT_ATTEMPTS) fail("seller_effect_unresolved", 500);
-  if (!publish(store, attemptName(operationId, next), lease(next, Number(superseded) + Number(latestSuperseded)))) fail("seller_effect_pending", 503);
+  const spent = Number(superseded) + Number(latestSuperseded);
+  if (ordinary && prior + Number(latestSuperseded) >= MAX_EFFECT_ATTEMPTS) fail("seller_effect_unresolved", 500);
+  const carried = ordinary ? spent : recoveryCount(store, reservation.path, spent, Number(leaseUntil), at);
+  if (!ordinary && carried >= MAX_EFFECT_ATTEMPTS / 2) fail("seller_effect_pending", 503);
+  if (!publish(store, attemptName(operationId, next), lease(next, carried))) fail("seller_effect_pending", 503);
   return issue(store, { state: "recover", operationId, attempt: next, leaseUntil: at + store.leaseMs });
 }
 
@@ -404,7 +464,7 @@ export function completeWireEffect(journal: WireRequestJournal, effect: WireEffe
 
 /**
  * What inspectWireOperation reports. `binding` is the one attempt 0 recorded. `pending`: the latest attempt has no end record, whatever its lease (compare
- * `leaseUntil` with the journal's clock). `ended`: it ended with no outcome, `superseded` of the MAX_EFFECT_ATTEMPTS spent. `completed`: the outcome file exists
+ * `leaseUntil` with the journal's clock). `ended`: it ended with no outcome, `superseded` spent in this retry window. `completed`: the outcome file exists
  * or the latest end record carries the outcome.
  */
 export type WireOperationView =
@@ -436,6 +496,18 @@ export function inspectWireOperation(journal: WireRequestJournal, target: Pick<E
   const end = readEnd(store, operationId, attempt);
   if (end.outcome !== null) return completed(end.outcome);
   return deepFreeze({ state: "ended" as const, binding, attempt, requestHash, superseded: superseded + Number(end.superseded) });
+}
+
+/** The time by the journal's own clock, which decides whether a lease has run out. */
+export const journalTime = (journal: WireRequestJournal): number => now(journalStore(journal) as Store);
+
+/** Superseded attempts including an open latest attempt. For a seller continuation, count the retry window at its read time. */
+export function lapsedAttempts(journal: WireRequestJournal, target: Pick<EffectReservation, "seller" | "jobId" | "path">, resumeAt?: number): number {
+  const store = journalStore(journal) as Store, operationId = operationOf(target), count = attemptCount(store, operationId);
+  if (count === 0) return 0;
+  const { superseded, leaseUntil } = readAttempt(store, operationId, count - 1) as { superseded: number; leaseUntil: number };
+  const spent = superseded + Number(!exists(store, endedName(operationId, count - 1)) || readEnd(store, operationId, count - 1).superseded);
+  return resumeAt === undefined ? spent : recoveryCount(store, target.path, spent, leaseUntil, resumeAt);
 }
 
 /** A request's nonce key as the journal recorded it with its reservation. */

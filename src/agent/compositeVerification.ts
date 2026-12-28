@@ -30,7 +30,9 @@ import {
   isRegisteredClaimReferenceScheme,
   parseCanonicalClaimReference,
   sameCanonicalClaimIdentity,
+  type CanonicalClaimReferenceParts,
 } from "../identity/index.js";
+import { sameParsedClaimIdentity } from "../identity/claimReference.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
 /** Exact DACS-1 §6.3.3 subset consumed by DACS-2 §7.7.1 aggregation. */
@@ -538,38 +540,49 @@ export function classifyPresenceClaimRequirement(
   evaluatedAt: number,
   exactClaimRef?: string,
 ): PresenceClaimDecision {
-  if (
-    requirement.verificationRequired !== false ||
-    !isSafeUint(evaluatedAt) ||
-    !isRegisteredClaimReferenceScheme(requirement.scheme) ||
-    requirement.maxAge !== undefined ||
-    requirement.recipeVersion !== undefined
-  ) {
-    return "error";
-  }
-  for (const claim of bundle.claims) {
-    const parsed = parseCanonicalClaimReference(claim.ref);
-    if (!parsed || parsed.schemeStatus !== "registered") {
-      if (typeof claim.ref === "string" && claim.ref.startsWith(`${requirement.scheme}:`)) {
-        return "error";
-      }
-      continue;
-    }
-    if (parsed.identity.scheme !== requirement.scheme) continue;
+  return createPresenceClassifier()(bundle, requirement, evaluatedAt, exactClaimRef);
+}
+
+/** Share reference parsing across the presence members of one evaluation. */
+export function createPresenceClassifier(): typeof classifyPresenceClaimRequirement {
+  const references = new Map<string, CanonicalClaimReferenceParts | null>();
+  const parse = (ref: string): CanonicalClaimReferenceParts | null => {
+    const known = references.get(ref);
+    if (known !== undefined) return known;
+    const parsed = parseCanonicalClaimReference(ref);
+    references.set(ref, parsed);
+    return parsed;
+  };
+  return (bundle, requirement, evaluatedAt, exactClaimRef) => {
     if (
-      exactClaimRef !== undefined &&
-      !sameCanonicalClaimIdentity(claim.ref, exactClaimRef)
+      requirement.verificationRequired !== false ||
+      !isSafeUint(evaluatedAt) ||
+      !isRegisteredClaimReferenceScheme(requirement.scheme) ||
+      requirement.maxAge !== undefined ||
+      requirement.recipeVersion !== undefined
     ) {
-      continue;
-    }
-    if (claim.verifiedBy !== undefined && !isVerifyResultRef(claim.verifiedBy)) {
       return "error";
     }
-    if (claim.expiresAt !== undefined && evaluatedAt > claim.expiresAt) continue;
-    if (!presenceParametersMatch(claim, requirement.parameters)) continue;
-    return "pass";
-  }
-  return "fail";
+    const exact = exactClaimRef === undefined ? undefined : parse(exactClaimRef);
+    for (const claim of bundle.claims) {
+      const parsed = parse(claim.ref);
+      if (!parsed || parsed.schemeStatus !== "registered") {
+        if (typeof claim.ref === "string" && claim.ref.startsWith(`${requirement.scheme}:`)) {
+          return "error";
+        }
+        continue;
+      }
+      if (parsed.identity.scheme !== requirement.scheme) continue;
+      if (exact !== undefined && !sameParsedClaimIdentity(parsed, exact)) continue;
+      if (claim.verifiedBy !== undefined && !isVerifyResultRef(claim.verifiedBy)) {
+        return "error";
+      }
+      if (claim.expiresAt !== undefined && evaluatedAt > claim.expiresAt) continue;
+      if (!presenceParametersMatch(claim, requirement.parameters)) continue;
+      return "pass";
+    }
+    return "fail";
+  };
 }
 
 function exactRef(left: VerifyResultRef, right: VerifyResultRef): boolean {
@@ -929,10 +942,8 @@ export function aggregatePresenceAwareCompositeVerification(
 ): VerificationDecision {
   const preflightFailure = presenceRequirementPreflight(input.requirement);
   if (preflightFailure || !isSafeUint(input.evaluatedAt)) return "error";
-  const presenceMembers = [
-    ...input.requirement.required,
-    ...(input.requirement.oneOf ?? []).flat(),
-  ].filter((member) => member.verificationRequired === false);
+  const allMembers = [...input.requirement.required, ...(input.requirement.oneOf ?? []).flat()];
+  const presenceMembers = allMembers.filter((member) => member.verificationRequired === false);
   const entries: Array<{
     requirement: CompositeClaimRequirement;
     effectiveDecision: VerificationDecision;
@@ -940,14 +951,11 @@ export function aggregatePresenceAwareCompositeVerification(
     requirement: entry.requirement,
     effectiveDecision: entry.decision,
   }));
+  const classifyPresence = createPresenceClassifier();
   for (const member of presenceMembers) {
     entries.push({
       requirement: member,
-      effectiveDecision: classifyPresenceClaimRequirement(
-        input.bundle,
-        member,
-        input.evaluatedAt,
-      ),
+      effectiveDecision: classifyPresence(input.bundle, member, input.evaluatedAt),
     });
   }
   let decision = aggregateBoundCompositeVerification(entries, input.requirement);
@@ -955,7 +963,7 @@ export function aggregatePresenceAwareCompositeVerification(
   if (selector === undefined) return decision;
   const parsedPresented = parseCanonicalClaimReference(input.bundle.presentedBy);
   const presentedMatches = input.bundle.claims.filter((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, input.bundle.presentedBy)
+    sameParsedClaimIdentity(parseCanonicalClaimReference(claim.ref), parsedPresented)
   );
   if (
     !parsedPresented ||
@@ -971,22 +979,13 @@ export function aggregatePresenceAwareCompositeVerification(
     input.verified.some((entry) =>
       entry.decision === "pass" &&
       entry.ref !== undefined &&
-      sameCanonicalClaimIdentity(entry.claimRef, presented.ref) &&
+      sameParsedClaimIdentity(parseCanonicalClaimReference(entry.claimRef), parsedPresented) &&
       exactRef(entry.ref, presented.verifiedBy!)
     );
   const presencePassesExact = (member: CompositeClaimRequirement): boolean =>
     member.scheme === selector &&
     member.verificationRequired === false &&
-    classifyPresenceClaimRequirement(
-      input.bundle,
-      member,
-      input.evaluatedAt,
-      presented.ref,
-    ) === "pass";
-  const allMembers = [
-    ...input.requirement.required,
-    ...(input.requirement.oneOf ?? []).flat(),
-  ];
+    classifyPresence(input.bundle, member, input.evaluatedAt, presented.ref) === "pass";
   let presenceSelector = allMembers.some(presencePassesExact);
   if (input.requirement.required.some(
     (member) => member.scheme === selector && member.verificationRequired === true,
@@ -1100,6 +1099,7 @@ async function exactPresenceSelectorAuthorized<TKey>(
   requirement: Readonly<CompositeBundleRequirement>,
   entries: readonly MixedVerificationEntry[],
   evaluatedAt: number,
+  classifyPresence: typeof classifyPresenceClaimRequirement,
   deps: VerifyCompositeVerificationDeps<TKey>,
 ): Promise<boolean> {
   const selector = requirement.primaryClaimSelector;
@@ -1107,7 +1107,7 @@ async function exactPresenceSelectorAuthorized<TKey>(
   const parsedPresented = parseCanonicalClaimReference(bundle.presentedBy);
   if (!parsedPresented || parsedPresented.identity.scheme !== selector) return false;
   const presentedMatches = bundle.claims.filter((claim) =>
-    sameCanonicalClaimIdentity(claim.ref, bundle.presentedBy)
+    sameParsedClaimIdentity(parseCanonicalClaimReference(claim.ref), parsedPresented)
   );
   if (presentedMatches.length !== 1) return false;
   const presented = presentedMatches[0]!;
@@ -1132,12 +1132,7 @@ async function exactPresenceSelectorAuthorized<TKey>(
   const presencePassesExact = (member: CompositeClaimRequirement): boolean =>
     member.scheme === selector &&
     member.verificationRequired === false &&
-    classifyPresenceClaimRequirement(
-      bundle,
-      member,
-      evaluatedAt,
-      presented.ref,
-    ) === "pass";
+    classifyPresence(bundle, member, evaluatedAt, presented.ref) === "pass";
   const members = [
     ...requirement.required,
     ...(requirement.oneOf ?? []).flat(),
@@ -1906,15 +1901,12 @@ export async function verifyCompositeVerificationRecord<TKey>(
     );
   }
 
+  const classifyPresence = createPresenceClassifier();
   if (presenceBundle) {
     for (const member of presenceMembers) {
       mixedEntries.push({
         requirement: member,
-        effectiveDecision: classifyPresenceClaimRequirement(
-          presenceBundle,
-          member,
-          acceptanceTime,
-        ),
+        effectiveDecision: classifyPresence(presenceBundle, member, acceptanceTime),
       });
     }
   }
@@ -1929,6 +1921,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
       expectedSnapshot.requirement,
       mixedEntries,
       acceptanceTime,
+      classifyPresence,
       capturedDeps,
     ))
   ) {

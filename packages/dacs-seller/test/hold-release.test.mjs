@@ -37,6 +37,13 @@ for (const kept of [true, false]) test(`a payment attempt that ended ${kept ? 'w
   const store = sellerStoreInternals(f.store());
   store.transaction(() => store.retireSlotsWithin(f.now(), JOB));
   assert.deepEqual(asked, [{ jobId: JOB, path: PAYMENTS }]);
+  if (!kept) {
+    // The order is committed, so it keeps its place until its payment is answered and delivered.
+    assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM kit_slot_retirements WHERE job_retired = 1').get().n, 0);
+    completeWireEffect(f.journal, await f.reserve(await f.payment()), { status: 200, text: '{"status":"payment-evidenced","delivery":{"status":"delivered"}}' });
+    f.setTime(T0 + 2 * 7200000);
+    store.transaction(() => store.retireSlotsWithin(f.now(), JOB));
+  }
   assert.equal(f.db.prepare('SELECT COUNT(*) AS n FROM kit_slot_retirements WHERE job_retired = 1').get().n, kept ? 0 : 1);
   assert.equal(f.tuples(), kept ? 1 : 0, 'the purchase tuple stays with unfinished work');
   assert.equal(f.store().jobSlotReleased(JOB), !kept);

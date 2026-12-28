@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createPublicPurchaseService } from '../src/purchases.mjs';
-import { diagnosticProtocolView } from '../src/dacs/protocol-purchases.mjs';
-import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
-import { createSqlitePurchaseStore } from '../src/seams/purchase-store-not-wired.mjs';
-import { DIAGNOSTIC_LIMITS, DIAGNOSTIC_OMITTED } from '../src/diagnostic-projection.mjs';
-import { openDatabase } from './helpers/purchase-integrity-database.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
-import { HASH, IDENTITY, PAYER, PAYEE } from './helpers/passive-native-world.mjs';
+import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
+
+// These cases run with purchase actions held, set through the test seam, whatever the shipped constant says.
+installPurchaseAdmissionHook();
+(await loadAdmissionDouble()).setPurchaseAdmission('held');
+const { createPublicPurchaseService } = await import('../src/purchases.mjs');
+const { diagnosticProtocolView } = await import('../src/dacs/protocol-purchases.mjs');
+const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
+const { createSqlitePurchaseStore } = await import('../src/seams/purchase-store-not-wired.mjs');
+const { DIAGNOSTIC_LIMITS, DIAGNOSTIC_OMITTED } = await import('../src/diagnostic-projection.mjs');
+const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+const { HASH, IDENTITY, PAYER, PAYEE } = await import('./helpers/passive-native-world.mjs');
 
 const REPLAY = 'TEST-replay-material';
 const HUGE = 'x'.repeat(2 * 1024 * 1024);

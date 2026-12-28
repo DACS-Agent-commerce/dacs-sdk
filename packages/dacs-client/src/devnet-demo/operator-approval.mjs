@@ -1,3 +1,4 @@
+import { readEvidence, rememberNetwork, selectedRig, stampEvidence } from '../util/network-selection.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import { appendFileSync } from 'node:fs';
 import { mkdir, readFile } from 'node:fs/promises';
@@ -41,6 +42,9 @@ export const SELLER_POLICY_WINDOW_MS=3_600_000;
 export const SELLER_POLICY_DEFAULTS=Object.freeze({maxWriteTotalOs:'4000000000',maxWritesPerHour:24,maxTotalOsPerHour:'96000000000'});
 const exact=(value,keys)=>value&&typeof value==='object'&&!Array.isArray(value)&&canonicalize(Object.keys(value).sort())===canonicalize([...keys].sort());
 const same=(a,b)=>canonicalize(a)===canonicalize(b);
+// A buyer's binding is its own: only these members must match the seller's.
+const SHARED_BINDING_MEMBERS=['network','chainIdentity','pinVersion','bindingVersion'];
+const sharesBindingTuple=(buyer,seller)=>SHARED_BINDING_MEMBERS.every(key=>typeof buyer?.[key]==='string'&&buyer[key].length>0&&buyer[key]===seller?.[key]);
 const demOs=(value)=>typeof value==='string'&&/^(0|[1-9][0-9]*)(\.[0-9]{1,9})?$/.test(value)?BigInt(value.split('.')[0])*1_000_000_000n+BigInt((value.split('.')[1]??'').padEnd(9,'0')):null;
 
 // Node 61b8e75 applies storage/gas balance removals for CREATEs; its
@@ -112,7 +116,7 @@ async function policyRefusal(request,policy,limits,{confirmedTotal,countedTotal,
   const purchase=await policy.resolvePurchase(c.jobId);
   if(!exact(purchase,['jobId','seller','buyer','listingPin','sourceBinding','agreementHash','amountOs','paymentObserved','prePaymentOpen'])||purchase.jobId!==c.jobId||purchase.seller!==policy.seller
     ||!CLAIM.test(purchase.buyer??'')||typeof purchase.paymentObserved!=='boolean'||typeof purchase.prePaymentOpen!=='boolean'||!POSITIVE_OS.test(purchase.amountOs??'')
-    ||!same(purchase.listingPin,policy.listingPin())||!same(purchase.sourceBinding,policy.sourceBinding))return 'purchase';
+    ||!same(purchase.listingPin,policy.listingPin())||!sharesBindingTuple(purchase.sourceBinding,policy.sourceBinding))return 'purchase';
   if(AFTER_PAYMENT.has(c.artifactKind)&&!purchase.paymentObserved)return 'payment-not-observed';
   if(BEFORE_PAYMENT.has(c.artifactKind)&&purchase.paymentObserved)return 'payment-already-observed';
   // A cancelled, expired or otherwise ended purchase gets no more seller writes before payment.
@@ -155,7 +159,7 @@ export function parsePolicyLedger(text){
   const rows=[],byReservationId=new Map();
   for(const line of text.split('\n')){
     if(!line.trim())continue;
-    const row=JSON.parse(line);
+    const row=readEvidence(JSON.parse(line));
     if(row?.format===ATTEMPT_FORMAT){
       if(!exact(row,['format','reservationId','approvalHash','outcome','recordedAt'])||typeof row.reservationId!=='string'||!row.reservationId||!HASH.test(row.approvalHash??'')
         ||!['spent','released'].includes(row.outcome)||!Number.isSafeInteger(row.recordedAt)||row.recordedAt<0)malformed();
@@ -298,12 +302,15 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
   if(policyMode&&(!policy||typeof policy.resolvePurchase!=='function'||typeof policy.listingPin!=='function'||!policy.sourceBinding||!/^0x[0-9a-f]{64}$/.test(policy.address??'')||policy.seller!==`did:demos:agent:${policy.address.slice(2)}`))throw new TypeError('seller policy requires exact operator-owned purchase and source context');
   const reservations=new WeakMap();
   const preparations=new WeakMap(),path=resolve(evidencePath);
+  const network=rememberNetwork(),rigSelection=selectedRig();
+  const stamp=(record)=>{network.assertWrite();return rigSelection?rigSelection.stampEvidence(record):stampEvidence(record);};
   const dropPreparation=(request)=>{
     const hold=preparations.get(request);if(!hold)return;
     const holds=provisionalHolds.get(path);holds.delete(hold);if(!holds.size)provisionalHolds.delete(path);
     preparations.delete(request);
   };
   const decide=async(input,validity,{preparing=false,manualApproved=false,provisional=null}={})=>{
+    network.assertWrite();
     const confirmedTotal=validity===undefined?undefined:confirmedWriteOs(validity,input);
     const declaredTotal=input?.content?.debit?.totalOs;
     const declared=typeof declaredTotal==='string'&&OS.test(declaredTotal)?BigInt(declaredTotal):null;
@@ -356,8 +363,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     // request changed while the answer was pending is refused and left unfrozen.
     if(!policyMode&&accepted){accepted=hasRequestBytes(request,requestBytes);if(accepted)freezeRequest(request);}
     const asked=policyMode?request:JSON.parse(requestBytes);
-    appendFileSync(evidencePath,`${JSON.stringify({format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:asked?.method??null,address:asked?.address??null,totalOs:total??null,decision:accepted?'approved':'rejected',
-      ...(policyMode&&!manualApproved?{approvalMode:'policy',policyReason,reservationId}:{}),...(validity===undefined?{}:{confirmation:validity,declaredTotalOs:declaredTotal??null,confirmedRemovalsOs:confirmedTotal?.toString()??null,countedTotalOs:total??null,...(manualApproved?{manualApproved:true}:{})}),recordedAt:policyMode?at:now()})}\n`,{encoding:'utf8',mode:0o600});
+    appendFileSync(evidencePath,`${JSON.stringify(stamp({format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:asked?.method??null,address:asked?.address??null,totalOs:total??null,decision:accepted?'approved':'rejected',
+      ...(policyMode&&!manualApproved?{approvalMode:'policy',policyReason,reservationId}:{}),...(validity===undefined?{}:{confirmation:validity,declaredTotalOs:declaredTotal??null,confirmedRemovalsOs:confirmedTotal?.toString()??null,countedTotalOs:total??null,...(manualApproved?{manualApproved:true}:{})}),recordedAt:policyMode?at:now()}))}\n`,{encoding:'utf8',mode:0o600});
     if(policyMode&&accepted&&!manualApproved)reservations.set(input,{reservationId,approvalHash});
     return accepted;
   };
@@ -394,7 +401,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       if(!row||row.outcome!==null)throw new Error('seller policy reservation is unavailable');
       const recordedAt=now();
       if(!Number.isSafeInteger(recordedAt)||recordedAt<row.recordedAt)throw new Error('seller policy completion time is unavailable');
-      appendFileSync(evidencePath,`${JSON.stringify({format:ATTEMPT_FORMAT,...reservation,outcome,recordedAt})}\n`,{encoding:'utf8',mode:0o600});
+      appendFileSync(evidencePath,`${JSON.stringify(stamp({format:ATTEMPT_FORMAT,...reservation,outcome,recordedAt}))}\n`,{encoding:'utf8',mode:0o600});
       reservations.delete(request);
     });
   };

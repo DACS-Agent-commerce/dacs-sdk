@@ -11,6 +11,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 
 import { DacsError } from "../errors.js";
+import { validStorageProofFields } from "./demosWriteProgress.js";
 import {
   atomicWritePrivateFile,
   exclusiveWritePrivateFile,
@@ -110,8 +111,9 @@ function validateJournalRecord(
   };
   if (!isObject(value)) invalid("is not a JSON object");
   const record = value as Record<string, unknown>;
+  if (!nonEmpty(record.writeId)) invalid("has invalid fields");
+  if (!nonNegativeInteger(record.nonce)) invalid(`has invalid fields (write ${record.writeId} has no readable number)`);
   if (
-    !nonEmpty(record.writeId) ||
     !nonNegativeInteger(record.generation) ||
     record.generation === 0 ||
     record.generation > snapshotGeneration ||
@@ -125,15 +127,13 @@ function validateJournalRecord(
     !nonEmpty(record.nativeAddress) ||
     !nonEmpty(record.valueHash) ||
     !validOptionalString(record.metadataHash) ||
-    !nonNegativeInteger(record.nonce) ||
     !nonNegativeInteger(record.updatedAt) ||
     !validOptionalString(record.txRef) ||
-    !validOptionalString(record.signedTransaction) ||
-    !validOptionalString(record.signedTransactionHash) ||
+    !validOptionalString(record.signedTransaction) || !validOptionalString(record.signedTransactionHash) ||
+    !validStorageProofFields(record) ||
     (record.blockNumber !== undefined && !nonNegativeInteger(record.blockNumber)) ||
     !validOptionalString(record.blockHash) ||
-    (record.blockTimestamp !== undefined &&
-      !nonNegativeInteger(record.blockTimestamp)) ||
+    (record.blockTimestamp !== undefined && !nonNegativeInteger(record.blockTimestamp)) ||
     !validOptionalString(record.finalityProof) ||
     !validOptionalString(record.finalityProofHash)
   ) invalid("has invalid fields");
@@ -350,6 +350,12 @@ function nestedErrorCode(error: unknown): string | undefined {
     current = (current as { cause?: unknown }).cause;
   }
   return undefined;
+}
+
+/** Inspect the last atomic snapshot without acquiring or advancing the wallet lease. */
+export async function readFsDemosWriteJournal(dir: string, key: DemosWriteJournalKey) {
+  const path = join(dir, "wallets", keyDigest(key) + ".json");
+  return validateSnapshot(JSON.parse(await readPrivateFile(path, "utf8", "filesystem Demos write journal")), key);
 }
 
 export async function createFsDemosWriteJournal(

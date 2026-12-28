@@ -36,7 +36,7 @@ export async function startNativeEvidenceHarness({ evidenceEnabled = true, now =
   const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: chain.url });
   let enabled = evidenceEnabled;
   const build = () => createApp({ config, now, ...(fetchImpl?{fetchImpl}:{}), logger: createLogger({ level: 'debug', sink: (line) => logs.push(line) }), dacsProtocol: { anchorUrl: anchors.url, ...(sellerTransport?{sellerTransport}:{}),
-    sellerEndpoint: (claim) => endpoints.get(claim) ?? null, browserAgreement: { journal }, sellerSr2Commitment: { commitmentSubstrate: 'fixture', publicProjection: true },
+    browserAgreement: { journal }, sellerSr2Commitment: { commitmentSubstrate: 'fixture', publicProjection: true },
     nativeAgreementPayment: { enabled: true }, ...(enabled ? { nativePaymentEvidence: consumer } : {}) } });
   let app = await build(); server.on('request', (req, res) => app.app(req, res));
   return { origin, mcpUrl: `${origin}/mcp`, chain, sellerChainUrl: chain.url, directory, anchors, endpoints, config, logs, dataDir,

@@ -8,7 +8,9 @@ import {readdirSync}from'node:fs';
 import {spawnSync}from'node:child_process';
 import {fileURLToPath,pathToFileURL}from'node:url';
 const root=fileURLToPath(new URL('../',import.meta.url));
-const files=readdirSync(new URL('../packages/dacs-seller/test/',import.meta.url)).filter(name=>name.endsWith('.test.mjs')).sort();
+// Runs on its own, under the root script seller:node20-root-import and its CI job, because it needs a Node 20 binary.
+const SEPARATE_RUN='node20-root-import.test.mjs';
+const files=readdirSync(new URL('../packages/dacs-seller/test/',import.meta.url)).filter(name=>name.endsWith('.test.mjs')&&name!==SEPARATE_RUN).sort();
 const guardFixture=pathToFileURL(fileURLToPath(new URL('../packages/dacs-seller/test/helpers/kit-guard-fixture.mjs',import.meta.url))).href;
 const nodeOptions=[process.env.NODE_OPTIONS,'--import='+guardFixture].filter(Boolean).join(' ');
 const{DACS_SELLER_TEST_SHARD:shardText,...childEnv}=process.env;

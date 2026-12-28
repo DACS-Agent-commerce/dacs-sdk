@@ -1,9 +1,13 @@
+import { networkInfo } from './helpers/network-info.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeInclusionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
+import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { createDemosChainReader } from '../src/dacs/chain.mjs';
 import { fetchBoundedJson, observeWithDeadline } from '../src/util/http.mjs';
 import { passiveNativeWorld, HASH, INTENT, NOW, PAYEE } from './helpers/passive-native-world.mjs';
@@ -92,6 +96,55 @@ for (const [name, edit] of [
   });
 }
 
+// The retained transfer read starts from the signed bytes the wallet's history kept for one saved payload, not from a hash.
+test('the retained transfer read writes nothing and refuses a row with other bytes', async t => {
+  const w = durableWorld(t), { signed: { content } } = w, { pins } = w.source, bound = await w.source.observeBinding();
+  const lane = address => nativeWalletLaneKey(pins, address), tx = w.signed, text = JSON.stringify(tx);
+  const record = address => createEffectHistory({ journal: w.journal }).append({ lane: lane(address), artifactHash: createHash('sha256').update(text).digest('hex'), passId: 'p1', state: 'signed',
+    operationId: 'TEST-lease', pinVersion: pins.pinVersion, bytes: Buffer.from(text).toString('base64') });
+  const read = (from = content.from, options) => w.source.chainReader().observeRetainedTransfer({ from, payload: { content: structuredClone(content) } }, options);
+  const readsOnly = async check => { const before = await w.journal.entries(); w.writes.length = 0; await check(); await assertUnchanged(w, before); };
+  const refuses = from => assert.rejects(() => read(from), { code: 'readback_unverified' });
+  await record(content.from); await record(OTHER);
+  await readsOnly(async () => {
+    const { status, txHash, sourceDisposition } = await read();
+    assert.deepEqual({ status, txHash, sourceDisposition }, { status: 'included', txHash: HASH, sourceDisposition: 'included' });
+  });
+  await readsOnly(() => refuses(OTHER)); // the same bytes on another address's lane
+  await readsOnly(() => assert.rejects(() => read(content.from, { signal: AbortSignal.abort(new Error('TEST-abort')) }), { message: 'TEST-abort' }));
+  // A row under this hash, on the lane or as the intent, must hold these bytes and this source's network, chain and pin version.
+  const row = { stage: 'broadcast-accepted', hash: HASH, nonce: content.nonce, signedTransaction: tx, networkBinding: bound };
+  for (const key of [lane(content.from), INTENT]) {
+    for (const change of [{ signedTransaction: { ...tx, content: { ...content, timestamp: NOW + 1 } } }, { networkBinding: null },
+      ...['network', 'chainIdentity', 'pinVersion'].map(name => ({ networkBinding: { ...bound, [name]: 'TEST-other' } }))]) {
+      await w.journal.put(key, { ...row, ...change });
+      await readsOnly(() => refuses());
+    }
+    await w.journal.put(key, row);
+    await readsOnly(async () => assert.equal((await read()).sourceDisposition, 'included'));
+  }
+  // The lane may hold another transfer by now; the intent row under this hash may not name another one.
+  await w.journal.put(lane(content.from), { ...row, hash: 'e'.repeat(64), signedTransaction: { ...tx, hash: 'e'.repeat(64) } });
+  await readsOnly(async () => assert.equal((await read()).sourceDisposition, 'included'));
+  await w.journal.put(INTENT, { ...row, hash: 'e'.repeat(64) });
+  await readsOnly(() => refuses());
+});
+for (const [damage, record] of [
+  ['another recorded artifact hash', { tx: { hash: HASH }, artifactHash: 'e'.repeat(64) }],
+  ['a transaction hash in another spelling', { tx: { hash: `0x${HASH}` } }],
+  ['no transaction', { bytes: 'TEST' }],
+]) {
+  test(`the retained transfer read refuses a signed record with ${damage}`, async t => {
+    const w = durableWorld(t), { content } = w.transaction, { pins } = w.source, text = JSON.stringify({ ...record.tx, content });
+    await createEffectHistory({ journal: w.journal }).append({ lane: nativeWalletLaneKey(pins, content.from), artifactHash: record.artifactHash ?? createHash('sha256').update(text).digest('hex'),
+      passId: 'p1', state: 'signed', operationId: 'TEST-lease', pinVersion: pins.pinVersion, bytes: record.bytes ?? Buffer.from(text).toString('base64') });
+    const before = await w.journal.entries();
+    await assert.rejects(() => w.source.chainReader().observeRetainedTransfer({ from: content.from, payload: { content } }), { code: 'readback_unverified' });
+    assert.deepEqual(w.calls, [], 'no node read');
+    await assertUnchanged(w, before);
+  });
+}
+
 // The one body the core validated is compared with the retained content.
 test('passive readback refuses changed retained bytes (nonce 7 to 8)', async t => {
   const w = await memoryWorld(t); w.transaction.content.nonce = 8;
@@ -99,21 +152,23 @@ test('passive readback refuses changed retained bytes (nonce 7 to 8)', async t =
   await assert.rejects(() => passive(w), { code: 'readback_unverified' });
   await assertUnchanged(w, before);
 });
-for (const [field, edit] of [
+for (const [field, edit, unavailable] of [
   ['payer', w => { w.transaction.content.from = OTHER; w.transaction.content.from_ed25519_address = OTHER; }],
   ['payee', w => { w.transaction.content.to = OTHER; w.transaction.content.data[1].args[0] = OTHER; }],
   ['amount', w => { w.transaction.content.amount = '2000000000'; w.transaction.content.data[1].args[1] = '2000000000'; }],
   ['nonce', w => { w.transaction.content.nonce = 8; }],
   ['timestamp', w => { w.transaction.content.timestamp = NOW + 1; }],
   ['payload', w => { w.transaction.content.data[1].memo = 'TEST-extra'; }],
-  ['hash', w => { w.transaction.hash = 'e'.repeat(64); }],
-  ['block', w => { w.transaction.blockNumber = 8; }],
+  // An answer about another transaction or block settles nothing: the read is unavailable, never a final result.
+  ['hash', w => { w.transaction.hash = 'e'.repeat(64); }, 'transaction hash does not match the requested hash'],
+  ['block', w => { w.transaction.blockNumber = 8; }, 'transaction and status block numbers do not match'],
 ]) {
   test(`passive readback refuses a node body with a changed ${field} after one body read`, async t => {
     const w = await memoryWorld(t); edit(w);
     const before = await w.journal.entries();
     const outcome = await passive(w).then(result => result, error => error);
-    assert.ok(outcome.code === 'readback_unverified' || outcome.status === 'invalid', JSON.stringify(outcome));
+    if (unavailable) assert.deepEqual(outcome, { status: 'unavailable', reason: unavailable });
+    else assert.ok(outcome.code === 'readback_unverified' || outcome.status === 'invalid', JSON.stringify(outcome));
     assert.equal(w.calls.filter(call => call === 'getTxByHash').length, 1);
     await assertUnchanged(w, before);
   });
@@ -136,7 +191,7 @@ function nestedTransaction(transaction, edit, result) {
 }
 const changeAmount = (content, amount) => { content.amount = amount; content.data[1].args[1] = amount; };
 for (const result of [undefined, 200]) {
-  for (const [field, edit] of [
+  for (const [field, edit, status] of [
     ['payee and amount', c => { c.to = OTHER; c.data[1].args[0] = OTHER; changeAmount(c, '2000000000'); }],
     ['one OS amount difference', c => changeAmount(c, '1000000001')],
     ['minimum positive amount', c => changeAmount(c, '1')],
@@ -144,12 +199,12 @@ for (const result of [undefined, 200]) {
     ['nonce', c => { c.nonce++; }],
     ['signed timestamp', c => { c.timestamp++; }],
     ['added payload memo', c => { c.data[1].memo = 'TEST-extra'; }],
-    ['deleted owner', c => { delete c.from_ed25519_address; }],
+    ['deleted owner', c => { delete c.from_ed25519_address; }, 'unavailable'], // the reader's own answer: who paid is unknown, so there is nothing to compare
   ]) {
     test(`passive readback refuses nested ${field} with inner result ${result ?? 'absent'}`, async t => {
       const w = await memoryWorld(t), before = await w.journal.entries();
       w.transaction = nestedTransaction(w.transaction, edit, result);
-      await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
+      await assertReadOnlyAttempt(w, before, async () => (status ? assert.equal((await passive(w)).status, status) : assert.rejects(() => passive(w), { code: 'readback_unverified' })));
     });
   }
 }
@@ -199,7 +254,7 @@ for (const initial of ['pending', 'body error']) {
     } });
     const before = await w.journal.entries();
     await assertReadOnlyAttempt(w, before, async () => assert.equal((await passive(w)).status, initial === 'pending' ? 'pending' : 'unavailable'), initial === 'pending' ? 0 : 1);
-    w.statusAnswer.state = 'included'; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
+    w.statusAnswer = { state: 'included', blockNumber: 7 }; w.transaction = nestedTransaction(w.transaction, c => { c.nonce++; });
     await assertReadOnlyAttempt(w, before, () => assert.rejects(() => passive(w), { code: 'readback_unverified' }));
   });
 }
@@ -221,10 +276,14 @@ test('passive readback rejects a corrupted retained network binding and releases
 });
 
 // Non-included results need no intent.
-for (const [name, options, status] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
-  ['failed', { state: 'failed' }, 'failed'], ['failed body', { status: 'failed' }, 'invalid']]) {
+for (const [name, options, status, committed] of [['pending', { state: 'pending' }, 'pending'], ['unknown', { state: 'unknown' }, 'not-found'],
+  ['failed', { state: 'failed', status: 'failed' }, 'failed', true],
+  ['failed status and confirmed body', { state: 'failed', status: 'confirmed' }, 'unavailable'],
+  ['failed status and body', { state: 'failed', status: 'failed' }, 'failed'],
+  ['included status and failed body', { state: 'included', status: 'failed' }, 'invalid']]) {
   test(`passive ${name} readback returns the core result with no intent`, async t => {
     const w = await memoryWorld(t, options, { seed: false });
+    if (committed) w.statusAnswer = nodeInclusionAnswer(w.transaction, { state: 'failed' });
     assert.equal((await passive(w)).status, status);
     await assertUnchanged(w, []);
   });
@@ -244,11 +303,13 @@ for (const stage of ['broadcast-started', 'broadcast-accepted', 'broadcast-answe
 // The shared transfer reader keeps per-request timeouts only.
 test('the shared reader has no whole-observation deadline over slow healthy requests', async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] });
+  const payment = await memoryWorld(t, {}, { seed: false });
   const reader = createDemosChainReader({ rpcUrl: 'https://rpc.invalid/', network: 'testnet', timeoutMs: 1000, fetchImpl: async (_url, options) => {
     const { message } = JSON.parse(options.body).params[0];
     await new Promise(resolve => setTimeout(resolve, 600));
     if (message === 'getTransactionStatus') return json({ state: 'included', blockNumber: 7 });
-    if (message === 'getTxByHash') return json({ hash: HASH, status: 'confirmed', blockNumber: 7, content: { type: 'native', from: OTHER, nonce: 7, to: PAYEE, amount: '1000000000', data: ['native', { nativeOperation: 'send', args: [PAYEE, '1000000000'] }] } });
+    if (message === 'getTxByHash') return json(payment.transaction);
+    if (message === 'getNetworkInfo') return json(networkInfo());
     return json({ number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: NOW / 1000 } });
   } });
   const outcome = await drive(t, reader.observeTransfer(HASH), 600);
@@ -471,6 +532,23 @@ test('close aborts an in-flight passive read and waits for it', async t => {
   assert.equal((await read).code, 'transport_closed');
   await assertUnchanged(w, before);
   await assert.rejects(() => passive(w), { code: 'transport_closed' });
+});
+
+test('close ends a running retained transfer read at once and waits for it', async t => {
+  let reached; const arrived = new Promise(resolve => { reached = resolve; });
+  const w = durableWorld(t, { onFetch: message => { if (message === 'getTransactionStatus') { reached(); return new Promise(() => {}); } } });
+  const { content } = w.signed, { pins } = w.source, text = JSON.stringify(w.signed);
+  await createEffectHistory({ journal: w.journal }).append({ lane: nativeWalletLaneKey(pins, content.from), artifactHash: createHash('sha256').update(text).digest('hex'),
+    passId: 'p1', state: 'signed', operationId: 'TEST-lease', pinVersion: pins.pinVersion, bytes: Buffer.from(text).toString('base64') });
+  const before = await w.journal.entries(), retained = () => w.source.chainReader().observeRetainedTransfer({ from: content.from, payload: { content } });
+  w.writes.length = 0;
+  const read = retained().catch(error => error);
+  await arrived; assert.equal(w.held(), true);
+  assert.notEqual(await settledWithin(w.source.close(), 500), 'stalled', 'close does not wait for the deadline of the read');
+  assert.equal((await read).code, 'transport_closed');
+  assert.deepEqual(w.fences, { acquired: 1, released: 1 });
+  await assertUnchanged(w, before);
+  await assert.rejects(retained, { code: 'transport_closed' });
 });
 
 // A single wire envelope is removed by node(); direct facts cannot hide behind another.

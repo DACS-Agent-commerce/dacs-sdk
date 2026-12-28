@@ -67,7 +67,7 @@ export async function startDevnetLiveCompositionApp({sellerNativeEvidenceDelayMs
   const composition=await createDevnetDemoComposition({buyerAccess:createOperatorBuyerAccess({openBuyerAccess:true}),authority:transport.authority,sourceCapability:transport.capability,publicJournal,partyVetStore,sellerWalletFactory,
     commitOnSignature,signatureBuyer,sellerSigner:{claim:sellerActor.signer.claim,sign:(bytes)=>{if(bytes.toString().startsWith('dacs-finality-commitment:v1:'))onCommitmentSign();return sellerActor.signer.signBytes(bytes);}},listingDraft,
     scanOwnListings:async(prefix)=>{trace('scan-start');const answer=await transport.capability.readRpc('/',{method:'nodeCall',params:[{message:'searchStoragePrograms',data:{query:prefix,options:{exactMatch:false,limit:50,offset:0}}}]});trace('scan-end');return answer?.result===200&&Array.isArray(answer.response)&&answer.response.length===0?{status:'ok',anchors:[]}:{status:'indeterminate',reason:'fresh seller history scan is unavailable or nonempty'};},
-    loadRailResolution:(listing)=>{trace('rail');return railAuthority(listing);},agreementAnchor,nativePaymentEvidence,sellerTransport,sellerEndpoint:(claim)=>endpoints.get(claim)??null,durableDirectory:join(dir,'seller-state'),
+    loadRailResolution:(listing)=>{trace('rail');return railAuthority(listing);},agreementAnchor,nativePaymentEvidence,sellerTransport,durableDirectory:join(dir,'seller-state'),
     observeDemosTransfer:(hash)=>transport.capability.chainReader().observeTransfer(hash),producePurchasedContent:({settlementId})=>`Fresh purchased Node2 report for ${settlementId}.`,
     ...(buyerChainReadback==='on'?{publicSignedCreates:true}:{})});
   trace('composition');

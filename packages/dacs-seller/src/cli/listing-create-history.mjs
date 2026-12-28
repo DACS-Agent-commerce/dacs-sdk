@@ -3,6 +3,8 @@
 // recovery twins. A held or withheld record proves only that its own pass sent nothing, so a later one never discharges an
 // earlier pass that may have reached the node.
 import { canonicalize } from '@kynesyslabs/dacs';
+import { activeRig } from '@kynesyslabs/dacs/rig';
+import { confirmationTransaction } from '@kynesyslabs/dacs-client/node-wallet';
 
 const CONFIRM_STAGES = ['confirm', 'recovery-confirm'];
 const BROADCAST_STAGES = ['dispatch', 'recovery-dispatch'];
@@ -24,10 +26,13 @@ function reachedRecords(records, stages) {
   });
 }
 
+// The transaction a kept confirmation carries: as the node sent it, or under a network profile without the node's own `attrs`.
+const confirmedTransaction = (data) => (activeRig() ? confirmationTransaction(data) : data.transaction) ?? null;
+
 // Whether `record` is a node confirmation that accepted exactly the retained transaction `tx`, as the transport keeps it.
 const usableConfirmation = (record, tx) => record.state === 'confirm-acknowledged' && record.confirmation?.result === 200
   && record.confirmation.response?.data?.valid === true && Object.hasOwn(record, 'gasOperation')
-  && canonicalize(record.confirmation.response.data.transaction ?? null) === canonicalize(tx);
+  && canonicalize(confirmedTransaction(record.confirmation.response.data)) === canonicalize(tx);
 
 // Whether `records` are only the pass the client held right after recording the signature: `p1 signed`, then `p1 signed-held`.
 const heldPassOnly = (records) => records.length === 2 && records[0].state === 'signed' && records[1].state === 'signed-held'
@@ -35,7 +40,7 @@ const heldPassOnly = (records) => records.length === 2 && records[0].state === '
 
 /**
  * Returns what the retained Listing CREATE history `{ signed: { tx }, records }` allows, deciding by stage before anything else:
- * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (only a passive readback may follow);
+ * `{ action: 'readback' }` when a send may have reached the node or the CREATE was observed (the readback may send the same bytes again when they are due);
  * `{ action: 'dispatch' }` for one explicit send of the retained bytes, when the latest confirmation that may have reached the
  * node is usable or nothing may have reached it; `{ action: 'dispatch', signedHeld: true }` for the first send of a CREATE the
  * client held right after its signature, when the history holds that held pass and nothing else; otherwise a refusal

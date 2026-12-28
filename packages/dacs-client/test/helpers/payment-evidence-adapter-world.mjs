@@ -52,7 +52,7 @@ export async function replayWorld(t, options) {
     if (call.extra === 'broadcastTx') {
       const tx = call.data.response.data.transaction;
       w.node.applied.set(tx.hash, structuredClone(tx)); w.node.nonce = tx.content.nonce;
-      return responseOf(ok({ hash: tx.hash }));
+      return responseOf({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
     }
   };
   return w;

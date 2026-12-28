@@ -4,19 +4,24 @@
 // chain reads, the seller endpoint and the two fresh chain readbacks (retained-native-readback-stand-ins.mjs) are
 // stand-ins. The service's chain reads transfers through the native source's own chain reader over the passive node.
 // Import it after installing those stand-ins.
+import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, generateCanonicalJobId, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
+import { nodeInclusionAnswer, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { NATIVE_AGREEMENT_PAYMENT } from '../../src/dacs/native-agreement-payment-consumer.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from '../../src/dacs/seller-sr2-agreement-consumer.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
-import { nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
+import { nativeWalletLaneKey, registerHeldTransportFacade } from '../../src/wallet/devnet-native-transport.mjs';
+import { createEffectHistory } from '../../src/wallet/effect-history.mjs';
 import { walletLane, walletLaneKey } from '../../src/wallet/wallet-lane.mjs';
+import { walletPaymentContent } from './signed-transfer.mjs';
+import { releaseNetworkInfo } from './network-info.mjs';
 import { passiveNativeWorld, IDENTITY, NOW } from './passive-native-world.mjs';
 import { FIXTURE_RECEIPT_LIMITS as RECEIPT_LIMITS, setPurchaseAdmission } from './wire-client-fixture.mjs';
 import { createEphemeralWallet } from '../fixtures/wallet.mjs';
@@ -26,14 +31,13 @@ export { IDENTITY, NOW };
 const HANDOFF_SECRET = 'TEST-'.repeat(8);
 const APPROVAL_ORIGIN = 'https://portal.example.invalid';
 const APPROVAL_PURPOSE = 'approve-purchase';
-const SELLER_ENDPOINT = 'https://seller.example.test';
 const AUTHORITY = 'TEST-RUN-retained-lane0';
 const LISTING_HASH = 'e'.repeat(64);
 const PRICE = { amount: '2.5', amountOs: '2500000000' };
 const NODE_BLOCK = 7;
 // The node answers of `world.node.set(purchase, { hash, mode })`.
 const NODE_MODES = Object.freeze({ executed: { state: 'included', status: 'confirmed' }, pending: { state: 'pending', status: 'confirmed' },
-  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'included', status: 'failed' } });
+  'not-found': { state: 'unknown', status: 'confirmed' }, failed: { state: 'failed', status: 'failed' } });
 export const DAY_MS = 24 * 60 * 60 * 1000;
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -59,42 +63,59 @@ function createHold() {
   return { reached, release, take: async () => { entered(); await released; } };
 }
 
+// The source as a purchase flow gets it when another process sends: every member but `rpc`, registered as the source is.
+function withoutRpc(inner, members) {
+  const source = Object.freeze({ ...Object.fromEntries(Object.entries(inner).filter(([name]) => name !== 'rpc')), ...members?.(inner) });
+  registerHeldTransportFacade(source, inner);
+  return source;
+}
+
 // Each close runs once; a later call resolves with the first one's outcome.
 const closeOnce = (close) => { let closing = null; return () => (closing ??= Promise.resolve().then(close)); };
 
 /**
  * Builds the world. `handoffTtlMs` is the operations store's handoff lifetime; with `fileBacked` the purchase database is a
- * file beside the journal, so `restart()` reopens both. Returns the stores, both public factories, counters (stop reads,
+ * file beside the journal, so `restart()` reopens both. `pinVersion` is the source's pin label, `ownRpc: false` gives the purchase
+ * flow a source without `rpc`, with the members `sourceMembers(source)` replaced, and `signedLane` and `closePayment` are the protocol's relay
+ * reader and close, `nonceSlotProof` the service's config member. `existing`, `{ directory, wallet: { address } }`, opens the files of another process's file-backed world instead of
+ * making new ones, and leaves them. Returns the stores, `verifier`, both public factories, counters (stop reads,
  * buyer access, seller lookups, identity reads, journal gets, source journal `entries()` calls, broadcasts), the authority
  * fixture, `seedCommitted`, `handOff` (approval and handoff) and `issue(key, {createNonce})` (also the one-time guard),
  * `compose(options)` and `serviceWith(protocol)` for other compositions over the same stores, `holdJournalGet()`,
- * `holdEntries()`, `holdNodeRead()`, `failEntries()`, `node` (`set`, `answer`), `sendRecorded`, `claimRow`, `reportPortal`,
- * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity` and `chainNonce` are read live.
+ * `holdEntries()`, `holdNodeRead()`, `failEntries()`, `node` (`set`, `answer`), `sendRecorded`, `recordPasses`, `claimRow`, `reportPortal`,
+ * `reportWalletError`, `restart()`, `rows()` and `effects()`. `stop`, `observedIdentity`, `chainNonce`, `networkInfo`, `head` (the node's last block) and `sourceNonce` (what the
+ * source's node answers when it differs from the service's chain) are read live, and so is `clock`, the time the stores and both
+ * factories read. `binding` is their admission binding. `deadline` of `seedCommitted`, `handOff` and `issue` is the deadline of the purchase's signed Agreement.
  */
-export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false } = {}) {
+export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fileBacked = false, pinVersion, ownRpc = true, sourceMembers, signedLane, closePayment, nonceSlotProof, existing = null, buyerWallet } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const authority = createAuthorityFixture();
   const { binding, currentLocal } = await bindFixture({ readAuthority: async (scope) => ({ ...await authority.read(scope),
     participants: scope.participants.map((claim) => ({ claim, profile: binding.profile, modules: TESTNET_PROFILE_TP1.tuple })) }) });
   const admission = { binding, currentLocal };
-  const wallet = createEphemeralWallet(), seller = createEphemeralWallet();
-  const directory = mkdtempSync(join(tmpdir(), 'retained-native-lane-')), journalPath = join(directory, 'journal.sqlite');
+  const wallet = existing?.wallet ?? buyerWallet ?? createEphemeralWallet(), seller = createEphemeralWallet();
+  const directory = existing?.directory ?? mkdtempSync(join(tmpdir(), 'retained-native-lane-')), journalPath = join(directory, 'journal.sqlite');
   const databasePath = fileBacked ? join(directory, 'purchases.sqlite') : ':memory:';
   const counters = { stopReads: 0, buyerAccess: 0, sellerLookups: 0, identityReads: 0, journalGets: 0, entries: 0, broadcasts: 0 };
   const holds = { journalGet: null, entries: null, nodeRead: null, failEntries: false };
   const answers = new Map();
   let applyNode = () => {}, handles = [];
-  const world = { accountId: null, wallet, seller, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, authority };
+  const world = { price: PRICE, accountId: null, wallet, seller, verifier: null, directory, journalPath, counters, standIns, stop: false, observedIdentity: IDENTITY, chainNonce: 0, networkInfo: releaseNetworkInfo(), clock: NOW, authority, binding };
   const closeHandles = async () => { for (const close of handles) await close(); };
   t.after(async () => {
     for (const hold of [holds.journalGet, holds.entries, holds.nodeRead]) hold?.release();
-    try { await closeHandles(); } finally { rmSync(directory, { recursive: true, force: true }); }
+    try { await closeHandles(); } finally { if (!existing) rmSync(directory, { recursive: true, force: true }); }
   });
   const stopped = () => { counters.stopReads++; return world.stop; };
-  const verifier = { verify: async () => ({ transactable: true, payee: seller.address, price: PRICE, contentHash: LISTING_HASH, checks: [], evidence: { chainMode: 'public-chain-read' } }) };
-  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY,
-    anchor: { authority: AUTHORITY, readRetained() { throw new Error('TEST not used'); }, verifyReceipt() { throw new Error('TEST not used'); } } });
+  // The host's one Listing verifier, for prepare and the protocol's eligibility reads. A seller is reached only after a fresh
+  // eligibility read and its discovery read, so `sellerLookups` counts the fresh reads.
+  const verifier = { verify: async (query) => {
+    if (query.fresh) counters.sellerLookups++;
+    return { transactable: true, payee: seller.address, price: world.price, contentHash: LISTING_HASH, anchor: { kind: 'storage-program', locator: 'TEST-locator' }, checks: [], evidence: { chainMode: 'public-chain-read' } };
+  } };
+  world.verifier = verifier;
+  const commitment = createDevnetNativeCommitmentCapability({ authority: AUTHORITY });
 
   // Opens the journal (`mode`) and the purchase database, closing the journal again when the database cannot open.
   function openFiles(mode) {
@@ -117,12 +138,17 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       if (holds.failEntries) { holds.failEntries = false; throw new Error('TEST-entries-failed'); }
       return durable.entries();
     } };
-    const native = passiveNativeWorld({ journal: sourceJournal, onFetch: async (message) => {
+    const native = passiveNativeWorld({ journal: sourceJournal, pinVersion, onFetch: async (message) => {
       if (message === 'getTransactionStatus' && holds.nodeRead) { const hold = holds.nodeRead; holds.nodeRead = null; await hold.take(); }
+      if (message === 'getNetworkInfo') return Response.json({ result: 200, response: world.networkInfo });
+      // The source's node reports the same payer nonce as the service's chain, unless `sourceNonce` is set.
+      if (message === 'getLastBlockNumber' && world.head !== undefined) return Response.json({ result: 200, response: world.head });
+      return message === 'getAddressNonce' ? Response.json({ result: 200, response: world.sourceNonce ?? world.chainNonce }) : undefined;
     } });
+    const source = ownRpc ? native.source : withoutRpc(native.source, sourceMembers);
     applyNode(native);
     handles = [closeOnce(() => native.source.close()), closeOnce(() => durable.close()), closeOnce(() => db.close())];
-    const store = client.createSqlitePurchaseStore(), now = () => NOW;
+    const store = client.createSqlitePurchaseStore(), now = () => world.clock;
     const accounts = client.createLocalPurchaseAccount({ db, store, wallet: wallet.address, now });
     const ops = client.createPurchaseOperations({ db, store, handoffSecret: HANDOFF_SECRET, handoffTtlMs, now });
     const challenges = client.createPurchaseChallenges({ db, store, origin: APPROVAL_ORIGIN, purpose: APPROVAL_PURPOSE, ttlMs: 300_000, now });
@@ -140,22 +166,24 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       observePurchaseTransfer: async (hash, options) => answers.get(hash)?.observation ?? reader.observePurchaseTransfer(hash, options),
       observeTransfer: async (hash, options) => answers.get(hash)?.observation ?? reader.observeTransfer(hash, options),
       getTransaction: async (hash, options) => answers.get(hash)?.body ?? reader.getTransaction(hash, options),
+      observePassiveTransfer: reader.observePassiveTransfer, observeRetainedTransfer: reader.observeRetainedTransfer,
       findTransferAtNonce: (address, nonce, options) => reader.findTransferAtNonce(address, nonce, options) };
     const factoryOptions = ({ passiveOnly, withStop }) => ({ db, ops, coordinates, store, admission, now, ...(withStop ? { stopped } : {}),
       ...(passiveOnly ? { passiveOnly } : { feeCeilingOs: client.PAID_WRITE_FEE_CEILING_OS }) });
     // The public purchase service over these stores with `protocol`, which may be any object or null.
     const serviceWith = (protocol, { passiveOnly = false, withStop = true } = {}) => client.createPurchaseService({ ...factoryOptions({ passiveOnly, withStop }), accounts, verifier, chain, protocol,
-      challenges, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN } });
+      challenges, purposes: { APPROVE_PURCHASE: APPROVAL_PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: APPROVAL_ORIGIN, nonceSlotProof } });
     // Both public factories over these stores; `passiveOnly` omits the fee ceiling and the protocol's chain.
     const composeFactories = ({ passiveOnly = false, withStop = true } = {}) => {
       const protocol = client.createProtocolPurchases({ ...factoryOptions({ passiveOnly, withStop }), ...(passiveOnly ? {} : { chain }), ...RECEIPT_LIMITS, buyerAccess: { assertWallet() { counters.buyerAccess++; } },
-        dacsProtocol: { walletAgreement: { sourceCapability: native.source, network: 'testnet', rpcUrl: native.source.pins.endpoint, journal, bridgeFor: () => ({}) },
-          nativeSellerCommitment: commitment, nativeAgreementPayment: native.source, sellerEndpoint: () => { counters.sellerLookups++; return SELLER_ENDPOINT; } } });
+        listingVerifier: verifier, service: { kind: 'fixed-text' },
+        dacsProtocol: { walletAgreement: { sourceCapability: source, network: 'testnet', rpcUrl: source.pins.endpoint, journal, bridgeFor: () => ({}) },
+          nativeSellerCommitment: commitment, nativeAgreementPayment: source, ...(signedLane === undefined ? {} : { signedLane }), ...(closePayment === undefined ? {} : { closePayment }) } });
       return { protocol, service: serviceWith(protocol, { passiveOnly, withStop }) };
     };
     Object.assign(world, { db, ops, coordinates, accountId: accounts.accountId, native, journal, durable, chain, serviceWith, compose: composeFactories }, composeFactories());
   }
-  compose(openFiles('create'));
+  compose(openFiles(existing ? 'open' : 'create'));
 
   // Closes the source, the journal and the database, reopens both files and composes everything again over them; the
   // wallet and seller identities stay. Only with `fileBacked`.
@@ -169,32 +197,44 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
 
   // A native purchase in `status` with its retained Agreement and seller commitment, as commitment readback leaves it,
   // and its CREATE's broadcast-accepted wallet lane at `createNonce`.
-  world.seedCommitted = async (key, { status = 'awaiting_approval', createNonce = 1, expiresAt = iso(NOW + 1_800_000) } = {}) => {
-    const jobId = generateCanonicalJobId(), logicalAddress = fixedPriceAgreementLogicalAddress(jobId), txHash = sha256Hex(`TEST-create:${key}`);
+  world.seedCommitted = async (key, { listingId = 'TEST-listing', status = 'awaiting_approval', createNonce = 1, expiresAt = iso(NOW + 1_800_000), deadline } = {}) => {
+    const jobId = generateCanonicalJobId(), logicalAddress = fixedPriceAgreementLogicalAddress(jobId);
+    const debit = { type: 'balance', operation: 'remove', account: wallet.address, amount: 1 };
+    const content = { from: wallet.address, nonce: createNonce, to: logicalAddress, transaction_fee: { network_fee: 1, rpc_fee: 1, additional_fee: 0 },
+      gcr_edits: [debit, { type: 'storageProgram' }, debit, { type: 'nonce', operation: 'add', amount: 1 }] };
+    const txHash = sha256Hex(JSON.stringify(content));
     const receipt = anchorReceipt({ logicalAddress, writer: wallet.claim, txHash, nonce: createNonce });
-    const terms = { buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: PRICE, network: 'testnet', rail: 'demos-native:DEM',
-      listing: { listingId: 'TEST-listing', version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
+    const terms = { approvalExpiresAt: expiresAt, buyer: { accountId: world.accountId, wallet: wallet.address }, seller: { claim: seller.claim, payee: seller.address }, price: world.price, network: 'testnet', rail: 'demos-native:DEM',
+      listing: { listingId, version: 1, contentHash: LISTING_HASH }, domain: { network: 'testnet', rail: 'demos-native:DEM', mode: 'public-chain-read', chainIdentity: IDENTITY },
       protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, jobId, transportBinding: world.native.source.transportBinding } };
     const commitmentAddress = finalityCommitmentAddress(jobId);
     const sellerCommitment = { address: commitmentAddress, contentHash: sha256Hex(`TEST-commitment:${key}`), signer: seller.claim, committedAt: iso(NOW - 90_000), verifiedAt: iso(NOW - 60_000), substrate: 'source-native-one-node' };
-    const agreement = { artifact: { jobId }, hash: receipt.contentHash, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: receipt.contentHash },
-      anchorReceipt: receipt, signedProjection: { hash: txHash }, terms: { payee: seller.address, price: { amountOs: PRICE.amountOs } } };
+    const agreement = { artifact: { jobId, ...(deadline === undefined ? {} : { terms: { deadline } }) }, hash: receipt.contentHash, ref: { anchor: { kind: 'storage-program', locator: logicalAddress }, contentHash: receipt.contentHash },
+      anchorReceipt: receipt, signedProjection: { hash: txHash, content }, terms: { payee: seller.address, price: { amountOs: world.price.amountOs } } };
     const state = { preparedVerification: { evidence: { chainMode: 'public-chain-read' } },
       protocol: { stage: 'seller-committed', agreement, commitment: sellerCommitment, chainReadback: { [commitmentAddress]: { hash: sha256Hex(`TEST-commit-create:${key}`) } },
-      sellerReceipt: { agreementHash: receipt.contentHash, reservedMaximumOs: String(BigInt(PRICE.amountOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.payFeeCeilingOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.anchorFeeCeilingOs)) } } };
+      sellerReceipt: { agreementHash: receipt.contentHash, reservedMaximumOs: String(BigInt(world.price.amountOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.payFeeCeilingOs) + BigInt(RECEIPT_LIMITS.receiptFeeCeilings.anchorFeeCeilingOs)) } } };
     const { operation } = world.ops.createIdempotent({ accountId: world.accountId, kind: 'purchase', idempotencyKey: key, request: { key }, status, terms, termsHash: sha256Hex(`TEST-terms:${key}`), state, expiresAt, jobId });
     standIns.agreements.set(logicalAddress, receipt);
     standIns.commitments.set(jobId, { contentHash: sellerCommitment.contentHash, signer: sellerCommitment.signer, committedAt: sellerCommitment.committedAt });
     const lane = walletLane({ network: 'testnet', chainIdentity: IDENTITY, address: wallet.address });
-    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content: { from: wallet.address, nonce: createNonce } } });
+    await world.journal.put(walletLaneKey(lane), { lane, stage: 'broadcast-accepted', nonce: createNonce, hash: txHash, signedTransaction: { hash: txHash, content } });
     world.chainNonce = createNonce;
     return { operationId: operation.id, token: world.ops.handoffTokenFor(operation.id), key: lane, txHash, createNonce };
   };
 
   // The buyer approves and the active handoff runs, as the portal calls it; the guard is not yet issued.
-  world.handOff = async (key, options) => {
+  world.handOff = async (key, options, earlier) => {
     const purchase = await world.seedCommitted(key, options);
     const request = { operationId: purchase.operationId, token: purchase.token };
+    if (earlier) {
+      await assert.rejects(world.service.issueApprovalChallenge({ ...request, address: wallet.address }), error => {
+        assert.equal(error.code, 'open_paid_order');
+        assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlier.operationId]);
+        return true;
+      });
+      await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] });
+    }
     const challenge = await world.service.issueApprovalChallenge({ ...request, address: wallet.address });
     const handoff = await world.service.approve({ ...request, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) });
     if (!handoff.payload) throw new Error(`TEST handoff refused: ${handoff.refused ?? handoff.operation.status}`);
@@ -205,8 +245,8 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   };
 
   // After the handoff, the active lane read issues the one-time wallet guard once.
-  world.issue = async (key, options) => {
-    const purchase = await world.handOff(key, options);
+  world.issue = async (key, options, earlier) => {
+    const purchase = await world.handOff(key, options, earlier);
     const request = { operationId: purchase.operationId, token: purchase.token };
     const guard = await world.service.nativePaymentLane({ ...request, key: purchase.key });
     const issued = world.ops.get(world.accountId, purchase.operationId);
@@ -217,17 +257,35 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     return { ...purchase, guard: guard.record, expectedNonce: world.coordinates.get(purchase.operationId).expectedNonce };
   };
 
-  // The node answers one canonical transfer of the purchase's saved tuple under `hash`: executed, pending, not-found or failed.
+  // The purchase's transfer as the wallet signs it: `{ hash, content, signature }` with its true hash. `change` replaces members of the
+  // content, as another transfer of the same purchase has them. A test that counts the wallet's own signatures does not see these.
+  const { signHex } = wallet;
+  const payment = (purchase) => walletPaymentContent(world.coordinates.get(purchase.operationId).payload.content);
+  world.signedTransfer = (purchase, change = {}) => {
+    const tx = signedTransaction({ ...payment(purchase), ...change }, signHex);
+    if (tx.content.from === wallet.address) return tx;
+    // With another signing key the account owner's signature is beside the primary one.
+    return { ...tx, signature: { type: 'falcon', data: '01' }, ed25519_signature: tx.signature.data };
+  };
+  const signatureOf = (hash) => ({ type: 'ed25519', data: signHex(hash) });
+
+  // The node answers one transfer under `hash`: executed, pending, not-found or failed, as version 1.0.0-rc.33 does. Its `content` is the purchase's saved tuple
+  // unless a test gives another, and its signature is the wallet's over `hash` unless a test gives the one that was sent.
   const node = {
-    set(purchase, { hash, mode = 'executed' }) {
+    set(purchase, { hash, mode = 'executed', content = payment(purchase), signature = signatureOf(hash), ed25519_signature }) {
       const answer = NODE_MODES[mode];
       if (!answer) throw new Error(`TEST unknown node mode ${mode}`);
-      const content = transferContent(world.coordinates.get(purchase.operationId));
       applyNode = (native) => {
-        native.transaction = { hash, content: structuredClone(content), status: answer.status, blockNumber: NODE_BLOCK };
+        const record = { status: answer.status, blockNumber: NODE_BLOCK };
+        native.transaction = mode === 'failed'
+          ? nodeTransactionAnswer({ hash, content, signature }, { ...record, ed25519_signature: ed25519_signature ?? null })
+          : { hash, content: structuredClone(content), signature: { ...signature }, ed25519_signature, ...record };
         native.block.content.ordered_transactions = [hash];
-        native.statusAnswer = answer.state === 'included' ? { state: 'included', blockNumber: NODE_BLOCK } : { state: answer.state };
+        native.statusAnswer = mode === 'failed' ? nodeInclusionAnswer(native.transaction, { state: answer.state })
+          : answer.state === 'included' ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
       };
+      // A payment that failed in a block used its number.
+      if (mode === 'failed') world.chainNonce = Math.max(world.chainNonce, content.nonce);
       applyNode(world.native);
     },
     // The service chain's observation and body for `hash`, in place of the source reader's.
@@ -236,13 +294,21 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
   world.node = node;
 
   // The rows the native transport leaves when the wallet sends the purchase's payment: the lane row, then the intent row.
-  world.sendRecorded = async (purchase, { stage = 'broadcast-accepted', hash, nonce, laneOnly = false } = {}) => {
+  world.sendRecorded = async (purchase, { stage = 'broadcast-accepted', hash, nonce, laneOnly = false, content = payment(purchase), signature = signatureOf(hash) } = {}) => {
     const coords = world.coordinates.get(purchase.operationId);
-    const content = transferContent({ ...coords, expectedNonce: nonce ?? coords.expectedNonce });
-    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content }, networkBinding: await world.native.source.observeBinding() };
+    if (nonce !== undefined) content = { ...content, nonce };
+    const row = { stage, hash, nonce: content.nonce, signedTransaction: { hash, content, signature }, networkBinding: await world.native.source.observeBinding() };
     await world.durable.put(nativeWalletLaneKey(world.native.source.pins, coords.from), row);
     if (!laneOnly) await world.durable.put(`devnet/native-transfer/${hash}`, row);
     return row;
+  };
+  // Appends `[passId, state]` records of one signed transaction to the payer lane's dispatch history, as the effect boundary does.
+  world.recordPasses = async (transaction, passes, { operationId = 'TEST-lease', signedUnder = world.native.source.pins.pinVersion } = {}) => {
+    const history = createEffectHistory({ journal: world.durable }), text = JSON.stringify(transaction);
+    for (const [passId, state] of passes) {
+      await history.append({ lane: nativeWalletLaneKey(world.native.source.pins, wallet.address), artifactHash: sha256Hex(text), passId, state, operationId, pinVersion: signedUnder,
+        ...(state === 'signed' ? { bytes: Buffer.from(text).toString('base64') } : {}) });
+    }
   };
   // A live signature-lease claim on the purchase's transfer, as the transport keeps it for a lease.
   world.claimRow = async (purchase, { expiresInMs = 60_000 } = {}) => {

@@ -302,6 +302,7 @@ export {
 } from "./substrate/demosWriteJournal.js";
 export {
   createFsDemosWriteJournal,
+  readFsDemosWriteJournal,
   type FsDemosWriteJournalOptions,
 } from "./substrate/demosWriteJournalFs.js";
 export {
@@ -315,6 +316,19 @@ export {
   type DemosAnchorReceiptProof,
   type DemosPortableAnchorReceiptInput,
 } from "./substrate/demosWriteEvidence.js";
+export {
+  rebuildDemosSignedTransaction,
+  withSignedReferenceBlock,
+  type DemosReferenceBlockInput,
+  type DemosSignedTransactionInput,
+} from "./substrate/demosSignedContent.js";
+export {
+  decodeDemosCommittedInclusion,
+  decodeDemosUnknownTransactionStatus,
+  withoutDemosFailureText,
+  type DemosCommittedInclusion,
+  type DemosUnknownTransactionStatus,
+} from "./substrate/demosTransactionStatus.js";
 // Pure error value: exporting this directly does not eagerly load demosdk.
 export { AnchorWaitError } from "./substrate/AnchorWaitError.js";
 export { DemosChainIdentityError } from "./substrate/demosChainIdentity.js";
@@ -1431,11 +1445,14 @@ export {
   type D402PaymentRequirement,
   type D402SettlementResult,
   createPayDemRail,
+  PAY_DEM_UNCONFIRMED_AFTER_DEADLINE,
   PayDemIncludedNonceVisibilityError,
   payDemConfirmedNonceSlot,
   payDemConfirmedTotalDebitOs,
   payDemSettle,
   payDemSettleCore,
+  payDemUnbegunHoldEnd,
+  payDemUnbegunHoldEvidenceHash,
   withRecoveredAttempts,
   type PayDemRail,
   type PayDemRailResult,

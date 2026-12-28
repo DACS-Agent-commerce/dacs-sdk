@@ -111,5 +111,5 @@ export function native(t, { stabilised = false } = {}) {
     assert.equal(result.noResend, true);
     return messages.includes('getTransactionStatus');
   };
-  return { transport, replies, heights, recover, effects: () => effects };
+  return { transport, transportOwner, journal, replies, heights, recover, effects: () => effects };
 }

@@ -18,7 +18,7 @@ const policyInputs=(resolvePurchase,change={})=>({address,seller,sourceBinding,a
 async function fixture(t,resolvePurchase=()=>null,{limits={},ledgerRetryMs}={}){
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-regression-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  const evidencePath=join(dir,'ledger');
- const settings={maxTotalOs:'10000000000',evidencePath,now:()=>T0};
+ const settings={maxTotalOs:'10000000000',evidencePath,now:()=>T0,sellerApproval:{mode:'manual'}};
  const policyFor=(resolve=resolvePurchase)=>createExactOperatorApproval({...settings,sellerApproval:{mode:'policy',...limits},policy:policyInputs(resolve),...(ledgerRetryMs?{ledgerRetryMs}:{})});
  return {p:policyFor(),policyFor,evidencePath,settings,read:async()=>parsePolicyLedger(await readFile(evidencePath,'utf8'))};
 }
@@ -73,13 +73,13 @@ test('C-2 real seller projection reaches manual approval and confirms an unpaid 
 test('a manual approval whose ledger is two missing directories deep is refused when it is created, before any prompt',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-ledger-depth-'));t.after(()=>rm(dir,{recursive:true,force:true}));
  let prompts=0;
- assert.throws(()=>createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'missing','leaf','ledger'),authorize:()=>{prompts++;return true;}}),/approval ledger directory .*cannot be created/);
+ assert.throws(()=>createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'missing','leaf','ledger'),sellerApproval:{mode:'manual'},authorize:()=>{prompts++;return true;}}),/approval ledger directory .*cannot be created/);
  assert.equal(prompts,0);assert.equal(existsSync(join(dir,'missing')),false);
 });
 
 test('a manual approval whose ledger directory is missing but whose parent exists is created without creating the directory',async t=>{
  const dir=await mkdtemp(join(tmpdir(),'TEST-approval-ledger-leaf-'));t.after(()=>rm(dir,{recursive:true,force:true}));
- createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'leaf','ledger'),authorize:()=>true});
+ createExactOperatorApproval({maxTotalOs:'10000000000',evidencePath:join(dir,'leaf','ledger'),sellerApproval:{mode:'manual'},authorize:()=>true});
  assert.equal(existsSync(join(dir,'leaf')),false);
 });
 
@@ -384,7 +384,7 @@ test('in policy mode a Listing whose manual approval keeps no record of its answ
 test('a shutdown that ends a held manual answer releases the attempt and keeps the closing error',async t=>{
  const f=await fixture(t),closing=Object.assign(new Error('TEST closing'),{code:'operator_closing'});
  await assert.rejects(composeSellerApproval({mode:'policy',policy:f.p,manual:()=>{throw closing;}})(requestFor({artifactKind:'CompositeVerificationRecord'})),closing);
- assert.equal([...(await f.read()).attempts.values()][0].reason,'operator-released');
+ assert.equal([...(await f.read()).attempts.values()][0].reason,'manual-undecided','an answer that ended undecided is neither a release nor a decline');
 });
 for(const [label,change] of [['message',v=>{v.response.data.message='x'.repeat(2_000_000);}],['oversized hash',v=>{v.response.data.transaction.hash='x'.repeat(2_000_000);}],
  ['object hash',v=>{v.response.data.transaction.hash={a:'y'.repeat(1_000_000)};}]])test(`a confirmation retains the executed transaction it checked, not the node's ${label} (rvc C-2, cold F1, rvd D-2)`,async t=>{
@@ -571,25 +571,41 @@ const policyWith=(f,limits,resolve=purchase)=>createExactOperatorApproval({...f.
 async function spentWrites(f,count){for(let i=0;i<count;i++){const r=payDem();assert.equal(await f.p.prepare(r),true);await f.p.settle(r,'spent');}}
 const signLines=async(f)=>(await f.read()).rows.filter(row=>row.signAuthorized).length;
 const TOTAL_OS=BigInt(payDem().content.debit.totalOs);
-for(const [label,limits,hold,spent] of [
- ['a fee-cap hold under a one-write hourly limit',{maxWritesPerHour:1,maxWriteTotalOs:'1000000000'},'write-fee-cap',1],
- ['an hourly write-limit hold over the hourly DEM limit',{maxWritesPerHour:1,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-write-limit',1],
- ['a job write-limit hold at the hourly write limit',{maxWritesPerHour:6},'job-write-limit',6]])
- test(`a manual yes for ${label} is refused at the sign gate`,async t=>{
-  const f=await fixture(t,purchase);await spentWrites(f,spent);const signed=await signLines(f),p=policyWith(f,limits),r=payDem();
-  const decision=await p.decide(r);assert.equal(decision.outcome,'held');assert.equal(decision.reason,hold);
-  assert.equal(await p.authorizeHeld(r,true),'refused');
-  assert.equal(await signLines(f),signed);assert.equal((await f.read()).attempts.get(decision.attemptId).reason,'confirmation-refused');
+for(const [label,limits,full,spent] of [
+ ['over the fee cap at the hourly write limit',{maxWritesPerHour:1,maxWriteTotalOs:'1000000000'},'hourly-write-limit',1],
+ ['at the hourly write limit over the hourly DEM limit',{maxWritesPerHour:1,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-dem-limit',1],
+ ['at the job write limit and the hourly write limit',{maxWritesPerHour:6},'hourly-write-limit',6]])
+ test(`a paid write ${label} waits for the limit a manual yes could not waive: nobody is asked, no attempt opens and nothing is signed`,async t=>{
+  const f=await fixture(t,purchase);await spentWrites(f,spent);const signed=await signLines(f);let prompts=0;
+  const a=composeSellerApproval({mode:'policy',policy:policyWith(f,limits),manual:()=>{prompts++;return true;}});
+  await assert.rejects(a(payDem()),{code:'operator_closing',detail:full});
+  assert.equal(prompts,0);assert.equal(await signLines(f),signed);assert.equal((await f.read()).attempts.size,0);assert.equal((await lastLine(f)).policyReason,full);
  });
-test('a composer asks once about a fee-cap hold over the hourly write limit and approves nothing',async t=>{
- const f=await fixture(t,purchase);await spentWrites(f,1);let prompts=0;
- assert.equal(await composeSellerApproval({mode:'policy',policy:policyWith(f,{maxWritesPerHour:1,maxWriteTotalOs:'1000000000'}),manual:()=>{prompts++;return true;}})(payDem()),false);
- assert.equal(prompts,1);assert.equal((await openSignRows(f)).length,0);
-});
 test('a manual yes for a fee-cap hold with room under the hourly limit is signed',async t=>{
  const f=await fixture(t,purchase);await spentWrites(f,1);const p=policyWith(f,{maxWritesPerHour:2,maxWriteTotalOs:'1000000000'}),r=payDem();
  assert.equal((await p.decide(r)).reason,'write-fee-cap');assert.equal(await p.authorizeHeld(r,true),'signed');
 });
+for(const [label,limits,expected] of [
+ ['hourly write limit',{maxWritesPerHour:1},'hourly-write-limit'],
+ ['hourly DEM limit',{maxWritesPerHour:2,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-dem-limit']])
+ test(`a commitment at the ${label} is deferred with operator_closing and approved once the hour clears`,async t=>{
+  let currentNow=T0,prompts=0;
+  const f=await fixture(t,()=>({...unpaid(),prePaymentOpen:true})),first=requestFor({artifactKind:'FinalityCommitmentRecord'}),commitment=requestFor({artifactKind:'FinalityCommitmentRecord',job:JOBS[1],nonce:2});
+  assert.equal(await f.p.prepare(first),true);await f.p.settle(first,'spent');
+  const p=createExactOperatorApproval({...f.settings,now:()=>currentNow,sellerApproval:{mode:'policy',...limits},
+   policy:policyInputs(jobId=>jobId===JOBS[1]?{...unpaid(),jobId:JOBS[1],paymentObserved:false,paymentTxRef:null,prePaymentOpen:true}:purchase())});
+  const a=composeSellerApproval({mode:'policy',policy:p,manual:()=>{prompts++;return true;}});
+  const signedBefore=await signLines(f);
+  await assert.rejects(a(commitment),{code:'operator_closing',detail:expected});
+  await assert.rejects(a(commitment),{code:'operator_closing',detail:expected});
+  assert.deepEqual([prompts,await signLines(f),(await f.read()).attempts.size],[0,signedBefore,0]);
+  assert.equal((await lastLine(f)).policyReason,expected);
+  const refusals=(await f.read()).rows.filter(row=>row.decision==='rejected'&&row.jobId===JOBS[1]).length;
+  assert.equal(refusals,1,'repeated waits log once');
+  currentNow=T0+3_600_000;
+  assert.equal(await a(commitment),true);
+  assert.equal(await signLines(f),signedBefore+1);
+ });
 
 // stop() ends every wait on injected code inside a policy operation, with nothing decided or written.
 function hangingResolver(answer=()=>null){

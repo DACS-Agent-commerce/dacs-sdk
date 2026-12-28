@@ -14,6 +14,7 @@ import { createPaymentBarrier, createSellerSessionHostWorld, listingAdmissionOve
 
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { isSellerWalletSession } = await import('../src/devnet-demo/seller-wallet-session.mjs');
+const { refusedForAnotherOrder } = await import('./helpers/settlement-contest.mjs');
 
 // Each test runs several host worlds and full jobs; a hold that never ends fails the test here instead of hanging the run.
 const LANE_TEST = Object.freeze({ timeout: 300_000 });
@@ -189,7 +190,7 @@ async function vetCheckRun(t, role) {
   return result;
 }
 
-test('over the registered production seller port, a second payment claim reaches the same settlement while the first job\'s CREATE is parked, and a repeated commitment request starts no second CREATE', LANE_TEST, async (t) => {
+test('over the registered production seller port, a second job claims the first job\'s transfer while the first job\'s CREATE is parked: the first is delivered and the second refused, and a repeated commitment request starts no second CREATE', LANE_TEST, async (t) => {
   let calibration;
   await t.test('an unchanged job in another fresh world measures the commitment and delivery evidence windows', async (control) => {
     const world = await hostWorld(control);
@@ -226,33 +227,30 @@ test('over the registered production seller port, a second payment claim reaches
   const parkedWithBUnbound = 'parked with B unbound: A reached its held CREATE while B waits at its barrier with no claim';
   const reached = await Promise.race([hold.reached,
     payingA.then((answer) => assert.fail(`${parkedWithBUnbound}; A's payment ended unparked instead: ${JSON.stringify(answer.body)}`))]);
-  assert.deepEqual(world.settlementRow(shared.settlementId), { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] }, parkedWithBUnbound);
+  const claimA = { job: a.jobId, contested: false, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }] };
+  assert.deepEqual(world.settlementRow(shared.settlementId), claimA, parkedWithBUnbound);
   assert.equal(answeredB.settled, false, 'B\'s payment request is still waiting at its barrier');
 
-  // B binds the shared settlement while A stays parked. B's answer waits for A's CREATE pass, so it is read after A's release.
+  // B claims the shared settlement while A stays parked: for the whole bound the settlement stays A's alone.
   const whileParked = world.trace.events().length;
   barrier.release();
-  const contested = { job: a.jobId, contested: true, claims: [{ jobId: a.jobId, phaseIndex: 2, hasClaimBody: true }, { jobId: b.jobId, phaseIndex: 2, hasClaimBody: true }] };
-  assert.deepEqual(await rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.claims.length === 2), contested, 'B\'s claim bound the settlement');
-  assert.equal(answeredA.settled, false, 'A was still parked when B bound');
+  await assert.rejects(rowWithin(() => world.settlementRow(shared.settlementId), (row) => row?.contested || row?.claims.length !== 1 || answeredA.settled),
+    /no seller-state row matched/, 'B\'s claim bound nothing while A was parked');
 
-  // A's final check refuses the collided settlement: one signature and one confirmTx, no broadcastTx, no evidence.
+  // A's final check passes: one signature, one confirmTx and one broadcastTx.
   const recording = recordCreateCheckRefusals(t);
-  assert.deepEqual(await hold.release({ ending: 'refusal' }), { ending: 'refusal', index: calibration.evidence.index, length: calibration.evidence.length });
+  assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.evidence.index, length: calibration.evidence.length });
   const [answerA, answerB] = await Promise.all([payingA, payingB]);
-  // The route and the journal answer A's refused CREATE as uncertain whatever refused it, so its cause is read from the refusals of
-  // the CREATE pass's own check: one, and settlement_collision. A CREATE that ended another way, at its read deadline for one,
-  // never reaches that refusal, and the answer builder's own settlement_collision is not recorded.
-  const refusals = recording.stop();
-  assert.deepEqual(refusals.map(({ code }) => code), ['settlement_collision'], `A's CREATE check refused for settlement_collision: ${JSON.stringify(refusals)}`);
+  assert.deepEqual(recording.stop(), [], 'no CREATE check refused');
   const sentA = sentAt(world, evidenceA);
-  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 0 }, 'A\'s evidence CREATE was confirmed and not sent');
-  assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), [], 'neither B nor A\'s refused CREATE approved, signed or sent anything more');
-  // A CREATE refused after its confirmTx leaves its outcome open to the route, which answers it as uncertain.
-  assert.deepEqual([answerA.status, answerA.body.error], [503, 'operation_uncertain'], `A's payment answer: ${JSON.stringify(answerA.body)}`);
-  assert.equal(answerB.body.reason, 'settlement-collision', `B's claim is answered settlement-collision: ${JSON.stringify(answerB.body)}`);
+  assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 1 }, 'A\'s evidence CREATE was confirmed and sent once');
+  assert.deepEqual(effectsIn(world.trace.events().slice(whileParked)), ['node:broadcastTx'], 'after the park nothing but A\'s evidence was approved, signed or sent');
+  assert.deepEqual([answerA.status, answerA.body.delivery?.status, answerA.body.delivery?.evidencePublication], [200, 'delivered', 'native-read-back'], `A's payment answer: ${JSON.stringify(answerA.body)}`);
+  assert.deepEqual([answerB.status, answerB.body], [200, refusedForAnotherOrder(a.jobId)], `B's claim is refused: ${JSON.stringify(answerB.body)}`);
+  assert.deepEqual(world.settlementRow(shared.settlementId), claimA, 'the settlement is still A\'s alone');
+  await assertNoCreateOf(world, b);
   assert.equal(signaturesOfConfirm(world, world.node.confirms.indexOf(sentA.confirmed[0])), 1, 'A\'s evidence CREATE was signed once');
-  assert.equal([...world.node.applied.values()].some((tx) => addressOf(tx) === evidenceA), false, 'A\'s delivery evidence is not on the node');
+  assert.equal([...world.node.applied.values()].filter((tx) => addressOf(tx) === evidenceA).length, 1, 'A\'s delivery evidence is on the node once');
   assert.deepEqual(reached, { logicalAddress: evidenceA, txHash: sentA.confirmed[0].hash, index: calibration.evidence.index }, 'the held read is that CREATE\'s, by its own confirmTx');
 
   // Each commitment is one CREATE at its own address: one confirmTx and one broadcastTx of the same transaction, A's and B's apart.
@@ -347,7 +345,7 @@ describe('each ordinary Vet artifact CREATE refuses before its signature and tra
   });
 });
 
-test('on the Deliverable CREATE, a second admissible claim for the same settlement waits through the final authority cut, the Deliverable is sent once, and only then is the second claim refused settlement-collision with no Deliverable or evidence of its own', LANE_TEST, async (t) => {
+test('on the Deliverable CREATE, another job\'s claim of the same settlement waits through the final authority cut, the Deliverable is sent once and the first job delivered, and only then is the other claim refused with no Deliverable or evidence of its own', LANE_TEST, async (t) => {
   const calibration = await unchangedCalibration(t, 'deliverable');
   const run = await parkedBehindHeldClaim(t, 'deliverable', calibration);
   const { world, a, b, shared, hold } = run;
@@ -362,14 +360,15 @@ test('on the Deliverable CREATE, a second admissible claim for the same settleme
   const answeredAtBroadcast = [];
   world.trace.onEvent({ event: 'node:broadcastTx' }, () => { answeredAtBroadcast.push(run.answeredB.settled); });
   assert.deepEqual(await hold.release({ ending: 'broadcast' }), { ending: 'broadcast', index: calibration.index, length: calibration.length });
-  const [, answerB] = await Promise.all([run.payingA, run.payingB]);
+  const [answerA, answerB] = await Promise.all([run.payingA, run.payingB]);
   const sentA = sentAt(world, deliverableA);
   assert.deepEqual({ confirmed: sentA.confirmed.length, broadcast: sentA.broadcast.length }, { confirmed: 1, broadcast: 1 }, 'A\'s Deliverable was confirmed and sent once');
   assert.equal(sentA.confirmed[0].hash, sentA.broadcast[0].hash);
   assert.equal(signaturesOfConfirm(world, world.node.confirms.indexOf(sentA.confirmed[0])), 1, 'A\'s Deliverable was signed once');
   assert.deepEqual(answeredAtBroadcast, [false], 'B was unanswered when A\'s Deliverable was sent');
   assert.equal((await world.port.artifactAnchor.readRetained({ logicalAddress: deliverableA, artifactKind: 'Deliverable' })).status, 'present', 'A\'s Deliverable reads back');
-  assert.equal(answerB.body.reason, 'settlement-collision', `B's answer: ${JSON.stringify(answerB.body)}`);
+  assert.deepEqual([answerA.status, answerA.body.delivery?.status, answerA.body.delivery?.evidencePublication], [200, 'delivered', 'native-read-back'], `A's answer: ${JSON.stringify(answerA.body)}`);
+  assert.deepEqual([answerB.status, answerB.body], [200, refusedForAnotherOrder(a.jobId)], `B's answer: ${JSON.stringify(answerB.body)}`);
   await assertNoCreateOf(world, b);
   const afterPark = world.node.confirms.slice(world.node.confirms.indexOf(sentA.confirmed[0])).map(addressOf);
   assert.ok(afterPark.every((address) => [deliverableA, deliveryEvidenceAddress(a.jobId)].includes(address)), `only A's CREATEs were confirmed after the park: ${afterPark.join(', ')}`);

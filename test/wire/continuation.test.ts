@@ -149,7 +149,6 @@ describe("the seller checks the job's finalized commitment on every payment and 
       ["no receipt", { commitment: { ...x.commitment(), anchorReceipt: null } }, "continuation_commitment_invalid", 500],
       ["a receipt that is not a record", { commitment: { ...x.commitment(), anchorReceipt: "finalized" } }, "continuation_commitment_invalid", 500],
       ["no transaction reference", { commitment: { ...x.commitment(), anchorTxRef: "tx" } }, "continuation_commitment_invalid", 500],
-      ["a receipt time past the skew", { commitment: x.commitment({ committedAt: NOW + 30_001 }) }, "continuation_commitment_invalid", 500],
       // CA-7: a correctly anchored seller record, for an Agreement the parties did not both sign.
       ["no Agreement", { agreement: undefined }, "continuation_agreement_invalid", 500],
       ["an Agreement the buyer never signed", { agreement: neverSignedByBuyer.agreement, commitment: sellerRecordFor(neverSignedByBuyer), retained: { ...x.retained, agreementHash: neverSignedByBuyer.agreementHash } }, "continuation_agreement_invalid", 500],
@@ -192,6 +191,14 @@ describe("the seller checks the job's finalized commitment on every payment and 
       expect((await checkAndReserve(await open(), { ...await x.check(path), ...extra, requestJournal: await journals.open(), ...given } as wire.RequestCheck)).readbackOnly).toBe(false);
     }
     expect(journals.reservations()).toHaveLength(2);
+  });
+
+  it.each(CONTINUING)("%s continues a purchase whose commitment block is ahead of the seller's clock, direct and delegated", async (path) => {
+    const x = await world();
+    for (const [mode, open, extra] of modes(x, path)) {
+      expect((await checkAndReserve(await open(), { ...x.check(path), ...extra, requestJournal: testJournal(),
+        commitment: received(x.commitment({ committedAt: NOW + 300_000 })) } as wire.RequestCheck)).effect, mode).toMatchObject({ state: "new" });
+    }
   });
 
   it("asks the receipt reader every time, with an owned frozen copy of the anchored commitment", async () => {
@@ -864,8 +871,8 @@ describe("an effect is reserved only in the SDK's durable journal", { timeout: 6
     const another = signedAgreement({ buyer: x.buyer, seller: x.seller, jobId: JOB, listingPin: PIN, generatedAt: NOW - 30_000 });
     expect(another.agreementHash).not.toBe(x.agreementHash);
     /** The same job and route under the Agreement the host retained first, or under another one it retained later. */
-    const at = async (path: string, journal: wire.WireRequestJournal, changed: boolean) => (await checkAndReserve(
-      (await x.direct({ ...x.request(path), ...(changed ? { agreementHash: another.agreementHash } : {}) })),
+    const at = async (path: string, journal: wire.WireRequestJournal, changed: boolean, requestNonce = nonce()) => (await checkAndReserve(
+      (await x.direct({ ...x.request(path, "{}", requestNonce), ...(changed ? { agreementHash: another.agreementHash } : {}) })),
       { ...x.check(path), requestJournal: journal, ...(changed ? {
         retained: { ...x.retained, agreementHash: another.agreementHash, ...stageAllocation(path) }, agreement: received(another.agreement),
         commitment: received(x.commitment({ agreementHash: another.agreementHash })),
@@ -873,21 +880,50 @@ describe("an effect is reserved only in the SDK's durable journal", { timeout: 6
     const mismatch = expect.objectContaining({ code: "peer_operation_mismatch", status: 409 });
     for (const path of [P.proposals, ...CONTINUING]) {
       const journal = wire.openWireRequestJournal(directory);
+      const before = wire.listWireNonceKeys(journal).length;
       const first = (await at(path, journal, false)).effect!;
       expect(first.state, path).toBe("new");
-      // Held by the first attempt: another Agreement is refused, not told to wait or given its own operation.
+      const bound = wire.listWireNonceKeys(journal);
+      expect(bound, path).toHaveLength(before + 1);
       await expect(Promise.resolve().then(async () => (await at(path, journal, true))), path).rejects.toThrowError(mismatch);
+      expect(wire.listWireNonceKeys(journal), path).toEqual(bound);
       wire.completeWireEffect(journal, first, { status: 200, text: `{"path":"${path}"}` });
       await expect(Promise.resolve().then(async () => (await at(path, journal, true))), path).rejects.toThrowError(mismatch);
+      expect(wire.listWireNonceKeys(journal), path).toEqual(bound);
       // A restarted worker reads the same binding from the directory.
-      const reopened = wire.openWireRequestJournal(directory);
-      await expect(Promise.resolve().then(async () => (await at(path, reopened, true))), path).rejects.toThrowError(mismatch);
-      expect((await at(path, reopened, false)).effect, path).toMatchObject({ state: "completed", operationId: first.operationId, outcome: { status: 200, text: `{"path":"${path}"}` } });
+      const reopened = wire.openWireRequestJournal(directory), requestNonce = nonce();
+      expect(wire.listWireNonceKeys(reopened), path).toEqual(bound);
+      await expect(at(path, reopened, true, requestNonce), path).rejects.toThrowError(mismatch);
+      expect(wire.listWireNonceKeys(reopened), path).toEqual(bound);
+      expect((await at(path, reopened, false, requestNonce)).effect, path).toMatchObject({ state: "completed", operationId: first.operationId, outcome: { status: 200, text: `{"path":"${path}"}` } });
+      expect(wire.listWireNonceKeys(reopened), path).toHaveLength(before + 2);
     }
-    // Each refused request spent its nonce and nothing else: four operations, one attempt each.
     expect(readdirSync(directory).filter((name) => /^o-[0-9a-f]{64}-0$/.test(name))).toHaveLength(4);
     expect(readdirSync(directory).filter((name) => /^o-[0-9a-f]{64}-[1-9]/.test(name))).toEqual([]);
   }, 60_000); // several cases on every route, direct and delegated, each with its own journal: load-sensitive under the 5 s default
+
+  it.each([P.commitments, P.commitmentSignature, P.payments])("%s keeps the request nonce available for the bound outcome after restart", async (path) => {
+    const x = await world(), directory = journalDirectory(), journal = wire.openWireRequestJournal(directory);
+    const check = x.check(path), request = x.request(path);
+    const first = (await checkAndReserve(await x.direct(x.request(path)), { ...check, requestJournal: journal })).effect!;
+    expect(first.state).toBe("new");
+    const outcome = { status: 200, text: '{"result":"ready"}' };
+    wire.completeWireEffect(journal, first, outcome);
+    const bound = wire.listWireNonceKeys(journal);
+    const other = signedAgreement({ buyer: x.buyer, seller: x.seller, jobId: JOB, listingPin: PIN, generatedAt: NOW - 30_000 });
+    const agreementHash = other.agreementHash;
+    await expect(checkAndReserve(await x.direct({ ...request, agreementHash }), {
+      ...check, requestJournal: journal, retained: { ...check.retained, agreementHash },
+      agreement: received(other.agreement), commitment: received(x.commitment({ agreementHash })),
+    })).rejects.toThrowError(expect.objectContaining({ code: "peer_operation_mismatch", status: 409 }));
+    const reopened = wire.openWireRequestJournal(directory);
+    expect(wire.listWireNonceKeys(reopened)).toEqual(bound);
+    const restored = await checkAndReserve(await x.direct(request), { ...check, requestJournal: reopened });
+    expect(restored.effect).toMatchObject({ state: "completed", operationId: first.operationId, outcome });
+    expect(wire.listWireNonceKeys(reopened)).toHaveLength(bound.length + 1);
+    await expect(checkAndReserve(await x.direct(request), { ...check, requestJournal: reopened }))
+      .rejects.toThrowError(expect.objectContaining({ code: "peer_request_replayed", status: 409 }));
+  });
 
   it("refuses an attempt record the journal did not write as a corrupt store, never as a lapsed lease", async () => {
     const x = (await world());

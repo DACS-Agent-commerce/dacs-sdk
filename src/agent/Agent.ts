@@ -88,6 +88,7 @@ import {
 import {
   listingDraftClaimReferencesArePublishable,
 } from "./listingClaimReferences.js";
+import { assertNewListingText } from "./newListingText.js";
 import {
   computeReputation,
   type Reputation,
@@ -1057,14 +1058,10 @@ async function connectAgentAdapter(config: AgentConfig): Promise<ConnectedAgentI
     wallet !== undefined,
     retainedDemosCci,
   );
-  // Lazy-load the adapter so importing the package barrel doesn't eagerly pull
-  // @kynesyslabs/demosdk, whose ESM packaging breaks plain-Node-ESM imports of
-  // the pure/verify surface. demosdk loads only when an agent is actually built.
-  const { DemosAdapter } = await import("../substrate/index.js").catch(() => {
-    throw new Error(
-      "createAgent requires the optional peer @kynesyslabs/demosdk; install it to use the Demos adapter",
-    );
-  });
+  // Lazy-load the substrate module; importing it is peer-independent, and
+  // @kynesyslabs/demosdk loads during adapter.connect(), where missing-peer
+  // failures are translated below.
+  const { DemosAdapter, isMissingDemosdkError } = await import("../substrate/index.js");
   const adapter = new DemosAdapter({
     rpc,
     ...(wallet === undefined ? {} : { secret: wallet }),
@@ -1072,7 +1069,17 @@ async function connectAgentAdapter(config: AgentConfig): Promise<ConnectedAgentI
       writeJournal: writeJournal as DemosWriteJournal,
     }),
   });
-  await adapter.connect();
+  try {
+    await adapter.connect();
+  } catch (error) {
+    if (isMissingDemosdkError(error)) {
+      throw new Error(
+        "createAgent requires the optional peer @kynesyslabs/demosdk; install it to use the Demos adapter",
+        { cause: error },
+      );
+    }
+    throw error;
+  }
   return { adapter, runtimeConfig };
 }
 
@@ -1913,6 +1920,7 @@ export function buildAgent<TAdapter extends SubstrateAdapter>(
       // the pure core. Pin once here so both layers see the same listing even if
       // caller-owned fields are mutated while history lookup is in flight.
       const listing = structuredClone(listingInput);
+      await assertNewListingText(listing, publicReads.scanOwnAnchorsByNamePrefix);
       if (!listingDraftClaimReferencesArePublishable(listing)) {
         throw new DacsError(
           "publishListing ClaimReferences must use exact, current-producer-valid CORE B.1 CF-2 bytes",

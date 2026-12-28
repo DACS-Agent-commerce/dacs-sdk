@@ -1,17 +1,27 @@
-import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 // Opt-in host-local recovery for the SIMULATED seller adapter. This retains
 // seller-authenticated application context beside the pinned SDK stores. It
 // never obtains a buyer key or reconstructs facts from a cached HTTP answer.
+import { mayPublishAgain } from './native-dem-delivery-consumer.mjs';
+import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createPublicKey, randomUUID, verify } from 'node:crypto';
-import { closeSync, constants, existsSync, fchmodSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, statSync, unlinkSync } from 'node:fs';
+import { closeSync, constants, existsSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, unlinkSync } from 'node:fs';
 import { isAbsolute, join } from 'node:path';
 import DatabaseSync from 'better-sqlite3';
 import { isMainThread } from 'node:worker_threads';
-import { admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, finalityCommitmentAddress, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
+import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './fixture-anchors.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
 import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
+
+// The transport store's job reader identifies this open host. Only its wallet's
+// completed proof can end a pending early commitment without an inclusion.
+const commitmentExpiry = new WeakMap();
+export function bindCommitmentExpiry(jobSlotReleased, ended) {
+  commitmentExpiry.set(jobSlotReleased, ended);
+}
 
 /** The domain every local journal-integrity signature starts with. */
 export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-state:v1:';
@@ -110,6 +120,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   // A worker shares the process's leases but not its realm: keep seller state on the main thread.
   if (!isMainThread) fail('seller_state_main_thread_required');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const network = rememberNetwork();
   const stat = lstatSync(dir);
   if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || realpathSync(dir) !== dir) fail('seller_state_directory_unsafe');
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
@@ -137,6 +148,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     // the path because another process may have published while we listed.
     if (readdirSync(dir).some(name => !/^seller-state-[0-9a-f-]{36}\.init(?:-journal)?$/.test(name)) && !existsSync(path)) fail('seller_state_missing_database');
     if (!existsSync(path)) {
+      network.assertWrite();
       const pending = join(dir, `seller-state-${randomUUID()}.init`);
       const fd = openSync(pending, constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | constants.O_NOFOLLOW, 0o600);
       let initial;
@@ -175,21 +187,24 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function transaction(fn) {
+    network.assertWrite();
     db.exec('BEGIN IMMEDIATE');
     try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
   }
   function authenticated(kind, id, body) {
-    const payload = { version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) };
+    network.assertWrite();
+    const payload = stampEvidence({ version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) });
     const bytes = Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`);
     const signature = Buffer.from(integritySigner.sign(bytes));
     if (signature.length !== 64 || !verify(null, bytes, key, signature)) fail('seller_state_signer_invalid');
     return JSON.stringify({ payload, signature: signature.toString('base64url') });
   }
   function verified(value, kind, id) {
+    network.assertSame();
     try {
       const envelope = JSON.parse(value);
       const { payload: p, signature } = envelope;
-      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(p).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
+      if (Object.keys(envelope).sort().join(',') !== 'payload,signature' || Object.keys(readEvidence(p)).sort().join(',') !== 'body,id,kind,listingPin,seller,version' || p.version !== '1' || p.kind !== kind || p.id !== id || p.seller !== sellerClaim || !same(p.listingPin, pin) || typeof signature !== 'string' || !/^[A-Za-z0-9_-]{86}$/.test(signature)) fail('seller_state_corrupt');
       const sig = Buffer.from(signature, 'base64url');
       if (sig.toString('base64url') !== signature || !verify(null, Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(p)}`), key, sig)) fail('seller_state_corrupt');
       return clone(p.body);
@@ -221,9 +236,19 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       const row = get('SELECT value FROM seller_effects WHERE id=?', id);
       return row ? verified(row.value, 'effect', id) : null;
     }
+    function settlement(id) {
+      const row = get('SELECT * FROM seller_settlements WHERE id=?', id);
+      if (!row) return null;
+      const retained = verified(row.value, 'settlement', id);
+      return row.job === retained.job ? retained : fail('seller_state_corrupt');
+    }
     function putEffect(id, value) { run('INSERT INTO seller_effects VALUES (?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value', id, authenticated('effect', id, value)); }
     const buyerCommitment = (buyer) => typeof buyer === 'string' && buyer.length >= 1 && buyer.length <= MAX_BUYER_LENGTH
       ? `signature-buyer:${buyer}` : fail('seller_state_binding_invalid');
+    function releaseBuyer(id, jobId) {
+      const prior = effect(id);
+      if (prior?.pending && prior.jobId === jobId) putEffect(id, { ...prior, pending: false });
+    }
     const scopedJob = () => { const scope = running.getStore(); return scope?.api === api ? scope.jobId : fail('seller_state_fenced'); };
     // Called inside each job-scoped write transaction (an effect's intent and
     // its completion record alike) and as the last check before each effect:
@@ -390,7 +415,7 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         }
       },
       loadSession: (jobId) => load(jobId)?.session ?? null,
-      saveSession(session) {
+      saveSession(session, publicationProof) {
         const jobId = session.jobId;
         // The row is keyed by `jobId` but signed over this copy: they must agree.
         const snapshot = clone(session);
@@ -400,6 +425,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
           const previous = load(jobId);
           if ((previous?.revision ?? 0) !== held.revision) fail('seller_state_fenced');
           if (!previous && activeSessionCount() >= maxJobs) fail('seller_state_capacity');
+          if (publicationProof !== undefined) {
+            if (!mayPublishAgain(publicationProof, finalityCommitmentAddress(jobId)) || !previous || previous.session.commitment || previous.session.signatureCommitmentHeld) fail('seller_state_binding_invalid');
+            releaseBuyer(buyerCommitment(previous.session.buyerBundle.presentedBy), jobId);
+          }
           const revision = held.revision + 1;
           const value = authenticated('session', jobId, { revision, session: snapshot });
           run('INSERT INTO seller_jobs VALUES (?,?,?) ON CONFLICT(job) DO UPDATE SET revision=excluded.revision,value=excluded.value', jobId, revision, value);
@@ -510,7 +539,9 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return transaction(() => {
           fence(jobId);
           const prior = effect(id);
-          if (prior?.pending && prior.jobId !== jobId) fail('seller_signature_buyer_unresolved');
+          if (prior?.pending && prior.jobId !== jobId && commitmentExpiry.get(jobSlotReleased)?.(prior.jobId) !== true) {
+            fail('seller_signature_buyer_unresolved');
+          }
           putEffect(id, { kind: 'signature-buyer', pending: true, jobId });
         });
       },
@@ -518,27 +549,26 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         const id = buyerCommitment(buyer);
         transaction(() => {
           fence(jobId);
-          const prior = effect(id);
-          if (prior?.pending && prior.jobId === jobId) putEffect(id, { ...prior, pending: false });
+          releaseBuyer(id, jobId);
         });
       },
       bindSettlement(settlementId, jobId, claim = null) {
         if (typeof settlementId !== 'string' || settlementId.length < 1 || settlementId.length > 512 || !isCanonicalJobId(jobId)) fail('seller_state_binding_invalid');
         return transaction(() => {
           fence(jobId);
-          const row = get('SELECT * FROM seller_settlements WHERE id=?', settlementId);
-          const previous = row ? verified(row.value, 'settlement', settlementId) : null;
-          if (previous && row.job !== previous.job) fail('seller_state_corrupt');
+          const previous = settlement(settlementId);
           const claims = previous?.claims ?? [], contested = previous?.contested === true;
           const credited = () => !contested && claims.length === 1 && claims[0].jobId === jobId && Number.isSafeInteger(claims[0].phaseIndex);
           if (claim === null) return credited();
           if (!claim || typeof claim !== 'object' || Array.isArray(claim) || !Number.isSafeInteger(claim.phaseIndex) || claim.phaseIndex < 0) fail('seller_state_binding_invalid');
+          // The job of the first claim keeps the payment: another job's claim is refused with nothing written.
+          if (claims.length > 0 && claims[0].jobId !== jobId) return false;
           // A repeat of a kept job and phase keeps its first claim: an SB-2
           // retry may move the observation time, and the receipt store decides.
           const body = clone(claim);
           if (claims.some(c => c.jobId === jobId && c.phaseIndex === body.phaseIndex)) return credited();
-          // A contested id keeps its first two claims as witnesses and grows no
-          // further: no claimant is credited, however many more arrive.
+          // An id contested by two phases of its job keeps both claims as witnesses
+          // and grows no further: neither is credited, however many more arrive.
           if (contested) return false;
           claims.push({ jobId, phaseIndex: body.phaseIndex, claim: body });
           const value = { job: previous?.job ?? jobId, claims, ...(claims.length > 1 ? { contested: true } : {}) };
@@ -547,12 +577,11 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         });
       },
       settlementJob(settlementId) {
-        const row = get('SELECT * FROM seller_settlements WHERE id=?', settlementId);
-        if (!row) return null;
-        const retained = verified(row.value, 'settlement', settlementId);
-        if (row.job !== retained.job) fail('seller_state_corrupt');
-        return retained.contested !== true && retained.claims?.length === 1 && Number.isSafeInteger(retained.claims[0].phaseIndex) ? retained.job : null;
+        const retained = settlement(settlementId);
+        return retained && retained.contested !== true && retained.claims?.length === 1 && Number.isSafeInteger(retained.claims[0].phaseIndex) ? retained.job : null;
       },
+      // The receipt claim that bound the settlement first, whose job keeps the payment, or null.
+      keptSettlementClaim: (settlementId) => settlement(settlementId)?.claims[0].claim ?? null,
       // Whether a verified payment was first claimed for this job, credited or contested.
       settlementBoundTo: (jobId) => Boolean(get('SELECT 1 FROM seller_settlements WHERE job=?', jobId)),
       // A signature leaves signOnce only after its completion record, written

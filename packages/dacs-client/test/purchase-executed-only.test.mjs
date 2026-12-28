@@ -18,6 +18,8 @@ const store={transaction,isUniqueViolation},purposes={APPROVE_PURCHASE:'approve-
 const CHAIN='f'.repeat(64), WALLET='0x'+'a'.repeat(64), PAYEE='0x'+'7'.repeat(64), HASH='1'.repeat(64), AMOUNT='2500000000';
 const INCLUDED={status:'included',payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10};
 const NATIVE_TERMS={protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',nativePayment:'native-dem-once-after-public-agreement-and-fixture-commitment',sellerAgreementProjection:'public-signed-create'}};
+// The purchase's own payment as the node lists it: only this content, failed, proves that the payment failed.
+const OWN_PAYMENT={type:'native',from:WALLET,from_ed25519_address:WALLET,to:PAYEE,amount:AMOUNT,nonce:7,data:['native',{nativeOperation:'send',args:[PAYEE,AMOUNT]}]};
 function world(t,{observation=INCLUDED,body={},native=false,classifier,settlementError}={}) {
  const dir=mkdtempSync(join(tmpdir(),'executed-only-')),db=openDatabase(join(dir,'state.sqlite'));
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
@@ -25,7 +27,7 @@ function world(t,{observation=INCLUDED,body={},native=false,classifier,settlemen
  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer','TEST','TEST-buyer',new Date().toISOString());
  const chain={network:'testnet',pinnedIdentity:CHAIN,rpcOrigin:'https://rpc.invalid',evidenceMode:'TEST-stub',networkIdentity:async()=>({identity:CHAIN,mode:'public-chain-read'}),
   async observeTransfer(hash){reads.push('observe');return {...observation,txHash:hash};},
-  async getTransaction(hash){reads.push('body');return {hash,status:'confirmed',blockNumber:10,content:{from:WALLET,nonce:7},...body};}};
+  async getTransaction(hash){reads.push('body');return {hash,status:'confirmed',blockNumber:10,content:{from:WALLET,from_ed25519_address:WALLET,nonce:7},...body};}};
  const terms={buyer:{wallet:WALLET},seller:{payee:PAYEE,claim:'TEST-seller'},price:{amountOs:AMOUNT,amount:'2.5'},listing:{listingId:'TEST-listing',version:1,contentHash:CHAIN},network:'testnet',rail:'demos-native:DEM',domain:{network:'testnet',rail:'demos-native:DEM',mode:'public-chain-read',chainIdentity:CHAIN},...(native?NATIVE_TERMS:{})};
  const op=ops.createIdempotent({accountId:'TEST-buyer',kind:'purchase',idempotencyKey:'TEST-once',request:{},status:'broadcast_reported',terms,termsHash:CHAIN,expiresAt:new Date(Date.now()+3600000).toISOString()}).operation;
  coordinates.save({operationId:op.id,kind:'native-dem-transfer',network:'testnet',from:WALLET,nonceFence:6,expectedNonce:7,target:PAYEE,amountOs:AMOUNT,payload:{content:{nonce:7}}});
@@ -56,7 +58,7 @@ test('executed-only control: a confirmed body in the observed block settles, att
 });
 
 for(const [name,options,outcome,status] of [
- ['failed execution',{body:{status:'failed'}},'execution_failed','payment_uncertain'],
+ ['failed execution',{body:{status:'failed',content:OWN_PAYMENT}},'execution_failed','payment_uncertain'],
  ['pending body',{body:{status:'pending'}},'awaiting_inclusion','broadcast_reported'],
  ['body without a status',{body:{status:undefined}},'transaction_unconfirmed','broadcast_reported'],
  ['unknown body status',{body:{status:'unknown'}},'transaction_unconfirmed','broadcast_reported'],

@@ -76,6 +76,13 @@ test('nonce-consumption evidence retains its composite uniqueness and operation 
   assert.throws(() => consume.run('missing'), /FOREIGN KEY/);
 });
 
+test('a new operation has no withdrawal time', t => {
+  const db = schema(t), column = db.prepare('PRAGMA table_info(operations)').all().find(row => row.name === 'withdrawn_at');
+  assert.deepEqual([column?.type, column?.notnull, column?.dflt_value], ['TEXT', 0, null]);
+  operation(db, 'TEST-new');
+  assert.equal(db.prepare('SELECT withdrawn_at FROM operations').get().withdrawn_at, null);
+});
+
 test('fixture and package share operation columns including nullable handoff expiry', async t => {
   const {openDatabase}=await import('./helpers/purchase-integrity-database.mjs');
   const fixture=openDatabase(':memory:'), db=schema(t);

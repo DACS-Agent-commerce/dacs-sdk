@@ -17,7 +17,7 @@ proof verifier authenticates a complete finalized receipt.
 | An existing record must bind the same immutable session content and is never replaced by another commitment type/content; retry-time expiry does not invalidate a record whose authenticated finality timestamp was in time | DACS-3 §8.5.2 checks 5–6 and ordering note; §8.6 CA-3 |
 | Only an established `finalized` receipt with exact logical/native/content bindings and authenticated binding-owned proof passes | CORE §5.1 SR2-4–SR2-7; DACS-3 §8.6 step 6 |
 | `committedAt` comes only from `anchorReceipt.blockRef.timestamp`; `createdAt` and `observedAt` are never substitutes | DACS-3 §8.6 CA-8; CORE §5.1 SR2-6 |
-| Finalized receipt time rechecks the agreement deadline limit and Listing `notAfter` | DACS-3 §8.5.2 checks 5–6 and ordering note; §8.6 step 6 |
+| Finalized receipt time rechecks the agreement deadline limit and Listing `notAfter`, and is not after the agreement deadline itself | DACS-3 §8.5.2 checks 5–6 and ordering note; §8.6 step 6 |
 | `indeterminate` lookup never becomes absence, and an ambiguous submit must be resolved before retry | CORE §5.1 SR-2 read outcomes; DACS-3 §8.6 CA-3 |
 | Commitment compatibility behavior is exercised against `commitment-record-compatibility-v0.1.json` | DACS-3 §8.6 CA-6–CA-9 |
 

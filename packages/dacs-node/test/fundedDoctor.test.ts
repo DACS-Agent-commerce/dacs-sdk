@@ -25,9 +25,12 @@ import {
   openDacsNodeSqliteDatabase,
   type DacsNodeSqliteDatabase,
 } from "../src/sqlite.js";
+import { createTestEd25519Signer } from "../../../test/helpers/ed25519-test-signer.js";
+import { nodeBroadcastAnswer } from "../../../test/helpers/node-transaction-answer.mjs";
 
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
-const AUTHORITY = `did:demos:agent:${"33".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const AUTHORITY = `did:demos:agent:${SIGNER.publicKeyHex}`;
 const NOW = 10_000;
 
 let adapterCount = 0;
@@ -116,7 +119,7 @@ async function doctor(): Promise<Readonly<DacsLiveDoctorReportV1>> {
   return runDacsLiveDoctorV1({
     phase: "post-start",
     scope: "start",
-    sdkVersion: "0.1.0-alpha.0",
+    sdkVersion: "0.1.0-alpha.3",
     standardRevision: FIXED_PRICE_X402_STANDARD_REVISION,
     profile: DACS_NODE_LIVE_PROFILE,
     now: () => NOW,
@@ -239,7 +242,7 @@ describe("funded doctor Demos smoke", () => {
 });
 
 describe("funded doctor Demos smoke with the real owner lookup", () => {
-  const WALLET = `0x${"33".repeat(32)}`;
+  const WALLET = SIGNER.address;
   const FOREIGN_OWNER = "ee".repeat(32);
   const ADDRESS = "stor-funded-doctor";
   const PROGRAM_NAME = logicalToStorageProgramName(prepared().logicalAddress);
@@ -258,7 +261,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
    * map, the name index lists the addresses in `indexed`, and the write method
    * stores the exact artifact under the wallet's own address.
    */
-  function fixture() {
+  async function fixture() {
     const journal = createInMemoryDemosWriteJournal();
     const programs = new Map<string, NativeProgram>();
     const state = { indexed: [] as string[], searchStatus: 200 };
@@ -277,6 +280,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       chainIdentity: "genesis-test",
       writeJournal: journal,
     });
+    await adapter.initialize();
     vi.spyOn(adapter.raw, "getAddress").mockReturnValue(WALLET);
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
       chainId: null,
@@ -367,7 +371,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
   });
 
   it("recovers a landed smoke with the real owner lookup and retains completion", async () => {
-    const { adapter, write, receiptLookup } = fixture();
+    const { adapter, write, receiptLookup } = await fixture();
     receiptLookup.mockReset();
     receiptLookup.mockResolvedValueOnce(null);
     receiptLookup.mockResolvedValue(receipt());
@@ -407,7 +411,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
   });
 
   it("reconciles a native-visible write while the name index is empty", async () => {
-    const { adapter, journal, programs, search, write } = fixture();
+    const { adapter, journal, programs, search, write } = await fixture();
     programs.set(ADDRESS, {
       owner: WALLET,
       programName: PROGRAM_NAME,
@@ -439,7 +443,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
 
   it.each([
     ["genuine absence", () => undefined, "reconciled-absent"],
-    ["another wallet's candidate", (value: ReturnType<typeof fixture>) => {
+    ["another wallet's candidate", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: FOREIGN_OWNER,
         programName: PROGRAM_NAME,
@@ -447,7 +451,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       });
       value.state.indexed.push(ADDRESS);
     }, "reconciled-absent"],
-    ["an unreadable candidate", (value: ReturnType<typeof fixture>) => {
+    ["an unreadable candidate", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: WALLET,
         programName: PROGRAM_NAME,
@@ -456,10 +460,10 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       });
       value.state.indexed.push(ADDRESS);
     }, "reconciled-indeterminate"],
-    ["a failed search", (value: ReturnType<typeof fixture>) => {
+    ["a failed search", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.state.searchStatus = 500;
     }, "reconciled-indeterminate"],
-    ["a conflicting own artifact", (value: ReturnType<typeof fixture>) => {
+    ["a conflicting own artifact", (value: Awaited<ReturnType<typeof fixture>>) => {
       value.programs.set(ADDRESS, {
         owner: WALLET,
         programName: PROGRAM_NAME,
@@ -468,7 +472,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
       value.state.indexed.push(ADDRESS);
     }, "operator-action"],
   ])("maps %s without calling the write method", async (_name, arrange, status) => {
-    const value = fixture();
+    const value = await fixture();
     arrange(value);
     await expect(reconcile(value.adapter)).resolves.toMatchObject({ status });
     expect(value.write).not.toHaveBeenCalled();
@@ -476,7 +480,7 @@ describe("funded doctor Demos smoke with the real owner lookup", () => {
 });
 
 describe("funded doctor Demos smoke resumed under the same run ID", () => {
-  const WALLET = `0x${"33".repeat(32)}`;
+  const WALLET = SIGNER.address;
   const roots: string[] = [];
   const databases: DacsNodeSqliteDatabase[] = [];
 
@@ -524,6 +528,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
       chainIdentity: "genesis-test",
       writeJournal: state.journal,
     });
+    await adapter.initialize();
     vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
       chainId: null,
       genesisHash: "genesis-test",
@@ -533,6 +538,15 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { raw } = adapter;
     vi.spyOn(raw, "connect").mockResolvedValue(undefined as never);
     vi.spyOn(raw, "getAddress").mockReturnValue(WALLET);
+    vi.spyOn(raw, "getAddressInfo").mockResolvedValue({ balance: 1_000_000_000_000n } as never);
+    const networkInfo = {
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
+    };
+    vi.spyOn(raw, "getNetworkInfo").mockResolvedValue(networkInfo as never);
     vi.spyOn(raw, "getAddressNonce").mockImplementation(
       async () => state.signed.length as never,
     );
@@ -553,6 +567,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
             nonce,
             data: ["storageProgram", payload],
           },
+          signature: SIGNER.signHash(hash, networkInfo),
         } as never;
       },
     );
@@ -567,13 +582,15 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
           response: { data: { transaction: { hash: string } } };
         }).response.data.transaction.hash;
         state.broadcast.push(hash);
-        return { result: 200, response: { hash } } as never;
+        return nodeBroadcastAnswer(hash) as never;
       },
     );
     // While a write is pending the node answers `pending` and has no row yet.
     vi.spyOn(raw, "nodeCall").mockImplementation(
       async (...args: unknown[]) => {
+        if (args[0] === "getNetworkInfo") return networkInfo as never;
         if (args[0] === "getAddressNonce") return state.signed.length as never;
+        if (args[0] === "getNetworkParameters") return { networkFee: 1, rpcFee: 1 } as never;
         if (args[0] === "getLastBlockNumber") return 42 as never;
         const hash = (args[1] as { hash: string }).hash;
         return (state.included && state.payloads.has(hash)
@@ -622,7 +639,7 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
         if (entry === undefined) {
           throw Object.assign(new Error("not found"), { response: { status: 404 } });
         }
-        const [hash, { payload }] = entry;
+        const [, { payload }] = entry;
         return {
           success: true,
           storageAddress: address,
@@ -630,9 +647,6 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
           programName: payload.programName,
           data: payload.data,
           metadata: payload.metadata,
-          createdByTx: hash,
-          lastModifiedByTx: hash,
-          interactionTxs: [hash],
         } as never;
       },
     );
@@ -768,7 +782,8 @@ describe("funded doctor Demos smoke resumed under the same run ID", () => {
     const { invoke } = await runs();
     await expect(invoke(await process(scenario, { deadlineMs: 60 })))
       .resolves.toMatchObject({ status: "reconciliation-required" });
-    expect(await journalStages(scenario)).toEqual(["write-1:prepared"]);
+    // A row is saved only once the write is signed, so this run leaves none.
+    expect(await journalStages(scenario)).toEqual([]);
     expect(scenario.state.signed).toEqual([]);
     scenario.land();
     await expect(invoke(await process(scenario)))

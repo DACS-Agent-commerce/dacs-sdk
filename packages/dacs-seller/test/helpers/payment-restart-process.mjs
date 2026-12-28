@@ -6,7 +6,12 @@
 // appends to before each step goes on) and the signed source records the child dumped just before it died. The second child rebuilds its
 // local sources from those records; opening the seller's directory alone would not give it the node, the anchors or the Agreements.
 //
+// `killAndClaimForAnother(t, { order, killAt })` does the same in the fixture world with two orders and one transfer: the first child
+// claims it for the first order, and the second child claims it for the second order before it claims it again for the first.
+//
 // The kill points, in the order a payment reaches them:
+//   bindingWrite     the row that binds the transfer to the order is about to be written (fixture world only)
+//   bindingWritten   that row is durable and the permit is not claimed yet (fixture world only)
 //   receiptGranted   the permit is durable and the work save is about to be signed (fixture world only: the native seller's grant and
 //                    work save are writes inside the agent with no point to stop at)
 //   workSaved        the payment work is durable and the evidence is about to be signed (native: the wallet is asked to sign the CREATE)
@@ -20,9 +25,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { deserialize, serialize } from 'node:v8';
+import DatabaseSync from 'better-sqlite3';
 
 const CHILD_DEADLINE_MS = 300_000;
-const KILL_POINTS = ['receiptGranted', 'workSaved', 'evidenceSigned', 'createBroadcast', 'deliveryWritten'];
+const KILL_POINTS = ['bindingWrite', 'bindingWritten', 'receiptGranted', 'workSaved', 'evidenceSigned', 'createBroadcast', 'deliveryWritten'];
 const DIRECTORY_NAMES = { fixture: ['agent', 'wire'], native: ['data', 'wallet'] };
 const RECEIPTS_FILE = { fixture: ['agent', 'sdk-receipts', 'seller-receipts.json'], native: ['data', 'seller', 'sdk-receipts', 'seller-receipts.json'] };
 // A write to a chain address is told apart by its address; the evidence CREATE and the delivery evidence end a kill point once written.
@@ -49,11 +55,30 @@ function childEvents({ tape, killAt }) {
   return { onEvent, keepRetaining: (retainWorld) => { retain = retainWorld; } };
 }
 
+// Reports `bindingWritten` once the transaction that was open at `bindingWrite` is committed.
+function reportBindingCommit(onEvent) {
+  const exec = DatabaseSync.prototype.exec;
+  let binding = false;
+  DatabaseSync.prototype.exec = function (sql) {
+    const result = exec.call(this, sql);
+    if (sql === 'COMMIT' && binding) { binding = false; onEvent('bindingWritten'); }
+    return result;
+  };
+  return (name, detail) => { if (name === 'bindingWrite') binding = true; onEvent(name, detail); };
+}
+
 async function runFixturePayment({ spec, t, onEvent, keepRetaining }) {
   const { fixturePaymentWorld } = await import('./wire-payment-fixture.mjs');
   const { PATHS, operationOf } = await import('./wire-routes-world.mjs');
-  const w = await fixturePaymentWorld(t, { directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent });
+  const w = await fixturePaymentWorld(t, { directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent: reportBindingCommit(onEvent) });
   keepRetaining(w.retain);
+  if (spec.order !== undefined) {
+    const jobs = [w.jobId, w.otherJobId], [first, second] = spec.order.map((index) => jobs[index]);
+    if (spec.retained === null) { await w.pay({ id: first }); return {}; }
+    const claimed = [];
+    for (const id of [second, first]) { w.lapse(); claimed.push((await w.pay({ id })).body); }
+    return { first, second, answers: { second: claimed[0], first: claimed[1] } };
+  }
   if (spec.retained === null) { await w.pay(); return {}; }
   const workRetained = w.work() !== undefined;
   w.lapse();
@@ -118,6 +143,35 @@ const readTape = (tape) => (existsSync(tape) ? readFileSync(tape, 'utf8').split(
 // The permits the seller has granted, each with the authorization it selected.
 const readGrants = (file) => (existsSync(file) ? Object.fromEntries(Object.entries(JSON.parse(readFileSync(file, 'utf8')).records).map(([id, record]) => [id, record.selected])) : {});
 
+// Runs `spec` in a child until it kills itself at `killAt`, then in a new child over the same directories.
+async function runKilledThenReopened(t, { world, killAt, ...spec }) {
+  if (!KILL_POINTS.includes(killAt)) throw new RangeError(`unknown kill point ${killAt}`);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-payment-restart-')));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const directories = Object.fromEntries(DIRECTORY_NAMES[world].map((name) => [name, join(root, name)]));
+  for (const directory of Object.values(directories)) mkdirSync(directory, { mode: 0o700 });
+  const tape = join(root, 'events.jsonl'), grantsFile = join(directories[RECEIPTS_FILE[world][0]], ...RECEIPTS_FILE[world].slice(1));
+  const first = await runToEnd(root, { ...spec, world, directories, tape, killAt, retained: null, job: null });
+  const before = readTape(tape), killedAt = before.find((event) => event.name === 'killed')?.at ?? null;
+  const retained = before.findLast((event) => event.name === 'retained')?.dump ?? null;
+  if (killedAt !== killAt || retained === null) throw new Error(`the seller process was not killed at ${killAt} (${first.code ?? first.signal}): ${first.stderr}`);
+  const atKill = readGrants(grantsFile);
+  const second = await runToEnd(root, { ...spec, world, directories, tape, killAt: null, retained, job: before.find((event) => event.name === 'job') ?? null });
+  if (second.code !== 0) throw new Error(`the reopened seller process failed (${second.code ?? second.signal}): ${second.stderr}`);
+  return { before, events: readTape(tape), killed: { signal: first.signal, at: killedAt }, reopened: JSON.parse(second.stdout.trim().split('\n').at(-1)), grants: { atKill, final: readGrants(grantsFile) } };
+}
+
+/**
+ * Claims one transfer for the first of two fixture orders in a child that kills itself at `killAt`; a new child over the same directories
+ * then claims it for the second order and again for the first. `order` is `[0, 1]` or `[1, 0]`: which order is the first. Returns
+ * `killed` and `grants` as `killAndReopen` does, `first` and `second` (the orders' job ids), `answers` (`{ second, first }`, the
+ * body each was answered in the new process) and `written` (every address both processes wrote, in order).
+ */
+export async function killAndClaimForAnother(t, { order, killAt }) {
+  const { events, killed, reopened, grants } = await runKilledThenReopened(t, { world: 'fixture', killAt, order });
+  return { killed, grants, ...reopened, written: events.filter((event) => event.name === 'write' && event.role !== undefined).map((event) => event.address) };
+}
+
 /**
  * Runs a payment in `world` ('fixture' or 'native') in a child that kills itself at `killAt`, then recovers it in a new child over the same
  * directories. Returns `killed` (`signal`, and `at`, the point the child reported before it died), `reopened` (what the second child
@@ -129,21 +183,9 @@ const readGrants = (file) => (existsSync(file) ? Object.fromEntries(Object.entri
  * Throws if the first child was not killed at `killAt` or the second did not finish; the directories are removed when the test ends.
  */
 export async function killAndReopen(t, { world, killAt }) {
-  if (!KILL_POINTS.includes(killAt)) throw new RangeError(`unknown kill point ${killAt}`);
-  const root = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-payment-restart-')));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const directories = Object.fromEntries(DIRECTORY_NAMES[world].map((name) => [name, join(root, name)]));
-  for (const directory of Object.values(directories)) mkdirSync(directory, { mode: 0o700 });
-  const tape = join(root, 'events.jsonl'), grantsFile = join(directories[RECEIPTS_FILE[world][0]], ...RECEIPTS_FILE[world].slice(1));
-  const first = await runToEnd(root, { world, directories, tape, killAt, retained: null, job: null });
-  const before = readTape(tape), killedAt = before.find((event) => event.name === 'killed')?.at ?? null;
-  const retained = before.findLast((event) => event.name === 'retained')?.dump ?? null;
-  if (killedAt !== killAt || retained === null) throw new Error(`the seller process was not killed at ${killAt} (${first.code ?? first.signal}): ${first.stderr}`);
-  const atKill = readGrants(grantsFile);
-  const second = await runToEnd(root, { world, directories, tape, killAt: null, retained, job: before.find((event) => event.name === 'job') ?? null });
-  if (second.code !== 0) throw new Error(`the reopened seller process failed (${second.code ?? second.signal}): ${second.stderr}`);
-  const events = readTape(tape), writesAt = (role) => events.filter((event) => event.name === 'write' && event.role === role).length;
-  return { killed: { signal: first.signal, at: killedAt }, reopened: JSON.parse(second.stdout.trim().split('\n').at(-1)), grants: { atKill, final: readGrants(grantsFile) },
+  const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt });
+  const writesAt = (role) => events.filter((event) => event.name === 'write' && event.role === role).length;
+  return { killed, reopened, grants,
     writes: Object.fromEntries(WRITE_ROLES.map(([, role]) => [role, writesAt(role)])),
     signedCreates: events.filter((event) => event.name === 'walletSigned').map((event) => event.bytesHash),
     signedBeforeKill: before.filter((event) => event.name === 'walletSigned').length,
