@@ -328,6 +328,30 @@ test('plain Node imports websdk without a resolver and the wallet refuses the pr
   assert.equal(run.stdout + run.stderr, '');
 });
 
+test('a hook supplying CommonJS source can load websdk with a nested require of an ES module', t => {
+  // Model the module-sync bridge locally, even with get-intrinsic 1.3.0 in the lock.
+  const hook = `
+    import { readFileSync } from 'node:fs';
+    import { resolve } from 'node:path';
+    export function load(url, context, next) {
+      if (!url.endsWith('/form-data/lib/form_data.js')) return next(url, context);
+      const source = 'require(' + JSON.stringify(resolve('require.mjs')) + ');' + readFileSync(new URL(url), 'utf8');
+      return { format: 'commonjs', source, shortCircuit: true };
+    }
+  `;
+  const run = child(t, REPORT + `
+    import { register } from 'node:module';
+    writeFileSync('index.js', 'module.exports = {};');
+    writeFileSync('require.mjs', "import './index.js';");
+    writeFileSync('supply.mjs', ${JSON.stringify(hook)});
+    register('./supply.mjs', import.meta.url);
+    const { Demos } = await (await import(urls.entry)).loadNodeDemos();
+    report(typeof Demos);
+  `);
+  assert.equal(run.status, 0, failure(run));
+  assert.equal(run.result, 'function');
+});
+
 test('a second loadNodeDemos in one process registers nothing more and returns the same Demos class', t => {
   const run = child(t, REPORT + `
     import Module from 'node:module';
