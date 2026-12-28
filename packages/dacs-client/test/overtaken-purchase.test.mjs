@@ -554,6 +554,62 @@ test('a recheck takes no payment from the journal of the wallet that a cancelled
     assert.deepEqual([w.operation(p).status, saved(p).reportedTxHash, w.operation(earlier).status, saved(earlier)?.reportedTxHash ?? null], [...(shared ? ['payment_uncertain', null] : ['settled_verified', payment.hash]), 'cancelled', null], why);
   }
 });
+// The clock advances between approvals while the payer's next transaction number stays the same.
+async function issuedAfterCancellation(t) {
+  const w = await retainedLaneWorld(t, standIns), earlier = await w.handOff('TEST-first', { createNonce: 1 });
+  w.ops.transition(earlier.operationId, 'payment_handoff', 'cancelled');
+  w.clock += 1;
+  const p = await w.handOff('TEST-next', { createNonce: 1 }, earlier);
+  const first = w.coordinates.get(earlier.operationId), next = w.coordinates.get(p.operationId);
+  const tuple = ({ network, expectedNonce, from, target, amountOs }) => [network, expectedNonce, from, target, amountOs];
+  assert.deepEqual(tuple(first), tuple(next));
+  assert.notEqual(first.payloadHash, next.payloadHash);
+  const payment = w.signedTransfer(p);
+  await w.sendRecorded(p, payment);
+  w.node.set(p, payment);
+  return { w, p, earlier, payment };
+}
+
+for (const evidence of ['saved payload', 'handoff event alone']) {
+  test(`a recheck recovers the later payment when the earlier ${evidence} identifies a different payload`, async t => {
+    const { w, p, earlier, payment } = await issuedAfterCancellation(t);
+    if (evidence === 'handoff event alone') w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(earlier.operationId);
+    assert.equal((await w.recheck(p)).verification.outcome, 'verified');
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash], ['settled_verified', payment.hash]);
+    assert.deepEqual(w.history(p).filter(e => e.type === 'broadcast_reported').map(e => e.data),
+      [{ txHash: payment.hash, source: 'retained-native-journal' }]);
+    assert.equal(w.operation(earlier).status, 'cancelled');
+    assert.equal(w.coordinates.get(earlier.operationId)?.reportedTxHash ?? null, null);
+    assert.equal(w.sends(), 0);
+  });
+}
+
+test('a recheck holds the later payment when the earlier handoff cannot be ruled out', async t => {
+  for (const reason of ['payload disagrees with hash', 'missing handoff hash', 'earlier report of this hash']) {
+    const { w, p, earlier, payment } = await issuedAfterCancellation(t);
+    if (reason === 'payload disagrees with hash') {
+      w.db.prepare("UPDATE write_coordinates SET payload = json_set(payload, '$.content.timestamp', ?) WHERE operation_id = ?").run(w.clock, earlier.operationId);
+    } else if (reason === 'missing handoff hash') {
+      w.db.prepare('DELETE FROM write_coordinates WHERE operation_id = ?').run(earlier.operationId);
+      w.db.prepare("UPDATE operation_events SET data = json_remove(data, '$.payloadHash') WHERE operation_id = ? AND type = 'payment_handoff'").run(earlier.operationId);
+    } else w.ops.record(earlier.operationId, 'pointer_rejected', { txHash: payment.hash });
+    await assert.rejects(w.recheck(p), code('payment_recovery_uncertain'), reason);
+    assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.sends()], ['payment_handoff', null, 0], reason);
+  }
+});
+
+test('an ordinary issued payment settles once across two rechecks without another send', async t => {
+  const w = await retainedLaneWorld(t, standIns), p = await w.issue('TEST-retry', { createNonce: 1 });
+  const payment = w.signedTransfer(p);
+  await w.sendRecorded(p, payment);
+  w.node.set(p, payment);
+  assert.equal((await w.recheck(p)).verification.outcome, 'verified');
+  await w.recheck(p);
+  assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash], ['settled_verified', payment.hash]);
+  assert.equal(w.history(p).filter(e => e.type === 'settled_verified').length, 1);
+  assert.equal(w.sends(), 0);
+});
+
 test('a payment needs seven minutes before every end its purchase has, and an end that cannot be read starts none', () => {
   const at = (ms) => NOW + ms, left = at(PAYMENT_MIN_LEFT_MS), iso = (ms) => new Date(ms).toISOString();
   const purchase = ({ terms = iso(left), row = iso(left), session = left, delegation = left, delegated = true, status = 'approved' } = {}) => ({ status, expiresAt: row,
