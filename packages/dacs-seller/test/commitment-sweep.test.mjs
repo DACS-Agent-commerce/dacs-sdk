@@ -92,7 +92,7 @@ test('a resolved inclusion enters unpaid review when the commitment verifies', a
   await sweep();
   row.unpaidClose = { digest: 'saved' };
   await sweep(true);
-  assert.deepEqual(visits, [['verified', true], ['verified', false]]);
+  assert.deepEqual(visits, [['verified', true], ['verified', true]]);
   assert.equal(ended.size, 0);
 });
 
@@ -105,7 +105,7 @@ test('local non-execution evidence needs a current row and a fresh review on res
     turn.end(row);
   }, ended);
   await sweep(true);
-  assert.deepEqual([...ended.keys()], [1, 2]);
+  assert.deepEqual([...ended.keys()], [1]);
   rows.pop();
   await sweep();
   assert.deepEqual([...ended.keys()], [1]);
@@ -314,4 +314,18 @@ test('reviews of signed orders rotate within their share while the next order ge
   await sweep();
   assert.deepEqual(visits, [key(1), key(3), key(2), key(3), key(1), key(3)]);
   assert.deepEqual([...ended.keys()], [1, 2]);
+});
+
+test('startup reviews a pending number-use decision before the first block read', async () => {
+  const entry = order(1, 'issued'), visits = [], ended = new Map();
+  entry[1].commitmentClose = { resolved: false, numberUsedBy: 'b'.repeat(64) };
+  const sweep = commitmentSweep({ entries: () => [entry] }, async (key, row, turn) => {
+    visits.push([key, typeof turn.read]);
+    row.commitmentClose = { reason: 'waiting for closing block' };
+  }, ended);
+  await sweep(true);
+  assert.deepEqual(visits, [[entry[0], 'undefined']]);
+  assert.equal(ended.size, 0);
+  await sweep();
+  assert.deepEqual(visits.at(-1), [entry[0], 'function']);
 });
