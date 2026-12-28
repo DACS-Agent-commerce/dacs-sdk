@@ -92,7 +92,29 @@ test("a synchronous check is told the account number and the reference block of 
   assert.equal(result.success, true, JSON.stringify(result));
   const { nonce, reference_block: referenceBlock } = w.node.confirms[0].content;
   assert.ok(Number.isSafeInteger(nonce) && Number.isSafeInteger(referenceBlock), 'the signed content names both');
-  assert.deepEqual(told, [{ phase: 'sign', nonce, referenceBlock }, { phase: 'confirmTx' }, { phase: 'broadcastTx' }]);
+  const signing = { phase: 'sign', nonce, referenceBlock };
+  assert.deepEqual(told, [signing, signing, { phase: 'confirmTx' }, { phase: 'broadcastTx' }]);
+});
+
+test('a direct Agreement closes its own key row when the pass ends after the journal write', async t => {
+  let now = T0, saved;
+  const w = await gateWorld(t, { journalWrap: journal => ({ ...journal, async put(key, row) {
+    await journal.put(key, row);
+    if (row.stage === 'key-called') {
+      saved = row;
+      now += 10_001;
+    }
+  } }) });
+  w.clock.now = () => now;
+  const request = await agreementRequest(w);
+  const { network, chainIdentity, from, to } = request.params[0].transaction.content;
+  const key = JSON.stringify([network, chainIdentity, from, to]);
+  const send = async () => (await openPass(w)).run(() => w.session.wallet.request(request));
+  refusedBeforeEffect(w, await send(), 'stop_check_timeout');
+  const closed = { stage: 'key-closed', requestHash: saved.requestHash };
+  assert.deepEqual(await w.journal().get(key), closed);
+  refusedBeforeEffect(w, await send(), 'paid_approval_used');
+  assert.deepEqual(await w.journal().get(key), closed);
 });
 
 test("a barrier inside qualify flips the hold or replaces currentLocal: a refusal at the signature leaves signer 0; a refusal at transmission transmits 0, keeps the signed bytes and reports not_dispatched", async t => {

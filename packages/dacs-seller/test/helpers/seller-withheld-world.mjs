@@ -48,7 +48,7 @@ const messageOf = (row) => row.body?.params[0]?.message || row.body?.params[0]?.
  * - `onStop(hook)`: `hook()` runs synchronously at each host stop check, before the check answers.
  */
 export async function listingResumeWorld(t, { directory = privateDataDirectory(t), node = replayNode(), journalMode = 'create',
-  stopped, policy = false, operator = async () => true, signal = null, checkSetup } = {}) {
+  deployment, stopped, policy = false, operator = async () => true, signal = null, checkSetup } = {}) {
   const signatures = await spyTransactionSignatures(t.mock), rpcSignatures = [], controls = { evidenceUnavailable: false };
   const evidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const readDeploymentEvidence = (request) => (controls.evidenceUnavailable ? Promise.reject(new Error('TEST-evidence-unavailable')) : evidence(request));
@@ -67,7 +67,7 @@ export async function listingResumeWorld(t, { directory = privateDataDirectory(t
   checkSetup?.();
   const world = await walletSessionWorld(t, { directory, node, stopped: () => { stopHook?.(); return stopCheck(); },
     ...(policy ? {} : { manualOperator: manualAsk, manualSignal: signal }),
-    options: { journalMode, signer: countedSigner, readDeploymentEvidence, ...(policy ? { approve: policyApproval, approvalMode: 'policy' } : {}) } });
+    options: { journalMode, signer: countedSigner, readDeploymentEvidence, ...deployment, ...(policy ? { approve: policyApproval, approvalMode: 'policy' } : {}) } });
   const { session } = await world.finalize();
   const anchor = world.port.artifactAnchor;
   const publisher = createDevnetDemoListingPublisher({ anchor, sign: (bytes) => world.signer.signBytes(bytes), scanOwnListings: async () => ({ status: 'ok', anchors: [] }),

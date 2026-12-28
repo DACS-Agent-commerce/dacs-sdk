@@ -1,3 +1,4 @@
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -13,11 +14,20 @@ const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
+/** The replies for a CREATE the node did not find, searched through block `checkedThroughBlock`. */
+function notFoundReply(call, hash, checkedThroughBlock) {
+  if (call?.data?.hash !== hash) return undefined;
+  if (call.message === 'getTransactionStatus') return jsonResponse({ result: 404, response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' }, require_reply: false });
+  if (call.message === 'getTxByHash') return jsonResponse({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock }, require_reply: false });
+  return undefined;
+}
+
 for (const restart of [false, true]) {
   test(`one seller completes another order after the commitment window proof${restart ? ' across a restart' : ''}`, { timeout: 300_000 }, async (t) => {
     if (restart) withCommitmentOnSignature(t);
     let artifacts, asks = 0;
     const r = await resumeHostWorld(t, {
+      deployment: windowDeployment(t),
       operator: async () => { asks += 1; return true; },
       afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
     });
@@ -36,9 +46,8 @@ for (const restart of [false, true]) {
     if (restart) await r.restart();
     const remove = r.world.addReply(({ body }) => {
       const call = body?.params?.[0];
-      if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
       if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
-      return undefined;
+      return notFoundReply(call, kept.hash, r.node.head);
     });
     try {
       r.node.head = closing + 15;
@@ -68,6 +77,7 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
   test(title[outcome], { timeout: 300_000 }, async (t) => {
     let artifacts, wrongParentAt;
     const r = await resumeHostWorld(t, {
+      deployment: windowDeployment(t),
       afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
     });
     const first = resumeJob(603), second = resumeJob(604);
@@ -87,9 +97,8 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
           content: { timestamp: Math.floor((r.node.blockAt ?? r.clock.now()) / 1000), ordered_transactions: [],
             previousHash: blockNumber === wrongParentAt ? 'f'.repeat(64) : r.node.blockHash(blockNumber - 1) } }));
       }
-      if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
       if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
-      return undefined;
+      return notFoundReply(call, kept.hash, r.node.head);
     };
     let remove = r.world.addReply(reply);
     try {
@@ -184,6 +193,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
   });
   let artifacts;
   const r = await resumeHostWorld(t, {
+    deployment: windowDeployment(t),
     deadlineSecAfterCommit: 1800,
     afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
   });
@@ -206,9 +216,8 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
   assert.equal(before.slots[paths.payments], 'open');
   const remove = r.world.addReply(({ body }) => {
     const call = body?.params?.[0];
-    if (call?.message === 'getTxByHash' && call.data.hash === kept.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
     if (call?.message === 'searchStoragePrograms' && call.data.query === kept.content.data[1].programName) return jsonResponse(ok([]));
-    return undefined;
+    return notFoundReply(call, kept.hash, r.node.head);
   });
   try {
     const key = commitmentKey(kept.content);

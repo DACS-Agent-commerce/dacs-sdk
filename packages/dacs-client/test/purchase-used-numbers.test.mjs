@@ -1,5 +1,6 @@
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 // When a confirmed transaction shows that a wallet transaction number (nonce) is used. A transaction of the wallet's own key uses
-// it, also when its read is overtaken by another reported hash; one of another key leaves the purchase open. The purchase service,
+// it, also when its read is overtaken by another reported hash. Whoever used it, a purchase stays open for its own payment. The purchase service,
 // its stores, approval, handoff and wallet journal are the real ones; the node, the seller, the listing and the clock are stand-ins.
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -36,10 +37,16 @@ function handedOff(w, next, key, { chainIdentity } = {}) {
 // The node's answer for `hash` as `p`'s confirmed payment, with members replaced; one that is undefined is left out, as in JSON.
 function answers(w, p, hash, { observation, body, content } = {}) {
   const coords = saved(w, p);
-  w.node.answer(hash, JSON.parse(JSON.stringify({
+  const answer = JSON.parse(JSON.stringify({
     observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: BLOCK, ...observation },
     body: { hash, status: 'confirmed', blockNumber: BLOCK, content: { ...transferContent(coords), ...content }, ...body },
-  })));
+  }));
+  const seen = answer.observation;
+  if (seen.status === 'included') {
+    seen.execution = 'executed';
+    seen.nonce = answer.body.content?.nonce ?? coords.expectedNonce;
+  }
+  w.node.answer(hash, { observation: withTransaction(seen, answer.body), body: answer.body });
 }
 
 // `second` is given the hash of the transaction, signed by `from`, that already paid `first`.
@@ -64,18 +71,33 @@ for (const cancelled of [false, true]) {
   });
 }
 
-test('a purchase given the wallet\'s own transaction that paid another purchase is superseded', async (t) => {
-  const { w, first, second } = await givenAPaidHash(t);
-  const { verification } = await verify(w, second, A);
-  assert.deepEqual([verification.outcome, verification.supersededBy, statusOf(w, second)], ['superseded', first.operationId, 'superseded']);
+// The purchase `second` still waits for its own payment, which settles it once.
+async function assertStillPayable(w, second, verification, service) {
+  assert.deepEqual([verification.outcome, verification.supersededBy, statusOf(w, second), saved(w, second).reportedTxHash], ['mismatch_unproven', undefined, 'payment_uncertain', null]);
+  answers(w, second, B);
+  assert.equal((await verify(w, second, B, service)).verification.outcome, 'verified');
+  assert.deepEqual([statusOf(w, second), saved(w, second).reportedTxHash, w.sends()], ['settled_verified', B, 0]);
+}
+
+test('a purchase given the wallet\'s own transaction that paid another purchase stays open, and its own payment settles it', async (t) => {
+  const { w, second } = await givenAPaidHash(t);
+  await assertStillPayable(w, second, (await verify(w, second, A)).verification);
 });
 
-test('where the network counts one number per account, another key\'s transaction that paid another purchase supersedes too', async (t) => {
-  const { w, first, second } = await givenAPaidHash(t, OTHER_KEY);
+test('a payment that settles its purchase leaves another purchase at the same number open, and that one\'s own payment settles it', async (t) => {
+  const { w, next } = await approvedPurchase(t), first = handedOff(w, next, 'TEST-first'), second = handedOff(w, next, 'TEST-second');
+  w.ops.transition(first.operationId, 'payment_handoff', 'cancelled', { data: {} });
+  answers(w, first, A);
+  assert.equal((await verify(w, first, A)).verification.outcome, 'verified');
+  assert.deepEqual([statusOf(w, first), statusOf(w, second), saved(w, second).observation], ['settled_verified', 'payment_handoff', null]);
+  await assertStillPayable(w, second, (await verify(w, second, A)).verification);
+});
+
+test('where the network counts one number per account, a purchase given another key\'s transaction that paid another purchase stays open too', async (t) => {
+  const { w, second } = await givenAPaidHash(t, OTHER_KEY);
   const service = createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, protocol: w.compose({ withStop: false }).protocol, verifier: w.verifier,
     store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'approve-purchase' }, now: () => NOW, feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, config: { nonceSlotProof: 'account' } });
-  const { verification } = await verify(w, second, A, service);
-  assert.deepEqual([verification.outcome, verification.supersededBy, statusOf(w, second)], ['superseded', first.operationId, 'superseded']);
+  await assertStillPayable(w, second, (await verify(w, second, A, service)).verification, service);
 });
 
 // Reads A for `p`; while the node answers, `during` runs. Resolves the read's answer and the tables from just before it came back.

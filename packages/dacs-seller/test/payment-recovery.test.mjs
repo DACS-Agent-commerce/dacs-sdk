@@ -659,6 +659,12 @@ for (const [title, killAt, signedBeforeKill] of [
 ]) {
   test(title, async (t) => {
     const run = await killAndReopen(t, { world: 'native', killAt });
+    if (killAt === 'evidenceSigned') {
+      const { status, ...effects } = run.reopened.waiting;
+      assert.notEqual(status, 'payment-evidenced');
+      assert.deepEqual(effects, { signatures: 0, broadcasts: 0, writes: 0 });
+      assert.equal(run.reopened.broadcasts, 1);
+    }
     assertRealKillDelivered(run, killAt, { delivered: 'payment-evidenced', workRetained: true });
     assert.equal(run.signedBeforeKill, signedBeforeKill, 'the wallet had signed the CREATE before the kill, or signs it after the reopen');
     assert.equal(run.signedCreates.length, 1, 'the wallet signs the evidence CREATE once in all');

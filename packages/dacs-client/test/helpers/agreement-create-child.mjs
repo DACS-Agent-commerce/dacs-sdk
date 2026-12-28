@@ -28,7 +28,7 @@ const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_m
 
 setPurchaseAdmission('testnet-tp1');
 
-process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerAddress, node: given }) => {
+process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerAddress, node: given, requests }) => {
   const accountId = `local:${buyerAddress}`;
   const db = openDatabase(join(directory, 'purchases.sqlite'));
   const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'open', expectedJournalId: journalId, lockTimeoutMs: 15_000 });
@@ -45,7 +45,9 @@ process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerA
   const requestWallet = () => ({ enforcesFeeCeiling: true, getPublicAccount: () => ({ address: buyerAddress }), request: ask,
     getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network: NETWORK, transactionKinds: [DEVNET_AGREEMENT_KIND] }) });
   const readingBridge = () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, requestWallet, obtainPaidWritePermit: ask }) });
-  const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, bridgeFor: node ? readingBridge : offline };
+  // The host's delivery record, when the store holds one in its `requests` table.
+  const readAgreementDelivery = requests && (({ operationId: at }) => ({ operationId: at, complete: true, delivery: { ...db.prepare('SELECT state, hash AS requestHash FROM requests WHERE id = ?').get(at) } }));
+  const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, readAgreementDelivery, bridgeFor: node ? readingBridge : offline };
   const chain = { network: NETWORK, pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n };
   const common = { db, ops, coordinates, store, stopped: () => false, chain, feeCeilingOs: '50000000000', now };
   const protocol = createProtocolPurchases({ ...common, ...RECEIPT_LIMITS, admission: { binding: offlineBinding, currentLocal: () => ({}) }, buyerAccess: { assertWallet() {} },
@@ -69,6 +71,10 @@ process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerA
         const row = ops.get(accountId, operationId);
         const plan = (await journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === `dacs3:agreement:${row.terms.protocol.jobId}`)?.[1];
         process.send({ phase: 'done', status: row.status, stage: plan?.stage, reason: plan?.retirement?.reason, intent: row.state.protocol.walletAnchor, claimed: row.state.protocol.walletAnchorClaimed });
+      }
+      if (action === 'retire') {
+        const answer = await service.retireUnsentAgreementPlan({ accountId, operationId });
+        process.send({ ...answer, asked: seen.asked, broadcasts: node.broadcasts });
       }
       if (action === 'recheck') {
         const { operation } = await service.protocolRecheck({ operationId, token: ops.handoffTokenFor(operationId) });

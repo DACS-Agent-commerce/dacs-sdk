@@ -4,6 +4,7 @@
 // real transport, boundary and durable journal run against a scripted TEST node. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { completePaymentPasses } from '../src/wallet/native-dispatch-history.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 
@@ -180,4 +181,52 @@ test('a broadcast cut off at the node keeps the reference block on its started i
   assert.equal(lane.storageWriteReferenceBlock, FIRST_REFERENCE_BLOCK);
   c.restart();
   assert.equal((await c.world.readback(tx.hash)).referenceBlock, FIRST_REFERENCE_BLOCK);
+});
+
+test('a payment dispatch needs its latest confirmation to be acknowledged', () => {
+  const pass = (passId, kind, answer) => ['signed', `${kind}-started`, ...(answer === null ? [] : [`${kind}-${answer}`])].map(state => ({ passId, state }));
+  const ok = pass('p1', 'confirm', 'acknowledged'), send = (passId, answer) => pass(passId, 'dispatch', answer);
+  const cases = [
+    ['missing confirm end before another confirm and dispatch', [...pass('p1', 'confirm', null), ...pass('p2', 'confirm', 'acknowledged'), ...send('p3', 'unknown')], 'broadcast-started', true],
+    ['missing confirm end after accepted confirm before dispatch', [...ok, ...pass('p2', 'confirm', null), ...send('p3', 'acknowledged')], 'broadcast-answered', false],
+    ['missing confirm end before dispatch', [...pass('p1', 'confirm', null), ...send('p2', 'acknowledged')], 'broadcast-answered', false],
+    ['unknown confirm end after accepted confirm', [...ok, ...pass('p2', 'confirm', 'unknown'), ...send('p3', 'acknowledged')], undefined, false],
+    ['withheld confirm end after accepted confirm', [...ok, ...pass('p2', 'confirm', 'withheld'), ...send('p3', 'acknowledged')], undefined, false],
+    ['acknowledged confirm end after accepted confirm', [...ok, ...pass('p2', 'confirm', 'acknowledged'), ...send('p3', 'acknowledged')], undefined, true],
+    ['missing confirm end as last record', pass('p1', 'confirm', null), 'broadcast-started', false],
+    ['missing start after signed', [{ passId: 'p1', state: 'signed' }], 'broadcast-started', false],
+    ['missing start on second pass', [...ok, { passId: 'p2', state: 'signed' }], 'broadcast-started', false],
+    ['missing earlier dispatch end before retry', [...ok, ...send('p2', null), ...send('p3', 'acknowledged')], 'broadcast-answered', false],
+    ['unknown earlier dispatch end before retry', [...ok, ...send('p2', 'unknown'), ...send('p3', 'acknowledged')], 'broadcast-answered', false],
+    ['acknowledged earlier dispatch end before retry', [...ok, ...send('p2', 'acknowledged'), ...send('p3', 'acknowledged')], 'broadcast-answered', false],
+    ['withheld earlier dispatch end before retry', [...ok, ...send('p2', 'withheld'), ...send('p3', 'acknowledged')], 'broadcast-answered', true],
+    ['withheld earlier dispatch end before missing final dispatch end', [...ok, ...send('p2', 'withheld'), ...send('p3', null)], 'broadcast-started', true],
+    ['missing final dispatch end at broadcast-started', [...ok, ...send('p2', null)], 'broadcast-started', true],
+    ['unknown final dispatch end at broadcast-started', [...ok, ...send('p2', 'unknown')], 'broadcast-started', true],
+    ['acknowledged final dispatch end at broadcast-started', [...ok, ...send('p2', 'acknowledged')], 'broadcast-started', true],
+    ['withheld final dispatch end at broadcast-started', [...ok, ...send('p2', 'withheld')], 'broadcast-started', false],
+    ['missing final dispatch end at broadcast-answered', [...ok, ...send('p2', null)], 'broadcast-answered', false],
+    ['unknown final dispatch end at broadcast-answered', [...ok, ...send('p2', 'unknown')], 'broadcast-answered', false],
+    ['acknowledged final dispatch end at broadcast-answered', [...ok, ...send('p2', 'acknowledged')], 'broadcast-answered', true],
+    ['missing final dispatch end at broadcast-accepted', [...ok, ...send('p2', null)], 'broadcast-accepted', false],
+    ['missing final dispatch end without stage', [...ok, ...send('p2', null)], undefined, false],
+    ['empty history', [], 'broadcast-started', false],
+  ];
+  for (const [label, records, stage, expected] of cases) {
+    assert.equal(completePaymentPasses(records, () => true, stage), expected, label);
+  }
+});
+
+test('a CREATE resend keeps the highest confirmed reference block', async t => {
+  for (const height of [null, FIRST_REFERENCE_BLOCK]) {
+    const c = await boundedCreateWorld(t);
+    c.referenceBlock = LATER_REFERENCE_BLOCK;
+    const { tx } = await c.send(JOB_IDS[0], 1);
+    c.referenceBlock = height;
+    c.elapsedMs = GAP;
+    const answer = await c.world.recover(tx);
+    if (height === null) assert.equal(answer.reason, 'resend_not_confirmed');
+    assert.equal(c.calls.broadcastTx, height === null ? 1 : 2);
+    for (const row of await rows(c, tx)) assert.equal(row.storageWriteReferenceBlock, LATER_REFERENCE_BLOCK);
+  }
 });

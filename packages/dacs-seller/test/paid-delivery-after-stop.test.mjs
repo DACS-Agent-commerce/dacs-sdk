@@ -2,10 +2,13 @@
 // signed, the buyer's next claim after the stop signs it once and sends it once; in every other case it stays suspended and nothing is
 // signed again.
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import fs, { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import test from 'node:test';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
 
 const { resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
 const { AFTER_LEASE_MS, brief, claimMoments } = await import('./helpers/claim-moments.mjs');
@@ -165,11 +168,58 @@ test('a second KILL, before the next signature, puts no mark over the suspension
     const operation = await payStopped(w, jobId, address, (at) => w.signed(at, w.kill));
     w.lift();
     const again = w.asked(address, w.kill);
-    await w.claim(jobId);
+    await w.staysSuspended(jobId, address, operation, 1, kind);
     assert.ok(again(), `${kind}: the next claim asked again, and KILL came as it was approved`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
     assert.deepEqual(operation.lane(), [['suspended', null]], `${kind}: one record, without the mark`);
     w.lift();
     await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+  }
+});
+
+test('a paid delivery CREATE stopped after signed is saved waits ten minutes before asking again, and a second KILL leaves it unmarked', TEST, async (t) => {
+  const w = await deliveryWorld(t);
+  for (const [kind, addressOf] of KINDS) {
+    const jobId = w.newJob(), address = addressOf(jobId);
+    const stop = join(w.r.files.dataDirectory, 'KILL'), stat = fs.lstatSync;
+    let saved = false;
+    const hook = t.mock.method(fs, 'lstatSync', (path, ...args) => {
+      if (!saved && path === stop && fs.existsSync(join(w.r.files.dataDirectory, COMPOSITION_JOURNAL))) {
+        const db = new DatabaseSync(join(w.r.files.dataDirectory, COMPOSITION_JOURNAL), { readOnly: true });
+        try {
+          const rows = db.prepare("SELECT value FROM records WHERE key LIKE 'eb/%' ORDER BY seq DESC LIMIT 2").all().map(({ value }) => JSON.parse(value));
+          if (rows[0]?.state === 'confirm-started' && rows[1]?.state === 'signed' && rows[1].operationId === rows[0].operationId) {
+            const tx = JSON.parse(Buffer.from(rows[1].bytes, 'base64').toString('utf8'));
+            if (tx.content.data[1]?.metadata?.logicalAddress === address) {
+              writeFileSync(stop, '', { flag: 'wx' });
+              saved = true;
+            }
+          }
+        } finally { db.close(); }
+      }
+      return stat(path, ...args);
+    });
+    syncBuiltinESMExports();
+    try { await w.r.pay(jobId); } finally {
+      hook.mock.restore();
+      syncBuiltinESMExports();
+    }
+    assert.equal(saved, true, kind);
+    const operation = await w.stopped();
+    assert.deepEqual([operation.lane(), operation.signatures(), w.r.confirms(jobId, address)], [[['suspended', null]], 1, []], kind);
+    w.lift();
+    const again = w.asked(address, w.kill);
+    await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.equal(again(), false, `${kind}: the first claim is inside the ten-minute confirmation gap`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+    await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.ok(again(), `${kind}: the due claim asked again, and KILL came as it was approved`);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
+    assert.deepEqual(operation.lane(), [['suspended', null]], `${kind}: one record, without the mark`);
+    w.lift();
+    await w.staysSuspended(jobId, address, operation, 1, kind);
+    assert.deepEqual(w.r.confirms(jobId, address), []);
   }
 });
 

@@ -1,11 +1,12 @@
 // Unshipped test child: a seller world of lost-write-release-world.mjs in the data directory given as the first argument, with the
 // scripted node kept in the state file given as the second. By the mode given as the third argument it
-// - makes a Listing the node loses, lets another transaction use its account number, publishes the Listing again and kills itself with
+// - makes a Listing the node loses, lets the blocks pass that prove it can never run, publishes the Listing again and kills itself with
 //   SIGKILL at the mode's point (a key of CUTS); a publish that ends before that point exits with code 3; or
 // - `race`: opens the directory of a running seller without its state lock, which is what the journals must stand on their own, says
 //   `ready` to its parent, publishes the Listing at the next message, says `asked` while its approval is open and approves at the
 //   message after that, and exits with code 0.
 // It appends its trace's events and the publish's outcome, as one JSON line, to the log file given as the fourth argument.
+import './asked-line-deployment.mjs';
 import { mock } from 'node:test';
 import { closeSync, fsyncSync, openSync, realpathSync, writeSync } from 'node:fs';
 import { join } from 'node:path';
@@ -44,17 +45,17 @@ function killBeforeRow(prefix, text) {
 }
 const killAt = (event) => w.world.trace.onEvent({ event }, killHere);
 const CUTS = {
-  search: () => { w.control.history = killHere; },
-  // The body of the lost write is the last read of the proof, which starts after the search.
-  proof: () => { const { notFound } = w.control; Object.defineProperty(w.control, 'notFound', { get: () => (w.control.reads.includes('getTransactionHistory') ? killHere() : notFound) }); },
-  'between the rows': () => killBeforeRow('devnet/native-wallet/', 'supersededByHash'),
+  // The proof reads every block of the window first, and the body of the lost write after them.
+  blocks: () => { const { reply } = w.node; w.node.reply = (row) => { const call = row.body?.params?.[0]; return call?.message === 'getBlockByNumber' && call.data.blockNumber > 1 ? killHere() : reply(row); }; },
+  proof: () => { Object.defineProperty(w.control, 'notFound', { get: killHere }); },
+  'between the rows': () => killBeforeRow('devnet/native-wallet/', 'nonceFence'),
   released: () => killBeforeRow('demo/artifact/', '"supersedes"'),
   prepared: () => killAt('approve'),
   approved: () => killAt('kit-read'),
   // The key signed, and the history does not say so yet.
   unrecorded: () => killBeforeRow('eb/', '"state":"signed"'),
   signed: () => killAt('node:confirmTx'),
-  // The lane row names the new write, and its own row is not written yet.
+  // The send has started and neither of its two rows is written: both are saved together.
   kept: () => killBeforeRow('devnet/native-transfer/', 'broadcast-started'),
   sent: () => killAt('node:broadcastTx'),
 };
@@ -75,7 +76,7 @@ if (mode === 'race') {
 }
 w = await lostWorld(testContext, { directory, node });
 await w.lose();
-w.spend();
+await w.over();
 w.control.next = 'lands';
 CUTS[mode]();
 const { status, reason } = await w.publish();

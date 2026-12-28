@@ -122,8 +122,9 @@ test('a host closed while the journal waits for the operator\'s payment-evidence
     assert.ok(world.lockFree(), 'no journal lock is held');
     world.answer(job.jobId, true);
     assert.deepEqual(world.counts(job.jobId), before, 'nothing was confirmed or sent after the close, and the late answer sent nothing');
-    const { anchorError } = await world.work(job);
-    assert.deepEqual([anchorError.code, anchorError.message], ['operator_closing', KEPT_UNSENT]);
+    const { anchorError, anchorRetryError } = await world.work(job);
+    assert.equal(anchorError.code, 'outcome_unknown', 'the refused send stays saved');
+    assert.deepEqual([anchorRetryError.code, anchorRetryError.message], ['operator_closing', KEPT_UNSENT]);
     assert.deepEqual(world.evidenceRows(job.jobId), kept, 'the kept row and its hash are unchanged');
 
     await world.reopen();
@@ -207,4 +208,25 @@ test('the optional host callback waits after the production payment observation 
     assert.deepEqual(calls.map((call) => [call.txHash, call.observation.status]), [[txHash, 'included']]);
     assert.deepEqual([world.settlementRows().length, world.counts(job.jobId).evidenceRows, world.deliveries(job.jobId)], [1, 1, 1]);
   });
+});
+
+test('the seller sees the blocking evidence hash and the waiting buyer gets a held answer for its own order', { timeout: ROW_TIMEOUT_MS }, async t => {
+  const { readHeldWrite } = await import('../src/cli/held-write-report.mjs');
+  const world = await paymentEvidenceHostWorld(t, { purchases: 2, live: null });
+  const [first, waiting] = world.jobs, paid = await first.pay(), other = await waiting.pay();
+  world.refuseNext(evidenceIsAt(world, first));
+  assert.equal((await first.claim(paid)).status, 'held');
+  const [{ hash }] = world.evidenceRows(first.jobId);
+  assert.equal((await readHeldWrite(world.dataDirectory)).paymentWait, undefined);
+  const answer = await waiting.claim(other);
+  assert.equal(answer.status, 'held');
+  assert.equal(answer.readback, 'indeterminate');
+  assert.deepEqual(answer.anchorError, { code: 'signer_lane_busy', message: 'signer_lane_busy' });
+  assert.equal(JSON.stringify(answer).includes(hash), false);
+  assert.equal(world.counts(waiting.jobId).transactionSignatures, 0);
+  assert.equal(world.counts(waiting.jobId).broadcasts, 0);
+  assert.equal(world.storedWork(waiting).anchorError.blockingHash, hash);
+  const report = await readHeldWrite(world.dataDirectory);
+  assert.equal(report.state, 'held');
+  assert.deepEqual(report.paymentWait, { hash, jobId: waiting.jobId });
 });

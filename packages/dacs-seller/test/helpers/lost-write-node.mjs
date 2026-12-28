@@ -1,14 +1,19 @@
 // Unshipped test helper: a node that loses writes. It stands in front of a world's scripted node (`replayNode`) and answers each
 // broadcast as told; a write it did not apply reads as exactly unknown, its body as not found and its account number as unused.
-// It pages the wallet's whole history, and `spendNumber` lets another transaction of the wallet use the next account number.
+// It pages the wallet's whole history, `spendNumber` lets another transaction of the wallet use the next account number, and
+// `passWindow` lets the blocks pass after which the chain proves that a lost write can never run.
+import { networkInfo } from '../../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { T0, jsonResponse, ok } from './seller-node-wallet-world.mjs';
 import { mnemonicSigner } from './seller-wallet-session-world.mjs';
 
 const envelope = (result, response, extra) => ({ result, response, require_reply: false, extra });
-// The scripted confirmation names reference block 1, so a search through block 3 covers every block the write could be in.
-const SEARCHED_THROUGH = 3;
+// The scripted confirmation names reference block 1 and a test lets a few windows pass at most, so a search through this block covers
+// every block a write could be in and every block of its proof.
+const SEARCHED_THROUGH = 1000;
+// The blocks after its reference block in which a write can run, and the ones that must pass after its closing block.
+const WINDOW = 11, PROOF_BLOCKS = 16;
 /** The two answers a node gives for a body it does not have: with the last block it searched, or without one. */
 export const NOT_FOUND = Object.freeze({ searched: envelope(404, null, { reason: 'not_found', checkedThroughBlock: SEARCHED_THROUGH }), bare: envelope(400, 'error', null) });
 /** What the node shows of a write whose state a test sets in `control.shown`. */
@@ -40,6 +45,18 @@ export function spendNumber(node, address) {
 }
 
 /**
+ * Lets `node`, which reports its reference block window from now on, pass the blocks after which the chain proves that the lost write can
+ * never run. `read()` is a readback of that write between them, with which the seller saves its closing block; the next readback proves it.
+ */
+export async function passWindow(node, read) {
+  node.room10 = true;
+  node.head += WINDOW;
+  await read();
+  node.head += PROOF_BLOCKS;
+  node.save?.();
+}
+
+/**
  * Puts the losing node in front of `world.node`. Resolves its control: `next` is what it does with the next broadcasts, 'forgotten'
  * (accepted, never applied), 'refused', 'unanswered', 'lands' (the scripted node applies it) or 'hidden' (it applies it, and the write
  * and its history row read as unknown while `hidden` holds the hash), and may be set at any time; `notFound` is one of NOT_FOUND.
@@ -56,6 +73,9 @@ export function losingNode(world, { next = 'forgotten', notFound = NOT_FOUND.sea
   const visible = (hash) => node.applied.has(hash) && !control.hidden.has(hash);
   node.reply = async (row) => {
     const call = row.body?.params?.[0];
+    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.33') {
+      return jsonResponse(networkInfo(node, { nonceEnforcement: { activated: true, activationHeight: 0 } }));
+    }
     if (call?.extra === 'broadcastTx') {
       const { hash } = call.data.response.data.transaction;
       if (['forgotten', 'hidden'].includes(control.next) && !seen.has(hash)) waited.add(hash);
@@ -77,7 +97,11 @@ export function losingNode(world, { next = 'forgotten', notFound = NOT_FOUND.sea
     if (control.shown.has(hash) && call.message === 'getTransactionStatus') return jsonResponse(control.shown.get(hash));
     if (hash === undefined || visible(hash) || (hash !== unsent && !node.broadcasts.some((transaction) => transaction.hash === hash))) return previous?.(row);
     if (call.message === 'getTransactionStatus') {
-      return jsonResponse(waited.delete(hash) ? envelope(503, 'TEST-unavailable', null) : SHOWN.unknown);
+      if (waited.delete(hash)) return jsonResponse(envelope(503, 'TEST-unavailable', null));
+      if (node.version === '1.0.0-rc.33') {
+        return jsonResponse(envelope(404, { state: 'unknown', checkedThroughBlock: node.head }, { reason: 'not_found' }));
+      }
+      return jsonResponse(SHOWN.unknown);
     }
     return call.message === 'getTxByHash' ? jsonResponse(control.notFound) : previous?.(row);
   };

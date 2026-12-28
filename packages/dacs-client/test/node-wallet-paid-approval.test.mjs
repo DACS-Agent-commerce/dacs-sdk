@@ -154,7 +154,7 @@ test('a native send that names a whole-DEM number is refused before approval, si
     if (w === keystore) await assert.rejects(w.session.preparePaidWrite(demRequest(), FEE), hasCode('transfer_unreadable'));
     const answer = await w.session.wallet.request(demRequest());
     assert.deepEqual([answer.success, answer.error.code], [false, 'transfer_unreadable']);
-    assert.match(answer.error.message, /not supported.*nothing was signed or sent/);
+    assert.match(answer.error.message, /not supported.*outcome is open.*Check the original purchase and do not pay again\.$/);
     await assertUntouched(w, before, { admittedCalls: w === keystore ? 2 : 1 });
   }
   assert.deepEqual(asked, []);

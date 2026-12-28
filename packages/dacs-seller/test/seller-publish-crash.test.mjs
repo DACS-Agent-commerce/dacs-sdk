@@ -60,7 +60,7 @@ async function runCrashChild(t, cut) {
   child.stderr.on('data', (chunk) => { stderr += chunk; });
   assert.deepEqual(await exited, [null, 'SIGKILL'], `the child died at ${cut}: ${stderr}`);
   const entries = readFileSync(logFile, 'utf8').trim().split('\n').map((line) => JSON.parse(line));
-  return { directory, stateFile, events: entries.findLast((entry) => entry.events)?.events ?? [], seeded: entries.find((entry) => entry.seeded)?.seeded ?? null };
+  return { directory, stateFile, signed: entries.find(entry => entry.signed)?.signed, events: entries.findLast((entry) => entry.events)?.events ?? [], seeded: entries.find((entry) => entry.seeded)?.seeded ?? null };
 }
 
 // The world opened again over the killed child's directory and chain file, its journals opened as they are.
@@ -170,6 +170,30 @@ test('a process killed between the stored intent and the wallet request leaves a
   const restarted = world.trace.events().slice(since);
   assert.deepEqual(countsOf([...killed, ...restarted]), { approve: 2, sign: 1, 'rpc-sign': 0, 'node:confirmTx': 1, 'node:broadcastTx': 1 }, 'one CREATE across both processes; the restarted publish asks its approval again');
   assert.equal(chainOf(run.stateFile).applied.length, 1, 'the chain holds one applied transaction');
+});
+
+test('a CREATE signed before a stop with no saved signature retries at the same nonce and lands once', async t => {
+  const run = await runCrashChild(t, 'after-sign');
+  const killed = sinceMark(run.events, 'publish');
+  assert.deepEqual(countsOf(killed), { ...countsOf([]), approve: 1, sign: 1 });
+  assert.deepEqual(run.signed.nonces, [1]);
+  assert.match(run.signed.operationId, /^demo\/artifact\//);
+  assert.equal(chainOf(run.stateFile).broadcasts.length, 0);
+
+  const { world, session, listing } = await restartedWorld(t, run);
+  const intent = await intentOf(session, listing);
+  assert.equal(intent.stage, 'intent');
+  assert.equal(intent.transaction.content.nonce, run.signed.nonces[0]);
+  const entries = await session.transport.journal.entries();
+  assert.equal(entries.some(([, row]) => row?.signedTransaction ||
+    (row?.operationId === run.signed.operationId && row.state === 'signed')), false);
+  assert.equal((await publishListing(world, listing, () => true)).status, 'present');
+  assert.deepEqual(world.signedNonces, run.signed.nonces);
+  const { broadcasts, applied } = chainOf(run.stateFile);
+  assert.equal(broadcasts.length, 1);
+  assert.equal(broadcasts[0].content.nonce, run.signed.nonces[0]);
+  assert.equal(broadcasts[0].content.type, 'storageProgram');
+  assert.deepEqual(applied, broadcasts);
 });
 
 test('a process killed between the wallet\'s answer and the anchor\'s save reconciles the one existing CREATE across both journals', async (t) => {

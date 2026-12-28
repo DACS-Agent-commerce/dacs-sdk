@@ -38,7 +38,9 @@ type Variant = { signer: 'wallet' | 'alt' | 'mixed'; nonceOwner: 'account' | 'si
 type Opts = { historyDown?: boolean; noSeam?: boolean; lag?: number; cap?: number; oldestFirst?: boolean; base?: number;
   failPayment?: 'consumes' | 'free' | null; amountDem?: boolean; bodyNonceOff?: boolean; bodyStatus?: 'failed' | 'pending'; bodyHash?: string; bodyPayer?: string; bodyDown?: boolean; badHash?: boolean; farGap?: number; tsOf?: (a: any, i: number) => number | undefined;
   // The purchase declares a seller transport; this is the seller request the protocol makes once a payment settles it.
-  sellerRecheck?: (operation: any, coords: any) => Promise<any> };
+  sellerRecheck?: (operation: any, coords: any) => Promise<any>;
+  // The node's whole answer to the status of a transaction it does not know.
+  unknownStatus?: Record<string, unknown> };
 // Node payloads, history rows and operation records are untyped JSON here.
 type Row = { name: string; transfers: number; rejected: number; doublePay: boolean; paidCancelled: boolean; doublePayMismatch: boolean; extra: any };
 type World = ReturnType<typeof world>;
@@ -55,7 +57,9 @@ const CREATE_CONTENT = { from: WALLET, transaction_fee: { network_fee: 1, rpc_fe
 const CREATE_HASH = createHash('sha256').update(JSON.stringify(CREATE_CONTENT)).digest('hex');
 const AGREEMENT = { signedProjection: { hash: CREATE_HASH, content: CREATE_CONTENT }, anchorReceipt: { transactionRef: { value: CREATE_HASH } } };
 const store = { transaction, isUniqueViolation }, purposes = { APPROVE_PURCHASE: 'approve-purchase' };
-const ok = (response: any, extra?: string) => new Response(JSON.stringify({ result: 200, response, extra }), { headers: { 'content-type': 'application/json' } });
+const answered = (body: any) => new Response(JSON.stringify(body), { headers: { 'content-type': 'application/json' } });
+const ok = (response: any, extra?: string) => answered({ result: 200, response, extra });
+const UNKNOWN_STATUS = { result: 200, response: { state: 'unknown' }, require_reply: false, extra: '' };
 
 function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'nonce-slot-'));
@@ -119,6 +123,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
     if (message === 'getAddressNonce') return ok(chain.nonce);
     if (message === 'getTransactionStatus') {
       const a = byHash(data.hash);
+      if (!a && o.unknownStatus) return answered(o.unknownStatus);
       if (!a) return ok({ state: 'unknown' }, '');
       return ok({ state: a.failed ? 'failed' : 'included', blockNumber: 10 });
     }
@@ -248,7 +253,7 @@ const SCENARIOS: Array<[string, Scenario]> = [
     const c2 = await attempt(() => w.cancel(op1));
     return [x2, row('X3', w, { cancel: cancelled(c), rebuy: outcome(r2), resolve: cancelled(c2), op1: w.status(op1) }, { p1: r.payload, p2: r2.payload })];
   }],
-  ['a declined handoff is cancelled once the release transfer lands, and the wallet is free', async (world) => {
+  ['a declined handoff stays uncertain once the release transfer lands, and the wallet stays blocked', async (world) => {
     const w = world(); const op1 = w.buy('one'); const r = await w.handoff(op1);
     const c = await attempt(() => w.cancel(op1)); const op2 = w.buy('two'); const r2 = await attempt(() => w.handoff(op2));
     if (r2.payload) { w.broadcast(r2.payload); w.mine(); }
@@ -258,7 +263,7 @@ const SCENARIOS: Array<[string, Scenario]> = [
     if (r3.payload) { w.broadcast(r3.payload); w.mine(); }
     return [row('X0', w, { cancel: cancelled(c), hasRelease: Boolean(c.release), op1AfterCancel: status1, rebuyBeforeRelease: outcome(r2), resolve: cancelled(c2), op1: w.status(op1), rebuyAfterRelease: outcome(r3) }, { p1: r.payload, p2: r2.payload ?? r3.payload })];
   }],
-  ['an unrelated transaction at the slot releases it', async (world) => {
+  ['an unrelated transaction at the slot releases nothing', async (world) => {
     const w = world(); const op1 = w.buy('one'); const r = await w.handoff(op1);
     const c = await attempt(() => w.cancel(op1)); w.external();
     const c2 = await attempt(() => w.cancel(op1)); const op2 = w.buy('two'); const r2 = await attempt(() => w.handoff(op2));
@@ -356,7 +361,7 @@ const SCENARIOS: Array<[string, Scenario]> = [
   }],
   ['an own-key transaction after an unlisted payment signed by another key does not end the purchase', async (world) => [await paidRow('D', world, {}, (x) => x.external())]],
   // The release lands, 100 later rows (the wallet's own, or inbound) push its row off the one page the reader asks for, and cancel is called again.
-  ['a release that has left the one page the reader asks for is still a way out through `verify_deal` with the gate on, and with it off the purchase stays open', async (world) => {
+  ['a release that has left the one page the reader asks for leaves the purchase open, also through `verify_deal`', async (world) => {
     const rows: Row[] = [];
     for (const [name, later] of [['E own', (x: World) => { for (let i = 0; i < 100; i++) x.external(); }], ['E inbound', (x: World) => x.inbound(...Array.from({ length: 100 }, (_, i) => i + 1))]] as const) {
       const w = world(); const op1 = w.buy('one'); await w.handoff(op1); const c = await decline(w, op1); later(w);
@@ -366,14 +371,13 @@ const SCENARIOS: Array<[string, Scenario]> = [
     }
     return rows;
   }],
-  ['a decliner who sends the release and calls `verify_deal` with its hash is free with the gate on, and stays blocked with it off', async (world) => {
+  ['a decliner who sends the release and calls `verify_deal` with its hash stays blocked', async (world) => {
     const w = world(); const op1 = w.buy('one'); await w.handoff(op1); const c = await decline(w, op1);
     const st = w.status(op1); const early = await attempt(() => w.handoff(w.buy('two'))); const v = c.release ? await attempt(() => w.verify(op1, c.release)) : { threw: 'no release' };
     return [row('F', w, { resolve: 'not called', op1AtResolve: st, rebuyBefore: outcome(early), verifyRelease: verdict(v), op1: w.status(op1), rebuyAfter: outcome(await attempt(() => w.handoff(w.buy('three')))) })];
   }],
-  // verify_deal's mismatch branch frees the wallet only under the gate (one nonce per account, every such transaction listed); with it off
-  // the purchase stays payment_uncertain, so a payload that lands afterwards cannot be a second payment.
-  ['a payload that lands after `verify_deal` freed the wallet (gate on) or left it blocked (gate off) is never a second payment for a wallet that signs with its own key', async (world) => {
+  // verify_deal's mismatch branch leaves the purchase payment_uncertain, so a payload that lands afterwards cannot be a second payment.
+  ['a payload that lands after `verify_deal` left the wallet blocked is never a second payment', async (world) => {
     const w = world(); const op1 = w.buy('one'); const old = (await w.handoff(op1)).payload; const c = await decline(w, op1);
     const v = await attempt(() => w.verify(op1, c.release)); w.broadcast(old); w.mine(); const r2 = await buyAgain(w);
     return [row('F late', w, { verifyRelease: verdict(v), op1: w.status(op1), rebuy: outcome(r2) }, { p1: old, p2: r2.payload })];
@@ -423,7 +427,7 @@ const SCENARIOS: Array<[string, Scenario]> = [
   ['a lower own row stamped after the payment, with the slot\'s row off the page, never ends the purchase', async (world) => [
     await paidRow('T3', world, { tsOf: (_a: any, i: number) => i === 5 ? 6.5 : undefined }, (x) => { for (let i = 0; i < 99; i++) x.external(); }),
   ]],
-  // With the gate off the answer names the slot's transaction (a release would be refused); verify_deal with it leaves the purchase open.
+  // The answer names the slot's transaction (a release would be refused); verify_deal with it leaves the purchase open.
   ['a decliner whose slot their own other transaction took is given its hash, and `verify_deal` with it does not free the wallet', async (world) => {
     const w = world(); const op1 = w.buy('one'); await w.handoff(op1); await attempt(() => w.cancel(op1)); w.external();
     const c2 = await attempt(() => w.cancel(op1)); const v = c2.slotTxHash ? await attempt(() => w.verifyHash(op1, c2.slotTxHash)) : { threw: 'no hash' };
@@ -432,7 +436,7 @@ const SCENARIOS: Array<[string, Scenario]> = [
   // The release's hash is reported before it lands and the pending payment takes the slot: the purchase is broadcast_reported, which cancel
   // refuses; only verify_deal with the payment's hash settles it. The answer says to report the release's hash only once it has landed.
   ['a release whose hash is reported before it lands, with the payment taking the slot, is settled only by `verify_deal` with the payment\'s hash', async (world) => {
-    const w = world(); const op1 = w.buy('one'); const r = await w.handoff(op1); w.broadcast(r.payload); const c = await attempt(() => w.cancel(op1)); w.broadcast(c.release);
+    const w = world({ unknownStatus: UNKNOWN_STATUS }); const op1 = w.buy('one'); const r = await w.handoff(op1); w.broadcast(r.payload); const c = await attempt(() => w.cancel(op1)); w.broadcast(c.release);
     const v1 = await attempt(() => w.verify(op1, c.release)); w.mine(); const c2 = await attempt(() => w.cancel(op1)); const st = w.status(op1); const v2 = await attempt(() => w.verify(op1, r.payload));
     return [row('R', w, { told: /only after it has landed.*payment's hash/.test(c.message), verifyRelease: verdict(v1), cancelAfter: cancelled(c2), op1AtCancel: st, verifyPayment: verdict(v2), op1: w.status(op1), rebuy: outcome(await buyAgain(w)) }, { p1: r.payload })];
   }],
@@ -443,13 +447,13 @@ const EXPECTED: Array<[string, number, number, any]> = [
   ['X1', 2, 0, { cancel: false, op1: 'settled_verified', rebuy: 'payload' }],
   ['X2', 2, 0, { cancel: false, rebuy: 'unresolved_payment', resolve: false, op1: 'settled_verified', rebuyAfterResolve: 'payload' }],
   ['X3', 1, 0, { cancel: false, rebuy: 'unresolved_payment', resolve: false, op1: 'settled_verified' }],
-  ['X0', 1, 0, { cancel: false, hasRelease: true, op1AfterCancel: 'payment_uncertain', rebuyBeforeRelease: 'unresolved_payment', resolve: true, op1: 'cancelled', rebuyAfterRelease: 'payload' }],
-  ['X4', 1, 0, { cancel: false, resolve: true, op1: 'cancelled', rebuy: 'payload' }],
-  ['X5', 1, 1, { resolve: true, op1: 'cancelled', rebuy: 'payload' }],
+  ['X0', 0, 0, { cancel: false, hasRelease: true, op1AfterCancel: 'payment_uncertain', rebuyBeforeRelease: 'unresolved_payment', resolve: false, op1: 'payment_uncertain', rebuyAfterRelease: 'unresolved_payment' }],
+  ['X4', 0, 0, { cancel: false, resolve: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment' }],
+  ['X5', 0, 1, { resolve: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment' }],
   ['X6', 1, 1, { second: 'native_payment_already_issued', op1: 'payment_handoff' }],
   ['X7', 0, 1, { cancel: false, resolve: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment', rebuyNonce: null }],
   ['X8', 0, 0, { resolve: 'request failed', op1: 'payment_uncertain' }],
-  ['X9 release first', 1, 1, { resolve: true, op1: 'cancelled', rebuy: 'payload' }],
+  ['X9 release first', 0, 1, { resolve: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment' }],
   ['X9 old first', 2, 1, { resolve: false, op1: 'settled_verified', rebuy: 'payload' }],
   ['X10', 0, 0, { resolve: false, op1: 'payment_uncertain' }],
   ['X11', 0, 0, { cancel: false, op1: 'payment_uncertain' }],
@@ -464,35 +468,45 @@ const EXPECTED: Array<[string, number, number, any]> = [
     ? [n, 2, 0, { cancel: false, op1: 'settled_verified', rebuy: 'payload' }]
     : [n, 1, 0, { cancel: false, op1: 'payment_uncertain', rebuy: 'unresolved_payment' }]),
 ];
-// The other rows (wallet key), by name: [transfers, the first purchase's final status] with the gate on, then with it off where that differs.
-const cuts = [1, 'cancelled', 0, 'payment_uncertain'], open = [0, 'payment_uncertain'], mismatch = [0, 'payment_mismatch', 0, 'payment_uncertain'];
-const ENDS: Record<string, any[]> = { ...Object.fromEntries(['X0', 'X4', 'X5', 'X9 release first', 'A', 'B', 'X20 release', 'X22 release'].map((n) => [n, cuts])),
-  X7: [0, 'payment_uncertain'], C: [0, 'payment_uncertain'], T3: [1, 'payment_uncertain'], H: [1, 'cancelled', 0, 'payment_uncertain'], D: [2, 'settled_verified'], 'E own': mismatch, 'E inbound': mismatch, F: mismatch, 'F late': [1, 'payment_mismatch', 0, 'payment_uncertain'], G: [0, 'broadcast_reported'],
-  'X20 landed': [1, 'settled_verified'], 'X21 at the slot': open, 'X21 at N+50': open, 'X22 lag': [1, 'payment_uncertain'], X23: [1, 'payment_uncertain'], X24: [1, 'payment_uncertain'] };
-// Rows that end paid twice, or paid and cancelled, with the gate on where the node counts a nonce per signing key: the gate stays off there.
-const KNOWN_WITH_GATE_ON: Record<Variant['signer'], string[]> = { wallet: [], alt: ['B', 'D', 'T3'], mixed: ['X9 release first', 'X9 old first', 'A', 'B', 'D', 'T3'] };
+// The other rows (wallet key), by name: [transfers, the first purchase's final status], with the gate on as with it off.
+const open = [0, 'payment_uncertain'], landed = [1, 'payment_uncertain'];
+const ENDS: Record<string, any[]> = { ...Object.fromEntries(['X0', 'X4', 'X5', 'X7', 'X9 release first', 'A', 'B', 'C', 'E own', 'E inbound', 'F', 'F late', 'H', 'X20 release', 'X21 at the slot', 'X21 at N+50', 'X22 release'].map((n) => [n, open])),
+  ...Object.fromEntries(['T3', 'X22 lag', 'X23', 'X24'].map((n) => [n, landed])), D: [2, 'settled_verified'], G: [0, 'broadcast_reported'], 'X20 landed': [1, 'settled_verified'] };
 
 const VARIANTS: Variant[] = (['wallet', 'alt', 'mixed'] as const).flatMap((signer) => (['account', 'signer'] as const).map((nonceOwner) => ({ signer, nonceOwner })));
 const SETTINGS = VARIANTS.flatMap((variant) => (['off', 'account'] as const).map((gate) => ({ variant, gate })));
 
 describe.each(SETTINGS)('cancel of a handed-off non-native payment, signer $variant.signer, nonce owner $variant.nonceOwner, gate $gate', ({ variant, gate }) => {
-  const known = gate === 'account' && variant.nonceOwner === 'signer' ? KNOWN_WITH_GATE_ON[variant.signer] : [];
   test.each(SCENARIOS)('%s', async (_name, scenario) => {
     for (const view of ['int', 'node2'] as const) {
       const rows = await scenario((o) => world(view, variant, gate, o));
-      expect(rows.filter((r) => r.doublePay || r.paidCancelled).map((r) => r.name), `${view}: paid for a cancelled purchase`)
-        .toEqual(rows.map((r) => r.name).filter((n) => known.includes(n)));
+      expect(rows.filter((r) => r.doublePay || r.paidCancelled).map((r) => r.name), `${view}: paid for a cancelled purchase`).toEqual([]);
       if (variant.signer !== 'wallet') continue;
       expect(rows.filter((r) => r.doublePayMismatch).map((r) => r.name), `${view}: paid after a mismatch`).toEqual([]);
       for (const r of rows) {
-        const [t, s, offT = t, offS = s] = ENDS[r.name] ?? [], full = EXPECTED.find((e) => e[0] === r.name);
-        if (ENDS[r.name]) expect([r.name, r.transfers, r.extra.op1], view).toEqual([r.name, ...(gate === 'account' ? [t, s] : [offT, offS])]);
-        if (full && (gate === 'account' || !ENDS[r.name])) expect([r.name, r.transfers, r.rejected, r.extra], view).toEqual(full);
-        expect(Boolean(ENDS[r.name] || full), `${view}: ${r.name} has no expected end`).toBe(true);
-        if (r.name === 'H' && gate === 'off') expect(r.extra, view).toMatchObject({ release: false, verify: 'mismatch_unproven', rebuy: 'unresolved_payment' });
+        const end = ENDS[r.name], full = EXPECTED.find((e) => e[0] === r.name);
+        if (end) expect([r.name, r.transfers, r.extra.op1], view).toEqual([r.name, ...end]);
+        if (full) expect([r.name, r.transfers, r.rejected, r.extra], view).toEqual(full);
+        expect(Boolean(end || full), `${view}: ${r.name} has no expected end`).toBe(true);
+        if (r.name === 'H') expect(r.extra, view).toMatchObject({ release: false, verify: 'mismatch_unproven', rebuy: 'unresolved_payment' });
       }
     }
   }, 120_000);
+});
+
+test.each([
+  ['another state name', { result: 200, response: { state: 'not-found' }, require_reply: false, extra: '' }],
+  ['no other members', { result: 200, response: { state: 'not-found' } }],
+  ['a height beside another result', { ...UNKNOWN_STATUS, response: { state: 'unknown', checkedThroughBlock: 10 } }],
+])('a status answer with %s says nothing about a reported transaction and keeps the purchase open', async (_name, unknownStatus) => {
+  const w = world('node2', { signer: 'wallet', nonceOwner: 'account' }, 'account', { unknownStatus });
+  try {
+    const first = w.buy('one'), { payload } = await w.handoff(first);
+    w.broadcast(payload);
+    expect(verdict(await attempt(() => w.verify(first, payload)))).toBe('chain_unavailable');
+    expect(['settled_verified', 'cancelled']).not.toContain(w.status(first));
+    await expect(w.handoff(w.buy('two'))).rejects.toMatchObject({ code: 'unresolved_payment' });
+  } finally { w.close(); }
 });
 
 test('a second purchase waits for review of the paid order before the wallet signs', async () => {
@@ -516,15 +530,15 @@ test('a second purchase waits for review of the paid order before the wallet sig
   } finally { sign.mockRestore(); w.close(); }
 });
 
-// The slot's transaction body is read back by hash: cancel ends the purchase only when that body is the slot's own transaction.
+// The slot's transaction body is read back by hash: whatever it says, cancel leaves the purchase open.
 describe.each(['int', 'node2'] as const)('cancel reads the nonce slot body back, view %s', (view) => {
   const walletKey: Variant = { signer: 'wallet', nonceOwner: 'account' };
   const afterSlotTaken = async (name: string, o: Opts) => {
     const w = world(view, walletKey, 'account', o);
     return (await openAfterSlotTaken(name, w, () => w.external())).extra;
   };
-  test('a body that agrees with the slot ends the purchase cancelled', async () => {
-    expect(await afterSlotTaken('agree', {})).toEqual({ resolve: true, op1: 'cancelled' });
+  test('a body that agrees with the slot leaves the purchase payment_uncertain', async () => {
+    expect(await afterSlotTaken('agree', {})).toEqual({ resolve: false, op1: 'payment_uncertain' });
   });
   test.each([
     ['a body whose hash is another transaction\'s hash', { bodyHash: 'c'.repeat(64) }],
@@ -534,12 +548,12 @@ describe.each(['int', 'node2'] as const)('cancel reads the nonce slot body back,
   ] as [string, Opts][])('%s leaves the purchase payment_uncertain', async (name, o) => {
     expect(await afterSlotTaken(name, o)).toEqual({ resolve: false, op1: 'payment_uncertain' });
   });
-  test('a repeated cancel after a disagreeing body reads the slot again and ends the purchase cancelled', async () => {
+  test('a repeated cancel after a disagreeing body leaves the purchase payment_uncertain', async () => {
     const w = world(view, walletKey, 'account', { bodyHash: 'c'.repeat(64) });
     const op1 = w.buy('one'); await w.handoff(op1); await attempt(() => w.cancel(op1)); w.external();
     const first = await attempt(() => w.cancel(op1)), open = w.status(op1);
     const again = await attempt(() => w.cancel(op1));
-    expect([cancelled(first), open, cancelled(again), w.status(op1)]).toEqual([false, 'payment_uncertain', true, 'cancelled']);
+    expect([cancelled(first), open, cancelled(again), w.status(op1)]).toEqual([false, 'payment_uncertain', false, 'payment_uncertain']);
     w.close();
   });
 });
@@ -571,18 +585,18 @@ describe.each(['int', 'node2'] as const)('cancel of a purchase with a declared s
     expect(w.status(op)).toBe('settled_verified');
     w.close();
   });
-  test('a release transfer at the slot cancels the purchase without a seller request', async () => {
+  test('a release transfer at the slot leaves the purchase payment_uncertain without a seller request', async () => {
     const recheck = vi.fn(async (operation: any) => advanced(operation));
     const w = world(view, walletKey, 'account', { sellerRecheck: recheck });
     const op = w.buy('one'); await w.handoff(op); await decline(w, op);
     const result = await w.cancel(op);
-    expect([result.cancelled, w.status(op), recheck.mock.calls.length]).toEqual([true, 'cancelled', 0]);
+    expect([result.cancelled, w.status(op), recheck.mock.calls.length]).toEqual([false, 'payment_uncertain', 0]);
     w.close();
   });
 });
 
-// verify_deal's mismatch branch, read directly: where the network may count a nonce per signing key (gate off) a different transfer at the
-// approved slot leaves the purchase payment_uncertain and the wallet blocked, whichever key signed it; the gate on is what ends it.
+// verify_deal's mismatch branch, read directly: a different transfer at the approved slot leaves the purchase payment_uncertain and the
+// wallet blocked, whichever key signed it and whether the gate is off or on.
 describe.each(['int', 'node2'] as const)('verify_deal on a transfer that took the approved slot, view %s', (view) => {
   const declined = async (variant: Variant, gate: Gate) => {
     const w = world(view, variant, gate); const op1 = w.buy('one'); await w.handoff(op1); const c = await decline(w, op1);
@@ -601,10 +615,10 @@ describe.each(['int', 'node2'] as const)('verify_deal on a transfer that took th
     expect(verdict(await attempt(() => w.verifyHash(op1, v.verification.txHash)))).toBe('mismatch_unproven');
     w.close();
   });
-  test('with the gate on, the same transfer ends the purchase payment_mismatch and frees the wallet', async () => {
+  test('with the gate on, the same transfer keeps the purchase uncertain and blocks the wallet as well', async () => {
     const { w, op1, v } = await declined({ signer: 'wallet', nonceOwner: 'account' }, 'account');
-    expect([v.verification.outcome, w.status(op1)]).toEqual(['mismatch', 'payment_mismatch']);
-    expect(outcome(await attempt(() => w.handoff(w.buy('two'))))).toBe('payload');
+    expect([v.verification.outcome, w.status(op1)]).toEqual(['mismatch_unproven', 'payment_uncertain']);
+    expect(outcome(await attempt(() => w.handoff(w.buy('two'))))).toBe('unresolved_payment');
     w.close();
   });
 });

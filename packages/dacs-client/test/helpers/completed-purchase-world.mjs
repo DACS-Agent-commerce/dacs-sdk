@@ -238,6 +238,10 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
   return { inputs, db, protocol, operation: () => events.prepared ? ops.get(accounts.accountId, events.prepared.id) : null };
 }
 
+// Purchase expiry also reads Date.now(). Overlapping worlds share the same starting
+// time and advance independently, so restore the wall clock when the last one closes.
+let openWorlds = 0, wallNow;
+
 async function build(options = {}) {
   const t = closers();
   const closed = [];
@@ -246,6 +250,11 @@ async function build(options = {}) {
     closed.push(name);
   };
   try {
+    if (openWorlds++ === 0) {
+      wallNow = Date.now;
+      Date.now = () => WORLD_TIME;
+    }
+    t.after(() => { if (--openWorlds === 0) Date.now = wallNow; });
     options.registerCloser?.(t);
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'purchase-')));
     t.after(track('directory', () => rmSync(directory, { recursive: true, force: true })));

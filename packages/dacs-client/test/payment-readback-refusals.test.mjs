@@ -72,6 +72,36 @@ const WRONG_TRANSFERS = [
   ['of another amount', { amount: '1' }, 'amount differs from the approved price'],
 ];
 
+function accountService(w) {
+  return createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, protocol: w.compose({ withStop: false }).protocol,
+    store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'approve-purchase' }, config: { nonceSlotProof: 'account' }, now: () => NOW });
+}
+
+test('a second hash that already settled another purchase leaves this purchase unpaid', async t => {
+  const { w, p } = await handedOff(t);
+  const service = accountService(w), buyer = w.operation(p);
+  const { operation } = w.ops.createIdempotent({ accountId: w.accountId, kind: 'purchase', idempotencyKey: 'TEST-first',
+    request: {}, status: 'payment_handoff', terms: buyer.terms, termsHash: buyer.termsHash, state: buyer.state, expiresAt: buyer.expiresAt });
+  const first = { operationId: operation.id, token: w.ops.handoffTokenFor(operation.id) };
+  w.coordinates.save({ ...saved(w, p), operationId: first.operationId });
+  const payment = w.signedTransfer(p);
+  const B = nodeHolds(w, first, payment);
+  assert.equal((await verify(w, first, B, service)).verification.outcome, 'verified');
+  const owner = saved(w, first);
+  const A = nodeHolds(w, p, transfer(w, p, { to: OTHER }));
+  assert.notEqual(A, B);
+  assert.equal((await verify(w, p, A, service)).verification.outcome, 'mismatch_unproven');
+  assert.equal(saved(w, p).reportedTxHash, null);
+  nodeHolds(w, p, payment);
+  const { verification } = await verify(w, p, B, service);
+  assert.deepEqual([verification.outcome, verification.mismatches], ['mismatch_unproven', ['transaction already settled another purchase']]);
+  assert.equal(saved(w, p).reportedTxHash, null);
+  await assertUnpaid(w, p, 'payment_uncertain');
+  assert.equal(w.operation(first).status, 'settled_verified');
+  assert.deepEqual(saved(w, first), owner);
+  assert.equal(w.coordinates.verifiedOwnerOf(B), first.operationId);
+});
+
 for (const [name, change, mismatch] of WRONG_TRANSFERS) {
   test(`a transfer ${name} is not the payment, and neither is a second one reported in its place`, async (t) => {
     const { w, p } = await handedOff(t);
@@ -83,17 +113,16 @@ for (const [name, change, mismatch] of WRONG_TRANSFERS) {
     }
   });
 
-  test(`where the network counts one transaction number per account, a transfer ${name} ends the purchase and no other hash can be swapped in`, async (t) => {
+  test(`where the network counts one transaction number per account, a transfer ${name} keeps the purchase open, and its own payment then settles`, async (t) => {
     const { w, p } = await handedOff(t);
-    const service = createPurchaseService({ db: w.db, ops: w.ops, coordinates: w.coordinates, chain: w.chain, protocol: w.compose({ withStop: false }).protocol,
-      store: createSqlitePurchaseStore(), purposes: { APPROVE_PURCHASE: 'approve-purchase' }, config: { nonceSlotProof: 'account' }, now: () => NOW });
+    const service = accountService(w);
     const A = nodeHolds(w, p, transfer(w, p, change));
-    assert.equal((await verify(w, p, A, service)).verification.outcome, 'mismatch');
+    assert.equal((await verify(w, p, A, service)).verification.outcome, 'mismatch_unproven');
+    assert.equal(saved(w, p).reportedTxHash, null);
+    await assertUnpaid(w, p, 'payment_uncertain');
     const B = nodeHolds(w, p, w.signedTransfer(p));
-    await assert.rejects(verify(w, p, B, service), code('invalid_state'));
-    assert.equal(w.operation(p).status, 'payment_mismatch');
-    assert.deepEqual([saved(w, p).reportedTxHash, saved(w, p).verifiedAt], [A, null]);
-    assert.equal(w.sends(), 0);
+    const { operation, verification } = await verify(w, p, B, service);
+    assert.deepEqual([operation.status, verification.outcome, saved(w, p).reportedTxHash, w.sends()], ['settled_verified', 'verified', B, 0]);
   });
 }
 
@@ -204,13 +233,13 @@ for (const [name, answer] of [
 }
 
 // The body's status as [the chain reader, the service] gets it, and how often each reads the body in one verify. The chain reader
-// reads a failed payment's body again to compare it with the signed one. A failed status whose body is confirmed is unavailable
+// compares the observed body with the signed one. A failed status whose body is confirmed is unavailable
 // to it, and the service then reads no body.
 for (const [name, state, bodies, bodyReads, outcome, status] of [
-  ['its status and its body', 'failed', ['failed', 'failed'], [2, 1], 'execution_failed', 'payment_uncertain'],
-  ['only its body', 'included', ['failed', 'failed'], [2, 1], 'execution_failed', 'payment_uncertain'],
+  ['its status and its body', 'failed', ['failed', 'failed'], [1, 1], 'execution_failed', 'payment_uncertain'],
+  ['only its body', 'included', ['failed', 'failed'], [1, 1], 'execution_failed', 'payment_uncertain'],
   ['only its status', 'failed', ['confirmed', 'confirmed'], [1, 0], 'chain_unavailable', 'broadcast_reported'],
-  ['its status and the chain reader\'s body, but not the service\'s,', 'failed', ['failed', 'confirmed'], [2, 1], 'failed_unconfirmed', 'payment_uncertain'],
+  ['its status and the chain reader\'s body, but not the service\'s,', 'failed', ['failed', 'confirmed'], [1, 1], 'failed_unconfirmed', 'payment_uncertain'],
 ]) {
   test(`a payment that failed by ${name} is never paid, however often it is read, and the wallet's next purchase is refused`, async (t) => {
     const { w, p, payment } = await handedOff(t, { sent: true });
@@ -225,6 +254,7 @@ for (const [name, state, bodies, bodyReads, outcome, status] of [
       const { verification } = await verify(w, p, A);
       assert.deepEqual([verification.outcome, verification.slotConsumed], [outcome, false]);
       assert.deepEqual(reads, bodyReads);
+      assert.equal(saved(w, p).reportedTxHash, A);
       assert.equal(saved(w, p).observation.slotConsumed, false);
       assert.deepEqual(consumedHashes(w), []);
       await assertUnpaid(w, p, status);

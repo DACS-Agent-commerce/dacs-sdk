@@ -5,6 +5,8 @@
 // the pinned demosdk signs (helpers/payment-evidence-wallet-sdk.mjs);
 // `land(hash)` executes a broadcast transaction only while its nonce is above
 // the account nonce, and `other()` lands another write from the same account.
+// `proveOver(hash)` makes the chain prove that this transaction can never be
+// executed; `readState(hash, block)` is a wallet reader's answer about it.
 // With `file`, the chain is kept in that JSON file after every change, so a
 // process killed at any step leaves it for the next process (a crash test).
 import { readFileSync, writeFileSync } from 'node:fs';
@@ -33,7 +35,7 @@ export const deliverableInput = (writer, extra = {}) => ({ logicalAddress: `dacs
   deliveryBinding: { version: '1', jobId: DELIVERABLE_JOB, fulfilmentId: 'f1'.repeat(32), payloadHash: sha256Hex(canonicalize(DELIVERABLE_REPORT)) }, ...extra });
 
 export function newWalletChainState() {
-  return { accountNonce: 0, nextNonce: 1, timestamp: 1, signed: {}, applied: [], pending: [] };
+  return { accountNonce: 0, nextNonce: 1, timestamp: 1, signed: {}, applied: [], pending: [], over: [] };
 }
 
 export function walletChain({ state = newWalletChainState(), file = null } = {}) {
@@ -64,5 +66,8 @@ export function walletChain({ state = newWalletChainState(), file = null } = {})
   };
   const other = () => { chain.accountNonce = Math.max(chain.accountNonce, chain.nextNonce); chain.nextNonce = chain.accountNonce + 1; save(); };
   const transactionState = (hash) => (chain.applied.includes(hash) ? 'applied' : chain.pending.includes(hash) ? 'pending' : 'absent');
-  return { chain, address, claim, signCreate, land, other, transactionState, accountNonce: () => chain.accountNonce, save };
+  const proveOver = (hash) => { chain.over.push(hash); save(); };
+  const readState = (hash, checkedThroughBlock = chain.accountNonce) => (chain.over.includes(hash) && !chain.applied.includes(hash)
+    ? { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false } : { state: transactionState(hash), checkedThroughBlock });
+  return { chain, address, claim, signCreate, land, other, proveOver, readState, transactionState, accountNonce: () => chain.accountNonce, save };
 }

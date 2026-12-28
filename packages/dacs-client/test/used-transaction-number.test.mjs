@@ -111,20 +111,20 @@ test('a different transfer signed by the wallet on a cancelled purchase during a
 test('a payment mismatch signed by the wallet before a handoff from an old nonce answer: the handoff is refused', async (t) => {
   const { w, next, earlier } = await openWorld(t, { cancelled: false, slotProof: true });
   lands(w, earlier, H1, MISMATCH);
-  assert.equal((await read(w, earlier, H1)).operation.status, 'payment_mismatch');
-  await assertHandoffRefused(w, next);
+  assert.equal((await read(w, earlier, H1)).operation.status, 'payment_uncertain');
+  await assertHandoffRefused(w, next, undefined, 'unresolved_payment');
 });
 
 for (const [label, answer] of Object.entries(TRANSIENT)) {
-  for (const [slotProof, status, code] of [[true, 'payment_mismatch', 'nonce_readback_unavailable'], [false, 'payment_uncertain', 'unresolved_payment']]) {
-    test(`a ${status} whose hash is read again while ${label} still refuses the next handoff`, async (t) => {
+  for (const slotProof of [true, false]) {
+    test(`a payment_uncertain whose hash is read again while ${label} still refuses the next handoff${slotProof ? ', also where the network counts one nonce per account' : ''}`, async (t) => {
       const { w, next, earlier } = await openWorld(t, { cancelled: false, slotProof });
       lands(w, earlier, H1, MISMATCH);
-      assert.equal((await read(w, earlier, H1)).operation.status, status);
+      assert.equal((await read(w, earlier, H1)).operation.status, 'payment_uncertain');
       lands(w, earlier, H1, answer);
-      await read(w, earlier, slotProof ? undefined : H1);
+      await read(w, earlier, H1);
       assert.deepEqual(usesOf(w, earlier), walletUse(w, H1));
-      await assertHandoffRefused(w, next, undefined, code);
+      await assertHandoffRefused(w, next, undefined, 'unresolved_payment');
     });
   }
 
@@ -146,7 +146,7 @@ test('another hash reported after a used number is not recorded as having used i
   const { w, next, earlier } = await openWorld(t), owner = reserve(w, next, 'TEST-owner');
   lands(w, owner, H1);
   assert.equal((await read(w, owner, H1)).operation.status, 'settled_verified');
-  assert.equal((await read(w, earlier, H1)).verification.outcome, 'superseded');
+  assert.equal((await read(w, earlier, H1)).verification.outcome, 'mismatch_unproven');
   assert.equal(saved(w, earlier).observation.slotConsumed, true);
   lands(w, earlier, H2, { observation: { status: 'pending' } });
   await read(w, earlier, H2);
@@ -198,7 +198,7 @@ for (const [label, outcome, answer] of [['reports the transfer failed', 'failed_
 }
 
 const BRANCHES = { 'a settlement': [{ cancelled: false }, {}, 'verified'], 'a mismatch': [{ cancelled: false }, MISMATCH, 'mismatch_unproven'],
-  'a mismatch on a cancelled purchase': [{}, MISMATCH, 'mismatch_unproven'], 'a transfer that already settled another purchase': [{ owned: true }, {}, 'superseded'] };
+  'a mismatch on a cancelled purchase': [{}, MISMATCH, 'mismatch_unproven'], 'a transfer that already settled another purchase': [{ owned: true }, {}, 'mismatch_unproven'] };
 for (const [branch, [{ owned, ...options }, answer, outcome]] of Object.entries(BRANCHES)) {
   test(`${branch}, signed by the wallet, records the used number once, also when it is read again`, async (t) => {
     const { w, next, earlier } = await openWorld(t, options);
@@ -223,34 +223,54 @@ test('a listing publication that takes the number during a payment handoff refus
   await assertHandoffRefused(w, next, undefined, 'unresolved_payment');
 });
 
-for (const [failing, label] of [['settled_verified', 'the settlement'], ['superseded', 'the end of the other reservation']]) {
-  test(`when saving ${label} fails, neither the settlement nor the other reservation changes, and a new read saves both`, async (t) => {
-    const { w, next, earlier } = await openWorld(t);
-    await assertHandoffIssued(w, next);
-    lands(w, earlier, H1, { observation: { status: 'pending' } });
-    await read(w, earlier, H1);
-    lands(w, earlier, H1);
-    const before = w.rows();
-    w.db.exec(`CREATE TEMP TRIGGER test_failure BEFORE UPDATE OF status ON operations WHEN NEW.status = '${failing}' BEGIN SELECT RAISE(ABORT, 'TEST-storage-failure'); END`);
-    await assert.rejects(read(w, earlier), /TEST-storage-failure/);
-    assert.equal(w.rows(), before, 'no observation, verification, used number, status or event is saved');
-    w.db.exec('DROP TRIGGER test_failure');
-    assert.equal((await read(w, earlier)).operation.status, 'settled_verified');
-    assert.equal(statusOf(w, next), 'superseded');
-    assert.equal(saved(w, next).verifiedAt, null, 'the next purchase does not count as paid');
-    assert.deepEqual(usesOf(w, earlier), walletUse(w, H1));
-  });
-}
+// The purchase service whose source proves that `purchase`'s own signed payment, or every purchase's when none is named, can never run.
+const provenService = (w, purchase) => w.serviceWith({ ...w.compose({ withStop: false }).protocol, nativeIntentsSupersededBy: async (operation) => (!purchase || operation.id === purchase.operationId ? [H2] : null) }, { withStop: false });
+const failTransition = (w, status) => w.db.exec(`CREATE TEMP TRIGGER test_failure BEFORE UPDATE OF status ON operations WHEN NEW.status = '${status}' BEGIN SELECT RAISE(ABORT, 'TEST-storage-failure'); END`);
+test('when saving the settlement fails, neither the settlement nor the other reservation changes, and a new read saves the settlement', async (t) => {
+  const { w, next, earlier } = await openWorld(t);
+  await assertHandoffIssued(w, next);
+  lands(w, earlier, H1, { observation: { status: 'pending' } });
+  await read(w, earlier, H1);
+  lands(w, earlier, H1);
+  const before = w.rows(), open = snapshot(w, next);
+  failTransition(w, 'settled_verified');
+  await assert.rejects(read(w, earlier), /TEST-storage-failure/);
+  assert.equal(w.rows(), before, 'no observation, verification, used number, status or event is saved');
+  w.db.exec('DROP TRIGGER test_failure');
+  assert.equal((await read(w, earlier)).operation.status, 'settled_verified');
+  assert.deepEqual(snapshot(w, next), open, 'the next purchase stays open: its own payment is not proven over');
+  assert.deepEqual(usesOf(w, earlier), walletUse(w, H1));
+});
+test('when saving the end of the other reservation fails, the settlement is saved and the other reservation is unchanged, and a new read ends it', async (t) => {
+  const { w, next, earlier } = await openWorld(t);
+  await assertHandoffIssued(w, next);
+  lands(w, earlier, H1);
+  const open = snapshot(w, next);
+  w.service = provenService(w, next);
+  failTransition(w, 'superseded');
+  const { operation, verification } = await read(w, earlier, H1);
+  assert.deepEqual([operation.status, verification.nativeNonceResolved], ['settled_verified', false]);
+  assert.deepEqual(snapshot(w, next), open);
+  assert.deepEqual(usesOf(w, earlier), walletUse(w, H1));
+  w.db.exec('DROP TRIGGER test_failure');
+  assert.equal((await read(w, earlier)).verification.nativeNonceResolved, true);
+  assert.equal(statusOf(w, next), 'superseded');
+  assert.equal(saved(w, next).verifiedAt, null, 'the next purchase does not count as paid');
+  assert.deepEqual(usesOf(w, earlier), walletUse(w, H1));
+});
 
 const DIFFERENCES = { 'at another number': [{ nonce: USED_NONCE + 1 }], 'on another network': [{ network: 'TEST-network' }], 'on another chain': [{ chainIdentity: OTHER_CHAIN }],
   'that already ended': [...PURCHASE_TERMINAL_STATUSES].map((status) => ({ status })) };
 for (const [label, differences] of Object.entries(DIFFERENCES)) {
-  test(`a late settlement leaves a reservation ${label} as it was and ends only the open one at its own number`, async (t) => {
+  test(`a late settlement leaves a reservation ${label} as it was and ends only the open one at its own number, once that one's own payment is proven over`, async (t) => {
     const { w, next, earlier } = await openWorld(t);
     const others = differences.map((difference, index) => reserve(w, next, `TEST-other-${index}`, difference)), same = reserve(w, next, 'TEST-same');
     const before = others.map((other) => snapshot(w, other));
     lands(w, earlier, H1);
     assert.equal((await read(w, earlier, H1)).operation.status, 'settled_verified');
+    assert.equal(statusOf(w, same), 'payment_handoff');
+    w.service = provenService(w);
+    await read(w, earlier);
     assert.deepEqual(others.map((other) => snapshot(w, other)), before);
     assert.equal(statusOf(w, same), 'superseded');
   });

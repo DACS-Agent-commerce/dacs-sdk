@@ -1,6 +1,7 @@
 // The approval accounting of the seller's Node wallet: every request of the composed walletFactory runs as one approval
 // attempt, and each request the approver accepted is settled in its ledger by what the request wrote to the journals.
 import test from 'node:test';
+import { linkSignLine, signLineOfThisProcess } from '../src/devnet-demo/wallet-asks.mjs';
 import assert from 'node:assert/strict';
 import { createHash, createPrivateKey, sign } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -185,9 +186,9 @@ test('a stop that appears after the broadcast-started marker and before the broa
   assert.equal(answer.success, false);
   assert.equal(answer.error?.code, 'outcome_unknown', JSON.stringify(answer));
   assert.equal(world.node.broadcasts.length, 0, 'nothing was sent');
-  assert.deepEqual(written, ['broadcast-started'], 'the marker is the last record: only readback settles it');
+  assert.deepEqual(written, ['request-taken', 'key-called', 'broadcast-started'], 'the request and key call precede the marker and nothing is written after it');
   const kept = (await journal.entries()).map(([, value]) => value).filter((value) => value?.hash === answer.data.hash);
-  assert.deepEqual(kept.map((value) => value.stage), ['broadcast-started'], 'the marker is kept for readback');
+  assert.deepEqual(kept.map((value) => value.stage).sort(), ['broadcast-started', 'key-called'], 'only the key call and broadcast marker keep this hash for readback');
   assert.deepEqual(outcomes(world), ['unknown'], 'the write behind the marker keeps its hold');
 });
 
@@ -889,5 +890,25 @@ test('the kit readback refuses a signed payment-evidence CREATE whose content la
       { headers: { 'content-type': 'application/json' } }) : reply?.(row));
     await assert.rejects(sourceBoundRead(world, input, signed), { code: 'invalid', message: SOURCE_PIN_REFUSAL }, `${label}: executed as signed`);
     world.node.reply = reply;
+  }
+});
+
+test('the wallet hands a confirmed transaction to readback with or without a broadcast', async t => {
+  for (const sent of [false, true]) {
+    const id = 'TEST-confirmed-' + sent;
+    const approve = settlingApproval({ gate(request) {
+      if (request.method === 'sendTransaction') linkSignLine(request, id, signing => signing);
+    } });
+    const world = await settlingWorld(t, { approve });
+    if (sent) withheldAcknowledgement(world);
+    else refuseConfirmation(world);
+    const settle = approve.settle;
+    approve.settle = async (request, outcome) => {
+      if (request.method === 'sendTransaction') assert.equal(signLineOfThisProcess(id), true);
+      await settle(request, outcome);
+    };
+    await artifactWrite(world);
+    assert.deepEqual([world.node.broadcasts.length, outcomes(world)], [Number(sent), ['unknown']]);
+    assert.equal(signLineOfThisProcess(id), false);
   }
 });

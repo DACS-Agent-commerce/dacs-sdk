@@ -14,6 +14,9 @@ import { fetchAsHost } from './helpers/listener-host.mjs';
 import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
 
 // Loaded after the worlds, whose purchase switch the product must see.
+const { WINDOW_BUILD, knownVersion, scriptedChain, windowNetworkInfo } = await import('./helpers/asked-line-world.mjs');
+const { networkInfo } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
+const { closedCommitmentProof } = await import('../src/devnet-demo/never-signed-line.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { agreementTerms, deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
@@ -92,6 +95,11 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     await artifacts.put(key, JSON.parse(JSON.stringify({ ...row, unpaidClose: { ...unpaidClose, progress: { ...unpaidClose.progress, ...change } } })));
   };
   const fixture = {
+    async setBuild(job, build) {
+      const [key, row] = await entry(job);
+      row.unpaidClose.closingBlock.build = build;
+      await artifacts.put(key, row);
+    },
     r, changeProgress, wallet, get db() { return db; }, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
@@ -125,6 +133,9 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     const { message, data } = body?.params?.[0] ?? {};
     const replacement = fixture.override(message, data);
     if (replacement !== undefined) return replacement;
+    if (message === 'getNetworkInfo') return jsonResponse(networkInfo({
+      version: fixture.version ?? '1.0.0-rc.33', room10: r.node.room10 ?? true, reportedHeight: r.node.head,
+    }));
     if (message === 'getAddressNonce' && data.address === buyer.address) return response(wallet.length);
     if (message === 'getTransactionHistory' && data.address === buyer.address) return response([...wallet].reverse().slice(data.start, data.start + data.limit));
     const own = wallet.find(tx => tx.hash === data?.hash);
@@ -221,6 +232,111 @@ test('unpaid commitments from one buyer return their places after an hour, batch
   assert.equal(r.broadcasts(paid, deliverableAddress(paid)).length, 1);
 });
 
+test('an unpaid deadline block needs one stable node build on both sides of the read', async t => {
+  knownVersion(t, '1.0.0-rc.34');
+  const saved = [], pins = { endpoint: 'https://node.invalid', chainIdentity: scriptedChain().identity };
+  const read = async (closingBlock, changeAt = Infinity) => {
+    const node = scriptedChain({ head: MARK, number: 2 });
+    node.answer = (message, data, count) => {
+      if (message === 'getNetworkInfo' && count >= changeAt) return { ...windowNetworkInfo(), nodeVersion: { version: '1.0.0-rc.34' } };
+      if (message === 'getBlockByNumber') return { number: data.blockNumber, status: 'confirmed', hash: node.blockHash(data.blockNumber),
+        content: { timestamp: 100, ordered_transactions: [] } };
+    };
+    return closedCommitmentProof({ chain: node.proof, pins, address: buyer.address, closingBlock, save: mark => saved.push(mark),
+      tx: { content: { reference_block: 1, data: [] } }, unpaid: { deadline: 100_000, tx: { blockNumber: COMMITTED } } });
+  };
+  assert.match((await read(undefined, 2)).reason, /another build/);
+  assert.equal(saved.length, 0);
+  await read();
+  const [mark] = saved;
+  assert.equal(mark.build, WINDOW_BUILD);
+  assert.deepEqual(await read({ ...mark, build: mark.build.split(' ')[1] }), {});
+  assert.deepEqual(saved[1], mark);
+  assert.deepEqual(await read(mark, 1), {});
+  assert.deepEqual(saved[2], { ...mark, build: WINDOW_BUILD.replace('rc.33', 'rc.34') });
+  assert.match((await read(mark, 2)).reason, /another build/);
+  assert.deepEqual(await read(mark), {});
+  assert.equal(saved.length, 3);
+});
+
+test('a replacement waits for a stable connection, a window, the deadline and the old account number', async () => {
+  const node = scriptedChain({ head: MARK + 16, number: 1 }), saved = [];
+  const pins = { endpoint: 'https://node.invalid', chainIdentity: node.identity };
+  const old = { number: MARK, hash: node.blockHash(MARK), account: 2, time: 100_000 };
+  let stamp = 99, status = 'confirmed', reconnect = false;
+  node.answer = (message, data) => {
+    if (message === 'getBlockByNumber') {
+      if (reconnect) node.connectionId += 'x';
+      return { number: data.blockNumber, status, hash: node.blockHash(data.blockNumber), content: { timestamp: stamp, ordered_transactions: [] } };
+    }
+  };
+  const read = (closingBlock = old, complete) => closedCommitmentProof({ chain: node.proof, pins, address: buyer.address,
+    closingBlock, save: mark => saved.push(mark), tx: { content: { reference_block: 1, data: [] } },
+    unpaid: { deadline: 100_000, tx: { blockNumber: COMMITTED }, complete } });
+  await read();
+  stamp = 100;
+  await read();
+  node.number = 2;
+  status = 'pending';
+  await read();
+  status = 'confirmed';
+  reconnect = true;
+  await read();
+  reconnect = false;
+  const fork = node.forks.referenceBlockRoom10;
+  delete node.forks.referenceBlockRoom10;
+  node.build = { commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9', connectionGeneration: node.connectionId };
+  assert.match((await read()).reason, /no last block/);
+  node.forks.referenceBlockRoom10 = fork;
+  for (const mark of [old, { ...old, build: 'another' }, { ...old, build: WINDOW_BUILD, hash: 'b'.repeat(64) }]) {
+    assert.equal((await read(mark, { head: node.head })).verifiedBuild, undefined);
+  }
+  assert.deepEqual(saved, []);
+  await read();
+  assert.deepEqual(saved, [{ ...old, number: node.head, hash: node.blockHash(node.head), build: WINDOW_BUILD }]);
+});
+
+for (const legacy of [false, true]) {
+  test(`an unpaid mark ${legacy ? 'without a node version' : 'on another version with the same forks'} starts a full window after restart`, async t => {
+    const f = await shop(t), { r } = f, job = resumeJob(214);
+    await f.begin(job);
+    f.reads();
+    await f.mark(job);
+    const { build } = (await f.proof(job)).closingBlock;
+    assert.equal(build, WINDOW_BUILD);
+    if (legacy) await f.setBuild(job, build.split(' ')[1]);
+    else {
+      knownVersion(t, '1.0.0-rc.34');
+      f.version = '1.0.0-rc.34';
+    }
+    const original = await f.proof(job);
+    await r.restart();
+    f.reads();
+    assert.deepEqual(await f.proof(job), original);
+    r.node.head = MARK + 32;
+    f.advanceTo(f.admitted(job) + HOUR);
+    let time = performance.now();
+    t.mock.method(performance, 'now', () => time);
+    await Promise.all([f.sweep(), f.sweep()]);
+    const again = await f.proof(job);
+    assert.equal(again.closingBlock.number, MARK + 32);
+    assert.equal(again.closingBlock.build, legacy ? WINDOW_BUILD : WINDOW_BUILD.replace('rc.33', 'rc.34'));
+    assert.equal(again.digest, undefined);
+    assert.equal(again.progress, undefined);
+    r.node.head += 15;
+    time += 900_000;
+    await f.refresh();
+    assert.deepEqual(await f.proof(job), again);
+    assert.equal(f.places(), 1);
+    r.node.head++;
+    time += 900_000;
+    await f.sweep();
+    assert.ok((await f.proof(job)).digest);
+    await f.refresh();
+    assert.equal(f.places(), 0);
+  });
+}
+
 test('the closing mark, proof and slot retirement survive separate restarts and concurrent sweeps', async t => {
   const f = await shop(t), { r } = f, job = resumeJob(201);
   await f.begin(job);
@@ -233,8 +349,11 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   assert.equal(child.status, 0, child.stderr);
   f.reads();
   await f.mark(job);
+  const mark = (await f.proof(job)).closingBlock;
+  assert.equal(mark.build, WINDOW_BUILD);
   await r.restart();
   f.reads();
+  assert.deepEqual((await f.proof(job)).closingBlock, mark);
   r.node.head = MARK + 15;
   await f.sweep();
   assert.equal((await f.proof(job)).digest, undefined);
@@ -246,6 +365,7 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   const proof = await f.proof(job);
   assert.ok(proof.digest);
   await r.restart();
+  f.reads();
   assert.equal(f.places(), 1);
   f.advanceTo(f.admitted(job) + HOUR);
   await f.sweep(); // The running seller reads the saved proof on its first timed sweep.
@@ -599,6 +719,9 @@ for (const restart of [false, true]) {
     assert.ok(includedAt < deadline);
     // The transfer is on the node but the wallet history page is unavailable.
     f.override = (message, data) => {
+      if (message === 'getNetworkInfo') return jsonResponse(networkInfo({
+        version: f.version ?? '1.0.0-rc.33', room10: r.node.room10 ?? true, reportedHeight: r.node.head,
+      }));
       if (message === 'getAddressNonce' && data.address === buyer.address) return response(2);
       if (message === 'getTransactionHistory') return response([]);
       return undefined;
@@ -703,6 +826,8 @@ test('a transfer included before the deadline is delivered once when it is repor
   await f.close();
   const child = await forkResumeChild(t, 'challenge-then-die', shared, {
     kept, jobId: other, retiredJob: job, advanceMs: 1, deadlineSecAfterCommit: 1800,
+    // The restarted node can still verify the block read by the first seller.
+    deadlineBlock: { head: r.node.head, version: '1.0.0-rc.33', room10: true, blockAt: f.markTime },
   });
   assert.equal(child.signal, 'SIGKILL', child.stderr);
   assert.equal(child.report?.status, 200, JSON.stringify(child.report));

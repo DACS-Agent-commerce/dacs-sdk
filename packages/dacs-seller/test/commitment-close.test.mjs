@@ -1,142 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
-import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey, isNativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
-import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
-import { bindCommitmentWindow, commitmentKey, guardCommitmentPasses } from '../src/devnet-demo/commitment-window.mjs';
-import { expiredAgreement, trackCommitments, sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { bindCommitmentWindow } from '../src/devnet-demo/commitment-window.mjs';
 import { createRetainedCreateRecovery } from '../src/devnet-demo/retained-create-recovery.mjs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { findHeldWrite } from '../src/devnet-demo/wallet-lane-hold.mjs';
-
-const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: 'a'.repeat(64) };
-const address = '0x' + '1'.repeat(64), claim = 'seller', lane = nativeWalletLaneKey(pins, address);
-const kind = 'FinalityCommitmentRecord', wallet = 'demo/wallet/first';
-const ok = (response) => ({ result: 200, response, require_reply: false, extra: null });
-const json = (value) => Response.json(value);
-
-function order(jobId, artifactKind = kind, nonce = 1) {
-  const logicalAddress = (artifactKind === kind ? 'dacs3:commit:' : 'dacs4:deliverable:') + jobId, programName = logicalToStorageProgramName(logicalAddress);
-  const artifact = { agreementHash: sha256Hex(jobId), jobId };
-  const input = { artifact, logicalAddress, artifactKind, writer: claim };
-  const metadata = { logicalAddress, artifactKind, artifactBinding: { writer: claim, jobId } };
-  const create = { programName, storageAddress: deriveStorageAddress(address, programName, nonce, ''), metadata, data: artifact };
-  const content = { type: 'storageProgram', network: pins.network, chainIdentity: pins.chainIdentity, from: address, nonce, data: ['storageProgram', create], reference_block: 99 };
-  const hash = sha256Hex(JSON.stringify(content)), tx = { hash, content, signature: { type: 'fixture' } };
-  const key = commitmentKey(content);
-  const intent = { stage: 'issued', input, inputHash: sha256Hex(canonicalize(input)), transaction: { content }, signedTransaction: tx, hash };
-  const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = sha256Hex(bytes);
-  const record = { lane, operationId: key, kind: 'create', passId: 'p1', artifactHash };
-  const entry = (state) => [`eb/${encodeURIComponent(lane)}/${artifactHash}/p1/${state}`, { ...record, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) }];
-  return { key, hash, tx, intent, entry, transfer: 'devnet/native-transfer/' + hash };
-}
-
-// A stop follows a durable write, so reopening sees precisely its saved prefix.
-function shop(stopAt = 0, sent = false) {
-  const first = order('01J8N4YV7YVYQ4DB7M8T000001');
-  const { key, tx, intent, entry, transfer, hash } = first;
-  const issued = { hash, signedTransaction: tx, nonce: 1, stage: sent ? 'broadcast-accepted' : 'broadcast-started' };
-  const source = new Map([entry('signed'), entry('dispatch-started'), entry(sent ? 'dispatch-acknowledged' : 'dispatch-withheld'), [lane, issued], [transfer, issued]]);
-  const artifacts = new Map([[key, intent], [wallet, issued]]);
-  const node = { now: 40_001, locks: 0, head: 100, number: 0, calls: [], owner: false, name: false, known: true };
-  const saved = [];
-  let ended, recovery;
-  let locked = false, stopped = false, released = false;
-  function save(key) {
-    assert.ok(locked);
-    saved.push(key);
-    if (saved.length === stopAt) { stopped = true; throw new Error('stop'); }
-  }
-  function journal(rows) {
-    return {
-      get: async (name) => structuredClone(rows.get(name)),
-      entries: async () => {
-        if (locked && rows === source) node.onHistory?.();
-        if (node.unread === (rows === source ? 'wallet' : 'artifact')) throw new Error('TEST unreadable journal');
-        return structuredClone([...rows]);
-      },
-      put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
-      withWalletLock: async (name, work) => {
-        assert.ok(locked);
-        if (name === `devnet/commitment-send/${hash}` && node.sending) throw new Error('journal-busy');
-        return work();
-      },
-    };
-  }
-  const chain = { source: {
-    currentLocal: () => ({ connectionId: 'one' }),
-    observeIdentity: async () => pins.chainIdentity,
-    fetchImpl: async (url, options) => {
-      assert.equal(locked, false);
-      assert.ok(artifacts.get(key).commitmentClose);
-      node.onRead?.();
-      if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
-      const { message, data } = JSON.parse(options.body).params[0];
-      node.calls.push(message);
-      if (node.fail === message) throw new Error('unreadable');
-      switch (message) {
-        case 'getAddressNonce': return json(ok(node.number));
-        case 'getLastBlockNumber': return json(ok(node.head));
-        case 'getBlockByNumber': return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber) + (node.fork ?? '')),
-          content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : [] } }));
-        case 'getNetworkInfo': return json(ok({ forks: node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } } }));
-        case 'getTransactionStatus':
-          assert.equal(data.hash, hash);
-          return json(ok({ state: node.states?.shift() ?? (node.included ? 'included' : 'unknown') }));
-        case 'getTxByHash':
-          assert.equal(data.hash, hash);
-          if (node.failed) return json(ok({ ...tx, status: 'failed', blockNumber: node.listedAt }));
-          return json({ result: 400, response: 'error', extra: null, require_reply: false });
-        case 'searchStoragePrograms':
-          assert.equal(data.query, tx.content.data[1].programName);
-          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : []));
-        default: throw new Error(message);
-      }
-    },
-  } };
-  function open(retryNow) {
-    stopped = false;
-    const artifactJournal = journal(artifacts);
-    const transport = { pins, journal: journal(source), async withWalletNonceLock(scope, work) {
-      assert.equal(nativeWalletLaneKey(scope, scope.owner), lane);
-      assert.equal(locked, false);
-      node.locks++;
-      if (node.atLock !== undefined) node.now = node.atLock;
-      node.onLock?.();
-      locked = true;
-      try { return await work(); } finally { locked = false; }
-    } };
-    recovery = createRetainedCreateRecovery({ journal: artifactJournal, signRpc: assert.fail, now: () => 40_001, stopped: assert.fail });
-    const history = createEffectHistoryReader(transport.journal);
-    const withheldReopen = { eligibility: async (scope) => classifyDispatchHistory(await history.readOperation(scope)) };
-    const approve = { releaseUnsent: async () => { if (!released) { released = true; save('approval'); node.afterApproval?.(); } } };
-    const session = { transport, artifactJournal, address };
-    bindCommitmentWindow(artifactJournal, (jobId) => ({ agreementHash: sha256Hex(jobId), agreement: { terms: { deadline: 100_000 } } }), () => node.now);
-    trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
-      authenticate: async (row, projection) => { node.onAuthenticate?.(); assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
-    ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
-    return (startup = false) => sweepCommitments(artifactJournal, undefined, startup);
-  }
-  const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
-  async function completeNext(artifactKind = kind) {
-    if (held().state !== 'free' || !released) return false;
-    const next = order('01J8N4YV7YVYQ4DB7M8T000002', artifactKind);
-    const artifactsView = journal(artifacts);
-    bindCommitmentWindow(artifactsView, () => ({ agreementHash: next.intent.input.artifact.agreementHash, agreement: { terms: { deadline: 200_000 } } }), () => 40_001);
-    artifacts.set(next.key, next.intent);
-    source.set(...next.entry('signed'));
-    const gate = guardCommitmentPasses({ appendUnderLock: async () => source.set(...next.entry('dispatch-started')) }, artifactsView, createEffectHistoryReader(journal(source)));
-    await gate.run(async () => {
-      await gate.journal.appendUnderLock(lane, 'dispatch', next.entry('dispatch-started')[1]);
-      gate.check();
-      node.number = next.tx.content.nonce;
-      source.set(lane, { hash: next.hash, stage: 'observed', signedTransaction: next.tx });
-      source.set(...next.entry('dispatch-acknowledged'));
-    });
-    return true;
-  }
-  return { open, node, recovery: () => recovery, saved, ended: () => ended(), first, source, artifacts, held, completeNext, stopped: () => stopped, released: () => released };
-}
+import { WINDOW_BUILD } from './helpers/asked-line-world.mjs';
+import { address, claim, confirmedLine, endedUnused, json, keepConfirmation, kind, lane, ok, order, pins, proveApprovalEnd, shop, wallet } from './helpers/commitment-close-world.mjs';
 
 for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
   test(`the next order completes at the same number ${stopAt ? 'after reopening at save ' + stopAt : 'after the proof'}`, async t => {
@@ -160,7 +29,7 @@ for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
     if (s.stopped()) { sweep = s.open(); await sweep(); }
     assert.equal(s.held().state, 'free');
     assert.ok(s.node.calls.includes('getTxByHash'));
-    assert.equal(s.node.calls.filter((name) => name === 'getBlockByNumber').length, 18);
+    assert.equal(s.node.calls.filter((name) => name === 'getBlockByNumber').length, stopAt >= 5 && stopAt < 10 ? 85 : 57);
     assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
     assert.equal(await s.completeNext(), true);
     assert.equal(s.node.number, 1);
@@ -172,16 +41,17 @@ for (const stopAt of [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10]) {
 }
 
 for (const [name, change] of Object.entries({
-  'used number': { number: 1 }, 'included commitment': { included: true }, 'occupied address': { owner: true },
+  'the last safety block': { number: 1, head: 115 }, 'included commitment': { included: true }, 'occupied address': { owner: true },
   'listed program': { name: true }, 'unknown version': { known: false }, 'failed block read': { fail: 'getBlockByNumber' },
 })) test(`${name} keeps the number held`, async () => {
   const s = shop(), sweep = s.open();
   await sweep();
-  Object.assign(s.node, change, { head: 116 });
+  Object.assign(s.node, { head: 116 }, change);
   await sweep();
   assert.equal(s.held().state, 'held');
   assert.equal(s.released(), false);
   assert.equal(await s.completeNext(), false);
+  if (change.number) { s.node.head++; await s.open()(); assert.equal(s.released(), true); }
 });
 
 test('an acknowledged commitment closes to sends and stays held on inclusion', async () => {
@@ -240,11 +110,8 @@ for (const listed of [false, true]) {
 }
 
 test('a confirmation-only approval uses the asked-line proof until its commitment is closed', async () => {
-  const { entry, key, intent, tx } = order('01J8N4YV7YVYQ4DB7M8T000001');
-  const line = { operationId: key, walletAsked: true, referenceBlock: 99,
-    request: { content: { wallet: address, nonce: 1, artifactKind: kind, exactCreate: JSON.stringify(tx.content.data[1]) } } };
+  const { key, tx, line, journal } = confirmedLine(), intent = {};
   const path = import.meta.filename, stateLock = { held: () => true, path };
-  const journal = { entries: async () => [entry('signed'), entry('confirm-started'), entry('confirm-unknown')] };
   const artifactJournal = { get: async (name) => { assert.equal(name, key); return intent; } };
   let head = 110, calls = 0;
   const chain = { source: {
@@ -254,9 +121,12 @@ test('a confirmation-only approval uses the asked-line proof until its commitmen
       const { message, data } = JSON.parse(options.body).params[0];
       if (message === 'getAddressNonce') return json(ok(0));
       if (message === 'getLastBlockNumber') return json(ok(head));
-      if (message === 'getNetworkInfo') return json(ok({ forks: { referenceBlockRoom10: { activated: true } } }));
+      if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
+      if (message === 'getTransactionStatus') { assert.equal(data.hash, tx.hash); return json(ok({ state: 'unknown' })); }
+      if (message === 'getTxByHash') { assert.equal(data.hash, tx.hash); return json({ result: 400, response: 'error', extra: null, require_reply: false }); }
       assert.equal(message, 'getBlockByNumber');
-      return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)), content: { ordered_transactions: [] } }));
+      return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)),
+        content: { previousHash: sha256Hex(String(data.blockNumber - 1)), ordered_transactions: [] } }));
     },
   } };
   const prove = createNeverSignedProof({ journal, artifactJournal, pins, address, stateLock, chain });
@@ -321,82 +191,105 @@ test('an expired replacement keeps the transaction and the hash it supersedes', 
 
 test('an approval proven never to run stays free when another write uses its number', async () => {
   const s = shop();
-  s.source.delete(lane);
-  s.source.delete(s.first.transfer);
-  s.artifacts.delete(wallet);
-  s.source.delete(s.first.entry('dispatch-started')[0]);
-  s.source.delete(s.first.entry('dispatch-withheld')[0]);
-  s.source.set(...s.first.entry('confirm-started'));
+  keepConfirmation(s);
   s.node.neverRuns = true;
   s.node.number = 1;
   await s.open()();
+  assert.equal(s.ended(), undefined);
+  s.node.head = 116;
+  await s.open()();
   assert.equal(s.held().state, 'free');
-  assert.deepEqual(s.saved, []);
-  assert.deepEqual(s.node.calls, []);
+  assert.deepEqual(s.saved, Array(4).fill(s.first.key));
+  assert.equal(s.node.calls.includes('getAddressNonce'), false);
 });
 
-test('readback proving a different transaction used the number ends the close without recycling the number', async () => {
+test('the commitment stays held until its own proof arrives', async () => {
   let time = 0;
   const s = shop(0, true), sweep = s.open(() => time);
   await sweep();
   s.node.number = 1;
   await sweep();
-  assert.match(s.held().write.reason, /number used/);
+  assert.match(s.held().write.reason, /waiting for confirmed blocks/);
   time += 120_000;
   const other = sha256Hex('other');
   for (const key of [s.first.transfer, lane]) {
     const row = s.source.get(key);
     s.source.set(key, { ...row, stage: 'failed', failure: { supersededByHash: other, blockNumber: 101 } });
-    if (key === s.first.transfer) {
-      await sweep();
-      assert.equal(s.held().state, 'held');
-    }
+    await sweep();
+    assert.equal(s.held().state, 'held');
   }
+  time += 120_000;
   await sweep();
-  assert.equal(s.held().state, 'free');
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.ended(), undefined);
+  assert.match(s.held().write.reason, /waiting for confirmed blocks/);
   assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
   assert.equal(s.source.get(lane).failure.supersededByHash, other);
   const calls = s.node.calls.length;
   s.source.set(lane, { hash: other, stage: 'broadcast-started', nonce: 2 });
-  await s.open()();
-  assert.equal(s.held().write.hash, other);
+  const restart = s.open();
+  await restart(true);
   assert.equal(s.node.calls.length, calls);
+  await restart();
+  assert.equal(s.held().write.hash, s.first.hash);
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose.resolved, undefined);
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
 });
 
-for (const end of ['neverRuns', 'numberUsedBy']) {
-  test(`the sweep restores an Agreement ended by ${end} only with its current evidence`, async () => {
-    const s = shop(), { key, transfer, intent } = s.first;
+test('the sweep restores an Agreement ended by neverRuns only with its current evidence', async () => {
+  const s = shop(), { key, intent } = s.first;
+  let time = 0;
+  const sweep = s.open(() => time);
+  await sweep();
+  s.node.neverRuns = true;
+  await sweep();
+  assert.equal(s.ended(), undefined);
+  time += 120_000;
+  s.node.head = 116;
+  await sweep();
+  const calls = s.node.calls.length;
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  assert.equal(s.artifacts.get(key).commitmentClose.resolved, true);
+  const restart = s.open();
+  await restart();
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  assert.equal(s.released(), false);
+  assert.equal(s.node.calls.length, calls);
+  s.node.onLock = () => s.artifacts.set(key, { ...intent, supersedes: { hash: s.first.hash } });
+  await restart();
+  assert.equal(s.ended(), undefined);
+});
+
+test('no sweep ends an Agreement whose rows only name another transaction at its number, also after a restart and beside an end saved before', async () => {
+  for (const saved of [undefined, { resolved: true, numberUsedBy: sha256Hex('other') }]) {
+    const s = shop(0, true), { key, transfer } = s.first;
     const sweep = s.open();
     await sweep();
-    const calls = s.node.calls.length;
-    if (end === 'neverRuns') s.node.neverRuns = true;
-    else for (const name of [transfer, lane]) {
+    for (const name of [transfer, lane]) {
       s.source.set(name, { ...s.source.get(name), stage: 'failed',
         failure: { supersededByHash: sha256Hex('other'), blockNumber: 101 } });
     }
-    await sweep();
-    assert.equal(s.ended(), intent.input.artifact.agreementHash);
-    assert.equal(s.artifacts.get(key).commitmentClose.resolved, true);
-    const restart = s.open();
-    await restart();
-    assert.equal(s.ended(), intent.input.artifact.agreementHash);
-    assert.equal(s.released(), false);
-    assert.equal(s.node.calls.length, calls);
-    s.node.onLock = () => s.artifacts.set(key, { ...intent, supersedes: { hash: s.first.hash } });
-    await restart();
-    assert.equal(s.ended(), undefined);
-  });
-}
+    if (saved) s.artifacts.set(key, { ...s.artifacts.get(key), commitmentClose: { ...s.artifacts.get(key).commitmentClose, ...saved } });
+    s.node.number = 1;
+    for (const look of [sweep, s.open()]) {
+      await look();
+      assert.equal(s.ended(), undefined);
+      assert.equal(s.released(), false);
+      assert.equal(s.artifacts.get(key).commitmentClose.resolved, undefined);
+    }
+    assert.equal(s.held().state, 'held');
+  }
+});
 
 test('a proven approval end reaches the sweep without a prior closing mark', async () => {
   const s = shop();
-  s.source.delete(lane);
-  s.source.delete(s.first.transfer);
-  s.artifacts.delete(wallet);
-  s.source.delete(s.first.entry('dispatch-started')[0]);
-  s.source.delete(s.first.entry('dispatch-withheld')[0]);
-  s.source.set(...s.first.entry('confirm-started'));
+  keepConfirmation(s);
   s.node.neverRuns = true;
+  await s.open()();
+  assert.equal(s.ended(), undefined);
+  s.node.head = 116;
   await s.open()();
   assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
   s.node.neverRuns = false;
@@ -515,18 +408,19 @@ for (const [name, change] of Object.entries({
   'unanswered body': { fail: 'getTxByHash' },
   'different closing block on restart': { fork: 'other' },
   'status disagreement during lookup': { states: ['unknown', 'included'] },
-  'used number': { number: 1 },
+  'the last wait for confirmation': { number: 1, head: 116 },
   'occupied address': { owner: true },
   'occupied name': { name: true },
 })) test(`a sent commitment stays held on ${name}`, async () => {
   const s = shop(0, true);
   await s.open()();
-  Object.assign(s.node, change, { head: 117 });
+  Object.assign(s.node, { head: 117 }, change);
   await s.open()();
   assert.equal(s.released(), false);
   assert.equal(s.held().state, 'held');
   assert.equal(s.ended(), undefined);
   assert.equal(await s.completeNext('Deliverable'), false);
+  if (change.number) { s.node.head++; await s.open()(); assert.equal(s.released(), true); }
 });
 
 test('a bound window without a matching session reports readback only and refuses recovery', async () => {
@@ -549,7 +443,7 @@ for (const sent of [false, true]) {
     Object.assign(s.node, { head: 117, fork: 'other' });
     await s.open()();
     const needed = 117 + (sent ? 17 : 16);
-    assert.deepEqual(mark().closingBlock, { number: 117, hash: sha256Hex('117other') });
+    assert.deepEqual(mark().closingBlock, { number: 117, hash: sha256Hex('117other'), build: WINDOW_BUILD });
     assert.equal(mark().hash, s.first.hash);
     assert.equal(mark().needed, needed);
     s.node.head = needed - 1;
@@ -606,8 +500,7 @@ for (const target of ['transfer', 'lane']) for (const stage of ['observed', 'fai
 test('inclusion of the retained transaction withdraws a saved approval end through restart', async () => {
   const s = shop(), { key, transfer, intent } = s.first, sweep = s.open();
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   assert.equal(s.ended(), intent.input.artifact.agreementHash);
   assert.equal(s.artifacts.get(key).commitmentClose.neverRuns, true);
   for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
@@ -621,8 +514,7 @@ test('inclusion of the retained transaction withdraws a saved approval end throu
 test('a busy review preserves a confirmed end until the wallet records inclusion', async () => {
   const s = shop(), sweep = s.open();
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   const hash = s.first.intent.input.artifact.agreementHash;
   assert.equal(s.ended(), hash);
   const locks = s.node.locks;
@@ -639,8 +531,7 @@ for (const unread of ['wallet', 'artifact']) for (const included of [true, false
   let time = 0;
   const s = shop(), { transfer, intent } = s.first, sweep = s.open(() => time), hash = intent.input.artifact.agreementHash;
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   assert.equal(s.ended(), hash);
   if (included) for (const name of [transfer, lane]) s.source.set(name, { ...s.source.get(name), stage: 'observed' });
   s.node.unread = unread;
@@ -658,8 +549,7 @@ for (const included of [false, true]) test(`a write of the same wallet during a 
   let time = 0;
   const s = shop(), { transfer, intent } = s.first, sweep = s.open(() => time), hash = intent.input.artifact.agreementHash;
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   assert.equal(s.ended(), hash);
   const next = order('01J8N4YV7YVYQ4DB7M8T000002', kind, 2);
   s.node.onLock = () => {
@@ -683,8 +573,7 @@ for (const [name, change] of Object.entries({
 })) test(`${name} withdraws a confirmed end while every review fails`, async () => {
   const s = shop(), sweep = s.open();
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   s.node.onLock = () => { throw new Error('TEST busy wallet'); };
   await sweep();
   assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
@@ -696,8 +585,7 @@ for (const [name, change] of Object.entries({
 test('the saved approval end survives readback of another write at the same number and startup', async () => {
   const s = shop(), { key, transfer, intent, tx } = s.first, sweep = s.open();
   await sweep();
-  s.node.neverRuns = true;
-  await sweep();
+  await proveApprovalEnd(s, sweep);
   const saved = s.artifacts.get(key).commitmentClose;
   assert.equal(saved.resolved, true);
   assert.equal(saved.neverRuns, true);
@@ -762,6 +650,7 @@ test('the artifact must still match after the locked replacement history read', 
   const s = shop(), { key } = s.first, sweep = s.open();
   await sweep();
   s.node.neverRuns = true;
+  s.node.head = 116;
   s.node.onHistory = () => {
     const row = s.artifacts.get(key);
     if (row.commitmentClose?.resolved) s.artifacts.set(key, { ...row, stage: 'verified' });
@@ -781,6 +670,9 @@ test('an approval end waits for the publication window to close under the wallet
   s.node.atLock = 40_000;
   s.node.now = 40_000;
   await s.open()();
+  assert.equal(s.ended(), undefined);
+  s.node.head = 116;
+  await s.open()();
   assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
 });
 
@@ -794,13 +686,170 @@ for (const sent of [false, true]) {
     await sweep();
     assert.equal(s.stopped(), true);
     const mark = s.artifacts.get(s.first.key).commitmentClose;
-    assert.deepEqual(mark.closingBlock, { number: 117, hash: sha256Hex('117other') });
+    assert.deepEqual(mark.closingBlock, { number: 117, hash: sha256Hex('117other'), build: WINDOW_BUILD });
     assert.equal(mark.needed, 117 + (sent ? 17 : 16));
     assert.equal(mark.head, 117);
     assert.equal(mark.sent, sent);
     s.node.head = mark.needed - 1;
     await s.open()();
     assert.equal(s.released(), false);
+    assert.equal(s.ended(), undefined);
+  });
+}
+
+for (const restart of [false, true]) for (const neverRuns of [false, true]) for (const moved of [false, true]) {
+  test(`an expired commitment retires after its own window (${restart ? 'after restart' : 'in place'}, ${neverRuns ? 'with' : 'without'} released approval, ${moved ? 'lane moved' : 'lane retained'})`, async t => {
+    let time = 0;
+    t.mock.method(performance, 'now', () => time);
+    const { s, next } = endedUnused({ laneStage: moved ? 'observed' : null });
+    const { key, transfer, intent } = s.first;
+    s.node.neverRuns = neverRuns;
+    let sweep = s.open(() => time);
+    await sweep();
+    if (restart) {
+      time += 120_000;
+      sweep = s.open(() => time);
+      await sweep();
+    }
+    s.node.head = 133;
+    time += 120_000;
+    await sweep();
+    if (restart) {
+      sweep = s.open(() => time);
+      await sweep();
+    }
+    if (neverRuns) {
+      assert.equal(s.artifacts.get(key).stage, 'issued');
+      assert.equal(s.released(), false);
+    } else if (moved) {
+      const { stage, commitmentClose } = s.artifacts.get(key);
+      assert.deepEqual([stage, commitmentClose.resolved, commitmentClose.numberUsedBy], ['expired', undefined, undefined]);
+      assert.equal(s.source.get(transfer).expiredCommitment.failure.supersededByHash, undefined);
+      assert.equal(s.source.get(lane).hash, next.hash);
+      assert.equal(s.released(), true);
+      assert.equal(s.held().state, 'free');
+      assert.equal(s.ended(), intent.input.artifact.agreementHash);
+    } else {
+      assert.equal(s.artifacts.get(key).stage, 'expired');
+      assert.equal(s.artifacts.get(wallet).stage, 'expired');
+      assert.equal(s.source.get(transfer).commitmentClose.proven, true);
+      assert.equal(s.source.get(lane).commitmentClose.proven, true);
+    }
+    assert.equal(s.held().state, 'free');
+    assert.equal(s.ended(), intent.input.artifact.agreementHash);
+  });
+}
+
+test('an ended commitment retires at its unused number while another write sent at that number holds the lane', async () => {
+  let time = 0;
+  const { s, next } = endedUnused({ laneStage: 'broadcast-accepted' }), { key, transfer, intent } = s.first, sweep = s.open(() => time);
+  await sweep();
+  assert.equal(s.released(), false);
+  assert.equal(s.artifacts.get(key).commitmentClose.needed, 133);
+  s.node.head = 133;
+  time += 120_000;
+  await sweep();
+  assert.equal(s.artifacts.get(key).stage, 'expired');
+  assert.equal(s.source.get(transfer).commitmentClose.proven, true);
+  assert.deepEqual([s.source.get(lane).hash, s.source.get(lane).stage], [next.hash, 'broadcast-accepted']);
+  assert.equal(s.held().write.hash, next.hash);
+  assert.equal(s.released(), true);
+  assert.equal(s.node.readbacks, 0);
+  assert.equal(s.ended(), intent.input.artifact.agreementHash);
+});
+
+test('an incomplete commitment window keeps the order and approval through readback', async () => {
+  let time = 0;
+  const { s, next } = endedUnused({ laneStage: 'observed' }), { key, transfer } = s.first;
+  s.node.missing = 93;
+  let sweep = s.open(() => time);
+  for (const head of [116, 133, 400]) {
+    s.node.head = head;
+    await sweep();
+    time += 900_000;
+    sweep = s.open(() => time);
+    assert.match(s.held().write.reason, head === 116 ? /waiting for confirmed blocks/ : /chain proof incomplete/);
+    assert.equal(s.artifacts.get(key).commitmentClose.resolved, undefined);
+    assert.equal(s.source.get(transfer).failure.supersededByHash, undefined);
+    assert.equal(s.released(), false);
+    assert.equal(s.ended(), undefined);
+  }
+  assert.equal(s.node.readbacks, 0);
+  s.source.set(transfer, { ...s.source.get(transfer), failure: { supersededByHash: next.hash, blockNumber: 116 } });
+  await sweep();
+  await sweep();
+  assert.equal(s.source.get(transfer).failure.supersededByHash, next.hash);
+  assert.equal(s.artifacts.get(key).commitmentClose.numberUsedBy, undefined);
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+  assert.match(s.held().write.reason, /chain proof incomplete/);
+});
+
+for (const stopAt of [1, 2, 3]) {
+  test(`an ended commitment whose number is used stays held after a stop at save ${stopAt}`, async () => {
+    let time = 0;
+    const { s } = endedUnused({ stopAt, laneStage: 'observed' }), { key } = s.first;
+    for (let sweeps = 0; sweeps < 5; sweeps++) {
+      await s.open(() => time)();
+      time += 120_000;
+    }
+    assert.equal(s.saved.length >= stopAt, true);
+    assert.equal(s.artifacts.get(key).commitmentClose.numberUsedBy, undefined);
+    assert.equal(s.saved.filter((name) => name === 'approval').length, 0);
+    assert.equal(s.ended(), undefined);
+    assert.equal(s.held().state, 'held');
+  });
+}
+
+test('readback proving a different transaction used the number ends the close without recycling the number', async () => {
+  let time = 0;
+  const s = shop(0, true), sweep = s.open(() => time);
+  await sweep();
+  s.node.number = 1;
+  await sweep();
+  assert.match(s.held().write.reason, /number used/);
+  time += 120_000;
+  const other = sha256Hex('other');
+  for (const key of [s.first.transfer, lane]) {
+    const row = s.source.get(key);
+    s.source.set(key, { ...row, stage: 'failed', failure: { supersededByHash: other, blockNumber: 101 } });
+    if (key === s.first.transfer) {
+      await sweep();
+      assert.equal(s.held().state, 'held');
+    }
+  }
+  await sweep();
+  assert.equal(s.held().state, 'free');
+  assert.equal(s.released(), false);
+  assert.equal(s.source.get(lane).failure.supersededByHash, other);
+  const calls = s.node.calls.length;
+  s.source.set(lane, { hash: other, stage: 'broadcast-started', nonce: 2 });
+  await s.open()();
+  assert.equal(s.held().write.hash, other);
+  assert.equal(s.node.calls.length, calls);
+});
+
+for (const end of ['numberUsedBy']) {
+  test(`the sweep restores an Agreement ended by ${end} only with its current evidence`, async () => {
+    const s = shop(), { key, transfer, intent } = s.first;
+    const sweep = s.open();
+    await sweep();
+    const calls = s.node.calls.length;
+    if (end === 'neverRuns') s.node.neverRuns = true;
+    else for (const name of [transfer, lane]) {
+      s.source.set(name, { ...s.source.get(name), stage: 'failed',
+        failure: { supersededByHash: sha256Hex('other'), blockNumber: 101 } });
+    }
+    await sweep();
+    assert.equal(s.ended(), intent.input.artifact.agreementHash);
+    assert.equal(s.artifacts.get(key).commitmentClose.resolved, true);
+    const restart = s.open();
+    await restart();
+    assert.equal(s.ended(), intent.input.artifact.agreementHash);
+    assert.equal(s.released(), false);
+    assert.equal(s.node.calls.length, calls);
+    s.node.onLock = () => s.artifacts.set(key, { ...intent, supersedes: { hash: s.first.hash } });
+    await restart();
     assert.equal(s.ended(), undefined);
   });
 }

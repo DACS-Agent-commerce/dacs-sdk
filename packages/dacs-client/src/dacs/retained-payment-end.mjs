@@ -1,0 +1,133 @@
+// The purchase can act only on the wallet's proof for its own approved handoff.
+// The source keeps both closed rows. Cancellation never authorizes another handoff of this purchase.
+import { canonicalize } from '@kynesyslabs/dacs';
+import { findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
+import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
+import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
+import { closedEnd } from '../wallet/native-dispatch-history.mjs';
+import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
+
+const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
+const ended = 'The chain shows this payment cannot run. Use cancel_wallet_handoff before preparing a new purchase.';
+
+export function paymentWindow(context, { retainedRows, coordinates, ops, namedElsewhere, sameTransferElsewhere, move, atomic }) {
+  const { nativePayment, walletConfig } = context ?? {};
+  const source = walletConfig?.sourceCapability;
+  function current(operation, hash) {
+    const { id, accountId } = operation, saved = coordinates.get(id);
+    if (!saved || saved.verifiedAt || saved.reportedTxHash !== hash || saved.observation?.slotConsumed
+        || namedElsewhere.get({ id, hash }) || sameTransferElsewhere.get(id)) return null;
+    return retainedRows(accountId, id).proof;
+  }
+
+  async function read(operation, coords, status) {
+    if (!source || !nativePayment || !usesNativeAgreementPayment(operation) || !operation.state.protocol.nativePaymentLaneIssued
+        || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
+    const hash = coords.reportedTxHash, address = coords.from;
+    const snapshot = current(operation, hash);
+    if (!snapshot) return null;
+    const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
+    const content = intent?.signedTransaction?.content;
+    if (!Number.isSafeInteger(content?.reference_block) || content.type !== 'native' || content.from !== address
+        || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)
+        || (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined)) return null;
+    const terms = nativeTransferTerms(content);
+    if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
+    // Check an earlier payment reference before readback can replace the failure row.
+    const other = intent.failure?.supersededByHash;
+    if (other !== undefined && (status !== 'not-found' || !await isNonPayingConsumer(source, coords, other))) return { pending: true };
+    // Before the look-up, which waits for every open row at this number.
+    const othersEnded = status === 'not-found' && await readBackOtherSigned(source, operation, coords);
+    const found = await findIssuedNativeTransfer({ sourceCapability: source, operation, coordinates: coords });
+    if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
+    const pending = { pending: true };
+    if (status !== 'not-found') return pending;
+    const result = await source.binding({ phase: 'readback', address, hash });
+    if (result.disposition === 'included') return { included: true };
+    // Only the proof of this payment's own signed bytes ends it. The account number is not read.
+    if (result.hash !== hash || result.nonce !== coords.expectedNonce || result.disposition !== 'failed' || result.resolved !== true
+        || result.neverExecuted !== true) return { ...pending, reason: heldReason(result) };
+    const block = await closingBlock(source, coords);
+    if (!block) return pending;
+    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
+    const last = block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
+    if (!Number.isSafeInteger(last) || reply.result !== 200 || !Number.isSafeInteger(reply.response) || reply.response < last) return pending;
+    if (!othersEnded) return pending;
+    return { snapshot };
+  }
+
+  async function observe(operation, coords, readTransfer) {
+    const hash = coords.reportedTxHash;
+    const native = source && nativePayment && usesNativeAgreementPayment(operation) && !coords.verifiedAt;
+    // Keep the journal as it stood before chain readback. A failed journal read cannot support settlement or cancellation.
+    const retained = native && await readIssuedRows(source, operation, coords, ops.history(operation.id)).catch(error => ({ error }));
+    const proofBefore = native && current(operation, hash);
+    let transfer = await readTransfer(operation, hash);
+    const { status } = transfer.observation;
+    if (retained?.error && status === 'failed') throw retained.error;
+    if (status === 'pending' || status === 'not-found') {
+      if (retained?.error) return { ...transfer, proof: { pending: true } };
+      const proof = await read(operation, coords, status).catch(() => ({ pending: true }));
+      transfer = proof?.included ? await readTransfer(operation, hash) : { ...transfer, proof };
+    }
+    if (!native || transfer.observation.status !== 'included') return retained?.error ? { ...transfer, historyUnavailable: true } : transfer;
+    if (retained.error) throw retained.error;
+    const match = await retained.reportedMatch(transfer);
+    if (match) {
+      if (!proofBefore) throw match.fail('the retained handoff needs confirmation');
+      await match.check(transfer);
+      if (current(operation, hash) !== proofBefore) throw match.fail('the retained handoff changed during readback');
+    }
+    return transfer;
+  }
+
+  function decide(operation, result, proof, record) {
+    const hash = result.txHash;
+    const complete = proof?.snapshot && current(operation, hash) === proof.snapshot;
+    if (proof) result.nextStep = complete ? ended : proof.reason ? `${waiting} Transaction ${hash}: ${proof.reason}.` : waiting;
+    const next = complete ? move(operation, 'payment_uncertain', { txHash: hash, reason: ended }) : operation;
+    record(result);
+    return { operation: next, verification: { outcome: complete ? 'never_executed' : 'awaiting_inclusion', ...result } };
+  }
+
+  async function cancel(operation, hash) {
+    const { id, accountId } = operation, coords = coordinates.get(id);
+    const snapshot = current(operation, hash);
+    const unchanged = () => current(operation, hash) === snapshot;
+    if (!snapshot || operation.status !== 'payment_uncertain' || !unchanged()) return null;
+    return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
+      const result = await source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload,
+        unissued: async () => await closingBlock(source, coords)
+          && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true })
+          && unchanged() });
+      if (!result.cancelled) return null;
+      return atomic(() => {
+        if (!unchanged() || ops.get(accountId, id).status !== 'payment_uncertain') return null;
+        const checked = { txHash: hash, nonceFence: coords.nonceFence };
+        ops.record(id, 'payment_failure_checked', checked);
+        return { operation: ops.transition(id, 'payment_uncertain', 'cancelled', { data: { ...checked, reason: 'payment proven never executed' } }), cancelled: true };
+      });
+    }));
+  }
+  function guidance(operation, coords, payment) {
+    if (!coords || coords.verifiedAt || !['payment_uncertain', 'broadcast_reported'].includes(operation.status)
+        || !usesNativeAgreementPayment(operation) || !operation.state.protocol.nativePaymentLaneIssued) return null;
+    const record = coords.observation;
+    if (record?.txHash === coords.reportedTxHash && record?.nextStep === ended && record.consumedByHash === undefined) return { next: ended };
+    if (!record || ['pending', 'not-found', 'unavailable'].includes(record.observation?.status)) {
+      return payment ? { next: `${waiting} ${payment.message}`, unconfirmedPayment: payment } : { next: waiting };
+    }
+    return null;
+  }
+  return { observe, decide, cancel, guidance };
+}
+
+async function closingBlock(source, { from, expectedNonce, reportedTxHash: hash, nonceFence }) {
+  const lane = await source.journal.get(nativeWalletLaneKey(source.pins, from));
+  const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
+  const end = closedEnd(intent), block = intent?.closing?.block;
+  if (!end || lane?.hash !== hash || intent.hash !== hash || intent.nonce !== expectedNonce
+      || !Number.isSafeInteger(block?.number) || block.number < 0 || !/^[a-f0-9]{64}$/.test(block.hash) || canonicalize(lane) !== canonicalize(intent)) return null;
+  return intent.failure.nonceFence === nonceFence ? block : null;
+}

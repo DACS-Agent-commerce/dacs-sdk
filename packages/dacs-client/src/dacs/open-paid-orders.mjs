@@ -1,7 +1,5 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
-import { usedByAgreementCreate } from './paid-order-create.mjs';
-import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 import { maybeSameDemosAddress, sameDemosAddress } from './read-only-address.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
@@ -15,32 +13,21 @@ function readStore(read) {
   }
 }
 
-// A cancellation accounts for the handoff with a saved confirmation for this wallet, chain and number, or with a checked failed
-// execution of the reported transfer itself.
+// A saved confirmation must match the handoff. Its number alone does not account for the payment.
 function couldLand(row, events, terms) {
   const end = events.findLast(event => event.type === 'cancelled')?.data;
   const proof = end?.confirmedConsumption;
-  if (proof && typeof end.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && proof.txHash === end.consumedBy
+  if (proof && !( typeof end.consumedBy === 'string' && /^(?:0x)?[0-9a-f]{64}$/i.test(end.consumedBy) && proof.txHash === end.consumedBy
     && row.transfer === 'dem-transfer' && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
     && Number.isSafeInteger(row.expected) && row.expected === row.fence + 1 && proof.nonce === row.expected
     && sameDemosAddress(proof.payer, row.sender) && sameDemosAddress(row.sender, terms.buyer.wallet) && proof.network === row.network && row.network === terms.network
-    && proof.chainIdentity && proof.chainIdentity === terms.domain?.chainIdentity) return false;
-  if (end?.txHash && end.txHash === row.txHash && end.nonceFence === row.fence
-    && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash)
+    && proof.chainIdentity && proof.chainIdentity === terms.domain?.chainIdentity)) return true;
+  if (end?.txHash && end.txHash === row.txHash && Number.isSafeInteger(row.fence) && row.fence >= 0 && end.nonceFence === row.fence
+    && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash && event.data.nonceFence === row.fence)
       || (row.failed === 'failed' && row.observedHash === end.txHash))) return false;
   if (!end || row.transfer !== null || end.nonceFence != null) return true;
   if (!events.some(event => event.type === 'created' && ['agreement_pending', 'awaiting_approval', 'approved'].includes(event.data?.status))) return true;
   return events.some(event => unresolved.has(event.type) || unresolved.has(event.data?.status));
-}
-
-function sameNumber(operation, terms, row, nonce) {
-  const current = operation.terms;
-  return Number.isSafeInteger(nonce) && nonce > 0 && nonce === row.expected && nonce === row.fence + 1
-    && row.transfer === 'dem-transfer' && sameDemosAddress(row.sender, current.buyer.wallet) && sameDemosAddress(terms.buyer.wallet, row.sender)
-    && row.network === current.network && terms.network === row.network && current.rail === 'demos-native:DEM'
-    && terms.rail === current.rail && current.domain?.mode === 'public-chain-read' && terms.domain?.mode === current.domain.mode
-    && current.domain.chainIdentity && current.domain.chainIdentity === terms.domain?.chainIdentity
-    && usesNativeAgreementPayment(operation) && usesNativeAgreementPayment({ terms });
 }
 
 function orderTerms(terms) {
@@ -87,19 +74,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     return recorded.length ? recorded.map(({ address }) => address) : [null];
   }
 
-  // A verified payment by this wallet at this number can also be recorded
-  // through a different purchase after the cancellation.
-  function settledElsewhere(row, terms) {
-    return db.prepare(`SELECT n.from_address AS sender FROM wallet_nonce_consumptions n JOIN operations o ON o.id = n.operation_id
-      JOIN write_coordinates w ON w.operation_id = o.id AND w.reported_tx_hash = n.tx_hash
-      WHERE n.network = ? AND n.nonce = ? AND o.id != ? AND o.status = 'settled_verified'
-        AND w.verified_at IS NOT NULL AND json_extract(o.terms, '$.domain.chainIdentity') = ?`)
-      .all(row.network, row.expected, row.id, terms.domain?.chainIdentity ?? null).some(({ sender }) => sameDemosAddress(sender, row.sender));
-  }
-
-  function list(operation, signing = false, nonce) {
+  function list(operation, signing = false) {
     const orders = [];
-    let atNumber = 0;
     let blocking;
     for (const row of scan(operation)) {
       const terms = readStore(() => {
@@ -108,11 +84,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
         return value;
       });
       if (terms.protocol && serviceVerified(row.stage)) continue;
-      if (row.status === 'cancelled') {
-        if (readStore(() => !couldLand(row, ops.history(row.id), terms) || settledElsewhere(row, terms)
-          || usedByAgreementCreate(db, ops, row, terms))) continue;
-        if (sameNumber(operation, terms, row, nonce)) atNumber++;
-      }
+      if (row.status === 'cancelled' && readStore(() => !couldLand(row, ops.history(row.id), terms))) continue;
       if (unresolved.has(row.status) && maybeSameDemosAddress(terms.buyer.wallet, operation.terms.buyer.wallet)) blocking ??= row;
       const paid = row.status === 'settled_verified';
       const settled = paid && !row.paidAt ? readStore(() => {
@@ -125,18 +97,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     }
     if (blocking && signing) throw new OperationError('unresolved_payment', 'Resolve the outstanding wallet payment before signing.',
       { operationId: blocking.id, status: blocking.status, openPaidOrders: orders });
-    // A mixed list still needs the exact snapshot the buyer can acknowledge.
-    return orders.length === atNumber ? [] : orders;
-  }
-
-  // Recheck the reserved payment number before issuing the wallet guard.
-  async function guardNonce(operation, coordinates) {
-    const wallet = readStore(() => orderTerms(operation.terms).buyer.wallet);
-    if (!usesNativeAgreementPayment(operation) || !scan(operation).some(row => row.status === 'cancelled' && sameDemosAddress(row.sender, wallet))) return;
-    let fence;
-    try { fence = await chain.getAddressNonce(wallet); } catch { return; }
-    if (!Number.isSafeInteger(fence) || fence < 0 || !Number.isSafeInteger(fence + 1)) return;
-    if (readStore(() => coordinates.get(operation.id)?.expectedNonce) === fence + 1) return fence + 1;
+    return orders;
   }
 
   async function handoffFence(operation) {
@@ -170,8 +131,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     return operation.status === 'payment_handoff' && !operation.state.protocol?.nativePaymentLaneIssued;
   }
 
-  function check(operation, nonce) {
-    const orders = list(operation, true, nonce);
+  function check(operation) {
+    const orders = list(operation, true);
     if (!orders.length) return;
     const saved = readStore(() => ops.get(operation.accountId, operation.id).state.acknowledgedPaidOrders);
     if (awaitingGuard(operation) && Array.isArray(saved) && orders.length < saved.length) {
@@ -197,5 +158,5 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     return { operation: ops.transition(id, status, status, { state: { acknowledgedPaidOrders: orders }, event: 'paid_orders_acknowledged' }) };
   }
 
-  return { list, check, guardNonce, handoffFence, acknowledge, readStore, laneRefusal };
+  return { list, check, handoffFence, acknowledge, readStore, laneRefusal };
 }

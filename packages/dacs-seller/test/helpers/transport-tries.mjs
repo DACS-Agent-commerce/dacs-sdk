@@ -1,4 +1,5 @@
 // Unshipped test helper: the count of tries the wallet's transport keeps, for a test whose transport is a double.
+import { randomUUID } from 'node:crypto';
 
 /** A time no test clock reaches. */
 export const LATER = Date.UTC(2100, 0);
@@ -24,28 +25,59 @@ export function countTries(source) {
   return { due() { for (const [hash, { count }] of tried) tried.set(hash, { count, nextAt: 0 }); } };
 }
 
+// The double's chain: a CREATE signed under block REFERENCE can run up to block CLOSING, and its proof needs every block through HEAD.
+const REFERENCE = 1, CLOSING = 12, HEAD = 28, BUILD = '1.0.0-rc.33';
+const blockHash = (number) => String(number).padStart(64, 'b');
+const reply = (response, { result = 200, extra = null } = {}) => ({ result, response, require_reply: false, extra });
+
 /**
- * Makes the double of `{ source, sourceJournal, controls }` (anchorFixture) release a write as the transport does. A pending readback
- * that names no tries gets a try that is due. Asked with the transaction that used the write's account number (`consumedByHash`), a
- * pending write is released, in the source's journal rows too, and stays released until its readback is no longer pending. Any other
- * transaction refuses `readback_unverified`. `use(nonce)` lets another transaction use that account number and names it in the
- * wallet's history; a test that only sets `controls.nonce` leaves it unnamed. Call it after `source.binding` and countTries.
+ * Makes the double of `{ source, sourceJournal, journal, controls }` (anchorFixture) end a write as the transport does. A pending readback
+ * that names no tries gets a try that is due. `over()` lets the blocks pass after which the chain proves that every kept CREATE whose
+ * readback is pending can never run: the transport's own row says so, and its readback, until it is no longer pending. The CREATE must
+ * name reference block 1 (signSdkCreate). The node then answers the reads of that proof; `controls.proofRead(message, data)` answers one
+ * in its place unless it returns undefined. `use(nonce)` lets another transaction use that account number and names it in the wallet's
+ * history, which ends no write; a test that only sets `controls.nonce` leaves it unnamed. Call it after `source.binding` and countTries.
  */
-export function releaseUsedNumbers({ source, sourceJournal, controls }) {
-  const { binding } = source, released = new Map();
+export function provableEnds({ source, sourceJournal, journal, controls }) {
+  // The proof keeps the blocks and the build it read of a connection, so each double is a connection of its own.
+  const { binding, observeBinding, readRpc } = source, ended = new Map(), ownConnection = `TEST-connection-${randomUUID()}`;
+  source.observeBinding = async (...args) => ({ ...await observeBinding?.(...args), connectionId: controls.connectionId ?? ownConnection });
   source.binding = async (query) => {
-    const answer = await binding(query), { hash, consumedByHash } = query;
+    const answer = await binding(query), { hash } = query;
     if (answer?.disposition !== 'pending') return answer;
-    if (consumedByHash) {
-      if (![...controls.usedBy.values()].includes(consumedByHash)) throw Object.assign(new Error('TEST the named transaction did not use the number'), { code: 'readback_unverified' });
-      for (const [key, row] of await sourceJournal.entries()) if (row?.hash === hash) await sourceJournal.put(key, { ...row, stage: 'failed', failure: { supersededByHash: consumedByHash, blockNumber: 1 } });
-      released.set(hash, consumedByHash);
-    }
-    if (released.has(hash)) return { disposition: 'failed', hash, noResend: true, resolved: true, consumedByHash: released.get(hash) };
+    if (ended.has(hash)) return { disposition: 'failed', hash, nonce: ended.get(hash), noResend: true, resolved: true, neverExecuted: true };
     return { ...answer, tries: answer.tries ?? { count: 0, nextAt: 0 } };
   };
-  return { use(nonce) {
-    controls.usedBy.set(nonce, String(nonce).padStart(64, 'e'));
-    controls.nonce = nonce;
-  } };
+  source.readRpc = async (path, body, ...rest) => {
+    const { message, data } = body?.params?.[0] ?? {}, told = await controls.proofRead?.(message, data);
+    if (told !== undefined) return told;
+    if (message === 'getLastBlockNumber') return reply(HEAD);
+    if (message === 'getBlockByNumber' && data.blockNumber > 0) {
+      const { blockNumber: number } = data;
+      return reply({ number, status: 'confirmed', hash: blockHash(number), content: { previousHash: blockHash(number - 1), ordered_transactions: [] } });
+    }
+    if (ended.has(data?.hash) && message === 'getTransactionStatus') return reply({ state: 'unknown', checkedThroughBlock: HEAD }, { result: 404, extra: { reason: 'not_found' } });
+    if (ended.has(data?.hash) && message === 'getTxByHash') return reply(null, { result: 404, extra: { reason: 'not_found', checkedThroughBlock: HEAD } });
+    const answer = await readRpc(path, body, ...rest);
+    if (message !== 'getNetworkInfo') return answer;
+    return reply({ ...answer.response, nodeVersion: { version: BUILD }, forks: { ...answer.response?.forks, referenceBlockRoom10: { activated: true, activationHeight: 0 } } });
+  };
+  return {
+    use(nonce) {
+      controls.usedBy.set(nonce, String(nonce).padStart(64, 'e'));
+      controls.nonce = nonce;
+    },
+    async over() {
+      const rows = await sourceJournal.entries(), kept = [...rows, ...await journal.entries()].map(([, row]) => row?.signedTransaction).filter(Boolean);
+      for (const signedTransaction of new Map(kept.map((tx) => [tx.hash, tx])).values()) {
+        const { hash, content: { nonce } } = signedTransaction;
+        if ((await binding({ phase: 'readback', hash }))?.disposition !== 'pending') continue;
+        const end = { stage: 'failed', hash, nonce, signedTransaction, storageWriteTries: { count: 0, lastAt: 0 }, storageWriteReferenceBlock: REFERENCE,
+          closing: { build: BUILD, block: { number: CLOSING, hash: blockHash(CLOSING) } }, failure: { blockNumber: CLOSING, nonceFence: nonce - 1 } };
+        for (const [key, row] of rows) if (row?.hash === hash) await sourceJournal.put(key, { ...row, ...end });
+        await sourceJournal.put(`devnet/native-transfer/${hash}`, end);
+        ended.set(hash, nonce);
+      }
+    },
+  };
 }

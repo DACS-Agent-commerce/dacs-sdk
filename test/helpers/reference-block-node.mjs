@@ -234,6 +234,7 @@ export function createReferenceBlockNode({
               osDenomination: { activated: true },
               signatureDomain: chain.activationHeight === null ? { activated: false } : { activated: true, activationHeight: chain.activationHeight },
               referenceBlockRoom10: { activated: chain.room10 },
+              nonceEnforcement: { activated: true, activationHeight: 0 },
             },
             chainId: CHAIN_ID,
             nodeVersion: { version: '1.0.0-rc.33' },

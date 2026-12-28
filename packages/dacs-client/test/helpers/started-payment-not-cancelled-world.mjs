@@ -24,17 +24,17 @@ const sha = (value) => createHash('sha256').update(value).digest('hex');
 /**
  * What the next request for the wallet's lane lock on `journal` meets: 'entered' when it gets the lock at once, 'waits' when another
  * holder has it. The journal makes its first try before the request returns, so the answer needs no timing. `before()` runs just
- * before that request.
+ * before that request, and `member` is the journal call that makes it.
  */
-export function laneAnswer(journal, before = () => {}) {
-  const { withWalletLock } = journal;
+export function laneAnswer(journal, before = () => {}, member = 'withWalletLock') {
+  const request = journal[member];
   return new Promise((resolve) => {
-    journal.withWalletLock = (key, work) => {
-      if (!key.startsWith(LANE_PREFIX)) return withWalletLock(key, work);
-      journal.withWalletLock = withWalletLock;
+    journal[member] = (key, work, ...options) => {
+      if (!key.startsWith(LANE_PREFIX)) return request(key, work, ...options);
+      journal[member] = request;
       before();
       let entered = false;
-      const running = withWalletLock(key, (owner) => { entered = true; return work(owner); });
+      const running = request(key, (owner) => { entered = true; return work(owner); }, ...options);
       resolve(entered ? 'entered' : 'waits');
       return running;
     };
@@ -64,15 +64,17 @@ function relayNode({ chainIdentity, nonce, before }) {
 
 /**
  * The relay over the journal at `path` for the wallet `address`. `nonce` is what its node reports and `clockMs` how far its
- * clock is from NOW. `arm(point)` holds the next arrival at a node call or at 'claim' (a transfer claim is written) until
- * `letGo()`; `reached()` resolves on that arrival. `laneAnswer()` is what the relay's next request for the wallet's lane meets.
+ * clock is from NOW. `arm(point)` holds the next arrival at a node call, at 'claim' (a transfer claim is written) or at 'history'
+ * (all rows are read) until `letGo()`; `reached()` resolves on that arrival. `laneAnswer(member)` is what the relay's next request
+ * for the wallet's lane through that journal call meets.
  * `lease` takes the two authentications the wallet signs for it, as the wallet's page sends them.
  */
 export function createRelay({ path, pins, address, nonce = 1, clockMs = 0 }) {
   let hold = null, tail = Promise.resolve();
   const at = async (point) => { if (hold?.point === point && !hold.taken) { hold.taken = true; hold.enter(); await hold.released; } };
   const durable = openDurableWalletJournal({ path, mode: 'open' });
-  const journal = { ...durable, async put(key, value) { if (key.startsWith('devnet/transfer-claims/')) await at('claim'); return durable.put(key, value); } };
+  const journal = { ...durable, async put(key, value) { if (key.startsWith('devnet/transfer-claims/')) await at('claim'); return durable.put(key, value); },
+    async entries() { await at('history'); return durable.entries(); } };
   const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-relay-connection' };
   const owner = { getContext: () => ({ ...context }), async acquireConnectionFence() {
     const before = tail;
@@ -100,7 +102,7 @@ export function createRelay({ path, pins, address, nonce = 1, clockMs = 0 }) {
     arm(point) { hold = { point }; hold.entered = new Promise((resolve) => { hold.enter = resolve; }); hold.released = new Promise((resolve) => { hold.release = resolve; }); },
     reached: () => hold.entered,
     letGo: () => hold.release(),
-    laneAnswer: () => laneAnswer(journal),
+    laneAnswer: (member) => laneAnswer(journal, undefined, member),
     async close() { hold?.release(); await transport.close(); durable.close(); },
   };
 }

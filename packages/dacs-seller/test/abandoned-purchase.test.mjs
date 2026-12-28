@@ -1,6 +1,6 @@
 // The session state the host reads when the operator supplies none: a purchase that retains no commitment work and holds no payment reads as
-// aborted by the seller once an hour has passed since its admission and its Agreement's deadline has passed. A purchase that retains commitment work, holds
-// a payment or has a proposal, commitment or payment attempt pending, and every other purchase, reads as unknown.
+// aborted by the seller once an hour has passed since its admission and its Agreement's deadline has passed.
+// A delivered purchase needs a successful admission and consistent records of its purchase steps.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
@@ -32,6 +32,21 @@ function reader({ states = {}, deadline = AGREEMENT_DEADLINE, readDeadline = () 
   return { state, reads };
 }
 const read = (options) => reader(options).state({ jobId: JOB });
+
+test('the default reader waits for a successful admission, a retained order and a final payment step', () => {
+  const states = { [proposals]: 'completed', [commitments]: 'completed', [payments]: 'completed' };
+  const paid = { states, row: { contextOutcome: 'success' }, retainsCommitmentWork: true, holdsPayment: true, clock: LONG_AFTER };
+  assert.equal(read(paid), 'finalised');
+  for (const change of [{ row: {} }, { retainsOrder: false }, { holdsPayment: false }, { deadline: null }, { deadline: -1 }]) {
+    assert.equal(read({ ...paid, ...change }), null, JSON.stringify(change));
+  }
+  for (const path of [payments, proposals, commitments, commitmentSignature]) {
+    for (const state of ['pending', 'ended', 'unknown', ...(path === commitmentSignature ? [] : ['none'])]) {
+      assert.equal(read({ ...paid, states: { ...states, [path]: state } }), null, `${path} ${state}`);
+    }
+  }
+  assert.equal(read({ ...paid, operationState: () => { throw new Error('TEST read unavailable'); } }), null);
+});
 
 test('a settled purchase with no later operation reads as aborted by the seller once an hour has passed', () => {
   assert.equal(read({ deadline: null }), 'aborted-by-self');
@@ -96,14 +111,24 @@ test('a purchase is never open to a commitment that could not be paid: no later 
   }
 });
 
-test('a commitment attempt that ended or completed with a refusal and left no commitment work reads as aborted at the deadline, and unknown before', () => {
-  for (const state of ['ended', 'completed']) {
-    for (const states of [{ [commitments]: state }, { [proposals]: 'completed', [commitments]: state }]) {
+test('a commitment attempt that ended with a refusal, or whose order the seller\'s saved proof closed, reads as aborted at the deadline, and unknown before', () => {
+  for (const state of ['ended', 'closed']) {
+    for (const states of [{ [commitments]: state }, { [proposals]: 'completed', [commitments]: state }, { [proposals]: 'completed', [commitmentSignature]: state }]) {
       assert.equal(read({ states, clock: AGREEMENT_DEADLINE - 1 }), null, `${state}: a commitment may still come before the deadline`);
       assert.equal(read({ states, clock: AGREEMENT_DEADLINE }), 'aborted-by-self', state);
       assert.equal(read({ states, clock: LONG_AFTER }), 'aborted-by-self', state);
     }
   }
+});
+
+test('a completed commitment answer without the seller\'s saved proof reads as unknown at any age, though no commitment work is retained', () => {
+  for (const path of [commitments, commitmentSignature]) {
+    for (const states of [{ [path]: 'completed' }, { [proposals]: 'completed', [path]: 'completed' }]) {
+      for (const clock of [AGREEMENT_DEADLINE - 1, AGREEMENT_DEADLINE, LONG_AFTER]) assert.equal(read({ states, clock }), null, `${path} at ${clock - AGREEMENT_DEADLINE}`);
+    }
+    assert.equal(read({ states: { [path]: 'closed' }, retainsOrder: false, clock: LONG_AFTER }), null, `${path}: closed beside a missing order record`);
+  }
+  for (const path of [proposals, payments]) assert.equal(read({ states: { [path]: 'closed' }, clock: LONG_AFTER }), null, `${path} has no such proof`);
 });
 
 test('a purchase that retains commitment work reads as unknown at any age, since a payment made before the deadline may be claimed late', () => {

@@ -8,14 +8,25 @@
 // `fees-read` (its fee read under the lane lock), `key-called`, and `key`, which only kills.
 import { once } from 'node:events';
 import { mock } from 'node:test';
-import { agreementConfiguration, agreementInput, readableNode } from './agreement-bridge-world.mjs';
+import { agreementConfiguration, agreementInput, listedBuild, readableNode } from './agreement-bridge-world.mjs';
 import { buildCountingSigns, inPlainPass, keystoreWorld } from './keystore-world.mjs';
 const { createDemosSr2WalletBridge } = await import('../../src/dacs/demos-sr2-wallet-bridge.mjs');
 
-const [path, lockTimeoutMs, keystorePath, expectedAddress] = process.argv.slice(2), LIMIT = '2000000000';
+const { nonceLock } = await import('../../src/wallet/key-calls.mjs');
+const [path, lockTimeoutMs, keystorePath, expectedAddress, stop] = process.argv.slice(2), LIMIT = '2000000000';
 const t = { after() {}, mock };
-const w = await keystoreWorld(t, keystorePath, { expectedAddress }, { path, journalOptions: { lockTimeoutMs: Number(lockTimeoutMs) } });
+// Pause between consecutive uses of the same number lock, after the previous writer has released it.
+// The session and transport keep their own checks and their own journal operations.
+const nextStep = ['before-key', 'before-history', 'before-confirm', 'before-wallet-save', 'before-intent', 'before-broadcast'];
+let afterNumberLock, numberKey;
+const journalWrap = journal => !nextStep.includes(stop) ? journal : { ...journal, async withWalletLock(key, work) {
+  const result = await journal.withWalletLock(key, work);
+  if (key === numberKey) await afterNumberLock(nextStep.shift());
+  return result;
+} };
+const w = await keystoreWorld(t, keystorePath, { expectedAddress }, { path, journalWrap, journalOptions: { lockTimeoutMs: Number(lockTimeoutMs) } });
 const counts = await buildCountingSigns(t, w);
+Object.assign(w.node, listedBuild);
 readableNode(w.node, w.session.transport.pins.chainIdentity);
 const readable = w.node.intercept, state = { entered: false, locked: false, reached: false, reads: 0 };
 const marks = () => [counts.inSign, w.node.calls.filter(row => row.body?.method === 'execute').map(row => row.body.params[0].extra), w.node.broadcasts.length];
@@ -30,6 +41,7 @@ async function anchor({ at, then }) {
     process.send({ event: 'at', counts: marks() });
     return (await go)[0].fail === true;
   }
+  afterNumberLock = reach;
   const isRow = key => key.startsWith('sr2/wallet/') && JSON.parse(key.slice('sr2/wallet/'.length)).length === 4;
   if (at === 'key') counts.afterKey = () => process.kill(process.pid, 'SIGKILL');
   w.node.intercept = async row => {
@@ -40,12 +52,18 @@ async function anchor({ at, then }) {
   };
   const journal = { ...w.journal,
     withWalletLock: async (key, work) => {
-      if (!state.entered || !key.startsWith('sr2/wallet/')) return w.journal.withWalletLock(key, work);
+      if (!state.entered || !key.startsWith('sr2/wallet/')) return w.options.journal.withWalletLock(key, work);
       await reach('lane-lock');
       return w.journal.withWalletLock(key, async () => { state.locked = true; try { return await work(); } finally { state.locked = false; } });
     },
     get: async key => { if (state.entered && isRow(key)) await reach('row-read'); return w.journal.get(key); },
-    put: async (key, value) => { await w.journal.put(key, value); if (value.stage === 'key-called') await reach('key-called'); } };
+    put: async (key, value) => {
+      await w.journal.put(key, value);
+      if (value.stage === 'key-called') {
+        numberKey = nonceLock(w.session.transport.pins, JSON.parse(value.contentJson));
+        await reach('key-called');
+      }
+    } };
   let code;
   const bridge = createDemosSr2WalletBridge({ ...agreementConfiguration(w), journal,
     obtainPaidWritePermit: async (request, { preparePaidWrite, authorizePaidWrite }) => {

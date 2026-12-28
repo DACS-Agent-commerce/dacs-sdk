@@ -103,7 +103,7 @@ export function readRetainedNativeLaneProof({ approvalFor, ops, coordinates, ass
   const create = retainedCreate(operation);
   assertHandoff(operation, coords, handoff);
   if (!issuance || issuance.seq <= handoff.seq || issuance.data.createHash !== create.hash || issuance.data.createNonce !== create.nonce) throw unverified('guard issuance event');
-  return { operation, create, snapshot: canonicalize({ operation, approval, coords, handoff, issuance }) };
+  return { operation, create, snapshot: canonicalize({ operation, approval, coords, history }) };
 }
 
 /** Reads the proof again with `read()` and throws native_payment_lane_unverified, with any refusal as its cause, unless every row and event is unchanged since `before`. */

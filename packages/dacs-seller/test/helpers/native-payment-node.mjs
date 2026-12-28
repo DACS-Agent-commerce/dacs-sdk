@@ -32,7 +32,7 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
   const transactions = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), applied = [];
   let clock = Math.ceil(now() / 1000);
   // The transactions that wait for the next timed block, or null while each one gets its own block at once.
-  let waiting = null;
+  let waiting = null, periodic = false;
   // The transactions of the last block, whose results the next one commits.
   const uncommitted = [];
   const makeBlock = (entries) => {
@@ -60,11 +60,23 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
     makeBlock([entry]);
   };
   const waitingFor = (hash) => waiting?.find(({ transaction }) => transaction.hash === hash) ?? null;
+  // Hold accepted transactions until the test supplies their block. The send itself does not wait.
+  const nextBlock = () => {
+    if (waiting !== null) throw new Error('TEST a block is already scheduled');
+    waiting = [];
+    return () => {
+      const entries = waiting;
+      waiting = null;
+      clock = Math.max(clock + BLOCK_SPACING_S, Math.ceil(now() / 1000));
+      makeBlock(entries);
+    };
+  };
   const everyBlock = (ms) => {
     waiting = [];
     const timer = setInterval(() => { clock = Math.floor(now() / 1000); makeBlock(waiting.splice(0)); }, ms);
     timer.unref();
-    return () => clearInterval(timer);
+    periodic = true;
+    return () => { periodic = false; clearInterval(timer); };
   };
   const included = async (hash) => { await waitingFor(hash)?.entered; };
   const committed = async (hash) => {
@@ -91,7 +103,7 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
         if (!found) return waitingFor(hash) ? { state: 'pending', checkedThroughBlock: blocks.length - 1 } : { state: 'unknown' };
         if (found.status === 'failed') return { state: 'failed', blockNumber: found.blockNumber };
         // The next block commits an included transaction's result. A node of single blocks reports that block with the inclusion.
-        const height = waiting === null ? found.blockNumber + 1 : blocks.length - 1, committed = height > found.blockNumber;
+        const height = periodic ? blocks.length - 1 : found.blockNumber + 1, committed = height > found.blockNumber;
         return { state: 'included', blockNumber: found.blockNumber, checkedThroughBlock: height, resultCommittedInBlock: committed ? found.blockNumber + 1 : null };
       }
       case 'getTxByHash': return transactionRecord(message, String(data.hash).toLowerCase());
@@ -150,12 +162,13 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
   // What demosdk signs for a storage CREATE: the node's fee and the execution edits written before the hash exists. With `source`
   // (`{ network, chainIdentity, transportBinding }`) the CREATE names that network and chain and binds that source, as the shipped
   // artifact anchor binds its CREATEs.
-  const create = (writer, { logicalAddress, artifact, artifactKind }, source = null) => {
+  const create = (writer, { logicalAddress, artifact, artifactKind, deliveryBinding }, source = null) => {
     const owner = writer.address, programName = core.logicalToStorageProgramName(logicalAddress), nonce = Math.max(nonces.get(owner) ?? 0, accountNonces.get(owner) ?? 0) + 1;
     nonces.set(owner, nonce);
     const storageAddress = deriveStorageAddress(owner, programName, nonce, '');
     const { content } = buildStorageProgramCreatePayload({ from: owner, storageAddress, programName, logicalAddress, signedListing: clone(artifact), nonce, timestamp: now() });
     const metadata = { logicalAddress, contentHash: core.contentHash(artifact), envelopeHash: core.sha256Hex(core.canonicalize(artifact)), artifactKind,
+      ...(deliveryBinding === undefined ? {} : { deliveryBinding: clone(deliveryBinding) }),
       ...(source === null ? {} : { networkBinding: clone(source.transportBinding) }) };
     if (source !== null) Object.assign(content, { network: source.network, chainIdentity: source.chainIdentity });
     content.data[1].metadata = metadata;
@@ -177,7 +190,8 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
     clock = state.clock;
   };
   const reader = createDemosSr2Adapter({ rpcUrl: RPC_URL, journal: createInMemoryDemosSr2Journal(), fetchImpl, now });
-  return { fetchImpl, reader, pay, create, receive, apply, everyBlock, included, committed, retain, restore, applied, rpcUrl: RPC_URL, script, counts,
+  return { get periodicBlocks() { return periodic; },
+    fetchImpl, reader, pay, create, receive, apply, nextBlock, everyBlock, included, committed, retain, restore, applied, rpcUrl: RPC_URL, script, counts,
     inclusion: (hash) => { const { blockNumber } = transactions.get(hash); return { blockNumber, includedAt: blocks[blockNumber].content.timestamp * 1000 }; },
     accountNonce: (owner) => accountNonces.get(owner) ?? 0,
     transactionState: (hash) => (transactions.has(String(hash).toLowerCase()) ? 'applied' : waitingFor(String(hash).toLowerCase()) ? 'pending' : 'absent'),

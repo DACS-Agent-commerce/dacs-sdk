@@ -1,5 +1,5 @@
-// A paid order whose payment record the seller signed and the chain never executed, at the seller `dacs-seller start` runs with its
-// default configuration: the order is still finished, and the seller's other orders are not held up by it.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
+// Check the seller's wait on the qualified build and the same order's recovery on a chain with an execution window.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
@@ -7,14 +7,44 @@ import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mj
 // Registered before the composition module is first imported.
 installFactoryStandIns();
 
-const { jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
+const { jsonResponse, ok, setPurchaseAdmission } = await import('./helpers/seller-node-wallet-world.mjs');
 const { TOO_OLD, addressOf, assertDelivered, brief, callOf, refusedConfirmation, startedSeller, transactionIn } = await import('./helpers/started-seller-orders.mjs');
 const { nodeBroadcastAnswer, nodeTransactionAnswer } = await import('../../../test/helpers/node-transaction-answer.mjs');
+
+const { closeAt, evidenceSeller, FIRST_BLOCK, overAt } = await import('./helpers/evidence-replacement-world.mjs');
 
 const ROW_TIMEOUT_MS = 240_000;
 // After the last block that can execute the first payment record, and confirmed before the second payment request.
 const FAILED_BLOCK = 33;
-const ONCE = { paymentRecords: 1, deliverables: 1 };
+const HELD = { paymentRecords: 0, deliverables: 0 };
+
+function operatorNotice(t) {
+  const messages = [], write = process.stderr.write;
+  t.mock.method(process.stderr, 'write', function capture(text, ...rest) {
+    if (String(text).startsWith('Seller wallet held.')) messages.push(String(text));
+    return Reflect.apply(write, this, [text, ...rest]);
+  });
+  return () => assert.match(messages.join('\n'), /e6af8f4 has no last block.*Keep the data directory.*hash [a-f0-9]{64}.*qualified build/);
+}
+
+// The journal, approval ledger and signer reservation on a node that can prove the signed write over.
+async function deliveredAfterProof(t, fault, sends, label = 'a') {
+  const seller = await evidenceSeller(t), { chain } = seller;
+  fault(chain);
+  await seller.ask();
+  assert.deepEqual(seller.counts(), { signatures: 1, sends, records: 0, deliveries: 0 });
+  const closing = Math.max(closeAt(FIRST_BLOCK), chain.head);
+  chain.head = closing;
+  await seller.ask(label);
+  assert.deepEqual(seller.counts(label), { signatures: 1, sends, records: 0, deliveries: 0 });
+  await seller.restart();
+  chain.head = overAt(closing);
+  chain.onConfirm = () => {};
+  chain.onBroadcast = () => {};
+  await seller.ask(label);
+  assert.equal(await seller.ask(label), 'recorded');
+  assert.deepEqual(seller.counts(label), { signatures: 2, sends: sends + 1, records: 1, deliveries: 1 });
+}
 
 // The node refuses every confirmation of the first payment record of `order`: its reference block is too old by then. Any other
 // CREATE, a newly signed record of the same order included, is confirmed.
@@ -55,14 +85,105 @@ function failFirstRecord(r, order) {
   });
 }
 
+const refuse = (chain) => { chain.onConfirm = () => 'busy'; };
+const drop = (chain) => { chain.onBroadcast = () => 'dropped'; };
+const fail = (chain) => { chain.onBroadcast = () => 'fails'; chain.failedState = 'failed'; };
 const WAYS = [
-  { title: 'was refused at its confirmation', fault: refuseFirstRecord, sends: 0 },
-  { title: 'was accepted, never put in a block and is too old to send again', fault: dropFirstRecord, sends: 1 },
-  { title: 'was recorded in a block as failed', fault: failFirstRecord, sends: 1 },
+  { title: 'was refused at its confirmation', fault: refuseFirstRecord, bounded: refuse, sends: 0 },
+  { title: 'was accepted, never put in a block and is too old to send again', fault: dropFirstRecord, bounded: drop, sends: 1 },
+  { title: 'was recorded in a block as failed', fault: failFirstRecord, bounded: fail, sends: 1 },
 ];
+for (const { title, fault, bounded, sends } of WAYS) {
+  test(`a paid order whose payment record ${title} waits for confirmation or its own proof`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
+    const r = await startedSeller(t), order = await r.committed();
+    const checkNotice = operatorNotice(t);
+    fault(r, order);
+    const { paymentRecord } = r.addresses(order), first = await r.pay(order);
+    assert.notEqual(first.body?.status, 'payment-evidenced', `the payment is not recorded yet: ${brief(first)}`);
+    assert.equal(r.broadcasts(paymentRecord).length, sends, 'how often the record was sent');
+    await r.pay(order);
+    await r.restart();
+    const held = await r.pay(order);
+    assert.equal(held.body?.status, 'held', brief(held));
+    assert.match(held.body.anchorError?.message, /e6af8f4 has no last block/);
+    checkNotice();
+    assert.deepEqual(r.executed(order), HELD);
+    assert.equal(r.broadcasts(paymentRecord).length, sends);
+    await deliveredAfterProof(t, bounded, sends);
+  });
+}
+
+test('another paid order waits while the first record still needs confirmation', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  const r = await startedSeller(t), stuck = await r.committed(), other = await r.committed();
+  const checkNotice = operatorNotice(t);
+  refuseFirstRecord(r, stuck);
+  await r.pay(stuck);
+  await r.restart();
+  const closing = await r.pay(other);
+  assert.notEqual(closing.body?.status, 'payment-evidenced', `closing the stuck record alone frees nothing: ${brief(closing)}`);
+  const held = await r.pay(other);
+  assert.equal(held.body?.status, 'held', brief(held));
+  assert.equal(held.body.anchorError?.code, 'signer_lane_busy');
+  checkNotice();
+  assert.deepEqual(r.executed(stuck), HELD);
+  assert.deepEqual(r.executed(other), HELD);
+  await deliveredAfterProof(t, refuse, 0, 'b');
+});
+
+test('on a build without a last block the seller confirms the unsent record after restart and delivers both orders once', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const seller = await evidenceSeller(t), { chain } = seller;
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  chain.rule = 'old';
+  chain.onConfirm = () => 'busy';
+  await seller.ask();
+  const first = (await seller.wallet.reservation()).active.signed;
+  assert.deepEqual(seller.counts(), { signatures: 1, sends: 0, records: 0, deliveries: 0 });
+  await seller.restart();
+  chain.head = overAt(closeAt(FIRST_BLOCK));
+  await seller.ask('b');
+  assert.equal(seller.order('b').error.code, 'signer_lane_busy');
+  assert.equal((await seller.wallet.reservation()).active.signed.closed, undefined);
+  chain.onConfirm = () => {};
+  at += 600_000;
+  await seller.ask();
+  assert.equal(await seller.ask(), 'recorded');
+  assert.deepEqual(seller.records(), [first.txHash]);
+  assert.deepEqual(seller.counts(), { signatures: 1, sends: 1, records: 1, deliveries: 1 });
+  await seller.ask('b');
+  assert.equal(await seller.ask('b'), 'recorded');
+  assert.deepEqual(seller.counts('b'), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+});
+
+test('the first late confirmation consumes the unsent mark before dispatch, also across restart', async (t) => {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const seller = await evidenceSeller(t), { chain } = seller;
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  chain.rule = 'old';
+  chain.onConfirm = () => 'busy';
+  await seller.ask();
+  const first = (await seller.wallet.reservation()).active.signed;
+  chain.head = overAt(closeAt(FIRST_BLOCK));
+  chain.onConfirm = () => {};
+  at += 600_000;
+  chain.onBroadcast = () => 'dropped';
+  await seller.ask();
+  assert.deepEqual(chain.broadcasts, [JSON.parse(first.projectionText)]);
+  await seller.restart();
+  await seller.ask();
+  await seller.ask('b');
+  assert.equal(seller.order('b').error.code, 'signer_lane_busy');
+  assert.deepEqual(seller.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+});
+
+const ONCE = { paymentRecords: 1, deliverables: 1 };
 for (const { title, fault, sends } of WAYS) {
   test(`a paid order whose payment record ${title} is delivered at a later request`, { timeout: ROW_TIMEOUT_MS }, async (t) => {
-    const r = await startedSeller(t), order = await r.committed();
+    const r = await startedSeller(t, { deployment: windowDeployment(t) }), order = await r.committed();
     fault(r, order);
     const { paymentRecord } = r.addresses(order), first = await r.pay(order);
     assert.notEqual(first.body?.status, 'payment-evidenced', `the payment is not recorded yet: ${brief(first)}`);
@@ -75,7 +196,7 @@ for (const { title, fault, sends } of WAYS) {
 }
 
 test('an order whose payment record was refused at its confirmation does not keep the seller from delivering another paid order', { timeout: ROW_TIMEOUT_MS }, async (t) => {
-  const r = await startedSeller(t), stuck = await r.committed(), other = await r.committed();
+  const r = await startedSeller(t, { deployment: windowDeployment(t) }), stuck = await r.committed(), other = await r.committed();
   refuseFirstRecord(r, stuck);
   await r.pay(stuck);
   await r.restart();

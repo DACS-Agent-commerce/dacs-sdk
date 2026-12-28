@@ -95,11 +95,18 @@ function sameBlock(saved: LinkedBlock, block: Block): boolean {
     saved.transactions.every((tx, i) => tx === block.transactions[i]);
 }
 
+/** Any chain labels supplied by the node must match the pinned chain. */
+export function onStorageWriteChain(value: Record<string, unknown>, pins: StorageWriteFatePins): boolean {
+  return (!Object.hasOwn(value, "network") || value.network === pins.network) &&
+    (!Object.hasOwn(value, "chainIdentity") || value.chainIdentity === pins.chainIdentity);
+}
+
 export function storageWriteFateBlocks(
   pins: StorageWriteFatePins,
   read: (number: number) => Promise<unknown>,
   unproven: (detail: string) => Error,
   margin: number,
+  fresh = false,
 ) {
   // Connection lookup can itself overlap a proof. A full scan stays independent
   // of snapshots published while its first connection read is outstanding.
@@ -110,6 +117,7 @@ export function storageWriteFateBlocks(
   let revision = 0;
   let rejection: { cause: unknown } | undefined;
   const { network, chainIdentity } = pins;
+  const onChain = (value: Record<string, unknown>) => onStorageWriteChain(value, { network, chainIdentity });
   const byHash = new Map<string, LinkedBlock>();
   // Heights only plan fresh reads and detect disagreements. Each reused block
   // must be reached by its exact hash from a freshly read child.
@@ -161,9 +169,8 @@ export function storageWriteFateBlocks(
     }
   }
 
-  function onChain(value: Record<string, unknown>): boolean {
-    return (!Object.hasOwn(value, "network") || value.network === network) &&
-      (!Object.hasOwn(value, "chainIdentity") || value.chainIdentity === chainIdentity);
+  function checkChain(number: number, block: Record<string, unknown>, content: Record<string, unknown>): void {
+    if (!onChain(block) || !onChain(content)) mismatch(`block ${number} belongs to another chain`);
   }
 
   function identify(connection: unknown, info: Record<string, unknown>, rule: string): void {
@@ -187,14 +194,14 @@ export function storageWriteFateBlocks(
     if (current) current.head = head;
   }
 
-  async function fresh(number: number, closing: StorageWriteClosingBlock): Promise<Block> {
+  async function readBlock(number: number, closing: StorageWriteClosingBlock): Promise<Block> {
     const block = await read(number);
     check();
     if (!isRecord(block) || block.number !== number || block.status !== "confirmed" ||
         !isRecord(block.content) || !Array.isArray(block.content.ordered_transactions)) {
       mismatch(`block ${number} cannot be read`);
     }
-    if (!onChain(block) || !onChain(block.content)) mismatch(`block ${number} belongs to another chain`);
+    checkChain(number, block, block.content);
     if (number === closing.number && block.hash !== closing.hash) {
       mismatch(`the saved closing block ${number} cannot be verified on this chain`);
     }
@@ -217,7 +224,7 @@ export function storageWriteFateBlocks(
     const oldestFresh = last - margin + 1;
     let parent: Block | undefined;
     function visit(block: Block): void {
-      if (parent && block.previousHash !== undefined) {
+      if (parent) {
         if (typeof parent.hash !== "string" || !HEX64.test(parent.hash) || block.previousHash !== parent.hash) {
           mismatch(`block ${block.number} does not follow its predecessor`);
         }
@@ -259,9 +266,9 @@ export function storageWriteFateBlocks(
       const batch = [];
       while (number <= last && batch.length < BLOCKS_AT_ONCE) {
         const n = number++;
-        if (n > first && n < oldestFresh - 1 && n !== closing.number &&
+        if (!fresh && n > first && n < oldestFresh - 1 && n !== closing.number &&
             heights.has(n - 1) && heights.has(n) && heights.has(n + 1)) continue;
-        batch.push(fresh(n, closing).then((block) => ({ block }), (error: unknown) => ({ error })));
+        batch.push(readBlock(n, closing).then((block) => ({ block }), (error: unknown) => ({ error })));
       }
       for (const pending of batch) {
         const result = await pending;
@@ -286,5 +293,5 @@ export function storageWriteFateBlocks(
     remember();
   }
 
-  return { start, identify, atHead, scan, discard, forget, remember, complete, finish };
+  return { start, identify, atHead, checkChain, scan, discard, forget, remember, complete, finish };
 }

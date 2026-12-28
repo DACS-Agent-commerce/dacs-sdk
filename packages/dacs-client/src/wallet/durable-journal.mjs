@@ -28,6 +28,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { createWriteBudget } from './journal-write-budget.mjs';
 import { inspectJournal } from './journal-inspection.mjs';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
+import { nativeWalletLaneKey } from './effect-history.mjs';
 import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
 import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 
@@ -335,18 +336,30 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return { text, bytes };
   };
 
-  // A key locked by another holder may not be written; a holder whose lock
-  // row was removed is fenced. The check and write are one IMMEDIATE commit.
+  // The initial broadcast intent under its own wallet lock also records the lane.
+  // Readback, recovery and ordinary single-key writes keep their own ordering.
+  function broadcastLane(key, value) {
+    if (value?.stage !== 'broadcast-started' || key !== `devnet/native-transfer/${value.hash}`
+        || !value.networkBinding || value.signedTransaction?.hash !== value.hash || !value.signedTransaction?.content?.from
+        || value.closing !== undefined || value.storageWriteResends !== undefined || value.storageWriteTries?.count > 0) return null;
+    const lane = nativeWalletLaneKey(value.networkBinding, value.signedTransaction.content.from);
+    return held.getStore()?.has(lane) ? checkKey(lane) : null;
+  }
+
+  // Check each lock and charge each row against the current totals in one IMMEDIATE commit.
   async function put(key, value) {
     guard.assertWrite();
     checkKey(key);
     const { text, bytes } = checkedRecord(value);
-    const mine = held.getStore()?.get(key);
+    const lane = broadcastLane(key, value);
     const write = () => tx('BEGIN IMMEDIATE', () => {
       const state = writes.read();
-      const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(key);
-      if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
-      writeRecord(state, key, text, bytes);
+      for (const target of lane === null ? [key] : [lane, key]) {
+        const mine = held.getStore()?.get(target);
+        const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(target);
+        if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
+        writeRecord(state, target, text, bytes);
+      }
     });
     // Without a profile the write ends inside this call, so the journal can be closed right after it.
     if (!rigSelection) return void write();

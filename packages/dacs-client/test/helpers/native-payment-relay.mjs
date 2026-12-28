@@ -40,7 +40,7 @@ const neverAnswered = (signal) => new Promise((_resolve, reject) => {
  * or `silent`), `stopped()` the host's stop, and `onWrite(key, value)` runs after each durable write. Returns the `transport` and the hashes
  * the node received, as `confirms` and `broadcasts`.
  */
-export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, reopenGrants = null } = {}) {
+export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, confirm = 'accept', stopped = () => false, onWrite = () => {}, broadcastReply, reopenGrants = null } = {}) {
   const confirms = [], broadcasts = [], owner = relayOwner();
   const reads = { getBlockByNumber: ({ blockNumber }) => (blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} }
     : { number: blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [] } }),
@@ -56,6 +56,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     if (call.extra === 'broadcastTx') {
       const txHash = call.data.response.data.transaction.hash;
       broadcasts.push(txHash);
+      if (broadcastReply) return broadcastReply(txHash);
       return new Response(JSON.stringify({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: txHash, disposition: 'mempool' } }), { headers: { 'content-type': 'application/json' } });
     }
     return answer(reads[call.message](call.data));

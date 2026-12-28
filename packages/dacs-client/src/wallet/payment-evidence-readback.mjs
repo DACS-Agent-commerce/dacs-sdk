@@ -1,18 +1,17 @@
 // Reads the chain back for one signed payment-evidence CREATE of the seller: that the chain executed exactly its bytes, or that it never
 // can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
 // write is stored, in its reservation.
+import { closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
-import { createDemosChainReader } from '../dacs/chain.mjs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { rpcEnvelope, storageWriteAccountNonce, storageWriteIdentityMatches } from '../devnet-demo/storage-write-recovery.mjs';
-import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { activeRig, committedRigInclusion, validInclusionHeight } from '../util/network-selection.mjs';
+import { referenceBlockWindow } from './reference-block-window.mjs';
 import { hasKeys } from './payload-helpers.mjs';
 import { SHA256_HEX, isObject, refuse, sameJson } from './payment-evidence-intake.mjs';
-import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, includedInBlock, proveNeverExecuted } from './storage-write-fate.mjs';
-import { provenUsedNumberContent } from './used-number-proof.mjs';
+import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, includedInBlock, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
 
 /** The chain answers that it has not seen the hash. */
 export const NOT_EXECUTED = 'transaction_not_executed';
@@ -20,8 +19,6 @@ export const NOT_EXECUTED = 'transaction_not_executed';
 export const READBACK_UNVERIFIED = 'readback_unverified';
 const RETAINED_INVALID = 'retained_transaction_invalid';
 const MAX_BLOCK_TRANSACTIONS = 10_000;
-// How much of the account's history is searched for the transaction that used a number.
-const NUMBER_SEARCH = { limit: 20, pages: 25 };
 
 // Under a selected profile an inclusion counts only when the profile accepts its height and its result as committed.
 const isCommitted = (status, blockNumber) => !activeRig() || committedRigInclusion(status, blockNumber);
@@ -34,10 +31,13 @@ const isCommitted = (status, blockNumber) => !activeRig() || committedRigInclusi
  * - `verifyExecution(tx, signal, savedDomain)`: resolves when the chain executed exactly the kept signed CREATE `tx`, in whatever block
  *   lists it; rejects NOT_EXECUTED for a hash the chain has not seen, READBACK_UNVERIFIED or another cause otherwise. `savedDomain` is the
  *   signature form saved with the bytes, which the caller verified; without it the form is found from their own signature;
- * - `verifyNeverExecuted(tx, closingBlock, signal)`: `proveNeverExecuted` for `tx`, counted from the saved closing block `{number, hash}`;
- * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closingBlock}` for the reservation `held` of `tx`, or null for an ended one.
- *   Once the write had its fair chance and `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
- *   last confirmed block and saves it with the mark. A head below a block already shown as confirmed is refused, and nothing is saved for it.
+ * - `verifyNeverExecuted(tx, closing, signal, referenceBlock)`: `proveNeverExecuted` for `tx`, over every block from the one it was signed
+ *   under to the end of the window behind the saved closing block on the recorded build; `referenceBlock` is the latest one it was sent under;
+ * - `addressWrite(tx, signal, connectionId)`: `writeAtAddress` for `tx`, once it can never run;
+ * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closing}` for the reservation `held` of `tx`, or null for an ended one.
+ *   A used number can stop resends before the last execution block. Only after the window can the adapter save that block.
+ *   When `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
+ *   last confirmed block and saves it and its build with the mark. A head below a block already shown as confirmed is refused, and nothing is saved for it.
  */
 export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations, isBeingSent }) {
   // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
@@ -81,13 +81,17 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       && (blockNumber !== 1 || previousHash === pins.chainIdentity)
       && Array.isArray(hashes) && hashes.length <= MAX_BLOCK_TRANSACTIONS && hashes.every(hash => SHA256_HEX.test(hash)) && hashes.includes(txHash);
   }
+  async function readProgram(tx, signal) {
+    const program = await fetchPinned(`${pins.endpoint.replace(/\/$/, '')}/storage-program/${tx.content.to}`, {}, signal);
+    signal.throwIfAborted();
+    return program;
+  }
   // The node must serve the program this CREATE made: its address, its exact data and metadata, its program name, the signer as owner,
   // and creation provenance that names this CREATE (both members, or neither).
   async function verifyStorageProgram(tx, signal) {
     const operation = tx.content.data[1];
     if (tx.content.to !== deriveStorageAddress(signer, operation.programName, tx.content.nonce, '')) throw refuse(READBACK_UNVERIFIED);
-    const program = await fetchPinned(`${pins.endpoint.replace(/\/$/, '')}/storage-program/${tx.content.to}`, {}, signal);
-    signal.throwIfAborted();
+    const program = await readProgram(tx, signal);
     const programOwner = typeof program?.owner === 'string' ? program.owner.toLowerCase() : null;
     const matches = program?.success === true && programOwner === signer && program.storageAddress === tx.content.to && program.programName === operation.programName
       && isObject(program.data) && canonicalize(program.data) === canonicalize(operation.data) && isObject(program.metadata) && canonicalize(program.metadata) === canonicalize(operation.metadata)
@@ -121,13 +125,6 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (!blockListsHash(await nodeRead('getBlockByNumber', { blockNumber: status.blockNumber }, signal), status.blockNumber, tx.hash)) throw refuse(READBACK_UNVERIFIED);
     await verifyStorageProgram(tx, signal);
   }
-  // The bounded reads of the pinned node the proof below makes, set up at the first of them.
-  let chainReader = null;
-  function transactionAt(nonce, signal) {
-    chainReader ??= createDemosChainReader({ rpcUrl: pins.endpoint, network: pins.network, pinnedIdentity: pins.chainIdentity, timeoutMs: AUTHORITY_READ_DEADLINE_MS,
-      fetchImpl: async (_url, init) => Response.json(await post(JSON.parse(init.body), {}, init.signal)) });
-    return chainReader.findTransferAtNonce(signer, nonce, { ...NUMBER_SEARCH, signal });
-  }
   // The highest block the node showed as confirmed in this process. A head below it is from a node that is behind: it may not have the block
   // that executed a write yet, so its answers do not count. A head whose block was not read is compared only within the read that got it.
   let highestConfirmed = 0;
@@ -142,25 +139,20 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     highestConfirmed = Math.max(highestConfirmed, blockNumber);
     return { number: blockNumber, hash: block.hash };
   }
-  const fateReads = tx => ({
+  const fateReads = (tx, build) => ({
     call: async (message, data, signal) => {
       const answer = await post({ method: 'nodeCall', params: [{ message, data }] }, {}, signal);
+      if (message === 'getNetworkInfo' && build !== undefined && closingVersion(answer?.response) !== build) throw refuse(FATE_UNPROVEN);
       if (message === 'getBlockByNumber') confirmedBlock(answer, data.blockNumber);
       if (message === 'getLastBlockNumber' && Number.isSafeInteger(answer?.response)) assertNotBehind(answer.response);
-      if (message === 'getTransactionStatus' && answer?.response?.state === 'included' && !isCommitted(answer.response, answer.response.blockNumber)) {
-        throw refuse(FATE_UNPROVEN, new Error('the inclusion is not committed under the selected profile'));
+      if (message === 'getTransactionStatus' && answer?.response?.state === 'included'
+          && (decodeDemosCommittedInclusion(answer.response)?.state !== 'committed' || !isCommitted(answer.response, answer.response.blockNumber))) {
+        throw refuse(FATE_UNPROVEN, new Error('the inclusion is not committed'));
       }
       return answer;
     },
     connection: async () => (await owner.getContext()).connectionId,
-    transactionAt,
     failedMatches: record => failedMatches(record, tx),
-    provenContent: (transaction, hash, blockNumber, signal) => provenUsedNumberContent({ transaction, hash, blockNumber, held: tx, address: signer, pins, rows: [],
-      readNetworkInfo: async () => {
-        const info = await nodeRead('getNetworkInfo', {}, signal);
-        signatureDomainLatch.observe(info);
-        return info;
-      } }),
     ...(typeof readQualifiedBuild === 'function' ? { qualifiedBuild: signal => readQualifiedBuild({ signal }) } : {}),
   });
   // Whether the node shows a confirmed-block failed record of these exact signed bytes.
@@ -177,8 +169,18 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (!claimed || !failedMatches(record, tx)) return false;
     return includedInBlock(await nodeRead('getBlockByNumber', { blockNumber: record.blockNumber }, signal), tx.hash, record.blockNumber);
   }
-  const verifyNeverExecuted = (tx, closingBlock, signal) => proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, create: tx.content.data[1], closingBlock,
-    address: signer, pins, reads: fateReads(tx), signal });
+  const verifyNeverExecuted = async (tx, closing, signal, referenceBlock) => {
+    if (closing != null && !windowVersion(closing.build)) throw refuse(FATE_UNPROVEN);
+    return proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, signedReference: tx.content.reference_block, referenceBlock,
+      closingBlock: closing?.block, address: signer, pins, reads: fateReads(tx, closing?.build), signal });
+  };
+  async function addressWrite(tx, signal, connectionId) {
+    const result = await writeAtAddress(() => readProgram(tx, signal), { hash: tx.hash, storageAddress: tx.content.to });
+    await readHead(signal);
+    if (!connectionId || (await owner.getContext()).connectionId !== connectionId) throw refuse(FATE_UNPROVEN, new Error('the connection changed during the address read'));
+    signal.throwIfAborted();
+    return result;
+  }
   async function readHead(signal, headBefore) {
     const head = await nodeRead('getLastBlockNumber', {}, signal);
     if (!Number.isSafeInteger(head) || head < 0) throw refuse(FATE_UNPROVEN, new Error('the last confirmed block number cannot be read'));
@@ -190,44 +192,89 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     signal.throwIfAborted();
     return confirmedBlock(answer, blockNumber);
   }
+  // Refuses with the shared proof's build diagnostic, which carries the held hash as `mark`. No closing block can retire these bytes.
+  async function refuseUnbounded(tx, signal, mark) {
+    try { await verifyNeverExecuted(tx, null, signal); } catch (error) {
+      if (error.code === FATE_UNPROVEN) error[mark] = tx.hash;
+      throw error;
+    }
+    throw refuse(FATE_UNPROVEN);
+  }
   // The last confirmed block. `headBefore` is the head this call read before the closing mark. Its block is read first, so that a lower
-  // head is refused in later calls too.
-  async function readClosingBlock(signal, headBefore) {
+  // head is refused in later calls too. `held` is the held write to close, if any.
+  async function readClosingBlock(signal, headBefore, held) {
+    const { connectionId } = await owner.getContext(), info = await nodeRead('getNetworkInfo', {}, signal);
+    if (held && referenceBlockWindow(info).rule === 'height-unchecked') await refuseUnbounded(held, signal, 'closedHash');
+    const build = closingVersion(info);
     const before = headBefore === undefined ? null : await readBlock(headBefore, signal);
     const head = await readHead(signal, headBefore), block = before?.number === head ? before : await readBlock(head, signal);
     if (block === null) throw refuse(FATE_UNPROVEN, new Error(`the closing block ${head} cannot be read as confirmed`));
-    return block;
+    if (closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== build
+        || !connectionId || (await owner.getContext()).connectionId !== connectionId) throw refuse(FATE_UNPROVEN);
+    return { block, build };
   }
   // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
-  async function withClosingBlock(marked, signal, headBefore) {
-    const recorded = await reservations.recordClosingBlock(marked, await readClosingBlock(signal, headBefore));
-    return { held: recorded, closingBlock: recorded.active.signed.closed.block };
+  async function withClosingBlock(marked, tx, signal, headBefore) {
+    const { block, build } = await readClosingBlock(signal, headBefore, tx);
+    const recorded = await reservations.recordClosingBlock(marked, block, build);
+    return { held: recorded, closing: recorded.active.signed.closed };
   }
-  // The closing block kept for the ended `tx`, or null without one. A kept block below `closableAt` is not used: a new one is saved in its
+  // The closing block kept for the ended `tx`, or null without one. A kept block below `closableAt` is not used: a new one on the same build is saved in its
   // place once no other write holds the signer.
   async function retiredClosingBlock(tx, closableAt, signal) {
     const record = await reservations.current(signer), kept = record?.closedBlocks?.[tx.hash];
     if (kept === undefined || (kept.number < closableAt && record.active !== null)) return null;
-    if (kept.number >= closableAt) return { number: kept.number, hash: kept.hash };
-    const block = await readClosingBlock(signal);
-    await reservations.recordRetiredClosingBlock(record, { txHash: tx.hash, first: closableAt }, block);
-    return block;
+    if (kept.number >= closableAt) return { block: { number: kept.number, hash: kept.hash }, build: kept.build };
+    const closing = await readClosingBlock(signal);
+    await reservations.recordRetiredClosingBlock(record, { txHash: tx.hash, first: closableAt }, closing.block, closing.build);
+    return closing;
   }
   async function closingStateFor(held, tx, readbackCode, signal) {
     // The last block that can execute the bytes, counted from the latest reference block they were signed or sent under. A saved closing
     // block below it counts as not saved.
     const { closed, referenceBlock = 0 } = held?.active.signed ?? {}, { reference_block: signedUnder = 0 } = tx.content;
     const closableAt = Math.max(signedUnder, referenceBlock) + EXECUTION_WINDOW_BLOCKS;
-    if (held === null) return { held, closingBlock: await retiredClosingBlock(tx, closableAt, signal) };
-    if (closed !== undefined) return closed.block?.number >= closableAt ? { held, closingBlock: closed.block } : withClosingBlock(held, signal);
-    const accountNonce = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
-    if (accountNonce === null) throw refuse(FATE_UNPROVEN, new Error('the account number cannot be read'));
-    if (accountNonce >= tx.content.nonce) return { held, closingBlock: null };
+    if (held === null) return { held, closing: await retiredClosingBlock(tx, closableAt, signal) };
+    if (closed !== undefined) return closed.block?.number >= closableAt ? { held, closing: closed } : withClosingBlock(held, tx, signal);
     const notExecuted = readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
     if (held.active.operation === 'native' || !notExecuted || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
     const head = await readHead(signal);
-    if (head < closableAt) throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${closableAt} is confirmed; the chain is at ${head}`));
-    return withClosingBlock(await reservations.closeSigned(held), signal, head);
+    if (head < closableAt) {
+      // A used number stops further sends. Only the write's own window can end the reservation.
+      const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
+      if (number !== null && number >= tx.content.nonce) await reservations.closeSigned(held);
+      throw refuse(FATE_UNPROVEN, new Error(`the signed bytes can be closed once block ${closableAt} is confirmed; the chain is at ${head}`));
+    }
+    const info = await nodeRead('getNetworkInfo', {}, signal).catch(() => { signal.throwIfAborted(); return null; });
+    const { rule } = referenceBlockWindow(info);
+    const unsent = readbackCode === NOT_EXECUTED && held.active.unsentHash === tx.hash && held.active.signed.referenceBlock === undefined;
+    // Preserve the dispatch fence on an unknown build. A known unbounded build has no last block even after dispatch.
+    if (rule === 'unknown' && unsent) throw refuse(FATE_UNPROVEN);
+    if (rule === 'height-unchecked') {
+      // isRecordedFailed matched the signed transaction and its block. Stop
+      // dispatch without retiring it. A dropped record has no such proof.
+      if (readbackCode === READBACK_UNVERIFIED) {
+        await reservations.closeSigned(held);
+        return refuseUnbounded(tx, signal, 'closedHash');
+      }
+      try { await verifyNeverExecuted(tx, null, signal); } catch (error) {
+        if (error.code === FATE_UNPROVEN && unsent) error.unsentHash = tx.hash;
+        throw error;
+      }
+      throw refuse(FATE_UNPROVEN);
+    }
+    return withClosingBlock(await reservations.closeSigned(held), tx, signal, head);
   }
-  return Object.freeze({ verifyExecution, verifyNeverExecuted, closingStateFor });
+  async function resolveKeyCall(held, signal) {
+    await observer.observe({ signal });
+    const result = await reservations.resolveKeyCall(held, () => readClosingBlock(signal), async ({ build, block }) => {
+      // Omitting signedReference selects the shared unused-number proof, including both account reads.
+      const proof = await proveStorageWriteNeverExecuted({ hash: null, nonce: held.active.nonce, closingBlock: block,
+        address: signer, pins, reads: fateReads(null, build), signal });
+      signal.throwIfAborted();
+      return proof;
+    });
+    if (result.active) throw refuse(FATE_UNPROVEN, new Error('the evidence closing block is saved'));
+  }
+  return Object.freeze({ resolveKeyCall, verifyExecution, verifyNeverExecuted, addressWrite, closingStateFor });
 }

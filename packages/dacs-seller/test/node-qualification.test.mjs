@@ -636,6 +636,7 @@ test('kill during post-intent qualification then reopen under drift and preserve
   const history = await compositionHistory(world.wallet);
   const sentBefore = world.node.broadcasts.length;
   assert.equal(sentBefore, 0, 'the child was killed before its broadcast');
+  const confirmed = world.node.confirms.length;
   nodeVersionReply(world.node, OTHER_VERSION);
   const drifted = await reconcileEvidence(world).then((answer) => ({ answer }), (error) => ({ error }));
   assert.ok(drifted.error ? qualificationRefusal(drifted.error)?.details === 'node_build_drift' : drifted.answer.status === 'pending', JSON.stringify(drifted.answer ?? causeChain(drifted.error).map((link) => link.code)));
@@ -643,7 +644,14 @@ test('kill during post-intent qualification then reopen under drift and preserve
   assert.equal(signatures.length, 0, 'nothing is signed again');
   assert.deepEqual((await compositionHistory(world.wallet)).filter((row) => history.includes(row)), history, 'the earlier dispatch history is kept');
   world.node.reply = null;
-  const replay = await reconcileEvidence(world);
+  const held = await reconcileEvidence(world);
+  assert.equal(held.status, 'pending');
+  assert.match(held.reason, /waiting for its next confirmation/);
+  assert.deepEqual([world.node.confirms.length, signatures.length, world.node.broadcasts.length], [confirmed, 0, 0]);
+  const { clock } = world.options;
+  clock.now = () => T0 + 600_000;
+  const replay = await inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(evidenceInput(world)),
+    { deadline: clock.now() + 10_000 });
   assert.equal(replay.status, 'rebroadcast', JSON.stringify(replay));
   assert.equal(signatures.length, 0, 'the replay sends the kept bytes');
   assert.equal(world.node.broadcasts.length, 1);

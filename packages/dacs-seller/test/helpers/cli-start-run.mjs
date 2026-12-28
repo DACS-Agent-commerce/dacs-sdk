@@ -25,7 +25,7 @@ export { fixtureIdentity, runStart };
  */
 export function useWorldNode(t, world) {
   const { now } = Date, loopback = globalThis.fetch;
-  Date.now = () => T0;
+  Date.now = () => T0 + (world.wall?.offsetMs ?? 0);
   globalThis.fetch = (url, init) => (String(url).startsWith(ENDPOINT) ? world.node.fetch(url, init) : loopback(url, init));
   t.after(() => { Date.now = now; globalThis.fetch = loopback; });
 }

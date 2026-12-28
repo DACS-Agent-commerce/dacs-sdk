@@ -55,7 +55,9 @@ function advancingChain(world) {
     }
     if (call?.message === 'getLastBlockNumber') return jsonResponse(ok(chain.head));
     if (call?.message === 'getBlockByNumber' && (failedIn(call.data.blockNumber).length > 0 || (call.data.blockNumber > PAYMENT_PHASE && call.data.blockNumber <= chain.head))) return jsonResponse(ok(block(call.data.blockNumber)));
-    if (call?.message === 'getTxByHash' && !node.applied.has(call.data.hash)) return jsonResponse({ result: 400, response: 'error', require_reply: false, extra: null });
+    // A write the node did not find, searched through its head.
+    if (call?.message === 'getTransactionStatus' && !node.applied.has(call.data.hash)) return jsonResponse({ result: 404, response: { state: 'unknown', checkedThroughBlock: chain.head }, require_reply: false, extra: { reason: 'not_found' } });
+    if (call?.message === 'getTxByHash' && !node.applied.has(call.data.hash)) return jsonResponse({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock: chain.head } });
     if (call?.message === 'getTransactionHistory' && call.data.type === 'all') {
       const { address, start, limit } = call.data, rows = [...node.applied.values()].filter(({ content }) => content.from === address).reverse();
       return jsonResponse(ok(rows.slice(start, start + limit).map((transaction) => nodeTransactionAnswer(transaction, { blockNumber: node.blockOf(transaction) }))));
@@ -66,7 +68,8 @@ function advancingChain(world) {
 }
 
 /**
- * Starts a seller with an empty order book. Resolves:
+ * Starts a seller with an empty order book. `deployment` (asked-line-deployment.mjs `windowDeployment(t)`), when given, is the endpoint
+ * and evidence reader of a node that reports 1.0.0-rc.33 with the referenceBlockRoom10 fork before the seller's first start. Resolves:
  * - `committed()`: a new order with its Agreement committed, ready to be paid; resolves its job id;
  * - `pay(order)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks; resolves the
  *   host's `{ status, body }`;
@@ -76,8 +79,9 @@ function advancingChain(world) {
  * - `broadcasts(address)`: the writes for that address the seller sent to the node;
  * - `executed(order)`: `{ paymentRecords, deliverables }`, how many writes of each kind the chain executed for the order.
  */
-export async function startedSeller(t) {
-  const world = await purchaseWorld(t), chain = advancingChain(world), transfers = new Map();
+export async function startedSeller(t, { deployment = null } = {}) {
+  const world = await purchaseWorld(t, { deployment }), chain = advancingChain(world), transfers = new Map();
+  if (deployment) Object.assign(world.node, { version: '1.0.0-rc.33', room10: true });
   const executedAt = (address) => [...world.node.applied.values()].filter((transaction) => addressOf(transaction) === address).length;
   let seller = await world.start();
   // The buyer reads the commitment back through the seller that runs now. A receipt reader names its chain.

@@ -118,7 +118,7 @@ if (mode === 'withheld-then-die') {
 }
 
 if (mode === 'challenge-then-die') {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deadlineSecAfterCommit: input.deadlineSecAfterCommit });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deadlineBlock: input.deadlineBlock, deadlineSecAfterCommit: input.deadlineSecAfterCommit });
   const db = new Database(join(dataDirectory, 'transport', 'transport.sqlite'));
   const jobRows = (job) => ({
     job: db.prepare('SELECT count(*) FROM peer_jobs WHERE job = ?').pluck().get(job),

@@ -17,7 +17,8 @@ import { attachIdentityPresentation, attachListingSignature, storedListingMessag
 import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
-import { replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { MAX_LISTING_CREATES, replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { NOT_KNOWN, WALLET_MAY_BE_ASKED, isWalletMessage, judgeSigned, signedContent } from '../devnet-demo/signed-judge.mjs';
 import { isReleasedRow } from '../devnet-demo/wallet-lane-hold.mjs';
 import { createOperatorBuyerAccess } from '../devnet-demo/buyer-access.mjs';
 import { SELLER_TRANSPORT_AUTHORITY } from '../devnet-demo/connection-authority.mjs';
@@ -256,15 +257,6 @@ function signedBytesOf(record) {
   return bytes.toString('base64') === record.bytes && sha256Hex(bytes) === record.artifactHash ? bytes : null;
 }
 
-// Each general wallet message has its own lane and stores the Ed25519 signature as hex text.
-function isWalletMessage(record, bytes) {
-  return record.kind === 'signature' && record.paidWrite === false && record.passId === 'p1'
-    && record.pinVersion === networkIdentityRecord().pinVersion && record.operationId === record.lane
-    && /^wallet-message:[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(record.lane)
-    && hasExactKeys(record, ['operationId', 'lane', 'kind', 'paidWrite', 'pinVersion', 'artifactHash', 'bytes', 'passId', 'state'])
-    && /^(?:0x)?[0-9a-f]{128}$/.test(bytes.toString('utf8'));
-}
-
 function signedTransactionOf(bytes) {
   try {
     const parsed = JSON.parse(bytes.toString('utf8'));
@@ -279,11 +271,16 @@ function isListingCreateOf(tx, address, logicalAddress) {
     && write.metadata?.logicalAddress === logicalAddress && write.metadata?.artifactKind === 'Listing';
 }
 
+// Whether an earlier version ended this intent row because its account number was used. Later writes may hold the lane row since.
+const endedByUsedNumber = (row) => row?.stage === 'failed' && row.failure?.withheld !== true
+  && Number.isSafeInteger(row.failure?.blockNumber) && row.failure.blockNumber >= 0 && /^[a-f0-9]{64}$/.test(row.failure.supersededByHash ?? '');
+
 // 'not-accepted' or 'accepted' when the lane and intent rows both hold that broadcast answer for `tx`, else null; a pair that
 // does not name `tx` exactly refuses history-unavailable.
 function submissionOf(rows, lane, tx) {
   const laneRow = rows.get(lane), intentRow = rows.get(`${NATIVE_TRANSFER_PREFIX}${tx.hash}`);
   if (intentRow === undefined && laneRow?.hash !== tx.hash) return null;
+  if (endedByUsedNumber(intentRow) && laneRow?.hash !== tx.hash) return null;
   const names = (row) => row?.hash === tx.hash && JSON.stringify(row.signedTransaction) === JSON.stringify(tx);
   if (!names(laneRow) || !names(intentRow)) throw historyUnavailable(new TypeError('the lane and intent rows do not name the retained CREATE'));
   const answered = (stage, submission) => [laneRow, intentRow].every((row) => row.stage === stage && row.storageWriteSubmission === submission
@@ -294,13 +291,14 @@ function submissionOf(rows, lane, tx) {
 
 /**
  * Resolves the Listing CREATE history of `address` at `logicalAddress` from one `transport.journal.entries()` read:
- * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones, otherwise
+ * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones (proven over, or
+ * already replaced by an earlier version), otherwise
  * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }` (with `suspensionOf: [publication]` for the
  * replacement of a released CREATE), where `records` are every dispatch record of that
  * artifact in commit order, checked by the client's history reader, and `submission` is 'not-accepted', 'accepted' or null
  * from the transaction's lane and intent rows. Reads nothing else and writes nothing. Rejects
- * listing_publication_unresolved{history-unavailable} (cause kept) for an unreadable journal, a record the client's reader
- * refuses, two Listing CREATEs, records naming two operations, or lane and intent rows that do not name the transaction.
+ * listing_publication_unresolved{history-unavailable} (cause kept) for an unreadable journal, an unverifiable Listing CREATE,
+ * a record the client's reader refuses, a gap in the wallet's history where no signed Listing CREATE is found, two Listing CREATEs, records naming two operations, or lane and intent rows that do not name the transaction.
  */
 export async function readListingCreateHistory({ transport, address, logicalAddress }) {
   let rows;
@@ -323,25 +321,45 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
     try { await reader(lane).readOperation({ lane, operationId: '-' }); } catch (cause) { throw historyUnavailable(cause); }
   }
   const signed = new Map(), publications = new Map();
-  // A CREATE whose account number another transaction used can never land: it is left out, and its replacement has its own history.
-  const released = ({ hash }) => isReleasedRow(kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`));
+  // Each replacement has its own history and consults the original publication suspension.
+  // One an earlier version ended by its used number counts as released only where its replacement is signed already.
+  const released = ({ hash }) => {
+    const row = kept.get(`${NATIVE_TRANSFER_PREFIX}${hash}`);
+    return isReleasedRow(row) || (endedByUsedNumber(row) && signatures.some(record => {
+      if (record.operationId !== replacementIdOf(hash)) return false;
+      const bytes = signedBytesOf(record), successor = bytes && signedTransactionOf(bytes);
+      return isListingCreateOf(successor, address, logicalAddress) && successor.hash !== hash;
+    }));
+  };
   for (const record of signatures) {
     const bytes = signedBytesOf(record);
     if (bytes && isWalletMessage(record, bytes)) continue;
     const tx = bytes && signedTransactionOf(bytes);
     if (tx === null) throw historyUnavailable(new TypeError('a signed history record cannot be decoded'));
     if (!isListingCreateOf(tx, address, logicalAddress)) continue;
+    try { signedContent(record, rows); } catch (cause) { throw historyUnavailable(cause); }
     if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);
     else signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
   }
-  if (signed.size === 0) return Object.freeze({ signed: null, records: [], submission: null });
+  if (signed.size === 0) {
+    // A signature that a gap hides could be this Listing's. A whole history without one leaves the end to the publication row, which publish reads.
+    const judged = await judgeSigned(rows, { address });
+    if (judged.verdict === NOT_KNOWN && judged.reason !== WALLET_MAY_BE_ASKED) throw historyUnavailable(judged.cause);
+    return Object.freeze({ signed: null, records: [], submission: null });
+  }
   if (signed.size > 1) throw historyUnavailable(new TypeError('the journal holds more than one Listing CREATE for this address'));
   const [{ tx, lane, artifactHash }] = signed.values();
   let records;
   try { records = await reader(lane).read({ lane, artifactHash }); } catch (cause) { throw historyUnavailable(cause); }
   const operations = new Set(records.map((record) => record.operationId));
   if (operations.size !== 1 || typeof records[0].operationId !== 'string') throw historyUnavailable(new TypeError('the Listing CREATE records name more than one operation'));
-  const { operationId } = records[0], publication = publications.get(operationId), submission = submissionOf(kept, lane, tx);
+  const { operationId } = records[0], submission = submissionOf(kept, lane, tx);
+  let publication = publications.get(operationId);
+  // The current CREATE and its immediate predecessor already count toward the total.
+  for (let count = 2; publications.has(publication); count++) {
+    if (count >= MAX_LISTING_CREATES) throw historyUnavailable(new TypeError('invalid Listing replacement history'));
+    publication = publications.get(publication);
+  }
   return Object.freeze({ signed: Object.freeze({ tx, lane, artifactHash, operationId, ...(publication ? { suspensionOf: [publication] } : {}) }), records, submission });
 }
 

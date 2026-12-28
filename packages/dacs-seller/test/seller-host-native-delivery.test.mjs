@@ -194,9 +194,14 @@ function demosNode(now = () => NOW, payer = key(12)) {
   const accountNonce = (owner) => accountNonces.get(owner) ?? 0;
   const transactionState = (hash) => (txs.has(String(hash).toLowerCase()) ? 'applied' : 'absent');
   const submissionsOf = (hash) => submissions.get(hash) ?? 0;
+  // `proveOver(hash)` makes the chain prove that this signed transaction can never be executed. `readState(hash, fence)` is a wallet
+  // reader's answer about it: that proof, or its state with the members `fence`.
+  const over = new Set();
+  const proveOver = (hash) => { assert.equal(transactionState(hash), 'absent', 'only a transaction in no block is proven over'); assert.ok(pending.delete(hash), 'the transaction was signed'); over.add(hash); };
+  const readState = (hash, fence) => (over.has(hash) ? { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false } : { state: transactionState(hash), ...fence });
   // A block of somebody else's transaction.
   const otherBlock = () => include({ hash: core.sha256Hex(`TEST-other:${blocks.length}`), content: {} });
-  return { fetchImpl, pay, create, otherBlock, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
+  return { fetchImpl, pay, create, otherBlock, rebroadcast, submissionsOf, reader, creates, programs, faults, searches, inclusion, accountNonce, transactionState, over, proveOver, readState, blockHeight: () => blocks.length - 1, latestBlockMs: () => blocks.at(-1).content.timestamp * 1000 };
 }
 
 // The application's Deliverable producer: a report bound to the job, its
@@ -337,13 +342,15 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   };
   const recordFinality=(logicalAddress,artifact,artifactKind)=>{if(artifactKind==='FinalityCommitmentRecord'){const signedProjection=signedCreates.get(logicalAddress),included=node.inclusion(signedProjection.hash);finalized.record({logicalAddress,artifact,signedProjection,blockRef:{id:core.sha256Hex('TEST-finalized-block:'+included.blockNumber),height:String(included.blockNumber),timestamp:included.includedAt}});}};
   // A CREATE the node refused (`faults.deliverySubmit` 'refuse-broadcast', `faults.artifactPublish` 'SettlementEvidence:refuse') is signed
-  // and never applied. Like the shipped anchor, a read of it answers `rejected`, marked dead once the seller's account nonce has passed
-  // it (another write took it), and a new write replaces it only then.
+  // and never applied. Like the shipped anchor, a read of it answers `rejected`, marked dead once the chain proves that this very CREATE
+  // can never be executed (`node.proveOver`), and a new write replaces it only then. Once another write used its nonce, and before that
+  // proof, it answers `indeterminate` and stays held.
   const refusedCreates = new Map();
   const refusedRead = (logicalAddress) => {
     const refused = refusedCreates.get(logicalAddress);
     if (!refused || signedCreates.get(logicalAddress) !== refused) return null;
-    return node.accountNonce(sellerKey.address) >= refused.content.nonce ? deadRefusedCreate('TEST the refused CREATE can no longer be included')
+    if (node.over.has(refused.hash)) return deadRefusedCreate('TEST the chain proves that the refused CREATE can never be executed');
+    return node.accountNonce(sellerKey.address) >= refused.content.nonce ? { status: 'indeterminate', reason: 'TEST the nonce of the refused CREATE is used, which does not prove its end' }
       : { status: 'rejected', reason: 'broadcast_rejected: TEST the node refused the broadcast' };
   };
   const refuseCreate = (logicalAddress, artifact, artifactKind, deliveryBinding) => {
@@ -473,7 +480,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
       return faults.plainWalletReads ? nonce : { nonce, blockHeight: node.blockHeight() };
     },
     readNetworkInfo: async () => node.faults.networkInfo ?? readInactiveForkNetworkInfo(),
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), ...(faults.plainWalletReads ? {} : { checkedThroughBlock: node.blockHeight() }) }),
+    readTransactionState: async ({ txHash }) => node.readState(txHash, faults.plainWalletReads ? {} : { checkedThroughBlock: node.blockHeight() }),
     broadcast: async ({ signedTransaction, txHash }) => {
       effects.broadcast.push(signedTransaction);
       const fault = faults.broadcast.shift();
@@ -525,7 +532,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
       return { nonce: node.accountNonce(sellerKey.address), blockHeight: node.blockHeight() };
     },
     readNetworkInfo: readInactiveForkNetworkInfo,
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.blockHeight() }),
+    readTransactionState: async ({ txHash }) => node.readState(txHash, { checkedThroughBlock: node.blockHeight() }),
     broadcast: async ({ signedTransaction, txHash }) => {
       effects.deliveryBroadcast.push(signedTransaction);
       const fault = faults.deliveryBroadcast.shift();
@@ -1153,12 +1160,12 @@ test('the shipped wallet journal takes a paid order to delivery with one CREATE 
   }
 });
 
-// DACS-4 PC-7(b) with the shipped journal when the kept CREATE can no longer
-// be included: its broadcast was dropped and another job's commitment, a later
-// write of the same seller wallet, landed above its nonce. The journal reads
-// that from the chain, answers 'unsigned', and the same evidence is signed
-// anew once: one evidence CREATE, and the order is delivered.
-test('the shipped wallet journal signs anew, once, an evidence CREATE another write of the seller wallet overtook: one CREATE and delivery, also across a restart of the host and the wallet', async (t) => {
+// DACS-4 PC-7(b) with the shipped journal when the kept CREATE's broadcast was
+// dropped and another job's commitment, a later write of the same seller
+// wallet, landed above its nonce. That holds the claim: nothing is signed or
+// sent. Once the chain proves that this very CREATE can never be executed, the
+// same evidence is signed anew once: one evidence CREATE, and the order is delivered.
+test('the shipped wallet journal holds an evidence CREATE whose nonce another write of the seller wallet used, and signs it anew, once, after the chain proves it over: one CREATE and delivery, also across a restart of the host and the wallet', async (t) => {
   for (const restart of [false, true]) {
     const w = await world(t);
     const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
@@ -1169,6 +1176,14 @@ test('the shipped wallet journal signs anew, once, an evidence CREATE another wr
     const overtaken = w.signedCreate(address);
     await w.purchase();
     assert.ok(w.node.accountNonce(w.sellerKey.address) > overtaken.content.nonce, 'another job\'s commitment landed above the kept nonce');
+    if (restart) { w.restartWallet(); await w.restart(); }
+    for (const claim of [1, 2]) {
+      const waiting = await p.claim(tx);
+      assert.deepEqual([waiting.status, waiting.anchorError?.code, waiting.delivery], ['held', 'wallet_journal_conflict', undefined], `restart ${restart}, claim ${claim}: ${shown(waiting)}`);
+    }
+    assert.equal(w.effects.signed.length, 1, 'a used nonce signs nothing anew');
+    assert.equal(w.effects.broadcast.length, 1, 'and sends nothing');
+    w.node.proveOver(overtaken.hash);
     if (restart) { w.restartWallet(); await w.restart(); }
     let answer = held;
     for (let claim = 0; claim < 3 && answer.status !== 'payment-evidenced'; claim++) answer = await p.claim(tx);
@@ -1265,7 +1280,7 @@ for (const [name, plain] of [['prove it absent only through a block of the activ
   });
 }
 
-test('a journal that cannot read a kept CREATE\'s fate signs nothing anew: the claim stays held, and once the read answers the evidence is signed anew once and delivered', async (t) => {
+test('a journal that cannot read a kept CREATE\'s fate signs nothing anew: the claim stays held, also once the read answers that its nonce is used, and after the chain proves it over the evidence is signed anew once and delivered', async (t) => {
   const w = await world(t);
   const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
   w.faults.broadcast.push('drop');
@@ -1282,6 +1297,10 @@ test('a journal that cannot read a kept CREATE\'s fate signs nothing anew: the c
   assert.equal(w.effects.signed.length, 1, 'nothing is signed anew while the fate is unread');
   assert.equal(new Set(w.effects.broadcast).size, 1, 'only the kept bytes are broadcast');
   assert.equal(w.createsAt(address), 0);
+  const used = await p.claim(tx);
+  assert.deepEqual([used.status, used.anchorError?.code], ['held', 'wallet_journal_conflict'], shown(used));
+  assert.equal(w.effects.signed.length, 1, 'a used nonce signs nothing anew');
+  w.node.proveOver(overtaken.hash);
   let answer = { status: 'not-claimed' };
   for (let claim = 0; claim < 3 && answer.status !== 'payment-evidenced'; claim++) answer = await p.claim(tx);
   assert.equal(answer.status, 'payment-evidenced', shown(answer));
@@ -1300,8 +1319,9 @@ test('settlement credit lost while the wallet reads the account nonce signs no s
   const p = await w.purchase(), tx = p.pay(), address = paymentAddress(p);
   w.faults.broadcast.push('drop');
   assert.equal((await p.claim(tx)).status, 'held');
-  assert.ok(w.signedCreate(address));
   await w.purchase();
+  // The chain proves the kept CREATE over, so only the lost credit stops a successor.
+  w.node.proveOver(w.signedCreate(address).hash);
   let contested = null;
   w.faults.readAccountNonce.push(async () => { contested = w.contestSettlementOf(p.jobId); });
   const answer = await p.claim(tx);
@@ -1817,10 +1837,10 @@ test('a kept Deliverable CREATE is not sent again once the seller-state check, a
   assert.deepEqual(w.effects.deliverySubmit, [deliverable]);
 });
 
-// A Deliverable CREATE the node refused is not on the chain, and once another write of the seller has taken its nonce it never will be:
-// the paid order signs one replacement through the same seller-state check as the first send, instead of reading `rejected` for good.
+// A Deliverable CREATE the node refused stays held, also once another write of the seller has used its nonce. After the chain proves that
+// it can never be executed, the paid order signs one replacement through the same seller-state check as the first send.
 for (const restart of [false, true]) {
-  test(`a refused Deliverable CREATE whose nonce another write took is signed again once and delivered${restart ? ', across a restart of the host' : ''}`, async (t) => {
+  test(`a refused Deliverable CREATE whose nonce another write took is held, and once the chain proves it over it is signed again once and delivered${restart ? ', across a restart of the host' : ''}`, async (t) => {
     const w = await world(t);
     const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
     w.faults.deliverySubmit.push('refuse-broadcast');
@@ -1828,6 +1848,10 @@ for (const restart of [false, true]) {
     assert.notEqual((await p.claim(tx)).delivery?.status, 'delivery-ready', 'held while its nonce is free');
     assert.deepEqual(w.effects.deliverySubmit, [deliverable]);
     w.overtakeWallet();
+    if (restart) await w.restart();
+    assert.notEqual((await p.claim(tx)).delivery?.status, 'delivery-ready', 'held while only its nonce is used');
+    assert.deepEqual(w.effects.deliverySubmit, [deliverable], 'a used nonce signs nothing');
+    w.node.proveOver(w.signedCreate(deliverable).hash);
     if (restart) await w.restart();
     const answer = await p.claim(tx);
     assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
@@ -1846,6 +1870,7 @@ test('a refused Deliverable CREATE is not signed again once the seller-state che
   w.faults.deliverySubmit.push('refuse-broadcast');
   assert.equal((await p.claim(tx)).error, 'seller_unavailable');
   w.overtakeWallet();
+  w.node.proveOver(w.signedCreate(deliverable).hash);
   // The settlement is contested between the restart's read and the new signature.
   let asked = false;
   w.faults.beforeDeliverySubmit = async () => { asked = true; assert.equal(w.contestSettlementOf(p.jobId).contested, true); };
@@ -1862,6 +1887,7 @@ test('a refused Deliverable CREATE whose replacement was refused too is held: no
   w.faults.deliverySubmit.push('refuse-broadcast', 'refuse-broadcast');
   assert.equal((await p.claim(tx)).error, 'seller_unavailable');
   w.overtakeWallet();
+  w.node.proveOver(w.signedCreate(deliverable).hash);
   assert.equal((await p.claim(tx)).error, 'seller_unavailable');
   for (let i = 0; i < 2; i++) assert.notEqual((await p.claim(tx)).delivery?.status, 'delivery-ready');
   assert.deepEqual(w.effects.deliverySubmit, [deliverable, deliverable]);
@@ -2034,13 +2060,18 @@ for (const [label, fault] of [['a failed submission', 'throw'], ['an accepted su
   }
 }
 
-test('a kept Deliverable CREATE another write of the wallet overtook is signed anew once, and the overtaken one never lands', async (t) => {
+test('a kept Deliverable CREATE whose nonce another write of the wallet used is held, and once the chain proves it over it is signed anew once and never lands', async (t) => {
   const w = await world(t, { deliveryJournal: true });
   const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
   w.faults.deliveryBroadcast.push('throw');
   assert.equal((await p.claim(tx)).error, 'seller_unavailable');
   const [overtaken] = w.effects.deliverySigned;
   w.overtakeWallet();
+  const held = await p.claim(tx);
+  assert.equal(held.delivery?.status, 'held', shown(held));
+  assert.match(held.delivery.reason, /wallet_journal_conflict: .*stays held, nothing is signed again/);
+  assert.equal(w.effects.deliverySigned.length, 1, 'a used nonce signs nothing anew');
+  w.node.proveOver(overtaken);
   const answer = await p.claim(tx);
   assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
   assert.equal(w.effects.deliverySigned.length, 2, 'one new signature');
@@ -2049,17 +2080,20 @@ test('a kept Deliverable CREATE another write of the wallet overtook is signed a
 });
 
 // The SDK keeps an accepted submission as its outcome, so it never submits it
-// again: a CREATE that was accepted, dropped and then overtaken stays held.
+// again: a CREATE that was accepted and dropped stays held once its nonce is
+// used, and also after the chain proves it over.
 test('an accepted Deliverable CREATE the node dropped and another write of the wallet overtook stays held: no second signature', async (t) => {
   const w = await world(t, { deliveryJournal: true });
   const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`;
   w.faults.deliveryBroadcast.push('drop', 'drop');
   assert.match((await p.claim(tx)).delivery?.reason, /rebroadcast/, 'sent again, and dropped again');
   w.overtakeWallet();
-  for (const claim of [1, 2]) {
+  const [dropped] = w.effects.deliverySigned;
+  for (const [claim, cause] of [[1, /stays held, nothing is signed again/], [2, /stays held, nothing is signed again/], [3, /can never be executed/], [4, /can never be executed/]]) {
+    if (claim === 3) w.node.proveOver(dropped);
     const held = await p.claim(tx);
     assert.equal(held.delivery?.status, 'held', `claim ${claim}: ${shown(held)}`);
-    assert.match(held.delivery.reason, /can no longer be executed/, `claim ${claim}: the journal\'s supersession cause is kept`);
+    assert.match(held.delivery.reason, cause, `claim ${claim}: the journal\'s cause is kept`);
   }
   assert.equal(w.effects.deliverySigned.length, 1, 'never signed a second time');
   assert.equal(w.createsAt(deliverable), 0, 'nothing landed');
@@ -2613,10 +2647,13 @@ test('a supersession decision lost before the agent checkpoint replays after res
   const old = w.signedCreate(address);
   await w.purchase(); // Its commitment overtakes the dropped evidence nonce.
   const kept = await w.retainedSession(p.jobId); // Stop the host before the cut.
-  const answer = await w.walletJournal().reconcilePaymentEvidence({ logicalAddress: address,
+  const reconcile = () => w.walletJournal().reconcilePaymentEvidence({ logicalAddress: address,
     artifact: kept.nativeEvidenceWork.evidence, writer: w.sellerKey.claim, artifactKind: 'SettlementEvidence', jobId: p.jobId,
     receiptContentHash: kept.nativeEvidenceWork.intake.evidenceHash,
     attempt: { outcome: kept.nativeEvidenceWork.anchorOutcome, answer: { txHash: old.hash } } });
+  await assert.rejects(reconcile(), { code: 'wallet_journal_conflict', message: /stays held, nothing is signed again/ }, 'a used nonce supersedes nothing');
+  w.node.proveOver(old.hash);
+  const answer = await reconcile();
   assert.equal(answer.status, 'unsigned');
   assert.equal(answer.txHash, old.hash);
   // Process death here: the wallet decision is durable, the agent saw none of it.
@@ -3536,20 +3573,24 @@ test('a pending evidence CREATE is not broadcast again once the seller-state che
   assert.equal(evidenceResends(w, p), resendsBefore, 'a failed check sends nothing');
 });
 
-// A refused evidence CREATE whose nonce another write took is published again once, through the same check as the first send.
-const evidenceRefusedAndOvertaken = async (w, p) => {
+// A refused evidence CREATE is held, also once another write took its nonce. After the chain proves it over it is published again once,
+// through the same check as the first send.
+const evidenceRefusedAndProvenOver = async (w, p) => {
   const tx = p.pay();
   w.faults.artifactPublish.push('SettlementEvidence:refuse');
   assert.notEqual((await p.claim(tx)).delivery?.status, 'delivered');
   assert.notEqual((await p.claim(tx)).delivery?.status, 'delivered', 'held while its nonce is free');
   assert.equal(publishedEvidence(w), 1);
   w.overtakeWallet();
+  assert.notEqual((await p.claim(tx)).delivery?.status, 'delivered', 'held while only its nonce is used');
+  assert.equal(publishedEvidence(w), 1);
+  w.node.proveOver(w.signedCreate(evidenceAddress(p)).hash);
   return tx;
 };
 for (const restart of [false, true]) {
-  test(`a refused evidence CREATE whose nonce another write took is published again once and delivered${restart ? ', across a restart of the host' : ''}`, async (t) => {
+  test(`a refused evidence CREATE whose nonce another write took is held, and once the chain proves it over it is published again once and delivered${restart ? ', across a restart of the host' : ''}`, async (t) => {
     const w = await world(t, { deliveryEvidenceEnabled: true });
-    const p = await w.purchase(), address = evidenceAddress(p), tx = await evidenceRefusedAndOvertaken(w, p);
+    const p = await w.purchase(), address = evidenceAddress(p), tx = await evidenceRefusedAndProvenOver(w, p);
     if (restart) await w.restart();
     const answer = await p.claim(tx);
     assert.equal(answer.delivery?.status, 'delivered', shown(answer));
@@ -3565,7 +3606,7 @@ for (const restart of [false, true]) {
 test('a refused evidence CREATE is not published again while delivery evidence is off, or once the seller-state check fails', async (t) => {
   const w = await world(t, { deliveryEvidenceEnabled: true });
   const p = await w.purchase(), address = evidenceAddress(p);
-  await evidenceRefusedAndOvertaken(w, p);
+  await evidenceRefusedAndProvenOver(w, p);
   const off = await resumed(w, p, { deliveryEvidenceEnabled: false });
   assert.equal(off.delivery?.evidencePublication, 'held-readback-only', shown(off));
   assert.equal(publishedEvidence(w), 1, 'publication off signs nothing');
@@ -4211,4 +4252,35 @@ test('a commitment refused with no effect is made once the buyer anchors the Agr
   w.advance(p.agreement.terms.deadline - NOW + 3 * ABANDONED_PURCHASE_MS);
   await sweep();
   assert.equal(allocationOf(w, p.jobId), 'live', 'a committed purchase keeps its units, since a payment made before the deadline may be claimed late');
+});
+
+test('a report restored from its hash is checked once and a different text is reported once', async (t) => {
+  const { default: fs } = await import('node:fs');
+  const { write } = fs, lines = [];
+  t.mock.method(fs, 'write', (fd, ...rest) => {
+    if (fd !== 2) return write.call(fs, fd, ...rest);
+    if (String(rest[0]).startsWith('seller-deliverable:')) lines.push(String(rest[0]));
+    if (typeof rest[1] === 'function') setImmediate(rest[1]);
+  });
+  let calls = 0, varying = false;
+  const w = await world(t, { deliveryEvidenceEnabled: true, deliverableProducer: (input) => {
+    calls++;
+    const body = varying ? (calls % 2 ? 'TEST report body two' : 'TEST report body six') : 'TEST report body one';
+    return report({ body: [body] })(input);
+  } });
+  const p = await w.purchase(), tx = p.pay();
+  assert.equal((await p.claim(tx)).delivery.status, 'delivered');
+  await w.editRetainedSession(p.jobId, (session) => { delete session.deliverySentReport; });
+  calls = 0;
+  varying = true;
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    assert.equal((await w.refreshPayment(p, tx)).delivery.status, 'held');
+    assert.equal(calls, attempt);
+  }
+  assert.equal(lines.length, 1);
+  assert.match(lines[0], /correct the service module/);
+  varying = false;
+  assert.equal((await w.refreshPayment(p, tx)).delivery.status, 'delivered');
+  assert.equal(calls, 3);
+  assert.equal(w.createsAt(`dacs4:deliverable:${p.jobId}`), 1);
 });

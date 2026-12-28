@@ -493,3 +493,48 @@ test('a command refused before its request is signed gets an unsigned refusal an
   refused(await send(w, { ...proposalCommand(s, request), bodyHash: 'f'.repeat(64) }), 400, 'bad_request', 'another body hash');
   assert.equal(rowOf(w), undefined);
 });
+
+test('a completed closed context renews only the signature on its saved answer', async t => {
+  const { w, command, starts } = await stoppedContext(t, 'decline');
+  const first = await send(w, command);
+  const closed = { status: 409, error: 'context_job_closed' };
+  await signedRefusal(w, first, closed, 'the saved answer');
+  w.clock.time += 31_000;
+  w.reset();
+  const renewed = await send(w, command);
+  sameAnswer(renewed, first, 'the saved context outcome');
+  assert.notEqual(renewed.peer, first.peer);
+  await signedRefusal(w, renewed, closed, 'the renewed answer');
+  assert.deepEqual([starts(), w.spy.dispatches], [1, 0]);
+});
+
+test('a completed closed context needs its abort proof even while the signature is current', async t => {
+  const { w, command } = await stoppedContext(t, 'decline');
+  const first = await send(w, command);
+  await signedRefusal(w, first, { status: 409, error: 'context_job_closed' }, 'the saved answer');
+  const prepare = Database.prototype.prepare;
+  const missing = t.mock.method(Database.prototype, 'prepare', function (sql) {
+    return sql.startsWith('SELECT rev, record FROM kit_context_admissions') ? { get: () => undefined } : prepare.call(this, sql);
+  });
+  try { assertUnsigned(await send(w, command), 'no admission'); } finally { missing.mock.restore(); }
+  keeps(rowOf(w, command.requestId), first, 'completed');
+  assert.equal((await send(w, command)).peer, first.peer);
+});
+
+test('a proposal keeps its command Agreement on a session refusal and uses the outcome for success and final refusal', async t => {
+  const w = await realKeyWorld(t), s = await mint(w), { request, h, answer } = await proposeAndAnchor(w, s);
+  const proposal = (id, body) => effectCommand(s, DACS_SELLER_HTTP_PATHS.proposals, id, body, h);
+  assert.equal(derivedOf(answer).request.agreementHash, h);
+  const invalid = { ...request.proposal, plan: { ...request.proposal.plan, draft: { TEST: 'no draft' } } };
+  const final = await send(w, proposal('TEST-final', { ...request, proposal: invalid }));
+  await signedRefusal(w, final, { status: 422, error: 'peer_proposal_invalid' }, 'the final refusal');
+  const command = proposal('TEST-session', request);
+  const receive = t.mock.method(w.base.agent, 'receiveProposal', async () => { throw agentError('context_session_terminal', 409); });
+  const first = await send(w, command);
+  receive.mock.restore();
+  assert.deepEqual([first.status, first.json.result.answer.error], [409, 'context_session_terminal']);
+  assert.equal(derivedOf(first).request.agreementHash, h);
+  assert.equal(first.json.request.agreementHash, h);
+  assert.equal((await peerVerifies(w, first)).principal, w.seller);
+  sameAnswer(await send(w, command), first, 'the saved session refusal');
+});

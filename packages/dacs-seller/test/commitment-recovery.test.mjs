@@ -7,7 +7,7 @@ import {commitmentFixture}from'./helpers/commitment-fixture.mjs';
 import {agentSigning}from'./helpers/agent-signing.mjs';
 import {finalizedCommitmentReader} from './helpers/finalized-commitment-reader.mjs';
 import {anchorFixture}from'./helpers/anchor-isolated-fixture.mjs';
-import {releaseUsedNumbers}from'./helpers/transport-tries.mjs';
+import {provableEnds}from'./helpers/transport-tries.mjs';
 import {INACTIVE_FORK_NETWORK_INFO}from'./helpers/network-info.mjs';
 import {readbackFixture}from'./helpers/sr2-readback-fixture.mjs';
 import {seller,buyer,JOB,NOW}from'./helpers/protocol-fixture.mjs';
@@ -16,7 +16,7 @@ import {contributionVerifier,agreementInput}from'../src/dacs/purchase-protocol.m
 import {agreementCreateProjection as projection}from'./helpers/agreement-create-projection.mjs';
 import {createSellerAgent}from'../src/dacs/seller-agent.mjs';
 import {fixtureListing,fixtureIdentityBundle}from'./fixtures/listings.mjs';
-import {isDeadRefusedCreate,provenUnsignedAbsence}from'../src/dacs/native-dem-delivery-consumer.mjs';
+import {isDeadRefusedCreate,isProvenUnsignedAbsence,provenUnsignedAbsence}from'../src/dacs/native-dem-delivery-consumer.mjs';
 
 const JOB2='01J8N4YV7YVYQ4DB7M8T4C7W0B';
 async function secondEarlyRequest(f,agent){
@@ -116,19 +116,19 @@ test('a retry that signed no commitment CREATE cannot publish after the Listing 
  await assert.rejects(fresh.commit({jobId:JOB}),e=>e.code==='commitment_failed'&&e.message==='commitment_failed'&&/provisional time checks/.test(e.cause?.message));
  assert.equal(f.local.writes.length,0,'a commitment CREATE is never requested after the Listing expired');
 });
-// A commitment CREATE the node refused: held while its nonce is free, and signed once more through the seller's check when
-// another write of the seller took the nonce (the real publisher, over the injected source).
+// A commitment CREATE the node refused: held while its nonce is free and when another write of the seller took it, and signed once more
+// through the seller's check when the chain proves that it can never run (the real publisher, over the injected source).
 const refusedCommitment=async (t,early=false)=>{
  const publisher=await anchorFixture({now:()=>NOW,signRpc:async()=> 'TEST rpc authentication'}),f=await commitmentFixture(t,{early,publisher:publisher.open()}),{agent,agreement}=await f.prepare(),resends=[];
  // As the host does at a start: the publisher knows the deadline of the job's Agreement, and the node names its signature domain.
  bindCommitmentWindow(publisher.journal,()=>({agreementHash:core.contentHash(agreement),agreement}),f.config.now);
  const {readRpc}=publisher.source;
  publisher.source.readRpc=async(path,body,...rest)=>body?.params?.[0]?.message==='getNetworkInfo'?{result:200,response:INACTIVE_FORK_NETWORK_INFO,require_reply:false,extra:null}:readRpc(path,body,...rest);
- const signCreate=request=>{const signed=structuredClone(request.transaction);signed.hash=core.sha256Hex(JSON.stringify(signed.content));signed.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(signed.hash)).toString('hex')};return signed;};
+ const signCreate=request=>{const signed=structuredClone(request.transaction);signed.content.reference_block=1;signed.hash=core.sha256Hex(JSON.stringify(signed.content));signed.signature={type:'ed25519',data:'0x'+seller.signBytes(Buffer.from(signed.hash)).toString('hex')};return signed;};
  publisher.source.observeBinding=async()=>publisher.source.transportBinding;
  publisher.source.recoverStorageWrite=async({signedTransaction})=>{resends.push(signedTransaction.hash);};
  publisher.source.binding=async({hash})=>({disposition:hash===refusedHash?'pending':'included'});
- const {use}=releaseUsedNumbers(publisher);
+ const {use,over}=provableEnds(publisher);
  let refusedHash;
  publisher.controls.request=async request=>{
   const signed=signCreate(request);refusedHash=signed.hash;
@@ -144,27 +144,50 @@ const refusedCommitment=async (t,early=false)=>{
   Object.assign(publisher.controls.reader,finalized);await publisher.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
   return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
  };};
- return {publisher,use,f,resends,accept,agreement,refused:()=>refusedHash};
+ return {publisher,use,over,f,resends,accept,agreement,refused:()=>refusedHash};
 };
-// Each retry stamps the commitment's provisional createdAt from the clock, so with a later clock its bytes differ from the refused
-// intent's; the replacement must not depend on the clock standing still.
+// The seller reuses the signed commitment at both clock readings. The account nonce decides
+// whether a refused CREATE can be replaced.
 const CLOCK_ADVANCES_MS=[0,1000];
 for(const advanceMs of CLOCK_ADVANCES_MS)test(`a refused commitment CREATE whose nonce is still free is not signed again, clock ${advanceMs} ms later`,async t=>{
  const {publisher,f}=await refusedCommitment(t);
  for(let attempt=0;attempt<2;attempt++){f.advance(advanceMs);await assert.rejects((await f.open()).commit({jobId:JOB}),e=>e.code==='commitment_failed');}
  assert.equal(publisher.captured.length,1);
 });
-for(const advanceMs of CLOCK_ADVANCES_MS)for(const restarts of [1,2])test(`a refused commitment CREATE whose nonce another write took is signed again once and committed, ${restarts} restart(s) and ${advanceMs} ms later`,async t=>{
- const {publisher,use,f,resends,accept,refused}=await refusedCommitment(t);
+for(const advanceMs of CLOCK_ADVANCES_MS)for(const restarts of [1,2])test(`a refused commitment CREATE whose nonce another write took is held, and once the chain proves it over signed again once and committed, ${restarts} restart(s) and ${advanceMs} ms later`,async t=>{
+ const {publisher,use,over,f,resends,accept,refused}=await refusedCommitment(t);
  use(1);accept();
+ const held=await f.open();await assert.rejects(held.commit({jobId:JOB}),{code:'commitment_failed'});held.close();
+ assert.equal(publisher.captured.length,1,'a used nonce signs nothing');
+ await over();
  for(let restart=0;restart<restarts;restart++){f.advance(advanceMs);const fresh=await f.open();assert.equal((await fresh.commit({jobId:JOB})).status,'committed');fresh.close();}
  assert.equal(publisher.captured.length,2,'one wallet signature for the replacement');assert.deepEqual(resends,[]);
  assert.equal([...publisher.journal.rows.values()].find(row=>row.input?.artifactKind==='FinalityCommitmentRecord').supersedes.hash,refused());
 });
+// A replacement keeps the record it saved: the request after a stop sends that one and names it, and the next request reads it back.
+test('a replacement stopped before its signature is sent with its saved time, and the request after that commits',async t=>{
+ const {publisher,use,over,f,accept,refused}=await refusedCommitment(t),{approval}=publisher.controls,saved=()=>[...publisher.journal.rows.values()].find(row=>row.input?.artifactKind==='FinalityCommitmentRecord');
+ use(1);accept();
+ const held=await f.open();await assert.rejects(held.commit({jobId:JOB}),{code:'commitment_failed'});held.close();
+ assert.equal(publisher.captured.length,1,'a used number signs nothing');
+ await over();
+ const {request}=publisher.controls,keyed=[];publisher.controls.request=async input=>{keyed.push(input.transaction.content.data[1].data);return request(input);};
+ const attempt=async()=>{f.advance(1000);const fresh=await f.open();try{return await fresh.commit({jobId:JOB});}finally{fresh.close();}};
+ publisher.controls.approval=async()=>{throw new Error('TEST the seller stopped');};
+ await assert.rejects(attempt(),{code:'commitment_failed'});
+ const {input:{artifact},supersedes}=saved();
+ assert.equal(publisher.captured.length,2,'the second approval stopped before the wallet request');
+ assert.deepEqual([artifact.createdAt,supersedes.hash,keyed],[NOW+1000,refused(),[]]);
+ publisher.controls.approval=approval;
+ await assert.rejects(attempt(),{code:'commitment_failed'});
+ assert.deepEqual([keyed,saved().input.artifact],[[artifact],artifact]);
+ assert.equal((await attempt()).status,'committed');
+ assert.equal(keyed.length,1,'one wallet signature for the replacement');
+});
 // The transport's read-only reconciliation hands the request back to the ordinary start only for a refused CREATE that is dead.
-for(const advanceMs of CLOCK_ADVANCES_MS)for(const nonceTaken of [false,true])test(`transport reconciliation ${nonceTaken?'signs the replacement once for':'holds'} a refused commitment CREATE whose nonce ${nonceTaken?'another write took':'is still free'}, clock ${advanceMs} ms later`,async t=>{
- const {publisher,use,f,accept,agreement}=await refusedCommitment(t);
- if(nonceTaken)use(1);
+for(const advanceMs of CLOCK_ADVANCES_MS)for(const [state,taken,proven] of [['is still free',false,false],['another write took',true,false],['another write took and which the chain proves over',true,true]])test(`transport reconciliation ${proven?'signs the replacement once for':'holds'} a refused commitment CREATE whose nonce ${state}, clock ${advanceMs} ms later`,async t=>{
+ const {publisher,use,over,f,accept,agreement}=await refusedCommitment(t);
+ if(taken)use(1);
  accept();f.advance(advanceMs);
  const body={jobId:JOB},reconcile=async()=>{
   const fresh=await f.open();
@@ -172,18 +195,32 @@ for(const advanceMs of CLOCK_ADVANCES_MS)for(const nonceTaken of [false,true])te
  };
  assert.equal(await reconcile(),'indeterminate','it only reads: it does not look for the transaction that used the nonce');
  assert.equal(publisher.captured.length,1);
- // An active read, as the seller's next write makes one, releases the refused CREATE.
+ if(proven)await over();
+ // An active read, as the seller's next write makes one, shows whether the refused CREATE is released.
  const read=await publisher.open().readRetained({logicalAddress:core.finalityCommitmentAddress(JOB),artifactKind:'FinalityCommitmentRecord'},{resend:true,authorizeResend:()=>true});
- assert.equal(isDeadRefusedCreate(read),nonceTaken);
- assert.equal(await reconcile(),nonceTaken?'present':'indeterminate');
- assert.equal(publisher.captured.length,nonceTaken?2:1);
+ assert.equal(isDeadRefusedCreate(read),proven);
+ assert.equal(await reconcile(),proven?'present':'indeterminate');
+ assert.equal(publisher.captured.length,proven?2:1);
 });
-// C-1: a wallet refusal leaves an unsigned intent. The retry re-stamps the
-// provisional time (the Listing check uses the current clock), so the real
-// publisher must replace that proven-unsigned intent instead of refusing the
-// new record as an immutable conflict; otherwise a temporary wallet refusal or
-// shutdown strands the job forever.
-test('an advancing-clock retry replaces a proven-unsigned commitment intent',async t=>{
+// Check the publisher directly with two signed records in the same scope and distinct provisional times.
+test('a proven unsigned intent accepts a new commitment time in the same publication scope', async () => {
+  let now = NOW;
+  const publisher = await anchorFixture({ now: () => now }), anchor = publisher.open();
+  await publisher.publish(anchor, JOB);
+  const query = { logicalAddress: core.finalityCommitmentAddress(JOB), artifactKind: 'FinalityCommitmentRecord' };
+  assert.equal(isProvenUnsignedAbsence(await anchor.readRetained(query)), true);
+  now += 1_000;
+  await publisher.publish(anchor, JOB);
+  assert.equal(publisher.captured.length, 2);
+  const [first, second] = publisher.captured.map(({ transaction }) => transaction.content.data[1].data);
+  assert.equal(first.createdAt, NOW);
+  assert.equal(second.createdAt, now);
+  assert.notDeepEqual(first.signature, second.signature);
+  assert.deepEqual([...publisher.journal.rows.values()][0].input.artifact, second);
+});
+
+// The agent keeps its signed bytes when its clock advances between approvals.
+test('an advancing-clock retry reuses the signed commitment for a proven-unsigned intent',async t=>{
  let publisherTime=NOW;const publisher=await anchorFixture({now:()=>publisherTime}),f=await commitmentFixture(t,{publisher:publisher.open()}),{agent}=await f.prepare();
  let failure;try{await agent.commit({jobId:JOB});}catch(error){failure=error;}
  assert.equal(failure?.code,'commitment_failed');assert.equal(publisher.journal.rows.size,1);assert.equal(publisher.captured.length,1);
@@ -195,6 +232,8 @@ test('an advancing-clock retry replaces a proven-unsigned commitment intent',asy
  await assert.rejects(fresh.commit({jobId:JOB}),error=>error.code==='commitment_failed');
  assert.equal(publisher.captured.length,2,'the proven-unsigned retry asks the wallet once more');
  assert.notEqual([...publisher.journal.rows.values()][0].stage,'unsigned');
+ const [first,second]=publisher.captured.map(({transaction})=>transaction.content.data[1].data);
+ assert.deepEqual(second,first);
 });
 async function fixtureProfile(t,inspect=false){
  const create=inspect?(await (await import('./helpers/private-module.mjs')).privateModule(new URL('../src/dacs/seller-agent.mjs',import.meta.url),[],source=>source.replace('  return api;','  return {...api,TESTsessions:sessions};'))).createSellerAgent:createSellerAgent;
@@ -206,6 +245,20 @@ test('memory fixture commitment rechecks its authoritative anchor on every repea
 });
 for(const read of[null,{status:'indeterminate',reason:'TEST read timeout'},{status:'rejected',reason:'TEST invalid receipt'},{status:'absent'}])test(`fixture Agreement read classifies ${read?.status??'missing'} before commitment`,async t=>{
  const f=await fixtureProfile(t);f.anchors.controls.read=()=>read;await assert.rejects(f.agent.commit({jobId:JOB}),e=>e.code===(read?.status==='absent'?'agreement_not_anchored':read?.status==='rejected'?'agreement_anchor_invalid':'substrate_unavailable'));
+});
+
+test('the seller agent itself reaches the read of an unsigned CREATE, which accepts only a proven absence',async t=>{
+ const {privateModule}=await import('./helpers/private-module.mjs');
+ const {createSellerAgent:create}=await privateModule(new URL('../src/dacs/seller-agent.mjs',import.meta.url),[],source=>source.replace('  return api;','  return {...api,TESTunsignedCreate:unsignedCreate};'));
+ const f=await commitmentFixture(t),query={logicalAddress:core.finalityCommitmentAddress(JOB),artifactKind:'FinalityCommitmentRecord'};
+ const proof=provenUnsignedAbsence('TEST no seller-signed intent'),answers=[[proof,true],[{status:'absent'},false],[{status:'indeterminate',reason:'TEST read timeout'},false]];
+ for(const withProof of[true,false])for(const [answer,expected] of answers){
+  const asked=[],read=async(...args)=>{asked.push(args);return answer;};
+  const {unsignedProof,...plain}=f.native;assert.equal(unsignedProof,undefined);
+  const agent=await create({...f.config,...f.signing,closedBootstrapGate:()=>null,nativeArtifactAnchor:{...plain,readRetained:read,...(withProof?{unsignedProof:read}:{})}});
+  try{assert.equal(await agent.TESTunsignedCreate(query.logicalAddress,query.artifactKind),expected);}finally{agent.close();}
+  assert.deepEqual(asked.map(([asks])=>asks),[withProof?query:{...query,fresh:true,proofOfNoIntent:true}]);
+ }
 });
 
 test('commitment wrapper keeps the actual provider failure chain',async t=>{
@@ -382,11 +435,12 @@ test('a stop during the unsigned session save keeps the buyer reservation until 
   assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');
 });
 
-for (const early of [false, true]) for (const proof of ['used by another write', 'refused', 'unknown']) {
+for (const early of [false, true]) for (const proof of ['proven over', 'used by another write', 'refused', 'unknown']) {
   test(`${early ? 'early' : 'ordinary'} commitment at the margin with ${proof} as the nonce readback`, async t => {
-    const { publisher, use, f, resends, agreement } = await refusedCommitment(t, early);
-    const dead = proof === 'used by another write';
-    if (dead) use(1);
+    const { publisher, use, over, f, resends, agreement } = await refusedCommitment(t, early);
+    const dead = proof === 'proven over';
+    if (dead) await over();
+    if (proof === 'used by another write') use(1);
     if (proof === 'unknown') publisher.controls.nonce = 1;
     const { deadline } = agreement.terms;
     f.advance(deadline - NOW - 59_999);
@@ -400,12 +454,14 @@ for (const early of [false, true]) for (const proof of ['used by another write',
 
     const current = await f.open({ nativeArtifactAnchor: f.native });
     assert.equal(current.retainsCommitmentWork(JOB), !dead);
-    const state = createAbandonedPurchaseState({
-      admissionRecord: () => ({ state: 'settled', admittedAt: NOW }), operationState: () => 'completed',
+    // The refused commitment step stored no answer.
+    const reader = commitmentStep => createAbandonedPurchaseState({
+      admissionRecord: () => ({ state: 'settled', admittedAt: NOW }), operationState: ({ path }) => path.startsWith('/dacs/v1/commitments') ? commitmentStep : 'completed',
       retainsCommitmentWork: current.retainsCommitmentWork, holdsPayment: () => false, retainsOrder: job => current.stageOf(job) !== null,
       agreementDeadline: () => deadline, now: () => Math.max(deadline, NOW + ABANDONED_PURCHASE_MS),
     });
-    assert.equal(state({ jobId: JOB }), dead ? 'aborted-by-self' : null);
+    assert.equal(reader('ended')({ jobId: JOB }), dead ? 'aborted-by-self' : null);
+    assert.equal(reader('completed')({ jobId: JOB }), null, 'an answered commitment needs its saved proof');
     if (early) {
       const next = await nextEarlyOrder(f, current);
       if (dead) assert.equal((await current.commitOnSignature(next)).status, 'commitment-held');

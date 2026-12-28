@@ -3,7 +3,7 @@
 // scripted chain (helpers/evidence-replacement-world.mjs); signatures, sends, records and deliveries are counted in every test.
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { copyFileSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -35,15 +35,24 @@ async function closeAndAdvance(s, label = 'a') {
   return overAt(closing);
 }
 
+async function staysHeld(s, label, code, counts) {
+  for (const request of ['the first request', 'the second request']) {
+    assert.equal(await s.ask(label), code, request);
+    assert.deepEqual(s.counts(label), counts, request);
+  }
+}
+
 const WAYS = [
   { title: 'was refused at its confirmation', fault: refuses, sends: 0 },
   { title: 'was accepted and never put in a block', fault: drops, sends: 1 },
   { title: 'was recorded in a block as failed, with the status failed', fault: fails('failed'), sends: 1 },
-  { title: 'was recorded in a block as failed, with the status included', fault: fails('included'), sends: 1 },
+  { title: 'was recorded in a block as failed, with the status included until it says failed', fault: fails('included'), sends: 1, unclear: true },
 ];
-for (const { title, fault, sends } of WAYS) {
+for (const { title, fault, sends, unclear } of WAYS) {
   test(`a paid order whose record ${title} gets one record and one delivery, and the next paid order goes on`, async (t) => {
     const s = await evidenceSeller(t);
+    let at = Date.now();
+    if (fault === refuses) t.mock.method(Date, 'now', () => at);
     fault(s.chain);
     await s.ask();
     assert.deepEqual(s.counts(), { signatures: 1, sends, records: 0, deliveries: 0 });
@@ -57,6 +66,19 @@ for (const { title, fault, sends } of WAYS) {
     s.chain.head = over;
     s.chain.onConfirm = () => {};
     lands(s.chain);
+    if (unclear) {
+      await s.ask();
+      await s.ask('b');
+      assert.deepEqual([s.order('b').error?.code, s.counts()], ['signer_lane_busy', { signatures: 1, sends, records: 0, deliveries: 0 }], 'a status that contradicts the body ends nothing');
+      s.chain.failedState = 'failed';
+    }
+    if (fault === refuses) {
+      at += 599_999;
+      await s.ask();
+      assert.deepEqual(s.counts(), { signatures: 1, sends: 0, records: 0, deliveries: 0 });
+      assert.equal(s.chain.confirms.length, 1);
+      at++;
+    }
     await s.ask();
     await s.ask();
     assert.deepEqual(s.counts(), { signatures: 2, sends: sends + 1, records: 1, deliveries: 1 });
@@ -67,6 +89,17 @@ for (const { title, fault, sends } of WAYS) {
     assert.deepEqual([...s.approval.settled.values()], ['released', 'spent']);
   });
 }
+
+test('a paid order whose record was recorded in a block as failed, with the status included, stays held: nothing is signed again', async (t) => {
+  const s = await evidenceSeller(t);
+  fails('included')(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  lands(s.chain);
+  for (const label of ['a', 'b', 'a']) await s.ask(label);
+  assert.equal(s.order('b').error?.code, 'signer_lane_busy');
+  assert.deepEqual([s.counts().signatures, s.counts().records, s.counts('b').records], [1, 0, 0]);
+});
 
 test('a paid order whose record is over does not hold the next paid order, which is asked first', async (t) => {
   const s = await evidenceSeller(t);
@@ -80,17 +113,22 @@ test('a paid order whose record is over does not hold the next paid order, which
   await s.ask('b');
   await s.ask('b');
   assert.deepEqual(s.counts('b'), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
-  await s.ask();
-  await s.ask();
+  assert.equal(await s.ask(), 'submitted');
+  assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
+  assert.equal(await s.ask(), 'recorded');
   assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
 });
 
 test('a busy node holds the record, and the same bytes go out at the first request after it answers', async (t) => {
   const s = await evidenceSeller(t);
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
   refuses(s.chain);
   for (let request = 0; request < 3; request += 1) assert.equal(await s.ask(), 'outcome_unknown');
   assert.deepEqual(s.counts(), { signatures: 1, sends: 0, records: 0, deliveries: 0 });
   s.chain.onConfirm = () => {};
+  assert.equal(s.chain.confirms.length, 1);
+  at += 600_000;
   await s.ask();
   await s.ask();
   assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 1, deliveries: 1 });
@@ -99,13 +137,14 @@ test('a busy node holds the record, and the same bytes go out at the first reque
 // Every save and every other step of the request that replaces a record, in order. Bytes signed but not saved never left the process,
 // so only that stop leads to one more signature.
 const STEPS = [
-  ...['the end of the first hold', 'the new claim of the number', 'the approval request', 'the approval', 'the new signed bytes'].flatMap((name, put) => ['before', 'after'].map((when) => (
-    { title: `${when} ${name} ${put === 4 ? 'are' : 'is'} saved`, point: { put, when }, signatures: put === 4 && when === 'before' ? 3 : 2 }))),
+  ...['the end of the first hold', 'the new claim of the number', 'the approval request', 'the approval', 'the key call', 'the new signed bytes'].flatMap((name, put) => ['before', 'after'].map((when) => (
+    { title: `${when} ${name} ${put === 5 ? 'are' : 'is'} saved`, point: { put, when }, signatures: put === 5 && when === 'before' ? 3 : 2,
+      waits: put + (when === 'after' ? 1 : 0) === 5 }))),
   { title: 'before the kept replacement is confirmed', point: 'confirmation', signatures: 2 },
   { title: 'after the replacement is sent', point: 'send', signatures: 2 },
   { title: 'before the agent keeps the answer for the replacement', point: 'answer', signatures: 2 },
 ];
-for (const { title, point, signatures } of STEPS) {
+for (const { title, point, signatures, waits = false } of STEPS) {
   test(`a seller stopped ${title} ends with one replacement after a restart`, async (t) => {
     const s = await evidenceSeller(t);
     drops(s.chain);
@@ -117,12 +156,18 @@ for (const { title, point, signatures } of STEPS) {
     assert.equal(s.stopped, true, 'the replacement reached that step');
     await s.restart();
     lands(s.chain);
+    if (waits) {
+      const before = s.counts();
+      assert.deepEqual([await s.ask(), await s.ask(), s.counts()], ['signer_lane_busy', 'signer_lane_busy', before], 'nothing is signed or sent before the proof');
+      await closeAndAdvance(s);
+    }
     await s.ask();
     await s.ask();
     const replaced = [...new Set(s.chain.broadcasts.map(({ hash }) => hash))];
     assert.deepEqual([replaced.length, s.records(), s.counts().signatures, s.counts().deliveries], [2, [replaced[1]], signatures, 1]);
   });
 }
+
 
 test('a replacement stopped before the agent kept its answer is sent again as the same bytes, not refused as unknown', async (t) => {
   const s = await evidenceSeller(t);
@@ -186,10 +231,11 @@ test('a record that lands after its replacement was sent is the one record of th
   const { logicalAddress } = evidenceOf('a');
   const answer = await s.journal.ensureEvidence({ ...evidenceOf('a'), expectedJournalId: s.journal.journalId, authorize: () => true, attempt: { outcome: 'sent', answer: { status: 'submitted', txHash: second } } });
   assert.deepEqual([answer, (await s.journal.readSignedProjection({ logicalAddress })).hash, s.chain.broadcasts.length], [{ status: 'applied', txHash: first }, first, 2]);
+  // The replacement that was sent holds the signer until its own end is proven, also when its number is used.
   lands(s.chain);
+  await staysHeld(s, 'b', 'signer_lane_busy', { signatures: 2, sends: 2, records: 0, deliveries: 0 });
   await s.ask('b');
-  await s.ask('b');
-  assert.deepEqual(s.counts('b'), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
+  assert.deepEqual([s.order('b').error?.code, s.counts('b')], ['signer_lane_busy', { signatures: 2, sends: 2, records: 0, deliveries: 0 }]);
 });
 
 test('two records of one order that both show as executed count as one', async (t) => {
@@ -206,24 +252,124 @@ test('two records of one order that both show as executed count as one', async (
   assert.deepEqual([s.records().length, s.counts().deliveries, s.counts().signatures], [2, 1, 2]);
 });
 
-test('a record whose number another transaction used is signed again at the next number, once the history shows which one', async (t) => {
+async function checkUsedNumber(s) {
+  const answers = [];
+  for (const request of ['the first request', 'the second request']) {
+    answers.push(await s.ask());
+    assert.deepEqual(s.counts(), ONE_SIGNED, request);
+  }
+  await staysHeld(s, 'b', 'signer_lane_busy', ONE_SIGNED);
+  assert.deepEqual(s.chain.broadcasts.map(({ content }) => content.nonce), [1]);
+  assert.deepEqual(answers, ['submitted', 'submitted']);
+}
+
+test('a record whose number another transaction used stays held and is not signed again, also once the history shows which one', async (t) => {
   const s = await evidenceSeller(t);
   drops(s.chain);
   await s.ask();
+  assert.deepEqual(s.counts(), ONE_SIGNED);
   s.chain.spend();
   lands(s.chain);
   for (const history of [{ result: 503, response: null }, { result: 200, response: 'TEST-no-list' }, { result: 200, response: [] }]) {
     s.chain.reply = (message) => (message === 'getTransactionHistory' ? { require_reply: false, extra: null, ...history } : undefined);
     s.chain.onConfirm = () => 'busy';
     await s.ask();
+  assert.deepEqual(s.counts(), ONE_SIGNED);
     await s.ask('b');
     assert.deepEqual([s.order('b').error.code, s.counts()], ['signer_lane_busy', { signatures: 1, sends: 1, records: 0, deliveries: 0 }], JSON.stringify(history));
   }
   s.chain.reply = () => {};
   s.chain.onConfirm = () => {};
+  await checkUsedNumber(s);
+});
+
+test('a retained record waits for its own proof before one signature at the next number', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.spend();
+  lands(s.chain);
+  s.chain.onConfirm = () => 'busy';
+  for (const history of [{ result: 503, response: null }, { result: 200, response: 'TEST-no-list' }, { result: 200, response: [] }, null]) {
+    s.chain.reply = (message) => (history !== null && message === 'getTransactionHistory' ? { require_reply: false, extra: null, ...history } : undefined);
+    await s.ask();
+    await s.ask('b');
+    assert.deepEqual([s.order('b').error.code, s.counts()], ['signer_lane_busy', { signatures: 1, sends: 1, records: 0, deliveries: 0 }], JSON.stringify(history));
+  }
+  s.chain.onConfirm = () => {};
+  await s.restart();
+  await s.ask();
+  assert.deepEqual([s.counts().signatures, s.records(), new Set(s.chain.broadcasts.map(({ hash }) => hash)).size], [1, [], 1], 'after a restart too');
+  await closeAndAdvance(s);
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
   await s.ask();
   await s.ask();
   assert.deepEqual([s.counts(), s.chain.broadcasts.map(({ content }) => content.nonce)], [{ signatures: 2, sends: 2, records: 1, deliveries: 1 }, [1, 2]]);
+});
+
+test('a closed record whose number another transaction then used is replaced exactly once, at the next number, when its own window is read to the end', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.head = CLOSE_AT;
+  await s.ask('b');
+  s.chain.spend();
+  lands(s.chain);
+  s.chain.head = OVER - 1;
+  await s.ask();
+  assert.deepEqual(s.counts().signatures, 1, 'one block before the end it is held');
+  s.chain.head = OVER;
+  for (let request = 0; request < 3; request += 1) await s.ask();
+  assert.deepEqual([s.counts(), s.chain.broadcasts.map(({ content }) => content.nonce)], [{ signatures: 2, sends: 2, records: 1, deliveries: 1 }, [1, 2]]);
+});
+
+// What a node may answer while the window of a record is read, each of which leaves the record held.
+const LAST_READ = (data) => data?.blockNumber === OVER;
+const block = (response) => ({ result: 200, response, require_reply: false, extra: null });
+const UNPROVEN = [
+  { title: 'a block of its window is not there', reply: (message, data) => (message === 'getBlockByNumber' && data.blockNumber === CLOSE_AT + 3 ? block(null) : undefined) },
+  { title: 'a block of its window cannot be read', reply: (message, data) => (message === 'getBlockByNumber' && data.blockNumber === CLOSE_AT + 3 ? { ...block(null), result: 500 } : undefined) },
+  { title: 'a block of its window does not follow the one before it',
+    reply: (message, data) => (message === 'getBlockByNumber' && data.blockNumber === CLOSE_AT + 3 ? block({ number: data.blockNumber, hash: 'c'.repeat(64), status: 'confirmed', content: { previousHash: 'd'.repeat(64), ordered_transactions: [] } }) : undefined) },
+  { title: 'the node reports another build at the end of the read',
+    reply: (message, data, s) => { if (message === 'getBlockByNumber' && LAST_READ(data)) s.chain.room10 = false; } },
+  { title: 'the connection changes between two reads',
+    reply: (message, data, s) => { if (message === 'getBlockByNumber' && LAST_READ(data)) s.chain.connection = `TEST-connection-${s.chain.broadcasts.length}-later`; } },
+  { title: 'the seller restarts between two reads', restart: true,
+    reply: (message, data) => { if (message === 'getBlockByNumber' && LAST_READ(data)) throw new Error('TEST-the process stopped'); } },
+];
+for (const { title, reply, restart = false } of UNPROVEN) {
+  test(`a record stays held while ${title}, and is replaced exactly once after a full read`, async (t) => {
+    const s = await evidenceSeller(t);
+    drops(s.chain);
+    await s.ask();
+    await closeAndAdvance(s);
+    s.chain.reply = (message, data) => reply(message, data, s);
+    await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+    s.chain.reply = () => undefined;
+    s.chain.room10 = true;
+    if (restart) await s.restart();
+    lands(s.chain);
+    for (let request = 0; request < 3; request += 1) await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+  });
+}
+
+test('a held record that appears in a block later is the one record of the order, also after another transaction used its number', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  await closeAndAdvance(s);
+  s.chain.reply = (message) => (message === 'getNetworkInfo' ? { result: 500, response: null, require_reply: false, extra: null } : undefined);
+  await s.ask();
+  s.chain.reply = () => undefined;
+  const [first] = s.chain.broadcasts;
+  s.chain.record(first, 'confirmed', s.chain.head);
+  s.chain.spend();
+  lands(s.chain);
+  for (let request = 0; request < 3; request += 1) await s.ask();
+  assert.deepEqual([s.records(), [...s.order('a').deliveries], s.counts().signatures, s.chain.broadcasts.length], [[first.hash], [first.hash], 1, 1]);
 });
 
 test('a record whose number another write for the same address used is never signed again', async (t) => {
@@ -232,6 +378,10 @@ test('a record whose number another write for the same address used is never sig
   await s.ask();
   const { to, data } = s.chain.broadcasts[0].content;
   s.chain.spend({ type: 'storageProgram', to, data: ['storageProgram', { ...data[1], metadata: { logicalAddress: 'TEST-other' } }] });
+  await checkUsedNumber(s);
+  s.chain.onConfirm = () => 'busy';
+  for (let request = 0; request < 2; request += 1) await s.ask();
+  await closeAndAdvance(s);
   assert.equal(await s.ask(), 'wallet_journal_conflict');
   assert.match(s.order('a').error.message, /another write for the same address/);
   assert.equal(await s.ask(), 'wallet_journal_conflict');
@@ -329,7 +479,8 @@ test('a record signed before the switch of the signature form is held until prov
 
 // The claims of one paid order on a slow node, with the times of the production host: 45 s for one wallet read, a lease of 300 s, and an
 // ask of the operator that ends 90 s before the lease does.
-const LEASE_MS = 300_000, ASK_MARGIN_MS = 90_000, WALLET_READ_MS = 45_000, SLOW_READ_MS = 1_400, HELD_READ_MS = 2_000;
+const LEASE_MS = 300_000, ASK_MARGIN_MS = 90_000, WALLET_READ_MS = 45_000, SLOW_READ_MS = 400, SLOWER_READ_MS = 1_400, HELD_READ_MS = 2_000;
+const ONE_SIGNED = { signatures: 1, sends: 1, records: 0, deliveries: 0 };
 const HELD = 'wallet_journal_conflict', THREE_SIGNED = { signatures: 3, sends: 3, records: 0, deliveries: 0 }, DELIVERED = { signatures: 4, sends: 4, records: 1, deliveries: 1 };
 
 /**
@@ -373,13 +524,23 @@ for (const { title, ...state } of [
   { title: 'the third one ended, the earlier numbers used by other writes', used: 2, live: false },
   { title: 'all three numbers used by other writes', used: 3 },
 ]) {
-  test(`at 1.4 s per read a claim over a record replaced twice ends inside its lease and the time kept after the operator's answer: ${title}`, async (t) => {
+  test(`at 0.4 s per read a claim over a record replaced twice ends inside its lease and the time kept after the operator's answer: ${title}`, async (t) => {
     const { s, claim } = await slowClaims(t, state);
     const { answer, ms, afterAskMs } = await claim();
     assert.equal(answer, 'submitted');
     assert.ok(afterAskMs !== null && afterAskMs <= ASK_MARGIN_MS, `${afterAskMs} ms after the operator's answer`);
     assert.ok(ms <= LEASE_MS, `${ms} ms in all`);
     assert.deepEqual(s.counts(), DELIVERED);
+  });
+}
+
+for (const live of [true, false]) {
+  test(`at 1.4 s per read a claim over a record replaced twice is held inside its lease before the operator is asked, and nothing is signed: the third one ${live ? 'live' : 'ended'}`, async (t) => {
+    const { s, node, claim } = await slowClaims(t, { live });
+    node.readMs = SLOWER_READ_MS;
+    const { ms, afterAskMs } = await claim();
+    assert.ok(ms <= LEASE_MS, `${ms} ms in all`);
+    assert.deepEqual([afterAskMs, s.counts()], [null, THREE_SIGNED]);
   });
 }
 
@@ -438,7 +599,7 @@ test('every qualified node build without referenceBlockRoom10 is matched by the 
   assert.deepEqual(QUALIFIED_NODE_BUILDS.map(({ commit }) => commit), ['e6af8f4023fa4e77f482503dae97f1ca00834bf9']);
 });
 
-test('after the signature switch a proven spend of the first number permits one record at the next number and one delivery', async (t) => {
+test('after the signature switch the original proof permits one record at the next number and one delivery', async (t) => {
   const s = await evidenceSeller(t);
   drops(s.chain);
   await s.ask();
@@ -451,6 +612,8 @@ test('after the signature switch a proven spend of the first number permits one 
   assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
 
   s.chain.reply = () => {};
+  await closeAndAdvance(s);
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
   await s.ask();
   await s.ask();
   assert.deepEqual(s.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
@@ -458,4 +621,294 @@ test('after the signature switch a proven spend of the first number permits one 
   assert.deepEqual([first.content.nonce, next.content.nonce], [1, 2]);
   assert.equal(first.signature.data, signText(first.hash));
   assert.equal(next.signature.data, signText(signatureDomainPrefix(1) + next.hash));
+});
+
+// Keep the refusal in a seller checkpoint while the wallet's actual reservation changes underneath it.
+async function savedWait(s) {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdirSync } = await import('node:fs');
+  const { paymentAnchorError } = await import('../src/dacs/payment-evidence-refusal.mjs');
+  const { withEvidenceWait } = await import('../src/cli/payment-evidence-wait.mjs');
+  const { isNativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+  const { jobId } = evidenceOf('b'), anchorError = paymentAnchorError(s.order('b').error);
+  const session = { jobId, nativeEvidenceWork: { anchorOutcome: 'not-sent', anchorError } };
+  mkdirSync(join(s.directory, 'seller'));
+  const db = new DatabaseSync(join(s.directory, 'seller', 'seller-state.sqlite'));
+  try {
+    db.exec('CREATE TABLE seller_jobs (job TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL)');
+    db.prepare('INSERT INTO seller_jobs VALUES (?,?,?)').run(jobId, 1, JSON.stringify({ payload: { body: { session } } }));
+  } finally { db.close(); }
+  return async () => withEvidenceWait(s.directory, { state: 'free' }, await s.wallet.journal.entries(), isNativeWalletLaneKey).paymentWait;
+}
+
+// The node leaves the blocking status request unanswered. Its normal HTTP deadline ends the read.
+// The test timer keeps the event loop alive while the unreferenced deadline runs.
+async function askDuringSilence(s, hash) {
+  let timer, reads = 0;
+  s.chain.reply = (message, data) => {
+    if (message !== 'getTransactionStatus' || data.hash !== hash) return;
+    reads++;
+    return new Promise(() => {});
+  };
+  try {
+    const limit = new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('TEST-status read did not end')), 20_000); });
+    assert.equal(await Promise.race([s.ask('b'), limit]), 'signer_lane_busy');
+    assert.equal(reads, 1);
+    assert.equal(s.order('b').error.cause.kind, 'timeout');
+    assert.equal(s.order('b').error.details.hash, hash);
+    assert.equal((await s.wallet.reservation()).active.signed.txHash, hash);
+    assert.equal(await s.journal.readSignedProjection({ logicalAddress: evidenceOf('b').logicalAddress }), null);
+    assert.deepEqual(s.counts('b'), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  } finally { clearTimeout(timer); }
+}
+
+for (const outcome of ['proves expiry', 'confirms inclusion', 'stays silent across restart']) {
+  test(`evidence waits through a node read deadline and the node ${outcome}`, async t => {
+    const s = await evidenceSeller(t), original = s.wallet;
+    drops(s.chain);
+    assert.equal(await s.ask('a'), 'submitted');
+    const [{ hash }] = s.chain.broadcasts, waiting = { jobId: evidenceOf('b').jobId, hash };
+    await askDuringSilence(s, hash);
+    const status = await savedWait(s);
+    assert.deepEqual(await status(), waiting);
+    if (outcome === 'stays silent across restart') {
+      s.chain.later(100);
+      await s.restart();
+      assert.notEqual(s.wallet, original);
+      assert.deepEqual(await status(), waiting);
+      await askDuringSilence(s, hash);
+      assert.deepEqual(await status(), waiting);
+      return;
+    }
+    s.chain.reply = () => undefined;
+    if (outcome === 'confirms inclusion') s.chain.land(hash);
+    else {
+      s.chain.later(50);
+      assert.equal(await s.ask('b'), 'signer_lane_busy');
+      assert.equal((await s.wallet.reservation()).active.signed.closed.block.number, FIRST_BLOCK + 50);
+      s.chain.later(15);
+      assert.equal(await s.ask('b'), 'signer_lane_busy');
+      assert.deepEqual(await status(), waiting);
+      assert.equal(s.counts().signatures, 1);
+      s.chain.later();
+    }
+    lands(s.chain);
+    assert.equal(await s.ask('b'), 'submitted');
+    assert.equal(s.wallet, original);
+    assert.equal(await status(), undefined);
+    assert.deepEqual(s.counts('b'), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+    assert.deepEqual(s.chain.broadcasts.map(tx => tx.content.nonce), [1, outcome === 'confirms inclusion' ? 2 : 1]);
+    assert.deepEqual(s.chain.broadcasts.map(tx => tx.content.data[1].metadata.logicalAddress), ['a', 'b'].map(label => evidenceOf(label).logicalAddress));
+  });
+}
+
+test('withEvidenceWait ignores a free transport row matching the blocking hash', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const { mkdirSync, mkdtempSync, rmSync } = await import('node:fs');
+  const { tmpdir } = await import('node:os');
+  const { withEvidenceWait } = await import('../src/cli/payment-evidence-wait.mjs');
+  const { isNativeWalletLaneKey, nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+  const dir = mkdtempSync(join(tmpdir(), 'pe-wait-free-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(join(dir, 'seller'));
+  const hash = 'f'.repeat(64), jobId = evidenceOf('b').jobId;
+  const db = new DatabaseSync(join(dir, 'seller', 'seller-state.sqlite'));
+  try {
+    db.exec('CREATE TABLE seller_jobs (job TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL)');
+    const session = { jobId, nativeEvidenceWork: { anchorOutcome: 'not-sent', anchorError: { code: 'signer_lane_busy', blockingHash: hash } } };
+    db.prepare('INSERT INTO seller_jobs VALUES (?,?,?)').run(jobId, 1, JSON.stringify({ payload: { body: { session } } }));
+  } finally { db.close(); }
+  const lane = nativeWalletLaneKey({ network: 'testnet', chainIdentity: 'a'.repeat(64) }, `0x${'1'.repeat(64)}`);
+  const freeRow = { hash, nonce: 1, stage: 'observed' };
+  const result = withEvidenceWait(dir, { state: 'free' }, [[lane, freeRow], [`devnet/native-transfer/${hash}`, freeRow]], isNativeWalletLaneKey);
+  assert.equal(result.state, 'free');
+  assert.equal(result.paymentWait, undefined);
+});
+
+test('a paid order waits for confirmation of its saved record and reports the hold once', async (t) => {
+  const { withEvidenceWait } = await import('../src/cli/payment-evidence-wait.mjs');
+  const s = await evidenceSeller(t), { chain } = s, handle = chain.handle;
+  const messages = [], write = process.stderr.write;
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  t.mock.method(process.stderr, 'write', function capture(text, ...rest) {
+    if (String(text).startsWith('Seller wallet held.')) messages.push(String(text));
+    return Reflect.apply(write, this, [text, ...rest]);
+  });
+  // A complete refusal names the exact projection.
+  refuses(chain);
+  chain.handle = async (body) => {
+    const reply = await handle(body), call = body.params[0];
+    if (call.extra === 'confirmTx' && reply.response.data.valid === false) reply.response.data.transaction = call.data;
+    return reply;
+  };
+  assert.equal(await s.ask(), 'confirm_rejected');
+  const [signed] = chain.confirms, rows = await s.wallet.journal.entries();
+  const status = () => {
+    copyFileSync(join(s.directory, 'evidence.sqlite'), join(s.directory, 'seller-payment-evidence.sqlite'));
+    return withEvidenceWait(s.directory, { state: 'free' }, rows, () => false);
+  };
+  assert.deepEqual(status(), { state: 'held', write: { kind: 'SettlementEvidence', hash: signed.hash,
+    nonce: signed.content.nonce, tries: 0, lastTryAt: at, reason: 'confirmation_refused' } });
+  for (let count = 0; count <= 9; count++) {
+    const due = at + Math.min(600_000 * 2 ** count, 86_400_000);
+    const passes = s.operations.length;
+    at = due - 1;
+    if (count === 1) await s.restart();
+    assert.equal(await s.ask(), 'confirm_rejected');
+    assert.deepEqual([s.operations.length, chain.confirms.length], [passes, count + 1]);
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 0, records: 0, deliveries: 0 });
+    at = due;
+    assert.equal(await s.ask(), 'confirm_rejected');
+    assert.equal(chain.confirms.length, count + 2);
+    assert.deepEqual(chain.confirms.at(-1), signed);
+  }
+  assert.equal(messages.length, 1);
+  assert.match(messages[0], /refused confirmation/);
+  assert.ok(messages[0].includes(signed.hash));
+  await s.ask('b');
+  assert.equal(s.order('b').error.code, 'signer_lane_busy');
+  at += 86_400_000;
+  chain.onConfirm = () => {};
+  await s.ask();
+  assert.equal(await s.ask(), 'recorded');
+  assert.deepEqual(chain.broadcasts, [signed]);
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 1, deliveries: 1 });
+  assert.equal(status().write, undefined);
+});
+
+test('after the signature switch an immediate spend of the first number, shown or not, permits no record at the next number and no delivery', async (t) => {
+  const s = await evidenceSeller(t);
+  drops(s.chain);
+  await s.ask();
+  s.chain.spend();
+  s.chain.activationHeight = FIRST_BLOCK + 2;
+  s.chain.head = s.chain.activationHeight;
+  lands(s.chain);
+  s.chain.reply = message => message === 'getTransactionHistory' ? { result: 503, response: null, require_reply: false, extra: null } : undefined;
+  assert.equal(await s.ask(), 'wallet_journal_conflict');
+  assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+
+  s.chain.reply = () => {};
+  await staysHeld(s, 'a', 'wallet_journal_conflict', { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  await staysHeld(s, 'b', 'signer_lane_busy', { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  const [first, next] = s.chain.broadcasts;
+  assert.deepEqual([first.content.nonce, next], [1, undefined]);
+  assert.equal(first.signature.data, signText(first.hash));
+});
+
+
+/**
+ * A seller whose order had its record replaced twice, with the third one over too: still live, or ended when `live` is false. Other writes
+ * took the numbers of the first `used` records: from the first of them on the order is held, and no other record is signed for it.
+ * `claim(atAsk)` is one payment claim, with the agent's own reads around the journal's and
+ * `atAsk()` run while the operator is asked. It resolves `{ answer, ms, afterAskMs }`: how long it ran, and how long after the operator's
+ * answer (null when the operator was not asked).
+ */
+async function claimsBeforeRelease(t, { live = true, used = 0, readMs = 1_400 }) {
+  const s = await evidenceSeller(t, { readTimeoutMs: WALLET_READ_MS }), node = slowNode(t, s, readMs);
+  const runPaymentClaim = createPaymentAskTurns({ keepMs: LEASE_MS, monotonic: () => node.now });
+  drops(s.chain);
+  for (let signed = 1; signed <= 3; signed += 1) {
+    const held = used > 0 && signed > 1, answer = await s.ask();
+    assert.equal(answer, held ? HELD : 'submitted', `request ${signed}`);
+    await closeAndAdvance(s);
+    if (signed <= used || (signed === 3 && !live)) {
+      const reconciled = s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt: { outcome: 'sent', answer: s.order('a').answer } });
+      if (held) await assert.rejects(reconciled, { code: HELD }); else assert.equal((await reconciled).status, 'unsigned');
+    }
+    if (signed <= used) s.chain.spend();
+  }
+  assert.deepEqual(s.counts(), used > 0 ? ONE_SIGNED : THREE_SIGNED);
+  lands(s.chain);
+  async function claim(atAsk = () => {}) {
+    const from = node.now;
+    let answeredAt = null;
+    s.approval.script.push(() => { atAsk(); answeredAt = node.now; });
+    const answer = await node.run(() => runPaymentClaim({ jobId: evidenceOf('a').jobId, asks: true, windowMs: () => from + LEASE_MS - ASK_MARGIN_MS - node.now }, async () => {
+      await node.reads(5);
+      const code = await s.ask('a', { recheck: () => node.reads(4) });
+      await node.reads(4);
+      return code;
+    }));
+    s.approval.script.length = 0;
+    return { answer, ms: node.now - from, afterAskMs: answeredAt === null ? null : node.now - answeredAt };
+  }
+  return { s, node, claim };
+}
+
+for (const { title, ...state } of [
+  { title: 'the third one live, all signed with one number', readMs: 1_200 },
+  { title: 'the third one ended, all signed with one number', live: false },
+  { title: 'two numbers used, the third request not reconciled', used: 2 },
+  { title: 'two numbers used, the third request reconciled', used: 2, live: false },
+  { title: 'three numbers used', used: 3 },
+]) {
+  if (state.used) {
+    test(`at 1.4 s per read a claim over a record whose number another write used ends inside its lease, held before the operator is asked: ${title}`, async (t) => {
+      const { s, claim } = await claimsBeforeRelease(t, state);
+      for (const read of ['the first claim', 'the second claim']) {
+        const { answer, ms, afterAskMs } = await claim();
+        assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, ONE_SIGNED], read);
+        assert.ok(ms <= LEASE_MS, `${read}: ${ms} ms in all`);
+      }
+    });
+    continue;
+  }
+  test(`at ${(state.readMs ?? 1_400) / 1_000} s per read a claim over a record replaced twice ends inside its lease and the time kept after the operator's answer: ${title}`, async (t) => {
+    const { s, claim } = await claimsBeforeRelease(t, state);
+    const { answer, ms, afterAskMs } = await claim();
+    assert.equal(answer, 'submitted');
+    assert.ok(afterAskMs !== null && afterAskMs <= ASK_MARGIN_MS, `${afterAskMs} ms after the operator's answer`);
+    assert.ok(ms <= LEASE_MS, `${ms} ms in all`);
+    assert.deepEqual(s.counts(), DELIVERED);
+  });
+}
+
+test('a claim over a record whose number another write used is held before the operator is asked, on a slow node and on a faster one', async (t) => {
+  const { s, node, claim } = await claimsBeforeRelease(t, { used: 3 });
+  node.readMs = 4_000;
+  const { answer, ms, afterAskMs } = await claim();
+  assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, ONE_SIGNED]);
+  assert.ok(ms <= LEASE_MS, `${ms} ms`);
+  node.readMs = 1_400;
+  const second = await claim();
+  assert.deepEqual([second.answer, second.afterAskMs, s.counts()], [HELD, null, ONE_SIGNED]);
+});
+
+for (const used of [0, 2]) {
+  test(`the proofs that let a replacement be signed are made after the operator's answer: one that is unclear ${used ? 'before it, because its number is used, is held without asking' : 'by then signs nothing'}`, async (t) => {
+    // At one unused number the newest ended record's proof stands for the earlier ones too, so that one turns unclear.
+    const { s, claim } = await claimsBeforeRelease(t, used ? { used } : { live: false }), proven = s.chain.broadcasts.at(-1);
+    const { answer, afterAskMs } = await claim(() => {
+      s.chain.reply = (message, data) => (message === 'getTransactionStatus' && data.hash === proven.hash ? { result: 500, response: null, require_reply: false, extra: null } : undefined);
+    });
+    assert.equal(answer, HELD);
+    assert.match(s.order('a').error.message, /no clear answer from the chain; nothing is signed again/);
+    assert.deepEqual([afterAskMs !== null, s.counts()], used ? [false, ONE_SIGNED] : [true, THREE_SIGNED]);
+    s.chain.reply = () => undefined;
+    assert.equal((await claim()).answer, used ? HELD : 'submitted');
+    assert.deepEqual(s.counts(), used ? ONE_SIGNED : DELIVERED);
+  });
+}
+
+test('the saved confirmation wait also paces a dropped evidence CREATE on an unbounded build', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_793_102_400_000 });
+  const s = await evidenceSeller(t), { chain } = s;
+  chain.rule = 'old';
+  chain.room10 = false;
+  drops(chain);
+  const counts = () => [s.counts().signatures, chain.confirms.length, chain.broadcasts.length];
+  assert.equal(await s.ask(), 'submitted');
+  chain.later(12);
+  for (const restart of [false, true]) {
+    if (restart) await s.restart();
+    await s.ask();
+    await s.ask();
+    assert.deepEqual(counts(), [1, 1, 1]);
+  }
+  t.mock.timers.tick(86_400_000);
+  await s.ask();
+  assert.deepEqual(counts(), [1, 2, 2]);
+  assert.deepEqual(chain.broadcasts[1], chain.broadcasts[0]);
 });

@@ -54,7 +54,7 @@ export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(di
  * `agree` and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, `sent()` lists
  * the artifact kind of each CREATE the node was sent, and `stop()` closes the seller and gives its lock back, for a later start in this test.
  */
-export async function openSignLineWorld(t, files, { open = false, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
+export async function openSignLineWorld(t, files, { open = false, deployment = null, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
   const signer = await mnemonicSigner(), purchases = new Map(), state = { pin: null };
   const inputs = { address: `0x${signer.claim.slice(CLAIM_PREFIX.length)}`, seller: signer.claim, sourceBinding: { ...buyerBindingBase },
     artifactAuthority: sellerPublications().demoArtifactPublication.authority, listingPin: () => state.pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
@@ -71,7 +71,7 @@ export async function openSignLineWorld(t, files, { open = false, limits = {}, n
   const node = replayNode(files.stateFile);
   script?.(node);
   const world = await roomWorld(t, { directory: files.directory, node, ...(stopped ? { stopped } : {}),
-    options: { approve, approvalMode: 'policy', journalMode: open ? 'open' : 'create' } });
+    options: { ...deployment, approve, approvalMode: 'policy', clock: { now }, journalMode: open ? 'open' : 'create' } });
   const finalize = world.finalize;
   world.finalize = async (...args) => {
     const finalized = await finalize(...args);

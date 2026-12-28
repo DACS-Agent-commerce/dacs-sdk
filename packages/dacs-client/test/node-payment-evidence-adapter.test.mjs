@@ -94,7 +94,7 @@ test("every unsigned exit retires the reservation, keeps the floor and releases 
   let late;
   const unsignedExits = {
     'approval refusal': { arrange: () => w.approval.script.push('refuse'), code: 'user_rejected' },
-    'approval throw': { arrange: () => w.approval.script.push('throw'), code: 'user_rejected', cause: /TEST-approval-failed/ },
+    'approval throw': { arrange: () => w.approval.script.push('throw'), code: 'approval_required', cause: /TEST-approval-failed/ },
     'approval answer for other bytes': { arrange: () => w.approval.script.push('other-text'), code: 'approval_mismatch' },
     'approval mutating its request': { arrange: () => w.approval.script.push('mutate'), code: 'approval_mismatch' },
     'fee read failure': { arrange: () => sdkMessage(w, 'getNetworkParameters', () => { throw new Error('TEST-fee-read-failed'); }), cause: /TEST-fee-read-failed/ },
@@ -160,10 +160,40 @@ test("an abort while prepare has not settled keeps the reservation as signer_res
   assert.equal(signed.nonce, FIRST_NONCE); assertNothingSent(w);
 });
 
+for (const [expected, reasons] of [
+  ['approval_required', ['sign-authorization-open', 'hourly-write-limit', 'hourly-dem-limit', 'operator-fee-budget', 'job-write-limit', 'write-fee-cap']],
+  ['user_rejected', ['manual-declined', 'payment-tx', 'request-changed', 'unknown-policy-reason']],
+]) {
+  test(`a payment evidence policy refusal keeps its cause and reports ${expected}`, async t => {
+    const w = await adapterWorld(t), input = evidenceInput(w);
+    for (const reason of reasons) {
+      const cause = Object.assign(new Error('TEST policy'), { code: 'approval_refused', reason });
+      w.approval.script.push(() => { throw cause; });
+      await assert.rejects(w.adapter.approveAhead(input), error => error.code === expected && error.cause === cause, reason);
+      assert.equal((await recordOf(w)).active, null);
+      assert.equal(w.innerSigns.length, 0);
+      assertNothingSent(w);
+    }
+  });
+}
+
+test('an ahead approval distinguishes an explicit refusal from a ledger failure', async t => {
+  const w = await adapterWorld(t), input = evidenceInput(w);
+  for (const [code, expected] of [['approval_refused', 'user_rejected'], ['user_rejected', 'user_rejected'],
+    ['operator_closing', 'operator_closing'], ['EIO', 'approval_required']]) {
+    const cause = Object.assign(new Error('TEST approval'), { code });
+    w.approval.script.push(() => { throw cause; });
+    await assert.rejects(w.adapter.approveAhead(input), error => error.code === expected && error.cause === cause);
+    assert.equal((await recordOf(w)).active, null);
+    assert.equal(w.innerSigns.length, 0);
+    assertNothingSent(w);
+  }
+});
+
 test("a committed preparation whose answer was lost is released by its exact request; a lookup that cannot decide keeps the reservation until recovery", async t => {
   const w = await adapterWorld(t), input = evidenceInput(w);
   w.approval.script.push('commit-then-throw');
-  await assert.rejects(signIn(w, input), error => codes(error).includes('user_rejected'));
+  await assert.rejects(signIn(w, input), error => codes(error).includes('approval_required'));
   assert.deepEqual(releasedIds(w), ['TEST-ledger-1']); assert.equal((await recordOf(w)).active, null);
   w.approval.script.push('commit-then-throw'); w.approval.lookupDown = true;
   await assert.rejects(signIn(w, input), { code: 'approval_lookup_refused' });
@@ -200,23 +230,35 @@ function failingJournal() {
   return { faults, wrap };
 }
 
-test("a failed store of the signed bytes returns nothing: a read-back that proves it did not commit retires the reservation, and an unreadable one keeps it as signer_reservation_uncertain", async t => {
-  const { faults, wrap } = failingJournal(), w = await adapterWorld(t, { journalWrap: wrap }), input = evidenceInput(w);
-  const storesBytes = (key, value) => key.startsWith(RECORD_KEY_PREFIX) && value?.active?.signed;
-  Object.assign(faults, { failPut: storesBytes, failed: false });
-  await assert.rejects(signIn(w, input), /TEST-put-failed/);
-  assert.equal((await recordOf(w)).active, null, 'a proven unstored result retires the reservation'); assert.deepEqual(releasedIds(w), ['TEST-ledger-1']);
-  Object.assign(faults, { failPut: storesBytes, failed: false, getDown: true });
-  await assert.rejects(signIn(w, input), error => error.code === 'signer_reservation_uncertain' && /TEST-put-failed/.test(error.cause?.message));
-  Object.assign(faults, { failPut: null, getDown: false });
-  const kept = await recordOf(w);
-  assert.deepEqual([kept.active.approvalId, kept.active.signed], ['TEST-ledger-2', null], 'the undecided reservation is kept');
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], 'nothing is released while the result is undecided');
-  await assert.rejects(signIn(w, input), { code: 'signer_reservation_uncertain' });
-  await w.restart();
-  assert.deepEqual(releasedIds(w), ['TEST-ledger-1', 'TEST-ledger-2']);
-  assert.equal((await signIn(w, input)).nonce, FIRST_NONCE); assertNothingSent(w);
-});
+for (const getDown of [false, true]) {
+  test(`a failed store of signed bytes holds the key call with ${getDown ? 'unavailable' : 'available'} journal readback`, async t => {
+    const { faults, wrap } = failingJournal(), w = await adapterWorld(t, { journalWrap: wrap }), input = evidenceInput(w);
+    const storesBytes = (key, value) => key.startsWith(RECORD_KEY_PREFIX) && value?.active?.signed;
+    Object.assign(faults, { failPut: storesBytes, failed: false, getDown });
+    await assert.rejects(signIn(w, input), error => error.code === 'signer_reservation_uncertain'
+      && causeChain(error).some(link => /TEST-put-failed/.test(link.message)));
+    Object.assign(faults, { failPut: null, getDown: false });
+    const kept = await recordOf(w);
+    assert.deepEqual([kept.active.approvalId, kept.active.signed, kept.active.nonce], ['TEST-ledger-1', null, FIRST_NONCE]);
+    assert.deepEqual(kept.active.keyCall, { attemptId: kept.active.attemptId, nonce: FIRST_NONCE,
+      referenceBlock: kept.active.keyCall.referenceBlock, closing: null });
+    assert.ok(Number.isSafeInteger(kept.active.keyCall.referenceBlock) && kept.active.keyCall.referenceBlock >= 0);
+    assert.deepEqual(releasedIds(w), []);
+    await assert.rejects(signIn(w, input), { code: 'signer_lane_busy' });
+    assert.equal(w.signsInsideSign, 1);
+    assertNothingSent(w);
+    await w.restart();
+    assert.deepEqual(await recordOf(w), kept);
+    const before = w.signsInsideSign;
+    await assert.rejects(signIn(w, input), { code: 'signer_lane_busy' });
+    await assert.rejects(signIn(w, evidenceInput(w, 'b')), { code: 'signer_lane_busy' });
+    assert.deepEqual(await recordOf(w), kept);
+    assert.deepEqual(releasedIds(w), []);
+    assert.equal(w.signsInsideSign, before);
+    assert.equal(w.approval.prepared.length, 1);
+    assertNothingSent(w);
+  });
+}
 
 test('a malformed block height at the gate signs nothing and releases the approval', async t => {
   const w = await adapterWorld(t);
@@ -337,10 +379,15 @@ test('one evidence approval makes one key call even when the library asks twice'
       try { await Reflect.apply(sign, this, [transaction, sdkOptions]); } finally { heights.push(transaction.content.reference_block); }
       return signed;
     });
-    await assert.rejects(signIn(w, input, options), { code: 'approval_required' }, `ahead ${ahead}`);
+    // The key was called once, so its signature may exist: the refusal of the second call does not undo the first.
+    await assert.rejects(signIn(w, input, options), error => error.code === 'signer_reservation_uncertain'
+      && causeChain(error).some(link => link.code === 'approval_required'), `ahead ${ahead}`);
     twice.mock.restore();
     assert.deepEqual([heights, countsOf(w), w.innerSigns.length], [[1, 2], [1, 0, 0], 1], `ahead ${ahead}: the second height reaches no key`);
-    assert.deepEqual([(await recordOf(w)).active, releasedIds(w)], [null, ['TEST-ledger-1']], `ahead ${ahead}`);
+    const { active } = await recordOf(w);
+    assert.deepEqual([active.approvalId, active.signed, active.nonce, w.approval.prepared.length, w.approval.settlements], ['TEST-ledger-1', null, FIRST_NONCE, 1, []], `ahead ${ahead}: its one ledger line stays held`);
+    assert.deepEqual(active.keyCall, { attemptId: active.attemptId, nonce: FIRST_NONCE, referenceBlock: 1, closing: null }, `ahead ${ahead}: the first height is saved`);
+    assertNothingSent(w);
   }
 });
 
@@ -366,7 +413,30 @@ test('an ended attempt never reaches the key', async t => {
   }
 });
 
-test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature; a pre-fork CREATE signs", async t => {
+test("evidence is signed only while the node reports the OS denomination active: any other answer refuses os_denomination_required with nothing asked, signed or kept, and signed evidence is still answered and read back", async t => {
+  const reports = { inactive: { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, nodeVersion: { version: '0.9.8' } },
+    'without the fork': { forks: { signatureDomain: { activated: false } }, nodeVersion: { version: '0.9.8' } }, 'without forks': { nodeVersion: { version: '0.9.8' } },
+    'as text': { forks: { osDenomination: { activated: 'true' }, signatureDomain: { activated: false } }, nodeVersion: { version: '0.9.8' } }, unreadable: null };
+  const w = await adapterWorld(t), input = evidenceInput(w);
+  const report = info => sdkMessage(w, 'getNetworkInfo', () => { if (info === null) throw new Error('TEST-no answer'); return answerWith(info); });
+  for (const [label, info] of Object.entries(reports)) {
+    report(info);
+    await assert.rejects(signIn(w, input), { code: 'os_denomination_required' }, label);
+    await assert.rejects(w.adapter.approveAhead(input), { code: 'os_denomination_required' }, label);
+    assert.deepEqual([w.signsInsideSign, w.approval.prepared.length], [0, 0], label); assertNothingSent(w);
+    const { active, floor } = await recordOf(w);
+    assert.deepEqual([active, floor], [null, 0], `${label}: no reservation is kept`);
+  }
+  w.node.intercept = null;
+  const signed = await signIn(w, input);
+  assert.equal(signed.nonce, FIRST_NONCE); assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, '1000000000');
+  report(reports.inactive);
+  assert.deepEqual(await signIn(w, input), signed); assert.equal(w.signsInsideSign, 1);
+  applyWithoutBroadcast(w, signed);
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+});
+
+test("a fee, storage-edit or denomination change at a barrier inside the SDK's preparation refuses at the final content check before the inner signature", async t => {
   const preForkInfo = { forks: { osDenomination: { activated: false }, signatureDomain: { activated: false } }, nodeVersion: { version: '0.9.8' } };
   for (const [message, answer] of [['getNetworkParameters', { networkFee: 60, rpcFee: 0, additionalFee: 0 }], ['getNetworkParameters', { networkFee: 1, rpcFee: 1, additionalFee: 0 }],
     ['getNetworkInfo', preForkInfo]]) {
@@ -377,10 +447,6 @@ test("a fee, storage-edit or denomination change at a barrier inside the SDK's p
     assertNothingSent(w);
     assert.deepEqual(releasedIds(w), ['TEST-ledger-1'], `${message}: the approval is released`);
   }
-  const preFork = await adapterWorld(t);
-  sdkMessage(preFork, 'getNetworkInfo', () => answerWith(preForkInfo));
-  const signed = await signIn(preFork, evidenceInput(preFork));
-  assert.equal(JSON.parse(signed.signedTransaction).content.transaction_fee.network_fee, 1, 'pre-fork amounts are whole DEM numbers');
   const w = await adapterWorld(t), captured = [], original = w.nodeDemosPrototype.sign;
   t.mock.method(w.nodeDemosPrototype, 'sign', async function captureSign(rawTx, options) {
     assert.equal(Object.hasOwn(rawTx.content, 'reference_block'), false, 'the planned transaction has no height');
@@ -433,11 +499,23 @@ test("signCreate refuses signer_lane_busy while the transport lane holds an issu
   assert.equal(laneKey, nativeWalletLaneKey(TP1_APPROVED_IDENTITY_RECORD, lane.session.wallet.getPublicAccount().address), 'the adapter reads the transport\'s own lane key');
   assert.ok(!['observed', 'failed'].includes(record.stage));
   const signedBefore = lane.signsInsideSign;
+  const reads = [];
+  lane.node.intercept = row => {
+    const call = row.body?.params[0];
+    if (call?.message !== 'getTransactionStatus') return;
+    reads.push(call.data.hash);
+    throw new Error('TEST-status-unavailable');
+  };
   await assert.rejects(signIn(lane, evidenceInput(lane)), { code: 'signer_lane_busy' });
   assert.equal(lane.signsInsideSign, signedBefore, 'signer calls 0'); assert.equal(await recordOf(lane), null, 'no reservation is made');
+  assert.deepEqual(reads, [record.hash]);
+  lane.node.intercept = null;
+  assert.equal((await signIn(lane, evidenceInput(lane))).nonce, record.nonce + 1);
+  assert.equal((await lane.journal().get(laneKey)).stage, 'observed');
+  assert.equal(lane.node.broadcasts.length, 1);
 });
 
-test("a native write is refused while a stored evidence CREATE holds the signer, and goes out once the chain has used the reserved nonce", async t => {
+test("a native write is refused while a stored evidence CREATE holds the signer, also once the reserved nonce is used, and goes out once the chain shows that CREATE executed", async t => {
   const w = await adapterWorld(t), signed = await signIn(w, evidenceInput(w));
   const refused = await inPass(w, () => w.send());
   assert.equal(refused.success, false); assert.equal(refused.error.code, 'signer_lane_busy', JSON.stringify(refused));
@@ -445,12 +523,16 @@ test("a native write is refused while a stored evidence CREATE holds the signer,
   assert.equal(w.node.broadcasts.length, 0, 'the native write sent nothing');
   assert.equal((await w.journal().entries()).some(([key]) => key.startsWith('devnet/native-wallet/')), false, 'no native lane record was written');
   w.node.nonce = signed.nonce;
-  const next = { method: 'sendTransaction', params: [buildNativeTransferPayload({ from: signerOf(w), to: `0x${'2'.repeat(64)}`, amountOs: '2500000000', nonce: signed.nonce + 1, timestamp: T0, encoding: 'os-string' })] };
-  assert.equal((await inPass(w, () => w.session.wallet.request(next))).success, true);
+  const next = digit => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: signerOf(w), to: `0x${digit.repeat(64)}`, amountOs: '2500000000', nonce: signed.nonce + 1, timestamp: T0, encoding: 'os-string' })] });
+  const waiting = await inPass(w, () => w.session.wallet.request(next('2')));
+  assert.equal(waiting.success, false); assert.equal(waiting.error.code, 'signer_lane_busy', JSON.stringify(waiting));
+  assert.equal(w.node.broadcasts.length, 0, 'a used nonce does not free the signer'); assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+  applyWithoutBroadcast(w, signed);
+  assert.equal((await inPass(w, () => w.session.wallet.request(next('3')))).success, true);
   assert.equal(w.node.broadcasts.length, 1, 'the native write goes out once the signer is free');
 });
 
-test("a seller storage CREATE refused while a stored evidence CREATE holds the signer is a clean refusal that leaves no issued lane, and the next CREATE and native write go out once the chain has used the reserved nonce", async t => {
+test("a seller storage CREATE refused while a stored evidence CREATE holds the signer is a clean refusal that leaves no issued lane, and the next CREATE and native write go out once the chain shows the reserved CREATE executed", async t => {
   const createRequest = w => inPass(w, async () => w.session.wallet.request(await agreementRequest(w)));
   const nativeRequest = w => inPass(w, () => w.session.wallet.request({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: signerOf(w), to: `0x${'2'.repeat(64)}`,
     amountOs: '2500000000', nonce: w.node.nonce + 1, timestamp: T0, encoding: 'os-string' })] }));
@@ -461,6 +543,9 @@ test("a seller storage CREATE refused while a stored evidence CREATE holds the s
     assert.equal(w.node.broadcasts.length, 0, 'nothing was sent');
     assert.deepEqual((await w.journal().entries()).filter(([, row]) => row?.stage === 'broadcast-started'), [], 'no lane was left issued');
     w.node.nonce = signed.nonce;
+    assert.equal((await w.adapter.readTransactionState(signed)).state, 'pending', `${name}: a used nonce does not end the reserved CREATE`);
+    assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash);
+    applyWithoutBroadcast(w, signed);
     const sent = await next(w);
     assert.equal(sent.success, true, `${name}: ${JSON.stringify(sent)}`); assert.equal(w.node.broadcasts.length, 1, `the ${name} goes out`);
   }
@@ -508,7 +593,7 @@ const nativeLaneOrIntentKeys = async w => (await w.journal().entries()).map(([ke
 // The effect boundary's history records and the native lane and intent records.
 const sendRecords = async w => (await w.journal().entries()).filter(([key]) => key.startsWith('eb/') || key.startsWith('devnet/native-wallet/') || key.startsWith('devnet/native-transfer/'));
 
-test("a boundary refusal before the broadcast's dispatch leaves no native lane or intent record and frees the signer: an evidence CREATE right after it signs", async t => {
+test("a boundary refusal before the broadcast's dispatch leaves no native lane or intent record, and the signed write keeps its nonce: an evidence CREATE is refused signer_lane_busy, also once the chain has used it", async t => {
   const w = await adapterWorld(t);
   // The admission is withdrawn at the broadcast claim's nonce read, so the effect boundary refuses before its dispatch runs.
   w.node.intercept = row => { if (row.body?.params[0].message === 'getAddressNonce' && w.node.confirms.length > 0) { w.node.intercept = null; setPurchaseAdmission('held'); } return undefined; };
@@ -519,7 +604,12 @@ test("a boundary refusal before the broadcast's dispatch leaves no native lane o
   assert.equal(w.node.broadcasts.length, 0, 'nothing was sent');
   assert.deepEqual(await nativeLaneOrIntentKeys(w), [], 'no lane or intent record');
   assert.deepEqual(w.journal().inspectLocks(), [], 'no lock is left held');
-  assert.equal((await signIn(w, evidenceInput(w))).nonce, FIRST_NONCE, 'the evidence CREATE claims the signer at once');
+  const signedBefore = w.signsInsideSign;
+  await assert.rejects(signIn(w, evidenceInput(w)), { code: 'signer_lane_busy' });
+  assert.equal(w.signsInsideSign, signedBefore, 'signer calls 0'); assert.equal(await recordOf(w), null, 'no reservation is made');
+  w.node.nonce = FIRST_NONCE;
+  await assert.rejects(signIn(w, evidenceInput(w)), { code: 'signer_lane_busy' });
+  assert.equal(w.signsInsideSign, signedBefore, 'signer calls 0'); assert.equal(await recordOf(w), null, 'no reservation is made');
 });
 
 test("an evidence CREATE started while a native broadcast is being sent is refused journal-busy or signer_lane_busy and takes no nonce; after the send the lane refuses it signer_lane_busy", async t => {
@@ -534,8 +624,13 @@ test("an evidence CREATE started while a native broadcast is being sent is refus
   assert.equal(during.value, undefined, 'no nonce was claimed during the send');
   assert.ok(codes(during.error).some(code => ['journal-busy', 'signer_lane_busy'].includes(code)), String(codes(during.error)));
   assert.equal((await recordOf(w))?.active ?? null, null, 'no reservation is held');
+  const [sent] = w.node.broadcasts;
+  w.node.intercept = row => row.body?.params[0].message === 'getTxByHash' ? answerWith(null) : undefined;
   await assert.rejects(signIn(w, evidenceInput(w, 'b')), { code: 'signer_lane_busy' });
   assert.equal((await recordOf(w))?.active ?? null, null, 'still no reservation after the send');
+  w.node.intercept = null;
+  assert.equal((await signIn(w, evidenceInput(w, 'b'))).nonce, sent.content.nonce + 1);
+  assert.deepEqual(w.node.broadcasts.map(tx => tx.hash), [sent.hash]);
 });
 
 test("a native write whose signer an evidence CREATE reserved after the wallet's broadcast request is refused signer_lane_busy before the dispatch pass, with no boundary record and nothing transmitted", async t => {
@@ -777,8 +872,10 @@ test("malformed inclusion or an uncommitted result keeps the signer reserved unt
   const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), next = evidenceInput(w, 'b');
   applyWithoutBroadcast(w, signed);
   const serve = fields => replyFor(w, 'getTransactionStatus', () => responseOf(ok({ state: 'included', blockNumber: 1, ...fields })));
-  const invalidHeights = ['2', 2.5, Number.MAX_SAFE_INTEGER + 1, 0, null];
-  for (const fields of [
+  const invalidHeights = ['2', 2.5, 0, null], outside = Number.MAX_SAFE_INTEGER + 1;
+  const inadmissible = [{ resultCommittedInBlock: outside, checkedThroughBlock: 2 },
+    { checkedThroughBlock: outside }, { resultCommittedInBlock: 2, checkedThroughBlock: outside }];
+  const unverified = [
     { extra: true, resultCommittedInBlock: 2, checkedThroughBlock: 9 }, { blockNumber: '1' }, { state: 'failed' },
     { blockNumber: 0, resultCommittedInBlock: 1, checkedThroughBlock: 1 },
     { resultCommittedInBlock: 1, checkedThroughBlock: 9 }, { resultCommittedInBlock: 3, checkedThroughBlock: 9 },
@@ -787,11 +884,17 @@ test("malformed inclusion or an uncommitted result keeps the signer reserved unt
     ...invalidHeights.map(resultCommittedInBlock => ({ resultCommittedInBlock, checkedThroughBlock: 2 })),
     ...invalidHeights.map(checkedThroughBlock => ({ checkedThroughBlock })),
     ...invalidHeights.map(checkedThroughBlock => ({ resultCommittedInBlock: 2, checkedThroughBlock })),
-  ]) {
+  ];
+  const pendingResult = { resultCommittedInBlock: null, checkedThroughBlock: 1 };
+  for (const fields of [...unverified, ...inadmissible, pendingResult]) {
+    const start = w.node.calls.length;
     serve(fields);
     const answer = await w.adapter.readTransactionState(signed);
     assert.equal(answer.state, 'pending', JSON.stringify(fields));
-    assert.equal(w.node.calls.some(row => messageOf(row) === 'getTxByHash'), false, JSON.stringify(fields));
+    const mayRead = unverified.includes(fields);
+    const refusal = inadmissible.includes(fields) ? 'NUMBER-OUTSIDE-DACS-MAGNITUDE' : 'transaction_result_pending';
+    assert.equal(w.session.internalCauseOf(answer).code, mayRead ? 'readback_unverified' : refusal, JSON.stringify(fields));
+    assert.equal(w.node.calls.slice(start).filter(row => messageOf(row) === 'getTxByHash').length, mayRead ? 1 : 0, JSON.stringify(fields));
     assert.deepEqual(spentIds(w), []);
   }
   serve({ resultCommittedInBlock: null, checkedThroughBlock: 1 });
@@ -1457,7 +1560,7 @@ test("a broadcast that reaches its send while another holder has the signer lock
     await lockAcquired;
     return true;
   };
-  await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+  await assert.rejects(broadcastIn(w, signed), { code: 'signer_reservation_stale' });
   await holder;
   assert.equal(w.node.broadcasts.length, 0, 'no broadcastTx');
 });
@@ -1530,7 +1633,7 @@ test("a retained pre-change plan is replayed byte for byte", async t => {
   const legacyRequest = JSON.stringify({ ...asked, content: { ...asked.content, exactCreate: JSON.stringify(legacy.content.data[1]) } });
   w.approval.entries[0].requestText = legacyRequest;
   await w.journal().put(key, { ...record, revision: record.revision + 1,
-    active: { ...record.active, approvalIntent: legacyRequest, signed: { ...record.active.signed, txHash: legacy.hash, projectionText: legacyText } } });
+    active: { ...record.active, approvalIntent: legacyRequest, unsentHash: legacy.hash, signed: { ...record.active.signed, txHash: legacy.hash, projectionText: legacyText } } });
   await w.restart();
   const signaturesBefore = w.signsInsideSign, preparedBefore = w.approval.prepared.length;
   assert.deepEqual(await broadcastIn(w, { signedTransaction: legacyText, txHash: legacy.hash }), { status: 'accepted', txHash: legacy.hash });
@@ -1548,7 +1651,7 @@ test('kept bytes without a usable block height are not covered by their approval
     const { reference_block: signedHeight, ...rest } = JSON.parse(current.signedTransaction).content;
     const content = height === null ? rest : { ...rest, reference_block: height ?? signedHeight }, txHash = sha(JSON.stringify(content));
     const kept = JSON.stringify({ hash: txHash, content, signature: { type: 'ed25519', data: `0x${wallet.signBytes(Buffer.from(txHash)).toString('hex')}` } });
-    await w.journal().put(key, { ...record, revision: record.revision + 1, active: { ...record.active, signed: { ...record.active.signed, txHash, projectionText: kept } } });
+    await w.journal().put(key, { ...record, revision: record.revision + 1, active: { ...record.active, unsentHash: txHash, signed: { ...record.active.signed, txHash, projectionText: kept } } });
     await w.restart();
     const sending = broadcastIn(w, { signedTransaction: kept, txHash });
     if (sent) assert.deepEqual(await sending, { status: 'accepted', txHash }, name);
@@ -1673,6 +1776,81 @@ test("unknown transaction status decoding treats older and current 404 envelopes
   assertNothingSent(w2);
 });
 
+test('an unfinished lane names only a readable hash and reads it before an evidence approval', async t => {
+  const w = await adapterWorld(t), lane = nativeWalletLaneKey(TP1_APPROVED_IDENTITY_RECORD, signerOf(w));
+  const { binding: networkBinding } = await w.session.transport.binding({ phase: 'bind', address: signerOf(w) });
+  const hash = 'a'.repeat(64), reads = [];
+  w.node.intercept = row => {
+    const call = row.body?.params[0];
+    if (call?.message === 'getTransactionStatus') reads.push(call.data.hash);
+  };
+  for (const value of [undefined, 'unknown', [hash], hash]) {
+    const row = { stage: 'broadcast-accepted', networkBinding, nonce: 1, signedTransaction: { content: { from: signerOf(w), type: 'native' } } };
+    if (value !== undefined) row.hash = value;
+    await w.journal().put(lane, row);
+    await assert.rejects(w.adapter.approveAhead(evidenceInput(w)), error => {
+      assert.equal(error.code, 'signer_lane_busy');
+      assert.equal(error.details?.hash, value === hash ? hash : undefined);
+      return true;
+    });
+  }
+  assert.deepEqual(reads, [hash]);
+  assert.equal(await recordOf(w), null);
+  assert.equal(w.approval.prepared.length, 0);
+  assertNothingSent(w);
+});
+
+test('another evidence reservation names its signed hash and uses one evidence readback', async t => {
+  const w = await adapterWorld(t), first = await signIn(w, evidenceInput(w)), reads = [];
+  w.node.intercept = row => {
+    const call = row.body?.params[0];
+    if (call?.message !== 'getTransactionStatus') return;
+    reads.push(call.data.hash);
+    throw new Error('TEST-status-unavailable');
+  };
+  await assert.rejects(w.adapter.approveAhead(evidenceInput(w, 'b')), error =>
+    error.code === 'signer_lane_busy' && error.details?.hash === first.txHash && error.message.includes(first.txHash));
+  assert.deepEqual(reads, [first.txHash]);
+  assert.equal(w.signsInsideSign, 1);
+  assert.equal((await recordOf(w)).active.signed.txHash, first.txHash);
+  assertNothingSent(w);
+});
+
+test('only proof for the named write permits another claim and each hash is checked once', async () => {
+  const { claimEvidenceLane, keptNumber } = await import('../src/wallet/payment-evidence-intake.mjs');
+  const hash = 'a'.repeat(64), other = 'b'.repeat(64), signal = new AbortController().signal;
+  for (const [result, claims] of [
+    [{ disposition: 'included', receipt: { hash: other } }, 1],
+    [{ disposition: 'pending', hash }, 1],
+    [{ disposition: 'failed', hash, resolved: true }, 1],
+    [{ disposition: 'failed', hash, resolved: false, neverExecuted: true }, 1],
+    [{ disposition: 'failed', hash, resolved: true, consumedByHash: other }, 1],
+    [{ disposition: 'failed', hash, resolved: true, neverExecuted: true }, 2],
+    [{ disposition: 'included', receipt: { hash } }, 2],
+  ]) {
+    const calls = [];
+    let attempts = 0;
+    const reserve = async () => { attempts++; throw keptNumber(hash); };
+    const transport = { binding: async input => { calls.push(input); return result; } };
+    await assert.rejects(claimEvidenceLane(reserve, transport, 'account', signal), { code: 'signer_lane_busy' });
+    assert.equal(attempts, claims);
+    assert.deepEqual(calls, [{ phase: 'readback', address: 'account', hash }]);
+  }
+});
+
 test("no socket or DNS lookup leaves the process in the adapter suite", () => {
   assert.deepEqual(egress.attempts, []);
+});
+
+test('a native signature after ahead approval keeps its number through the evidence pass', async t => {
+  const w = await adapterWorld(t), input = evidenceInput(w);
+  const { approval } = await w.adapter.approveAhead(input);
+  const native = await inPass(w, () => w.send());
+  assert.equal(native.error.code, 'signer_lane_busy');
+  const before = w.signsInsideSign;
+  assert.ok(before > 0);
+  await assert.rejects(inPass(w, () => w.adapter.signCreate(input, { approval })), { code: 'signer_lane_busy' });
+  assert.equal(w.signsInsideSign, before);
+  assert.equal(w.node.broadcasts.length, 0);
+  assert.equal((await recordOf(w)).active, null);
 });

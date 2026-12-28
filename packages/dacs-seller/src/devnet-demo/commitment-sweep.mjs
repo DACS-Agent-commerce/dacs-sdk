@@ -63,7 +63,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         jobs.add(jobId);
         keys.add(key);
         const resolved = row.stage !== 'verified' && row.commitmentClose?.resolved;
-        if (row.stage === 'expired' || (resolved && (row.commitmentClose.observed || !(row.commitmentClose.neverRuns || row.commitmentClose.numberUsedBy)))) {
+        if (row.stage === 'expired' || (resolved && (row.commitmentClose.observed || !row.commitmentClose.neverRuns))) {
           retries.delete(key);
           confirmed.delete(key);
           if (row.stage === 'expired' && row.commitmentClose?.proven && !row.commitmentClose.resolved) {
@@ -78,12 +78,17 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         const kept = confirmed.get(key);
         if (row.stage === 'verified' || !kept || !isDeepStrictEqual(kept.row, row) || kept.contradicted?.()) withdraw(key, jobId);
         else if (!kept.contradicted) continue;
-        if (resolved || confirmed.has(key)) {
+        // Review a pending number-use decision at startup so the first node read can save a fresh close.
+        if (resolved || confirmed.has(key) || (row.stage !== 'verified' && row.commitmentClose?.numberUsedBy)) {
           reviews.push({ position, key, row });
-        } else if (row.stage === 'verified' ? row.unpaidClose?.digest : row.commitmentClose?.proven) {
+        } else if (row.stage === 'verified' && row.unpaidClose?.digest) {
+          // Revalidate the saved deadline block through the bounded reader, including on reopen.
           retries.delete(key);
-          if (!startup || row.stage === 'verified') reviews.push({ position, key, row });
-        } else if (!startup) pending.push({ position, key, row });
+          pending.push({ position, key, row });
+        } else if (!startup) {
+          // Interrupted retirement needs another node read in a timed pass.
+          pending.push({ position, key, row });
+        }
       }
       for (const jobId of ended?.keys() ?? []) if (!jobs.has(jobId)) ended.delete(jobId);
       for (const key of confirmed.keys()) if (!keys.has(key)) confirmed.delete(key);

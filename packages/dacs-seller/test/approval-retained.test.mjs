@@ -27,13 +27,13 @@ const sessionWrite=()=>requestFor({artifactKind:'Deliverable',job:JOBS[3],nonce:
 const executed=(request)=>confirmationFor(request,{executed:true});
 // The fixture's writes debit 4 DEM, and a 5 DEM write is its waivable fee-cap refusal, so its policy caps one write at 4 DEM unless a test sets another cap.
 const FIXTURE_WRITE_CAP='4000000000';
-async function ledgerFixture(t,{limits={},maxTotalOs=MAX_TOTAL_OS}={}){
+async function ledgerFixture(t,{limits={},maxTotalOs=MAX_TOTAL_OS,now=()=>T0}={}){
  const directory=await mkdtemp(join(tmpdir(),'p21b1-'));t.after(()=>rm(directory,{recursive:true,force:true}));
  const evidencePath=join(directory,'approvals.jsonl'),state={purchase:purchase(),resolved:0,hook:()=>{}};
  const resolvePurchase=async(jobId)=>{state.resolved++;await state.hook();return state.purchase&&{jobId,...state.purchase};};
  const policyInputs={address,seller,sourceBinding,artifactAuthority,listingPin:()=>pin,resolvePurchase,paymentPhaseIndex:()=>2,deliveryPhaseIndex:()=>3,deliveredPayloadHash:deliveredHashFor};
  // A restart is a new approval over the same file.
- const restart=()=>{const approval=createExactOperatorApproval({maxTotalOs,evidencePath,now:()=>T0,sellerApproval:{mode:'policy',maxWriteTotalOs:FIXTURE_WRITE_CAP,...limits},policy:policyInputs});t.after(()=>approval.stop());return approval;};
+ const restart=()=>{const approval=createExactOperatorApproval({maxTotalOs,evidencePath,now,sellerApproval:{mode:'policy',maxWriteTotalOs:FIXTURE_WRITE_CAP,...limits},policy:policyInputs});t.after(()=>approval.stop());return approval;};
  const compose=(policy,manual=()=>assert.fail('the operator was asked'))=>composeSellerApproval({mode:'policy',policy,manual});
  return {evidencePath,directory,state,restart,compose,maxTotalOs,policyInputs};
 }
@@ -654,6 +654,55 @@ test('settle(id, unknown) needs an open retained authorization, and a confirm or
 // A refusal the operator may waive: 5 DEM against the fixture's 4 DEM fee cap, so the policy refuses only write-fee-cap.
 const waivable=(options={})=>evidence({rpcFeeDem:'2',...options});
 
+for(const [cap,prior,request] of [['fee',1,waivable],['job',6,evidence]]){
+ for(const [reason,limits] of [['hourly-write-limit',{maxWritesPerHour:prior}],['hourly-dem-limit',{maxTotalOsPerHour:String(prior*4_000_000_000+1_000_000_000)}]]){
+  test(`retained sweeps wait for ${reason} before asking once about the ${cap} cap`,async t=>{
+   let at=T0,asked=0;
+   const now=()=>at,fixture=await ledgerFixture(t,{limits,now});
+   const manual=manualApprover(fixture,{now,authorize:()=>{asked++;return true;}});
+   const {retained}=fixture.compose(fixture.restart(),manual);
+   for(let nonce=1;nonce<=prior;nonce++){
+    const held=await retained.prepare(evidence({nonce}));
+    await retained.settle(bindingOf(held),'spent');
+   }
+   const before=await text(fixture.evidencePath),next=()=>request({nonce:prior+1});
+   for(const elapsed of [60_000,180_000,3_599_999]){
+    at=T0+elapsed;
+    await assert.rejects(retained.prepare(next()),{code:'approval_refused',reason});
+    assert.equal(asked,0);
+    assert.equal(await text(fixture.evidencePath),before);
+   }
+   at=T0+3_600_001;
+   const approved=await retained.prepare(next());
+   assert.equal(typeof approved.ledgerId,'string');
+   assert.deepEqual(await fixture.compose(fixture.restart()).retained.prepare(next()),bindingOf(approved));
+   assert.equal(asked,1);
+   assert.equal((await signLines(fixture.evidencePath)).length,prior+1);
+   assert.equal(heldPolicyBudget((await parsed(fixture.evidencePath)).rows,at).writes,1);
+  });
+ }
+}
+
+test('a nonce taken after the fee waiver keeps the sign gate closed through later sweeps',async t=>{
+ let at=T0,asked=0;
+ const told=waitsTold(t),now=()=>at,fixture=await ledgerFixture(t,{now}),other=fixture.restart();
+ const answer=manualApprover(fixture,{now,authorize:()=>{asked++;return true;}});
+ const {retained}=fixture.compose(fixture.restart(),async(...args)=>{
+  const yes=await answer(...args);
+  await other.authorizeRetained(evidence({job:JOBS[1]}));
+  return yes;
+ });
+ const wait=()=>assert.rejects(retained.prepare(waivable()),{code:'approval_refused',reason:'sign-authorization-open'});
+ await wait();
+ const before=await text(fixture.evidencePath);
+ for(const elapsed of [60_000,180_000,3_600_001]){at=T0+elapsed;await wait();}
+ assert.deepEqual(told(),[[JOBS[0],'write-fee-cap'],[JOBS[0],'sign-authorization-open']]);
+ assert.equal(asked,1);
+ assert.equal(await text(fixture.evidencePath),before);
+ assert.equal(await retained.open(JSON.stringify(waivable())),null);
+ assert.equal((await openSigns(fixture.evidencePath)).length,1);
+});
+
 test('a waived refusal is gated again after the operator\'s yes: a purchase that closes or becomes unpaid, or another limit reached during the answer, refuses approval_refused with its own reason, asks the operator once and appends no sign line; a waiver no caller was given is invalid_params',async t=>{
  const fixture=await ledgerFixture(t,{limits:{maxWritesPerHour:1}});let asked=0,during=async()=>{};
  const manual=manualApprover(fixture,{authorize:async()=>{asked++;await during();return true;}}),approval=fixture.compose(fixture.restart(),manual);
@@ -712,6 +761,76 @@ test('the job write limit counts a waived write once: five live writes and a six
  assert.equal(typeof (await approval.retained.prepare(waivable({nonce:7}))).ledgerId,'string','the waived sixth and its decision line count as one write');
  assert.equal(asked,3);
 });
+
+test('repeated job-write-limit and write-fee-cap refusals tell the operator once per order and reason',async t=>{
+ const prefix='seller-policy-held-write not signed for now: ',written=[],write=process.stderr.write;
+ t.mock.method(process.stderr,'write',function capture(text,...rest){written.push(String(text));return Reflect.apply(write,this,[text,...rest]);});
+ const told=()=>written.filter(line=>line.startsWith(prefix)).map(line=>JSON.parse(line.slice(prefix.length)));
+ const fixture=await ledgerFixture(t);
+ const policy=fixture.restart(),manual=manualApprover(fixture,{authorize:async()=>true}),approval=fixture.compose(policy,manual);
+ const live=[];for(let nonce=1;nonce<=5;nonce++)live.push(await approval.retained.prepare(evidence({nonce})));
+ await approval.retained.prepare(waivable({nonce:6}));
+ await assert.rejects(approval.retained.prepare(waivable({nonce:7})),error=>error.code==='approval_refused'&&error.reason==='job-write-limit');
+ await assert.rejects(approval.retained.prepare(waivable({nonce:7})),error=>error.code==='approval_refused'&&error.reason==='job-write-limit');
+ assert.deepEqual(told(),[
+  {reason:'write-fee-cap',jobId:JOBS[0],artifactKind:'SettlementEvidence'},
+  {reason:'job-write-limit',jobId:JOBS[0],artifactKind:'SettlementEvidence'},
+ ]);
+ await approval.retained.settle(bindingOf(live[0]),'released');
+ assert.equal(typeof (await approval.retained.prepare(waivable({nonce:7}))).ledgerId,'string');
+});
+
+// The lines that tell the operator which paid write is not signed for now, as `[order, reason]`.
+const waitsTold=(t)=>{
+ const prefix='seller-policy-held-write not signed for now: ',written=[],write=process.stderr.write;
+ t.mock.method(process.stderr,'write',function capture(text,...rest){written.push(String(text));return Reflect.apply(write,this,[text,...rest]);});
+ return ()=>written.filter(line=>line.startsWith(prefix)).map(line=>JSON.parse(line.slice(prefix.length))).map(({jobId,reason})=>[jobId,reason]);
+};
+
+test('payment evidence above the operator maximum tells the operator once per order, and again after a restart, with nothing asked, signed or written',async t=>{
+ const told=waitsTold(t),fixture=await ledgerFixture(t,{maxTotalOs:FIXTURE_WRITE_CAP}),orders=[waivable(),waivable({job:JOBS[1],nonce:2})];
+ const refused=async(approval)=>{
+  for(const request of [...orders,...orders])await assert.rejects(approval.retained.prepare(request),{code:'approval_refused',reason:'operator-fee-budget'});
+ };
+ const lines=[[JOBS[0],'operator-fee-budget'],[JOBS[1],'operator-fee-budget']];
+ await refused(fixture.compose(fixture.restart()));
+ assert.deepEqual(told(),lines);
+ await refused(fixture.compose(fixture.restart()));
+ assert.deepEqual(told(),[...lines,...lines]);
+ // A final refusal does not wait, so it gets no such line.
+ fixture.state.purchase=false;
+ await assert.rejects(fixture.compose(fixture.restart()).retained.prepare(evidence()),{code:'approval_refused',reason:'purchase-closed'});
+ assert.deepEqual(told(),[...lines,...lines]);
+ assert.equal(await text(fixture.evidencePath),'');
+});
+
+test('a wallet number another write holds is told to the operator once, whether it is taken before the check or during the answer',async t=>{
+ const told=waitsTold(t),fixture=await ledgerFixture(t),policy=fixture.restart();let during=async()=>{};
+ const manual=manualApprover(fixture,{authorize:async()=>{await during();return true;}}),{retained}=fixture.compose(fixture.restart(),manual);
+ const taken=(request)=>assert.rejects(retained.prepare(request),{code:'approval_refused',reason:'sign-authorization-open'});
+ await policy.authorizeRetained(evidence());
+ for(let sweep=0;sweep<2;sweep++)await taken(evidence({job:JOBS[1]}));
+ assert.deepEqual(told(),[[JOBS[1],'sign-authorization-open']]);
+ during=async()=>{await policy.authorizeRetained(evidence({job:JOBS[3],nonce:2}));};
+ for(let sweep=0;sweep<2;sweep++)await taken(waivable({job:JOBS[2],nonce:2}));
+ assert.deepEqual(told().slice(1),[[JOBS[2],'write-fee-cap'],[JOBS[2],'sign-authorization-open']]);
+ assert.equal((await signLines(fixture.evidencePath)).length,2);
+});
+
+for(const [reason,limits] of [['hourly-write-limit',{maxWritesPerHour:1}],['hourly-dem-limit',{maxTotalOsPerHour:'5000000000'}]]){
+ test(`${reason} on a paid order is told to the operator once, also when it is reached during the answer, and asks no more than its own waiver`,async t=>{
+  const told=waitsTold(t),fixture=await ledgerFixture(t,{limits}),policy=fixture.restart();let asked=0,during=async()=>{};
+  const {retained}=fixture.compose(fixture.restart(),manualApprover(fixture,{authorize:async()=>{asked++;await during();return false;}}));
+  await policy.authorizeRetained(evidence());
+  for(let sweep=0;sweep<2;sweep++)await assert.rejects(retained.prepare(secondEvidence()),{code:'approval_refused',reason:'manual-declined'});
+  assert.deepEqual([told(),asked],[[[JOBS[1],reason]],2]);
+  const other=await ledgerFixture(t,{limits}),late=other.restart();
+  const answering=other.compose(other.restart(),manualApprover(other,{authorize:async()=>{await late.authorizeRetained(evidence());return true;}}));
+  await assert.rejects(answering.retained.prepare(waivable({job:JOBS[2],nonce:3})),{code:'approval_refused',reason});
+  assert.deepEqual(told().slice(1),[[JOBS[2],'write-fee-cap'],[JOBS[2],reason]]);
+  assert.equal((await signLines(other.evidencePath)).length,1);
+ });
+}
 
 test('two retained.prepare calls for the same waived refusal share one operator answer and one sign line; two different requests for one wallet nonce, both waived, sign one and refuse the other sign-authorization-open',async t=>{
  const fixture=await ledgerFixture(t);let asked=0,open;const answered=new Promise(done=>{open=done;});

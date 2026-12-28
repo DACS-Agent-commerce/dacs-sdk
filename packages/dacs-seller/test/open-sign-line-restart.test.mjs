@@ -122,7 +122,9 @@ test('a record of the wallet\'s history that cannot be judged keeps a never-sign
   await plantRecord(files, { lane: nativeWalletLaneKey({ network, chainIdentity }, wallet), artifactHash: 'd'.repeat(64), passId: 'p1', state: 'confirmTx-started', operationId: 'TEST-another-operation' });
   const signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files, { open: true });
   assert.deepEqual(told().map(({ reason, reservationId }) => ({ reason, reservationId })), [{ reason: 'history-unreadable', reservationId: line.reservationId }]);
-  await assertNumberStaysTaken(seller, files, signatures);
+  const before = openLines(files.directory).map(({ reservationId }) => reservationId);
+  await assert.rejects(writeKind(seller, 'commitment', JOBS[1]), { code: 'indeterminate', message: /it is unknown whether this CREATE was signed: an artifact has no signed record/ });
+  assert.deepEqual([openLines(files.directory).map(({ reservationId }) => reservationId), signatures.length, seller.node.broadcasts.length], [before, 0, 0], 'the line is open, nothing signed or sent');
   assert.equal(told().length, 1, 'told once, not at every write');
 });
 
@@ -210,6 +212,7 @@ test('a running seller frees the number of a write whose confirmation is lost on
   await writeKind(seller, 'commitment');
   const [line] = openLines(files.directory);
   assert.equal(line.walletAsked, true);
+  seller.node.room10 = true;
   replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
   // The transaction names block 1: its closing block is block 12, and its window is over at block 28.
   for (chain.head of [1, 12, 27]) {
@@ -226,7 +229,7 @@ test('a running seller frees the number of a write whose confirmation is lost on
 for (const [answers, reply] of [
   ['confirms the write', () => undefined],
   ['refuses the write', ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST-answer', gas_operation: null, transaction: body.params[0].data } }))],
-]) test(`a late answer that ${answers} of a freed number changes nothing: no send, no line opened and none ended, and a retry of that write gives the node nothing`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
+]) test(`a late answer that ${answers} of a freed number leaves the ledger unchanged and the next request publishes one replacement`, { timeout: PROCESS_TEST_TIMEOUT_MS }, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files), chain = {}, limit = new AbortController();
   let answerLate, answered = false;
   const late = new Promise((resolve) => { answerLate = resolve; }), limited = t.mock.method(AbortSignal, 'timeout', () => limit.signal);
@@ -240,6 +243,7 @@ for (const [answers, reply] of [
   });
   assert.notEqual((await writeKind(seller, 'commitment')).status, 'present');
   assert.deepEqual([openLines(files.directory).map(({ walletAsked }) => walletAsked), answered], [[true], false], 'the line is held, and the request has ended without its answer');
+  seller.node.room10 = true;
   replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(chain.head)));
   for (chain.head of [12, 28]) await writeKind(seller, 'commitment', JOBS[1]);
   const seen = () => [createHash('sha256').update(ledgerText(files)).digest('hex'), signatures.length, seller.node.confirms.length, seller.sent(), signLines(files.directory).ended.map(({ outcome, reason }) => reason ?? outcome)], before = seen();
@@ -248,12 +252,13 @@ for (const [answers, reply] of [
   await new Promise(setImmediate);
   assert.equal(answered, true);
   assert.deepEqual(seen(), before);
-  // The wallet's history holds the signature of the write, so what a retry signs at the next number is refused before the node gets it.
   const retry = await writeKind(seller, 'commitment');
-  assert.equal(retry.status, 'indeterminate');
-  assert.match(retry.reason, /it was not broadcast$/);
-  assert.deepEqual([seller.node.confirms.length, seller.sent(), openLines(files.directory)], [...before.slice(2, 4), []]);
-  assert.deepEqual(seen()[4], [...before[4], 'wallet-released']);
+  assert.equal(retry.status, 'present');
+  assert.equal(retry.signedProjection.content.nonce, 2);
+  assert.deepEqual([seller.node.confirms.length, seller.sent(), openLines(files.directory)], [3, ['FinalityCommitmentRecord', 'FinalityCommitmentRecord'], []]);
+  assert.deepEqual(seen()[4], [...before[4], 'spent']);
+  assert.equal((await writeKind(seller, 'commitment')).status, 'present');
+  assert.deepEqual([signatures.length, seller.node.confirms.length, seller.sent().length], [3, 3, 2]);
 });
 
 for (const [what, options, signed] of [

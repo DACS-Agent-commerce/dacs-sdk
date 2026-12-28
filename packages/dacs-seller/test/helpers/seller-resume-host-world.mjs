@@ -97,14 +97,18 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * given, is the host world's own hook (seller-session-host-world.mjs): it sees the finalized session in `input` and returns `members`.
  * `contextSessionState` and `newOrdersUntil`, when given, are the host's own options; `producedText()` gives the report text at each call.
  * `keyed`, when given, is the host world's own option.
+ * `deployment` (asked-line-deployment.mjs `windowDeployment(t)`), when given, is the endpoint and evidence reader of a node that reports
+ * 1.0.0-rc.33 with the referenceBlockRoom10 fork from its start; without it the node reports the recorded testnet version.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
-  deadlineSecAfterCommit, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined } = {}) {
+  deadlineSecAfterCommit, deadlineBlock = null, startHost = undefined, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined, deployment = null } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
   const files = given ?? { dataDirectory: directoryFor(t), vetDirectory: directoryFor(t) };
   const node = replayNode(stateFile), clock = { now: () => at, advance: (ms) => { at += ms; } };
+  if (deployment) Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+  if (deadlineBlock) Object.assign(node, deadlineBlock);
   // The buyer's anchored Agreements, which the host reads back; `onAgreementRead` (when set) runs as each one is read.
   const anchored = new (class extends Map { get(key) { r?.onAgreementRead?.(); return super.get(key); } })(kept?.anchored ?? []);
   // In policy mode, the ledger-backed policy of the host started last; it resolves each job's purchase from the buyer's own view.
@@ -117,11 +121,11 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
       decider = composed.decider;
       return { approve: composed.approve, approvalMode: 'policy' };
     } : approval;
-  const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock }), railAuthority = railSteward(RAIL_STEWARD).railAuthority();
+  const endpoint = deployment?.endpoint ?? ENDPOINT, readDeploymentEvidence = deployment?.readDeploymentEvidence ?? shippedEvidenceReader({ endpoint, clock }), railAuthority = railSteward(RAIL_STEWARD).railAuthority();
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { node, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
+    world = await createSellerSessionHostWorld(t, { startHost, node, endpoint, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.

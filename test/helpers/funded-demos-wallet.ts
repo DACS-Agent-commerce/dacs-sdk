@@ -13,7 +13,7 @@ const APPROVED_NETWORK_INFO = {
  */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export function fundDemosWallet(raw: any): void {
-  raw.getAddressInfo = async () => ({ balance: 1_000_000_000_000n });
+  raw.getAddressInfo = async () => ({ balance: 1_000_000_000_000n, nonce: 0 });
   raw.getNetworkInfo = async () => APPROVED_NETWORK_INFO;
   raw.nodeCall = new Proxy(raw.nodeCall, {
     apply: (answers, client, args) => {

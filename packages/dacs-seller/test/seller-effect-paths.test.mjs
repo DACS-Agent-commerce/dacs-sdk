@@ -1466,22 +1466,24 @@ test('the payment-evidence lane sends again only the exact retained CREATE under
   assert.ok(world.node.broadcasts.every((transaction) => transaction.content.type === 'storageProgram'), 'every broadcast was a storage CREATE, never a native transfer');
   await session.close();
 
-  // The send is bound to the exact live kept row: each case holds the send pass at its final stop, the last await before the
-  // gate's synchronous run, and changes the row's file. Every other check passes there (the hold, the binding, the stop and the
-  // caller's check), so without the live-row check confirmTx would be called once.
+  // The send is bound to the exact live kept row: each case changes the row's file in the caller's own re-check, after the approval
+  // and before the journal takes its lock for the send. The journal reads the live row under that lock, so the send pass never
+  // opens: its final stop is not asked.
   const cases = [['superseded', (raw, hash) => raw.prepare('UPDATE evidence_creates SET superseded_at = 1 WHERE tx_hash = ?').run(hash), 'wallet_journal_conflict'],
     ['busy', (raw) => raw.exec('BEGIN EXCLUSIVE'), 'wallet_journal_busy']];
   for (const [label, change, code] of cases) {
-    const sellerWorld = await sellerWalletWorld(t), stop = holdableStop(), evidence = evidenceInput(sellerWorld);
-    const { journal: direct } = journalOverPass(sellerWorld, { stopped: stop.stopped });
-    const held = stop.holdNext(1);
-    const call = settled(evidenceAt(direct, evidence));
-    const { release } = await held;
-    const row = await direct.readSignedProjection(evidence), sent = executeCounts(sellerWorld.node);
+    const sellerWorld = await sellerWalletWorld(t), evidence = evidenceInput(sellerWorld);
+    let stops = 0, row, sent, stopsBefore;
+    const { journal: direct } = journalOverPass(sellerWorld, { stopped: async () => { stops += 1; return false; } });
     const raw = new Database(join(sellerWorld.directory, PAYMENT_EVIDENCE_JOURNAL));
-    change(raw, row.hash);
-    release();
+    const recheck = async () => {
+      row = await direct.readSignedProjection(evidence);
+      [sent, stopsBefore] = [executeCounts(sellerWorld.node), stops];
+      change(raw, row.hash);
+    };
+    const call = settled(direct.ensureEvidence({ ...evidence, expectedJournalId: direct.journalId, authorize: () => true, recheck }));
     assert.ok(causeCodes((await call).error).includes(code), `${label}: refused ${code}`);
+    assert.equal(stops, stopsBefore, `${label}: the send pass never opened`);
     assert.deepEqual(executeCounts(sellerWorld.node), sent, `${label}: nothing was confirmed or sent`);
     if (label === 'busy') {
       raw.exec('ROLLBACK');
@@ -1565,13 +1567,12 @@ test('a failed or lost commit between signCreate and the stored row sends nothin
   assert.equal(signatures.length, 1);
 });
 
-test('an applied row never broadcasts again; supersession needs complete nonce-fenced absence; a crash during replacement leaves at most one executable CREATE', async (t) => {
-  // Regression coverage of the journal's unchanged rules, through its approve-ahead rounds over the stand-in wallet chain: the client
-  // adapter's readback never proves that a kept CREATE will not execute, so the session's journal never supersedes one.
+test('an applied row never broadcasts again; supersession needs the proof for the kept hash; a crash during replacement leaves at most one executable CREATE', async (t) => {
+  // The journal's rules through its approve-ahead rounds over the stand-in wallet chain.
   const directory = privateDataDirectory(t), path = join(directory, PAYMENT_EVIDENCE_JOURNAL), chainFile = join(directory, 'chain.json');
   writeFileSync(chainFile, JSON.stringify(newWalletChainState()));
-  let wallet;
-  const reopen = () => { wallet = walletChain({ file: chainFile }); return approvingChainJournal(path, wallet); };
+  let wallet, later = 0;
+  const reopen = () => { wallet = walletChain({ file: chainFile }); return approvingChainJournal(path, wallet, { now: () => Date.now() + later }); };
   const sent = () => wallet.chain.sent ?? [];
   let journal = reopen();
   const appliedInput = chainEvidenceInput(wallet.claim, { logicalAddress: 'dacs4:payment:TEST-applied:demos-native:DEM:2', jobId: 'TEST-applied' });
@@ -1586,6 +1587,8 @@ test('an applied row never broadcasts again; supersession needs complete nonce-f
   const original = await evidenceAt(journal, input);
   assert.deepEqual(await evidenceAt(journal, input), original, 'while its nonce is free, a fenced absence supersedes nothing: the same CREATE goes out again');
   wallet.other();
+  await assert.rejects(evidenceAt(journal, input), { code: 'wallet_journal_conflict', message: /stays held, nothing is signed again/ }, 'a used nonce with a fenced absence supersedes nothing');
+  wallet.proveOver(original.txHash);
   journal.close();
   const replace = (cut) => runWalletChild(cut, directory, directory, { child: { url: REPLACEMENT_CHILD, args: [cut, path, chainFile] } });
   for (const cut of ['update', 'insert']) {
@@ -1602,7 +1605,16 @@ test('an applied row never broadcasts again; supersession needs complete nonce-f
   const successor = await journal.readSignedProjection(input);
   assert.notEqual(successor.hash, original.txHash, 'after the commit the replacement is the live CREATE');
   assert.equal(sent().includes(successor.hash), false, 'and it was not sent');
+  // The stand-in wallet confirms and sends in the same call.
+  const sign = t.mock.method(wallet, 'signCreate');
+  const before = [...sent()];
+  await assert.rejects(evidenceAt(journal, input), { code: 'outcome_unknown' });
+  assert.equal(sign.mock.callCount(), 0);
+  assert.deepEqual(sent(), before, 'nothing confirmed or sent');
+  later = 600_000;
   assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: successor.hash });
+  assert.deepEqual(sent(), [...before, successor.hash]);
+  assert.equal(sign.mock.callCount(), 0);
   const executable = [...new Set(sent())].filter((hash) => wallet.chain.signed[hash] > wallet.accountNonce());
   assert.deepEqual(executable, [successor.hash], 'at most one executable CREATE was sent: the committed replacement, as its exact bytes');
   assert.equal(sent().filter((hash) => hash === successor.hash).length, 1, 'sent once');
@@ -1653,7 +1665,7 @@ test('an approval taken while another journal handle keeps a CREATE for the same
   const kept = await journal.readSignedProjection(input);
   answer();
   const { error } = await first;
-  assert.ok(causeCodes(error).includes('retained_transaction_invalid'), `world 1's adapter does not hold those bytes, so nothing is sent: ${causeCodes(error)}`);
+  assert.ok(causeCodes(error).includes('wallet_journal_conflict'), `world 1's adapter does not hold those bytes, so nothing is sent: ${causeCodes(error)}`);
   assert.equal(signatures.length, 1, 'one signature in total, world 2\'s');
   const raw = new Database(path, { readonly: true });
   assert.equal(raw.prepare('SELECT COUNT(*) AS kept FROM evidence_creates').get().kept, 1, 'one kept row');

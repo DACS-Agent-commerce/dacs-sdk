@@ -160,15 +160,17 @@ test('adoptWalletAuthorization accepts chain-bound signatures under an active do
   );
 });
 
-test('adoptWalletAuthorization accepts bare hashes under an inactive domain or default and refuses chain-bound or forged domains', async (t) => {
+test('adoptWalletAuthorization accepts bare hashes under an inactive domain and refuses chain-bound, forged or unnamed domains', async (t) => {
   const inactive = sigDomain.signatureDomainFromNetworkInfo(inactiveInfo());
 
   const { adapter: a1, plan: p1, walletRecordFor: rec1 } = await setupHandoff(t);
-  const defaultAdopted = await a1.adoptWalletAuthorization({
-    planId: p1.planId,
-    walletRecord: rec1((hash) => hash),
-  });
-  assert.equal(defaultAdopted.stage, 'authorization-issued');
+  await assert.rejects(
+    a1.adoptWalletAuthorization({
+      planId: p1.planId,
+      walletRecord: rec1((hash) => hash),
+    }),
+    { code: 'authorization-required' },
+  );
 
   const { adapter: a2, plan: p2, walletRecordFor: rec2 } = await setupHandoff(t);
   const inactiveAdopted = await a2.adoptWalletAuthorization({

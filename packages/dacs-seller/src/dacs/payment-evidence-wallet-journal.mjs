@@ -1,23 +1,8 @@
-// The seller wallet's journal for the payment-evidence anchor (DACS-4 PC-7(b),
-// write-once): the operator's wallet primitives composed so that what the
-// agent relies on from anchorEvidence, ensureEvidence and reconciliation holds
-// by construction. The exact signed CREATE is kept durably, with its nonce,
-// before it is broadcast, and an address has at most one live signed CREATE.
-// Every later question about it is answered from that record checked against
-// the chain: the kept CREATE is broadcast again as the same bytes
-// (`rebroadcast`) while it can still be executed (a journal that approves
-// ahead re-sends only through an authorized ensureEvidence; its reconcile
-// answers `pending`); an authenticated `applied`
-// result retains the row and hash without broadcasting. It is superseded (kept,
-// never sent again) only once it provably cannot: the account nonce has reached
-// its nonce (the node never executes a transaction whose nonce is not above
-// the account's: it refuses it, or includes it as failed), read first, and
-// then a complete transaction index proves non-execution through the same
-// block height. An ordinary unknown/not-found is not proof. Only an
-// address with no live signed CREATE is `unsigned`, and only then is it signed
-// anew. A read that fails, times out or answers anything else keeps the same
-// bytes alive. An included-but-failed CREATE is `absent` (not executed),
-// never `applied`; only successful execution is `applied`.
+// The seller's payment evidence journal (DACS-4 PC-7(b)) keeps one live signed CREATE per address.
+// Save the exact bytes before broadcast. A failed read or an account number alone leaves them held.
+// Only proof for this hash and a readable account number allow supersession. Only execution is applied.
+// A live CREATE uses the same bytes when confirmation is due. With approval ahead only ensureEvidence can send.
+// Reconciliation returns unsigned only when there is no live signed CREATE.
 //
 // createPaymentEvidenceWalletJournal({ path, signCreate, broadcast,
 //   readAccountNonce, readTransactionState, readNetworkInfo, now, readTimeoutMs,
@@ -63,14 +48,10 @@
 //    with clearHeldWrite once the chain shows it applied or unable to execute;
 //  - broadcast({ signedTransaction, txHash }, { signal }): sends exactly these bytes. The
 //    chain refuses a transaction hash it already has, so a repeat lands nothing new;
-//  - approveAhead(input, { signal, authorize }) and approveSendAhead({ signedTransaction,
-//    txHash }, { signal, authorize }), both or neither (TypeError otherwise): with them
-//    the journal approves ahead. Every new signature and every send first asks the
-//    operator's approval, with no writer lock held and outside readTimeoutMs, then
-//    makes the call as signCreate(input, { signal, approval, authorize }) or
-//    broadcast({ signedTransaction, txHash }, { signal, approval, authorize, jobId })
-//    and releases an approval it did not use. authorize is the caller's check (at a
-//    send, bound to the live kept row); a call with none asks, signs and sends nothing;
+//  - approveAhead(input, { signal, authorize }) and approveSendAhead({ signedTransaction, txHash }, { signal, authorize })
+//    go together. Each signature and send first asks outside the lock and readTimeoutMs. A signature takes
+//    { signal, approval, authorize }, a send also takes jobId. An unused approval is released. The caller's
+//    authorization is bound at send to the live row. Without it nothing is asked, signed or sent.
 //  - approvalSignal: an AbortSignal (TypeError otherwise). It and close() end every
 //    approval wait. After that every ask and every new signature at its pass's last
 //    check is refused with the signal's reason, and nothing is signed or kept for that
@@ -80,17 +61,14 @@
 //  - readAccountNonce({ signal }) -> a non-negative safe integer, or an authenticated
 //    { nonce, blockHeight } snapshot from the qualified wallet reader;
 //  - readTransactionState({ txHash, signedTransaction, nonce }, { signal }) -> 'applied', 'pending', or 'absent'.
-//    The journal passes the signed bytes and nonce it keeps for that hash, so a
-//    reader can compare the chain with them after its own record of the write ended.
-//    A CREATE the reader proves can never be executed ({ state: 'never-executed', numberUsedBy, sameLogicalAddress }) is superseded
-//    and signed again as signCreate's next `attempt`, at most three times (payment-evidence-replacements.mjs).
-//    An ordinary absent/unknown answer is indeterminate and cannot supersede.
-//    To prove non-execution, a qualified reader must return
-//    { state: 'absent', checkedThroughBlock } from a complete authenticated
-//    transaction index (including failed transactions) on the same chain.
-//    Its coverage must reach the nonce snapshot's blockHeight. A bare nonce
-//    or an unfenced absence keeps the original signed CREATE alive, and so does
-//    any absence while the CREATE's own nonce is not reached.
+//    Only proof for these exact bytes ({ state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false })
+//    permits another signCreate attempt, at most three replacements (payment-evidence-replacements.mjs).
+//    Every other answer keeps the original signed CREATE alive, and nothing is
+//    signed in its place: 'pending', any 'absent', however many blocks it
+//    covers, and an answer that names another transaction at its nonce. Once
+//    the nonce is used, an 'absent' answer { state, checkedThroughBlock } that
+//    covers the nonce snapshot's blockHeight also stops sending the kept bytes
+//    (wallet_journal_conflict); it stays held until the proof.
 //  - readNetworkInfo({ signal }) -> the configured node's getNetworkInfo answer
 //    ({ forks: { osDenomination, signatureDomain: { activated, activationHeight } }, chainId }).
 //    It is read on every call, before anything is signed, sent or decided, and
@@ -150,14 +128,17 @@ import DatabaseSync from 'better-sqlite3';
 import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { activeRig, networkStamp } from '@kynesyslabs/dacs/rig';
+import { FATE_UNPROVEN } from '@kynesyslabs/dacs/substrate';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from './demos-claims.mjs';
 import { WRITE_FEE_CEILING_OS } from './effect-boundary.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { preparedDelivery } from './prepared-delivery.mjs';
 import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, unresolvedSend } from './payment-create-markers.mjs';
 import { createReplacements, NEVER_EXECUTED, neverExecutedAnswer, neverExecutedFate } from './payment-evidence-replacements.mjs';
+import { evidenceConfirmation, confirmationTiming, confirmationWait } from './confirmation-wait.mjs';
 import { paymentScopeRefused } from './seller-payment-resume.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
 
@@ -206,6 +187,8 @@ const keptUnsent = (txHash, cause) => Object.assign(new Error(KEPT_UNSENT, { cau
 class ApprovalNeeded extends Error {}
 // Each journal's own anchorEvidence and reconcilePaymentEvidence, mapped to it.
 const journals = new WeakMap();
+const resendChecks = new WeakMap();
+export const evidenceResendCheck = journal => resendChecks.get(journal.anchorEvidence);
 // True only for the two functions of one createPaymentEvidenceWalletJournal.
 export function isPaymentEvidenceWalletJournalPair(anchorEvidence, reconcilePaymentEvidence) {
   const journal = typeof anchorEvidence === 'function' ? journals.get(anchorEvidence) : undefined;
@@ -252,8 +235,8 @@ function heldDebitOs(row) {
 // of a kept CREATE is read by its hash and nonce, so both must be the bytes'.
 // The bytes must also be what the node executes and the SR-2 readback
 // (demos-sr2-adapter.mjs authenticate) reads back as this evidence: kept
-// otherwise, they could never land, and while their nonce is not overtaken
-// they would never be superseded.
+// otherwise, they could never land, and they would stay held until the chain
+// proves them over.
 // Why the node fee and execution edits are not exactly those demosdk 4.0.35 sign writes for this CREATE, or null: the
 // node's (or the SDK's own) network and rpc fee with no additional fee or rpc address, and the edits GCRGeneration makes,
 // which the node regenerates and compares: storage fee burn, storage program, gas burn, nonce increment by 1. The whole
@@ -407,13 +390,16 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // SQLite's writer lock is the signing lease across handles and processes.
   // A crash releases it. Commit the signed bytes before any broadcast.
   db.exec('PRAGMA busy_timeout=0');
-  let queue = Promise.resolve();
-  async function locked(change, checkWait) {
+  let queue;
+  async function locked(change, wait) {
+    const immediate = wait === true, checkWait = typeof wait === 'function' ? wait : undefined;
     network.assertWrite();
+    if (immediate && queue) throw journalBusy();
     const previous = queue;
     let release;
-    queue = new Promise((resolve) => { release = resolve; });
-    await previous;
+    const turn = new Promise((resolve) => { release = resolve; });
+    queue = turn;
+    if (previous) await previous;
     let begun = false;
     const deadline = performance.now() + readTimeoutMs;
     try {
@@ -422,7 +408,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         try { db.exec('BEGIN IMMEDIATE'); begun = true; }
         catch (cause) {
           if (cause.code !== 'SQLITE_BUSY') throw cause;
-          if (performance.now() >= deadline) { checkWait?.(); throw journalBusy(cause); }
+          if (immediate || performance.now() >= deadline) { checkWait?.(); throw journalBusy(cause); }
           await delay(LOCK_POLL_MS);
         }
       }
@@ -430,7 +416,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       db.exec('COMMIT'); begun = false;
       return answer;
     } catch (error) { if (begun) db.exec('ROLLBACK'); throw error; }
-    finally { release(); }
+    finally { if (queue === turn) queue = undefined; release(); }
   }
 
   const rows =(logicalAddress) => db.prepare(`SELECT receipt_content_hash, tx_hash, nonce, signed_transaction, superseded_at, nonce_free FROM ${table} WHERE logical_address = ? ORDER BY nonce, rowid`).all(logicalAddress);
@@ -462,9 +448,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     } finally { clearTimeout(timer); }
   };
   // A wallet read with a deadline, given its signal: a throw, a timeout or an answer of another shape is null.
-  const read = async (call, accept, ms) => {
+  const read = async (call, accept, ms, timeout = 'timed out') => {
     try {
-      const value = accept(await withDeadline((signal) => call(signal), () => new Error('timed out'), ms));
+      const value = accept(await withDeadline((signal) => call(signal), () => new Error(timeout), ms));
       return value === null ? { cause: 'answered no valid value' } : { value };
     } catch (error) { return { cause: reason(error) }; }
   };
@@ -488,33 +474,79 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return () => { approvalWait.throwIfAborted(); permit(); return true; };
   }
   const markers = createPaymentCreateMarkers({ db, table, journalId });
-  const sendSigned = markers.markedSend({ activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
-    approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast });
+  const sendOptions = { activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
+    approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast };
+  const sendCreate = markers.markedSend(sendOptions);
+  function confirmationDue(hash) {
+    const mark = confirmationWait(db, hash);
+    return !(mark?.code || mark?.waiting) || confirmationTiming(mark, now()) === 'due';
+  }
+  // Another publication can encounter this record while reconciling its wallet lane.
+  // Leave a paused attempt to the evidence journal, which reserves its next interval.
+  if (table === EVIDENCE_TABLE) resendChecks.set(anchorCreate, projection => {
+    const row = db.prepare('SELECT signed_transaction, superseded_at FROM evidence_creates WHERE tx_hash = ?').get(projection.hash);
+    const mark = confirmationWait(db, projection.hash);
+    if (mark?.code || mark?.waiting || (mark && confirmationTiming(mark, now()) !== 'due') || clearedOutcome(projection.hash) !== undefined) return false;
+    if (row) return row.superseded_at === null && row.signed_transaction === JSON.stringify(projection);
+    // A wallet bridge uses the transport's own intent and lane. It never writes an evidence journal row.
+    const address = projection.content?.data?.[1]?.metadata?.logicalAddress;
+    return !mark && typeof address === 'string' && rows(address).length === 0 ? 'bridge' : false;
+  });
+  async function sendSigned(signed, permit, input, beforeSend, marker) {
+    if (table !== EVIDENCE_TABLE) return sendCreate(signed, permit, input, beforeSend, marker);
+    const confirmation = evidenceConfirmation({ db, locked, now }, signed);
+    await confirmation.reserve();
+    let invoked = false;
+    // Approval stays outside the lock. Only the final bounded request records a confirmation outcome.
+    const sendEvidence = markers.markedSend({ ...sendOptions,
+      withDeadline: (call, timeout) => confirmation.run(() => withDeadline(call, timeout), Boolean(beforeSend), () => invoked),
+      broadcast(retained, options) {
+        assertLiveRow({ logicalAddress: input.logicalAddress, txHash: retained.txHash });
+        invoked = true;
+        return broadcast(retained, options);
+      },
+    });
+    return sendEvidence(signed, permit, input, beforeSend);
+  }
   const readState = (signed, ms) => read((signal) => readTransactionState({ txHash: signed.txHash, signedTransaction: signed.signedTransaction, nonce: signed.nonce }, { signal }), (value) => {
+    if (value?.state === 'pending' && value.cause?.code === FATE_UNPROVEN) return { state: 'pending', reason: reason(value.cause) };
     if (TX_STATES.has(value)) return { state: value, checkedThroughBlock: null };
-    return object(value) && TX_STATES.has(value.state) ? { state: value.state, checkedThroughBlock: nonceOf(value.checkedThroughBlock, 0) } : neverExecutedAnswer(value);
-  }, ms);
+    if (object(value) && TX_STATES.has(value.state)) {
+      return { state: value.state, checkedThroughBlock: nonceOf(value.checkedThroughBlock, 0), waitReason: value.confirmationWaitReason };
+    }
+    return neverExecutedAnswer(value) ?? (value?.state === NEVER_EXECUTED ? { state: 'unproven' } : null);
+  }, ms, 'timed out. If the fresh chain checks take longer than one call, the write stays held on every check');
   const readAccount = () => read((signal) => readAccountNonce({ signal }), (value) => {
     const nonce = nonceOf(object(value) ? value.nonce : value, 0);
     return nonce === null ? null : { nonce, blockHeight: object(value) ? nonceOf(value.blockHeight, 0) : null };
   });
-  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (signed, ms) => (await readState(signed, ms)).value,
-    readAccountNonce: async () => (await readAccount()).value?.nonce ?? null });
-  // Read the nonce snapshot before the transaction index. The latter must
-  // have indexed at least that snapshot, closing the nonce-before-tx-row race.
+  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (signed, ms) => (await readState(signed, ms)).value });
+  // Only the reader's proof for this very hash ends a kept CREATE. The account nonce, read before the transaction state, ends nothing: it
+  // decides whether the kept bytes may go out again (while their nonce is free) or are held without a send (once it is used).
   async function fate(signed) {
     const account = await readAccount(), accountNonce = account.value?.nonce;
     const state = await readState(signed);
     // Execution is authoritative even if the account nonce is stale or unreadable.
     if ('value' in state && state.value.state === 'applied') return { alive: true, applied: true };
-    if (state.value?.state === NEVER_EXECUTED) return neverExecutedFate(signed, state.value);
-    if (!('value' in account)) return { alive: true, reason: `the account nonce could not be read: ${account.cause}` };
-    if (!('value' in state)) return { alive: true, accountNonce, reason: `the kept CREATE's state could not be read: ${state.cause}` };
+    if (state.value?.reason) return { alive: true, conflict: true, reason: state.value.reason };
+    // An ended CREATE's nonce can be signed again only while it is not used.
+    if (state.value?.state === NEVER_EXECUTED && !account.value) return { alive: true, conflict: true, reason: `the account nonce could not be read: ${account.cause}` };
+    if (state.value?.state === NEVER_EXECUTED) return neverExecutedFate(signed, state.value, accountNonce);
+    if (state.value?.state === 'unproven') return { alive: true, conflict: true, reason: 'the retained CREATE needs its own proof' };
+    // A missing account or transaction observation cannot authorize another evidence send.
+    if (!('value' in account) || !('value' in state)) {
+      const reason = !('value' in account) ? `the account nonce could not be read: ${account.cause}`
+        : `the kept CREATE's state could not be read: ${state.cause}`;
+      return { alive: true, reason, pending: table === EVIDENCE_TABLE ? reason : undefined };
+    }
     const fenced = account.value.blockHeight !== null && state.value.checkedThroughBlock !== null && state.value.checkedThroughBlock >= account.value.blockHeight;
+    if (table === EVIDENCE_TABLE && accountNonce >= signed.nonce && state.value.state === 'pending') {
+      return { alive: true, pending: `the kept signed CREATE ${signed.txHash} awaits its own proof at account number ${signed.nonce}` };
+    }
     // While its nonce is free the CREATE stays alive, however far the node has not found it.
-    if (accountNonce < signed.nonce || state.value.state !== 'absent') return { alive: true, accountNonce };
-    if (!fenced) return { alive: true, accountNonce, reason: 'the kept CREATE has no complete absence observation through the account nonce snapshot' };
-    return { alive: false, reason: `the kept signed CREATE ${signed.txHash} (nonce ${signed.nonce}) is not executed through block ${state.value.checkedThroughBlock} and the account nonce is ${account.value.nonce}; it can no longer be executed` };
+    if (accountNonce < signed.nonce || state.value.state !== 'absent') return { alive: true, waitReason: state.value.waitReason };
+    if (!fenced) return { alive: true, reason: 'the kept CREATE has no complete absence observation through the account nonce snapshot' };
+    return { alive: true, conflict: true, reason: `the kept signed CREATE ${signed.txHash} stays held, nothing is signed again: its account number ${signed.nonce} is used and it is in no block through ${state.value.checkedThroughBlock}, which does not prove its end` };
   }
   // The fate of the address's live kept CREATE, read before the writer lock is
   // taken so a slow node does not hold it. It is a hint for one transaction:
@@ -566,27 +598,32 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         : `the kept signed CREATE ${live.txHash} (nonce ${live.nonce}) is signed in the node's earlier signature form; it stays held until the chain proves that it can never be executed`;
       throw Object.assign(new Error(message), { code: 'wallet_journal_conflict' });
     }
-    if (checked.alive) return { live, highestNonce, applied: checked.applied, reason: checked.reason };
+    if (checked.waitReason) live.waitReason = checked.waitReason;
+    if (checked.alive) return { live, highestNonce, applied: checked.applied, reason: checked.reason, pending: checked.pending };
     replacements.supersede(input.logicalAddress, live.txHash, checked);
-    return { live: null, highestNonce: checked.nonceFree ? keptFor(input).highestNonce : highestNonce, superseded: { txHash: live.txHash, reason: checked.reason } };
+    return { live: null, highestNonce: keptFor(input).highestNonce, superseded: { txHash: live.txHash, reason: checked.reason } };
   }
 
   // The signature for `input` when nothing is live: the bytes the adapter already holds (`ahead.answer`), or signCreate's,
   // with the approval taken ahead when the journal approves ahead.
-  function signatureFor(input, permit, ahead, attempt) {
+  function signatureFor(input, permit, ahead, attempt, beforeSignature) {
     network.assertWrite();
-    if (ahead?.answer !== undefined) { permit(); return ahead.answer; }
+    if (ahead?.answer !== undefined) { permit(); beforeSignature(); return ahead.answer; }
     const options = (signal) => ({ signal, ...(ahead ? { approval: ahead.approval, authorize: authorizationOf(permit) } : {}), ...(attempt > 1 ? { attempt } : {}) });
-    return withDeadline((signal) => { network.assertWrite(); permit(); return signCreate(structuredClone(input), options(signal)); },
+    return withDeadline((signal) => { network.assertWrite(); permit(); beforeSignature(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
-  async function prepareAnchor(input, observed, permit = allow, ahead = null) {
-    let { live: signed, highestNonce, applied } = await liveFor(input, observed);
+  async function prepareAnchor(input, observed, permit = allow, ahead = null, beforeSignature = () => {}) {
+    let { live: signed, highestNonce, applied, pending } = await liveFor(input, observed);
+    if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
+      if (replacements.ended(input.logicalAddress).some(({ txHash }) => !confirmationDue(txHash))) {
+        throw Object.assign(new Error('the previous CREATE is waiting for its next confirmation'), { code: 'outcome_unknown' });
+      }
       const attempt = replacements.nextAttempt(input.logicalAddress);
       // Rolls this round back: the operator is asked with no lock held, and the next round decides again.
       if (approvesAhead && ahead === null) throw new ApprovalNeeded();
-      const answer = await signatureFor(input, permit, ahead, attempt);
+      const answer = await signatureFor(input, permit, ahead, attempt, beforeSignature);
       if (!object(answer) || typeof answer.signedTransaction !== 'string' || answer.signedTransaction.length === 0 || Buffer.byteLength(answer.signedTransaction, 'utf8') > MAX_SIGNED_TRANSACTION_BYTES
           || typeof answer.txHash !== 'string' || !TX_HASH.test(answer.txHash) || nonceOf(answer.nonce, 1) === null) throw Object.assign(new Error('signCreate answered no signed transaction, hash and nonce'), { code: 'wallet_sign_invalid' });
       const problem = signedCreateProblem(answer, input, observed.signatureDomain);
@@ -644,18 +681,16 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
         }
       }
   }
-  // Owner-bound recovery is refused for another journal before anything is read,
-  // then inspects and prepares under the signing lease. A
-  // crashed caller's unnamed attempt cannot override this journal's facts.
-  // expectedJournalId must be the immutable checkpoint owner; generic
-  // reconciliation still refuses unnamed ambiguous and unkept attempts.
+  // Require the checkpoint owner before reading. Recovery uses the journal under the signing lease.
+  // Generic reconciliation still refuses ambiguous and unkept attempts.
   const assertOwner = (expectedJournalId) => {
     if (expectedJournalId !== journalId) throw Object.assign(new Error('the original wallet journal is required'), { code: 'wallet_journal_changed' });
   };
   // recheck() is the awaited part of the authorization: it runs after all of the
   // wallet's own reads and signing, outside the lease, and a throw sends nothing
   // (the kept row stays). The broadcast follows it with no wallet wait in between.
-  async function ensureEvidence({expectedJournalId,attempt,authorize,recheck,...input}) {
+  // beforeSignature() is the caller's own record that the wallet is asked to sign; an approval that is refused never reaches it.
+  async function ensureEvidence({expectedJournalId,attempt,authorize,recheck,beforeSignature,...input}) {
     assertKitOperationAdmitted('ensureEvidence');
     if(authorize!==undefined&&typeof authorize!=='function')throw new TypeError('evidence authorization must be a function');
     if(recheck!==undefined&&typeof recheck!=='function')throw new TypeError('evidence re-check must be a function');
@@ -671,7 +706,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       // a lost broadcast answer cannot leave the caller naming a stale row.
       inspectAttempt(input,attempt,true,accepted?.value===binding);
       db.prepare('INSERT OR IGNORE INTO journal_meta VALUES (?, ?)').run(key,binding);
-      return prepareAnchor(input,observed,permit,ahead);
+      return prepareAnchor(input,observed,permit,ahead,beforeSignature);
     });
     if(!signed.applied)await sendSigned(signed,permit,input,recheck);
     return {status:signed.applied?'applied':'submitted',txHash:signed.txHash};
@@ -689,9 +724,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     });
     return answerFor(input, named, kept);
   }
-  // The answer for what liveFor found: nothing live is `unsigned`, an applied
-  // CREATE is not sent, and a live one is broadcast again as the kept bytes.
-  async function answerFor(input, named, { live: signed, superseded, applied, reason: unread }, permit = allow, marked = null) {
+  // The answer for what liveFor found: nothing live is `unsigned`, applied
+  // and pending evidence at a used number stays with its own readback.
+  async function answerFor(input, named, { live: signed, superseded, applied, pending, reason: unread }, permit = allow, marked = null) {
     if (!signed) {
       // Replay the transaction-bound decision after a crash between this
       // journal's supersession and the agent's checkpoint of that answer.
@@ -699,6 +734,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       return { status: 'unsigned', ...(prior ? { txHash: typeof named === 'string' ? named : prior.tx_hash } : {}), reason: superseded?.reason ?? 'the wallet journal keeps no live signed CREATE for this address' };
     }
     if (applied) return { status: 'applied', txHash: signed.txHash };
+    if (pending) return { status: 'pending', txHash: signed.txHash, reason: pending };
     try { await sendSigned(signed, permit, input, undefined, marked); }
     catch (error) {
       if (error?.code === 'wallet_not_authorized') throw error;
@@ -710,7 +746,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // The only wallet operation of a non-evidence (Deliverable) journal. The caller names this journal (else wallet_journal_changed)
   // and authorize() must answer true, synchronously, under the lease and before each signature and broadcast (else wallet_not_authorized;
   // a kept row stays). `paymentCreateAdmission` must be this call's and job's private admission (admittedScope), checked at entry and
-  // before each signature and broadcast; a delegated CREATE's marker decides whether its kept bytes may be sent (payment-create-markers.mjs). `resume` never signs and answers as reconcileCreate, else `payment_create_unresolved`.
+  // before each signature and broadcast; the saved admission and marker govern sends (payment-create-markers.mjs). `resume` never signs.
   async function guardedCreate({ expectedJournalId, authorize, paymentCreateAdmission: mode, ...input }, { resume }) {
     assertKitOperationAdmitted('guardedCreate');
     if (typeof authorize !== 'function') throw new TypeError('a guarded wallet journal call needs its authorization callback');
@@ -719,13 +755,14 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const permit = () => { admittedScope(mode, input.jobId); permitted(authorize); };
     const kept = await keptWithApproval(input, permit, async (observed, ahead) => {
       permit();
-      const scope = admittedScope(mode, input.jobId), found = await liveFor(input, observed);
-      const send = markers.sendDecision(input, found, scope, mode);
-      if (found.live) return { ...found, send };
-      if (resume) return found;
+      const found = await liveFor(input, observed);
+      const scope = admittedScope(mode, input.jobId) ?? (resume && mode === 'direct' ? preparedDelivery.scope(input, journalId, markers, found) : null);
+      const send = markers.sendDecision(input, found, scope, replacements.ended);
+      if (found.live || resume) return { ...found, send };
       if (scope !== null) throw paymentScopeRefused();
       const live = await prepareAnchor(input, observed, permit, ahead);
-      return { live, send: { marker: mode === 'delegated' ? markers.keepPrepared(input, live.txHash) : null } };
+      if (live.applied) return { live, applied: true, send: markers.sendDecision(input, { live, applied: true }, scope, replacements.ended) };
+      return { live, send: { marker: markers.keepPrepared(input, live.txHash, mode, send.replacement) } };
     });
     const marked = kept.send?.marker ?? null;
     if (kept.send?.readback) { if (!resume) throw unresolvedSend(kept.live.txHash); return { status: 'pending', txHash: kept.live.txHash, reason: unresolvedSend(kept.live.txHash).message }; }
@@ -751,7 +788,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     return { row, outcome };
   }
   // The operator's step for a held write. It clears the write only on the chain's proof (the same fate() that supersedes
-  // any kept CREATE): applied, or its nonce overtaken with a complete absence observation. The mark and the supersession
+  // any kept CREATE): applied, or never to be executed; a used nonce clears nothing. The mark and the supersession
   // commit together, so a crash leaves it held or cleared. Returns { status: 'applied' | 'superseded', txHash }, the
   // same answer on a repeat. Throws TypeError for a request without a logicalAddress and a txHash, held_write_unknown,
   // held_write_not_held, and held_write_still_live (nothing changed) when the chain does not prove either.

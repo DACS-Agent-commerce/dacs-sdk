@@ -13,6 +13,8 @@ const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { REASK_GAP_MS, refusedWithoutResult, stillUndecided } = await import('../src/dacs/delegated-commands.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
+const { DEFAULT_NONCE_WINDOW_MS, retainedReservationRead } = await import('../../dacs-seller/src/dacs/seller-transport-auth.mjs');
+const { transportPath, withDatabase } = await import('../../dacs-seller/test/helpers/delegated-custody-fixture.mjs');
 
 const OTHER = `0x${'ee'.repeat(32)}`;
 const withPayment = (report, change) => altered(report, ({ body: { payload } }) => Object.assign(payload, change));
@@ -184,17 +186,32 @@ for (const names of [PAYER_FIRST, OTHER_FIRST]) {
   });
 }
 
-test('a kept CREATE that was signed and never sent goes out once with its own bytes, and one that was withheld is not sent', async (t) => {
-  const w = await committedPurchase(t, { world: { sendControl: true } }), { b, p } = w, sent = () => b.native.node.applied.filter(({ artifactKind }) => artifactKind === 'Deliverable').map(({ hash }) => hash);
+test('a prepared Deliverable goes out once with its own bytes after the seller verifies the payment again', async (t) => {
+  // The host checks its open payments at startup. Take the file snapshot after it records the hold.
+  let review;
+  const onAgent = agent => {
+    review = Promise.withResolvers();
+    const record = agent.firstDiagnostic;
+    agent.firstDiagnostic = (jobId, reason) => {
+      const saved = record(jobId, reason);
+      review.resolve(jobId);
+      return saved;
+    };
+  };
+  const w = await committedPurchase(t, { world: { sendControl: true, paidHost: { onAgent } } }), { b, p } = w, sent = () => b.native.node.applied.filter(({ artifactKind }) => artifactKind === 'Deliverable').map(({ hash }) => hash);
   w.minute(3);
   await b.handOff(p);
   b.approval.script.push('refuse');
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
   const own = savedReport(b), kept = await b.withheldScope(p.jobId);
   assert.deepEqual([typeof kept?.hash, sent()], ['string', []], 'signed, kept and not sent');
-  await b.host.restart();
   w.minute(31);
-  await assertRefused(b, p, [['a withheld CREATE', own]]);
+  await b.host.restart();
+  assert.equal(await review.promise, p.jobId);
+  const { script } = b.native.node;
+  script.transferRead = () => null;
+  try { await assertRefused(b, p, [['a withheld CREATE awaiting payment readback', own]]); }
+  finally { script.transferRead = null; }
   assert.deepEqual(await b.withheldScope(p.jobId), kept);
   b.markKilledBeforeSend(p.jobId);
   const answer = await askToEnd(b, own);
@@ -202,6 +219,55 @@ test('a kept CREATE that was signed and never sent goes out once with its own by
   assert.deepEqual([sent(), await b.withheldScope(p.jobId)], [[kept.hash], null]);
   for (let turn = 0; turn < 2; turn++) assert.equal(answerOf(await askToEnd(b, own)).delivery.status, 'delivery-ready');
   assert.deepEqual(sent(), [kept.hash], 'sent once');
+});
+
+for (const state of ['none', 'ended']) test(`the default seller returns a verified late delivery's place and charges with payment state ${state}`, async t => {
+  const w = await paidReportLost(t, { approved: 8, paid: 9, maxJobs: 1 }), { b, p, txHash } = w;
+  const report = savedReport(b);
+  const charges = () => withDatabase(transportPath(b.native.dataDirectory), db => {
+    const { where, cutoff } = retainedReservationRead({ nonceWindowMs: DEFAULT_NONCE_WINDOW_MS, nowMs: b.native.clock() });
+    return db.prepare('SELECT count(*) FROM kit_reservations WHERE jobId = ? AND ' + where).pluck().get(p.jobId, cutoff);
+  });
+  if (state === 'ended') {
+    b.native.node.script.transferRead = (hash, record) => hash === txHash ? null : record;
+    await askToEnd(b, report);
+    b.native.node.script.transferRead = null;
+  }
+  w.minute(90);
+  await w.cleanUp();
+  assert.equal(b.native.wireState(p).state, state);
+  assert.equal(placeOf(b, p.jobId).retired, 0);
+  assert.ok(charges() > 0);
+  assertLateDelivery(await askToEnd(b, report));
+  assert.ok(b.host.agent().durableSessionOf(p.jobId).deliveryEvidenceWork.receipt);
+  if (state === 'ended') await b.host.restart();
+  await w.cleanUp();
+  assert.equal(b.native.wireState(p).state, state);
+  assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 1, details: true });
+  assert.equal(charges(), 0);
+  assertLateDelivery(await askToEnd(b, report));
+  assert.deepEqual(effectsOf(b, p), ONE_OF_EACH);
+  assert.equal(charges(), 0);
+});
+
+test('a Deliverable first signed after the order deadline continues from its withheld bytes after restart', async (t) => {
+  const { b, p, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { sendControl: true } });
+  const report = savedReport(b);
+  minute(90);
+  b.approval.script.push('refuse');
+  assert.deepEqual(await askToEnd(b, report), REFUSED);
+  const kept = await b.withheldScope(p.jobId);
+  assert.equal(typeof kept?.hash, 'string');
+  assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, deliverable: 0, deliveryEvidence: 0 });
+  await b.host.restart();
+  assert.deepEqual(await b.withheldScope(p.jobId), kept);
+  const sent = await askToEnd(b, report);
+  assert.deepEqual([sent.status, answerOf(sent).delivery.status], [200, 'held']);
+  assert.equal(await b.withheldScope(p.jobId), null);
+  for (let turn = 0; turn < 2; turn++) assert.equal(answerOf(await askToEnd(b, report)).delivery.status, 'delivery-ready');
+  assert.deepEqual(b.native.node.applied.filter(({ artifactKind }) => artifactKind === 'Deliverable').map(({ hash }) => hash), [kept.hash]);
+  assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, deliveryEvidence: 0 });
+  b.host.agent().assertSettlementCredit(p.jobId);
 });
 
 test('a first late reply awaiting delivery evidence starts a full pause when it arrives', async () => {
@@ -283,14 +349,89 @@ for (const [error, offset] of [['context_session_terminal', 1], ['context_job_cl
     minute(9);
     ended.add(p.jobId);
     await cleanUp();
-    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'live', retired: 0, details: true });
     await b.restart();
     b.advanceBoth(protocolOf(b, p).sessionDelegation.payload.expiresAt + offset - b.now());
     b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => refuse(answers[0])); return refuse(answers[1]); });
     await recheck(b, p);
     assertReceiptHeld(b, p);
+    assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
     assert.deepEqual(paymentHeaders(b).slice(2, 5).map((headers) => headers['x-dacs-replay-only']), ['1', '1', undefined]);
     assert.equal(entriesOn(b, p).length, 2);
+    assert.equal(b.signatures(), signatures);
+  });
+}
+
+for (const late of [false, true]) {
+  test(`a paid buyer rechecks held delivery evidence ${late ? 'after the session ends' : 'during the session'}`, async t => {
+    let ready = false;
+    const capabilities = built => {
+      const anchor = built.artifactAnchor;
+      return { ...built, artifactAnchor: { ...anchor, publish(input) {
+        if (!ready && input.artifactKind === 'SettlementEvidence') throw new Error('TEST waiting for evidence publication');
+        return anchor.publish(input);
+      } } };
+    };
+    const { b, p, minute } = await committedPurchase(t, { world: { paidHost: { capabilities } } });
+    minute(3);
+    await b.handOff(p);
+    const txHash = b.buyerPays(p);
+    await p.call('reportWalletResult', { txHash });
+    const first = entriesOn(b, p).at(-1)[1];
+    assert.equal(first.answer.result.answer.delivery.evidencePublication, 'held-readback-only');
+    assert.equal(protocolOf(b, p).stage, 'delivery-ready');
+    assert.ok(protocolOf(b, p).delivery.evidenceHold);
+    assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, deliveryEvidence: 0 });
+    const signatures = b.signatures(), before = paymentHeaders(b).length;
+    ready = true;
+    minute(late ? 31 : 9);
+    await recheck(b, p);
+    assert.ok(paymentHeaders(b).length > before);
+    assert.equal(payloadOf(savedReport(b)).txHash, txHash);
+    assertReceiptHeld(b, p);
+    assert.equal(b.signatures(), signatures);
+    const complete = paymentHeaders(b).length;
+    await recheck(b, p);
+    assert.equal(paymentHeaders(b).length, complete);
+    assertReceiptHeld(b, p);
+  });
+}
+
+for (const late of [false, true]) {
+  test(`held evidence keeps the saved report gap ${late ? 'after expiry' : 'in a live session'} across restarts`, async t => {
+    let ready = false;
+    const capabilities = built => ({ ...built, artifactAnchor: { ...built.artifactAnchor, publish(input) {
+      if (!ready && input.artifactKind === 'SettlementEvidence') throw new Error('TEST awaiting publication');
+      return built.artifactAnchor.publish(input);
+    } } });
+    const { b, p, minute } = await committedPurchase(t, { world: { paidHost: { capabilities } } });
+    minute(3);
+    await b.handOff(p);
+    const txHash = b.buyerPays(p);
+    await p.call('reportWalletResult', { txHash });
+    const [[first]] = entriesOn(b, p), signatures = b.signatures();
+    if (late) {
+      minute(31);
+      await p.call('protocolRecheck');
+    }
+    for (let round = 0; round < 3; round++) {
+      const sent = paymentHeaders(b).length, entries = entriesOn(b, p);
+      assert.equal(entries[0][0], first);
+      assert.ok(entries.length <= (late ? 1 : 2));
+      assert.ok(protocolOf(b, p).delivery.evidenceHold);
+      await b.restart();
+      await p.call('protocolRecheck');
+      b.advanceBoth(REASK_GAP_MS - 1);
+      await p.call('protocolRecheck');
+      assert.equal(paymentHeaders(b).length, sent);
+      assert.deepEqual(entriesOn(b, p), entries);
+      ready = round === 2;
+      b.advanceBoth(1);
+      await p.call('protocolRecheck');
+      assert.ok(paymentHeaders(b).length > sent);
+      assert.equal(payloadOf(savedReport(b)).txHash, txHash);
+    }
+    assertReceiptHeld(b, p);
     assert.equal(b.signatures(), signatures);
   });
 }

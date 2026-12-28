@@ -93,9 +93,11 @@ async function assertRefusedBeforeKey(world, buyer, record, expectedCode) {
 }
 
 test('payment signing refuses at or past the saved payment time between prompt and key, and signs before the limit', async (t) => {
-  const limitOffsetMs = 60_000;
+  const limitOffsetMs = 180_000;
   for (const [label, offsetMs, expectedCode] of [
-    ['control just before the saved payment time', limitOffsetMs - 1, null],
+    ['control at 121 seconds before the saved payment time', limitOffsetMs - 121_000, null],
+    ['at 120 seconds before the saved payment time', limitOffsetMs - 120_000, null],
+    ['at 119 seconds before the saved payment time', limitOffsetMs - 119_000, 'payment_time_too_short'],
     ['at the exact saved payment time', limitOffsetMs, 'payment_window_elapsed'],
     ['past the saved payment time', limitOffsetMs + 1, 'payment_window_elapsed'],
   ]) {
@@ -119,8 +121,8 @@ test('payment signing refuses at or past the saved payment time between prompt a
 });
 
 test('crossing the saved payment time after the payment signature still confirms and broadcasts, while crossing before signature refuses', async (t) => {
-  const limitOffsetMs = 5_000;
-  const pastLimitOffsetMs = 6_000;
+  const limitOffsetMs = 180_000;
+  const pastLimitOffsetMs = 181_000;
   for (const [label, when] of [['after signature', 'after'], ['control before signature', 'before']]) {
     await t.test(label, async (t) => {
       const world = await createPaidWorld(t, { seams });
@@ -153,7 +155,9 @@ test('crossing the saved payment time after the payment signature still confirms
 test('payment signing refuses once the saved seller session has ended between prompt and key, and signs before it ends', async (t) => {
   for (const [label, deltaMs, expectedCode, end = 'session'] of [
     ['after the end of the seller session key, before any end of the approval', 1, null, 'key'],
-    ['control just before seller session end', -1, null],
+    ['control at 121 seconds before seller session end', -121_000, null],
+    ['at 120 seconds before seller session end', -120_000, null],
+    ['at 119 seconds before seller session end', -119_000, 'payment_time_too_short'],
     ['at seller session end', 0, 'session_key_expired'],
     ['past seller session end', 1, 'session_key_expired'],
   ]) {

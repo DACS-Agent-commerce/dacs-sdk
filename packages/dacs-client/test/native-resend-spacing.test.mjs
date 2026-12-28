@@ -12,11 +12,15 @@ import { fileURLToPath } from 'node:url';
 import { ARTIFACT_SEPARATORS, contentHash, logicalToStorageProgramName, paymentEvidenceAddress, signComponentArtifact } from '@kynesyslabs/dacs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
+import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
+import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
-import { networkInfo } from './helpers/network-info.mjs';
+import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 
 const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { classifyDispatchHistory } = await import('../src/wallet/native-dispatch-history.mjs');
+const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
 const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
 const MINUTE = 60_000, DAY = 24 * 60 * MINUTE, GAP = 10 * MINUTE;
@@ -104,8 +108,8 @@ test('a clock set back starts the gap again and a clock set forward sends the sa
   assert.deepEqual(forward.c.world.sent.broadcasts, [forward.tx.hash, forward.tx.hash], 'the same write both times');
 });
 
-// The reference block of the first confirmation in the lookup rows.
-const REFERENCE = 5;
+// The reference block of the first confirmation in the lookup rows, and the last block that could run the write without a signed network record.
+const REFERENCE = 5, LAST = REFERENCE + 11;
 const lookups = {
   status: (answer) => (message) => (message === 'getTransactionStatus' ? answer : undefined),
   body: (answer) => (message, call) => (message === 'getTxByHash' ? answer(call) : undefined),
@@ -120,7 +124,7 @@ const UNCLEAR = [
   ['a status with one more member', { answer: lookups.status(envelope(200, { state: 'unknown', code: 1 }, '')) }],
   ['a body that is found', { answer: lookups.body((call) => envelope(200, { hash: call.data.hash }, null)) }],
   ['a body read that is unavailable', { answer: lookups.body(() => envelope(503, null, null)) }],
-  ['a body searched one block short', { answer: lookups.body(notFound(REFERENCE + 1)) }],
+  ['a body searched one block short', { answer: lookups.body(notFound(LAST - 1)) }],
   ['a 400 with a named reason', { answer: lookups.body(() => envelope(400, 'error', { reason: 'not_found' })) }],
   ['an account number that is unreadable', { answer: lookups.number(envelope(200, { nonce: 0 }, null)) }],
   ['an account number that is used', { answer: lookups.number(envelope(200, 1, null)) }],
@@ -138,7 +142,7 @@ test('a lookup that is not a clear unknown sends nothing and counts no try', asy
     assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 }, label);
     assert.deepEqual(await rowsOf(c.journal, c.world, tx), rows, `${label}: the rows stay as they were`);
   }
-  for (const [label, answer] of [['searched far enough', lookups.body(notFound(REFERENCE + 2))], ['the answer without a block', null]]) {
+  for (const [label, answer] of [['searched far enough', lookups.body(notFound(LAST))], ['the answer without a block', null]]) {
     const c = await boundedCreateWorld(t);
     c.referenceBlock = REFERENCE;
     const { tx } = await c.send(JOB_IDS[0], 1);
@@ -325,6 +329,55 @@ test('recoverStorageWrite requires an accepted submission and current submission
   assert.deepEqual(control.calls, { confirmTx: 1, broadcastTx: 1 }, 'payment evidence is resent at most once');
 });
 
+test('payment evidence whose confirmation the node refuses waits one growing gap before the node is asked again, also after a restart, and then goes out once', async (t) => {
+  for (const [label, changed] of REFUSED_CONFIRMATIONS) {
+    const c = await boundedCreateWorld(t), tx = await makePaymentEvidenceCreate(c.world, JOB_IDS[0], 1), answer = { disposition: 'pending', hash: tx.hash, noResend: true };
+    await c.world.retain(tx, 'broadcast-accepted', { signed: true, tries: null });
+    const mark = async () => { for (const row of await rowsOf(c.journal, c.world, tx)) assert.deepEqual(row.storageWriteConfirmTries, { count, lastAt }, label); };
+    let count = 0, lastAt = NOW;
+    c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, changed(call.data)) : undefined);
+    assert.deepEqual(await c.world.recover(tx), answer, label);
+    await mark();
+    const history = await c.states(tx);
+    for (const [restart, elapsedMs] of [[false, 0], [false, GAP - 1], [true, GAP - 1]]) {
+      if (restart) c.restart();
+      c.elapsedMs = elapsedMs;
+      assert.deepEqual(await c.world.recover(tx), answer, label);
+      assert.equal(Object.hasOwn(await c.world.readback(tx.hash), 'noFurtherSend'), false, `${label}: its one resend is still open`);
+      assert.deepEqual([c.calls, await c.states(tx)], [{ confirmTx: 1, broadcastTx: 0 }, history], `${label}: nothing is asked or recorded inside the gap`);
+    }
+    c.elapsedMs = GAP;
+    assert.deepEqual(await c.world.recover(tx), answer, label);
+    count = 1; lastAt = NOW + GAP;
+    await mark();
+    c.answer = null;
+    c.elapsedMs = 3 * GAP - 1;
+    await c.world.recover(tx);
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 0 }, `${label}: the next gap is twice as long`);
+    c.elapsedMs = 3 * GAP;
+    await c.world.recover(tx);
+    assert.deepEqual(c.calls, { confirmTx: 3, broadcastTx: 1 }, label);
+    c.elapsedMs = 60 * DAY;
+    await c.world.recover(tx);
+    assert.deepEqual(c.calls, { confirmTx: 3, broadcastTx: 1 }, `${label}: it goes out again once at most`);
+  }
+});
+
+test('reads of payment evidence the node never confirms keep the history small, and an unreadable mark of its tries asks nothing', async (t) => {
+  const c = await boundedCreateWorld(t), tx = await makePaymentEvidenceCreate(c.world, JOB_IDS[0], 1);
+  await c.world.retain(tx, 'broadcast-accepted', { signed: true, tries: null });
+  const before = (await c.states(tx)).length;
+  c.answer = (message, call) => (message === 'confirmTx' ? confirmation(call.data, { valid: false }) : undefined);
+  for (let minute = 0; minute <= 24 * 60; minute += 5) { c.elapsedMs = minute * MINUTE; await c.world.recover(tx); }
+  assert.ok(c.calls.confirmTx >= 5 && c.calls.confirmTx <= 9, `${c.calls.confirmTx} confirmations in a day`);
+  assert.equal((await c.states(tx)).length - before, 3 * c.calls.confirmTx - 1, 'three history records for each confirmation, the first of which finds its signed record there');
+  const asked = c.calls.confirmTx;
+  for (const key of [intentKey(tx), c.world.laneKey]) await c.journal.put(key, { ...await c.journal.get(key), storageWriteConfirmTries: { count: -1, lastAt: 0 } });
+  c.elapsedMs = 60 * DAY;
+  await c.world.recover(tx);
+  assert.equal(c.calls.confirmTx, asked);
+});
+
 test('a write at stage failed is never resent and with kept tries answers pending', async (t) => {
   for (const [label, extra] of [['withheld at last check', { failure: { withheld: true } }], ['proven failed', { failure: { blockNumber: 42, nonceFence: 0 } }]]) {
     const c = await boundedCreateWorld(t), tx = await c.world.makeCreate(JOB_IDS[0], 1);
@@ -344,5 +397,259 @@ test('the resend gap doubles from ten minutes and stays at one day once it reach
     await c.world.retain(tx, 'broadcast-accepted', { tries: { count, lastAt: NOW } });
     assert.deepEqual((await c.world.readback(tx.hash)).tries, { count, nextAt: NOW + minutes * MINUTE });
   }
+  assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
+});
+
+test('a CREATE withheld at the last check whose rows still say broadcast-started is not confirmed or sent by the timed resend, also after a restart', async t => {
+  const c = await boundedCreateWorld(t);
+  // The stop arrives once both rows are saved, and the writes that finish them as withheld fail.
+  c.putFault = (key, value) => {
+    if (value?.stage === 'broadcast-started') c.stopped = true;
+    return value?.stage === 'failed';
+  };
+  await assert.rejects(c.send(JOB_IDS[0], 1), { code: 'writes_stopped' });
+  c.stopped = false; c.putFault = null;
+  const tx = await c.world.makeCreate(JOB_IDS[0], 1), rows = await rowsOf(c.journal, c.world, tx), records = await c.records(tx);
+  assert.deepEqual(rows.map(row => [row.stage, row.storageWriteTries]), Array(2).fill(['broadcast-started', { count: 0, lastAt: NOW }]));
+  assert.deepEqual(classifyDispatchHistory(records), { status: 'never-transmitted' }, 'one explicit reopen may still send these bytes');
+  for (const restart of [false, true]) {
+    if (restart) c.restart();
+    c.elapsedMs += 60 * DAY;
+    assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+    assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+    const answer = await c.world.capability.binding({ phase: 'readback', address: tx.content.from, hash: tx.hash, consumedByHash: 'b'.repeat(64) });
+    assert.equal(answer.disposition, 'pending');
+    assert.equal(answer.consumedByHash, undefined);
+    assert.deepEqual([await rowsOf(c.journal, c.world, tx), await c.records(tx)], [rows, records], 'nothing is changed');
+  }
+});
+
+test('a reopened CREATE records its send first and stays on readback across the next gap', async t => {
+  const grants = createReopenGrants(), sentAt = NOW + DAY;
+  let requests = 0;
+  const stamps = { next: () => NOW + c.elapsedMs + (requests += 1) };
+  const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume }, stamps }), { wallet } = c.world;
+  c.referenceBlock = 1;
+  const made = await c.world.makeCreate(JOB_IDS[0], 1), tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex) };
+  c.putFault = (key, value) => {
+    if (value?.stage === 'broadcast-started') c.stopped = true;
+    return value?.stage === 'failed';
+  };
+  const lease = await c.world.lease();
+  await assert.rejects(c.world.confirm(tx).then(confirmation => c.world.broadcast(lease, confirmation, tx.hash)), { code: 'writes_stopped' });
+  c.stopped = false; c.putFault = null;
+  const tries = async () => (await rowsOf(c.journal, c.world, tx)).map(row => [row.stage, row.storageWriteTries]);
+  assert.deepEqual(await tries(), Array(2).fill(['broadcast-started', { count: 0, lastAt: NOW }]));
+  c.elapsedMs = DAY;
+  let atSend;
+  c.nodeHook = async message => { if (message === 'broadcastTx') atSend = await tries(); };
+  const [{ operationId }] = await c.records(tx), confirms = c.calls.confirmTx;
+  const reopen = () => c.world.capability.reopenWithheldBroadcast({
+    capability: grants.register({ operationId, lane: c.world.laneKey, hash: tx.hash }), signRpc: async message => wallet.signHex(message),
+  });
+  const known = releaseNetworkInfo();
+  const inactive = { ...known, forks: { ...known.forks, referenceBlockRoom10: { activated: false } } };
+  const report = (head, info) => {
+    c.answer = message => {
+      if (message === 'getNetworkInfo') return envelope(200, info, null);
+      if (message === 'getLastBlockNumber') return envelope(200, head, null);
+    };
+  };
+  for (const [head, info] of [[1, { ...known, nodeVersion: { version: 'TEST-unknown' } }], [1, networkInfo()], [0, known], [12, known], [3, inactive]]) {
+    report(head, info);
+    await assert.rejects(reopen(), { code: 'native_confirmation_required' });
+    assert.deepEqual([c.calls.confirmTx - confirms, c.calls.broadcastTx], [0, 0]);
+    assert.deepEqual(await tries(), Array(2).fill(['broadcast-started', { count: 0, lastAt: NOW }]));
+  }
+  report(2, known);
+  const { result } = await reopen();
+  assert.equal(c.calls.confirmTx, confirms);
+  assert.equal(result, 200);
+  assert.deepEqual(atSend, Array(2).fill(['broadcast-started', { count: 0, lastAt: sentAt }]), 'the time is saved before the request');
+  assert.deepEqual(await tries(), Array(2).fill(['broadcast-accepted', { count: 0, lastAt: sentAt }]));
+  const sent = { ...c.calls };
+  assert.equal(sent.broadcastTx, 1);
+  c.elapsedMs += GAP - 1000;
+  assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+  assert.deepEqual(c.calls, sent);
+  c.restart();
+  c.elapsedMs += 1000;
+  assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+  assert.deepEqual(c.calls, { confirmTx: sent.confirmTx, broadcastTx: 1 });
+  assert.equal((await c.world.readback(tx.hash)).tries.nextAt, null);
+});
+
+test('a kept broadcast-started CREATE reconfirmed at a higher block saves that block before sending and holds the number until the count from it ends', async t => {
+  const grants = createReopenGrants();
+  let requests = 0;
+  const stamps = { next: () => NOW + c.elapsedMs + (requests += 1) };
+  const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume }, stamps }), { wallet } = c.world;
+  const chain = createReferenceBlockNode({ head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
+    ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
+  c.answer = (message, call) => (['confirmTx', 'broadcastTx'].includes(message) ? undefined : chain.handle({ method: 'nodeCall', params: [call] }));
+  c.referenceBlock = 1;
+  const made = await c.world.makeCreate(JOB_IDS[0], 1), tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex) };
+  c.putFault = (_key, value) => {
+    if (value?.stage === 'broadcast-started') c.stopped = true;
+    return value?.stage === 'failed';
+  };
+  const lease = await c.world.lease();
+  await assert.rejects(c.world.confirm(tx).then(confirmation => c.world.broadcast(lease, confirmation, tx.hash)), { code: 'writes_stopped' });
+  c.stopped = false; c.putFault = null;
+  const refs = async () => (await rowsOf(c.journal, c.world, tx)).map(row => [row.stage, row.storageWriteReferenceBlock]);
+  assert.deepEqual(await refs(), Array(2).fill(['broadcast-started', 1]));
+  c.referenceBlock = 5;
+  c.elapsedMs = DAY;
+  let atSend;
+  c.nodeHook = async message => {
+    if (message === 'broadcastTx') {
+      atSend = await refs();
+      throw new Error('TEST-broadcast-lost');
+    }
+  };
+  const [{ operationId }] = await c.records(tx);
+  const previous = chain.reply, confirms = c.calls.confirmTx;
+  const info = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  info.response.nodeVersion.version = 'TEST-unknown';
+  chain.reply = (message, data) => message === 'getNetworkInfo' ? info : previous(message, data);
+  const unknown = grants.register({ operationId, lane: c.world.laneKey, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
+  await assert.rejects(c.world.capability.reopenWithheldBroadcast({ capability: unknown, signRpc: async message => wallet.signHex(message) }), { code: 'native_confirmation_required' });
+  assert.deepEqual([c.calls.confirmTx - confirms, c.calls.broadcastTx], [0, 0]);
+  assert.deepEqual(await refs(), Array(2).fill(['broadcast-started', 1]));
+  chain.reply = previous;
+  const capability = grants.register({ operationId, lane: c.world.laneKey, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
+  await assert.rejects(c.world.capability.reopenWithheldBroadcast({ capability, signRpc: async message => wallet.signHex(message) }), error => error.message === 'request failed' && error.cause?.message === 'TEST-broadcast-lost');
+  assert.deepEqual(atSend, Array(2).fill(['broadcast-started', 5]), 'the higher reference block is saved before the request goes out');
+  assert.deepEqual(await refs(), Array(2).fill(['broadcast-started', 5]));
+  c.nodeHook = null;
+  c.restart();
+  chain.later(7); // head 12: old count from 1 would open closing here
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  assert.deepEqual((await rowsOf(c.journal, c.world, tx)).map(row => row.closing?.block?.number), [undefined, undefined]);
+  chain.later(4); // head 16: count from 5 opens closing here
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  assert.deepEqual((await rowsOf(c.journal, c.world, tx)).map(row => row.closing?.block?.number), [16, 16]);
+  chain.later(12); // head 28: old count from 1 ends (12 + 11 + 5)
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending', 'still held where the old count ends');
+  chain.later(3); // head 31: one block before the count from 5 ends
+  assert.equal((await c.world.readback(tx.hash)).disposition, 'pending');
+  chain.later(1); // head 32: after the count from 5 ends (16 + 11 + 5)
+  const answer = await c.world.readback(tx.hash);
+  assert.equal(answer.disposition, 'failed');
+  assert.equal(answer.neverExecuted, true);
+});
+
+test('a kept broadcast-started CREATE reconfirmed at a lower block keeps its higher block, and one reconfirmed without a readable block sends nothing', async t => {
+  const grants = createReopenGrants();
+  let requests = 0;
+  const stamps = { next: () => NOW + c.elapsedMs + (requests += 1) };
+  const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume }, stamps }), { wallet } = c.world;
+  const chain = createReferenceBlockNode({ head: 5, room10: true, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+  chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
+    ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
+  c.answer = (message, call) => (['confirmTx', 'broadcastTx'].includes(message) ? undefined : chain.handle({ method: 'nodeCall', params: [call] }));
+  c.referenceBlock = 5;
+  const made = await c.world.makeCreate(JOB_IDS[0], 1), tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 5 }), wallet.signHex) };
+  c.putFault = (_key, value) => {
+    if (value?.stage === 'broadcast-started') c.stopped = true;
+    return value?.stage === 'failed';
+  };
+  const lease = await c.world.lease();
+  await assert.rejects(c.world.confirm(tx).then(confirmation => c.world.broadcast(lease, confirmation, tx.hash)), { code: 'writes_stopped' });
+  c.stopped = false; c.putFault = null;
+  const [{ operationId }] = await c.records(tx);
+  const refs = async () => (await rowsOf(c.journal, c.world, tx)).map(row => row.storageWriteReferenceBlock);
+  assert.deepEqual(await refs(), [5, 5]);
+  // Reconfirmation with no readable reference block sends nothing and keeps the stored rows.
+  c.referenceBlock = null;
+  c.elapsedMs = DAY;
+  const missing = grants.register({ operationId, lane: c.world.laneKey, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
+  await assert.rejects(c.world.capability.reopenWithheldBroadcast({ capability: missing, signRpc: async message => wallet.signHex(message) }), { code: 'native_confirmation_required' });
+  assert.equal(c.calls.broadcastTx, 0);
+  assert.deepEqual(await refs(), [5, 5]);
+  // Reconfirmation at a lower block keeps the row's higher block.
+  c.referenceBlock = 3;
+  const lower = grants.register({ operationId, lane: c.world.laneKey, hash: tx.hash, operationClass: 'job-create', currentAuthorization: () => true });
+  const { result } = await c.world.capability.reopenWithheldBroadcast({ capability: lower, signRpc: async message => wallet.signHex(message) });
+  assert.equal(result, 200);
+  assert.equal(c.calls.broadcastTx, 1);
+  assert.deepEqual(await refs(), [5, 5]);
+});
+
+for (const side of ['lane', 'intent']) {
+  test(`a closing ${side} prevents a due CREATE confirmation and resend after restart`, async t => {
+    const { c, tx } = await lostWrite(t);
+    const key = side === 'lane' ? c.world.laneKey : intentKey(tx);
+    await c.journal.put(key, { ...await c.journal.get(key), closing: { block: null } });
+    const before = await rowsOf(c.journal, c.world, tx);
+    c.restart();
+    c.elapsedMs = GAP;
+    assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+    assert.deepEqual(await rowsOf(c.journal, c.world, tx), before);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  });
+}
+
+test('one slot left for two broadcast rows preserves every earlier row and sends nothing', async t => {
+  const c = await boundedCreateWorld(t, { journalOptions: { maxRecords: 8 } });
+  for (let n = 0; n < 7; n++) await c.journal.put(`TEST-kept/${n}`, { n });
+  const before = await c.journal.entries();
+  await assert.rejects(c.send(JOB_IDS[0], 1), { code: 'journal-capacity' });
+  c.restart();
+  assert.deepEqual((await c.journal.entries()).filter(([key]) => !key.startsWith('eb/')), before);
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+});
+
+for (const withheld of [true, false]) {
+  test(`payment evidence ${withheld ? 'withheld before broadcast ends on proof' : 'accepted for broadcast stays held on absence'}`, async t => {
+    const c = await boundedCreateWorld(t), { wallet } = c.world;
+    const chain = createReferenceBlockNode({ head: 100, notFoundMode: '404', address: wallet.address, signHex: wallet.signHex });
+    chain.reply = (message, data) => message === 'getBlockByNumber' && data.blockNumber === 0
+      ? envelope(200, { number: 0, status: 'confirmed', hash: 'c'.repeat(64), content: { ordered_transactions: [] } }, null) : undefined;
+    c.answer = (_message, call) => chain.handle({ method: 'nodeCall', params: [call] });
+    const { content } = await makePaymentEvidenceCreate(c.world, JOB_IDS[0], 1);
+    const tx = signedTransaction({ ...content, reference_block: 100 }, wallet.signHex);
+    await c.world.retain(tx, withheld ? 'failed' : 'broadcast-accepted', { signed: true, tries: null });
+    if (withheld) {
+      for (const key of [intentKey(tx), c.world.laneKey]) {
+        await c.journal.put(key, { ...await c.journal.get(key), failure: { withheld: true } });
+      }
+    }
+    chain.later(11);
+    const closing = await c.world.readback(tx.hash);
+    assert.equal(closing.disposition, 'pending');
+    for (const row of await rowsOf(c.journal, c.world, tx)) assert.equal(row.closing?.block.number, withheld ? 111 : undefined);
+    c.restart();
+    chain.later(16);
+    const answer = await c.world.readback(tx.hash);
+    assert.equal(answer.disposition, withheld ? 'failed' : 'pending');
+    assert.equal(answer.neverExecuted, withheld ? true : undefined);
+    assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
+  });
+}
+
+test('a later signed CREATE for the same publication keeps the earlier bytes on readback', async t => {
+  const grants = createReopenGrants();
+  const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume } }), { wallet, laneKey } = c.world;
+  const made = await c.world.makeCreate(JOB_IDS[0], 1);
+  const tx = signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex);
+  await c.world.retain(tx, 'broadcast-started');
+  const operationId = 'TEST-publication';
+  const keep = (id, signed) => c.boundary.signPass({ operationId: id, lane: laneKey, kind: 'create', paidWrite: true,
+    debitOs: '0', pinVersion: c.bound.binding.profile.pinVersion }, async () => Buffer.from(JSON.stringify(signed)));
+  await keep(operationId, tx);
+  const scope = { operationId, lane: laneKey, hash: tx.hash };
+  const capability = grants.register(scope);
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+  const next = signedTransaction(signedCreateContent({ ...made.content, timestamp: NOW + 1 }, { referenceBlock: 1 }), wallet.signHex);
+  assert.notEqual(next.hash, tx.hash);
+  await keep(`demo/replacement/${tx.hash}`, next);
+  await assert.rejects(c.world.capability.reopenWithheldBroadcast({ capability, signRpc: async message => wallet.signHex(message) }),
+    { code: 'outcome_unknown' });
+  c.restart();
+  assert.notEqual((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+  assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
   assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
 });

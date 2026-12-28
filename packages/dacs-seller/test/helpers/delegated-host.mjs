@@ -98,8 +98,11 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     get buyerTransfers() { return native.node.retain().transactions.filter(([, { content }]) => content.type === 'native' && content.from === native.buyerKey.address).length; },
     get evidenceSignatures() { return native.counts.evidenceSignatures; },
     get journalRows() { return readdirSync(join(native.dataDirectory, 'wire-journal')).filter((name) => JOURNAL_ATTEMPT.test(name)).length; } };
+  // Two independent passes can race over the same commands and wire journal under the host's single directory lease.
   const wrap = {
-    ...(commitOnSignature ? { hostSource: signatureCommitmentSource } : {}),
+    hostSource: (source) => (commitOnSignature ? signatureCommitmentSource(source) : source)
+      .replace('createOpenPaymentPass({ agent, wire,', 'makePaymentPass({ agent, wire,')
+      .replace('const finishOpenPayments =', 'const makePaymentPass = options => { agent.newPaymentPass = () => createOpenPaymentPass(options); return agent.newPaymentPass(); }; const finishOpenPayments ='),
     endpointProof: (create, options) => create({ ...options,
       readDiscovery: async () => { counts.proofReads++; const bytes = await options.readDiscovery(); counts.discoveryReady = readyOf(bytes); return bytes; },
       handle: { ...options.handle, signDelegatedRequest: (input) => { const signed = options.handle.signDelegatedRequest(input); counts.delegatedSignatures++; return signed; } } }),

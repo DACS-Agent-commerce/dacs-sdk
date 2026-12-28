@@ -614,13 +614,13 @@ test('closeSigned and recordClosingBlock persist the mark before the height, kee
   await rejectCode(w.reservations.recordClosingBlock(recorded, { number: 111, hash: 'c'.repeat(64) }), 'signer_reservation_invalid');
   assert.deepEqual((await w.reservations.current(signer)).active.signed.closed, { block: block1 });
 
-  // Retiring an unused account number keeps the saved closing block for later readbacks, and consume prunes it once the floor advances.
+  // Retiring keeps the saved closing block for later readbacks, also once another write moved the floor past its nonce.
   const retired = await w.reservations.retireNeverExecuted(recorded, { status: 'never-executed', txHash: bytes.txHash, projectionText: bytes.projectionText, numberUsedBy: null });
   assert.equal(retired.active, null);
   assert.deepEqual(retired.closedBlocks, { [bytes.txHash]: { ...block1, nonce: 1 } });
   const nextSigned = await w.reservations.bindSigned(await approved(w.reservations, args('TEST-evidence-b')), signed({ program: 'TEST-replacement' }));
   const consumed = await w.reservations.consume(nextSigned, executed(nextSigned.active.signed));
-  assert.equal(consumed.closedBlocks, undefined);
+  assert.deepEqual([consumed.floor, consumed.closedBlocks], [2, retired.closedBlocks]);
 
   // A closed reservation can still end as executed via consume.
   const closedThenExecuted = await w.reservations.recordClosingBlock(await w.reservations.closeSigned(await w.reservations.bindSigned(await approved(w.reservations, args('TEST-evidence-c')), signed({ nonce: 2 }))), { number: 150, hash: 'd'.repeat(64) });

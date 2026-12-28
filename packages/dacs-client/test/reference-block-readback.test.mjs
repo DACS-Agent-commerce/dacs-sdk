@@ -9,6 +9,7 @@ import { test } from 'node:test';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { nodeTransactionAnswer, signedCreateContent, unprovedReferenceBlocks } from '../../../test/helpers/node-transaction-answer.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { releaseNetworkInfo } from './helpers/network-info.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
@@ -320,6 +321,8 @@ test('a native payment the node recorded as failed is reported failed, and frees
   }
   world.reads.getTxByHash = served;
   assert.deepEqual(await world.readback(), { disposition: 'failed', hash: signed.hash, nonce: 1, noResend: true, resolved: false });
+  assert.deepEqual([(await freeNonce()).resolved, (await world.row()).stage], [false, 'broadcast-accepted'], 'the status says included');
+  Object.assign(world.reads, { getNetworkInfo: releaseNetworkInfo(), getTransactionStatus: { ...world.reads.getTransactionStatus, state: 'failed' } });
   assert.equal((await freeNonce()).resolved, true);
   assert.equal((await world.row()).stage, 'failed');
 });

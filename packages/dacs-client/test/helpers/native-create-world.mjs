@@ -15,7 +15,6 @@ import { signerReservationKey } from '../../src/wallet/signer-reservation.mjs';
 export const NOW = 1_900_000_000_000;
 export const JOB_IDS = Object.freeze(['01ARZ3NDEKTSV4RRFFQ69G5FAV', '01ARZ3NDEKTSV4RRFFQ69G5FAW']);
 const PINS = { network: 'testnet', chainIdentity: 'c'.repeat(64), pinVersion: BOUND_PIN_VERSION, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-lock-order-owner' };
-const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: PINS.transportAuthority, connectionId: 'TEST-connection' };
 const DEMO_AUTHORITY = 'TEST-RUN-lock-order-0001';
 const ED25519_PKCS8_PREFIX = Buffer.from('302e020100300506032b657004220420', 'hex');
 const sha = (value) => createHash('sha256').update(value).digest('hex');
@@ -38,14 +37,15 @@ function deterministicWallet() {
 }
 
 /** A connection owner whose fence queues. `events` receives { op, kind: 'fence' } per acquisition; `queued()` resolves when an acquirer waits. */
-export function queuingFenceOwner(events = []) {
+export function queuingFenceOwner(events = [], { network, endpoint, transportAuthority } = PINS) {
+  const context = { network, endpoint, transportAuthority, connectionId: crypto.randomUUID() };
   let tail = Promise.resolve(), waiting = 0, held = false;
   const watchers = [];
   return {
     events,
     isHeld: () => held,
     queued: () => (waiting > 0 ? Promise.resolve() : new Promise((resolve) => watchers.push(resolve))),
-    getContext: () => ({ ...CONTEXT }),
+    getContext: () => ({ ...context }),
     async acquireConnectionFence() {
       events.push({ op: operation.getStore(), kind: 'fence' });
       const previous = tail;
@@ -56,7 +56,7 @@ export function queuingFenceOwner(events = []) {
       await previous;
       waiting -= 1; held = true;
       let live = true;
-      return { context: { ...CONTEXT }, release() { if (live) { live = false; held = false; release(); } } };
+      return { context: { ...context }, release() { if (live) { live = false; held = false; release(); } } };
     },
   };
 }
@@ -69,10 +69,11 @@ export function queuingFenceOwner(events = []) {
  * `boundary` is the transport's effect boundary (by default a real one over `journal` and `owner`), `pinVersion` its pin version and `gas` the
  * `gas_operation` the node confirms with. `now` is the transport's clock and `networkInfoAnswer()` what getNetworkInfo answers.
  * `referenceBlock()` gives the reference block of each confirmation (`null` leaves the field out). `storageProgram()` is the answer to a
- * `/storage-program/<address>` read. `readReservedWrite` is the transport's readback of a stored evidence CREATE.
+ * `/storage-program/<address>` read (`null`: none is there, HTTP 404). `readReservedWrite` is the transport's readback of a stored evidence CREATE and `reopenGrants` its
+ * registry of one-use reopen capabilities (none by default).
  */
-export function createWorld({ journal, owner = queuingFenceOwner(), onNode = async () => {}, identityAnswer = null, answer = () => undefined, stamps, timeoutMs, boundary = writingBoundary({ owner, journal }), pinVersion = PINS.pinVersion, gas = null,
-  now = () => NOW, networkInfoAnswer = () => networkInfo(), referenceBlock = () => 0, storageProgram = () => ({ success: false }), authorities = {}, authorityBinding = null, readReservedWrite = null }) {
+export function createWorld({ journal, pins = PINS, owner = queuingFenceOwner([], pins), onNode = async () => {}, identityAnswer = null, answer = () => undefined, stamps, timeoutMs, boundary = writingBoundary({ owner, journal }), pinVersion = pins.pinVersion, gas = null,
+  now = () => NOW, networkInfoAnswer = () => networkInfo(), referenceBlock = () => 0, storageProgram = () => ({ success: false }), authorities = {}, authorityBinding = null, readReservedWrite = null, reopenGrants = null }) {
   const wallet = deterministicWallet();
   const sent = { confirms: [], broadcasts: [] };
   const answerNode = async (init) => {
@@ -80,8 +81,8 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
     await onNode(message, call);
     const scripted = answer(message, call);
     if (scripted !== undefined) return scripted;
-    if (message === 'getBlockByNumber' && identityAnswer) return identityAnswer(PINS.chainIdentity);
-    if (message === 'getBlockByNumber') return reply({ number: 0, status: 'confirmed', hash: PINS.chainIdentity }, '');
+    if (message === 'getBlockByNumber' && identityAnswer) return identityAnswer(pins.chainIdentity);
+    if (message === 'getBlockByNumber') return reply({ number: 0, status: 'confirmed', hash: pins.chainIdentity }, '');
     if (message === 'getAddressNonce') return reply(0);
     if (message === 'getLastBlockNumber') return reply(1);
     if (message === 'getNetworkInfo') return reply(networkInfoAnswer());
@@ -100,14 +101,17 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
     }
     throw new Error(`unexpected TEST node call ${message}`);
   };
-  const fetchImpl = async (url, init) => new Response(JSON.stringify(init?.body === undefined ? storageProgram() : await answerNode(init)), { headers: { 'content-type': 'application/json' } });
-  const capability = createDevnetDemoTransport({ expected: { ...PINS, pinVersion }, transportOwner: owner, boundary, journal, fetchImpl, now, stamps, timeoutMs, inclusionWaitMs: 0,
+  const fetchImpl = async (url, init) => {
+    const answer = init?.body === undefined ? storageProgram() : await answerNode(init);
+    return Response.json(answer ?? { success: false }, { status: init?.body === undefined && answer === null ? 404 : 200 });
+  };
+  const capability = createDevnetDemoTransport({ expected: { ...pins, pinVersion }, transportOwner: owner, boundary, journal, fetchImpl, now, stamps, timeoutMs, inclusionWaitMs: 0,
     settlementPublication: { artifactKind: 'SettlementEvidence', authority: authorities.settlement ?? 'TEST-lock-order-settlement', phase: 'pay-dem', phaseIndex: 2, policy: DEVNET_SETTLEMENT_POLICY, railId: 'demos-native:DEM' },
     deliveryPublication: { artifactKind: 'Deliverable', authority: authorities.delivery ?? 'TEST-lock-order-delivery', phase: 'deliver-storage-program', phaseIndex: 3, policy: DEVNET_DELIVERY_POLICY },
-    demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY, artifactKinds: [...DEVNET_DEMO_ARTIFACT_TYPES], authority: authorities.demo ?? DEMO_AUTHORITY }, authorityBinding, readReservedWrite });
+    demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY, artifactKinds: [...DEVNET_DEMO_ARTIFACT_TYPES], authority: authorities.demo ?? DEMO_AUTHORITY }, authorityBinding, readReservedWrite, reopenGrants });
   const { address } = wallet;
-  const laneKey = `devnet/native-wallet/${JSON.stringify([PINS.network, PINS.chainIdentity, address])}`;
-  const reservationKey = signerReservationKey(PINS, address);
+  const laneKey = `devnet/native-wallet/${JSON.stringify([pins.network, pins.chainIdentity, address])}`;
+  const reservationKey = signerReservationKey(pins, address);
   let stamp = 0;
   const auth = () => {
     const identity = `ed25519:${address}`, timestamp = String(NOW + (stamp += 1));
@@ -125,7 +129,7 @@ export function createWorld({ journal, owner = queuingFenceOwner(), onNode = asy
       pattern: 'fixed-price', createdAt: NOW }, FINALITY_COMMITMENT_SEPARATOR, { algorithm: 'ed25519', signer: wallet.claim, sign: (bytes) => wallet.signBytes(bytes) });
     const programName = logicalToStorageProgramName(logicalAddress), storageAddress = deriveStorageAddress(address, programName, 1, '');
     const tx = buildStorageProgramCreatePayload({ from: address, storageAddress, programName, logicalAddress, signedListing: artifact, nonce, timestamp: NOW });
-    tx.content.network = PINS.network; tx.content.chainIdentity = PINS.chainIdentity;
+    tx.content.network = pins.network; tx.content.chainIdentity = pins.chainIdentity;
     Object.assign(tx.content.data[1].metadata, { artifactKind: 'FinalityCommitmentRecord', contentHash: contentHash(artifact),
       networkBinding: structuredClone(capability.profile('https://wallet.test').transportBinding),
       artifactBinding: { version: '1', policy: DEVNET_DEMO_ARTIFACT_POLICY, authority: capability.profile('https://wallet.test').demoArtifactPublication.authority, artifactKind: 'FinalityCommitmentRecord', jobId, logicalAddress, writer: wallet.claim } });

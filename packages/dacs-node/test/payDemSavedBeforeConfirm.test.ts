@@ -227,7 +227,7 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
       },
       chainId: 1,
     });
-    readonly getAddressInfo = async () => ({ balance: 1_000_000_000_000n });
+    readonly getAddressInfo = async () => ({ balance: 1_000_000_000_000n, nonce: this.process.node.accountNonce() });
     readonly getAddressNonce = async () => this.process.node.accountNonce();
     readonly getTxByHash = async (hash: string) => this.process.node.record(hash);
     readonly getBlockByNumber = async () => this.process.node.block();

@@ -170,7 +170,7 @@ test("the purchase flow's readers accept a keyless purchase source and read ever
   w.node.intercept = null;
   const purchase = purchaseOf(source, address);
   const payment = nativeAgreementPaymentConfig(source, { walletConfig: { rpcUrl: source.pins.endpoint, sourceCapability: source, journal: w.journal() },
-    sellerSr2Commitment: { publicProjection: true }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0 });
+    sellerSr2Commitment: { publicProjection: true }, ops: { history: () => [] }, coordinates: { unresolvedForSender: () => [] }, fetchImpl: w.node.fetch, now: () => T0 });
   await assert.rejects(payment.readLane(purchase, walletLane({ network: source.pins.network, chainIdentity: source.pins.chainIdentity, address: PAYEE })), isCode('wallet_lane_mismatch'));
   assert.equal(await payment.withPaymentLane(purchase, async () => 'TEST-in-lane'), 'TEST-in-lane');
 

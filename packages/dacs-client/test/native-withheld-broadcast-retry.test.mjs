@@ -38,7 +38,7 @@ test('a stop that turns true after the lane and intent writes and before the las
   w.stopped = false;
   const read = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
   assert.equal(read.disposition, 'failed');
-  assert.equal(read.resolved, true);
+  assert.equal(read.resolved, false);
   assert.equal((await retry(w, tx)).result, 200);
   assert.equal(w.node.confirms, 1, 'the node is asked to confirm the bytes once');
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
@@ -110,11 +110,16 @@ for (const [writes, cut] of [
 }
 
 test('the payment lookup refuses a withheld transfer whose later send stopped between its lane row and its intent row', async t => {
-  let resending = false;
-  const { w, tx } = await withheldWorld(t, (key, value) => resending && key.startsWith('devnet/native-transfer/') && value.stage === 'broadcast-started');
+  let resending = false, legacy;
+  const { w, tx } = await withheldWorld(t, (key, value) => {
+    if (resending && key.startsWith('devnet/native-transfer/') && value.stage === 'broadcast-started') legacy = value;
+    return Boolean(legacy);
+  });
   w.stopped = false;
   resending = true;
   await assert.rejects(retry(w, tx));
+  assert.deepEqual(await nativeRows(w), [['failed', tx.hash], ['failed', tx.hash]]);
+  await w.plant((await w.records(tx))[0].lane, legacy);
   assert.deepEqual((await nativeRows(w)).map(([stage]) => stage).sort(), ['broadcast-started', 'failed']);
   assert.deepEqual(w.node.broadcasts, []);
   await assert.rejects(lookup(w, tx), { code: 'payment_recovery_uncertain' });

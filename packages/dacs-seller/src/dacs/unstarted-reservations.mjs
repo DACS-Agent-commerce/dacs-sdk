@@ -1,5 +1,6 @@
 // Startup owns the wire journal. Retirement must still see the same key and no attempt.
 import { listWireNonceKeys, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { lineRequests } from './unpaid-order-line.mjs';
 
 const journals = new WeakMap();
 const unpublished = JSON.stringify({ kind: 'not-published' });
@@ -29,7 +30,7 @@ export function unstartedOnly(db, jobId, inspect) {
   if (!rows.length) return true;
   if (!journals.get(db)) return false;
   try {
-    const limit = db.prepare('SELECT COUNT(*) AS n FROM kit_reservations').get().n;
+    const limit = db.prepare('SELECT COUNT(*) AS n FROM kit_reservations').get().n + lineRequests(db).length;
     const keys = new Map(listWireNonceKeys(journals.get(db), limit).map(key => [key.key, key]));
     return rows.every(({ rev, result, key, seller, route, operationId, requestHash }) => {
       const nonce = keys.get(key), target = { jobId, seller, path: route };

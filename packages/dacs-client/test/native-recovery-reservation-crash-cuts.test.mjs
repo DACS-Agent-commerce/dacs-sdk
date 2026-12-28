@@ -69,8 +69,15 @@ for (const { title, cut, confirms, sends, saved = true, last = null } of CUTS) {
 
 test('a crash between the two rows of the first send holds the write: nothing was sent and nothing is', async (t) => {
   const c = await boundedCreateWorld(t);
-  c.putFault = put(INTENT, ({ stage }) => stage === 'broadcast-started');
+  const intent = put(INTENT, ({ stage }) => stage === 'broadcast-started');
+  let legacy, ended = false; // no write of the ended process follows the crash
+  c.putFault = (key, value) => {
+    if (!ended && intent(key, value)) { legacy = value; ended = true; }
+    return ended;
+  };
   await assert.rejects(c.send(JOB_IDS[0], 1));
+  assert.ok(legacy);
+  await c.journal.put(c.world.laneKey, legacy);
   c.restart();
   const tx = await c.world.makeCreate(JOB_IDS[0], 1);
   assert.equal(await c.journal.get(INTENT + tx.hash), undefined);
@@ -102,5 +109,27 @@ test('a process killed while it asks for the confirmation, or while it sends, le
     time = NOW + 2 * GAP;
     assert.deepEqual(await world.recover(tx), pending(tx, 'sent_again'), scenario);
     assert.deepEqual(world.sent, { confirms: [tx.hash], broadcasts: [tx.hash] }, scenario);
+  }
+});
+
+test('seller CREATE keeps the retry count and the next interval across restarts', async (t) => {
+  const c = await boundedCreateWorld(t);
+  const { tx } = await c.send(JOB_IDS[0], 1);
+  const minute = 60_000;
+  for (let count = 0; count <= 9; count++) {
+    const lastAt = NOW + c.elapsedMs;
+    const gap = Math.min(10 * 2 ** count, 1440) * minute;
+    c.restart();
+    for (const key of [INTENT + tx.hash, c.world.laneKey]) {
+      assert.deepEqual((await c.journal.get(key)).storageWriteTries, { count, lastAt });
+    }
+    assert.deepEqual((await c.world.readback(tx.hash)).tries, { count, nextAt: lastAt + gap });
+    c.elapsedMs += gap - 1;
+    assert.equal((await c.world.recover(tx)).reason, 'resend_not_due');
+    assert.deepEqual(c.calls, { confirmTx: count + 1, broadcastTx: count + 1 });
+    if (count < 9) {
+      c.elapsedMs++;
+      assert.equal((await c.world.recover(tx)).reason, 'sent_again');
+    }
   }
 });

@@ -17,6 +17,8 @@ import {
   readOsActiveNetworkInfo,
   type DemosNodeCall,
 } from "../internal/osDenomination.js";
+import { earlierDebitsOs } from "./demosEarlierDebits.js";
+import type { DemosWriteJournalSnapshot } from "./demosWriteJournal.js";
 
 export const DEMOS_OS_PER_DEM = 1_000_000_000n;
 /** A record costs 1 DEM for each started chunk of its JSON, and 1 DEM of gas. */
@@ -72,11 +74,13 @@ function feeDem(parameters: unknown, name: "networkFee" | "rpcFee"): bigint {
 /**
  * Confirms `forks.osDenomination.activated === true` before signing and reads the
  * wallet's OS balance and record cost using that same active denomination answer.
+ * `earlierOs` is what the writes kept in `journal` still take from that balance.
  */
 export async function readDemosWriteFunds(
   demos: DemosWriteFundsReader,
   data: Record<string, unknown>,
-): Promise<{ balanceOs: bigint; costOs: bigint }> {
+  journal: Pick<DemosWriteJournalSnapshot, "chainIdentity" | "records">,
+): Promise<{ balanceOs: bigint; costOs: bigint; earlierOs: bigint }> {
   await readActiveDemosNetworkInfo((message, args) => demos.nodeCall(message, args));
   const [account, parameters] = await Promise.all([
     demos.getAddressInfo(demos.getAddress()),
@@ -86,12 +90,18 @@ export async function readDemosWriteFunds(
   if (typeof balance !== "bigint" || balance < 0n) {
     throw new SubstrateError("the node gave no readable balance");
   }
-  const chunks = Math.ceil(Buffer.byteLength(JSON.stringify(data), "utf8") / STORAGE_FEE_CHUNK_BYTES);
-  const costDem = BigInt(chunks) + GAS_DEM +
-    feeDem(parameters, "networkFee") + feeDem(parameters, "rpcFee");
+  const gasOs = GAS_DEM * DEMOS_OS_PER_DEM;
+  const feesOs = (feeDem(parameters, "networkFee") + feeDem(parameters, "rpcFee")) * DEMOS_OS_PER_DEM;
+  const storageOs = (record: Record<string, unknown>): bigint => {
+    const chunks = Math.ceil(Buffer.byteLength(JSON.stringify(record), "utf8") / STORAGE_FEE_CHUNK_BYTES);
+    return BigInt(chunks) * DEMOS_OS_PER_DEM;
+  };
   return {
     balanceOs: balance,
-    costOs: costDem * DEMOS_OS_PER_DEM,
+    costOs: storageOs(data) + gasOs + feesOs,
+    earlierOs: earlierDebitsOs(account, journal.records, journal.chainIdentity, {
+      gasOs, feesOs, storageOs, transactionFeeOs: demosOsTransactionFee,
+    }),
   };
 }
 

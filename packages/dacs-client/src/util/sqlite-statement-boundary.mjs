@@ -140,12 +140,56 @@ function guardIteratorSteps(iterator, db, sql) {
   if (!own) return;
   const ownAdvance = own.value;
   if (typeof ownAdvance !== 'function') throw new TypeError(REFUSED_ITERATOR);
+  const advance = trackFailure((...args) => execute(() => Reflect.apply(ownAdvance, iterator, args), db, sql), () => db);
   Object.defineProperty(iterator, 'next', {
     configurable: true,
     writable: true,
-    value: (...args) => execute(() => Reflect.apply(ownAdvance, iterator, args), db, sql),
+    value: (...args) => advance(...args),
   });
 }
+// A constraint error can abort just one statement and leave the transaction open.
+// A caller that needs every statement to succeed can keep the first failure even
+// when the synchronous writer catches it. Other connections keep their own policy.
+const required = [];
+export function requireSuccessfulStatements(db, work) {
+  const frame = { db };
+  required.push(frame);
+  try {
+    work();
+    if (Object.hasOwn(frame, 'failure')) throw frame.failure;
+  } finally { required.pop(); }
+}
+
+function trackFailure(method, databaseOf = db => db) {
+  return function (...args) {
+    try { return Reflect.apply(method, this, args); }
+    catch (error) {
+      // A statement prepared before installation has no known owner. Its refusal
+      // cannot be excluded from a writer that requires every statement to succeed.
+      const db = databaseOf(this);
+      for (const frame of required) {
+        if ((!db || frame.db === db) && !Object.hasOwn(frame, 'failure')) frame.failure = error;
+      }
+      throw error;
+    }
+  };
+}
+
+// A tag store caches statements internally. Its methods identify the connection
+// through the store that created them, even when reused by another callback.
+function trackTagStores(database, fresh) {
+  const create = database.createTagStore, stores = new WeakMap();
+  const prototype = Object.getPrototypeOf(create.call(fresh));
+  database.createTagStore = trackFailure(function (...args) {
+    const store = Reflect.apply(create, this, args);
+    stores.set(store, this);
+    return store;
+  });
+  for (const method of ['run', 'get', 'all', 'iterate']) {
+    if (typeof prototype[method] === 'function') prototype[method] = trackFailure(prototype[method], store => stores.get(store));
+  }
+}
+
 function install(db) {
   const { DatabaseSync } = require('node:sqlite');
   if (!(db instanceof DatabaseSync)) throw new TypeError('DatabaseSync required');
@@ -161,45 +205,47 @@ function install(db) {
     const functions = metadataRows(fresh, 'PRAGMA function_list', FUNCTION_ROW);
     builtinNames = new Set(functions.filter(row => row.builtin === 1).map(row => row.name.toLowerCase()));
     bundledExtensionNames = new Set(functions.filter(row => row.builtin !== 1).map(row => row.name.toLowerCase()));
+    if (database.createTagStore) trackTagStores(database, fresh);
   } finally { fresh.close(); }
   // Patch the native statement prototype too: the host may already have
   // prepared a statement before this capability was installed.
   for (const method of ['run', 'get', 'all', 'iterate']) {
     const original = statement[method];
-    statement[method] = function (...args) {
+    statement[method] = trackFailure(function (...args) {
       const owner = owners.get(this);
       if (callbacks.length > 0 && !checking) rejectCodeRunningBindings(args);
       const result = execute(() => Reflect.apply(original, this, args), owner, this.sourceSQL);
       if (method === 'iterate') guardIteratorSteps(result, owner, this.sourceSQL);
       return result;
-    };
+    }, statement => owners.get(statement));
   }
   // Only newer Node versions have a shared prototype `next` to patch.
   if (advance) {
-    iterator.next = function (...args) {
+    iterator.next = trackFailure(function (...args) {
       const owner = iterators.get(this);
       return execute(() => Reflect.apply(advance, this, args), owner?.db, owner?.sql);
-    };
+    }, iterator => iterators.get(iterator)?.db);
   }
-  database.prepare = function (...args) {
+  database.prepare = trackFailure(function (...args) {
     check();
     // The same refusal as newer Node versions, see exec below.
     if (callbacks.length && typeof args[0] === 'string' && !withoutEmptyText(args[0])) {
       throw Object.assign(new TypeError('the SQL text contains no statement'), { code: 'ERR_INVALID_ARG_VALUE' });
     }
     const result = guardedPrepare(this, ...args); owners.set(result, this); return result;
-  };
+  });
   for (const method of ['function', 'aggregate']) {
     if (typeof database[method] !== 'function') continue;
     const original = database[method];
-    database[method] = function (...args) {
+    database[method] = trackFailure(function (...args) {
       if (callbacks.length) throw new TypeError('SQL callbacks cannot be registered during a guard');
       const result = Reflect.apply(original, this, args);
       rememberRegistration(this, args[0]);
       return result;
-    };
+    });
   }
-  database.exec = function (sql) {
+  if (database.applyChangeset) database.applyChangeset = trackFailure(database.applyChangeset);
+  database.exec = trackFailure(function (sql) {
     if (callbacks.length === 0 || checking || typeof sql !== 'string') return exec.call(this, sql);
     // SQLite itself finds statement boundaries, including CREATE TRIGGER
     // bodies and quoted semicolons. Never pass a whole batch after one check.
@@ -223,7 +269,7 @@ function install(db) {
       // After a statement, native exec also skips a vertical tab.
       remaining = remaining.slice(sourceSQL.length).replace(/^[\t-\r ]+/, '');
     }
-  };
+  });
   installed = true;
 }
 

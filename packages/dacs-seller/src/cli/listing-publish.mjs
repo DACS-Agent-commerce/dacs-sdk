@@ -5,7 +5,7 @@
 // Listing CREATE's dispatch history (listing-create-history.mjs): when a send may have reached the node it reads back, and a
 // CREATE the node does not have goes out again as the same signed bytes once it is due; it sends the retained CREATE when nothing
 // may have reached the node or after a usable confirmation, and refuses otherwise. It signs a second CREATE only for a first one
-// that can never land, because another transaction used its account number, and only with a new approval. With a stored
+// proven never to have run through its own closed execution window, and only with a new approval. With a stored
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.

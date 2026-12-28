@@ -79,9 +79,10 @@ async function observeChainIdentity(authority, record) {
  * - `identityRecord`: the SDK-approved identity record;
  * - `claim()`: the session wallet's current claim, read synchronously;
  * - `listings.isRegistered(seller)`: true for a seller whose Listing this composition chain-verified and registered;
- * - `purchases.findByJobId(jobId)`: returns the saved purchase row for that job synchronously, or `null`. A row counts only when
- *   `terms.buyer.wallet` is the wallet of `claim()` and its seller is the one its Listing at `state.protocol.listing` names.
- *   Its `status` decides whether that seller still needs an enrollment; a row without one does;
+ * - `purchases.findByJobId(jobId)`: returns the saved purchase row for that job synchronously, or `null`. A row counts for participant
+ *   lookup only when `terms.buyer.wallet` is the wallet of `claim()` and its seller is the one its Listing at
+ *   `state.protocol.listing` names. Its current `status` decides whether that seller still needs an enrollment, and the buyer's signing
+ *   check reads it too. For the seller, a row without one counts as open;
  * - `participantImplementations.entriesFor(claim)`: the independently approved enrollment for a claim, as entries
  *   `{claim, profile, modules, evidence, revoked}`.
  * The reader needs no completed binding. Its answer is the connection decision with the participants asked for, in order:

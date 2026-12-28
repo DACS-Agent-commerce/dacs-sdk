@@ -46,7 +46,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
   const journal = durableJournal ? { ...durableJournal, put: async (key, value) => { writes.push(key); await durableJournal.put(key, value); } } : memory;
   const signed = payment(signer, payee, amount), { hash, content } = signed;
   if (payer !== content.from) throw new Error('the transfer requires the test payer');
-  const world = { signed, journal, records, writes, calls, lockKeys, fences, held: () => held,
+  const world = { signed, journal, context, records, writes, calls, lockKeys, fences, held: () => held,
     statusAnswer: ['included', 'failed'].includes(state) ? { state, blockNumber: 7 } : { state },
     // The node answers the signed amount as a number and the nonce and timestamp as text.
     transaction: { ...signed, content: { ...content, amount: Number(amount), nonce: String(content.nonce), timestamp: String(content.timestamp) }, status, blockNumber: 7 },
