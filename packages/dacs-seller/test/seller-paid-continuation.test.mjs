@@ -5,13 +5,18 @@ import fs from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { isDeepStrictEqual } from 'node:util';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { COMPOSITION_JOURNAL, T0, fixtureClaim, jsonResponse, sellerPublications } from './helpers/seller-node-wallet-world.mjs';
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 import { storeOver } from './helpers/suspension-world.mjs';
-import { seamedSellerHost } from './helpers/delegated-custody-fixture.mjs';
 
+// This helper imports the host and its wallet statically. Link it only after
+// the windowed deployment and purchase admission hooks have been installed.
+const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+const { withOwnKeyObject } = await import('./helpers/agent-signing.mjs');
+const { PAYMENT_SUSPENSION } = await import('../src/dacs/payment-suspension.mjs');
 const { composeSellerApproval, createExactOperatorApproval } = await import('../src/devnet-demo/operator-approval.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
@@ -64,8 +69,25 @@ for (const mode of ['late report', 'seller recovery', 'stop in force']) {
   test(`a paid Deliverable held at the last send check follows the current stop on ${mode} after restart`, limited, async (t) => {
     let agent;
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
-    const r = await resumeHostWorld(t, { deployment: windowDeployment(t), startHost: host.startSellerHost });
     const jobId = resumeJob(601), address = deliverableAddress(jobId);
+    // Only the seller recovery case expects a signed direct suspension. The
+    // packaged role refuses its extra cause field. Use the seller's test key
+    // only for that answer, after checking this job's withholding evidence.
+    function withSuspensionKey(built) {
+      async function readOnlyAnswerSigner(request) {
+        if (request.purpose !== 'refusal' || !isDeepStrictEqual(JSON.parse(request.body), PAYMENT_SUSPENSION)) {
+          return built.signer.readOnlyAnswerSigner(request);
+        }
+        assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
+        const { hash } = await r.scope(jobId, address);
+        assert.deepEqual(r.confirms(jobId, address).map(tx => tx.hash), [hash]);
+        assert.deepEqual(r.broadcasts(jobId, address), []);
+        return withOwnKeyObject(built).signer.readOnlyAnswerSigner(request);
+      }
+      return { ...built, signer: { ...built.signer, readOnlyAnswerSigner } };
+    }
+    const r = await resumeHostWorld(t, { deployment: windowDeployment(t), startHost: host.startSellerHost,
+      keyed: mode === 'seller recovery' ? withSuspensionKey : undefined });
     const stop = join(r.files.dataDirectory, 'KILL');
     if (mode === 'seller recovery') await assertWithheld(r, jobId, await r.pay(jobId, { withhold: address }), address);
     else await stopAtSend(t, r, jobId, address, stop);

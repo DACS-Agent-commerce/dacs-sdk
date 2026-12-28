@@ -245,6 +245,7 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/seller-commitment-resume.test.mjs': 19 + 1 + 1, // Windowed wrapper and the no-window control.
     'packages/dacs-seller/test/seller-delivery-resume.test.mjs': 21,
     'packages/dacs-seller/test/seller-explicit-resume.test.mjs': 2,
+    'packages/dacs-seller/test/seller-paid-continuation.test.mjs': 1 + 1,
     'packages/dacs-seller/test/seller-resume-hint.test.mjs': 2,
     'packages/dacs-seller/test/seller-resume-proof-durability.test.mjs': 1,
     'packages/dacs-seller/test/seller-suspension-resume.test.mjs': 4,
