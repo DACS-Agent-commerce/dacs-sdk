@@ -134,13 +134,27 @@ export const refusedWithoutResult = (route, refusal) => REASKED_ROUTES.has(route
 
 /**
  * The answered handoff entry that holds back another ask of the command first saved under `firstId` on protocol state `p` at `time`,
- * or null when it may be asked now. An ask is held back while the latest answer to any of them gave no result and the latest send of
- * any of them is less than `REASK_GAP_MS` old. A send with no saved time, or with one later than `time`, holds nothing back.
+ * or null when it may be asked now. An ask is held back while the latest answer awaits evidence or gave no result and the latest send of
+ * any of them is less than `REASK_GAP_MS` old. With a save callback, use the check time as the start of the gap for
+ * sends in this group dated ahead of the clock. Requests without a saved time contribute no wait.
  */
-export function reaskHeldBack(p, firstId, time) {
+export function reaskHeldBack(p, firstId, time, remember) {
   const asks = asksOf(p, firstId), [, answered] = asks.find(([, entry]) => entry.stage === 'answered') ?? [];
-  const sinceSent = time - Math.max(...asks.map(([requestId]) => requestRecord(p, requestId)?.sentAt ?? 0));
-  return answered && refusedWithoutResult(answered.route, answered.refusal) && sinceSent >= 0 && sinceSent < REASK_GAP_MS ? answered : null;
+  const delivery = answered?.answer?.result.answer?.delivery;
+  const waiting = answered?.route === DACS_SELLER_HTTP_PATHS.payments && delivery?.status === 'delivery-ready'
+    && delivery.evidencePublication === 'held-readback-only';
+  if (!answered || !(waiting || refusedWithoutResult(answered.route, answered.refusal))) return null;
+  const keys = asks.map(([id]) => sessionRequestKey(id));
+  const latest = Math.max(...keys.map((key) => p.sellerRequests?.[key]?.sentAt ?? -Infinity));
+  if (latest > time) {
+    const sellerRequests = { ...p.sellerRequests };
+    for (const key of keys) {
+      const record = sellerRequests[key];
+      if (record?.sentAt > time) sellerRequests[key] = { ...record, sentAt: time };
+    }
+    remember?.(sellerRequests);
+  }
+  return time - latest < REASK_GAP_MS ? answered : null;
 }
 
 /**
@@ -162,7 +176,9 @@ export function undecidedAgain(p, requestId) {
   return record.attempts - record.clearAttempts > 2;
 }
 /** The refusal of an ask made before the wait after an undecided answer is over: that answer's own code and status, with nothing sent. */
-export const stillUndecided = () => new OperationError('seller_command_answer_invalid', 'the seller has not decided this command yet; a later check asks again and nothing was sent now', { unsignedStatus: 503 });
+export const stillUndecided = () => Object.assign(
+  new OperationError('seller_command_answer_invalid', 'the seller has not decided this command yet; a later check asks again and nothing was sent now', { unsignedStatus: 503 }),
+  { localWait: true });
 
 /**
  * Whether the command saved under `requestId` on protocol state `p` may have reached the seller. Saving a command counts one attempt

@@ -411,7 +411,8 @@ const capabilities = ({ lease, journal, deliveryJournal, artifactAnchor, walletS
                          // { mode: 'tls', host: <IP address>, port, publicOrigin, tls: { cert, key } };
                          // publicOrigin is the Listing's seller.publicEndpoint, byte for byte (see "Listener modes")
   now,                   // optional () -> epoch milliseconds; default Date.now
-  newOrdersUntil,        // optional epoch milliseconds: the last time a new purchase is taken; none by default
+  newOrdersUntil,        // last order time in epoch milliseconds, required with createSellerWalletSession
+                         // For DEM, the host caps it at the deployment record end minus the order deadline and 26 hours.
   observeDemosTransfer, // optional compatibility option; native intake uses nativePaymentEvidence's observer
   afterPaymentObservation, // optional async ({ jobId, txHash, observation }), default none: a payment claim waits
                          // for it after its transfer observation and before its settlement claim; one that
@@ -514,6 +515,25 @@ const host = await startSellerHost({
 // A close that is not settled keeps the state lock. After a crash during a step, the next start ends that step or marks it uncertain.
 // A buyer gets its challenge from the host's signed challenge route and presents it on the context route.
 ```
+
+With `createSellerWalletSession`, return `newOrdersUntil` from `buildCapabilities` even when you use `afterFinalize`.
+Other wallet sessions may omit it. The CLI computes the limit with its internal `lastNewOrderAt` helper.
+
+In the raw JSON envelope, the observation time is `record.payload.observedAt`. The internal `verifyDeploymentRecord`
+function returns the verified payload itself, so the time is `evidence.observedAt`. The reader created by
+`createVerifiedDeploymentEvidenceReader` returns the same payload. In `buildCapabilities(lease)`, use the wallet
+session's `readDeploymentEvidence` function with the published Listing. This example assumes the reader returns
+the verified payload as an object.
+
+```js
+const evidence = await readDeploymentEvidence({ signal: lease.signal });
+const recordEnd = evidence.observedAt + 30 * 86_400_000;
+const newOrdersUntil = Math.max(0, recordEnd - 26 * 3_600_000 - listing.terms.deadlineSecAfterCommit * 1000);
+```
+
+The limit is a non-negative safe integer in epoch milliseconds. The seller accepts new orders through that millisecond.
+Zero or a past limit lets the host restart with new orders closed. It can still deliver paid orders while the
+[deployment record](#the-deployment-records-30-days) remains valid.
 
 `startSellerHost` takes two required options, `dataDirectory` and `buildCapabilities`, and four optional ones:
 `signal` with `abortDeadlineMs` for cancelling the start (see
@@ -960,8 +980,8 @@ these causes holds:
 - `kit_journal_accounting_mismatch`: the startup reconciliation found that the journal and the store disagree.
 - `kit_capacity_drain`: a new purchase's whole allotment does not fit, or the wallet journals have no room for all the
   records of one more order. `doctor` shows which journal is short.
-- `deployment_record_ending`: the time is past the factory's `newOrdersUntil`. `start` sets it from the deployment record
-  the package carries, see [The deployment record's 30 days](#the-deployment-records-30-days).
+- `deployment_record_ending`: the time is past `newOrdersUntil`. For a DEM Listing, `startSellerHost` (and `start`) caps it
+  at the deployment record end minus the deadline and 26 h, see [The deployment record's 30 days](#the-deployment-records-30-days).
 - `kit_operation_guard_off`: the operation guard was switched off after the host started.
 
 While one holds, a new purchase is refused `seller_not_ready` (503) and discovery says `ready: false`. Work the host

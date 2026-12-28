@@ -409,8 +409,11 @@ below):
    `checkWireRequest` writes nothing: on an effect route it returns
    `reserve()`, which re-checks current authority, then the request's expiry,
    then the delegation's (time counted from the check's start) and reserves,
-   so the host does its own accounting between the two calls. A second call is
-   `peer_request_replayed`. `authorizeWireRequest` makes the same admission and
+   so the host does its own accounting between the two calls. A second
+   reservation that reaches key publication gets `peer_request_replayed`.
+   The packaged seller keeps its reservation even when the wire journal refuses
+   a binding mismatch. A repeat with that key can get `peer_request_replayed`
+   from accounting. `authorizeWireRequest` makes the same admission and
    re-check and returns without reserving or recording a nonce key, for a host
    answering from retained state.
    Before returning a checked body on an effect route, `checkWireRequest`
@@ -429,8 +432,12 @@ below):
    `test/wire/requestJournal.test.ts` kills workers (SIGKILL) and races two
    worker processes against it.
 
-   Each request publishes its key (SHA-256 of canonical `{buyer, seller,
-   profile, nonce}`). The same signed request again is
+   The journal checks any stored outcome and the first attempt's binding
+   before publishing the key (SHA-256 of canonical
+   `{buyer, seller, profile, nonce}`). A mismatch verified at this check returns
+   `peer_operation_mismatch` (409) before publication. Other read errors are
+   reported after publication. A worker that loses the race to publish the
+   first attempt also publishes its key. Reusing a key at publication is
    `peer_request_replayed` (409), and the journal never drops a key. Each
    effect is an operation, one per job and route. Its `operationId`
    (`wireOperationId`) is SHA-256 of canonical `{seller, jobId, path}`, so a
@@ -438,7 +445,7 @@ below):
    buyer or tuple name the same operation. Its first attempt records the
    operation's binding, SHA-256 of canonical `{profile, buyer,
    agreementHash}`, and every later request for the operation must carry the
-   same one: a job whose retained Agreement, buyer or tuple changed is
+   same one. A verified change to the Agreement, buyer or tuple is
    refused (`peer_operation_mismatch`, 409) and never gets a second effect,
    before or after its outcome and across a restart.
 
@@ -469,8 +476,9 @@ below):
    ended with no outcome or run out its lease at `now`. Its `reserve()` takes the
    next attempt under a nonce derived from the request and the attempt number, so
    two continuations take one attempt, and returns a `recover` effect. Once half
-   of `MAX_EFFECT_ATTEMPTS` ran out their lease it answers null: the rest is kept
-   for the buyer's requests.
+   of `MAX_EFFECT_ATTEMPTS` have lapsed, the seller pauses. For an accepted
+   payment, the seller can continue after a full lease interval without an
+   open attempt. This can repeat through all the attempts.
 
    While an attempt's lease (60 s by default) is live, another request for
    the operation is `seller_effect_pending` (503). The refused request's nonce
@@ -500,10 +508,10 @@ below):
    once its lease has run out, by the request that recovers it. Whichever is
    published first stands, so an attempt ended that way records nothing
    (`seller_effect_superseded`), and no attempt starts after an outcome. An
-   operation stops with `seller_effect_unresolved` (500) after 16 attempts
-   have been superseded, including when clean `null` ends occur between them.
-   There is no automatic reset: operator recovery must reconcile the operation
-   against the chain or delivery store first. An entry the journal did not
+   ordinary request gets `seller_effect_unresolved` (500) after 16 attempts
+   have been superseded, even with clean `null` ends between them. The seller's
+   own pass for an accepted payment can still continue after a full lease
+   without an open attempt. This does not reset the ordinary request limit. An entry the journal did not
    write (not a file, too large, a malformed outcome, attempt or end record,
    an outcome with no first attempt)
    fails closed (`seller_replay_guard_invalid`); an unreadable attempt is
@@ -1231,6 +1239,12 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 
 The plugin capture does not contain the codes in the rows above from
 `seller_retained_agreement_required` down; they are new in this SDK.
+
+Outside the wire's own code table, the seller kit's HTTP handler answers
+HTTP 400 with `canonical.combining_mark_limit` when new request text for an
+order before payment contains more than 30 combining marks in a row.
+Only `payments`, `bundleRequest`, `bundleCountersignature` and `bundleBuyerCopy`
+skip this text limit. The body size limit and all other checks still apply.
 
 ## Current checks and planned compatibility evidence
 

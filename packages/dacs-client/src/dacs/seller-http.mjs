@@ -8,6 +8,7 @@
 // exact received bytes. Only a definite refusal or failed bootstrap becomes
 // SellerRefusedError; unsigned, malformed, interrupted, ambiguous, held, suspended or
 // readback-only answers are unavailable, with their class and cause kept.
+import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
 import { isIP } from 'node:net';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { activeRig } from '../util/network-selection.mjs';
@@ -359,6 +360,11 @@ export function createSellerHttpsClient(options) {
       }
       phase = response.status >= 300 && response.status < 400 ? 'redirect' : 'response-auth';
       if (phase === 'redirect') throw new Error('seller answered with a redirect');
+      const skipAnswerTextCheck = isPaymentOrLaterRoute(path)
+        || Boolean(resumeScope)
+        || (path === DACS_SELLER_HTTP_PATHS.state && Boolean(requestRecords?.paymentStarted?.()));
+      if (!skipAnswerTextCheck) checkSellerAnswer(response.body, undefined, path === DACS_SELLER_HTTP_PATHS.state ? requestRecords?.savedPlan?.() : null,
+        path === DACS_SELLER_HTTP_PATHS.context ? requestRecords?.savedListing?.() : null);
       // Unsigned 429/404/415/503 answers cannot authenticate their status.
       // Verify first: these failures stay response-auth, including signer fallback 503.
       const answer = (await settleOnAbort(authentication.verifyResponse(signed.payload, { header: response.headers[DACS_SELLER_HTTP_HEADER], status: response.status, body: response.body }), signal)).body;
@@ -383,6 +389,7 @@ export function createSellerHttpsClient(options) {
       const unavailable = new SellerUnavailableError(UNAVAILABLE_ANSWER_MESSAGE, lastFailureCause, { answerClass: dispatched ? SELLER_ANSWER_CLASS.UNKNOWN : SELLER_ANSWER_CLASS.NOT_SENT });
       if (!dispatched) { preDispatchFailures.add(unavailable); lastFailureDispatched = false; }
       if (local) heldBehind.set(unavailable, local);
+      if (error?.code === 'canonical.combining_mark_limit') unavailable.admissionCode = error.code;
       if (error instanceof RawJsonAdmissionError) { unavailable.admissionCode = error.code; unavailable.admissionStage = error.stage; }
       // A refusal while signing (the wire's own, such as seller_not_ready) happened before dispatch; it stays the cause.
       if (lastFailureCause === 'client-sign') unavailable.cause = error;

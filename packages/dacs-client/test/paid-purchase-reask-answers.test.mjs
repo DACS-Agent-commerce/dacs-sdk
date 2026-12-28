@@ -7,7 +7,7 @@ import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld, SESSION_LIFETIME_MS } = await import('./helpers/delegated-buyer-world.mjs');
-const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, paymentHeaders, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
+const { approvedPaidPurchase, assertReceiptHeld, effectsOf, entriesOn, ONE_OF_EACH, paymentHeaders, plannedPaidPurchase, protocolOf, sentOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
 const { REASK_GAP_MS, reaskHeldBack, refusedWithoutResult, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -51,7 +51,7 @@ test('a signed 5xx or an expired request of a commitment or payment gives no res
   assert.equal(refusedWithoutResult(PAYMENTS, undefined), false, 'an answer that refuses nothing');
 });
 
-test('the gap counts from the latest send of any ask while the latest answer gave no result, and an unusable time holds nothing back', () => {
+test('the gap counts from the latest send of any ask while the latest answer gave no result; a missing time holds nothing back and a future time holds back', () => {
   const NOW = 1_000_000, refused = { route: PAYMENTS, stage: 'answered', refusal: { status: 503, error: 'operation_uncertain', message: 'TEST' } }, lost = { route: PAYMENTS, stage: 'pending', reaskOf: 'first' };
   const heldBack = (entries, sentAt) => reaskHeldBack({ delegatedCommandHandoffs: { ...entries, other: refused },
     sellerRequests: Object.fromEntries(Object.entries({ ...sentAt, other: NOW }).map(([requestId, at]) => [sessionRequestKey(requestId), { sentAt: at }])) }, 'first', NOW);
@@ -62,8 +62,45 @@ test('the gap counts from the latest send of any ask while the latest answer gav
   const [earlier, running, later] = [{ ...refused, revision: 1 }, { route: PAYMENTS, stage: 'answered', reaskOf: 'first', revision: 2 }, { ...refused, reaskOf: 'first', revision: 3 }];
   assert.equal(heldBack({ first: earlier, second: running }, { first: 0, second: NOW - 1 }), null, 'the latest answer is no refusal');
   assert.equal(heldBack({ first: earlier, second: running, third: later }, { first: 0, second: 0, third: NOW - 1 }), later, 'the latest answer gave no result again');
-  assert.equal(heldBack({ first: refused }, { first: NOW + 1 }), null, 'the clock was set back');
+  assert.equal(heldBack({ first: refused }, { first: NOW + 1 }), refused, 'the clock was set back');
   assert.equal(heldBack({ first: refused }, { first: undefined }), null, 'no time was saved');
+});
+
+const recordsOn = (b, p, route) => b.records(p.id).filter(([, record]) => savedCommandBody(record).body?.route === route);
+
+test('the commitment waits for the saved Agreement binding and runs once across restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), { p, signature } = await plannedPaidPurchase(b);
+  b.failWrites(({ event }) => event === 'protocol_agreement_public_projection_retained');
+  await p.call('agreementSubmit', signature);
+  b.failWrites(null);
+  b.restart();
+  const binding = protocolOf(b, p).agreementBinding, signatures = b.signatures();
+  b.editBindingAfterAnchor(p.id, { agreementBinding: { ...binding, agreementHash: 'a'.repeat(64) } });
+  await p.call('protocolRecheck');
+  assert.equal(b.bindingEditFired, 1);
+  assert.deepEqual([recordsOn(b, p, COMMITMENTS), entriesOn(b, p, COMMITMENTS), b.commandSends(COMMITMENTS)], [[], [], []]);
+  assert.equal(b.stored(p.id).status, 'agreement_pending');
+  b.restart();
+  b.seedProtocol(p.id, { agreementBinding: binding });
+  await p.call('protocolRecheck');
+  assert.equal(protocolOf(b, p).stage, 'seller-committed');
+  assert.deepEqual([recordsOn(b, p, COMMITMENTS).length, b.commandSends(COMMITMENTS).length, b.host.counts.baseCalls.commit], [1, 1, 1]);
+  assert.deepEqual([b.signatures(), b.host.counts.buyerTransfers, sends(b)], [signatures, 0, 0]);
+});
+
+test('the payment report waits for the saved Agreement binding and keeps one receipt across restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const binding = protocolOf(b, p).agreementBinding, txHash = b.buyerPays(p), signatures = b.signatures();
+  b.seedProtocol(p.id, { agreementBinding: { ...binding, agreementHash: 'a'.repeat(64) } });
+  await p.call('reportWalletResult', { txHash });
+  assertPaidAndOpen(b, p, 'waiting for the binding');
+  assert.deepEqual([recordsOn(b, p, PAYMENTS), entriesOn(b, p), sends(b)], [[], [], 0]);
+  b.restart();
+  b.seedProtocol(p.id, { agreementBinding: binding });
+  await p.call('protocolRecheck');
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.deepEqual([recordsOn(b, p, PAYMENTS).length, sends(b), b.host.counts.baseCalls.submitDelegatedPayment, b.signatures()], [1, 1, 1, signatures]);
 });
 
 test('a paid order stays open through every signed answer without a result, is asked again once per gap, and is delivered once', async (t) => {
@@ -97,6 +134,58 @@ test('a paid order stays open through every signed answer without a result, is a
   for (const [, entry] of later) assert.deepEqual([entry.reaskOf, canonicalize(savedCommandBody(entry).body.payload)], [firstId, payload], 'it names the first command and carries its payload');
   assert.equal(new Set(b.commandSends(PAYMENTS).map(({ requestId }) => requestId)).size, NO_RESULT.length + 1, 'every ask had its own command ID');
   assert.equal(b.signatures(), signatures, 'no wallet signature was asked for');
+});
+
+test('a backward clock step starts one gap at the first check across a restart and all linked asks', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, refusing(b, 429, 'peer_buyer_nonce_limit'));
+  await p.call('protocolRecheck');
+  const { sellerRequests } = protocolOf(b, p), signatures = b.signatures(), count = b.records(p.id).length;
+  const keys = entriesOn(b, p).map(([id]) => sessionRequestKey(id));
+  assert.equal(keys.length, 2);
+  for (const [index, key] of keys.entries()) sellerRequests[key].sentAt = b.now() + SESSION_LIFETIME_MS + index;
+  b.seedProtocol(p.id, { sellerRequests });
+  const due = b.now() + REASK_GAP_MS;
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), b.records(p.id).length], [2, count]);
+  b.restart();
+  b.advanceBoth(due - 1 - b.now());
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), b.records(p.id).length], [2, count]);
+  assertPaidAndOpen(b, p, 'inside the gap');
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), b.signatures(), effectsOf(b, p)], [3, signatures, ONE_OF_EACH]);
+  assertReceiptHeld(b, p);
+});
+
+test('a backward clock step does not overwrite request records saved at a newer revision with the same progress generation', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  const [[firstId]] = entriesOn(b, p), { sellerRequests, progressGeneration } = protocolOf(b, p);
+  const key = sessionRequestKey(firstId), newerKey = sessionRequestKey('TEST-concurrent-request');
+  sellerRequests[key].sentAt = b.now() + SESSION_LIFETIME_MS;
+  b.seedProtocol(p.id, { sellerRequests, paymentProgress: { requestId: firstId, received: b.now() - 4_000, pause: REASK_GAP_MS, lookup: false } });
+  const seeded = protocolOf(b, p).revision, timer = globalThis.setTimeout;
+  const newer = { ...sellerRequests, [newerKey]: { sentAt: b.now(), attempts: 1, lastClass: 'unknown', clearAttempts: 0 } };
+  let stepped = false;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!new Error().stack.includes('at pollPayment (')) return timer(callback, ms, ...args);
+    if (!stepped) {
+      stepped = true;
+      b.seedProtocol(p.id, { sellerRequests: newer, revision: seeded + 1, progressGeneration });
+    }
+    return setImmediate(callback);
+  });
+  const { operation } = await p.call('protocolRecheck');
+  const saved = protocolOf(b, p), missed = b.events(p.id).filter(({ type }) => type === 'protocol_check_not_saved');
+  assert.equal(stepped, true);
+  assert.deepEqual(operation.state.protocol.notSaved, { savedRevision: seeded + 1, savedStage: saved.stage });
+  assert.equal(missed.length, 1);
+  assert.deepEqual([missed[0].data.event, missed[0].data.revision, missed[0].data.savedRevision, missed[0].data.savedStage], ['protocol_step', seeded, seeded + 1, saved.stage]);
+  assert.deepEqual(saved.sellerRequests, newer);
+  assert.equal(saved.sellerRequests[key].sentAt, sellerRequests[key].sentAt);
+  assert.equal(sends(b), 1);
 });
 
 test('a signed payment 429 keeps the order paid and open until the next report after the gap', async (t) => {
@@ -160,6 +249,53 @@ test('a late report uses the same bytes after the seller replays a signed paymen
   assert.deepEqual(sentOn(b, PAYMENTS), [original, original, original]);
   assert.deepEqual(paymentHeaders(b).map((headers) => headers['x-dacs-replay-only']), [undefined, '1', undefined]);
   assert.deepEqual(entriesOn(b, p), saved);
+  assert.equal(b.signatures(), signatures);
+});
+
+test('a late payment with a signed pending answer keeps one gap for all linked requests across restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await answeredFirstClaim(b, refusing(b, ...NO_RESULT[0]));
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, refusing(b, 503, 'seller_effect_pending'));
+  await p.call('protocolRecheck');
+  const keys = entriesOn(b, p).map(([id]) => sessionRequestKey(id)), signatures = b.signatures();
+  assert.equal(keys.length, 2);
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  const time = b.now(), { sellerRequests } = protocolOf(b, p);
+  for (const key of keys) sellerRequests[key].sentAt = time + SESSION_LIFETIME_MS;
+  b.seedProtocol(p.id, { sellerRequests });
+  await p.call('protocolRecheck');
+  assert.deepEqual(keys.map((key) => protocolOf(b, p).sellerRequests[key].sentAt), [time, time]);
+  b.restart();
+  b.advanceBoth(REASK_GAP_MS - 1);
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 2);
+  assertPaidAndOpen(b, p, 'waiting for the next lookup');
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
+  assert.deepEqual([sends(b), b.signatures()], [3, signatures]);
+  assert.equal(paymentHeaders(b).at(-1)['x-dacs-replay-only'], '1');
+});
+
+test('a backward clock step before a late report starts one gap at the first check across a restart', async (t) => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await rateLimitedClaim(b);
+  const [[firstId]] = entriesOn(b, p), { sellerRequests } = protocolOf(b, p), signatures = b.signatures();
+  const key = sessionRequestKey(firstId);
+  sellerRequests[key].sentAt = b.now() + 2 * SESSION_LIFETIME_MS;
+  b.seedProtocol(p.id, { sellerRequests });
+  b.advanceBoth(SESSION_LIFETIME_MS + 1);
+  const checkedAt = b.now(), due = checkedAt + REASK_GAP_MS;
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 1);
+  assert.equal(protocolOf(b, p).sellerRequests[key].sentAt, checkedAt);
+  b.restart();
+  b.advanceBoth(due - 1 - b.now());
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 1);
+  assertPaidAndOpen(b, p, 'inside the gap before the late report');
+  b.advanceBoth(1);
+  await p.call('protocolRecheck');
+  assertReceiptHeld(b, p);
   assert.equal(b.signatures(), signatures);
 });
 
@@ -476,4 +612,125 @@ test('a late report spends only the time left after lookup and waits when the bu
     await assert.rejects(reportLate(pipe, payload, 3_000, 'report', { now: () => 10_000, minimum: 1_000 }), { code: 'seller_command_answer_invalid' });
     assert.deepEqual(calls, spent === 1_000 ? [3_000, 2_000] : [3_000]);
   }
+});
+
+for (const recorded of [false, true]) test(`a payment lookup requesting explicit resume with a send record present = ${recorded}`, async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const [[id, entry]] = entriesOn(b, p);
+  assert.equal(entry.stage, 'pending');
+  if (!recorded) {
+    const sellerRequests = { ...protocolOf(b, p).sellerRequests };
+    delete sellerRequests[sessionRequestKey(id)];
+    b.seedProtocol(p.id, { sellerRequests });
+  }
+  b.advanceBoth(REASK_GAP_MS);
+  b.changeNext(PAYMENTS, () => ({ status: 503, headers: {},
+    body: Buffer.from('{"error":"seller_stopped","message":"explicit_resume_required: TEST"}') }));
+  await p.call('protocolRecheck');
+  assert.deepEqual([sends(b), entriesOn(b, p).length], recorded ? [3, 2] : [2, 1]);
+  if (!recorded) assertPaidAndOpen(b, p, 'lookup only');
+});
+
+test('a saved ready delivery reads back while the next payment report is unanswered', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  let available = false;
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    b.native.node.script.programRead = record => {
+      const address = record?.metadata.logicalAddress;
+      if (address === 'dacs4:evidence:' + p.jobId || (!available && address === 'dacs4:deliverable:' + p.jobId))
+        throw new Error('TEST awaiting readback');
+      return record;
+    };
+    return { ...answer, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(protocolOf(b, p).stage, 'payment-evidenced');
+  available = true;
+  b.advanceBoth(REASK_GAP_MS);
+  b.gate(PAYMENTS, 'lose-request');
+  await p.call('protocolRecheck');
+  const { stage, delivery } = protocolOf(b, p);
+  assert.deepEqual([sends(b), stage, delivery?.evidenceHold?.status], [2, 'delivery-ready', 'pending']);
+  assert.equal(entriesOn(b, p).at(-1)[1].stage, 'pending');
+});
+
+async function readyBeforeReadback(t) {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    b.native.node.script.programRead = record => {
+      if (record?.metadata.logicalAddress === 'dacs4:deliverable:' + p.jobId) throw new Error('TEST awaiting readback');
+      return record;
+    };
+    return { ...answer, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  assert.equal(protocolOf(b, p).stage, 'payment-evidenced');
+  b.native.node.script.programRead = record => record;
+  return { b, p };
+}
+
+test('a linked payment report stops before transmission when the host stops', async t => {
+  const { b, p } = await readyBeforeReadback(t);
+  b.advanceBoth(REASK_GAP_MS);
+  b.control.beforeTransmit = route => { if (route === PAYMENTS) b.setStopped(true); };
+  await p.call('protocolRecheck');
+  assert.equal(sends(b), 1);
+  assert.match(lastReason(b, p), /writes_stopped/);
+  assert.ok(!protocolOf(b, p).delivery);
+});
+
+test('a payment check with a ready answer propagates a stale request record save', async t => {
+  const { b, p } = await readyBeforeReadback(t);
+  const [[id]] = entriesOn(b, p), { sellerRequests, revision, progressGeneration } = protocolOf(b, p);
+  sellerRequests[sessionRequestKey(id)].sentAt = b.now() + SESSION_LIFETIME_MS;
+  b.seedProtocol(p.id, { sellerRequests, paymentProgress: { requestId: id, received: b.now() - 4_000, pause: REASK_GAP_MS, lookup: false } });
+  const timer = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    if (!new Error().stack.includes('at pollPayment (')) return timer(callback, ms, ...args);
+    b.seedProtocol(p.id, { revision: revision + 1, progressGeneration });
+    return setImmediate(callback);
+  });
+  const { operation } = await p.call('protocolRecheck');
+  assert.equal(operation.state.protocol.notSaved?.savedRevision, revision + 1);
+  assert.deepEqual(protocolOf(b, p).sellerRequests, sellerRequests);
+  assert.equal(sends(b), 1);
+});
+
+for (const [status, code, cause] of [[409, 'payment_already_recorded'], [503, 'seller_stopped', 'explicit_resume_required']]) {
+  test(`a linked payment report records the signed ${code} decision before delivery readback`, async t => {
+    const { b, p } = await readyBeforeReadback(t);
+    b.advanceBoth(REASK_GAP_MS);
+    b.changeNext(PAYMENTS, refusing(b, status, code, cause ? { cause } : {}));
+    await p.call('protocolRecheck');
+    const { refusal } = entriesOn(b, p).at(-1)[1];
+    assert.deepEqual([sends(b), refusal?.error, refusal?.cause], [2, code, cause]);
+    assert.ok(!protocolOf(b, p).delivery);
+    assert.match(lastReason(b, p), cause ? /seller agent response is unavailable/ : /409 payment_already_recorded/);
+  });
+}
+
+test('a verified delivery reads evidence from the newer kept answer while the seller is unreachable', async t => {
+  const b = await delegatedBuyerWorld(t, { paid: true }), p = await approvedPaidPurchase(b);
+  const address = 'dacs4:evidence:' + p.jobId;
+  let evidence;
+  b.changeNext(PAYMENTS, resignedAnswer(b, answer => {
+    const { [address]: create, ...publicSignedCreates } = answer.publicSignedCreates;
+    evidence = JSON.parse(create);
+    return { ...answer, publicSignedCreates, delivery: { ...answer.delivery, status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  }));
+  await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
+  const first = protocolOf(b, p);
+  assert.equal(first.delivery?.evidenceHold?.status, 'pending');
+  // A later report can supply the evidence CREATE without changing the original handoff.
+  const newer = { ...first.sellerAnswer, publicSignedCreates: { ...first.sellerAnswer.publicSignedCreates, [address]: evidence } };
+  b.seedProtocol(p.id, { sellerAnswer: newer });
+  b.advanceBoth(REASK_GAP_MS);
+  b.gate(PAYMENTS, 'lose-request');
+  await p.call('protocolRecheck');
+  const saved = protocolOf(b, p);
+  assert.equal(sends(b), 2);
+  assert.equal(saved.delivery.evidencePublication, 'native-read-back');
+  assert.deepEqual(saved.sellerAnswer, newer);
 });

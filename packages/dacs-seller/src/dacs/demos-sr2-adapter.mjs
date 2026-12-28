@@ -6,6 +6,7 @@
 // finality labels, which the core receipt converter refuses.
 // The adapter owns no key and never broadcasts.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { checkStorageText } from './storage-text.mjs';
 import {
   attestationBundleHash, canonicalize, contentHash, identityBundleHash,
   isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
@@ -21,6 +22,7 @@ import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolG
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
 import { STORAGE_HISTORY_PAGE_BYTES, findStorageCreateHash } from './storage-create-history.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
+import { identityForRequest } from './request-chain-check.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
 
 // Import the pure signed-to-executed projection from the core public root and
@@ -180,8 +182,12 @@ export function demosSr2TxRef(receipt) {
  * Throws TypeError for a `signatureChainId` option, for a passive adapter without a `fetchImpl` function (it has no default), or for a
  * live or passive adapter without `observeIdentity` or a live one without `binding`, and an error with code `tp1_identity_fixture` or `invalid-chain` when the source's pin is a fixture chain or disagrees
  * with `binding`. A passive adapter refuses `tp1_identity_fixture`, `tp1_identity_unapproved` or `offline-only` for its record or endpoint.
+ *
+ * `chainCheck` (optional, live only) is asked at each read for the object that stands for the running request (requestChainCheck),
+ * or undefined. Reads on the same connection can reuse a live request's chain check and host observation for up to 60 seconds.
+ * An approval's payment reading uses a separate check.
  */
-export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, binding: boundProfile, observeIdentity, ownWriter, signatureChainId, identityRecord }) {
+export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetch, timeoutMs = 10000, now = () => Date.now(), sourceCapability = null, binding: boundProfile, observeIdentity, ownWriter, signatureChainId, identityRecord, chainCheck = () => undefined }) {
   assertNoCallerSignatureDomain({ signatureChainId });
   const passive = sourceCapability === null && identityRecord !== undefined;
   if(sourceCapability !== null && (!isDevnetAgreementTransport(sourceCapability)||typeof sourceCapability.observeBinding!=='function')) reject('source-held','an opaque independently supplied Agreement transport is required');
@@ -269,7 +275,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
   async function call(path, body, maxBytes = DEMOS_SR2_REPLY_BYTES) {
     try {
       const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
-      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs()});
+      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs(),chainCheck:chainCheck()});
       return await fetchBoundedJson(`${base}${path}`, {
         method: body === undefined ? 'GET' : 'POST', body, timeoutMs, maxBytes, expectedOrigin: base,
         fetchImpl: async (url, options) => {
@@ -306,13 +312,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     try { return signatureDomainFromNetworkInfo(info); }
     catch (cause) { reject('indeterminate', cause.message, { cause }); }
   }
-  // The host's observation of the chain identity, which must be the one `binding` names. It is asked once for each resolution and is a
-  // comparison only: a record still has to authenticate by itself.
-  async function observedIdentityMatches(signal) {
+  // A resolution compares the host's observed identity with the binding. Eligible resolutions in one request can share
+  // that observation. Each record still has to authenticate by itself.
+  async function observedIdentityMatches(signal, connectionId) {
     const budget = readBudget.getStore();
     if (budget?.identityObserved) return;
     let observed;
-    try { observed = await observeIdentity({ signal, timeoutMs: remainingMs() }); }
+    try { observed = await identityForRequest({ request: chainCheck(), observer: observeIdentity, connectionId, expected: expectedIdentity, observe: () => observeIdentity({ signal, timeoutMs: remainingMs() }) }); }
     catch (error) { reject('indeterminate', `chain identity observation unavailable: ${error?.message ?? 'transport'}`, { cause: error, status: error?.status }); }
     if (observed !== expectedIdentity) reject('invalid-chain', 'the observed chain identity is not the bound one');
     if (budget) budget.identityObserved = true;
@@ -321,7 +327,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
     if(sourceCapability){
       let binding;
-      try{binding=await sourceCapability.observeBinding({signal,timeoutMs:remainingMs()});}
+      try{binding=await sourceCapability.observeBinding({signal,timeoutMs:remainingMs(),chainCheck:chainCheck()});}
       catch(error){reject('indeterminate',`source-bound chain identity observation unavailable: ${error?.message??'transport'}`,{cause:error,status:error?.status});}
       const keys=['bindingId','bindingVersion','chainIdentity','connectionId','endpoint','expiresAt','network','observedAt','pinVersion','source','transportAuthority'];
       if(!object(binding)||JSON.stringify(Object.keys(binding).sort())!==JSON.stringify(keys)
@@ -329,7 +335,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const declaration=sourceCapability.transportBinding;
       if(['bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'].some((key)=>binding[key]!==declaration[key])
         ||binding.chainIdentity!==expectedIdentity) reject('invalid-chain','source-bound chain identity differs');
-      await observedIdentityMatches(signal);
+      await observedIdentityMatches(signal, binding.connectionId);
       return binding.chainIdentity;
     }
     if (passive) {
@@ -416,7 +422,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     : sameSharedTuple(recorded, sourceCapability.transportBinding);
 
   // `isKept` (optional) tells whether the writer's own wallet journal keeps exactly the given `signedProjection`.
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, isKept, savedAgreement) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -458,6 +464,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!creationProvenanceMatches(native, txHash, live && (embedded || projected))) {
       reject('invalid', 'native creation provenance does not bind the authenticated transaction');
     }
+    try { checkStorageText(native, op, signed.content.data?.[1], savedAgreement, saved?.artifact); }
+    catch { reject('invalid', 'native record exceeds combining-mark limit'); }
     // A reference block the node returns in `attrs` is compared as part of the content once the hash and signature prove it signed.
     // An answer in which only that block is missing or different does not prove it, and says nothing against the signed CREATE.
     // A CREATE signed without this network and chain is refused below, whatever the node proves about its block.
@@ -533,7 +541,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return signed;
   }
 
-  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress } = {}) {
+  async function readCurrent(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, isKept, nativeAddress, savedAgreement } = {}) {
     network.assertSame();
     let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
@@ -551,7 +559,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const expectedHash = currentProjection !== undefined ? currentProjection?.hash
         : saved?.authorizationProfile === 'embedded-storage-anchor-create' ? saved.authorizationMessage
         : native.createdByTx;
-      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept);
+      return authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, currentProjection, isKept, savedAgreement);
     };
     let authenticated = null;
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
@@ -593,11 +601,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return fresh;
   }
 
-  async function recheck(receipt, { expectedWriter, signedProjection } = {}) {
+  async function recheck(receipt, { expectedWriter, signedProjection, savedAgreement } = {}) {
     network.assertSame();
     return boundedRead(async () => {
       receiptProof(receipt, expectedWriter, signedProjection);
-      await reauthenticate(receipt, { expectedWriter, signedProjection });
+      await reauthenticate(receipt, { expectedWriter, signedProjection, ...(savedAgreement === undefined ? {} : { savedAgreement }) });
       return { status: 'present', evidenceMode: mode };
     });
   }
@@ -619,7 +627,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
         const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding });
+        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding, savedAgreement: artifact });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {

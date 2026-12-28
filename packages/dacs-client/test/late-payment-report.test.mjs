@@ -10,7 +10,7 @@ const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, as
   traceOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, entriesOn, paymentHeaders } = await import('./helpers/paid-receipt-steps.mjs');
 const { resignedAnswer } = await import('./helpers/resigned-answer.mjs');
-const { REASK_GAP_MS, refusedWithoutResult } = await import('../src/dacs/delegated-commands.mjs');
+const { REASK_GAP_MS, refusedWithoutResult, stillUndecided } = await import('../src/dacs/delegated-commands.mjs');
 const { PAYMENT_ANSWER_WAIT_MS } = await import('../../dacs-seller/src/dacs/seller-payment-dispatch.mjs');
 const { testWallet } = await import('../../dacs-seller/test/helpers/protocol-fixture.mjs');
 
@@ -204,6 +204,39 @@ test('a kept CREATE that was signed and never sent goes out once with its own by
   assert.deepEqual(sent(), [kept.hash], 'sent once');
 });
 
+test('a first late reply awaiting delivery evidence starts a full pause when it arrives', async () => {
+  const { reportLate, assertLatePaymentDue } = await import('../src/dacs/late-payment.mjs');
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report';
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const sentAt = 10_000, received = sentAt + REASK_GAP_MS + 1;
+  const answer = { delivery: { status: 'delivery-ready', evidencePublication: 'held-readback-only' } };
+  const p = { sessionBegin: { scope }, sessionCommandCapability: { generation: 1 }, delegatedCommandHandoffs: {}, sellerRequests: {} };
+  let time = sentAt;
+  const pipe = {
+    holder: { get: () => ({ state: { protocol: p } }) }, failures: { send: send => send() },
+    client: { command: async ({ late }) => {
+      assert.equal(late, true);
+      p.sellerRequests['session:report'] = { sentAt };
+      time = received;
+      return { status: 200, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+    } },
+  };
+  const result = await reportLate(pipe, payload, 10_000, null, {
+    now: () => time, minimum: 1_000, remember: progress => { p.paymentProgress = progress; },
+    admit: () => {
+      p.delegatedCommandHandoffs[requestId] = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+      return requestId;
+    },
+  });
+  assert.deepEqual(result, answer);
+  assert.equal(p.delegatedCommandHandoffs[requestId].stage, 'pending');
+  assert.deepEqual(p.paymentProgress, { requestId, received, pause: 5_000, lookup: false });
+  const saved = structuredClone(p);
+  assert.throws(() => assertLatePaymentDue(saved, payload, received + 4_999), { code: 'seller_command_answer_invalid' });
+  assert.doesNotThrow(() => assertLatePaymentDue(saved, payload, received + 5_000));
+});
+
 test('a late delivery with its evidence frees the ended order’s place for another buyer', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9, ownReader: true, maxJobs: 1 }), { b, p } = w;
   w.ended.add(p.jobId);
@@ -261,3 +294,123 @@ for (const [error, offset] of [['context_session_terminal', 1], ['context_job_cl
     assert.equal(b.signatures(), signatures);
   });
 }
+
+test('a late lookup supplies the ready delivery for readback when the report is refused', async () => {
+  const { reportLate } = await import('../src/dacs/late-payment.mjs');
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report', calls = [];
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const entry = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+  const protocol = { sessionBegin: { scope }, sessionCommandCapability: { generation: 1 },
+    delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: {} };
+  const delivery = { status: 'delivery-ready', evidencePublication: 'held-readback-only' };
+  const pipe = {
+    holder: { get: () => ({ state: { protocol } }) }, failures: { send: send => send() },
+    client: { command: async ({ replayOnly }) => {
+      calls.push(replayOnly ? 'lookup' : 'report');
+      const answer = replayOnly ? { delivery, signedProjection: '{"hash":"test"}' } : { error: 'operation_uncertain', message: 'TEST' };
+      return { status: replayOnly ? 200 : 503, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+    } },
+  };
+  const result = await reportLate(pipe, payload, 10_000, requestId, { now: () => 20_000, minimum: 1_000,
+    paymentOpen: answer => answer.delivery.evidencePublication === 'held-readback-only' });
+  assert.deepEqual(result, { delivery, signedProjection: { hash: 'test' } });
+  assert.deepEqual(calls, ['lookup', 'report']);
+  assert.equal(entry.stage, 'pending');
+});
+
+const { reportLate } = await import('../src/dacs/late-payment.mjs');
+const { OperationError } = await import('../src/client-errors.mjs');
+const { StaleProtocolCheck } = await import('../src/dacs/protocol-purchases.mjs');
+const { SellerHttpsConnectorError } = await import('../src/dacs/seller-https-connector.mjs');
+const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
+const { createHostStop } = await import('../src/host-stop.mjs');
+
+function commandReply(status, answer) {
+  return { status, request: { listingPin: {} }, bodyBytes: Buffer.from(JSON.stringify({ request: {}, result: { answer } })) };
+}
+
+const ready = { status: 'delivery-ready', evidencePublication: 'held-readback-only' };
+function afterReadyLookup(report, { delivery, remember = () => {} } = {}) {
+  const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report';
+  const scope = { jobId: payload.jobId, buyer: 'buyer', seller: 'seller' };
+  const bodyB64 = Buffer.from(JSON.stringify({ requestId, scope, body: { route: PAYMENTS, payload } })).toString('base64url');
+  const entry = { ...scope, route: PAYMENTS, bodyB64, revision: 1, stage: 'pending' };
+  const protocol = { delivery, sessionBegin: { scope }, sessionCommandCapability: { generation: 1 },
+    delegatedCommandHandoffs: { [requestId]: entry }, sellerRequests: {} };
+  const pipe = {
+    holder: { get: () => ({ state: { protocol } }) }, failures: { send: send => send() },
+    client: { command: async (options) => options.replayOnly
+      ? commandReply(200, { delivery: ready, signedProjection: '{"hash":"test"}' }) : report(options) },
+  };
+  return reportLate(pipe, payload, 10_000, requestId, { now: () => 20_000, minimum: 1_000, remember, paymentOpen: () => true });
+}
+
+for (const [status, answer] of [
+  [403, { error: 'session_scope_refused', message: 'TEST' }],
+  [429, { error: 'rate_limited', message: 'TEST' }],
+  [408, { error: 'peer_expired', message: 'TEST' }],
+  [409, { error: 'peer_request_replayed', message: 'TEST' }],
+  [503, { error: 'seller_stopped', message: 'TEST' }],
+  [503, { error: 'seller_stopped', cause: 'explicit_resume_required', message: 'TEST' }],
+  [409, { error: 'operation_uncertain', message: 'TEST' }],
+]) test(`a late report after a ready lookup keeps the signed ${status} ${answer.error} decision${answer.cause ? ' requiring resume' : ''}`, async () => {
+  await assert.rejects(afterReadyLookup(() => commandReply(status, answer)), { code: answer.error, details: { status } });
+});
+
+test('a late report after a ready lookup respects the host stop before transmission', async () => {
+  const stop = createHostStop(() => true);
+  await assert.rejects(afterReadyLookup(() => stop.assert()), { code: 'writes_stopped' });
+});
+
+const unsigned = details => new OperationError('seller_command_answer_invalid', 'TEST', details);
+test('a stale save of the late report pause reaches the caller after a ready lookup', async () => {
+  const stale = new StaleProtocolCheck({});
+  await assert.rejects(afterReadyLookup(() => { throw unsigned({ unsignedStatus: 503, undecided: true }); },
+    { remember: () => { throw stale; } }), error => error === stale);
+});
+
+test('a late report with a verified delivery passes a lost response to the retained readback', async () => {
+  const lost = new SellerHttpsConnectorError('response-body', 'network', 'TEST');
+  await assert.rejects(afterReadyLookup(() => { throw lost; }, { delivery: { status: 'delivery-ready' } }), error => error === lost);
+});
+
+test('a ready lookup remains available after transport loss or an unsigned undecided answer', async () => {
+  for (const error of [new SellerHttpsConnectorError('connect', 'network', 'TEST'),
+    new SellerHttpsConnectorError('response-body', 'timeout', 'TEST'), new SellerHttpsConnectorError('tls', 'tls', 'TEST'),
+    ...[500, 502, 504].map(unsignedStatus => unsigned({ unsignedStatus })), unsigned({ unsignedStatus: 503, undecided: true })]) {
+    const found = await afterReadyLookup(() => { throw error; });
+    assert.deepEqual(found.delivery, ready);
+  }
+});
+
+function unsignedReport(status, text) {
+  return createSellerSessionCommandClient({
+    endpoint: 'https://seller.invalid', seller: 'seller', now: () => 20_000, assertNotStopped() {},
+    admission: { binding: {}, currentLocal: () => ({}) },
+    requestRecords: { start: (path, body) => ({ text: JSON.stringify(body) }) },
+    connector: { send: async () => ({ status, headers: {}, body: Buffer.from(text) }) },
+  }).command;
+}
+
+for (const [status, text] of [
+  [REFUSED.status, REFUSED.text],
+  [503, '<html>Service unavailable</html>'],
+  [429, 'Too many requests'],
+]) test(`a ready lookup remains available after an unsigned ${status} late report response`, async () => {
+  const found = await afterReadyLookup(unsignedReport(status, text));
+  assert.deepEqual(found.delivery, ready);
+});
+
+test('a late report with a verified delivery passes on an unsigned 408', async () => {
+  await assert.rejects(afterReadyLookup(unsignedReport(REFUSED.status, REFUSED.text), { delivery: ready }),
+    { code: 'seller_command_answer_invalid', details: { unsignedStatus: 408 } });
+});
+
+test('a late report keeps local and invalid answer errors after a ready lookup', async () => {
+  for (const error of [stillUndecided(), unsigned({ unsignedStatus: 503, withheldLookup: true }),
+    unsigned(), new OperationError('approval_withdrawn', 'TEST'), new OperationError('stored_request_mismatch', 'TEST'),
+    new OperationError('seller_session_retired', 'TEST'), new SellerHttpsConnectorError('response-body', 'oversized', 'TEST')]) {
+    await assert.rejects(afterReadyLookup(() => { throw error; }), thrown => thrown === error);
+  }
+});

@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { sha256Hex } from '@kynesyslabs/dacs';
 import { openWorld } from './helpers/completed-purchase-world.mjs';
 import { observeCompletedPurchase } from './helpers/completed-purchase-observer.mjs';
 import { bindTp1Profile, DACS_SELLER_HTTP_PATHS, TP1_APPROVED_IDENTITY_RECORD as record } from '@kynesyslabs/dacs/wire';
@@ -42,6 +43,29 @@ test("a refused or mismatched seller session never advances the purchase", async
   }
 });
 
+// Compare every forwarded payment command with the bytes saved before the seller came back online.
+function paymentChecks(w) {
+  const { delegatedCommandHandoffs } = w.operation().state.protocol;
+  const payments = Object.entries(delegatedCommandHandoffs).filter(([, entry]) => entry.route === DACS_SELLER_HTTP_PATHS.payments);
+  assert.equal(payments.length, 1);
+  const [[id, { bodyB64 }]] = payments, digest = sha256Hex(Buffer.from(bodyB64, 'base64url'));
+  return (flags) => {
+    const saved = w.operation().state.protocol.delegatedCommandHandoffs;
+    const forwarded = w.events.sent.filter(row => saved[row.id]?.route === DACS_SELLER_HTTP_PATHS.payments);
+    assert.deepEqual(forwarded, flags.map(replayOnly => ({ id, digest, route: 'commands', replayOnly })));
+    assert.equal(w.counts().payments, 1);
+    assert.equal(w.events.signatures.length, 5);
+  };
+}
+
+async function restartAfterMiss(w, reopen, check) {
+  await assert.rejects(drive(w.inputs), { code: 'deliverable_unverified' });
+  assert.deepEqual([w.operation().status, w.operation().state.protocol.stage], ['settled_verified', 'payment-observed']);
+  check(['1']);
+  w.advanceTime(5_000);
+  await reopen();
+}
+
 test("a paid buyer restart keeps the seller scope and never pays again", async t => {
   for (const mode of ['active', 'retired', 'pointer']) {
     const w = await openWorld(t);
@@ -53,10 +77,13 @@ test("a paid buyer restart keeps the seller scope and never pays again", async t
     }
     assert.equal(w.operation().status, 'settled_verified');
     const before = w.snapshot();
+    const check = mode === 'active' ? paymentChecks(w) : null;
     await w.reopen();
-    if (mode !== 'active') await w.invalidate('retire');
+    if (mode === 'active') await restartAfterMiss(w, () => w.reopen(), check);
+    else await w.invalidate('retire');
     // Without its session the buyer reports the payment late, and the seller does the rest once.
     assert.equal((await drive(w.inputs)).jobId, w.operation().terms.protocol.jobId);
+    if (mode === 'active') check(['1', '1', undefined]);
     w.checkResume(before);
     assert.equal(w.counts().payments, 1);
     assert.equal(w.events.signatures.length, 5);
@@ -91,16 +118,17 @@ test('a buyer restarting after enrollment withdrawal reports the settled payment
   const reads = source.reads;
   source.entries.clear();
   purchaseReads = 0;
+  const check = paymentChecks(w);
   await reopen();
   w.holdDelivery(false);
+  await restartAfterMiss(w, reopen, check);
   const result = await drive(w.inputs);
   assert.equal(result.jobId, jobId);
   assert.ok(purchaseReads > 0);
   const effects = w.counts();
   assert.deepEqual(await drive(w.inputs), result);
   assert.deepEqual(w.counts(), effects);
-  const { delegatedCommandHandoffs } = w.operation().state.protocol;
-  assert.equal(w.events.sent.filter(({ id }) => delegatedCommandHandoffs[id]?.route === DACS_SELLER_HTTP_PATHS.payments).length, 1);
+  check(['1', '1', undefined]);
   assert.equal(observeCompletedPurchase({ seller: w.seller, node: w.node, jobId }).deliverable.status, 'delivered');
   assert.equal(source.reads, reads);
 });

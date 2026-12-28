@@ -11,6 +11,7 @@ import { createDemDeliveryContext } from '../../src/dacs/dem-delivery-context-co
 import { provenUnsignedAbsence } from '../../src/dacs/native-dem-delivery-consumer.mjs';
 import { purchaseSupport } from '../../src/dacs/listing.mjs';
 import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
+import { isSellerWalletSession } from '../../src/devnet-demo/seller-wallet-session.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
 import { presentationFor } from './context-wire-world.mjs';
 import { HOST_CONTEXT_CALLBACKS, presentContextAnswer } from './host-context-callbacks.mjs';
@@ -64,7 +65,8 @@ export async function contextHostFixture(t, { publicEndpoint = FIXTURE_ENDPOINT,
   const hosts = [];
   const start = async ({ dataDirectory: directory = dataDirectory, ...changes } = {}) => {
     const host = await startHost({ dataDirectory: directory, buildCapabilities: async (lease) => ({ ...config, ...paymentEvidenceFor(lease), artifactAnchor: nativeArtifactAnchor,
-      ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(), ...changes }) });
+      ...hostAuthority(), demDeliveryContext: contextCapability(), listener: proxyListener(),
+      ...(isSellerWalletSession(changes.walletSession) ? { newOrdersUntil: config.listing.validity.notAfter } : {}), ...changes }) });
     hosts.push(host);
     return host;
   };

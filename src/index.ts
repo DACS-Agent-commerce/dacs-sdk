@@ -302,6 +302,7 @@ export {
 } from "./substrate/demosWriteJournal.js";
 export {
   createFsDemosWriteJournal,
+  readFsDemosWriteJournal,
   type FsDemosWriteJournalOptions,
 } from "./substrate/demosWriteJournalFs.js";
 export {
@@ -324,6 +325,7 @@ export {
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./substrate/demosTransactionStatus.js";

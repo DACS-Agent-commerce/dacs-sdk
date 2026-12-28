@@ -11,7 +11,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { canonicalize, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, generateCanonicalJobId, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
-import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nodeInclusionAnswer, nodeTransactionAnswer, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { NATIVE_AGREEMENT_PAYMENT } from '../../src/dacs/native-agreement-payment-consumer.mjs';
@@ -276,9 +276,13 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
       const answer = NODE_MODES[mode];
       if (!answer) throw new Error(`TEST unknown node mode ${mode}`);
       applyNode = (native) => {
-        native.transaction = { hash, content: structuredClone(content), signature: { ...signature }, ed25519_signature, status: answer.status, blockNumber: NODE_BLOCK };
+        const record = { status: answer.status, blockNumber: NODE_BLOCK };
+        native.transaction = mode === 'failed'
+          ? nodeTransactionAnswer({ hash, content, signature }, { ...record, ed25519_signature: ed25519_signature ?? null })
+          : { hash, content: structuredClone(content), signature: { ...signature }, ed25519_signature, ...record };
         native.block.content.ordered_transactions = [hash];
-        native.statusAnswer = ['included', 'failed'].includes(answer.state) ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
+        native.statusAnswer = mode === 'failed' ? nodeInclusionAnswer(native.transaction, { state: answer.state })
+          : answer.state === 'included' ? { state: answer.state, blockNumber: NODE_BLOCK } : { state: answer.state };
       };
       // A payment that failed in a block used its number.
       if (mode === 'failed') world.chainNonce = Math.max(world.chainNonce, content.nonce);

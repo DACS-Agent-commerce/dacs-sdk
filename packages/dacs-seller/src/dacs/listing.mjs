@@ -10,6 +10,7 @@
 //  - validateListingArtifact dependency wiring is adapted from
 //    agent-commerce-demo v2/live/sdk-admission.mjs (ab41d3a).
 //  - Identity bundle shape is adapted from agent-commerce-demo lib/workflow.mjs identity().
+import { assertNewText } from '../util/combining.mjs';
 import {
   canonicalize,
   contentHash,
@@ -57,6 +58,11 @@ export function utf8(bytes) {
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
 // so the wallet message is exactly that string.
 export function listingSigningMessage(draft) {
+  assertNewText(draft);
+  return storedListingMessage(draft);
+}
+
+export function storedListingMessage(draft) {
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
@@ -123,7 +129,14 @@ export function normalizeDemAmount(value) {
   return { amount, amountOs: os };
 }
 
-export function buildListingDraft({
+export function buildListingDraft(input) {
+  assertNewText(input);
+  const draft = rebuildListingDraft(input);
+  assertNewText(draft);
+  return draft;
+}
+
+export function rebuildListingDraft({
   identityBundle,
   displayName,
   publicEndpoint,
@@ -140,6 +153,10 @@ export function buildListingDraft({
   expectedSizeBytes,
 }) {
   const { amount } = normalizeDemAmount(priceDem);
+  const tagCount = Array.isArray(tags) ? tags.length : undefined;
+  if (!Number.isInteger(tagCount) || tagCount < 0 || tagCount > 16) {
+    throw new Error('the pinned SDK rejected this listing draft');
+  }
   const draft = {
     dacsVersion: '1',
     listingVersion,
@@ -150,7 +167,7 @@ export function buildListingDraft({
       title,
       description,
       category,
-      tags,
+      tags: Array.from({ length: tagCount }, (_, index) => tags[index]),
       deliverable: { ...(expectedSizeBytes === undefined ? {} : { expectedSizeBytes }), kind: 'storage-program', schemaUrl: 'urn:dacs-chatgpt-plugin:v0.1:seller-defined-delivery', accessModel: 'public' },
     },
     buyerRequirement: { requirementVersion: '1', required: [], preferredPresentation: 'any' },

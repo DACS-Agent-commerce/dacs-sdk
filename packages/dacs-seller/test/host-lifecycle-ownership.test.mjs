@@ -1242,7 +1242,7 @@ test('beside the production wallet session afterFinalize also supplies nativeDem
   for (const [label, change, message] of rows) {
     const f = await spiedHostFixture(t), port = createSellerWalletSession(await portOptions(replayNode(), async () => keyRecordBytes()));
     t.after(() => port.close());
-    const factory = (result, members) => change({ ...omit(result, ['nativeDemDelivery', 'nativePaymentEvidence', 'reconcilePaymentEvidence']), artifactAnchor: port.artifactAnchor }, members);
+    const factory = (result, members) => change({ ...omit(result, ['nativeDemDelivery', 'nativePaymentEvidence', 'reconcilePaymentEvidence']), artifactAnchor: port.artifactAnchor, newOrdersUntil: result.listing.validity.notAfter }, members);
     await assert.rejects(f.start(withHook({ port, factory })), { name: 'TypeError', message }, label);
     assert.deepEqual(adoptions(), ['lease:1', 'wallet-session'], `${label}: refused before the stages`);
     assertReleasedInReverse(label);

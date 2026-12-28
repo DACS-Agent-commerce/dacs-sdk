@@ -359,7 +359,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
     ["pending", "pending"],
     ["accepted", "pending"],
     ["unknown", "not-found"],
-    ["failed", "failed"],
+    ["failed", "unavailable"],
     ["finalized", "unavailable"],
   ] as const)("maps node state %s to %s without trusting a transaction body", async (
     state,

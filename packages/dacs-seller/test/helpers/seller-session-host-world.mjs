@@ -620,7 +620,9 @@ function withSessionHook(capabilities, hook) {
  * factory once the port and the Vet store are open and registered, just before the context provider is made. `afterFinalize(input,
  * members)`, when given, makes the factory leave the six session capabilities (`members`) out of its result and pass an
  * afterFinalize hook that resolves what this function returns for the host's hook input. `resumeDeliverableCreate`, when given,
- * goes to the host in the factory's result, and so do `contextSessionState` and `newOrdersUntil`. `producedText()` is the report text at each call. The host's own errors pass through unchanged.
+ * goes to the host in the factory's result, and so does `contextSessionState`. The fixture takes new orders for a week from T0.
+ * An explicit `newOrdersUntil: undefined` omits the field. The host reads a supplied getter directly.
+ * `producedText()` is the report text at each call. The host's own errors pass through unchanged.
  * `keyed(built)` gives each host's capabilities their seller key object; without it they keep the roles of this package's key.
  * `rowBuyers` (claims enrolled beside the test buyer's) opens buyer access to every buyer and reads each job's buyer from its admission
  * row through the host's lease, as the CLI's composition does; without it every job's buyer is the test buyer.
@@ -633,9 +635,12 @@ function withSessionHook(capabilities, hook) {
  * (failing the test when a CREATE released with a refusal was sent), closes the host and the node watch, and then holds the
  * client's purchases again.
  */
-export async function createSellerSessionHostWorld(t, { now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
-  receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
-  deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, newOrdersUntil = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined, producedText = () => 'A report bought from the seller session host world.', keyed = (built) => built } = {}) {
+export async function createSellerSessionHostWorld(t, settings = {}) {
+  const { keyed = (built) => built, now = () => T0, node = replayNode(), endpoint = ENDPOINT, readDeploymentEvidence, trace = true, afterPaymentObservation = null,
+    receiptFeeCeilings = HOST_RECEIPT_FEE_CEILINGS, movingPortClock = false, files = null, approval = null, anchored = new Map(), railAuthority = railSteward().railAuthority(), paid = paidState(), vetResume = false,
+    deadlineSecAfterCommit, beforeProvider = null, afterFinalize = null, resumeDeliverableCreate = undefined, contextSessionState = undefined, rowBuyers = null, onLease = null, onPortOpen = null, publications = undefined,
+    producedText = () => 'A report bought from the seller session host world.' } = settings;
+  const orderLimit = Object.getOwnPropertyDescriptor(settings, 'newOrdersUntil') ?? { value: T0 + 7 * 86_400_000, enumerable: true };
   const publishTrace = trace === true ? createPublishTrace() : trace;
   let host = null, port = null, opens = 0, others = [], holds = null, addresses = null, replies = null, unwatch = () => {}, unregisterPayments = () => {}, closing = null;
   // The port and the Vet store belong to the host's lease: the host closes them, also after a start that failed.
@@ -699,9 +704,11 @@ export async function createSellerSessionHostWorld(t, { now = () => T0, node = r
         // With `publications` given the world's caller builds nativeDemDelivery in afterFinalize: a bound anchor authority needs a token.
         nativeDemDelivery: publications === undefined ? createDevnetDemoDeliveryCapability({ authority: opened.artifactAnchor.authority, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) : undefined,
         railAuthority, sessionAdmission: listingAdmissionOver(opened, now), participantImplementations, readCommitmentReceipt: opened.readCommitmentReceipt,
-        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }), ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
+        receiptFeeCeilings, afterPaymentObservation, now, ...(resumeDeliverableCreate === undefined ? {} : { resumeDeliverableCreate }), ...(contextSessionState === undefined ? {} : { contextSessionState }) });
+      const result = afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
+      if (orderLimit.get || orderLimit.value !== undefined) Object.defineProperty(result, 'newOrdersUntil', orderLimit);
       handedOff = true;
-      return afterFinalize === null ? capabilities : withSessionHook(capabilities, afterFinalize);
+      return result;
     } catch (error) {
       // A failed close is the registered fallback's to report; the construction error stays the start's.
       await closePort().catch(() => {});

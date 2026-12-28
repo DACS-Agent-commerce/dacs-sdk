@@ -2,13 +2,15 @@
 // report needs the approved wallet journal, buyer, network and node connection. A saved answer needs no new report.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { routeEntries, savedAnswer } from '../../packages/dacs-client/src/dacs/delegated-commands.mjs';
+import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
 import { nodeInclusionForms } from '../helpers/node-transaction-answer.mjs';
-import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
+import { NOW, payCompletedPurchase, prepareCompletedPurchase, savedOperation, sellerRequestsOf, sellerRoutesOf, submitCompletedAgreement } from './client-purchase.mjs';
 import { FEE_LIMITS, OTHER_HASH, askedOf, changedProgram, copyFiles, editSaved, firstProgram, loseAnswers, openProgram, refuses, requestOf, restart, run, snapshotOf, writesOf } from './restart-steps.mjs';
 import { releasedPurchase } from './released-purchase.mjs';
 
@@ -220,17 +222,39 @@ test('handed out: held until its payment reads back, over every restart, and the
   assert.deepEqual([askedOf(world, setup, purchase), writesOf(node)], [{ ...NOTHING, routes: [payments] }, { agreements: 1, payments: 1 }], 'they do not hold it');
 });
 
+function releasedReport(world, purchase) {
+  const { protocol } = savedOperation(world, purchase.operationId).state;
+  const [[requestId]] = routeEntries(protocol, payments), key = sessionRequestKey(requestId);
+  return { requestId, key, record: protocol.sellerRequests[key] };
+}
+
+function assertPaymentPosts(requests, { requestId, record }, replayHeaders) {
+  const posts = requests.filter((request) => sellerRoutesOf([request])[0] === payments);
+  assert.deepEqual(posts.map(({ init }) => new Headers(init.headers).get('x-dacs-replay-only')), replayHeaders);
+  for (const { init } of posts) {
+    assert.equal(init.method, 'POST');
+    assert.equal(JSON.parse(init.body).requestId, requestId);
+    assert.equal(sha256Hex(init.body), record.bodyHash);
+    assert.ok(Buffer.from(init.body).equals(Buffer.from(record.bodyB64, 'base64url')), 'the original report bytes are reused');
+  }
+}
+
 test('paid: a first report that lost its answer does not hold the purchase, and a sending time on an earlier request does', async (t) => {
   const setup = await releasedPurchase(t, 'paid'), { purchase, node } = setup, first = await openProgram(t, setup), lost = loseAnswers(setup.fixture, payments);
+  const report = releasedReport(first, purchase);
+  assert.equal(Object.hasOwn(report.record, 'sentAt'), false);
   await first.service.protocolRecheck(requestOf(purchase));
   lost.stop();
-  const { transfer, sellerRequests } = savedOperation(first, purchase.operationId).state.protocol, reports = Object.values(sellerRequests).filter((request) => Object.hasOwn(request, 'sentAt'));
-  assert.deepEqual([stateOf(first, purchase), lost.count > 0, reports.length > 0, reports.every(({ stage }) => stage === 'payment-observed')], [['settled_verified', 'payment-observed'], true, true, true], 'a report left and its answer was lost');
+  const { transfer, sellerRequests } = savedOperation(first, purchase.operationId).state.protocol, saved = sellerRequests[report.key];
+  assertPaymentPosts(sellerRequestsOf(first), report, ['1']);
+  assert.deepEqual([stateOf(first, purchase), lost.count, saved.stage], [['settled_verified', 'payment-observed'], 1, 'payment-observed'], 'the one lookup lost its answer');
+  assert.deepEqual([saved.attempts, saved.clearAttempts, saved.attemptId], [report.record.attempts, report.record.clearAttempts, report.record.attemptId]);
+  assert.equal(Object.hasOwn(saved, 'sentAt'), false, 'a lookup does not stamp the report');
   assert.deepEqual([Object.keys(transfer).sort(), writesOf(node)], [['blockNumber', 'txHash'], { agreements: 1, payments: 1 }]);
   await first.close();
   for (const [name, edit] of Object.entries({
     'with a sending time on the commitment request': ({ state }) => { recordMadeAt(state, 'agreement-anchored').sentAt = 1; },
-    'with an unknown time on the report': ({ state }) => { Object.values(state.protocol.sellerRequests).find((request) => Object.hasOwn(request, 'sentAt')).TESTanswerDeadline = 1; },
+    'with an unknown time on the report': ({ state }) => { state.protocol.sellerRequests[report.key].TESTanswerDeadline = 1; },
   })) {
     await t.test(name, async (t) => {
       const restore = editSaved(setup, purchase, edit), world = await openProgram(t, setup);
@@ -239,35 +263,38 @@ test('paid: a first report that lost its answer does not hold the purchase, and 
   }
   const again = await openProgram(t, setup);
   await again.service.protocolRecheck(requestOf(purchase));
+  assertPaymentPosts(sellerRequestsOf(again), report, ['1']);
   assert.deepEqual([stateOf(again, purchase), askedOf(again, setup, purchase).signatures, writesOf(node)], [['settled_verified', 'delivery-ready'], 0, { agreements: 1, payments: 1 }], 'the row as saved goes on and is delivered once');
 });
 
 test('paid: after an undecided answer to its report the purchase keeps the form the released client saved, over a restart too, and gets its one delivery', async (t) => {
   const setup = await releasedPurchase(t, 'paid'), { purchase, node } = setup, kinds = kindsOf(node), { fetchAsHost } = setup.fixture;
-  let undecided = 0;
   setup.fixture.fetchAsHost = (options) => async (url, init) => {
     if (sellerRoutesOf([{ url, init }])[0] !== payments) return fetchAsHost(options)(url, init);
-    undecided++;
     return Response.json({ error: 'operation_uncertain' }, { status: 503 });
   };
-  const asked = async (world) => {
-    const before = undecided;
+  const first = await openProgram(t, setup), report = releasedReport(first, purchase);
+  const asked = async (world, replayHeaders) => {
+    const requests = sellerRequestsOf(world), before = requests.length;
     await world.service.protocolRecheck(requestOf(purchase));
     const { status, state: { protocol } } = savedOperation(world, purchase.operationId);
-    assert.deepEqual([status, protocol.stage, undecided - before, protocol.attempts.at(-1).reason.includes('held')], ['settled_verified', 'payment-observed', 1, false], 'the report is asked at once, and its answer decides nothing');
+    assertPaymentPosts(requests.slice(before), report, replayHeaders);
+    const { sentAt } = protocol.sellerRequests[report.key];
+    assert.ok(Number.isSafeInteger(sentAt) && sentAt > 0, 'the report resend saved a positive sending time');
+    assert.deepEqual([status, protocol.stage, protocol.attempts.at(-1).reason.includes('held')], ['settled_verified', 'payment-observed', false], 'the undecided answer settles nothing');
     assert.deepEqual([askedOf(world, setup, purchase).signatures, writesOf(node), kindsOf(node)], [0, { agreements: 1, payments: 1 }, kinds]);
   };
-  const first = await openProgram(t, setup);
-  await asked(first);
-  // The next program asks six seconds after the last send, and then again in the same moment.
+  await asked(first, ['1', null]);
+  // Six seconds later a lookup can lead to another report. An immediate check can only look up.
   const later = { now: () => NOW + 6_000 }, second = await restart(t, setup, first, later);
-  await asked(second);
-  await asked(second);
+  await asked(second, ['1', null]);
+  await asked(second, ['1']);
   const { sellerRequests, sessionBegin } = savedOperation(second, purchase.operationId).state.protocol;
   assert.deepEqual([Object.keys(sessionBegin.approvalSnapshot).sort(), [...new Set(Object.values(sellerRequests).flatMap(Object.keys))].sort()], [ALPHA2_FIELDS, REPORTED_FIELDS]);
   setup.fixture.fetchAsHost = fetchAsHost;
-  const last = await restart(t, setup, second, later);
+  const last = await restart(t, setup, second, { now: () => later.now() + 5_000 });
   await last.service.protocolRecheck(requestOf(purchase));
+  assertPaymentPosts(sellerRequestsOf(last), report, ['1']);
   assert.deepEqual([stateOf(last, purchase), askedOf(last, setup, purchase)], [['settled_verified', 'delivery-ready'], { ...NOTHING, routes: [payments] }]);
   assert.deepEqual([writesOf(node), kindsOf(node)], [{ agreements: 1, payments: 1 }, kinds], 'the seller delivers once');
 });

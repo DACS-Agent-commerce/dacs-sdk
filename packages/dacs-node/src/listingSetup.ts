@@ -1,7 +1,10 @@
 import {
+  DacsError,
+  demosSignedTransactionProofHash, readFsDemosWriteJournal,
   getAuthenticatedRailProvenance,
   isAuthenticatedRailDefinition,
   publishListingCore,
+  SubstrateError,
   type AuthenticatedRailDefinition,
 } from "@kynesyslabs/dacs";
 import {
@@ -11,8 +14,9 @@ import {
   type Listing,
   type ListingDraft,
 } from "@kynesyslabs/dacs/artifacts";
-import { canonicalize, contentHash, sha256Hex } from "@kynesyslabs/dacs/canonical";
+import { canonicalize, contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } from "@kynesyslabs/dacs/canonical";
 
+import { assertNewText } from "./combining.js";
 import type { DacsDemosActorRuntimeV1 } from "./demosRuntime.js";
 import {
   createDacsGuardedSetupPlanV1,
@@ -188,19 +192,68 @@ async function preflightListingPublication(
   }
 }
 
+type SetupOptions = Readonly<(DacsPrepareListingSetupOptionsV1 | DacsPreparePayDemListingSetupOptionsV1) & {
+  retainedSetup?: { databasePath?: string; journalDirectory?: string };
+}>;
+
+async function startedSetup(options: SetupOptions, draft: ListingDraft, hash: string) {
+  const { seller, retainedSetup } = options, wallet = seller.walletAddress.toLowerCase();
+  if (!retainedSetup || seller.authority !== "did:demos:agent:" + wallet.replace(/^0x/, "")) return false;
+  const { databasePath, journalDirectory } = retainedSetup;
+  if (databasePath && await import("./sqlite.js")
+    .then(db => db.hasListingSetupEffect(databasePath, setupPlan(options, hash))).catch(() => false)) return true;
+  if (!journalDirectory || !seller.chainIdentity) return false;
+  const logicalAddress = listingAddress(seller.authority, draft.listingId, draft.listingVersion);
+  const snapshot = await readFsDemosWriteJournal(journalDirectory, { chainIdentity: await seller.chainIdentity(), wallet });
+  return snapshot.records.some(row => {
+    if (row.kind !== "immutable" || row.operation !== "create" || row.stage === "prepared" || !row.signedTransaction ||
+        row.logicalName !== logicalAddress || row.programName !== logicalToStorageProgramName(logicalAddress)) return false;
+    const signed = JSON.parse(row.signedTransaction), op = signed.content.data[1];
+    const metadata = { logicalAddress, contentHash: hash, envelopeHash: row.valueHash };
+    return signed.hash === row.txRef && demosSignedTransactionProofHash(signed) === row.signedTransactionHash &&
+      signed.content.from.toLowerCase() === wallet && op.operation === "CREATE_STORAGE_PROGRAM" && op.programName === row.programName &&
+      contentHash(op.data) === hash && isListing(op.data) && sha256Hex(canonicalize(op.data)) === row.valueHash &&
+      canonicalize(op.metadata) === canonicalize(metadata) && sha256Hex(canonicalize(metadata)) === row.metadataHash;
+  });
+}
+
+// A repeat needs the same owner-bound version and content. Capture the
+// candidate before awaiting history so inspection and signing see one draft.
+async function retainedDraft(input: unknown, options: SetupOptions, limit: unknown) {
+  const { seller } = options;
+  const draft = canonicalCopy(input) as ListingDraft;
+  if (draft?.seller?.identity?.presentedBy !== seller.authority ||
+      typeof draft.listingId !== "string" || !Number.isSafeInteger(draft.listingVersion) ||
+      draft.listingVersion < 1) throw limit;
+  const name = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, draft.listingVersion));
+  const history = await seller.adapter.scanOwnAnchorsByNamePrefix(name);
+  if (history.status === "indeterminate") {
+    throw new SubstrateError(`listing version history lookup was indeterminate (${history.reason})`, { cause: limit });
+  }
+  const held = history.anchors.find(anchor => anchor.programName === name);
+  const hash = contentHash(draft as unknown as Record<string, unknown>);
+  if (held ? contentHash(held.value) !== hash : !await startedSetup(options, draft, hash).catch(() => false)) throw limit;
+  return draft;
+}
+
 /** Sign and bind the exact read-only setup plan before any Demos write. */
 export async function prepareDacsListingSetupV1(
-  options: Readonly<
-    DacsPrepareListingSetupOptionsV1 | DacsPreparePayDemListingSetupOptionsV1
-  >,
+  options: SetupOptions,
 ): Promise<Readonly<DacsPreparedListingSetupV1>> {
   if (options === null || typeof options !== "object" ||
       options.seller.role !== "seller") {
     throw new TypeError("Listing setup preparation options are invalid");
   }
+  let candidate = options.draft;
+  try {
+    assertNewText(candidate);
+  } catch (limit) {
+    if (!(limit instanceof DacsError) || limit.code !== "canonical.combining_mark_limit") throw limit;
+    candidate = await retainedDraft(candidate, options, limit);
+  }
   const inspected = options.rail.phaseHandler === "pay-dem"
     ? inspectDacsPayDemListingDraftV1({
-        draft: options.draft,
+        draft: candidate,
         sellerAuthority: options.seller.authority,
         sellerPublicKey: options.seller.publicKey,
         sellerPublicEndpoint: options.sellerPublicEndpoint,
@@ -210,7 +263,7 @@ export async function prepareDacsListingSetupV1(
         now: options.now,
       })
     : inspectDacsX402ListingDraftV1({
-        draft: options.draft,
+        draft: candidate,
         sellerAuthority: options.seller.authority,
         sellerPublicKey: options.seller.publicKey,
         sellerPublicEndpoint: options.sellerPublicEndpoint,
@@ -223,7 +276,7 @@ export async function prepareDacsListingSetupV1(
   if (inspected.status !== "pass") {
     throw new DacsListingSetupError(inspected.reasonCode ?? "listing-candidate-invalid");
   }
-  const draft = canonicalCopy(options.draft) as ListingDraft;
+  const draft = canonicalCopy(candidate) as ListingDraft;
   const listing = await signListing(draft, options.seller);
   // Exercise the complete read-only publication path before a guarded intent is
   // created. In particular, this authenticates the owner-bound version history
@@ -231,7 +284,11 @@ export async function prepareDacsListingSetupV1(
   // ambiguous effect that never crossed a write boundary.
   await preflightListingPublication(draft, listing, options.seller, options.rail);
   const listingContentHash = contentHash(listing as unknown as Record<string, unknown>);
-  const plan = createDacsGuardedSetupPlanV1({
+  return deepFreeze({ draft, listing, plan: setupPlan(options, listingContentHash) });
+}
+
+function setupPlan(options: SetupOptions, listingContentHash: string) {
+  return createDacsGuardedSetupPlanV1({
     effectId: `listing-setup:${listingContentHash}`,
     buyerAuthority: options.buyerAuthority,
     sellerAuthority: options.seller.authority,
@@ -244,11 +301,6 @@ export async function prepareDacsListingSetupV1(
     }],
     safetyMarginDem: options.safetyMarginDem,
     maximumSpendDem: options.maximumSpendDem,
-  });
-  return deepFreeze({
-    draft,
-    listing,
-    plan,
   });
 }
 

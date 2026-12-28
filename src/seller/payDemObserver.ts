@@ -6,6 +6,8 @@ import { demosSignedBy, demosSignedMessage } from "../crypto/demosTransactionSig
 import {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  readableDemosUnknown,
+  withoutDemosFailureText,
 } from "../internal/demosTransactionStatus.js";
 import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
@@ -110,6 +112,13 @@ function stableDataProperty(
     cursor = Object.getPrototypeOf(cursor) as object | null;
   }
   return { found: false };
+}
+
+function readableStatusEnvelope(value: unknown): value is { response: Record<string, unknown> } {
+  return isRecord(value) && value.result === 200 && isRecord(value.response) &&
+    (!Object.hasOwn(value, "extra") || value.extra === "" || value.extra === null) &&
+    (!Object.hasOwn(value, "require_reply") || value.require_reply === false) &&
+    Object.keys(value).every((key) => ["result", "response", "extra", "require_reply"].includes(key));
 }
 
 function unwrapNodeResponse(value: unknown):
@@ -410,22 +419,23 @@ export async function observePayDemTransferCore(
     return { status: "unavailable", reason: "transaction status response is malformed" };
   }
   const state = status.state.toLowerCase();
-  if (wrappedStatus && state === "unknown") {
+  if (wrappedStatus && (NOT_FOUND_STATES.has(state) || !readableStatusEnvelope(statusValue))) {
     return { status: "unavailable", reason: "transaction status response is malformed" };
   }
-  if (FAILED_STATES.has(state)) {
-    return { status: "failed", reason: `transaction state is ${state}` };
-  }
+  const reportedFailure = FAILED_STATES.has(state);
   if (NOT_FOUND_STATES.has(state)) {
+    if (!readableDemosUnknown({ ...status, state: "unknown" })) return unreadable("transaction status");
     return { status: "not-found", reason: `transaction state is ${state}` };
   }
   if (PENDING_STATES.has(state)) {
     return { status: "pending", reason: `transaction state is ${state}` };
   }
-  if (state !== INCLUDED_STATE) {
+  if (state !== INCLUDED_STATE && !reportedFailure) {
     return { status: "unavailable", reason: `unsupported transaction state ${state}` };
   }
-  const inclusion = decodeDemosCommittedInclusion({ ...status, state });
+  // Both outcomes need the same block height and commitment fields.
+  const inclusionStatus = { ...withoutDemosFailureText(status), state: INCLUDED_STATE };
+  const inclusion = decodeDemosCommittedInclusion(inclusionStatus);
   if (inclusion === null) {
     return { status: "unavailable", reason: "included transaction status cannot be read" };
   }
@@ -434,7 +444,7 @@ export async function observePayDemTransferCore(
   }
   const statusBlockNumber = inclusion.blockNumber;
 
-  if (rig && !rig.committedInclusion(status, statusBlockNumber)) {
+  if (rig && !rig.committedInclusion(reportedFailure ? inclusionStatus : status, statusBlockNumber)) {
     return { status: "pending", reason: "transaction execution commitment is unverified" };
   }
 
@@ -483,7 +493,7 @@ export async function observePayDemTransferCore(
   if (typeof transaction.status !== "string") return unreadable("transaction state");
   const bodyState = transaction.status.toLowerCase();
   const bodyFailed = FAILED_STATES.has(bodyState);
-  if (!bodyFailed && !INCLUDED_TRANSACTION_BODY_STATES.has(bodyState)) return behindStatus("transaction body");
+  if (!bodyFailed && (reportedFailure || !INCLUDED_TRANSACTION_BODY_STATES.has(bodyState))) return behindStatus("transaction body");
   const transactionBlockNumber = safeUint(transaction.blockNumber);
   if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
@@ -518,8 +528,9 @@ export async function observePayDemTransferCore(
   if (!proof) {
     return unreadable("signed transaction");
   }
-  // A failed record settles the payment only in the confirmed block that lists it.
+  // A failure needs the signed record in the confirmed block that lists it.
   if (bodyFailed) {
+    if (reportedFailure) return { status: "failed", reason: `transaction state is ${state}` };
     return invalid("transaction body does not represent included finality");
   }
 
@@ -713,10 +724,8 @@ export function createPayDemSellerObserver(
             if (decodeDemosUnknownTransactionStatus(payload) !== null) {
               return { state: "unknown" };
             }
-            if (isRecord(payload) && payload.result === 200 &&
-                isRecord(payload.response) &&
-                typeof payload.response.state === "string" &&
-                payload.response.state.toLowerCase() === "unknown") {
+            if (!readableStatusEnvelope(payload) ||
+                typeof payload.response.state !== "string" || NOT_FOUND_STATES.has(payload.response.state.toLowerCase())) {
               throw new Error("Demos RPC returned a malformed response");
             }
           }

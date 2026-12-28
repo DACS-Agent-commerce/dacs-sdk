@@ -203,19 +203,31 @@ for (const [name, answer] of [
   });
 }
 
-for (const [name, state, status, outcome] of [
-  ['its status and its body', 'failed', 'failed', 'execution_failed'],
-  ['only its body', 'included', 'failed', 'execution_failed'],
-  ['only its status', 'failed', 'confirmed', 'failed_unconfirmed'],
+// The body's status as [the chain reader, the service] gets it, and how often each reads the body in one verify. The chain reader
+// reads a failed payment's body again to compare it with the signed one. A failed status whose body is confirmed is unavailable
+// to it, and the service then reads no body.
+for (const [name, state, bodies, bodyReads, outcome, status] of [
+  ['its status and its body', 'failed', ['failed', 'failed'], [2, 1], 'execution_failed', 'payment_uncertain'],
+  ['only its body', 'included', ['failed', 'failed'], [2, 1], 'execution_failed', 'payment_uncertain'],
+  ['only its status', 'failed', ['confirmed', 'confirmed'], [1, 0], 'chain_unavailable', 'broadcast_reported'],
+  ['its status and the chain reader\'s body, but not the service\'s,', 'failed', ['failed', 'confirmed'], [2, 1], 'failed_unconfirmed', 'payment_uncertain'],
 ]) {
   test(`a payment that failed by ${name} is never paid, however often it is read, and the wallet's next purchase is refused`, async (t) => {
     const { w, p, payment } = await handedOff(t, { sent: true });
-    const A = nodeHolds(w, p, payment, (tx) => { tx.status = status; });
+    const { getTransaction } = w.chain;
+    let asking = 0, reads;
+    // Only the service asks through the chain's getTransaction.
+    w.chain.getTransaction = async (...args) => { asking = 1; try { return await getTransaction(...args); } finally { asking = 0; } };
+    const A = nodeHolds(w, p, payment, (tx) => { reads[asking]++; tx.status = bodies[asking]; });
     w.native.statusAnswer = { state, blockNumber: 7 };
     for (let read = 0; read < 2; read++) {
-      assert.equal((await verify(w, p, A)).verification.outcome, outcome);
+      reads = [0, 0];
+      const { verification } = await verify(w, p, A);
+      assert.deepEqual([verification.outcome, verification.slotConsumed], [outcome, false]);
+      assert.deepEqual(reads, bodyReads);
       assert.equal(saved(w, p).observation.slotConsumed, false);
-      await assertUnpaid(w, p, 'payment_uncertain');
+      assert.deepEqual(consumedHashes(w), []);
+      await assertUnpaid(w, p, status);
     }
   });
 }

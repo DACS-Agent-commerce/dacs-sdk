@@ -1,6 +1,7 @@
 // The durable wallet journal handles this copy of the package opened. A reader that decides what was sent takes its
 // history only from such a handle, so a stand-in cannot answer an empty history or a lock that holds nothing.
 const registrations = new WeakMap();
+const handles = new WeakMap();
 const walletBindings = new WeakMap();
 /** The `{ holder, holderState(saved) }` of each such handle: the handle as a purchase saves it, and what became of a saved one. */
 export const journalHolders = new WeakMap();
@@ -39,14 +40,41 @@ export function boundJournalId(binding, journal, buyer) {
   return wallet && wallet.journal === journal && wallet.buyer === buyer ? journal.journalId : null;
 }
 
-/** registerDurableJournal(journal, {maxKeyBytes}) records a handle openDurableWalletJournal returned, with its key limit and its own lane and read methods. Returns undefined. */
-export function registerDurableJournal(journal, { maxKeyBytes }) {
-  registrations.set(journal, Object.freeze({ maxKeyBytes, entries: journal.entries, withOwnedOrAcquiredLane: journal.withOwnedOrAcquiredLane }));
+/** registerDurableJournal(journal, {maxKeyBytes, walletEntries}) records a handle openDurableWalletJournal returned, with its key limit and its own lane and read methods. Returns undefined. */
+export function registerDurableJournal(journal, { maxKeyBytes, walletEntries }) {
+  handles.set(journal.withWalletLock, journal);
+  handles.set(journal.entries, journal);
+  registrations.set(journal, Object.freeze({ maxKeyBytes, walletEntries, entries: journal.entries, withOwnedOrAcquiredLane: journal.withOwnedOrAcquiredLane }));
 }
 
-/** registeredJournal(candidate) returns the frozen {maxKeyBytes, entries, withOwnedOrAcquiredLane} of a registered handle whose two methods are still its own, else undefined. It never throws. */
+/** registeredJournal(candidate) returns the frozen {maxKeyBytes, walletEntries, entries, withOwnedOrAcquiredLane} of a registered handle whose two methods are still its own, else undefined. It never throws. */
 export function registeredJournal(candidate) {
   const registration = registrations.get(candidate);
   if (!registration || candidate.entries !== registration.entries || candidate.withOwnedOrAcquiredLane !== registration.withOwnedOrAcquiredLane) return undefined;
   return registration;
+}
+
+// A view can forward either method. Two connections to one file share a
+// number lock. Copies of the file keep their journal ID but have distinct locks.
+const local = new WeakMap();
+let next = 0;
+function lockOrder(store) {
+  const handle = handles.get(store.withWalletLock) ?? handles.get(store.entries);
+  const identity = journalHolders.get(store) ?? journalHolders.get(handle);
+  if (identity) return identity.holder.file;
+  // In-memory journals share locks only within this process.
+  if (!local.has(store)) local.set(store, ++next);
+  return 'local/' + local.get(store);
+}
+
+// Read the request journal first. Acquire both number locks in file order.
+export function createJournals(rowStore, transport = rowStore) {
+  const row = rowStore === transport ? null : lockOrder(rowStore), source = rowStore === transport ? null : lockOrder(transport);
+  const stores = row === source ? [rowStore] : [rowStore, transport];
+  function withLock(key, work) {
+    if (row === source) return rowStore.withWalletLock(key, work);
+    const [first, second] = row < source ? stores : [transport, rowStore];
+    return first.withWalletLock(key, () => second.withWalletLock(key, work));
+  }
+  return { stores, withLock };
 }

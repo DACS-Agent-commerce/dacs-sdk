@@ -67,6 +67,7 @@ export {
 export {
   decodeDemosCommittedInclusion,
   decodeDemosUnknownTransactionStatus,
+  withoutDemosFailureText,
   type DemosCommittedInclusion,
   type DemosUnknownTransactionStatus,
 } from "./demosTransactionStatus.js";

@@ -380,3 +380,180 @@ describe("guarded Listing setup", () => {
     expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
   });
 });
+
+it("checks new Listing text before signing and finishes a retained setup plan", async () => {
+  authenticated.value = true;
+  const { listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { ARTIFACT_SEPARATORS, signComponentArtifact } = await import("@kynesyslabs/dacs/artifacts");
+  const value = fixture();
+  const { draft, seller, adapter } = value;
+  const options = {
+    draft, seller: seller as never, buyerAuthority: value.buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: value.rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  } as const;
+  const signListing = vi.spyOn(seller, "signComponent");
+  draft.offering.title = "Report " + "\u0315".repeat(31);
+  const normalize = vi.spyOn(String.prototype, "normalize");
+  try {
+    await expect(prepareDacsListingSetupV1(options)).rejects.toMatchObject({ code: "canonical.combining_mark_limit" });
+    expect(normalize.mock.instances).not.toContain(draft.offering.title);
+    expect(signListing).not.toHaveBeenCalled();
+    expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+  } finally {
+    normalize.mockRestore();
+  }
+  const listing = await signComponentArtifact(draft as unknown as ListingDraft, ARTIFACT_SEPARATORS.Listing,
+    { algorithm: "ed25519", signer: seller.authority, sign: seller.signComponent });
+  const programName = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, 1));
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [{ address: LISTING_REF, programName, value: listing } as never],
+  });
+  const prepared = await prepareDacsListingSetupV1(options);
+  expect(prepared.listing).toEqual(listing);
+  const executor = createDacsListingSetupExecutorV1({ prepared, seller: seller as never, rail: value.rail as never,
+    discovery: { publishActive: async () => ({ status: "published", indexHash: "a".repeat(64) }) } });
+  const { plan } = prepared;
+  await expect(executor({ plan, consent: {} as never, fence: { mode: "perform", effectId: plan.effectId,
+    planHash: plan.planHash, generation: 1, idempotencyKey: "setup", assertCurrent: async () => undefined } }))
+    .resolves.toMatchObject({ status: "completed" });
+  expect(adapter.anchorWriteOnce).toHaveBeenCalledTimes(1);
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({ status: "ok", anchors: [] });
+  draft.offering.title = "Report " + "\u0315".repeat(30);
+  await expect(prepareDacsListingSetupV1(options)).resolves.toMatchObject({ draft });
+});
+
+it("requires the seller's own visible version and matching content before signing a retained draft", async () => {
+  authenticated.value = true;
+  const { listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { ARTIFACT_SEPARATORS, signComponentArtifact } = await import("@kynesyslabs/dacs/artifacts");
+  const { draft, seller, buyerAuthority, adapter, rail } = fixture();
+  draft.offering.title = "Report " + "\u0315".repeat(31);
+  const listing = await signComponentArtifact(draft as unknown as ListingDraft, ARTIFACT_SEPARATORS.Listing,
+    { algorithm: "ed25519", signer: seller.authority, sign: seller.signComponent });
+  const programName = logicalToStorageProgramName(listingAddress(seller.authority, draft.listingId, 1));
+  const prepare = () => prepareDacsListingSetupV1({
+    draft, seller: seller as never, buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  });
+  const refused = { code: "canonical.combining_mark_limit" };
+  const signListing = vi.spyOn(seller, "signComponent");
+  draft.seller.identity.presentedBy = buyerAuthority;
+  await expect(prepare()).rejects.toMatchObject(refused);
+  expect(adapter.scanOwnAnchorsByNamePrefix).not.toHaveBeenCalled();
+  draft.seller.identity.presentedBy = seller.authority;
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValueOnce({ status: "indeterminate", reason: "rpc-unavailable" } as never);
+  await expect(prepare()).rejects.toMatchObject({ name: "SubstrateError", cause: refused });
+  await expect(prepare()).rejects.toMatchObject(refused);
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [{ address: LISTING_REF, programName, value: listing } as never],
+  });
+  draft.offering.title = "Another report " + "\u0315".repeat(31);
+  await expect(prepare()).rejects.toMatchObject(refused);
+  expect(signListing).not.toHaveBeenCalled();
+  expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+});
+
+it("requires a valid Listing identifier even with matching history in either Unicode form", async () => {
+  authenticated.value = true;
+  const { canonicalize, listingAddress, logicalToStorageProgramName } = await import("@kynesyslabs/dacs/canonical");
+  const { draft, seller, buyerAuthority, adapter, rail } = fixture();
+  draft.listingId = "service-e\u0301" + "\u0315".repeat(30);
+  const stored = JSON.parse(canonicalize(draft));
+  expect(stored.listingId).not.toBe(draft.listingId);
+  const signListing = vi.spyOn(seller, "signComponent");
+  adapter.scanOwnAnchorsByNamePrefix.mockResolvedValue({
+    status: "ok", anchors: [draft.listingId, stored.listingId].map(id => ({
+      address: LISTING_REF, programName: logicalToStorageProgramName(listingAddress(seller.authority, id, 1)), value: stored,
+    } as never)),
+  });
+  await expect(prepareDacsListingSetupV1({
+    draft, seller: seller as never, buyerAuthority, sellerPublicEndpoint: RESOURCE,
+    sellerPayee: PAYEE, network: "eip155:84532", demosNetwork: "demos:testnet", rail: rail as never,
+    maximumServiceAmount: "1", actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  })).rejects.toMatchObject({ reasonCode: "listing-candidate-schema-invalid" });
+  expect(signListing).not.toHaveBeenCalled();
+  expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+});
+
+it.each(["effect", "journal"])("resumes only the exact Listing in the seller's %s before indexing", async source => {
+  authenticated.value = true;
+  const { mkdtempSync, rmSync, writeFileSync } = await import("node:fs");
+  const { join } = await import("node:path");
+  const { tmpdir } = await import("node:os");
+  const { canonicalize, contentHash, listingAddress, logicalToStorageProgramName, sha256Hex } = await import("@kynesyslabs/dacs/canonical");
+  const { createFsDemosWriteJournal, demosSignedTransactionProofHash } = await import("@kynesyslabs/dacs");
+  const { createDacsGuardedSetupPlanV1 } = await import("../src/guardedCommands.js");
+  const { DACS_NODE_LIVE_PROFILE } = await import("../src/config.js");
+  const { openDacsNodeSqliteDatabase } = await import("../src/sqlite.js");
+  const { ARTIFACT_SEPARATORS, signComponentArtifact } = await import("@kynesyslabs/dacs/artifacts");
+  const { draft, seller, buyerAuthority, rail, adapter } = fixture();
+  draft.offering.title = "Report " + "\u0315".repeat(31);
+  const listing = await signComponentArtifact(draft as unknown as ListingDraft, ARTIFACT_SEPARATORS.Listing,
+    { algorithm: "ed25519", signer: seller.authority, sign: seller.signComponent });
+  const hash = contentHash(listing as unknown as Record<string, unknown>);
+  const logicalAddress = listingAddress(seller.authority, draft.listingId, 1);
+  const programName = logicalToStorageProgramName(logicalAddress);
+  const root = mkdtempSync(join(tmpdir(), "listing-resume-"));
+  const retainedSetup = { databasePath: join(root, "seller.sqlite"), journalDirectory: join(root, "journal") };
+  const chainIdentity = "test-chain";
+  const demosNetwork = "demos-network:sha256:" + sha256Hex(canonicalize({ chainIdentity }));
+  const wallet = Buffer.from(seller.publicKey).toString("hex");
+  const options = {
+    draft, buyerAuthority, sellerPublicEndpoint: RESOURCE, retainedSetup, sellerPayee: PAYEE,
+    seller: { ...seller, walletAddress: wallet, chainIdentity: async () => chainIdentity, signComponent: vi.fn(seller.signComponent) },
+    network: "eip155:84532" as const, demosNetwork, rail: rail as never, maximumServiceAmount: "1",
+    actionMaximumSpendDem: "2", safetyMarginDem: "1", maximumSpendDem: "10", now: 1_000,
+  };
+  const prepare = () => prepareDacsListingSetupV1({ ...options, seller: options.seller as never });
+  const refused = { code: "canonical.combining_mark_limit" };
+  try {
+    await expect(prepare()).rejects.toMatchObject(refused);
+    if (source === "effect") {
+      const database = await openDacsNodeSqliteDatabase({ databasePath: retainedSetup.databasePath, mode: "live-demos",
+        profile: DACS_NODE_LIVE_PROFILE, role: "seller", authority: seller.authority });
+      const plan = createDacsGuardedSetupPlanV1({ effectId: "listing-setup:" + hash, buyerAuthority,
+        sellerAuthority: seller.authority, demosNetwork, listingContentHash: hash, safetyMarginDem: "1", maximumSpendDem: "10",
+        actions: [{ actionId: "publish-listing", effectId: "listing-anchor:" + hash, maximumSpendDem: "2" }] });
+      try {
+        database.putEffectIntent({ kind: "setup-write", effectId: plan.effectId, input: plan, bindingHash: plan.planHash,
+          idempotencyKey: "setup:guarded-command:v1:" + plan.planHash });
+      } finally { database.close(); }
+    } else {
+      const journal = await createFsDemosWriteJournal({ dir: retainedSetup.journalDirectory });
+      const lease = await journal.acquire({ wallet, chainIdentity });
+      const valueHash = sha256Hex(canonicalize(listing));
+      const metadata = { logicalAddress, contentHash: hash, envelopeHash: valueHash };
+      const op = { operation: "CREATE_STORAGE_PROGRAM", programName, metadata, data: listing };
+      const signed = { hash: "a".repeat(64), content: { type: "storageProgram", from: wallet, to: LISTING_REF,
+        nonce: 1, data: ["storageProgram", op] } };
+      try {
+        await lease.put({ writeId: "setup", generation: lease.generation, kind: "immutable", operation: "create", stage: "signed",
+          logicalName: logicalAddress, programName, owner: wallet, nativeAddress: LISTING_REF, valueHash,
+          metadataHash: sha256Hex(canonicalize(metadata)), nonce: 1, updatedAt: 1_000, txRef: signed.hash,
+          signedTransaction: canonicalize(signed), signedTransactionHash: demosSignedTransactionProofHash(signed) });
+      } finally { await lease.release(); }
+    }
+    options.seller.walletAddress = "0".repeat(64);
+    await expect(prepare()).rejects.toMatchObject(refused);
+    options.seller.walletAddress = wallet;
+    const original = structuredClone(draft);
+    for (const change of [{ listingId: "other" }, { listingVersion: 2 }, { offering: { ...draft.offering, title: draft.offering.title + "!" } }]) {
+      Object.assign(draft, change);
+      await expect(prepare()).rejects.toMatchObject(refused);
+      Object.assign(draft, original);
+    }
+    expect(options.seller.signComponent).not.toHaveBeenCalled();
+    await expect(prepare()).resolves.toMatchObject({ listing });
+    expect(adapter.anchorWriteOnce).not.toHaveBeenCalled();
+    if (source === "effect") {
+      writeFileSync(retainedSetup.databasePath, "unreadable");
+    } else {
+      const { readdirSync } = await import("node:fs");
+      const directory = join(retainedSetup.journalDirectory, "wallets");
+      writeFileSync(join(directory, readdirSync(directory)[0]!), "{");
+    }
+    await expect(prepare()).rejects.toMatchObject(refused);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});

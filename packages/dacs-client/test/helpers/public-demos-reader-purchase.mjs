@@ -1,5 +1,6 @@
 import { sender, signedTransfer } from './signed-transfer.mjs';
 import { networkInfo } from './network-info.mjs';
+import { jsonResponse } from './public-demos-reader-node.mjs';
 // One saved purchase read back through a given chain reader by the client's
 // purchase service, and an in-process node holding that purchase's payment.
 import { openDatabase, transaction, isUniqueViolation } from './purchase-integrity-database.mjs';
@@ -20,10 +21,12 @@ export function paymentBody({ payee = PAYEE, destination = payee } = {}) {
 }
 export const HASH = paymentBody().hash;
 
-/** A fakeNode `answer` for a node on which `body` is included and executed, the payer's nonce is `nonce` and its history holds `history`. */
+/** A fakeNode `answer` for a node on which `body` is included and executed, the payer's nonce is `nonce` and its history holds `history`.
+ * A node that does not know a hash answers `unknown` in the exact envelope the reader takes, without a block number. */
 export function paymentAnswers({ body = paymentBody(), state = 'included', nonce = NONCE, history = [] } = {}) {
   return ({ message, data }) => {
     if (message === 'getNetworkInfo') return networkInfo();
+    if (message === 'getTransactionStatus' && state === 'unknown') return jsonResponse({ result: 200, response: { state }, extra: '' });
     if (message === 'getTransactionStatus') return { state, blockNumber: body.blockNumber };
     if (message === 'getTxByHash') return body;
     if (message === 'getBlockByNumber' && data.blockNumber === body.blockNumber) {

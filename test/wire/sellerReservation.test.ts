@@ -61,7 +61,7 @@ it.each(EFFECT_PATHS)("%s passes the authenticated job and route to the journal"
   expect(reserveEffect).toHaveBeenCalledExactlyOnceWith(store, {
     key: expect.any(String), seller: request.payload.seller, jobId: request.payload.jobId, path,
     binding: expect.any(String), requestHash: wire.wireRequestHash(request.payload),
-  });
+  }, undefined);
   expect(checked.effect).toBe(effect);
 });
 

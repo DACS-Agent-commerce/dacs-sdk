@@ -31,6 +31,11 @@ const { createDevnetDemoDeliveryCapability } = await import('../../src/devnet-de
 const { purchaseSupport } = await import('../../src/dacs/listing.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
 
+// Approvals and approval links end on the later of the purchase clock and the computer's own. Here the computer's clock runs on from
+// a day before the world's, so the world's clock decides whenever the test runs.
+const computerNow = Date.now, loadedAt = computerNow();
+Date.now = () => WORLD_TIME - 86400000 + computerNow() - loadedAt;
+
 const authority = 'TEST-completed-purchase';
 const feeCeilingOs = api.PAID_WRITE_FEE_CEILING_OS;
 const stopped = () => false;
@@ -318,7 +323,7 @@ async function build(options = {}) {
           const used = await forward(host.url + path, { ...init, body: canonicalize(rival) });
           assert.equal(used.status, 200);
         } else if (events.reject === route) advance += 600001;
-        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body) });
+        sent.push({ id: body.requestId, route, digest: sha256Hex(init.body), replayOnly: init.headers?.['x-dacs-replay-only'] });
       }
       events.paths.push(path);
       const response = await forward(url.replace(sellerOrigin, host.url), init);

@@ -58,8 +58,13 @@ export const demToOs = (amount) => { const [whole, fraction = ''] = amount.split
 const walletOf = (tag) => { const wallet = testWallet(tag); return { ...wallet, sign: wallet.signBytes, signWallet: (message) => `0x${wallet.signBytes(Buffer.from(message)).toString('hex')}` }; };
 // The same shape for a signer `{ claim, signBytes }` the caller holds.
 const keyOf = ({ claim, signBytes }) => ({ claim, address: addressForClaim(claim), signBytes, sign: signBytes, signWallet: (message) => `0x${Buffer.from(signBytes(Buffer.from(message))).toString('hex')}` });
-const identityFor = (party, presentedAt) => {
+const identityFor = (party, presentedAt, metadata) => {
   const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'native-payment-wire' });
+  if (metadata !== undefined) {
+    unsigned.bundle.claims[0].metadata = metadata;
+    unsigned.bundleHash = core.sha256Hex(core.canonicalize(unsigned.bundle));
+    unsigned.message = 'dacs-bundle-presentation:v1:' + unsigned.bundleHash;
+  }
   return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
 };
 let jobSequence = 0;
@@ -120,7 +125,7 @@ let jobSequence = 0;
  *
  * With `walletSession` (`{ signer, roles, open, pay, startHost, buyer }`) the seller is the production wallet-session port: `signer`
  * is the port's key for the purchase side and `roles` that key's roles for the host. Each host start awaits `open({ buyerAccess, now,
- * hostAdvancedMs })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
+ * hostAdvancedMs, listing })` for a new port, inside the capability factory that it passes to `startHost({ dataDirectory, buildCapabilities })`;
  * the capabilities carry the port and its own artifact anchor and no payment-evidence pair, so the host takes the session's. The world then has no wallet journal or anchor of its own, `pay()` is `walletSession.pay`,
  * and `lookupWith` throws. `buyer` (`{ claim, signBytes }`, optional) replaces the fixture's buyer key.
  *
@@ -166,16 +171,21 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // the tracker's mocks and hands back the process clock, also when another world of the same test mocked it on top of this one.
   t.after(() => { mock.reset(); delete performance.now; });
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey, now: clock });
-  const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, startAt - 1000), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
+  const { storedClaimMetadata } = worldOptions;
+  const build = storedClaimMetadata === undefined ? seller.buildListingDraft : seller.rebuildListingDraft;
+  const draft = build({ identityBundle: identityFor(sellerKey, startAt - 1000, storedClaimMetadata), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'native-payment-wire', listingVersion: 1, title: 'Native payment report', description: 'A paid report delivered through the wire handler.',
     category: 'services.market-report', tags: ['native'], priceDem, notBefore: startAt - 60000, deadlineSecAfterCommit,
     ...(listingNotAfterMs === undefined ? {} : { notAfter: startAt + listingNotAfterMs }) });
   delete draft.offering.deliverable.schemaUrl;
   const pinOf = (listing) => ({ listingId: listing.listingId, version: listing.listingVersion, contentHash: core.contentHash(listing) });
-  const produce = createDevnetPurchasedReportProducer({ producer: sellerKey.claim, produce: () => 'A report bought through the wire handler.' });
+  const produceText = typeof worldOptions.reportText === 'function' ? worldOptions.reportText : () => worldOptions.reportText ?? 'A report bought through the wire handler.';
+  const produce = createDevnetPurchasedReportProducer({ producer: sellerKey.claim, produce: produceText });
   const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef: pinOf(draft) }, listing: draft, settlementId: `demos:${'0'.repeat(64)}` });
   draft.offering.deliverable.expectedSizeBytes = Buffer.byteLength(core.canonicalize(sample));
-  const listing = seller.attachListingSignature(draft, sellerKey.signWallet(seller.listingSigningMessage(draft))), pin = seller.listingPin(listing);
+  if (worldOptions.storedTitle !== undefined) draft.offering.title = worldOptions.storedTitle;
+  const message = worldOptions.storedTitle === undefined && storedClaimMetadata === undefined ? seller.listingSigningMessage(draft) : seller.storedListingMessage(draft);
+  const listing = seller.attachListingSignature(draft, sellerKey.signWallet(message)), pin = seller.listingPin(listing);
 
   const counts = { evidenceSignatures: 0, walletSignatures: 0, walletBroadcasts: 0, responseSignatures: 0, resends: 0, rpcSignatures: 0 };
   const faults = { walletSignature: 0, walletBroadcast: 0, responseSignature: 0, identityWrite: 0 };
@@ -425,7 +435,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   // factory opens a new port first, and the host requires exactly that port's anchor; the host owns the port once the factory returns it.
   const buildCapabilities = async (lease) => {
     if (walletSession === null) return capabilities();
-    const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs });
+    const port = await walletSession.open({ buyerAccess, now: clock, hostAdvancedMs: () => advancedMs, listing });
     let handedOff = false;
     lease.register(() => (handedOff ? undefined : port.close()));
     artifactAnchor = port.artifactAnchor;

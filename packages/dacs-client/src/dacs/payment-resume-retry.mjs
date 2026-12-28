@@ -2,7 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
-import { answeredHandoffEntry, assertResumeRoom, commandExpectation, delegatedCommandBody, mayHaveReachedSeller, pendingHandoffEntry, requestOutlived, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
+import { answeredHandoffEntry, commandExpectation, delegatedCommandBody, mayHaveReachedSeller, pendingHandoffEntry, requestOutlived, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
 import { resumeHead, sendingAt, unanswered } from './delegated-payment-resume.mjs';
 import { EXPLICIT_RESUME_REQUIRED } from './seller-http.mjs';
 
@@ -37,7 +37,6 @@ export function resumeGuidance(p, time, ended) {
 function linkResume(holder, records, priorId, prior, inFlight) {
   const p = holder.get().state.protocol, { resumeOf, explicitResumeScope, resumeSuspension } = prior;
   const body = delegatedCommandBody(p, randomUUID(), payments, savedCommandBody(prior).body.payload);
-  assertResumeRoom(p, null, body);
   records.resume(resumeSuspension.id, { path: DACS_SELLER_SESSION_PATHS.commands, body,
     entry: (row) => ({ ...pendingHandoffEntry(row.state.protocol, body), resumeOf, explicitResumeScope, resumeSuspension, retryOf: priorId, inFlight }) });
   return [body.requestId, holder.get().state.protocol.delegatedCommandHandoffs[body.requestId]];

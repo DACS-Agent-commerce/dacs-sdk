@@ -13,6 +13,7 @@ import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { TP1_APPROVED_IDENTITY_RECORD_DIGESTS, TP1_REFUSED_CHAIN_IDENTITIES } from "./approval.js";
 import { canonicalNodeEndpoint, TP1_APPROVED_CHAIN_IDENTITY } from "./node-endpoint.js";
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_V1 } from "./routes.js";
+import { assertNewText } from "../canonical/combining.js";
 import { fail, hasKeys, HASH, isClaim, isRecord, ownedArtifact, ownedConfig, ownedFields, ownedOrNothing, uncurry } from "./validate.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 
@@ -379,6 +380,7 @@ export async function assertPeerProfile(received: unknown, own: Tp1Binding, stat
   if (!isTp1Binding(own)) fail("tp1_binding_required", 500);
   await assertTp1Binding(own, own.local);
   if (received === undefined) fail("tp1_profile_missing", status);
+  try { assertNewText(received); } catch (cause) { fail("tp1_profile_mismatch", status, undefined, cause); }
   const profile = ownedArtifact(received, "tp1_profile_mismatch", status);
   if (isRecord(profile) && !Object.hasOwn(profile, "revision")) fail("tp1_profile_revision_missing", status);
   if (isRecord(profile) && !listHas(TP1_PROFILE_REVISIONS, profile.revision as string)) fail("tp1_profile_revision_unknown", status);

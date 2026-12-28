@@ -2,6 +2,7 @@
 // verified chain Listing's exact public endpoint and verified by the wire. Internal: not exported from
 // index.mjs, and it takes no endpoint, connector or proof option. Nothing here is saved: the proof
 // exists only in the returned session, in this process.
+import { checkSellerAnswer } from './seller-answer-text.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, WireError, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
@@ -28,6 +29,7 @@ async function readDiscovery(publicEndpoint) {
   });
   if (response.status !== DISCOVERY_STATUS) throw new WireError('discovery_status_invalid', 503);
   if (mediaType(response.headers['content-type']) !== JSON_MEDIA_TYPE) throw new WireError('discovery_content_type_invalid', 503);
+  checkSellerAnswer(response.body, DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes);
   return response.body;
 }
 

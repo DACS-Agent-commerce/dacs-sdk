@@ -38,7 +38,9 @@ async function startKit({ dataDirectory, seller, launch, railAuthority, seamUrl,
   const buildCapabilities = async lease => {
     const capabilities = await factory(lease);
     await globalThis.twoProcess.composed();
-    return { ...capabilities, publishSignedCreates: true, afterFinalize: async hook => {
+    // The fixture launch has no record expiry. Use the end of its published Listing.
+    const { newOrdersUntil = capabilities.listing.validity.notAfter } = capabilities;
+    return { ...capabilities, newOrdersUntil, publishSignedCreates: true, afterFinalize: async hook => {
       const members = await capabilities.afterFinalize(hook);
       const published = (await readListingPublication(hook.lease.dataDirectory, seller.listing.listingId)).find(record => record.stage === PUBLISHED_STAGE);
       const { endpoint, fetchImpl } = sellerNodeConnection(seller), reader = createPassiveListingReader({ endpoint, fetchImpl });

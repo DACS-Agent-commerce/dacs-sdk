@@ -3,6 +3,7 @@
 // A delegated buyer holds no session key to sign that proof: its payment command names the withheld CREATE with the unsigned
 // `x-dacs-explicit-resume-scope` pointer instead, on the command path only.
 import { canonicalize } from '@kynesyslabs/dacs';
+import { assertNewText } from '../util/combining.mjs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, verifyExplicitCreateResume, WireError } from '@kynesyslabs/dacs/wire';
 import { refusedBeforeRegister } from '../devnet-demo/retained-resume.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
@@ -39,7 +40,8 @@ function scopeOf(text) {
   const { operationId, lane, hash } = scope;
   if (typeof operationId !== 'string' || operationId === '' || typeof lane !== 'string' || lane === '' || typeof hash !== 'string' || !HASH_TEXT.test(hash)) return null;
   // A lone surrogate is valid JSON text but has no canonical form: canonicalize throws for it.
-  try { return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
+  // Check the combining-mark limit before canonicalize normalizes untrusted header strings.
+  try { assertNewText(scope); return canonicalize({ operationId, lane, hash }) === text ? Object.freeze({ operationId, lane, hash }) : null; } catch { return null; }
 }
 /**
  * Node `headers`' explicit resume scope pointer as the frozen `{ operationId, lane, hash }` it names, or null without one. The value

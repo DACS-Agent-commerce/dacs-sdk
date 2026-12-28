@@ -36,10 +36,15 @@ const namesOf = (db) => schemaOf(db).map((row) => row.name);
 const fileHash = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
 const journalBytes = (f) => Object.fromEntries(f.files().map((name) => [name, readFileSync(join(f.journalDir, name), 'utf8')]));
 
-/** Every row of every table except the removed ones, so a test can show the kept state did not change. */
+/**
+ * Every row of every table except the removed ones, so a test can show the kept state did not change. Rows come in the order they were
+ * written, or in key order from a table that has no rowid.
+ */
 function keptRows(db) {
   const tables = schemaOf(db).filter((row) => row.type === 'table' && !REMOVED.includes(row.name)).map((row) => row.name);
-  return Object.fromEntries(tables.map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY rowid`).all()]));
+  const orderOf = (name) => (db.prepare('SELECT wr FROM pragma_table_list WHERE name = ?').get(name).wr === 0 ? 'rowid'
+    : db.prepare('SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk').all(name).map((column) => column.name).join(', '));
+  return Object.fromEntries(tables.map((name) => [name, db.prepare(`SELECT * FROM ${name} ORDER BY ${orderOf(name)}`).all()]));
 }
 
 /** A fixture whose store holds an accounted proposal with a completed answer, plus the removed tables left empty by an earlier store. */

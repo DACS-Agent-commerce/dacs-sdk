@@ -3,8 +3,9 @@ import { readFileSync } from 'node:fs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { nodeStorageAnswer, nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 
-/** Start of the millisecond clock that the ledger and its readers share. */
-export const WORLD_TIME = 2100000000000;
+/** Start of the millisecond clock that the ledger and its readers share. The seller host takes new DEM orders only until its packaged
+ * deployment record ends, so the clock starts before that. */
+export const WORLD_TIME = 1793102400000;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 /** One answer of the public testnet node to each of the exact-name search and a block read, recorded once and kept as is. */
 const recordedReads = JSON.parse(readFileSync(new URL('./tp1-node-recorded-reads.json', import.meta.url), 'utf8'));

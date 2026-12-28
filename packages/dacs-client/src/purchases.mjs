@@ -65,7 +65,7 @@ import { settleAgreement, settlementRequest } from './dacs/retained-agreement.mj
 import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
 import { purchaseShowsPayment } from './devnet-demo/issued-readback.mjs';
-
+import { checkPurchaseInput, verifyNewListing } from './util/purchase-text.mjs';
 // A wrapped protocol call that refuses admission never ran its original: it is no
 // protocol outcome, so the catches below neither record nor convert it.
 const admissionRefused = (error) => error?.code === 'profile_not_admitted';
@@ -498,6 +498,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // operation without re-verifying or being blocked by its own state.
     const replay = () => {
       const existing = paidOrders.readStore(() => ops.findByKey(accountId, 'purchase', idempotencyKey));
+      checkPurchaseInput(request, accountId, idempotencyKey, existing);
       if (!existing) return null;
       if (existing.requestHash !== requestHashOf(request)) throw new OperationError('idempotency_conflict', 'this idempotency key was already used for a different request');
       const openPaidOrders = paidOrders.list(existing);
@@ -511,7 +512,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const scope = { accountId, terms: { buyer: { wallet }, seller: { claim: seller }, listing: { listingId } } };
     assertNoUnresolved(scope);
     assertPurchaseLimits(accountId, wallet, '', true);
-    const verification = await verifier.verify({ listingId, version, seller });
+    const verification = await verifyNewListing(verifier, { listingId, version, seller });
     if (!verification.transactable) {
       throw new OperationError('listing_not_transactable', 'the listing did not pass independent verification for a v0.1 purchase', { checks: verification.checks, disposition: verification.disposition });
     }

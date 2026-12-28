@@ -24,7 +24,7 @@ const { createNativeDemDeliveryCapability }=await import('../src/dacs/native-dem
 const { readDemDeliveryReady }=await import('../src/dacs/dem-delivery-consumer.mjs');
 const { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY }=await import('../src/wallet/devnet-native-transport.mjs');
 const { createDevnetNativeCommitmentCapability, DEVNET_NATIVE_COMMITMENT_MARKER }=await import('../src/devnet-demo/commitment-consumer.mjs');
-const { createProtocolPurchases, protocolStageHelp }=await import('../src/dacs/protocol-purchases.mjs');
+const { createProtocolPurchases, protocolStageHelp, protocolView }=await import('../src/dacs/protocol-purchases.mjs');
 const { SellerRefusedError }=await import('../src/dacs/seller-http.mjs');
 const { createSourceDemoSellerTransport }=await import('../src/dacs/source-demo-seller-transport.mjs');
 // A paid purchase always declares its seller transport. The seller client and its wire authentication are stand-ins here.
@@ -241,6 +241,20 @@ test('present native payment evidence records the source outcome',async t=>{
  await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
  assert.equal(ops.get(op.accountId,op.id).state.protocol.stage,'payment-evidenced');
  assert.equal(ops.history(op.id).at(-1).data.outcome,'verified-source-native-read');
+});
+
+for(const withRefusal of [true,false])test(`buyer view shows the latest payment evidence error ${withRefusal?'beside the seller refusal':'alone when the seller omits the refusal'}`,async t=>{
+ const anchorError={code:'approval_required',message:'TEST ledger unavailable'};
+ const anchorRefusal={code:'user_rejected',message:'TEST approval declined'};
+ state.observeTransfer=async()=>transfer();paymentReader();
+ state.seller={origin:'https://seller.invalid',submitPayment:async()=>({status:'held',anchorError,...(withRefusal?{anchorRefusal}:{})})};
+ const {op,ops,service}=coordinator(t,{retainedDelivery:false,stage:'awaiting-claim',protocolPatch:{commitment:seededCommitment}});
+ await service.recheck(op,{verifiedAt:'TEST',reportedTxHash:txHash,observation:{observation:transfer()}});
+ const view=protocolView(ops.get(op.accountId,op.id));
+ assert.equal(view.stage,'native-payment-evidence-held');
+ assert.deepEqual(view.nativeEvidence.anchorError,anchorError);
+ if(withRefusal)assert.deepEqual(view.nativeEvidence.anchorRefusal,anchorRefusal);
+ else assert.equal(Object.hasOwn(view.nativeEvidence,'anchorRefusal'),false);
 });
 
 test('a definite refusal on payments of a verified on-chain payment leaves status and stage held and opens no refund or cancel path',async t=>{

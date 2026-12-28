@@ -14,7 +14,7 @@ import {
   snapshotWireJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
-import { decodeDemosCommittedInclusion } from "../internal/demosTransactionStatus.js";
+import { decodeDemosCommittedInclusion, readableDemosFailure } from "../internal/demosTransactionStatus.js";
 import {
   assertDemosSignedTransactionMatchesNetwork,
   readActiveDemosNetworkInfo,
@@ -1189,15 +1189,10 @@ async function observeDemosTerminalByHash(
           if (inclusion?.state === "committed") {
             return { state: "included", blockNumber: inclusion.blockNumber };
           }
-        } else if (record.state === "failed") {
-          const blockNumber = record.blockNumber === undefined
-            ? undefined
-            : confirmedNonce(record.blockNumber);
-          if (blockNumber !== null) {
-            return blockNumber === undefined
-              ? { state: "failed" }
-              : { state: "failed", blockNumber };
-          }
+        } else if (readableDemosFailure(record)) {
+          return typeof record.blockNumber === "number"
+            ? { state: "failed", blockNumber: record.blockNumber }
+            : { state: "failed" };
         }
       }
     }
