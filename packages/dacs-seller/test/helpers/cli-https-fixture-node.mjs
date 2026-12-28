@@ -219,6 +219,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
   // (answer), so a block time never precedes a reading its own transaction's timestamp came from, and no clock that signed the
   // transaction and has run since the answer reads a time before it.
   const closedSecond = new Map();
+  let completeHeaders = false;
   const secondOf = (tx) => closedSecond.get(tx.hash) ?? Math.floor(tx.content.timestamp / 1000);
   // Block `number` holds the transaction applied in that place (block one, on a chain with none, holds nothing). Its time is the
   // latest of its own and every earlier transaction's, so block times never go back.
@@ -227,6 +228,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
     const latest = Math.max(Math.floor(T0 / 1000), ...included.map(secondOf));
     // The purchase ledger serves the complete block header checked during evidence readback.
     return { number, status: 'confirmed', hash: blockHash(number),
+      ...(completeHeaders ? { id: number, proposer: 'TEST-proposer', next_proposer: 'TEST-next', attrs: {} } : {}),
       ...(purchaseNode ? { id: number, proposer: 'TEST-proposer', next_proposer: 'TEST-next', attrs: {} } : {}),
       content: { previousHash: number === 1 ? APPROVED_CHAIN : blockHash(number - 1), timestamp: latest,
         ordered_transactions: included.slice(number - 1).map((tx) => tx.hash) },
@@ -325,6 +327,7 @@ export async function startHttpsCliFixtureNode({ directory, stateFile, genesisHa
 
   return {
     rpcUrl, ca: cert, caFile: certFile, ...(purchaseNode ? { certFile, keyFile } : {}),
+    serveCompleteHeaders() { completeHeaders = true; },
     credit(address, dem) { balances.set(address, BigInt(dem) * OS_PER_DEM); },
     holdListing({ listing, signedTransaction }) {
       assertHeld('listing', () => heldCreateMismatch({ artifact: listing, artifactKind: 'Listing', logicalAddress: logicalListingAddress(listing),

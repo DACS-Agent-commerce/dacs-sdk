@@ -6,13 +6,14 @@
 // admitted effect and check that nothing more is signed or sent, and that a later switch on resumes nothing by itself.
 // The client's purchase-admission double is installed first, so every source module this process loads links after it.
 import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { generateCanonicalJobId } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_PATH } from '@kynesyslabs/dacs/wire';
+import { compositeVerificationAddress, finalityCommitmentAddress, generateCanonicalJobId } from '@kynesyslabs/dacs';
+import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { ADMITTED_GROUPS } from './helpers/kit-guard-admitted-worlds.mjs';
 import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeCommand, runProbe } from './helpers/kit-guard-sites.mjs';
 
@@ -23,7 +24,7 @@ const { admittedJob, post, switchHost } = await import('./helpers/kit-switch-hos
 const { hostBuyer } = await import('./helpers/host-context-client.mjs');
 const { pendingCreate } = await import('./helpers/retained-create-recovery.mjs');
 const { NOW } = await import('./helpers/protocol-fixture.mjs');
-const { PAST_LEASE_MS, resumeHostWorld, resumeJob } = await import('./helpers/seller-resume-host-world.mjs');
+const { PAST_LEASE_MS, assertResumeSent, assertWithheld, ownKeyWorld, resumeHostWorld, resumeJob, resumeSnapshot } = await import('./helpers/seller-resume-host-world.mjs');
 const { storeOver } = await import('./helpers/suspension-world.mjs');
 
 const GUARD_CODE = 'kit_operation_guard_off';
@@ -142,16 +143,18 @@ const ADMITTED = {
   createSellerEnrollmentSource: { outcome: { frozen: true, signedSet: true }, signs: 0, sends: 0 },
   runStart: { outcome: { ready: 200, exit: { code: 0, signal: null } }, signs: 0, sends: 0 },
   createTestnetAdmission: { outcome: { frozen: true, passedThrough: true, readStatus: 'ok', records: 1 }, signs: 0, sends: 0 },
-  resumeRetained: { outcome: { status: 'present', artifact: true, receipt: true, retainedSent: true }, signs: 0, sends: 1 },
+  // The probe resumes immediately. The guard admits it, but the saved confirmation is not due.
+  resumeRetained: { refusal: { name: 'Error', code: 'indeterminate' }, outcome: null, signs: 0, sends: 0 },
   resumeDevnetDemoListingPublication: { outcome: { stored: true, retainedTx: true, retainedSent: true }, signs: 0, sends: 1 },
-  'agreementContextProvider.resumeWithheldVet': { outcome: { status: 'present', retainedSent: true }, signs: 0, sends: 1 },
+  // The five-minute request lease expires halfway through the Vet confirmation interval.
+  'agreementContextProvider.resumeWithheldVet': { refusal: { name: 'Error', code: 'seller_stopped' }, outcome: null, signs: 0, sends: 0 },
   'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.registerListingSignedHeld': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
-  // On a withheld commitment CREATE whose attempt left an open unsent sign line in the policy ledger: a new approval of the recorded
-  // request ends that line and opens one new line for the exact request, and the release alone ends the one open line.
-  approveRecorded: { outcome: { answers: ['approval'], hold: true, earlierReleased: true, openNew: true }, signs: 0, sends: 0 },
-  releaseRecordedUnsent: { outcome: { openBefore: 1, openAfter: 0, earlierReleased: true }, signs: 0, sends: 0 },
+  // The key was asked. Outside a job-resume pass neither a new question nor
+  // release of unused approvals can replace or end this sign line.
+  approveRecorded: { outcome: { answers: ['answer'], hold: false, earlierReleased: false, openNew: false }, signs: 0, sends: 0 },
+  releaseRecordedUnsent: { outcome: { openBefore: 1, openAfter: 1, earlierReleased: false }, signs: 0, sends: 0 },
 };
 // The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
 // a call the guard refuses asks nothing.
@@ -283,6 +286,33 @@ test('a shipped probe starts without the client preload however it is asked, so 
 
 const SUSPENDED = { code: 'seller_stopped', cause: 'operation_suspended' };
 const RESUME_TEST = { timeout: 300_000 };
+const CONFIRMATION_GAP_MS = 600_000;
+
+test('with the guard on, a fresh explicit commitment resume sends the retained CREATE once when confirmation is due', RESUME_TEST, async t => {
+  const r = await ownKeyWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(36), address = finalityCommitmentAddress(jobId);
+  const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
+  const before = await resumeSnapshot(r, jobId, address);
+  r.clock.advance(CONFIRMATION_GAP_MS);
+  const answer = await r.commit(jobId, { resume: true });
+  assert.deepEqual([answer.status, answer.body.status], [200, 'committed'], JSON.stringify(answer.body));
+  await assertResumeSent(r, jobId, address, retained, before);
+  const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: address, artifactKind: 'FinalityCommitmentRecord' });
+  assert.deepEqual([read.status, read.artifact !== undefined, read.receipt !== undefined], ['present', true, true]);
+});
+
+test('with the guard on, a fresh explicit Vet resume sends the retained CREATE once when confirmation is due', RESUME_TEST, async t => {
+  const r = await ownKeyWorld(t, { vetResume: true, deployment: windowDeployment(t) }), jobId = resumeJob(37);
+  const address = compositeVerificationAddress(jobId, r.world.signer.claim);
+  const { answer, body } = await r.firstContext(jobId, { withhold: address });
+  const retained = await assertWithheld(r, jobId, answer, address);
+  const before = await resumeSnapshot(r, jobId, address);
+  r.clock.advance(CONFIRMATION_GAP_MS);
+  const resumed = await r.send(DACS_SELLER_HTTP_PATHS.context, jobId, body, { resume: true, address });
+  assert.deepEqual([resumed.status, resumed.body.disposition], [200, 'present'], JSON.stringify(resumed.body));
+  // Finishing the context also signs the buyer's Vet. The retained seller Vet is never signed again.
+  await assertResumeSent(r, jobId, address, retained, before, { signedAfter: 1 });
+});
+
 // A canonical job id of this file's own, one per test.
 const jobOf = (seed) => generateCanonicalJobId({ timestamp: NOW, entropy: Buffer.alloc(10, seed) });
 const statesOf = async (history, lane) => (await history.read(lane)).map((record) => record.state);

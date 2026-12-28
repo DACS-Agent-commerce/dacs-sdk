@@ -1,5 +1,6 @@
 // A paid job's payments-route CREATE stopped by KILL: one signed and never sent resumes once on the buyer's explicit request after
 // restart, and one stopped before its signature has no retained candidate and goes on with the buyer's next claim.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -55,7 +56,7 @@ async function stoppedPaymentCreate(r, jobId, address) {
 }
 
 async function resumesOnce(t, artifactKind, suffix) {
-  const r = await resumeHostWorld(t), jobId = resumeJob(suffix), address = LANES[artifactKind].address(jobId);
+  const r = await resumeHostWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(suffix), address = LANES[artifactKind].address(jobId);
   const { scope, suspended, retained } = await stoppedPaymentCreate(r, jobId, address);
   const ordinary = await r.payment(jobId);
   assert.notEqual(ordinary.status, 200, `${artifactKind}: an ordinary retry is not the resume`);

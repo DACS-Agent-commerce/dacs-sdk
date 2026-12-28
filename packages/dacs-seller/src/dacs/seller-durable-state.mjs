@@ -92,6 +92,8 @@ const releaseRefusal = (state) => PROVEN_LIVE.has(state) ? 'seller_state_lock_li
 // A busy answer on a row nothing proves alive or gone is reported once per row
 // in this interval, so a held job is never silent.
 const NOTICE_INTERVAL_MS = 10 * 60 * 1000;
+// Room for the fixed reasons and every known refusal code paired with each error class.
+const MAX_UNSAVED_REASONS_PER_JOB = 8192;
 // Pruning leaves lease files younger than this before the opening process
 // started: a process takes its lease in one synchronous step after creating it.
 const PRUNE_MIN_AGE_MS = 60 * 1000;
@@ -372,6 +374,8 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     function releasePending() {
       for (const [jobId, owner] of pendingReleases) release(jobId, owner);
     }
+    // Only unsaved receipts need memory. Keep the fixed reasons together for at most maxJobs orders.
+    const unsavedNotices = new Map();
     const api = {
       fencedStore,
       receiptStore,
@@ -381,6 +385,28 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       // otherwise seller_state_fenced. Call it with nothing awaited between
       // it and the effect (for example as that journal's authorize hook).
       assertHeld(jobId) { fence(jobId); return true; },
+      // A diagnostic key is only a receipt for the operator's log. It has no authority over a job or a wallet.
+      // With `save` false it only answers whether the line is still to be given; the receipt of a line already given is saved in any case.
+      firstDiagnostic(jobId, reason, save = true) {
+        const pending = unsavedNotices.get(jobId);
+        let key, first;
+        try {
+          key = 'notice:' + sha256Hex(canonicalize([jobId, reason]));
+          network.assertWrite();
+          if (!save && !pending?.has(key)) return get('SELECT 1 FROM seller_meta WHERE key=?', key) === undefined;
+          first = run("INSERT INTO seller_meta (key,value) VALUES (?, '') ON CONFLICT(key) DO NOTHING", key).changes === 1;
+        } catch {
+          if (!key || pending?.has(key)) return false;
+          // At capacity, leave new lines for a later check and keep every receipt already given.
+          if (pending ? pending.size >= MAX_UNSAVED_REASONS_PER_JOB : unsavedNotices.size >= maxJobs) return false;
+          if (save) unsavedNotices.set(jobId, (pending ?? new Set()).add(key));
+          return true;
+        }
+        // A retry can save the receipt for a line already given to the operator.
+        if (!pending?.delete(key)) return first;
+        if (!pending.size) unsavedNotices.delete(jobId);
+        return false;
+      },
       context: () => {
         const row = get('SELECT value FROM seller_meta WHERE key=?', 'context');
         return row ? verified(row.value, 'context', 'context') : null;

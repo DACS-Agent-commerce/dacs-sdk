@@ -669,15 +669,17 @@ expiry, and the original command's payment body.
   payment. An unscoped payment command while the first one runs gets 200
   `held` with `payment_in_progress`. This answer cannot serve as a
   suspension.
+- For a payment with no saved answer, the seller checks the retained
+  payment, the matching wire attempt and the job's unsent CREATE.
+  The attempt must have ended or its lease must have expired, and
+  no command may still be acting on that payment.
 - It can be sent while the delegated capability is live (at most 10 minutes
   after bootstrap). After that the capability gate refuses an explicit
   resume (`seller_session_capability_expired`). A late payment report
-  without a pointer can still send a `prepared` CREATE if the other
-  checks pass and the transfer was included before the time limit the
-  buyer signed. If readback is unavailable, the report can return
-  `held` while the CREATE remains `prepared`. A later report may then
-  obtain approval and send the kept bytes. A late report refuses a
-  CREATE the journal marks `withheld`.
+  without a pointer can continue a paid order once the transfer is verified
+  in a block before the signed deadline. A prepared or withheld CREATE
+  needs the order's own unsent bytes and current approval. If readback
+  is unavailable or a stop remains in force, the write stays held.
 - A resume refused again before broadcast sends nothing. The same key
   rules apply to its 503. Check fresh signed state before resuming with
   a new request ID.

@@ -12,15 +12,22 @@ const { savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
 
 test('a commitment refused 409 peer_request_replayed after a seller stop, an undecided answer that is not signed, is asked under a new ID and writes one commitment on the node', async (t) => {
-  const b = await paidWorld(t), { p } = await plannedPurchase(b), stopped = stopSellerDuringNext(b, COMMITMENTS);
+  const dispatches = [];
+  const b = await paidWorld(t, { paidHost: { commitmentDispatches: dispatches } });
+  const { p } = await plannedPurchase(b), stopped = stopSellerDuringNext(b, COMMITMENTS);
   await submitAgreement(b, p);
   const beforeRestart = b.relayed(COMMITMENTS).length;
   assert.equal(beforeRestart, 1, 'one commitment request ran before the seller stopped');
   assert.notEqual(protocolOf(b, p).stage, 'seller-committed');
 
   await stopped.restart();
-  const before = b.host.order(p.jobId), asked = await asksAgain(b, p, COMMITMENTS, 'seller-committed');
-  assertUndecidedAnswer(b, p, COMMITMENTS, /^409 peer_request_replayed$/, { at: beforeRestart, before }, asked);
+  const [[originalId]] = entriesOn(b, p, COMMITMENTS);
+  const originalAsks = () => b.host.asked.filter(({ request }) => request.requestId === originalId).length;
+  const beforeAsks = originalAsks(), before = b.host.order(p.jobId);
+  const asked = await asksAgain(b, p, COMMITMENTS, 'seller-committed');
+  assertUndecidedAnswer(b, p, COMMITMENTS, /^409 peer_request_replayed$/, { at: beforeRestart, before, dispatches }, asked);
+  assert.equal(dispatches[beforeRestart].request.requestId, originalId);
+  assert.equal(originalAsks(), beforeAsks, 'the replay stopped before another signing request for the original ID');
   assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['awaiting_approval', 'seller-committed'], asked);
   assert.equal(protocolOf(b, p).sellerReceipt?.agreementHash, protocolOf(b, p).agreement.hash, 'sellerReceipt is saved');
 

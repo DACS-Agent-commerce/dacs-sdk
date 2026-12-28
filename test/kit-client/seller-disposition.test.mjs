@@ -32,7 +32,7 @@ const INSTALLED_TEST_TIMEOUT_MS = 900_000;
 // The preload of a re-held kit. The kit-client runner's own loader serves the admitted guard, and the two cannot be loaded together.
 const HELD_KIT_PRELOAD_URL = new URL('../../packages/dacs-seller/test/helpers/kit-guard-fixture-held.mjs', import.meta.url).href;
 const PAYMENTS_PATH = DACS_SELLER_HTTP_PATHS.payments;
-const REJECTION = Object.freeze({ status: 'rejected', reason: 'native-payment-evidence-scope-mismatch' });
+const CONFLICT = Object.freeze({ status: 'held', readback: 'rejected', reason: 'native-payment-evidence-scope-mismatch' });
 // Members that would carry the seller's private error text or code into a public answer.
 const PRIVATE_MEMBERS = ['anchorError', 'reconcileError', 'nativeReadCode', 'message', 'cause'];
 // The stages a buyer reaches only once a payment is settled and its delivery ready.
@@ -172,7 +172,7 @@ function privateMembers(value, path = '') {
 function assertUnsettled(state, drive) {
   assert.equal(state.payment?.txHash, drive.paymentHash, 'the verified buyer payment receipt is kept');
   assert.deepEqual([state.nativeEvidence?.sellerStatus, state.nativeEvidence?.nativeReadback, state.nativeEvidence?.nativeReadStatus],
-    ['rejected', 'indeterminate', 'public-projection-missing']);
+    ['held', 'indeterminate', 'public-projection-missing']);
   assert.equal(state.nativeEvidence.delivery, 'pending');
   assert.ok(!FINAL_STAGES.includes(state.stage), `the purchase stays short of delivery: ${state.stage}`);
   assert.deepEqual([state.delivery, state.settlement], [null, null], 'no delivery and no settlement');
@@ -272,8 +272,8 @@ test('Policy mode: without seller access or on another origin no seller request 
 test('Policy mode: the first payments answer comes from the seller for the exact request and exposes no private cause', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
   const { world, drive, ids, seed, seedRead, transfer } = await rejectedPurchase(), { buyer, node, sellerClaim } = world;
 
-  // The seller's own signed HTTP 200 rejection of the exact request the buyer signed.
-  assert.deepEqual([drive.httpStatus, drive.answer.status, drive.answer.reason], [200, REJECTION.status, REJECTION.reason]);
+  // The signed answer keeps the paid claim open and rejects the conflicting record.
+  assert.deepEqual([drive.httpStatus, drive.answer.status, drive.answer.readback, drive.answer.reason], [200, CONFLICT.status, CONFLICT.readback, CONFLICT.reason]);
   assert.deepEqual([drive.wire.payload.path, drive.wire.payload.jobId, drive.wire.payload.seller, drive.wire.status], [PAYMENTS_PATH, ids.jobId, sellerClaim, 200]);
   assert.deepEqual(JSON.parse(Buffer.from(drive.wire.body, 'base64').toString('utf8')), drive.outer);
   assert.equal(drive.verified, true);
@@ -350,12 +350,12 @@ test('Policy mode: a conflict seed with an altered signature byte fails the inde
   assert.deepEqual(node.snapshot(), before);
 });
 
-test('Policy mode: same-process passive reconciliation keeps the genuine first rejection and fabricates no finality', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
+test('Policy mode: a recheck retains the first signed mismatch and asks again without settling', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
   const run = await rejectedPurchase(), { world, drive } = run, { buyer } = world;
   const counts = run.counts(), state = await stateOf(buyer);
   assertUnsettled(state, drive);
 
-  assert.deepEqual([state.nativeEvidence.sellerStatus, state.nativeEvidence.reason], [REJECTION.status, REJECTION.reason], 'the first answer is kept as it was');
+  assert.deepEqual([state.nativeEvidence.sellerStatus, state.nativeEvidence.reason], [CONFLICT.status, CONFLICT.reason], 'the first answer is kept as it was');
 
   // The stored command, sent again as it was, is refused unsigned: it is no second signed outcome and carries no finality.
   const { replay } = run, replayBody = JSON.parse(Buffer.from(replay.body, 'base64').toString('utf8'));
@@ -363,13 +363,12 @@ test('Policy mode: same-process passive reconciliation keeps the genuine first r
   assert.equal(typeof replayBody.error, 'string', 'the replay is an unsigned error, not a seller answer');
   assert.equal(replayBody.result, undefined);
 
-  // The buyer's own recheck, in the world that made the purchase, reuses the saved signed rejection and sends no new payments
-  // command; it keeps the receipt and settles nothing.
+  // The buyer sends one more claim for the same payment. The original signed response stays saved.
   const recheck = await buyer.call({ type: 'recheck' });
-  assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, 0]);
+  assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [1, 0]);
   assertUnsettled(recheck.state, drive);
-  assert.deepEqual(recheck.state, state);
-  assert.deepEqual(await stateOf(buyer), state);
+  assertClaimRetry(state, recheck.state, 'answered');
+  assert.deepEqual(await stateOf(buyer), recheck.state);
   assert.deepEqual(run.counts(), counts);
 });
 
@@ -404,7 +403,29 @@ test('Policy mode: same-process passive reconciliation changes no payment, CREAT
   assertPaymentLinesFindInserted(ledger, drive.paymentHash);
 });
 
-test('Policy mode: a passive answer that is not the authenticated signed rejection stays indeterminate and never settles', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
+// A recheck can add a linked payment command or repeat a pending one. Every other field stays fixed.
+function assertClaimRetry(before, after, stage) {
+  const commands = { ...after.commandHandoffs };
+  const [id, entry] = Object.entries(commands).filter(([, row]) => row.route === PAYMENTS_PATH)
+    .sort(([, a], [, b]) => b.revision - a.revision)[0];
+  const original = before.commandHandoffs[entry.reaskOf];
+  const payload = row => JSON.parse(Buffer.from(row.bodyB64, 'base64url')).body.payload;
+  assert.equal(original.stage, 'answered');
+  assert.deepEqual(payload(entry), payload(original));
+  assert.equal(entry.stage, stage);
+  if (stage === 'answered') {
+    const { status, readback, reason } = entry.answer.result.answer;
+    assert.deepEqual({ status, readback, reason }, CONFLICT);
+  } else assert.deepEqual([entry.answer, entry.refusal], [undefined, undefined]);
+  if (Object.hasOwn(before.commandHandoffs, id)) {
+    assert.equal(before.commandHandoffs[id].stage, 'pending');
+    assert.equal(entry.bodyB64, before.commandHandoffs[id].bodyB64);
+    commands[id] = before.commandHandoffs[id];
+  } else delete commands[id];
+  assert.deepEqual({ ...after, commandHandoffs: commands }, before);
+}
+
+test('Policy mode: an unauthenticated or late reply leaves the paid claim open without delivery', { timeout: INSTALLED_TEST_TIMEOUT_MS }, async () => {
   const run = await rejectedPurchase(), { world, drive } = run, { buyer } = world;
   const counts = run.counts(), state = await stateOf(buyer);
 
@@ -413,24 +434,23 @@ test('Policy mode: a passive answer that is not the authenticated signed rejecti
   assert.deepEqual([codes.unsigned.verified, codes.resigned.verified, codes.altered.verified], [false, false, false]);
   assert.deepEqual([codes.unsigned.code, codes.resigned.code, codes.altered.code], ['peer_envelope_invalid', 'peer_signature_invalid', 'peer_response_mismatch']);
 
-  // The recheck reuses the saved rejection and sends no new payments command, so a copy offered for one is never served: the
-  // purchase stays as it was.
+  let prior = state;
   for (const variant of [undefined, 'unsigned', 'resigned', 'altered']) {
     const recheck = await buyer.call({ type: 'recheck', variant });
-    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [0, variant === undefined ? 0 : 1], variant ?? 'genuine');
+    assert.deepEqual([recheck.paymentsRequests, recheck.unserved], [1, 0], variant ?? 'genuine');
     assertUnsettled(recheck.state, drive);
-    assert.deepEqual(recheck.state, state, variant ?? 'genuine');
+    assertClaimRetry(prior, recheck.state, variant === undefined ? 'answered' : 'pending');
+    prior = recheck.state;
   }
 
-  // A held reply is never waited for, since no command is sent, and its later release changes nothing. The buyer reopens on the
-  // same files with a one second seller request timeout: the purchase itself waits longer than that for the operator's approvals.
+  // A reply arriving after the buyer's timeout changes no saved result.
   await buyer.call({ type: 'open', access: 'installed', sellerRequestTimeoutMs: HELD_REPLY_REQUEST_TIMEOUT_MS });
-  assert.deepEqual(await stateOf(buyer), state, 'the reopened buyer reads the same purchase');
+  assert.deepEqual(await stateOf(buyer), prior, 'the reopened buyer reads the same purchase');
   const held = await buyer.call({ type: 'recheck', variant: 'held' });
-  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 0, 1]);
-  assert.deepEqual(held.state, state);
-  assert.deepEqual((await buyer.call({ type: 'release' })).state, state, 'the late reply changes nothing');
-  assert.deepEqual(await stateOf(buyer), state);
+  assert.deepEqual([held.outcome.result?.status, held.paymentsRequests, held.unserved], [state.status, 1, 0]);
+  assertClaimRetry(prior, held.state, 'pending');
+  assert.deepEqual((await buyer.call({ type: 'release' })).state, held.state, 'the late reply changes nothing');
+  assert.deepEqual(await stateOf(buyer), held.state);
   assert.deepEqual(run.counts(), counts);
 });
 

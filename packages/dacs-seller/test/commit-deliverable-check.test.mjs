@@ -334,17 +334,17 @@ test('already committed job after restart with differing module size keeps byte-
   const openOrderLines = () => lines.filter((line) => line.startsWith('seller-deliverable: open order') && line.includes(`"jobId":"${job.jobId}"`));
   assert.equal(openOrderLines().length, 1, 'the held delivery finds the same problem, which is not reported again');
 
-  // After another restart, no commitment is asked for: the held delivery itself tells the operator, once.
+  // The retained notice also covers the held delivery after a restart.
   await started2.close();
   const startedHeld = await world.start(withRail);
   client.moveTo(startedHeld);
-  lines.length = 0;
+  const priorNotices = openOrderLines();
   for (let claim = 0; claim < 2; claim += 1) {
     const held = await client.postPayment(job, { txHash: job.txHash });
     assert.equal(held.body.delivery?.status, 'held', JSON.stringify(held.body));
   }
-  await waitForDiagnostic(lines, () => openOrderLines().length > 0);
   await new Promise((resolve) => setTimeout(resolve, AFTER_OPEN_CHECK_MS));
+  assert.deepEqual(openOrderLines(), priorNotices);
   assert.equal(openOrderLines().length, 1);
   assert.match(openOrderLines()[0], /"detail":"size-mismatch"/);
   assert.match(openOrderLines()[0], /restore-published-service/);
@@ -455,12 +455,13 @@ test('repeated requests for an open order check its report after the answer and 
 test('a commitment CREATE asked for with an unknown outcome stays readback-only and is not refused by the deliverable check', async (t) => {
   const lines = captureDiagnosticLines(t);
   let publishCalls = 0;
-  let producerExtra = null;
+  let producerExtra = null, checkedExtra;
   let readMode = 'unknown';
   const f = await commitmentFixture(t);
   const origProducer = f.config.deliverableProducer;
   f.config.deliverableProducer = (input) => {
     const report = origProducer(input);
+    checkedExtra = producerExtra;
     return producerExtra !== null ? { ...report, extra: producerExtra } : report;
   };
   const origRead = f.native.readRetained;
@@ -499,15 +500,16 @@ test('a commitment CREATE asked for with an unknown outcome stays readback-only 
   const emitted = lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`));
   assert.equal(emitted.length, 1, `expected one operator diagnostic for unknown outcome, got ${JSON.stringify(emitted)}`);
 
-  // A different measured size is a new state and emits once more at the next check, not on repeats.
+  // The next check measures the changed report under the same size notice.
   f.advance(OPEN_CHECK_EVERY_MS);
   producerExtra = 'extra-unknown-outcome-changed-length';
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
   await assert.rejects(reopened.commit({ jobId: JOB }), (error) => error.code === 'commitment_failed');
-  await waitForDiagnostic(lines, () => lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`)).length >= 2);
+  await waitForDiagnostic(lines, () => checkedExtra === producerExtra);
+  assert.equal(checkedExtra, producerExtra);
   await new Promise((resolve) => setTimeout(resolve, 30));
   const afterChange = lines.filter((line) => line.startsWith('seller-deliverable:') && line.includes(`"jobId":"${JOB}"`));
-  assert.equal(afterChange.length, 2, `expected one additional diagnostic for the new state, got ${JSON.stringify(afterChange)}`);
+  assert.deepEqual(afterChange, emitted, 'one size notice covers both measurements');
   reopened.close();
 });
 

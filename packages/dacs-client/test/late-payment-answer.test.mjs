@@ -26,6 +26,65 @@ function assertPaidAndOpen(b, p, label) {
   assert.equal(layers.service, 'not-confirmed', label);
 }
 
+for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (const asked of [false, true]) {
+  const recovery = asked ? 'waits for the saved buyer report on seller restart' : 'finishes on seller restart before another buyer report';
+  test(`a saved first late payment ${recovery} after ${trigger}`, async t => {
+    let stop, cut = false;
+    const interrupt = () => {
+      if (cut) return;
+      cut = true;
+      writeFileSync(stop, '');
+      if (asked) throw new Error('TEST stop after saving the payment');
+      throw Object.assign(new Error('TEST stop after saving the payment'), { code: 'operator_closing' });
+    };
+    // workSaved is inside signCreate. Only an interruption before that call
+    // leaves proof that the wallet was never asked for a signature.
+    const hold = { approval: { release: async () => {} } };
+    const nativeOptions = asked ? { onEvent(name) { if (name === 'workSaved') interrupt(); } } : {
+      walletApprovals: { approveAhead: async () => { interrupt(); return hold; }, approveSendAhead: async () => hold },
+    };
+    const w = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { nativeOptions } } });
+    const { b, p, txHash } = w, { sessionCommandCapability, sessionDelegation } = protocolOf(b, p);
+    stop = join(b.native.dataDirectory, 'KILL');
+    w.minute(11);
+    assert.ok(b.now() >= sessionCommandCapability.expiresAt);
+    const before = reports(b).length;
+    await p.call('protocolRecheck');
+    assert.deepEqual(reports(b).slice(before).map(r => r.lookup), [true]);
+    w.minute(12);
+    b.gate(PAYMENTS, 'lose-answer');
+    await outcomeOf(() => p.call('protocolRecheck'));
+    assert.equal(cut, true);
+    assert.deepEqual(reports(b).slice(before).map(r => r.lookup), [true, false]);
+    const saved = b.host.agent().durableSessionOf(p.jobId);
+    assert.equal(saved.nativeEvidenceWork.txHash, txHash);
+    assert.equal(saved.nativeEvidenceWork.evidenceSigning, asked ? true : undefined);
+    assert.equal(saved.latePaymentReport.includedBefore, sessionDelegation.payload.expiresAt);
+    assert.ok(saved.nativeEvidenceWork.intake.settlementIdentity.includedAt < saved.latePaymentReport.includedBefore);
+    assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+    if (trigger !== 'status') b.restart();
+    w.minute(trigger === 'expired delegation' ? 31 : 13);
+    if (trigger === 'expired delegation') assert.ok(b.now() >= sessionDelegation.payload.expiresAt);
+    assert.equal(b.service.status(b.stored(p.id).accountId, p.id, p.token).operation.status, 'settled_verified');
+    assert.equal(reports(b).length, before + 2);
+    rmSync(stop);
+    await b.host.restart();
+    await b.host.agent().initialPaymentPass;
+    assert.equal(reports(b).length, before + 2);
+    if (asked) {
+      assert.equal(await b.host.agent().openPaymentProblem(p.jobId), 'the wallet was asked to sign the payment evidence');
+      assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+    } else {
+      assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 1, evidenceSent: 1, evidence: 1, deliverable: 1, deliveryEvidence: 1 });
+    }
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    if (asked) assert.deepEqual(reports(b).slice(before + 2).filter(r => !r.lookup), [reports(b)[before + 1]]);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+  });
+}
+
 test('a late report looks up the saved command and sends it again as it is, and a new command is saved only when there is none', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, text = savedReport(b);
   w.minute(31);

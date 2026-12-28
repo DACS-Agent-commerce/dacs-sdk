@@ -140,7 +140,7 @@ export async function walletSessionWorld(t, { directory = privateDataDirectory(t
   if (trace) {
     world.trace = createPublishTrace({ after: (release) => t.after(release) });
     world.trace.watchNode(node);
-    await world.trace.spySignatures(t.mock);
+    world.signedNonces = await world.trace.spySignatures(t.mock);
   }
   let keyReturned = false, closedInBuild = false, started;
   world.keyLoadStarted = new Promise((resolve) => { started = resolve; });

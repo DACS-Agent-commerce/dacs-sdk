@@ -17,7 +17,7 @@ import { BARE_HASH_DOMAIN, readTransactionSignaturePrefix, signatureDomainFromNe
 import { checkSqlitePurchaseDatabase, checkSqlitePurchaseInput } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
 import { signsTransactionHash } from '../../packages/dacs-client/src/wallet/node-signing-inputs.mjs';
 import { createSignerReservations } from '../../packages/dacs-client/src/wallet/signer-reservation.mjs';
-import { agreementProfileFor } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
+import { agreementProfileFor, nativeWalletLaneKey } from '../../packages/dacs-client/src/wallet/devnet-native-transport.mjs';
 import { createSdkWalletSession } from '../../packages/dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { nodeBroadcastAnswer } from '../helpers/node-transaction-answer.mjs';
 import { fakeNode } from './fake-node.mjs';
@@ -312,7 +312,18 @@ test('a node answer that does not say whether the signature domain is active is 
   }, quiet);
 });
 
-async function makeRigTransportHarness(t, rig, node, { onSign = () => {}, onBroadcast = () => {} } = {}) {
+// A broadcast commits the transfer and its wallet lane together under the lane lock.
+function broadcastJournal(t) {
+  const dir = mkdtempSync(join(tmpdir(), 'dacs-rig-broadcast-'));
+  const journal = openDurableWalletJournal({ path: join(dir, 'journal.sqlite'), mode: 'create' });
+  t.after(() => {
+    journal.close();
+    rmSync(dir, { recursive: true, force: true });
+  });
+  return journal;
+}
+
+async function makeRigTransportHarness(t, rig, node, { journal = broadcastJournal(t), onSign = () => {}, onBroadcast = () => {} } = {}) {
   const { createDevnetAgreementTransport, DEVNET_NODE2_BLOCK_LAYOUT, DEVNET_NODE2_BLOCK_ZERO_ERROR_ENVELOPE } =
     await import('../../packages/dacs-client/src/wallet/devnet-native-transport.mjs');
   const { finalizeEffectBoundary } = await import('../../packages/dacs-client/src/wallet/shared-wallet-effect-boundary.mjs');
@@ -320,7 +331,6 @@ async function makeRigTransportHarness(t, rig, node, { onSign = () => {}, onBroa
   const { bindTp1Profile } = await import('@kynesyslabs/dacs/wire');
 
   const key = edKey();
-  const journal = memJournal();
   const endpoint = node.options.rpc + '/';
   const owner = createNodeTransportOwner({ endpoint, transportAuthority: 'rig-node', chainIdentity: rig.chain.genesisHash });
   t.after(() => owner.close());
@@ -733,6 +743,10 @@ test('unknown broadcast outcome under a profile is readback-only and never resen
 
     await assert.rejects(h.transport.rpc({ method: 'execute', params: [{ extra: 'broadcastTx', data: confirmed }] }, auth()));
     assert.equal(h.counts().broadcasts, 1);
+    const saved = await h.journal.get(`devnet/native-transfer/${signed.hash}`);
+    assert.equal(saved.stage, 'broadcast-started');
+    assert.deepEqual(saved.signedTransaction, signed);
+    assert.deepEqual(await h.journal.get(nativeWalletLaneKey(saved.networkBinding, h.key.address)), saved);
 
     // Attempting a second signature lease or broadcast on the same lane must be refused without resending.
     await assert.rejects(
@@ -972,7 +986,7 @@ test('withRigRecovery reads journal, purchase store, and approval ledger without
     );
 
     // A chain read works in recovery mode, without the journal lock; write/sign/send refuse.
-    const h = await makeRigTransportHarness(t, rig, node);
+    const h = await makeRigTransportHarness(t, rig, node, { journal: memJournal() });
     h.journal.withWalletLock = async () => { throw new Error('recovery took the journal lock'); };
     assert.equal((await h.transport.observeBinding()).chainIdentity, rig.chain.genesisHash);
     await assert.rejects(
@@ -1065,6 +1079,8 @@ test('confirmationTransaction accepts bounded attrs only under a rig profile and
     const broadcastAns = await h.transport.rpc({ method: 'execute', params: [{ extra: 'broadcastTx', data: confirmed }] }, auth());
     assert.equal(broadcastAns.result, 200);
     const saved = await h.journal.get(`devnet/native-transfer/${signedTx.hash}`);
+    assert.deepEqual(saved.signedTransaction, signedTx);
+    assert.deepEqual(await h.journal.get(nativeWalletLaneKey(saved.networkBinding, h.key.address)), saved);
     assert.equal(Object.hasOwn(saved.signedTransaction, 'attrs'), false);
   }, quiet);
 });

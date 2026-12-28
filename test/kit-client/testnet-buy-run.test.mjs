@@ -19,9 +19,11 @@ const CREATE_HASH = 'cd'.repeat(32);
 const SELECTION = Object.freeze({ accountId: ACCOUNT, listingId: 'TEST-listing', version: 3, seller: 'did:demos:agent:TEST-seller',
   publicEndpoint: 'https://seller.example.com', idempotencyKey: 'TEST-idempotency-key', walletAddress: WALLET, protocol: 'dacs-sr2-wallet-agreement' });
 const METHOD_NAMES = ['prepare', 'agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
-  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'reportWalletResult', 'verifyDeal'];
+  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'nativePaymentLane', 'reportWalletResult', 'verifyDeal'];
 
-const operation = (status, stage, patch = {}) => ({ id: RETAINED_ID, accountId: ACCOUNT, status, terms: { price: { amountOs: '2500000000' } }, state: { protocol: { stage } }, ...patch });
+const operation = (status, stage, patch = {}) => ({ id: RETAINED_ID, accountId: ACCOUNT, status,
+  terms: { network: 'testnet', domain: { chainIdentity: 'TEST-chain' }, buyer: { wallet: WALLET }, price: { amountOs: '2500000000' } },
+  state: { protocol: { stage } }, ...patch });
 
 // A monotonic clock the test sets by hand. A 2 s poll timer fires at once, so the poll never waits on wall time; every
 // other timer is kept and fires only when the test advances the clock.
@@ -127,6 +129,7 @@ function happyBuyer({ prepareHook = () => {}, verifyAnswers } = {}) {
   buyer.on('protocolRecheck', () => ({ operation: operation('agreement_pending', 'agreement-anchored') }));
   buyer.on('issueApprovalChallenge', () => ({ challengeId: 'TEST-challenge', message: 'TEST-approval-message' }));
   buyer.on('approve', () => ({ operation: operation('payment_handoff', 'seller-committed'), payload: { content: { amount: '2500000000' }, data: {} } }));
+  buyer.on('nativePaymentLane', () => ({ record: { stage: 'broadcast-accepted', hash: CREATE_HASH, nonce: 1 } }));
   buyer.on('reportWalletResult', () => ({ operation: operation('broadcast_reported', 'seller-committed') }));
   const answers = verifyAnswers ?? [
     { operation: operation('settled_verified', 'payment-observed'), verification: { outcome: 'pending' } },
@@ -178,6 +181,30 @@ test('after active polling and on every stopped run with a retained operation, t
   const readbackStep = refused.record.steps.find((row) => row.step === 'readback');
   assert.equal(readbackStep.outcome, 'refused');
   assert.equal(readbackStep.code, 'readback_service_active');
+});
+
+test('the retained purchase registers its wallet lane before the only payment request and report', async () => {
+  const buyer = happyBuyer();
+  const { record } = await drive({ buyer });
+  assert.equal(record.success, true);
+  const payment = buyer.calls.slice(buyer.calls.findIndex(call => call.name === 'approve'));
+  assert.deepEqual(payment.slice(0, 4).map(call => call.name), ['approve', 'nativePaymentLane', 'wallet', 'reportWalletResult']);
+  assert.deepEqual(payment[1].args, [{ operationId: RETAINED_ID, token: 'tok-retained', key: JSON.stringify(['testnet', 'TEST-chain', WALLET]) }]);
+  assert.equal(payment[2].args.request.method, 'sendTransaction');
+  assert.equal(buyer.count('nativePaymentLane'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 1);
+  assert.equal(buyer.count('reportWalletResult'), 1);
+});
+
+test('registration refusal stops the handoff before the wallet', async () => {
+  const buyer = happyBuyer();
+  buyer.on('nativePaymentLane', async () => { throw Object.assign(new Error('TEST held'), { code: 'native_payment_lane_held' }); });
+  const { record } = await drive({ buyer });
+  assert.equal(record.success, false);
+  assert.equal(record.steps.find(row => row.step === 'payment-handoff').code, 'native_payment_lane_held');
+  assert.equal(buyer.count('nativePaymentLane'), 1);
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+  assert.equal(buyer.count('reportWalletResult'), 0);
 });
 
 test('an injected unknown outcome at payment ends in passive readback with one payment broadcast', async () => {
@@ -461,7 +488,7 @@ for (const field of ['accountId', 'walletAddress', 'protocol']) {
 }
 
 for (const boundary of ['agreementBeginRequest', 'agreementBeginAccept', 'agreementIdentity', 'agreementDelegation', 'agreementIdentityAccept',
-  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'TEST-begin-message', 'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message', 'TEST-anchor-message', 'TEST-approval-message', 'sendTransaction', 'reportWalletResult', 'verifyDeal']) {
+  'agreementContextAccept', 'agreementPlan', 'agreementSubmit', 'issueApprovalChallenge', 'approve', 'nativePaymentLane', 'TEST-begin-message', 'TEST-delegation-message', 'TEST-identity-message', 'TEST-agreement-message', 'TEST-anchor-message', 'TEST-approval-message', 'sendTransaction', 'reportWalletResult', 'verifyDeal']) {
   test(`when ${boundary} crosses the token deadline the buyer starts no further signature, send or report`, async () => {
     const clock = testClock(1_000), buyer = happyBuyer();
     buyer.on('agreementPlan', () => ({ operation: operation('agreement_pending', 'agreement-signing'), request: {

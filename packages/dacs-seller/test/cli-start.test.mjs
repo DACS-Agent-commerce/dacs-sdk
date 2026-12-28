@@ -617,7 +617,7 @@ const WRITE_CUTS = [
   // start ends the authorization as never signed, and then the job with no effect.
   { haltAt: 'signature', steps: [], broadcasts: 0, signatures: 0, recovered: ['released:never-signed'],
     admission: ['aborted', null, ['proven-unsigned', 'proven-unsigned']] },
-  // The first signature is persisted in the transport journal.
+  // The key signed. An empty dispatch history cannot end its open approval or admission.
   { haltAt: 'signed', steps: [], broadcasts: 0, signatures: 1 },
   // The dispatch intent is persisted: from here the write may have been sent.
   { haltAt: 'dispatch-started', steps: ['confirmTx'], broadcasts: 0, signatures: 1 },
@@ -649,6 +649,26 @@ const admissionRow = (world, jobId) => {
   } finally { db.close(); }
 };
 
+// The same operation links the approval, the publication intent and the saved transaction.
+function assertSignedVetHeld(world) {
+  const [line, ...others] = world.ledger().rows.filter(row => row.signAuthorized && row.jobId === CHILD_JOBS[0]);
+  assert.deepEqual([line.walletAsked, line.confirmed, line.outcome, others.length], [true, null, null, 0]);
+  const rows = file => {
+    const db = new Database(join(world.dataDirectory, file), { readonly: true });
+    try { return db.prepare('SELECT key, value FROM records').all().map(({ key, value }) => [key, JSON.parse(value)]); }
+    finally { db.close(); }
+  };
+  const intent = new Map(rows('seller-artifacts.sqlite')).get(line.operationId);
+  assert.deepEqual([intent.stage, intent.asked, intent.vetClose], ['intent', true, undefined]);
+  const transport = rows('node2-transport.sqlite');
+  const history = transport.filter(([key, row]) => key.startsWith('eb/') && row.operationId === line.operationId).map(([, row]) => row);
+  assert.deepEqual(history.map(row => row.state), ['signed']);
+  const tx = JSON.parse(Buffer.from(history[0].bytes, 'base64').toString('utf8'));
+  assert.equal(tx.content.data[1].metadata.logicalAddress, line.request.content.logicalAddress);
+  assert.equal(tx.content.nonce, line.request.content.nonce);
+  assert.equal(transport.some(([key]) => key === `devnet/native-transfer/${tx.hash}`), false);
+}
+
 // A stop while a context request's first seller Vet write is held at `haltAt`, then the next start on the same directory.
 async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostReply = false, recovered = [], admission = OPEN_ADMISSION }) {
   const world = await startChildWorld(t);
@@ -665,6 +685,10 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostRe
   assert.equal(world.node.broadcasts.length, broadcasts);
   assert.equal(child.recordsOf('transactionSigned').length, signatures, `${haltAt}: the transactions the key signed`);
   const ledgerAtStop = ledgerSteps(world);
+  if (haltAt === 'signed') {
+    assert.deepEqual(ledgerAtStop, [VET_HOLD, MANUAL_APPROVAL, SIGN_AUTHORIZATION, 'asked']);
+    assertSignedVetHeld(world);
+  }
   assert.deepEqual(ledgerAtStop.filter((step) => step.startsWith('released:')), [], `${haltAt}: no attempt is recorded as released unsent`);
   assert.ok(processGone(child.pid), `${haltAt}: the old process is gone, so it changes no store and sends nothing`);
 
@@ -675,6 +699,7 @@ async function stopAtWriteCut(t, { haltAt, steps, broadcasts, signatures, lostRe
   assert.deepEqual(world.https.requests.slice(sentBefore).filter(({ message }) => SIGNING_STEPS.includes(message)), [], `${haltAt}: the next start sends nothing`);
   assert.equal(world.node.broadcasts.length, broadcasts);
   const ledgerAfterStart = ledgerSteps(world);
+  if (haltAt === 'signed') assertSignedVetHeld(world);
   assert.deepEqual(ledgerAfterStart, [...ledgerAtStop, ...recovered], `${haltAt}: and records only what the ledger and the journals prove`);
   assert.deepEqual(ledgerAfterStart.filter((step) => step.startsWith('released:')), signatures === 0 ? ['released:never-signed'] : [], `${haltAt}: the next start releases no attempt that has a signature`);
   next.signal('SIGTERM');
