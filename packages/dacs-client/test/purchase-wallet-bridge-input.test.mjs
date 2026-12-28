@@ -54,3 +54,33 @@ test('a custom thenable that rejects later refuses wallet-required and its rejec
   assert.equal(rejected, 1, 'the rejection reached the no-op handler');
   assert.deepEqual(seen, []);
 });
+
+test('the bridge reads then once and invokes that function on the configuration', async () => {
+  let reads = 0, receiver;
+  const configuration = {
+    get then() {
+      reads++;
+      const promise = Promise.reject(new Error('TEST-load'));
+      return function (resolve, reject) { receiver = this; return promise.then(resolve, reject); };
+    },
+  };
+  const seen = await unhandledDuring(() => {
+    assert.throws(() => createPurchaseWalletBridge({ walletFactory: () => configuration }), walletRequired(/must be synchronous/));
+  });
+  assert.equal(reads, 1);
+  assert.equal(receiver, configuration);
+  assert.deepEqual(seen, []);
+});
+
+test('a throwing then getter leaves the configuration checks in charge', () => {
+  const walletFactory = () => ({ get then() { throw new Error('TEST-getter'); } });
+  assert.throws(() => createPurchaseWalletBridge({ walletFactory }), walletRequired(/no requestWallet/));
+});
+
+test('a promise rejected by an async then method is handled', async () => {
+  const walletFactory = () => ({ async then() { throw new Error('TEST-async-then'); } });
+  const seen = await unhandledDuring(() => {
+    assert.throws(() => createPurchaseWalletBridge({ walletFactory }), walletRequired(/must be synchronous/));
+  });
+  assert.deepEqual(seen, []);
+});
