@@ -225,6 +225,8 @@ test('a missing replacement without a drop waits for its own window, then delive
   Date.now.mock.mockImplementation(() => at + 86_400_000);
   await closeAndAdvance(s);
   assert.deepEqual(s.counts(), before);
+  // The claim at the closing block asked the node; the next ask is due after the confirmation interval.
+  Date.now.mock.mockImplementation(() => at + 86_405_000);
   assert.equal(await s.ask(), 'submitted');
   assert.equal(await s.ask(), 'recorded');
   assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
