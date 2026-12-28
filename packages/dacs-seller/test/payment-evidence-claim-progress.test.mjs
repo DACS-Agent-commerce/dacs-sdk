@@ -155,6 +155,94 @@ test('a saved live proof leaves the number and live row held until approval', as
   assert.deepEqual(s.counts(), counts(3, 1));
 });
 
+async function failedOrder(t) {
+  const s = await evidenceSeller(t, { readTimeoutMs: READ });
+  s.chain.onBroadcast = () => 'fails';
+  await s.ask();
+  const blockNumber = s.chain.head, hash = s.chain.broadcasts[0].hash;
+  await s.ask('b');
+  assert.equal(s.order('b').error?.code, 'signer_lane_busy');
+  assert.deepEqual(s.counts(), counts(1));
+  s.chain.onBroadcast = () => {};
+  const height = overAt(blockNumber);
+  s.chain.head = height;
+  const db = new Database(join(s.directory, 'evidence.sqlite'));
+  t.after(() => db.close());
+  const failure = { state: 'failed', blockNumber, code: 'TX_EXPIRED_REFERENCE_BLOCK_OUT_OF_RANGE',
+    message: 'Reference block expired.', checkedThroughBlock: height, resultCommittedInBlock: blockNumber + 1 };
+  const checkSaved = () => {
+    const [mark] = marks(db);
+    assert.equal(mark.txHash, hash);
+    assert.deepEqual(mark.proof.failed.response, failure);
+  };
+  return { s, hash, db, failure, checkSaved };
+}
+
+for (const when of ['during approval', 'between claims', 'after reopening']) {
+  test(`a failed CREATE is replaced once when the checked height advances ${when}`, async t => {
+    const { s, hash, checkSaved } = await failedOrder(t);
+    const advance = () => { checkSaved(); s.chain.later(); };
+    if (when === 'during approval') s.approval.script.push(advance);
+    else {
+      s.approval.script.push('refuse');
+      await s.ask();
+      assert.deepEqual(s.counts(), counts(1));
+      if (when === 'after reopening') await s.restart();
+      advance();
+    }
+    assert.equal(await s.ask(), 'submitted');
+    checkSaved();
+    assert.notEqual(s.chain.broadcasts[1].hash, hash);
+    assert.equal(await s.ask(), 'recorded');
+    assert.deepEqual(s.counts(), counts(2, 1));
+  });
+}
+
+for (const [change, alter] of [
+  ['another block', status => { status.blockNumber++; status.resultCommittedInBlock++; }],
+  ['an uncommitted result', status => { status.resultCommittedInBlock = null; }],
+  ['missing coverage', status => { delete status.checkedThroughBlock; }],
+  ['an included status', status => { status.state = 'included'; }],
+  ['a dropped status', status => { status.state = 'dropped'; }],
+  ['an unreadable reply', null],
+]) {
+  test(`a saved failure stays held on ${change}`, async t => {
+    const { s, hash, db, failure, checkSaved } = await failedOrder(t);
+    s.approval.script.push(() => {
+      checkSaved();
+      const response = { ...failure };
+      alter?.(response);
+      s.chain.reply = (message, data) => {
+        if (message === 'getTransactionStatus' && data.hash === hash) {
+          return alter ? { result: 200, response, extra: null, require_reply: false } : { result: 500, response: null };
+        }
+      };
+    });
+    assert.equal(await s.ask(), HELD);
+    assert.deepEqual(liveRow(db), { tx_hash: hash, nonce_free: 0 });
+    assert.deepEqual(s.counts(), counts(1));
+    checkSaved();
+    s.chain.reply = () => undefined;
+    assert.equal(await s.ask(), 'submitted');
+    assert.deepEqual(s.counts(), counts(2, 1));
+  });
+}
+
+test('a saved failure is replaced once on a lower checked height', async t => {
+  const { s, hash, failure, checkSaved } = await failedOrder(t);
+  s.approval.script.push(() => {
+    checkSaved();
+    const response = { ...failure, checkedThroughBlock: failure.checkedThroughBlock - 1 };
+    s.chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === hash
+      ? { result: 200, response, extra: null, require_reply: false } : undefined;
+  });
+  assert.equal(await s.ask(), 'submitted');
+  checkSaved();
+  assert.notEqual(s.chain.broadcasts[1].hash, hash);
+  assert.equal(await s.ask(), 'recorded');
+  assert.deepEqual(s.counts(), counts(2, 1));
+});
+
 test('a saved earlier CREATE executed during approval becomes live again', async t => {
   const { s, db, hashes } = await order(t, 3);
   s.approval.script.push(() => s.chain.injectConfirmed(hashes[0]));

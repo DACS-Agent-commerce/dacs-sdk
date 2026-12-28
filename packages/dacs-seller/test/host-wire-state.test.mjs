@@ -322,6 +322,12 @@ test('host start releases the open slots of a finished session once, starts with
   withCapacity((capacity, { transaction }) => {
     for (const id of [finished, live]) transaction(() => capacity.allocateWithin({ jobId: id, buyer: claim('buyer'), seller: claim('seller'), listingPin: { listingId: 'host-listing', version: 1, contentHash: derive('listing') } }));
   });
+  // An admission saves the order's owner before its slots are allotted.
+  const owners = new DatabaseSync(f.path(STORE_FILE));
+  try {
+    for (const id of [finished, live]) owners.prepare('INSERT INTO kit_job_owners(job, buyer, seller, pin) VALUES (?, ?, ?, ?)')
+      .run(id, claim('buyer'), claim('seller'), canonicalize({ listingId: 'host-listing', version: 1, contentHash: derive('listing') }));
+  } finally { owners.close(); }
   const states = () => withCapacity((capacity) => Object.fromEntries(capacity.capacityReport().allocations.map((allocation) => [allocation.jobId, allocation.state])));
   assert.deepEqual(states(), { [finished]: 'live', [live]: 'live' });
   const contextSessionState = ({ jobId: id }) => (id === finished ? 'finalised' : null);

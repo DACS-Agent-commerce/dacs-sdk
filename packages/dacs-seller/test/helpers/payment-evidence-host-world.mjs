@@ -262,7 +262,7 @@ function readOnly(path, read) {
  *   `createCut` pairs an unheld pass from trace index `from` shows.
  * `live` names a live node run (`null` forces the scripted node; absent reads `DACS_LIVE_NODE`).
  */
-export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', purchases = 1, afterPaymentObservation = null, observationHolds = false, live } = {}) {
+export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', purchases = 1, afterPaymentObservation = null, observationHolds = false, readableApprovals = false, live } = {}) {
   const liveRun = live === undefined ? await liveFromEnvironment() : live;
   setPurchaseAdmission('testnet-tp1');
   const directory = privateDataDirectory(t);
@@ -291,12 +291,14 @@ export async function paymentEvidenceHostWorld(t, { approvalMode = 'policy', pur
     t.after(() => setStagesOffset(() => 0));
     const ledger = sellerApproval().retained, operator = heldOperator(), writeApprovals = [];
     // Policy mode: one ledger for the world's life, and an approval that records each write it approves and the wallet's settlement
-    // of it, as the shipped composition settles every write it approved.
+    // of it, as the shipped composition settles every write it approved. With `readableApprovals` every start reads the requests this
+    // ledger approved before, as the shipped composition does from its ledger file.
+    const recorded = sellerApproval(ledger);
     const policyApproval = () => {
-      const base = sellerApproval(ledger);
+      const base = readableApprovals ? recorded : sellerApproval(ledger);
       const approve = async (request) => { writeApprovals.push({ request, outcome: null }); return base(request); };
       approve.settle = async (request, outcome) => { writeApprovals.findLast((entry) => entry.request === request).outcome = outcome; };
-      return Object.assign(approve, { confirm: base.confirm, confirmed: base.confirmed, retained: ledger });
+      return Object.assign(approve, { confirm: base.confirm, confirmed: base.confirmed, retained: ledger }, readableApprovals ? { approvedCreateRequests: base.approvedCreateRequests } : {});
     };
     const approveFor = () => (approvalMode === 'manual' ? manualSellerApproval({ directory, operator: operator.operator, now: () => portClock.now(), t }) : policyApproval());
     const liveEndpoint = liveRun ? { endpoint: liveRun.endpoint, readDeploymentEvidence: shippedEvidenceReader({ endpoint: liveRun.endpoint, clock: portClock }) } : {};

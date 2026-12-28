@@ -29,7 +29,7 @@ function effects(b, p) {
     b.native.counts.walletSignatures, b.native.counts.walletBroadcasts];
 }
 
-async function world(t, { terminal, windowMs = WINDOW } = {}) {
+async function world(t, { terminal, windowMs = WINDOW, commitmentDispatches } = {}) {
   const { effectSigner, integritySigner, readOnlyAnswerSigner, counts } = await countedKeyRoles(t);
   let stall, sessionAnswers = 0;
   const signer = { ...effectSigner, integritySigner, readOnlyAnswerSigner(request) {
@@ -46,7 +46,7 @@ async function world(t, { terminal, windowMs = WINDOW } = {}) {
       return new Promise(() => {});
     } } });
   const b = await delegatedBuyerWorld(t, { paid: true, connectionWaitFactor: 8, sessionLifetimeMs: windowMs,
-    paidHost: { capabilities, deadlineSecAfterCommit: 3_600, nativeOptions: { startAt: Math.ceil(Date.now() / 1000) * 1000 } } });
+    paidHost: { capabilities, commitmentDispatches, deadlineSecAfterCommit: 3_600, nativeOptions: { startAt: Math.ceil(Date.now() / 1000) * 1000 } } });
   const purchase = b.purchase;
   b.purchase = (options) => {
     const p = purchase(options), approvalExpiresAt = new Date(b.now() + windowMs).toISOString();
@@ -177,7 +177,8 @@ for (const [name, route] of Object.entries({ begin: sessions.begin, bootstrap: s
 
 for (const [name, route, at] of [['Agreement proposal', routes.proposals], ['commitment', routes.commitments], ['commitment answer', routes.commitments, 'answer']]) {
   test(`the ${name} stays open across an authority timeout and a restart of both parties`, async (t) => {
-    const b = await world(t), { p, signature } = await plannedPaidPurchase(b), check = b.stall(p, route, at);
+    const dispatches = at === 'answer' ? [] : undefined;
+    const b = await world(t, { commitmentDispatches: dispatches }), { p, signature } = await plannedPaidPurchase(b), check = b.stall(p, route, at);
     await p.call('agreementSubmit', signature);
     const sent = check(), before = effects(b, p), [first] = requests(b, route);
     assert.deepEqual([b.stored(p.id).status, protocolOf(b, p).stage], ['agreement_pending', route === routes.proposals ? 'agreement-signing' : 'agreement-anchored']);
@@ -187,12 +188,15 @@ for (const [name, route, at] of [['Agreement proposal', routes.proposals], ['com
     await p.call('protocolRecheck');
     assert.deepEqual(requests(b, route), [first]);
     assert.deepEqual(effects(b, p), before);
+    const beforeAsks = b.host.asked.length;
     b.advanceBoth(1);
     await p.call('protocolRecheck');
     assert.equal(requests(b, route)[1], first);
     if (at === 'answer') {
-      assertUndecidedAnswer(b, p, route, /^409 peer_request_replayed$/);
+      assertUndecidedAnswer(b, p, route, /^409 peer_request_replayed$/, { dispatches });
       const id = JSON.parse(first).requestId, retry = protocolOf(b, p).sellerRequests[sessionRequestKey(id)];
+      assert.equal(dispatches.at(-1).request.requestId, id);
+      assert.equal(b.host.asked.length, beforeAsks, 'the replay stopped before another signing request');
       assert.deepEqual([retry.undecided, retry.sentAt], [true, sent + GAP]);
       advanceTo(b, retry.sentAt + GAP - 1);
       await p.call('protocolRecheck');

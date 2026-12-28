@@ -323,7 +323,8 @@ const ACCEPTED = new Set(['committed', 'awaiting-claim', 'payment-evidenced', 'd
 
 const COUNTERSIGNED_HELP = 'Your counter-signature is saved and the buyer copy write was sent once. It is only read back, never sent again, and nothing more is signed. Call verify_deal, or re-check in the approval link, to read it back and finish the copy exchange.';
 
-const CLAIMED_CREATE_HELP = 'The one request for this Agreement CREATE was made and is never made again: the CREATE is only read back, from your wallet\'s record and the source-pinned chain. If the seller refuses the Agreement, cancel this purchase and then re-check it: that frees your wallet once the CREATE is found on the chain. Nothing is paid at this step.';
+const CLAIMED_CREATE_HELP = 'The one request for this Agreement CREATE was made and is never made again: the CREATE is only read back, from your wallet\'s record and the source-pinned chain. If the seller refuses the Agreement, cancel this purchase and then re-check it: that frees your wallet once the CREATE is found on the chain. Nothing is paid at this step.'
+  + ' If the CREATE failed, re-check until its failure is proven. Unless the node confirms a rule that never applies a hash of a confirmed block again, the wallet stays held. A later account number alone proves nothing.';
 
 // Only a buyer copy reference saved from an authenticated readback counts.
 // Older checks saved it from the write acknowledgement alone, so a completed
@@ -381,6 +382,13 @@ function waitingForSeller(operation, paid, now) {
 
 export function protocolStageHelp(operation, { now = () => Date.now() } = {}) {
   const p = operation?.state?.protocol, paid = operation?.status === 'settled_verified' && p && !serviceVerified(p.stage) && !PAID_REFUSED.has(p.stage);
+  if (RETIRABLE_STATUSES.has(operation?.status) && (p?.stage === 'agreement-signing' || p?.stage === 'agreement-rejected') && !p.notSaved) {
+    if (paymentHandedOut(p)) return HANDED_OUT;
+    if (p.walletAnchorFailure) return failedCreateHelp(p.walletAnchorFailure);
+    // A pending seller proposal has its own instructions until the Agreement is bound.
+    const walletPlan = isOfflineWalletAgreement(operation) && (!p.sessionBegin || p.agreementBinding);
+    if (walletPlan || p.walletAnchor !== undefined || p.walletAnchorReceipt) return endedCreateHelp(p);
+  }
   if (operation?.status === 'expired' && p?.sessionBegin) return waitingForSeller(operation, false, now) ?? null;
   const action = paid && p.sellerSuspension && resumeGuidance(p, now(), sellerSessionEnd);
   if (action) return action;
@@ -2666,11 +2674,23 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     }
   }
 
+  // The rejection is final. A retry can still finish its unsigned handoff proof.
+  async function retryRejectedAgreement(operation) {
+    if (operation.status !== 'agreement_rejected' || !walletAvailable || !createReadbackDue(operation)) return;
+    assertPurchaseOpen();
+    const claim = createClaim.soleClaimOf(operation);
+    if (!claim || !(await preparedAgreementPlans(walletConfig, buyerClaim(operation))).some(plan =>
+      plan.stage === 'handoff-issued' && plan.planId === claim.planId && plan.requestHash === claim.requestHash)) return;
+    try { await retireUnsentAgreementPlan(operation); }
+    catch (error) { if (!(error instanceof OperationError && error.code.startsWith('agreement_'))) throw error; }
+  }
+
   async function submitAgreement(operation, { agreementSignature, anchorSignature } = {}) {
     assertPurchaseOpen();
     assertBuyerAccess(operation.terms.buyer.wallet, operation);
     assertSellerDeclaration(operation);
     if (isOfflineWalletAgreement(operation)) {
+      await retryRejectedAgreement(operation);
       if (!walletAvailable) throw unavailable();
       const work = () => walletConfig.journal.withWalletLock(agreementLock(operation.id), () => {
         const current = ops.get(operation.accountId, operation.id);
@@ -2847,7 +2867,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const readRetainedCreate = (retained) => (createClaim.claimOf(current) ? createClaim.observe(createPath, current) : walletBridgeForOperation.resume(retained));
     // Set by a result that proves that this CREATE was never signed: its plan was retired on that proof, or the wallet closed its own row.
     const isUnsigned = (result) => result.plan?.stage === DENIED_UNSIGNED || result.neverSigned === true;
-    let provenUnsigned = false, failedCreate;
+    let provenUnsigned = false, stoppedBeforeRequest = false, failedCreate;
     const withProof = (result) => { if (failedCreates.has(result)) failedCreate = result; provenUnsigned = isUnsigned(result); return result; };
     // Why a CREATE is not there. With that proof the buyer is told it; the purchase keeps its claim and never asks for this CREATE again.
     const createReason = (result) => (isUnsigned(result) ? `the wallet refused the Agreement CREATE before signing it (${result.code})` : result.code);
@@ -2892,6 +2912,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           return bridgeError(error);
         }
         // A fee refusal leaves the purchase pending and cancellable. The issued intent remains readback-only.
+        stoppedBeforeRequest = result.stoppedBeforeRequest === true && !previous;
         if (result.code === 'write-fee-cap') return { disposition: 'indeterminate', reason: createReason(result) };
         return result.status === ('native-read-visible') ? { disposition: 'submitted' } : { disposition: result.status === 'rejected' ? 'rejected' : 'indeterminate', reason: createReason(result) ?? 'wallet CREATE outcome is unknown' };
       },
@@ -2924,6 +2945,18 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const claimedRefusal = progress.disposition === 'rejected' && !savedAgreement && !walletAnchorReceipt && createClaim.claimOf(current) !== null;
     if (claimedRefusal && !provenUnsigned && !failedCreate) try { withProof(await createClaim.observe(createPath, current)); } catch { /* stays unknown */ }
     if (failedCreate) return createClaim.saveReceipt(current, failedCreate, {});
+    // Close the purchase against the same host transaction that excludes a concurrent fetch.
+    // The later retirement checks the exact request and the wallet again under the existing locks.
+    if (claimedRefusal && stoppedBeforeRequest && readAgreementDelivery) {
+      const rejected = transaction(db, () => {
+        const claim = createClaim.soleClaimOf(current);
+        if (!claim) return;
+        try { if (assertRequestUnfetched(current, claim.requestHash, false, false) !== undefined) return; }
+        catch { return; }
+        return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
+      });
+      if (rejected) return rejected;
+    }
     const mayBeOut = claimedRefusal && !provenUnsigned;
     if (progress.disposition === 'rejected' && !mayBeOut) return note(current, 'agreement', 'rejected', `${progress.stage}: ${progress.reason}`, { stage: 'agreement-rejected' }, { toStatus: 'agreement_rejected' });
     if (progress.disposition !== 'anchored') {
@@ -3489,7 +3522,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     planFlightsRunning,
     signRequest,
     submitAgreement: endIfStale(submitAgreement),
-    retireUnsentAgreementPlan,
+    retireUnsentAgreementPlan, retryRejectedAgreement,
     recheckCommitment,
     // Whether the operator's source, in any process, has claimed a transfer
     // with this handoff's settlement terms (devnet-native-transport.mjs

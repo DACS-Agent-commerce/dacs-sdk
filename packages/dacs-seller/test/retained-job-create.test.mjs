@@ -2,6 +2,8 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import test from 'node:test';
+// Loaded before the wallet: it engages the fixture deployment of a node of the listed build.
+import { lostDeployment } from './helpers/lost-write-release-world.mjs';
 import { jobRecords, journalRows, listingRecord, publish, roomWorld } from './helpers/wallet-journal-room-world.mjs';
 import { JOBS, T0, killedSeller, openLines, openSignLineWorld, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
 import { jsonResponse, ok, replayNode, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
@@ -18,6 +20,12 @@ const lost = () => { throw new Error('TEST no confirmation answer'); };
 const refused = ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST refused', gas_operation: null, transaction: body.params[0].data } }));
 const limited = { timeout: 300_000 };
 const gap = 600_000;
+// A job CREATE is sent again, or proven over, only on a node that names its reference block rule: 1.0.0-rc.33 with referenceBlockRoom10.
+const openSeller = (t, files, options = {}) => openSignLineWorld(t, files, { ...options, deployment: lostDeployment(t),
+  script: (node) => { lostDeployment(t, node); options.script?.(node); } });
+const openRoom = (t, { node = replayNode(), options = {}, ...rest } = {}) => roomWorld(t, { ...rest, node, options: { ...lostDeployment(t, node), ...options } });
+// The node searched for the signed CREATE `hash` and does not have it; every later write lands.
+const withoutCreate = (node, hash) => losingNode({ node }, { next: 'lands', unsent: hash });
 const attempts = (seller) => [seller.node.confirms.length, journalRows(seller.world.directory).history.length,
   signLines(seller.world.directory).signed.length];
 
@@ -25,7 +33,7 @@ for (const [outcome, answer] of [
   ['lost', lost], ['late', null], ['unavailable', () => new Response('unavailable', { status: 503 })], ['refused', refused],
 ]) test(`a paid Deliverable with a ${outcome} confirmation uses the signed transaction on the next claim`, limited, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
-  const first = await openSignLineWorld(t, files);
+  const first = await openSeller(t, files);
   let complete;
   if (answer) replyTo(first.node, 'confirmTx', answer);
   else {
@@ -44,7 +52,7 @@ for (const [outcome, answer] of [
   const [signed] = first.node.confirms;
   await first.stop();
   let at = T0 + gap - 1;
-  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const next = await openSeller(t, files, { open: true, now: () => at });
   const before = attempts(next);
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   assert.deepEqual(attempts(next), before);
@@ -56,10 +64,27 @@ for (const [outcome, answer] of [
   assert.deepEqual([signatures.length, openLines(files.directory)], [1, []]);
 });
 
+test('on a node build without an execution window a paid Deliverable with a lost confirmation stays held: nothing is signed, confirmed or sent again', limited, async (t) => {
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), first = await openSignLineWorld(t, files);
+  replyTo(first.node, 'confirmTx', lost);
+  assert.notEqual((await writeKind(first, 'delivery')).status, 'present');
+  const [signed] = first.node.confirms, [line] = openLines(files.directory);
+  await first.stop();
+  let at = T0;
+  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  assert.equal(next.node.version, '0.9.8');
+  for (const wait of [gap, 86_400_000]) {
+    at += wait;
+    assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
+    assert.deepEqual([signatures.length, next.node.confirms, next.node.broadcasts], [1, [signed], []]);
+    assert.deepEqual(openLines(files.directory).map(({ reservationId }) => reservationId), [line.reservationId]);
+  }
+});
+
 test('each claim asks once while the node refuses the same signed Deliverable', limited, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   let at = T0, decisions = 0;
-  const seller = await openSignLineWorld(t, files, { now: () => at, decided: () => { decisions++; } });
+  const seller = await openSeller(t, files, { now: () => at, decided: () => { decisions++; } });
   replyTo(seller.node, 'confirmTx', refused);
   for (const count of [1, 2, 3]) {
     const held = await writeKind(seller, 'delivery');
@@ -67,7 +92,7 @@ test('each claim asks once while the node refuses the same signed Deliverable', 
     assert.match(held.reason, /confirm/i);
     const status = await readHeldWrite(files.directory);
     assert.deepEqual([status.state, status.write?.kind, status.write?.hash, status.write?.reason],
-      ['held', 'Deliverable', seller.node.confirms[0].hash, 'confirmation_refused']);
+      ['held', 'Deliverable', seller.node.confirms[0].hash, 'confirmation_refused'], `check ${count}`);
     assert.deepEqual([seller.node.confirms.length, signatures.length, seller.sent()], [count, 1, []]);
     const before = attempts(seller);
     at += gap * 2 ** (count - 1) - 1;
@@ -82,7 +107,7 @@ test('each claim asks once while the node refuses the same signed Deliverable', 
 });
 
 test('two seller processes continue one signed Deliverable under the shared wallet lock', limited, async (t) => {
-  const files = sellerFiles(t), seller = await openSignLineWorld(t, files, { now: () => T0 - gap });
+  const files = sellerFiles(t), seller = await openSeller(t, files, { now: () => T0 - gap });
   replyTo(seller.node, 'confirmTx', lost);
   assert.notEqual((await writeKind(seller, 'delivery')).status, 'present');
   const [signed] = seller.node.confirms;
@@ -90,7 +115,7 @@ test('two seller processes continue one signed Deliverable under the shared wall
   assert.equal((await writeKind(seller, 'delivery')).status, 'indeterminate');
   assert.deepEqual(attempts(seller), before);
   await seller.stop();
-  const starts = [0, 1].map(() => sellerProcess(t, files, 'start', 'delivery'));
+  const starts = [0, 1].map(() => sellerProcess(t, files, 'start', 'delivery', { windowed: true }));
   await Promise.all(starts.map((start) => start.heard('ready')));
   for (const start of starts) start.send('go');
   const results = await Promise.all(starts.map((start) => start.heard('done')));
@@ -103,19 +128,17 @@ test('two seller processes continue one signed Deliverable under the shared wall
 });
 
 test('the seller replaces a Deliverable once after another order uses its released number', limited, async (t) => {
-  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files);
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSeller(t, files);
   replyTo(seller.node, 'confirmTx', lost);
   await writeKind(seller, 'delivery');
-  seller.node.room10 = true;
-  for (const head of [12, 28]) {
-    replyTo(seller.node, 'getLastBlockNumber', () => jsonResponse(ok(head)));
-    await writeKind(seller, 'commitment', JOBS[1]);
-  }
+  seller.node.reply = null;
+  withoutCreate(seller.node, seller.node.confirms[0].hash);
+  for (seller.node.head of [12, 28]) await writeKind(seller, 'commitment', JOBS[1]);
   assert.deepEqual(seller.sent(), ['FinalityCommitmentRecord']);
   assert.equal(signLines(files.directory).ended[0].reason, 'never-executed');
   await seller.stop();
-  const next = await openSignLineWorld(t, files, { open: true });
-  for (let i = 0; i < 2; i++) assert.equal((await writeKind(next, 'delivery')).status, 'present');
+  const next = await openSeller(t, files, { open: true, now: () => T0 + gap, script: (node) => withoutCreate(node, seller.node.confirms[0].hash) });
+  for (let i = 0; i < 2; i++) { const { status, reason } = await writeKind(next, 'delivery'); assert.equal(status, 'present', reason); }
   assert.deepEqual(next.sent(), ['FinalityCommitmentRecord', 'Deliverable']);
   assert.deepEqual(next.node.confirms.map((tx) => tx.content.nonce), [1, 1, 2]);
   assert.equal(signatures.length, 3);
@@ -123,13 +146,13 @@ test('the seller replaces a Deliverable once after another order uses its releas
 });
 
 for (const kind of ['commitment', 'buyerVet']) test(`a ${kind} continues the signed CREATE after a restart`, limited, async (t) => {
-  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSignLineWorld(t, files);
+  const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock), seller = await openSeller(t, files);
   replyTo(seller.node, 'confirmTx', lost);
   assert.notEqual((await writeKind(seller, kind)).status, 'present');
   const [signed] = seller.node.confirms;
   await seller.stop();
   let at = T0;
-  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const next = await openSeller(t, files, { open: true, now: () => at });
   const before = attempts(next);
   assert.equal((await writeKind(next, kind)).status, 'indeterminate');
   assert.deepEqual(attempts(next), before);
@@ -143,7 +166,7 @@ for (const kind of ['commitment', 'buyerVet']) test(`a ${kind} continues the sig
 test('a refused continuation holds its asked line until the paid order proves the number free', limited, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   let at = T0;
-  const seller = await openSignLineWorld(t, files, { now: () => at });
+  const seller = await openSeller(t, files, { now: () => at });
   seller.node.room10 = true;
   replyTo(seller.node, 'confirmTx', refused);
   await writeKind(seller, 'delivery');
@@ -153,14 +176,15 @@ test('a refused continuation holds its asked line until the paid order proves th
   assert.equal(seller.node.confirms.length, 2);
   assert.deepEqual(openLines(files.directory).map((line) => line.reservationId), [original.reservationId]);
   seller.node.reply = null;
+  withoutCreate(seller.node, seller.node.confirms[0].hash);
   for (seller.node.head of [12, 27]) {
     assert.equal((await writeKind(seller, 'delivery')).status, 'indeterminate');
     assert.equal(openLines(files.directory)[0].closingBlock.number, 12);
     assert.deepEqual([signatures.length, seller.node.confirms.length, seller.sent()], [1, 2, []]);
   }
   seller.node.head = 28;
-  at += 1;
-  for (let i = 0; i < 2; i++) assert.equal((await writeKind(seller, 'delivery')).status, 'present');
+  at += 2 * gap;
+  for (let i = 0; i < 2; i++) { const { status, reason } = await writeKind(seller, 'delivery'); assert.equal(status, 'present', reason); }
   assert.deepEqual(seller.node.confirms.map((tx) => tx.content.reference_block), [1, 1, 28]);
   assert.deepEqual([signatures.length, seller.sent()], [2, ['Deliverable']]);
   assert.deepEqual(signLines(files.directory).ended.map((line) => line.reason ?? line.outcome), ['never-executed', 'spent']);
@@ -168,13 +192,14 @@ test('a refused continuation holds its asked line until the paid order proves th
 
 test('manual approval replaces one expired Deliverable after the chain closes the unused number', limited, async (t) => {
   let at = T0, decisions = 0;
-  const world = await roomWorld(t, { manualOperator: () => { decisions++; return true; }, options: { clock: { now: () => at } } });
+  const world = await openRoom(t, { manualOperator: () => { decisions++; return true; }, options: { clock: { now: () => at } } });
   await world.finalize();
   const { delivery } = await jobRecords(world.signer, JOBS[0], { report: 'Fixture report' });
   world.node.room10 = true;
   replyTo(world.node, 'confirmTx', lost);
   await publish(world, delivery);
   world.node.reply = null;
+  withoutCreate(world.node, world.node.confirms[0].hash);
   at += 600_000;
   for (world.node.head of [12, 27]) {
     assert.equal((await publish(world, delivery)).status, 'indeterminate');
@@ -187,12 +212,12 @@ test('manual approval replaces one expired Deliverable after the chain closes th
 });
 
 test('the paid order reads its closing approval to completion after one restart', limited, async (t) => {
-  const files = sellerFiles(t), first = await openSignLineWorld(t, files);
+  const files = sellerFiles(t), first = await openSeller(t, files);
   replyTo(first.node, 'confirmTx', lost);
   await writeKind(first, 'delivery');
   await first.stop();
-  const next = await openSignLineWorld(t, files, { open: true, now: () => T0 + 600_000,
-    script: (node) => { node.head = 12; node.room10 = true; } });
+  const next = await openSeller(t, files, { open: true, now: () => T0 + 600_000,
+    script: (node) => { node.head = 12; withoutCreate(node, node.confirms[0].hash); } });
   assert.equal(openLines(files.directory)[0].closingBlock.number, 12);
   await next.pay(JOBS[0]);
   const { delivery } = await next.records(JOBS[0]);
@@ -208,13 +233,13 @@ test('the second confirmation gap survives a restart and does not ask the operat
   const files = sellerFiles(t);
   let at = T0, decisions = 0;
   const options = { now: () => at, decided: () => { decisions++; } };
-  const seller = await openSignLineWorld(t, files, options);
+  const seller = await openSeller(t, files, options);
   replyTo(seller.node, 'confirmTx', refused);
   await writeKind(seller, 'delivery');
   at += gap;
   await writeKind(seller, 'delivery');
   await seller.stop();
-  const next = await openSignLineWorld(t, files, { ...options, open: true });
+  const next = await openSeller(t, files, { ...options, open: true });
   const before = attempts(next);
   at += 2 * gap - 1;
   await writeKind(next, 'delivery');
@@ -226,7 +251,7 @@ test('the second confirmation gap survives a restart and does not ask the operat
 
 // Shows that a passive read holds a conflicting retained hash without contacting the node or wallet.
 test('a passive read holds a job whose retained hash conflicts with its signed history', limited, async (t) => {
-  const files = sellerFiles(t), seller = await openSignLineWorld(t, files);
+  const files = sellerFiles(t), seller = await openSeller(t, files);
   replyTo(seller.node, 'confirmTx', lost);
   await writeKind(seller, 'delivery');
   const { delivery } = await seller.records(JOBS[0]);
@@ -249,7 +274,7 @@ test('a Deliverable whose send started without a saved row stays pending and is 
   let at = T0;
   for (const wait of [0, gap, 86_400_000]) {
     at += wait;
-    const next = await openSignLineWorld(t, files, { open: true, now: () => at }), before = attempts(next);
+    const next = await openSeller(t, files, { open: true, now: () => at }), before = attempts(next);
     await next.pay(JOBS[0]);
     const { delivery } = await next.records(JOBS[0]);
     const read = await next.world.port.artifactAnchor.readRetained(delivery, { resend: true, authorizeResend: () => true });
@@ -270,7 +295,7 @@ test('a Deliverable whose row the chain proof closes or ends is never continued,
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   const start = async (journalMode) => {
     // The operator approves the first CREATE and refuses a replacement.
-    const world = await roomWorld(t, { directory: files.directory, node: replayNode(files.stateFile), manualOperator: () => ++decisions === 1,
+    const world = await openRoom(t, { directory: files.directory, node: replayNode(files.stateFile), manualOperator: () => ++decisions === 1,
       options: { clock: { now: () => at }, journalMode } });
     await world.finalize();
     world.node.room10 = true;
@@ -284,13 +309,6 @@ test('a Deliverable whose row the chain proof closes or ends is never continued,
   const eligibility = async () => (await sellerWithheldReopen(world.session).eligibility({ operationId, lane, hash: signed.hash })).status;
   const row = () => journalRows(files.directory).native.find(({ key }) => key === `devnet/native-transfer/${signed.hash}`).value;
   assert.equal(await eligibility(), 'never-transmitted', 'a due try may continue it until its row is closing');
-  // The node does not know the original, and each block names its predecessor.
-  const chain = ({ body }) => {
-    const { message, data } = body?.params?.[0] ?? {};
-    if (message === 'getTxByHash' && data.hash === signed.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
-    if (message === 'getBlockByNumber' && data.blockNumber > 1) return jsonResponse(ok({ number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64),
-      content: { timestamp: T0 / 1000, previousHash: 'b'.repeat(64), ordered_transactions: [] }, validation_data: { signers: ['TEST-validator'] } }));
-  };
   const read = () => world.port.artifactAnchor.readRetained(delivery, { resend: true, authorizeResend: () => true });
   const claims = [read, () => publish(world, delivery), () => continuingPayment(JOBS[0], () => publish(world, delivery)), read];
   const steps = [
@@ -307,7 +325,8 @@ test('a Deliverable whose row the chain proof closes or ends is never continued,
         world.lock.release();
         world = await start(journalMode);
       }
-      Object.assign(world.node, { head, reply: chain });
+      Object.assign(world.node, { head, reply: null });
+      withoutCreate(world.node, signed.hash);
       for (const claim of claims) assert.equal((await claim()).status, status, `block ${head}`);
       assert.deepEqual([row().stage, row().closing.block.number, row().failure], ['failed', 12, failure]);
       assert.notEqual(await eligibility(), 'never-transmitted');
@@ -328,7 +347,7 @@ test('a replacement at the released number owns the live wallet lane', async () 
 
 test('a manual seller keeps the number of a checked delivery while its outcome is open', limited, async (t) => {
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await roomWorld(t, { manualOperator: () => true });
+  const world = await openRoom(t, { manualOperator: () => true });
   await world.finalize();
   const first = await jobRecords(world.signer, JOBS[0], { report: 'Fixture report' });
   const second = await jobRecords(world.signer, JOBS[1], { report: 'Other report' });
@@ -342,13 +361,14 @@ test('a manual seller keeps the number of a checked delivery while its outcome i
 async function pendingCommitment(t) {
   let at = T0;
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
-  const seller = await openSignLineWorld(t, files, { now: () => at });
+  const seller = await openSeller(t, files, { now: () => at });
   const { node, session: { artifactJournal } } = seller;
   node.room10 = true;
   replyTo(node, 'confirmTx', lost);
   assert.equal((await writeKind(seller, 'commitment')).status, 'indeterminate');
   node.reply = null;
   const [signed] = node.confirms, key = commitmentKey(signed.content);
+  withoutCreate(node, signed.hash);
   const before = signLines(files.directory);
   assert.equal(before.asked.length, 1);
   const stillHeld = () => {
@@ -392,7 +412,7 @@ test('a marked commitment stays closed when the clock returns to a due confirmat
 test('a manual seller reuses the number of a closed commitment for another order after the full proof', limited, async (t) => {
   let at = T0, decisions = 0;
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await roomWorld(t, { manualOperator: () => { decisions++; return true; }, options: { clock: { now: () => at } } });
+  const world = await openRoom(t, { manualOperator: () => { decisions++; return true; }, options: { clock: { now: () => at } } });
   const { session: { artifactJournal } } = await world.finalize();
   const { commitment } = await jobRecords(world.signer, JOBS[0], { report: 'First' });
   const { delivery } = await jobRecords(world.signer, JOBS[1], { report: 'Next' });
@@ -407,10 +427,11 @@ test('a manual seller reuses the number of a closed commitment for another order
   assert.equal(await transfer() ?? null, null);
   at += gap;
   node.reply = ({ body }) => {
-    const call = body?.params?.[0];
-    if (call?.message === 'getTxByHash' && call.data.hash === signed.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
-    if (call?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
+    if (body?.params?.[0]?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
   };
+  withoutCreate(node, signed.hash);
+  // The chain has passed the last block in which the signed CREATE could run.
+  node.head = signed.content.reference_block + 11;
   const closing = node.head;
   for (node.head of [closing, closing + 15]) {
     await sweepCommitments(artifactJournal);
@@ -435,7 +456,7 @@ test('a manual seller reuses the number of a closed commitment for another order
 test('a manual seller resolves a lost Listing confirmation after the full proof before asking for a paid CREATE', limited, async (t) => {
   let decisions = 0;
   const signatures = await spyTransactionSignatures(t.mock);
-  const world = await roomWorld(t, { manualOperator: () => { decisions++; return true; } });
+  const world = await openRoom(t, { manualOperator: () => { decisions++; return true; } });
   await world.finalize();
   const { node } = world;
   node.room10 = true;
@@ -445,10 +466,9 @@ test('a manual seller resolves a lost Listing confirmation after the full proof 
   assert.equal((await publish(world, listing)).status, 'indeterminate');
   const [signed] = node.confirms;
   node.reply = ({ body }) => {
-    const call = body?.params?.[0];
-    if (call?.message === 'getTxByHash' && call.data.hash === signed.hash) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
-    if (call?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
+    if (body?.params?.[0]?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
   };
+  withoutCreate(node, signed.hash);
   const open = await publish(world, delivery);
   assert.equal(open.status, 'indeterminate');
   assert.match(open.reason, new RegExp(`Listing ${signed.hash} holds account number ${signed.content.nonce}.*block`));
@@ -461,6 +481,7 @@ test('a manual seller resolves a lost Listing confirmation after the full proof 
   assert.equal(decisions, 1);
   node.head = closing + 16;
   node.reply = null;
+  withoutCreate(node, signed.hash);
   assert.equal((await publish(world, delivery)).status, 'present');
   assert.deepEqual(node.confirms.map((tx) => tx.content.nonce), [1, 1]);
   assert.deepEqual([decisions, signatures.length, node.broadcasts.length], [2, 2, 1]);
@@ -468,7 +489,7 @@ test('a manual seller resolves a lost Listing confirmation after the full proof 
 
 test('a lost confirmation whose CREATE actually ran is never freed', limited, async (t) => {
   let decisions = 0;
-  const world = await roomWorld(t, { manualOperator: () => { decisions++; return true; } });
+  const world = await openRoom(t, { manualOperator: () => { decisions++; return true; } });
   await world.finalize();
   const { node } = world;
   node.room10 = true;
@@ -478,10 +499,9 @@ test('a lost confirmation whose CREATE actually ran is never freed', limited, as
   assert.equal((await publish(world, listing)).status, 'indeterminate');
   const [signed] = node.confirms;
   node.reply = ({ body }) => {
-    const call = body?.params?.[0];
-    if (call?.message === 'getTxByHash' && call.data.hash === signed.hash && !node.applied.has(signed.hash)) return jsonResponse({ result: 400, response: 'error', extra: null, require_reply: false });
-    if (call?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
+    if (body?.params?.[0]?.message === 'searchStoragePrograms') return jsonResponse(ok([]));
   };
+  withoutCreate(node, signed.hash);
   const closing = signed.content.reference_block + 11;
   node.head = closing;
   assert.equal((await publish(world, delivery)).status, 'indeterminate');
@@ -498,7 +518,7 @@ test('a lost confirmation whose CREATE actually ran is never freed', limited, as
 
 test('a reopen refuses before confirmation when getNetworkInfo does not clearly name referenceBlockRoom10', limited, async (t) => {
   let at = T0;
-  const files = sellerFiles(t), seller = await openSignLineWorld(t, files, { now: () => at });
+  const files = sellerFiles(t), seller = await openSeller(t, files, { now: () => at });
   replyTo(seller.node, 'confirmTx', lost);
   assert.equal((await writeKind(seller, 'delivery')).status, 'indeterminate');
   assert.equal(seller.node.confirms.length, 1);
@@ -577,11 +597,14 @@ test('the Listing hold follows the exact saved proof through a fresh read of the
 for (const kind of ['Listing', 'Deliverable']) {
   test(`a retained ${kind} waits for a complete window across restart before one new approval`, limited, async t => {
     const files = sellerFiles(t);
-    let decisions = 0;
+    let decisions = 0, at = T0, tries = 0;
+    // Each check comes once the saved confirmation interval has passed.
+    const pass = () => { at += gap * 2 ** tries++; };
     const start = async journalMode => {
       const node = replayNode(files.stateFile);
       node.room10 = true;
-      const world = await roomWorld(t, { directory: files.directory, node, manualOperator: () => { decisions++; return true; }, options: { journalMode } });
+      const world = await openRoom(t, { directory: files.directory, node, manualOperator: () => { decisions++; return true; },
+        options: { clock: { now: () => at }, journalMode } });
       await world.finalize();
       return world;
     };
@@ -594,6 +617,7 @@ for (const kind of ['Listing', 'Deliverable']) {
     spendNumber(world.node, signed.content.from);
     world.node.save();
     const held = async () => {
+      pass();
       const answer = await publish(world, delivery);
       assert.equal(answer.status, 'indeterminate');
       assert.match(answer.reason, new RegExp(signed.hash));
@@ -633,12 +657,12 @@ for (const kind of ['Listing', 'Deliverable']) {
 }
 
 test('the saved approval waits for its own confirmed blocks after restart', limited, async t => {
-  const files = sellerFiles(t), first = await openSignLineWorld(t, files);
+  const files = sellerFiles(t), first = await openSeller(t, files);
   replyTo(first.node, 'confirmTx', lost);
   assert.equal((await writeKind(first, 'delivery')).status, 'indeterminate');
   const [signed] = first.node.confirms;
   await first.stop();
-  const next = await openSignLineWorld(t, files, { open: true, now: () => T0 + gap,
+  const next = await openSeller(t, files, { open: true, now: () => T0 + gap,
     script: node => {
       Object.assign(node, { head: 12, room10: true });
       spendNumber(node, signed.content.from);
@@ -656,18 +680,18 @@ test('the saved approval waits for its own confirmed blocks after restart', limi
 });
 
 test('a retained delivery stopped after the send mark stays on readback across restart', limited, async t => {
-  const files = sellerFiles(t), first = await openSignLineWorld(t, files, { now: () => T0 - gap });
+  const files = sellerFiles(t), first = await openSeller(t, files, { now: () => T0 - gap });
   replyTo(first.node, 'confirmTx', lost);
   assert.equal((await writeKind(first, 'delivery')).status, 'indeterminate');
   const [signed] = first.node.confirms;
   await first.stop();
-  await killedSeller(t, files, 'reopening', 'delivery');
+  await killedSeller(t, files, 'reopening', 'delivery', { windowed: true });
   const { native, history } = journalRows(files.directory);
   const rows = native.filter(({ value }) => value.hash === signed.hash);
   assert.deepEqual(rows.map(({ value }) => [value.stage, value.storageWriteReopened]),
     Array(2).fill(['broadcast-started', true]));
   assert.equal(history.filter(({ value }) => value.state === 'dispatch-started').length, 1);
-  const next = await openSignLineWorld(t, files, { open: true, now: () => T0 + gap });
+  const next = await openSeller(t, files, { open: true, now: () => T0 + gap });
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   assert.deepEqual([next.node.confirms, next.node.broadcasts], [[signed, signed], []]);
   assert.equal(signLines(files.directory).asked.length, 1);
@@ -676,7 +700,7 @@ test('a retained delivery stopped after the send mark stays on readback across r
 test('a clock correction costs the saved Deliverable one confirmation gap across restarts', limited, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   let at = T0;
-  const first = await openSignLineWorld(t, files, { now: () => at });
+  const first = await openSeller(t, files, { now: () => at });
   replyTo(first.node, 'confirmTx', refused);
   assert.equal((await writeKind(first, 'delivery')).status, 'indeterminate');
   const [signed] = first.node.confirms;
@@ -685,13 +709,13 @@ test('a clock correction costs the saved Deliverable one confirmation gap across
   assert.deepEqual(first.node.confirms, [signed, signed]);
   await first.stop();
   at = T0 - 4 * gap;
-  const corrected = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const corrected = await openSeller(t, files, { open: true, now: () => at });
   const held = attempts(corrected);
   assert.equal((await writeKind(corrected, 'delivery')).status, 'indeterminate');
   assert.deepEqual(attempts(corrected), held);
   await corrected.stop();
   at += 2 * gap - 1;
-  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const next = await openSeller(t, files, { open: true, now: () => at });
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   assert.deepEqual(attempts(next), held);
   at++;
@@ -702,7 +726,7 @@ test('a clock correction costs the saved Deliverable one confirmation gap across
 test('a Deliverable with an unfamiliar confirmation time waits one full gap on the kept bytes', limited, async t => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   let at = T0;
-  const first = await openSignLineWorld(t, files, { now: () => at });
+  const first = await openSeller(t, files, { now: () => at });
   replyTo(first.node, 'confirmTx', refused);
   await writeKind(first, 'delivery');
   const [signed] = first.node.confirms, { delivery } = await first.records(JOBS[0]);
@@ -718,7 +742,7 @@ test('a Deliverable with an unfamiliar confirmation time waits one full gap on t
   assert.deepEqual(await journal.get(key), { ...row, confirmationTries: { count: 0, lastAt: at } });
   assert.deepEqual(first.node.confirms, [signed]);
   await first.stop();
-  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const next = await openSeller(t, files, { open: true, now: () => at });
   at += gap - 1;
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   at++;
@@ -727,7 +751,7 @@ test('a Deliverable with an unfamiliar confirmation time waits one full gap on t
 });
 
 test('the seller names the held Deliverable and its number after a confirmation refusal', limited, async t => {
-  const seller = await openSignLineWorld(t, sellerFiles(t));
+  const seller = await openSeller(t, sellerFiles(t));
   const notices = [], write = process.stderr.write;
   t.mock.method(process.stderr, 'write', function capture(text, ...rest) {
     if (String(text).startsWith('Seller wallet held.')) notices.push(String(text));
@@ -746,7 +770,7 @@ test('the seller names the held Deliverable and its number after a confirmation 
 test('the seller saves a corrected confirmation time before checking the node for a reopen', limited, async t => {
   const files = sellerFiles(t);
   let at = T0;
-  const first = await openSignLineWorld(t, files, { now: () => at });
+  const first = await openSeller(t, files, { now: () => at });
   replyTo(first.node, 'confirmTx', refused);
   await writeKind(first, 'delivery');
   const [signed] = first.node.confirms, { delivery } = await first.records(JOBS[0]);
@@ -758,7 +782,7 @@ test('the seller saves a corrected confirmation time before checking the node fo
   assert.deepEqual(await journal.get(key), { ...row, confirmationTries: { count: 0, lastAt: at } });
   assert.deepEqual([first.node.confirms, first.node.broadcasts], [[signed], []]);
   await first.stop();
-  const next = await openSignLineWorld(t, files, { open: true, now: () => at });
+  const next = await openSeller(t, files, { open: true, now: () => at });
   at += gap - 1;
   assert.equal((await writeKind(next, 'delivery')).status, 'indeterminate');
   at++;
@@ -768,7 +792,7 @@ test('the seller saves a corrected confirmation time before checking the node fo
 
 test('the automatic pass waits for the transport closing block and full delivery window', limited, async t => {
   let decisions = 0;
-  const world = await roomWorld(t, { manualOperator: () => { decisions++; return true; } });
+  const world = await openRoom(t, { manualOperator: () => { decisions++; return true; } });
   await world.finalize();
   const jobId = JOBS[0], { delivery } = await jobRecords(world.signer, jobId, { report: 'Fixture report' });
   const control = losingNode(world);

@@ -415,6 +415,7 @@ export const WEIGHTS = {
     "seller-substrate-profile.test.mjs": 0.6,
     "seller-suspension-recovery.test.mjs": 0.6,
     "seller-suspension-resume.test.mjs": 290,
+    "seller-two-orders.test.mjs": 36.2, // 199.1 s locally, scaled by the seller timing ratio above.
     "seller-vet-resume.test.mjs": 104,
     "seller-vet-signatures.test.mjs": 1,
     "seller-wallet-session.test.mjs": 3.4,

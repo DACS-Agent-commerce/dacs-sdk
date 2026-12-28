@@ -557,7 +557,8 @@ test('the buyer verifies the saved commitment replay and waits before asking und
   const { createEffectCommandRows } = await import('../src/dacs/seller-effect-rows.mjs');
   const { requestNonceKey } = await import('../src/dacs/seller-reservation-accounting.mjs');
   const path = commitments, endpoint = 'https://seller.example.invalid';
-  const f = await accountingFixture(t), { db, journal, binding, now } = f;
+  const f = await accountingFixture(t), { db, journal, now } = f;
+  const binding = await testBinding();
   const { agreementHash, listingPin, evidence } = await f.continuation(JOB);
   const buyer = BUYER.claim, seller = SELLER.claim, jobId = JOB, expiresAt = T0 + 60000;
   const identity = { jobId, buyer, seller, agreementHash };

@@ -1,6 +1,7 @@
 // The explicit resume of a seller commitment CREATE withheld at its last check, through the commitment route over the real host:
 // the withheld answer, the one resume a buyer's verified and used-up proof makes, and every path that sends nothing.
 // Imported first: it hooks the host module, which the host world loads later.
+import { lostDeployment } from './helpers/lost-write-release-world.mjs';
 import { withCommitmentOnSignature } from './helpers/signature-commitment-host.mjs';
 import assert from 'node:assert/strict';
 import { createPrivateKey, createPublicKey, sign } from 'node:crypto';
@@ -13,8 +14,17 @@ import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireEnvelopeSigningBytes, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
-import { PAST_LEASE_MS, answerLastBlock, assertRefusedBeforeRegister, assertWithheld, forkResumeChild, ownKeyWorld, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
+import * as resumeWorlds from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
+
+const { answerLastBlock, assertRefusedBeforeRegister, assertWithheld, resumeJob, sharedFiles } = resumeWorlds;
+// Past the attempt's lease and past the first saved confirmation interval. The interval doubles after a retry, so two waits pass the
+// second one; the Agreement's deadline ends the commitment within the hour.
+const PAST_RESUME_WAIT_MS = 600_001;
+// Every world runs on a listed node build with an execution window; only such a build can reopen a signed CREATE.
+const resumeHostWorld = (t, options = {}) => resumeWorlds.resumeHostWorld(t, { deployment: lostDeployment(t), ...options });
+const ownKeyWorld = (t, options = {}) => resumeWorlds.ownKeyWorld(t, { deployment: lostDeployment(t), ...options });
+const forkResumeChild = (t, mode, shared, input) => resumeWorlds.forkResumeChild(t, mode, shared, { ...input, windowed: true });
 
 const guard = await import('../src/kit-operation-guard.mjs');
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
@@ -47,7 +57,7 @@ const isCommitmentApproval = (requestBytes, jobId) => {
 async function withheldAfterRestart(r, jobId) {
   const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
   await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   return retained;
 }
 
@@ -86,6 +96,17 @@ test('with no cut, an ordinary commitment request over the real host sends its C
   assert.deepEqual(await r.world.port.artifactAnchor.withheldCreates({ jobId }), [], 'nothing is withheld');
 });
 
+test('on a node build without an execution window a withheld commitment stays held under an explicit resume: nothing is signed, confirmed or sent again', RESUME_TEST, async (t) => {
+  const r = await resumeWorlds.ownKeyWorld(t), jobId = resumeJob(21);
+  const retained = await withheldAfterRestart(r, jobId), before = r.effects();
+  const answer = await r.commit(jobId, { resume: true });
+  assert.equal(answer.status, 503, JSON.stringify(answer.body));
+  assert.deepEqual(r.broadcasts(jobId), []);
+  assert.equal(r.effects().confirmTx, before.confirmTx);
+  assert.equal(await r.eligibility(jobId), 'never-transmitted');
+  assert.deepEqual(await r.withheldTransaction(jobId), retained, 'the same signed CREATE is kept');
+});
+
 test('with commitment on signature, a commitment CREATE withheld on the signature route is sent once by an admitted new request on the ordinary commitment route carrying a verified proof for that route, and that request answers the committed commitment', RESUME_TEST, async (t) => {
   // The installed start's capability factory returns no commitOnSignature, so this world sets the host's setting to true through
   // signature-commitment-host.mjs; the session, the proof ledger and the manual approval are the host world's.
@@ -94,7 +115,7 @@ test('with commitment on signature, a commitment CREATE withheld on the signatur
   const jobId = resumeJob(20);
   const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true, onSignature: true }));
   await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const before = r.effects();
   const answer = await r.commit(jobId, { resume: true });
   assert.equal(JSON.parse(Buffer.from(answer.header, 'base64url').toString('utf8')).payload.path, PATHS.commitments, 'the proof is for the ordinary commitment route');
@@ -109,16 +130,16 @@ test('an ordinary commitment request or recovery that finds its CREATE withheld 
   const early = await r.commit(jobId, { resume: true });
   assert.deepEqual([early.status, early.body.error, early.buyerClass], [503, 'seller_effect_pending', 'unknown']);
   assert.equal(r.ledgerHas(early.proof), false, 'the early proof was not used');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   // The resume's broadcast answer is lost: the CREATE may have reached the node.
   const lose = r.world.addReply((row) => (row.body?.params?.[0]?.extra === 'broadcastTx' ? Promise.reject(new Error('TEST the broadcast answer was lost')) : undefined));
   const lost = await r.commit(jobId, { resume: true });
   lose();
   assert.deepEqual([lost.status, lost.body.error, lost.buyerClass], [503, 'operation_uncertain', 'unknown'], JSON.stringify(lost.body));
   assert.equal(await r.eligibility(jobId), 'earlier-possible');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const after = await r.commit(jobId);
   assert.deepEqual([after.status, after.body.error], [503, 'operation_uncertain'], 'an earlier possible broadcast is not answered as withheld');
 });
@@ -148,9 +169,9 @@ test('an explicit resume of a commitment CREATE proven never sent is refused whi
   assert.ok(!refused.body.message.includes('another size'), 'the buyer sees no module text');
 
   report.text = 'TEST report';
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
 });
 
@@ -166,7 +187,7 @@ test('an explicit resume of a commitment CREATE that may have been sent is not r
   assert.equal(await r.eligibility(jobId), 'earlier-possible');
   const before = r.effects(), proofs = report.proofs();
   report.text = 'TEST report of another size';
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const answer = await r.commit(jobId, { resume: true });
   assert.notEqual(answer.body.cause, 'deliverable_unavailable', JSON.stringify(answer.body));
   assert.equal(r.ledgerHas(answer.proof), true, 'the resume went on and used its proof');
@@ -183,10 +204,10 @@ test('a refusal raised before the reopen registers answers 503 seller_stopped wi
   const retained = await withheldAfterRestart(r, jobId);
   const before = r.effects();
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: { hash: 'f'.repeat(64) } }), 'explicit_resume_mismatch', before);
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
 
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const history = (await r.history(jobId)).map((record) => record.state);
   r.onCalls(hookPoint, () => setPurchaseAdmission('held'));
   const failed = await r.commit(jobId, { resume: true });
@@ -197,9 +218,9 @@ test('a refusal raised before the reopen registers answers 503 seller_stopped wi
   assert.deepEqual((await r.history(jobId)).map((record) => record.state), history, 'the reopen\'s pass was refused before it recorded a dispatch');
   assert.equal(await r.eligibility(jobId), 'never-transmitted');
 
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
 });
 
@@ -222,9 +243,9 @@ test('in manual approval mode, the recorded APPROVE of a withheld commitment CRE
   assert.equal(r.approvals().filter(isDecided).length, 1, 'the declined ask recorded no approval');
 
   operatorSays = true;
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
   const [, second, ...rest] = r.approvals().filter(isDecided);
   assert.deepEqual(rest, [], 'one new approval was recorded');
@@ -312,7 +333,7 @@ test('a commitment resume whose authenticated signed CREATE differs from the exa
       await assertRefusedBeforeRegister(r, jobId, answer, 'approval_bytes_mismatch', before);
       assert.match(answer.body.message, message, `${mode}, ${label}`);
       ledger.restore();
-      r.clock.advance(PAST_LEASE_MS);
+      r.clock.advance(PAST_RESUME_WAIT_MS);
     }
     ledger.duplicate();
     // The recorded decision only names the request to approve again; the resume sends once, after that new approval.
@@ -336,9 +357,9 @@ test('in policy approval mode, after a re-applied purchase hold, one restart and
   r.job(jobId).agreement = null;
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'approval_required', before);
   r.job(jobId).agreement = agreement;
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before: r.effects() });
   const [, second, ...rest] = r.approvals().filter(isDecided);
   assert.deepEqual(rest, [], 'one new decision was recorded');
@@ -402,7 +423,7 @@ async function leftWithheld(t, jobId) {
   assert.deepEqual([child.signal, child.report?.states], ['SIGKILL', ['signed', 'confirm-started', 'confirm-acknowledged']], child.stderr);
   const r = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept: child.report.kept, approval: 'policy' }), chain = { head: CLOSING_BLOCK };
   answerLastBlock(r, chain);
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const { held } = await r.policy().reconcile();
   assert.deepEqual([held.map((line) => [line.jobId, line.openBecause]), endsOf(r, jobId)], [[[jobId, 'wallet-asked']], []], 'the line is held at the closing block');
   return { r, shared, chain };
@@ -412,10 +433,10 @@ async function leftWithheld(t, jobId) {
 async function assertNeverSentAgain(r, jobId) {
   const before = r.effects(), history = await r.history(jobId), approvals = r.approvals();
   for (let ask = 0; ask < 2; ask++) {
-    r.clock.advance(PAST_LEASE_MS);
+    r.clock.advance(PAST_RESUME_WAIT_MS);
     await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
   }
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
   await assert.rejects(r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' }), { code: 'not_issued' });
   assert.deepEqual([r.effects(), r.broadcasts(jobId)], [before, []], 'nothing was confirmed or sent');
@@ -431,9 +452,9 @@ test('in policy approval mode, once the chain has proved that a withheld commitm
   await assertNeverSentAgain(r, jobId);
   await r.restart();
   answerLastBlock(r, chain);
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertNeverSentAgain(r, jobId);
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const resumeElsewhere = () => forkResumeChild(t, 'policy-resume', shared, { kept: r.snapshot(), jobId, head: chain.head });
   const beside = await resumeElsewhere();
   assert.deepEqual([beside.code, beside.report], [0, { notOpened: 'seller_state_locked' }], beside.stderr);
@@ -483,11 +504,11 @@ test('an ordinary freshly authenticated retry, a read, a discovery request, a ca
   const misplaced = await r.state(jobId, { header: 'A'.repeat(43) });
   assert.deepEqual([misplaced.status, misplaced.body.error, r.ledgerFiles()], [409, 'explicit_resume_mismatch', []], 'a header on a signed read');
   assert.equal((await r.state(jobId)).status, 200, 'a signed read without one answers');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertWithheld(r, jobId, await r.commit(jobId));
   const timer = sweepTimer(t);
   await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   assert.deepEqual(r.effects(), before, 'the startup reconciliation and sweep sent nothing');
   const field = await r.send(PATHS.commitments, jobId, { jobId, admitResume: true, explicit: true });
   assert.notEqual(field.status, 200, `a request field naming a capability resumes nothing: ${JSON.stringify(field.body)}`);
@@ -516,7 +537,7 @@ test('an ordinary freshly authenticated retry, a read, a discovery request, a ca
   // A live commitment request carrying a valid proof, whose own lifetime ends after the handler built its resume and before the
   // recovery's claim, is recovered read only: the header is ignored though the proof is still live. The running sweep timer fires
   // while that request is in flight.
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const expiring = expireAtJobLock(t, r, { lifetimeMs: SHORT_REQUEST_LIFETIME_MS, then: timer.fire });
   const readOnly = await r.commit(jobId, { resume: true, lifetimeMs: SHORT_REQUEST_LIFETIME_MS });
   assert.equal(expiring.fired(), true, 'the request expired between the handler and the claim');
@@ -585,7 +606,7 @@ test('a lost owner (both a removed row and a row taken by another holder) and th
   // At the first node request after the proof is claimed, the owner row is removed, then taken by another holder: the lane's
   // check before registration refuses.
   for (const lose of [removeOwner, takeOwner]) {
-    r.clock.advance(PAST_LEASE_MS);
+    r.clock.advance(PAST_RESUME_WAIT_MS);
     const claimed = r.ledgerFiles().length;
     const remove = r.world.addReply(() => { if (r.ledgerFiles().length > claimed) { remove(); lose(); } return undefined; });
     const answer = await r.commit(jobId, { resume: true });
@@ -596,7 +617,7 @@ test('a lost owner (both a removed row and a row taken by another holder) and th
   // must be the anchor's own first step; the rest of the request runs with the guard on again. The row the other holder took is
   // removed first, so this request owns the job again.
   removeOwner();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const promises = createRequire(import.meta.url)('node:fs/promises'), link = promises.link, refusedEntries = [];
   promises.link = async (from, to) => {
     await link(from, to);
@@ -623,7 +644,7 @@ test('a process killed between the durable claim and the registration leaves the
   const shared = sharedFiles(t), jobId = resumeJob(13);
   const first = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile });
   const retained = await assertWithheld(first, jobId, await first.commit(jobId, { withhold: true }));
-  first.clock.advance(PAST_LEASE_MS);
+  first.clock.advance(PAST_RESUME_WAIT_MS);
   const before = first.effects(), history = (await first.history(jobId)).map((record) => record.state);
   await first.world.close();
   // The restarted seller is a child process, killed once its proof ledger has durably used the proof.
@@ -636,11 +657,11 @@ test('a process killed between the durable claim and the registration leaves the
   assert.deepEqual(r.effects(), before, 'and confirmed and broadcast nothing');
   assert.deepEqual((await r.history(jobId)).map((record) => record.state), history, 'and registered nothing');
   assert.equal(await r.eligibility(jobId), 'never-transmitted');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const replayed = await r.commit(jobId, { resume: { nonce } });
   assert.deepEqual([replayed.status, replayed.body.cause, replayed.buyerClass], [503, 'explicit_resume_used', 'suspended'], JSON.stringify(replayed.body));
   assert.deepEqual(r.effects(), before, 'the replay registered and sent nothing');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   await assertSentOnce(r, jobId, await r.commit(jobId, { resume: true }), { retained, before });
 });
 
@@ -656,7 +677,7 @@ test('set KILL, lose the stop response in a child process, restart both peers, c
   // Both peers start again: the host over the child's files and the node's state, and a new buyer.
   const r = await ownKeyWorld(t, { files: shared.files, stateFile: shared.stateFile, kept });
   rmSync(join(shared.files.dataDirectory, 'KILL'));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const before = r.effects();
   const retry = await r.commit(jobId);
   await assertWithheld(r, jobId, retry);
@@ -678,20 +699,20 @@ test('on the recovery path, proof replay after restart, two concurrent consumers
 
   const expired = await r.commit(jobId, { resume: { expiresAt: r.clock.now() + 1 }, afterSign: () => r.clock.advance(2) });
   assert.deepEqual([expired.status, expired.body.cause, expired.buyerClass, r.ledgerHas(expired.proof)], [503, 'explicit_resume_expired', 'suspended', false], JSON.stringify(expired.body));
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const otherRoute = await r.commit(jobId, { resume: { path: PATHS.payments } });
   assert.deepEqual([otherRoute.status, otherRoute.body.cause, otherRoute.buyerClass, r.ledgerHas(otherRoute.proof)], [503, 'explicit_resume_mismatch', 'suspended', false], 'a proof for another route');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const refused = await r.commit(jobId, { resume: { lane: 'TEST-another-lane' } });
   await assertRefusedBeforeRegister(r, jobId, refused, 'explicit_resume_mismatch', before);
   await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const nonce = JSON.parse(Buffer.from(refused.header, 'base64url').toString('utf8')).payload.nonce;
   const replayed = await r.commit(jobId, { resume: { nonce } });
   assert.deepEqual([replayed.status, replayed.body.cause, replayed.buyerClass], [503, 'explicit_resume_used', 'suspended'], 'a used proof replayed after restart on another signed request');
   assert.deepEqual(r.effects(), before, 'nothing was registered or transmitted');
   assert.equal(await r.eligibility(jobId), 'never-transmitted');
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   // The host's wire refuses a proof naming a job it never admitted with its participant check, before the proof is used.
   const otherJob = await r.commit(jobId, { resume: { jobId: resumeJob(19) } });
   assert.deepEqual([otherJob.status, otherJob.body.cause, otherJob.buyerClass, r.ledgerHas(otherJob.proof)], [503, 'tp1_participant_profile_mismatch', 'suspended', false], 'a proof for another job');
@@ -715,7 +736,7 @@ test('on the recovery path, proof replay after restart, two concurrent consumers
 
   // Two explicit actions with separate valid proofs, for the commitment and the signature route of the job, race: one sends the
   // retained CREATE and the other registers nothing.
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   const actions = [await mintAction(r, jobId, PATHS.commitments), await mintAction(r, jobId, PATHS.commitmentSignature)];
   const raced = await Promise.allSettled(actions.map((action) => r.world.port.artifactAnchor.resumeRetained({ logicalAddress: finalityCommitmentAddress(jobId),
     artifactKind: 'FinalityCommitmentRecord', explicit: action, currentAuthorization: () => true })));
@@ -724,7 +745,7 @@ test('on the recovery path, proof replay after restart, two concurrent consumers
   assert.equal(refusedBeforeRegister(lost), true, `the other action registered nothing: ${lost.code}`);
   assert.deepEqual(r.broadcasts(jobId), [retained], 'one broadcast of the retained CREATE');
   // Once it is included, the job's commitment answers committed, and a fresh proof's repeat uses nothing and sends nothing.
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_RESUME_WAIT_MS);
   assert.deepEqual(COMMITTED(await r.commit(jobId)), [200, 'committed', 'result'], 'the commitment readback reads it');
   const repeat = await r.commit(jobId, { resume: true });
   assert.deepEqual([repeat.status, repeat.body.status, r.ledgerHas(repeat.proof)], [200, 'committed', false], 'a fresh proof after inclusion is not used');

@@ -102,7 +102,7 @@ export function createDevnetDemoArtifactAnchor(options) {
 // options.reconcileApprovals: the policy ledger reconciler, given a read-only inclusion check for each retained CREATE request.
 // options.journalRoom: the wallet journals' room (createWalletJournalRoom), asked before a publication's intent is stored and its approval asked; none when absent.
 // options.withheldReopen: the wallet's {register, reopen, eligibility} for a retained CREATE; a TypeError without them. options.approvedCreateRequests: () => the recorded approved CREATE requests, without which a job's resume refuses; a job's resume asks the wallet view's approveRecorded for a new approval of the matching one.
-function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,evidenceResend,approvedCreateRequests=null,reconcileApprovals=null,journalRoom=null,passiveSource=null,readNetworkInfo=null,domainLatch,manualMode=false},ports={}) {
+function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,signer,buyerAccess=null,now=()=>Date.now(),vetMode:vetModeOption,binding,observeIdentity,runCreate,stopped,qualify,withheldReopen,evidenceResend,approvedCreateRequests=null,reconcileApprovals=null,journalRoom=null,passiveSource=null,readNetworkInfo=null,domainLatch},ports={}) {
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
   if(vetMode===null) throw new TypeError('unsupported Vet mode');
   if(typeof runCreate!=='function') throw new TypeError('runCreate from createSellerCreatePass is required');
@@ -287,7 +287,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       }
       if(!retained||!confirmationDue(retained,now())||retained.hash&&retained.hash!==projection.hash||
         retained.signedTransaction&&JSON.stringify(retained.signedTransaction)!==JSON.stringify(projection)) return false;
-      if(!approvedCreateRequests) return retained.input.artifactKind==='Listing';
+      if(!approvedCreateRequests) return false;
       const lines=await approvalsOf(resumeParts,retained,projection);
       return lines.length>0&&!lines.some(line=>line.closing||line.neverRuns);
     },
@@ -571,7 +571,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
       // Reconcile any kept unsent number before asking the operator, then reconcile lane rows.
-      const held=await reconcileUnsentNumber(resumeParts,{manualMode,excludeHash:supersedes?.hash});
+      const held=await reconcileUnsentNumber(resumeParts,{excludeHash:supersedes?.hash});
       if(held) return held;
       await reconcilePriorSourceLane(mayResendPrior);
       await reconcilePriorWalletLane(supersedes?.hash,mayResendPrior);
@@ -683,7 +683,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           if(unaskedStage==='intent') intent={...intent,asked:true};
         }
         const stage=code==='user_rejected'?'denied':code==='broadcast_rejected'?'rejected':answer?.success===false&&!signed?unaskedStage:'issued';
-        const tries=artifactKind==='Listing'?{}:{confirmationTries:{count:0,lastAt:now()}};
+        // A refusal before any signature has no bytes to confirm. The Vet cleanup accepts only the plain denied row.
+        const tries=artifactKind==='Listing'||(stage==='denied'&&!signed)?{}:{confirmationTries:{count:0,lastAt:now()}};
         await journal.put(keyFor(logicalAddress),{...intent,...tries,stage,error:code ?? 'wallet-response-missing'});
         if(code==='confirm_rejected'&&artifactKind!=='Listing') process.stderr.write(`Seller wallet held. The node refused confirmation of ${artifactKind} at number ${nonce}. Check the balance and fees.\n`);
         if(signed&&code==='user_rejected') return observe(input,{...intent,stage,error:code},undefined,resendOptions);

@@ -12,6 +12,7 @@ import { installNoNetworkTrap } from './helpers/no-network-trap.mjs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import { api, ENDPOINT, evidenceInput, finalization, inWalletPass, jsonResponse, ok, preparedWrite, privateDataDirectory, replayNode, replyTo, restartedWorld,
   runWalletChild, sellerApproval, sellerWalletWorld, setPurchaseAdmission, spyTransactionSignatures, T0 } from './helpers/seller-node-wallet-world.mjs';
+import { answerDropped } from './helpers/dropped-write-node.mjs';
 import { mnemonicSigner, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
 import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
@@ -577,7 +578,7 @@ test('on real confirm/broadcast and recovery egress, revoke a participant or cha
     // The first broadcast's answer is lost: it may have been dispatched.
     loseBroadcastAnswer(world);
     await refusalOf(chain.ensure());
-    world.node.reply = null;
+    answerDropped(world.node);
     const kept = await chain.kept();
     assert.ok(kept, `${label}: the signed bytes are kept`);
     const before = { ...world.effects(), history: await world.history() };
@@ -690,7 +691,7 @@ test('a payment-evidence broadcast with signed bytes retained and evidence older
   const chain = productionChain(world);
   loseBroadcastAnswer(world);
   await refusalOf(chain.ensure());
-  world.node.reply = null;
+  answerDropped(world.node);
   const kept = await chain.kept();
   assert.ok(kept, 'the signed bytes are kept');
   const sent = world.effects();

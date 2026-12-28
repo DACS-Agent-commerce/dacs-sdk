@@ -26,6 +26,52 @@ function assertPaidAndOpen(b, p, label) {
   assert.equal(layers.service, 'not-confirmed', label);
 }
 
+for (const trigger of ['status', 'buyer restart', 'expired delegation']) {
+  test(`a saved first late payment finishes on seller restart before another buyer report after ${trigger}`, async t => {
+    let stop, cut = false;
+    const onEvent = name => {
+      if (name !== 'workSaved' || cut) return;
+      cut = true;
+      writeFileSync(stop, '');
+      throw new Error('TEST stop after saving the payment');
+    };
+    const w = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { nativeOptions: { onEvent } } } });
+    const { b, p, txHash } = w, { sessionCommandCapability, sessionDelegation } = protocolOf(b, p);
+    stop = join(b.native.dataDirectory, 'KILL');
+    w.minute(11);
+    assert.ok(b.now() >= sessionCommandCapability.expiresAt);
+    const before = reports(b).length;
+    await p.call('protocolRecheck');
+    assert.deepEqual(reports(b).slice(before).map(r => r.lookup), [true]);
+    w.minute(12);
+    b.gate(PAYMENTS, 'lose-answer');
+    await outcomeOf(() => p.call('protocolRecheck'));
+    assert.equal(cut, true);
+    assert.deepEqual(reports(b).slice(before).map(r => r.lookup), [true, false]);
+    const saved = b.host.agent().durableSessionOf(p.jobId);
+    assert.equal(saved.nativeEvidenceWork.txHash, txHash);
+    assert.equal(saved.latePaymentReport.includedBefore, sessionDelegation.payload.expiresAt);
+    assert.ok(saved.nativeEvidenceWork.intake.settlementIdentity.includedAt < saved.latePaymentReport.includedBefore);
+    assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+    if (trigger !== 'status') b.restart();
+    w.minute(trigger === 'expired delegation' ? 31 : 13);
+    if (trigger === 'expired delegation') assert.ok(b.now() >= sessionDelegation.payload.expiresAt);
+    assert.equal(b.service.status(b.stored(p.id).accountId, p.id, p.token).operation.status, 'settled_verified');
+    assert.equal(reports(b).length, before + 2);
+    rmSync(stop);
+    await b.host.restart();
+    for (let turn = 0; turn < 600 && !b.host.agent().durableSessionOf(p.jobId).deliveryEvidenceWork?.receipt; turn++) {
+      await new Promise(resolve => setTimeout(resolve, 50));
+    }
+    assert.equal(reports(b).length, before + 2);
+    assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 1, evidenceSent: 1, evidence: 1, deliverable: 1, deliveryEvidence: 1 });
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+    await recheck(b, p);
+    assertReceiptHeld(b, p);
+  });
+}
+
 test('a late report looks up the saved command and sends it again as it is, and a new command is saved only when there is none', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, text = savedReport(b);
   w.minute(31);

@@ -653,3 +653,168 @@ test('a later signed CREATE for the same publication keeps the earlier bytes on 
   assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
   assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
 });
+
+function signedDeliverable({ wallet, capability }) {
+  const jobId = JOB_IDS[0], logicalAddress = 'dacs4:deliverable:' + jobId, programName = logicalToStorageProgramName(logicalAddress);
+  const storageAddress = deriveStorageAddress(wallet.address, programName, 1, '');
+  const profile = capability.profile('https://wallet.test'), { policy, authority } = profile.demoArtifactPublication;
+  const { phase, phaseIndex, policy: deliveryPolicy } = profile.deliveryPublication;
+  const listing = { listingId: 'report', version: 1, contentHash: 'b'.repeat(64) }, agreementHash = 'a'.repeat(64);
+  const report = { reportVersion: '1', kind: 'dacs-chatgpt-plugin/devnet-purchased-report', jobId, agreementHash, listing,
+    title: 'Report', settlementId: 'demos:' + 'c'.repeat(64), producer: wallet.claim, content: { mediaType: 'text/plain; charset=utf-8', text: 'TEST' } };
+  const tx = buildStorageProgramCreatePayload({ from: wallet.address, storageAddress, programName, logicalAddress, signedListing: report, nonce: 1, timestamp: NOW });
+  const { content } = tx;
+  const networkBinding = structuredClone(profile.transportBinding), artifactKind = 'Deliverable', payloadHash = contentHash(report);
+  Object.assign(content, { network: networkBinding.network, chainIdentity: networkBinding.chainIdentity });
+  Object.assign(content.data[1].metadata, { networkBinding, artifactKind, contentHash: payloadHash,
+    artifactBinding: { version: '1', policy, authority, artifactKind, jobId, logicalAddress, writer: wallet.claim },
+    deliveryBinding: { version: '1', profile: deliveryPolicy, jobId, phase, phaseIndex, listing, agreementHash,
+      fulfilmentId: 'TEST-delivery', purchaseAmount: { currency: 'DEM', amount: '2.5' }, payloadHash } });
+  return { ...tx, ...signedTransaction(signedCreateContent(content, { referenceBlock: 1 }), wallet.signHex) };
+}
+
+// Queue recovery after confirmation, while the lease still holds the connection. The first broadcast is then
+// withheld and its failed-row write interrupted. The clock moves across the gap before recovery acquires the lane.
+async function countedDelivery(t, afterSave, stopAtCount = false) {
+  const grants = createReopenGrants();
+  let stamp = 0;
+  const c = await boundedCreateWorld(t, {
+    reopenGrants: { consume: grants.consume }, stamps: { next: () => NOW + c.elapsedMs + (++stamp) },
+    wrap: journal => ({ ...journal, async put(key, value) {
+      await journal.put(key, value);
+      if (value.stage === 'broadcast-started' && value.storageWriteReopened) await afterSave(c, key, value);
+    } }),
+  });
+  const { world } = c, tx = signedDeliverable(world);
+  c.referenceBlock = 1;
+  const lease = await world.lease(), confirmed = await world.confirm(tx);
+  const [{ operationId }] = await c.records(tx), scope = { operationId, lane: world.laneKey, hash: tx.hash };
+  const recovery = reasonOf(world, tx);
+  await c.owner.queued();
+  c.putFault = (_key, value) => {
+    if (value.stage === 'broadcast-started' && (value.storageWriteTries.count === 0 || stopAtCount)) c.stopped = true;
+    if (value.stage !== 'failed') return false;
+    c.stopped = false;
+    c.elapsedMs = GAP;
+    return true;
+  };
+  await assert.rejects(world.broadcast(lease, confirmed, tx.hash), { code: 'writes_stopped' });
+  assert.equal(await recovery, 'not_sent_again');
+  c.stopped = false;
+  c.restart();
+  c.elapsedMs += GAP;
+  c.answer = message => message === 'getNetworkInfo' ? envelope(200, releaseNetworkInfo(), null) : undefined;
+  const rows = () => rowsOf(c.journal, c.world, tx);
+  const [intent, lane] = await rows();
+  assert.deepEqual(intent, lane);
+  assert.deepEqual([intent.stage, intent.storageWriteTries], ['broadcast-started', { count: 1, lastAt: NOW + GAP }]);
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+  const reopen = () => c.world.capability.reopenWithheldBroadcast({
+    capability: grants.register({ ...scope, operationClass: 'job-create', currentAuthorization: () => true }),
+    signRpc: async message => c.world.wallet.signHex(message),
+  });
+  return { c, tx, rows, scope, reopen };
+}
+
+for (const stop of [false, true]) {
+  test('a counted Deliverable saves both rows and sends its retained bytes once' + (stop ? ' after a stop at the save and restart' : ''), async t => {
+    const saves = [], sent = [];
+    const { c, tx, rows, scope, reopen } = await countedDelivery(t, async (current, key, row) => {
+      saves.push({ key, row, pair: await rows() });
+      if (stop && saves.length === 1) current.stopped = true;
+    }, !stop);
+    c.nodeHook = (message, call) => { if (message === 'broadcastTx') sent.push(JSON.stringify(call.data.response.data.transaction)); };
+    if (stop) {
+      await assert.rejects(reopen(), { code: 'writes_stopped' });
+      assert.equal(c.calls.broadcastTx, 0);
+      c.stopped = false;
+      c.restart();
+      c.elapsedMs += GAP;
+      const [intent, lane] = await rows();
+      assert.deepEqual(intent, lane);
+      assert.deepEqual([intent.stage, intent.failure, intent.storageWriteTries.count], ['failed', { withheld: true }, 1]);
+      assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+    }
+    assert.equal((await reopen()).result, 200);
+    assert.equal(saves.length, stop ? 2 : 1);
+    for (const [i, { key, row, pair }] of saves.entries()) {
+      assert.equal(key, intentKey(tx));
+      assert.deepEqual(pair, [row, row]);
+      assert.deepEqual(row.storageWriteTries, { count: 1, lastAt: NOW + (2 + i) * GAP });
+    }
+    assert.deepEqual(sent, [JSON.stringify(tx)]);
+    c.restart();
+    c.elapsedMs += DAY;
+    const [intent, lane] = await rows();
+    assert.deepEqual(intent, lane);
+    assert.deepEqual([intent.stage, intent.storageWriteTries.count, intent.storageWriteReopened], ['broadcast-accepted', 1, true]);
+    await assert.rejects(reopen(), { code: 'outcome_unknown' });
+    assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+    assert.equal(c.calls.broadcastTx, 1);
+  });
+}
+
+test('a counted Deliverable with no dispatch answer after the paired save stays held across restart', async t => {
+  const { c, tx, rows, scope, reopen } = await countedDelivery(t, () => { throw new Error('TEST-stop-after-save'); });
+  await assert.rejects(reopen(), /TEST-stop-after-save/);
+  c.restart();
+  c.elapsedMs += DAY;
+  const [intent, lane] = await rows();
+  assert.deepEqual(intent, lane);
+  assert.deepEqual([intent.stage, intent.storageWriteTries.count, intent.storageWriteReopened], ['broadcast-started', 1, true]);
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'earlier-possible');
+  await assert.rejects(reopen(), { code: 'outcome_unknown' });
+  assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
+  assert.equal(c.calls.broadcastTx, 0);
+});
+
+test('a single-key save of a counted row keeps its order and a split count holds the Deliverable', async t => {
+  const { c, tx, rows, scope, reopen } = await countedDelivery(t);
+  const [intent, lane] = await rows();
+  const changed = { ...intent, storageWriteTries: { ...intent.storageWriteTries, count: 2 } };
+  for (const value of [{ ...changed, storageWriteReopened: true }, changed]) {
+    await c.journal.withWalletLock(scope.lane, () => c.journal.put(intentKey(tx), value));
+    assert.deepEqual(await rows(), [value, lane]);
+  }
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'unavailable');
+  await assert.rejects(reopen(), { code: 'outcome_unknown' });
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+});
+
+for (const [cut, last] of [
+  ['a refused recovery confirmation', 'recovery-confirm-unknown'],
+  ['a stop after the count', 'dispatch-unknown'],
+  ['a refusal at the last check', 'recovery-dispatch-withheld'],
+]) {
+  test('a possible first send stays on readback after ' + cut, async t => {
+    const grants = createReopenGrants(), c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume } });
+    const tx = signedDeliverable(c.world), lease = await c.world.lease();
+    c.referenceBlock = 1;
+    c.nodeHook = message => { if (message === 'broadcastTx') throw new Error('TEST-lost-answer'); };
+    await assert.rejects(c.world.broadcast(lease, await c.world.confirm(tx), tx.hash), error => error.cause?.message === 'TEST-lost-answer');
+    c.nodeHook = null;
+    c.elapsedMs = GAP;
+    const rejected = last === 'recovery-confirm-unknown';
+    if (rejected) c.answer = message => message === 'confirmTx' ? confirmation(tx, { valid: false }) : undefined;
+    c.putFault = (_key, value) => {
+      if (!rejected && (last === 'dispatch-unknown' ? value.storageWriteTries?.count === 1 : value.storageWriteResends === 1)) c.stopped = true;
+      return false;
+    };
+    assert.equal(await reasonOf(c.world, tx), rejected ? 'resend_not_confirmed' : 'not_sent_again');
+    c.stopped = false;
+    c.restart();
+    const [intent, lane] = await rowsOf(c.journal, c.world, tx);
+    assert.deepEqual(intent, lane);
+    assert.deepEqual([intent.stage, intent.storageWriteTries.count, intent.storageWriteResends],
+      ['broadcast-started', 1, last === 'recovery-dispatch-withheld' ? 1 : undefined]);
+    const records = await c.records(tx);
+    assert.equal(records.at(-1).state, last);
+    const scope = { operationId: records[0].operationId, lane: c.world.laneKey, hash: tx.hash };
+    assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'earlier-possible');
+    await assert.rejects(c.world.capability.reopenWithheldBroadcast({
+      capability: grants.register(scope), signRpc: async message => c.world.wallet.signHex(message),
+    }), { code: 'outcome_unknown' });
+    assert.deepEqual(c.calls, { confirmTx: last === 'dispatch-unknown' ? 1 : 2, broadcastTx: 1 });
+  });
+}

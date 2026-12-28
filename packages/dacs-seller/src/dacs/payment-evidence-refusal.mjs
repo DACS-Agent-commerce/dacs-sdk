@@ -25,7 +25,8 @@ const buyerError = error => error.code === BUSY ? { code: BUSY, message: BUSY }
   : error.approvalWait === undefined ? error : { code: error.code, message: error.message };
 
 export function heldNativeEvidence(work, read) {
-  return { status: read.disposition === 'rejected' ? 'rejected' : 'held', reason: read.reason ?? 'native-evidence-readback-incomplete',
+  // Payment is verified and saved. A contradictory read blocks delivery while the buyer can still ask again.
+  return { status: 'held', reason: read.reason ?? 'native-evidence-readback-incomplete',
     ...(work.anchorError ? { anchorError: buyerError(work.anchorRetryError ?? work.anchorError) } : {}),
     ...(work.anchorRetryError ? { anchorRefusal: buyerError(work.anchorError) } : {}), ...(work.reconcileError ? { reconcileError: buyerError(work.reconcileError) } : {}),
     evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash, intake: 'pinned-SDK-verified-on-owned-fixture', readback: read.disposition,

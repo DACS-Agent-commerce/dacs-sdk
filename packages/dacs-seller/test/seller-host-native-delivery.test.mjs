@@ -233,7 +233,8 @@ const report = (change = {}) => ({ agreement, settlementId }) => ({ reportVersio
 // signs and keeps the CREATE, then fails before it is broadcast; 'refuse-broadcast' signs and keeps it and the node refuses it (see refusedCreates);
 // 'ask-unanswered' ends the operator's ask unanswered before anything is signed, 'sign-then-ask-unanswered' after the CREATE is signed
 // and kept, and 'refuse-then-ask-unanswered' after the node refused the signed CREATE.
-async function world(t, { guardedDelivery = true, deliveryJournal = false, buyerRequirement = null, agentTransform = null, deliverableProducer = null, schemaUrl = true, reconcile = true, projectionReader = true, sellerPresentation = null, deliverableExtension = {}, deliverySchemaVerifier = undefined, maxJobs = 10000, deliveryEvidenceEnabled = false, compatibilityObserver = true, idempotentArtifacts = true, omitExpectedSize = false, buyerAccessOptions = { openBuyerAccess: true }, contextSessionState = () => null, hostOptions = {}, deadlineSecAfterCommit } = {}) {
+async function world(t, { guardedDelivery = true, deliveryJournal = false, buyerRequirement = null, agentTransform = null, deliverableProducer = null, schemaUrl = true, reconcile = true, projectionReader = true, sellerPresentation = null, deliverableExtension = {}, deliverySchemaVerifier = undefined, maxJobs = 10000, deliveryEvidenceEnabled = false, compatibilityObserver = true, idempotentArtifacts = true, omitExpectedSize = false, buyerAccessOptions = { openBuyerAccess: true }, contextSessionState = () => null, hostOptions = {}, deadlineSecAfterCommit, walletClock = false } = {}) {
+  // `walletClock`: the wallet's journal runs on the host's clock, as the shipped session's does.
   // Armed by the 'reservation-before-work' cut: the next payment claim is reserved and then lost before any work, as by a process that
   // died there. The 'work-before-completion' cut loses the response of the claim whose work is done, so nothing completes it.
   let lostBeforeWork = false, lostBeforeCompletion = false;
@@ -461,7 +462,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     signedCreates.set(logicalAddress, node.create(sellerKey, { logicalAddress, artifact, artifactKind: 'SettlementEvidence' }));
     written.set(logicalAddress, clone(artifact));
   };
-  const openJournal = (file = 'wallet-journal.sqlite') => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, file),
+  const openJournal = (file = 'wallet-journal.sqlite') => seller.createPaymentEvidenceWalletJournal({ path: join(walletDirectory, file), ...(walletClock ? { now: () => clock() } : {}),
     signCreate: async ({ logicalAddress, artifact, artifactKind }) => {
       effects.signCreate.push(logicalAddress);
       const fault=faults.signCreate.shift();
@@ -2410,7 +2411,7 @@ test('a permit that was read and carries another authorization stays refused', a
   await claimWithoutDelivery(w, p, tx);
   editPermits(w, (state) => { for (const { selected, consumed } of Object.values(state.records)) (consumed?.claim ?? selected).authorization.railRegistryVersion += 1; });
   const refused = await p.claim(tx);
-  assert.deepEqual([refused.status, refused.reason], ['rejected', 'seller_native_evidence_permit_mismatch'], shown(refused));
+  assert.deepEqual([refused.status, refused.readback, refused.reason], ['held', 'rejected', 'seller_native_evidence_permit_mismatch'], shown(refused));
   assert.equal(w.createsAt(deliverableOf(p)), 0, 'nothing is delivered');
 });
 
@@ -2434,7 +2435,7 @@ test('a retained signed projection that parses and differs from the one on chain
     work.publicSignedProjectionJson = JSON.stringify(projection);
   });
   const refused = await p.claim(tx);
-  assert.deepEqual([refused.status, refused.reason], ['rejected', 'seller_native_evidence_projection_bytes_mismatch'], shown(refused));
+  assert.deepEqual([refused.status, refused.readback, refused.reason], ['held', 'rejected', 'seller_native_evidence_projection_bytes_mismatch'], shown(refused));
   assert.equal(w.createsAt(deliverableOf(p)), 0, 'nothing is delivered');
 });
 

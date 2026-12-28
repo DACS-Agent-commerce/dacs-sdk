@@ -763,6 +763,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const permit = () => { admittedScope(mode, input.jobId); permitted(authorize); };
     const kept = await keptWithApproval(input, permit, async (observed, ahead) => {
       permit();
+      preparedDelivery.checkReplacement(input, replacements.live(input.logicalAddress), observed.observedFate);
       const found = await liveFor(input, observed);
       const scope = admittedScope(mode, input.jobId) ?? (resume && mode === 'direct' ? preparedDelivery.scope(input, journalId, markers, found) : null);
       const send = markers.sendDecision(input, found, scope, replacements.ended);
@@ -806,7 +807,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     }
     const { logicalAddress, txHash } = request, before = heldRowToClear(request);
     if (before.outcome !== undefined) return { status: before.outcome, txHash };
-    const checked = await fate({ txHash, signedTransaction: before.row.signed_transaction, nonce: Number(before.row.nonce) });
+    const checked = await fate({ logicalAddress, txHash, signedTransaction: before.row.signed_transaction,
+      nonce: Number(before.row.nonce), superseded: before.row.superseded_at });
     if (checked.alive && !checked.applied) throw Object.assign(new Error(`the held signed CREATE ${txHash} is not proven applied or unable to execute${checked.reason ? `: ${checked.reason}` : ''}; it stays held`), { code: 'held_write_still_live' });
     const outcome = checked.applied ? 'applied' : 'superseded';
     return locked(() => {

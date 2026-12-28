@@ -9,7 +9,7 @@ const { jsonResponse, ok } = await import('./seller-node-wallet-world.mjs');
 const { buyerDriver, purchaseWorld } = await import('./cli-start-purchase-world.mjs');
 const { brief } = await import('./claim-moments.mjs');
 const { deliverableAddress, paymentEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
-const { recordedReads } = await import('../../../dacs-client/test/helpers/tp1-node-fixture.mjs');
+const { networkInfo, recordedReads } = await import('../../../dacs-client/test/helpers/tp1-node-fixture.mjs');
 
 const RAIL = 'demos-native:DEM', PAYMENT_PHASE = 2;
 // More blocks than a signed write's 11-block execution window and 5-block margin.
@@ -39,11 +39,21 @@ export { brief };
 function advancingChain(world) {
   const { node } = world, failed = new Map(), chain = { head: 1, first: () => undefined };
   const failedIn = (blockNumber) => [...failed].filter(([, block]) => block === blockNumber).map(([hash]) => hash);
-  // A block above the scripted ones, in the recorded shape: it lists the writes the node included there and those it recorded there as failed.
-  const block = (number) => {
+  // A block above the scripted ones, in the recorded shape: it lists the writes the node included there and those it recorded there as
+  // failed, or has the time and transactions of `own`.
+  const block = (number, own = {}) => {
     const { response } = JSON.parse(recordedReads.reads.find((read) => read.message === 'getBlockByNumber').rawAnswer);
     const included = [...node.applied.values()].filter((transaction) => node.blockOf(transaction) === number).map(({ hash }) => hash);
-    return { ...response, number, hash: node.blockHash(number), content: { ...response.content, previousHash: node.blockHash(number - 1), ordered_transactions: [...included, ...failedIn(number)] } };
+    return { ...response, number, hash: node.blockHash(number), content: { ...response.content, ordered_transactions: [...included, ...failedIn(number)], ...own, previousHash: node.blockHash(number - 1) } };
+  };
+  // The world answers the buyer's Agreements and transfers in blocks of their own, before `node.reply`. They belong to this chain: they get
+  // its hashes, every recorded column and the envelope of a node's reply.
+  const { fetch } = node;
+  node.fetch = async (url, init) => {
+    const answer = await fetch(url, init), call = JSON.parse(init?.body ?? 'null')?.params?.[0];
+    if (call?.message !== 'getBlockByNumber' || call.data.blockNumber <= PAYMENT_PHASE) return answer;
+    const { response } = await answer.clone().json();
+    return response === null || 'proposer' in response ? answer : jsonResponse(ok(block(call.data.blockNumber, response.content)));
   };
   const previous = node.reply;
   node.reply = async (row) => {
@@ -53,6 +63,8 @@ function advancingChain(world) {
       if (body?.status === 'failed') failed.set(body.hash, body.blockNumber);
       return answer;
     }
+    // A node of the build with the execution window also names the fork that never applies a listed hash again.
+    if (call?.message === 'getNetworkInfo' && node.version === '1.0.0-rc.33') return jsonResponse(networkInfo(node, { nonceEnforcement: { activated: true, activationHeight: 0 } }));
     if (call?.message === 'getLastBlockNumber') return jsonResponse(ok(chain.head));
     if (call?.message === 'getBlockByNumber' && (failedIn(call.data.blockNumber).length > 0 || (call.data.blockNumber > PAYMENT_PHASE && call.data.blockNumber <= chain.head))) return jsonResponse(ok(block(call.data.blockNumber)));
     // A write the node did not find, searched through its head.
@@ -74,6 +86,7 @@ function advancingChain(world) {
  * - `pay(order)`: the buyer's payment request for the order, over its one transfer, after the chain confirmed more blocks; resolves the
  *   host's `{ status, body }`;
  * - `restart()`: closes the seller and starts it again over the same data directory and chain;
+ * - `later(ms)`: moves the clock; the buyer reads the seller's discovery again and goes on with its orders;
  * - `answerFirst(reply)`: `reply(row)` sees each node request before the scripted node and may answer it;
  * - `addresses(order)`: `{ paymentRecord }`, the logical address of the order's payment record;
  * - `broadcasts(address)`: the writes for that address the seller sent to the node;
@@ -86,14 +99,16 @@ export async function startedSeller(t, { deployment = null } = {}) {
   let seller = await world.start();
   // The buyer reads the commitment back through the seller that runs now. A receipt reader names its chain.
   const { chainIdentity } = seller.walletSession.readCommitmentReceipt;
-  const buyer = await buyerDriver(world, { host: seller.host, binding: seller.binding, walletSession: {
+  const jobs = [], buyerNow = () => buyerDriver(world, { host: seller.host, binding: seller.binding, walletSession: {
     readCommitmentReceipt: Object.assign((...args) => seller.walletSession.readCommitmentReceipt(...args), { chainIdentity }),
     artifactAnchor: { readRetained: (query) => seller.walletSession.artifactAnchor.readRetained(query) },
   } });
+  let buyer = await buyerNow();
   return {
     async committed() {
-      const { jobId } = await buyer.agree(buyer.newJobId()), answer = await buyer.commit(jobId);
+      const job = await buyer.agree(buyer.newJobId()), { jobId } = job, answer = await buyer.commit(jobId);
       assert.equal(answer.body?.status, 'committed', `the order is committed: ${brief(answer)}`);
+      jobs.push(job);
       return jobId;
     },
     async pay(order) {
@@ -106,6 +121,11 @@ export async function startedSeller(t, { deployment = null } = {}) {
       await seller.close();
       seller = await world.start();
       buyer.moveTo(seller.host);
+    },
+    async later(ms) {
+      world.wall.offsetMs += ms;
+      buyer = await buyerNow();
+      for (const job of jobs) buyer.adopt(job);
     },
     answerFirst: (reply) => { chain.first = reply; },
     addresses: (order) => ({ paymentRecord: paymentEvidenceAddress(order, RAIL, PAYMENT_PHASE) }),

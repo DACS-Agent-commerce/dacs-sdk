@@ -6,6 +6,7 @@
 // The end of a session decides who may continue. Only the seller's records and authenticated reads establish what was done.
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, inspectWireOperation, resumeAcceptedRequest } from '@kynesyslabs/dacs/wire';
+import { isFinalPaymentAnswer } from './seller-agent.mjs';
 import { preparedDelivery } from './prepared-delivery.mjs';
 import { sellerPayment } from './seller-payment-continuation.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
@@ -23,7 +24,7 @@ const FIRST_WAIT_MS = 60_000, LONGEST_WAIT_MS = 3_600_000;
  * has ended; it never rejects. One payment is finished at a time. The host's stop
  * or close ends the pass before its next payment, and inside a payment before its next signature or send.
  */
-export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork, hostClosing = () => false }) {
+export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, trackWork, releaseUnits, hostClosing = () => false }) {
   const finished = new Set(), waits = new Map();
   let running = null;
   const assertRunning = () => {
@@ -102,16 +103,29 @@ export function createOpenPaymentPass({ agent, wire, commands, finishAccepted, t
         return current?.state === 'pending' && current.attempt === view.attempt && current.requestHash === view.requestHash &&
           current.binding === view.binding && current.leaseUntil === view.leaseUntil && prepare();
       } : undefined;
-      await preparedDelivery.run(jobId, () => commands.sessionEnded(jobId, wire.now()),
-        () => finishAccepted({ ...accepted, recover, recoverPending }, Buffer.from(wireBody, 'utf8'), body));
+      await finishAccepted({ ...accepted, recover, recoverPending }, Buffer.from(wireBody, 'utf8'), body);
       return;
     }
   };
   const pass = async () => {
+    for (const report of agent.latePaymentReports?.() ?? []) {
+      const { jobId } = report;
+      if (finished.has(jobId) || isWaiting(jobId, wire.now())) continue;
+      assertRunning();
+      try {
+        if (inspectWireOperation(wire.journal, { seller: wire.signer.claim, jobId, path: DACS_SELLER_HTTP_PATHS.payments }).state !== 'none') continue;
+        waitBeforeRetry(jobId);
+        const answer = await agent.submitLatePayment({ ...report, recoverOnly: true, claimable: () => { assertRunning(); return true; } });
+        if (isFinalPaymentAnswer(answer)) { releaseUnits(jobId); finished.add(jobId); waits.delete(jobId); }
+      } catch (error) {
+        assertRunning();
+        tellHeld(jobId, JSON.stringify(refusalIdentity(error)));
+      }
+    }
     for (const jobId of commands.jobs()) {
       if (finished.has(jobId)) continue;
       assertRunning();
-      try { await finish(jobId); } catch (error) {
+      try { await preparedDelivery.run(jobId, () => commands.sessionEnded(jobId, wire.now()), () => finish(jobId)); } catch (error) {
         assertRunning();
         const reason = JSON.stringify(refusalIdentity(error));
         if (agent.firstDiagnostic(jobId, reason)) writeDiagnosticLine(`seller-payment: an open payment was not finished: ${reason}`);

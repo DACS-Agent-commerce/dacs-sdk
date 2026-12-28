@@ -72,6 +72,27 @@ test('a prepared request with an unknown hash keeps the wallet through the whole
   assert.deepEqual([w.row(id), await w.planOf(id), saves.length, w.wallet.requests], [held, plan, 0, 0]);
 });
 
+test('an ended purchase gives the next step for its saved Agreement CREATE', async t => {
+  const { protocolView } = await import('../src/dacs/protocol-purchases.mjs?wallet-flow');
+  const { w, id } = await retiredRequest(t);
+  w.reopen();
+  const saved = w.row(id);
+  const next = (status, change) => protocolView({ ...saved, status, state: { protocol: { ...saved.state.protocol, ...change } } }).next;
+  for (const status of ['cancelled', 'expired', 'terms_changed', 'agreement_rejected']) {
+    assert.match(next(status), /Do not sign or send the Agreement CREATE again/);
+    assert.match(next(status), /re-check the original request.*retireUnsentAgreementPlan/);
+    assert.match(next(status, { walletAnchor: undefined }), /Do not sign or send/);
+    assert.match(next(status, { walletAnchor: undefined, walletAnchorClaimed: false }), /Prepare a new purchase/);
+    assert.match(next(status, { walletAnchorClaimed: false }), /Check any unused Agreement CREATE plan/);
+    assert.match(next(status, { walletAnchor: null }), /request is closed.*repeat retireUnsentAgreementPlan/);
+    assert.match(next(status, { walletAnchorReceipt: {} }), /read back.*nothing more to sign/);
+    const failed = { walletAnchorFailure: { blockNumber: 7 } };
+    assert.match(next(status, failed), /failed in block 7.*Nothing was paid to the seller.*prepare a new purchase/);
+    assert.match(next(status, { ...failed, nativePaymentLaneIssued: true }), /may have been sent.*do not pay again/);
+  }
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [0, 0]);
+});
+
 test('every other host answer keeps the wallet held and says what is missing', async (t) => {
   const s = await retiredRequest(t), { w, id, host } = s;
   await expectUnknown(s);
@@ -278,7 +299,8 @@ test('a signed CREATE that never ran keeps the wallet until its closing block na
   w.wallet.referenceBlock = CLOSING;
   await w.submit(id);
   const plan = await w.planOf(id), [{ hash, content }] = w.node.created, { nonce } = content, key = 'devnet/native-transfer/' + hash;
-  const { receipt, ...row } = await w.journal.get(key), block = { number: content.reference_block + 100, hash: 'b'.repeat(64) };
+  const row = { ...await w.journal.get(key) }, block = { number: content.reference_block + 100, hash: 'b'.repeat(64) };
+  delete row.receipt;
   const ended = { ...plan, stage: 'never-included', retirement: { reason: 'signed-create-ended', proof: { hash, nonce, neverExecuted: true } } };
   const held = async closing => {
     await w.journal.put(key, { ...row, stage: 'failed', failure: { blockNumber: block.number, nonceFence: nonce - 1 }, closing });

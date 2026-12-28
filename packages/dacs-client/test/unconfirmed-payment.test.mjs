@@ -2,11 +2,13 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
-const deadline = NOW + 1000;
+const deadline = NOW + 3 * 60_000;
 const txHash = 'a1'.repeat(32);
+const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
 const shown = {
   code: 'pay-dem-unconfirmed-after-deadline',
   message: "Your payment was sent but can't be confirmed yet. Don't pay again. Your wallet stays locked. Check again with this transaction hash.",
@@ -24,11 +26,13 @@ async function purchase(t, options = { deadline }) {
   });
   const answer = (kind) => {
     const saved = coords(), content = transferContent(saved);
-    const observation = { status: 'included', txHash, payer: saved.from, payee: saved.target, amountOs: saved.amountOs, blockNumber: 7 };
+    const observation = { status: 'included', execution: 'executed', nonce: saved.expectedNonce,
+      txHash, payer: saved.from, payee: saved.target, amountOs: saved.amountOs, blockNumber: 7 };
     if (kind === 'unreadable') delete content.nonce;
     if (kind === 'other') observation.status = 'invalid';
-    if (kind === 'not-found' || kind === 'unavailable') observation.status = kind;
-    w.node.answer(txHash, { observation, body: { hash: txHash, status: kind === 'failed' ? 'failed' : 'confirmed', blockNumber: 7, content } });
+    if (['not-found', 'unavailable', 'failed'].includes(kind)) observation.status = kind;
+    const body = { hash: txHash, status: kind === 'failed' ? 'failed' : 'confirmed', blockNumber: 7, content };
+    w.node.answer(txHash, { observation: withTransaction(observation, body), body });
   };
   return { w, p, coords, status, portal, verify, answer };
 }
@@ -41,7 +45,11 @@ function assertOpen(s, result, outcome, late) {
   for (const view of [result.verification, s.status(), s.portal()]) {
     assert.deepEqual(view.unconfirmedPayment, late ? shown : undefined);
   }
-  for (const view of [s.status(), s.portal()]) assert.equal(view.next === shown.message, late);
+  for (const view of [s.status(), s.portal()]) {
+    if (outcome === 'awaiting_inclusion' || outcome === 'chain_unavailable') {
+      assert.equal(view.next, late ? `${waiting} ${shown.message}` : waiting);
+    } else assert.equal(view.next === shown.message, late);
+  }
 }
 
 async function settle(s, recheck = false) {

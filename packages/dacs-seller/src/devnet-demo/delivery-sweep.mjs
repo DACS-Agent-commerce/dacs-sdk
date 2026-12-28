@@ -2,7 +2,7 @@
 // starts with empty proofs. Only the anchor can match a read to its signed history.
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { deadRefusedCreate, isDeadRefusedCreate, isProvenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
+import { deadRefusedCreate, isDeadRefusedCreate, isProvenUnsignedAbsence, mayPublishAgain } from '../dacs/native-dem-delivery-consumer.mjs';
 
 const passes = new AsyncLocalStorage();
 const held = reason => { throw Object.assign(new Error(reason), { code: 'indeterminate' }); };
@@ -59,15 +59,25 @@ async function review(anchor, retained, answer, nextNumber) {
     await checkBudget(anchor, pass.session, artifactKind, prior);
     const number = await nextNumber(prior);
     if (number !== prior.transaction.content.nonce) held('the delivery write needs its original account number');
-    pass.proofs.set(logicalAddress, { prior: canonicalize(prior), hash: contentHash(artifact) });
+    const history = canonicalize(prior), previous = pass.proofs.get(logicalAddress);
+    if (previous && previous.prior !== history) held('the retained delivery history changed');
+    pass.proofs.set(logicalAddress, { prior: history, hash: contentHash(artifact), signed: isDeadRefusedCreate(answer) });
     return deadRefusedCreate('the delivery write is absent through its execution window', logicalAddress);
   } catch (error) {
     return { status: 'indeterminate', reason: String(error?.message ?? 'the delivery proof is unavailable').slice(0, 240), noResend: true };
   }
 }
 
-function proven(read, address, hash) {
-  return isDeadRefusedCreate(read) && typeof hash === 'string' && passes.getStore()?.proofs.get(address)?.hash === hash;
+function proven(read, address, hash, projection, binding) {
+  const proof = passes.getStore()?.proofs.get(address);
+  if (!isDeadRefusedCreate(read) || typeof hash !== 'string' || proof?.hash !== hash) return false;
+  if (!binding) return true;
+  const prior = JSON.parse(proof.prior), op = projection?.content?.data?.[1], metadata = op?.metadata;
+  return proof.signed && mayPublishAgain(read, address) && typeof prior.hash === 'string' && projection?.hash === prior.hash
+    && metadata?.logicalAddress === address && metadata.artifactKind === 'Deliverable' && metadata.contentHash === hash
+    && canonicalize(metadata.deliveryBinding ?? null) === canonicalize(binding)
+    && canonicalize(projection.content.data) === canonicalize(prior.transaction.content.data)
+    && projection.content.nonce === prior.transaction.content.nonce;
 }
 
 // The same signed storage records must be present at preparation and under the approval.

@@ -6,10 +6,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { createPaymentCreateMarkers } from '../src/dacs/payment-create-markers.mjs';
-import { retainedCreate } from './helpers/payment-retained-create.mjs';
+import { retainedCreate as prepareCreate } from './helpers/payment-retained-create.mjs';
 import { delivered, paymentStore, pending, suspended } from './helpers/payment-command-store.mjs';
 
 const refused = { code: 'session_scope_refused', status: 403 };
+const retainedCreate = host => prepareCreate(host, undefined, 'delegated');
 async function unanswered(t, file) {
   const host = paymentStore(file);
   t.after(() => host.db.close());
@@ -640,7 +641,7 @@ test('the next resume reads the retained CREATE after one send', async t => {
   const retained = { signedTransaction: 'TEST-retained', txHash: scope.hash };
   db.exec('CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT); CREATE TABLE creates (logical_address TEXT, tx_hash TEXT, superseded_at INTEGER)');
   const markers = createPaymentCreateMarkers({ db, table: 'creates', journalId: scope.operationId });
-  markers.keepPrepared(input, retained.txHash);
+  markers.keepPrepared(input, retained.txHash, 'delegated');
   db.prepare('INSERT INTO creates VALUES (?, ?, NULL)').run(scope.lane, retained.txHash);
   const broadcasts = [], reads = [];
   controls.retained = async () => {
@@ -667,7 +668,8 @@ test('the next resume reads the retained CREATE after one send', async t => {
   assert.deepEqual(reads, [scope, null]);
   assert.deepEqual(broadcasts, [retained]);
   assert.deepEqual(markers.sendDecision(input, held, null, 'delegated'), { readback: true });
-  assert.equal(JSON.parse(db.prepare('SELECT value FROM journal_meta').get().value).disposition, 'sending');
+  const marker = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get('payment-create:' + scope.lane);
+  assert.equal(JSON.parse(marker.value).disposition, 'sending');
   assert.equal(db.prepare('SELECT count(*) AS n FROM creates').get().n, 1);
   assert.deepEqual([row('payment').resumedBy, row('payment').state, row('owner').state], ['owner', 'resuming', 'pending']);
   check(['payment', 'owner'], [503]);

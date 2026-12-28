@@ -1,5 +1,5 @@
 // D16 launch review: buyer verification settles only an executed transfer.
-// An included observation is not enough: the fresh canonical body must be
+// An included observation is not enough: the observed canonical body must be
 // confirmed, carry the requested hash and observed block, and agree with any
 // source readback. Anything else settles nothing, records no consumed nonce
 // and keeps the same hash for readback. The source SQLite store is passed as
@@ -13,10 +13,11 @@ import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 import { createPurchaseService } from '../src/purchases.mjs';
 import { createCoordinateStore } from '../src/dacs/wallet-transactions.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 import { nodeProjectedNonce } from '../src/dacs/chain.mjs';
 const store={transaction,isUniqueViolation},purposes={APPROVE_PURCHASE:'approve-purchase'};
 const CHAIN='f'.repeat(64), WALLET='0x'+'a'.repeat(64), PAYEE='0x'+'7'.repeat(64), HASH='1'.repeat(64), AMOUNT='2500000000';
-const INCLUDED={status:'included',payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10};
+const INCLUDED={status:'included',execution:'executed',nonce:7,payer:WALLET,payee:PAYEE,amountOs:AMOUNT,blockNumber:10};
 const NATIVE_TERMS={protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',nativePayment:'native-dem-once-after-public-agreement-and-fixture-commitment',sellerAgreementProjection:'public-signed-create'}};
 // The purchase's own payment as the node lists it: only this content, failed, proves that the payment failed.
 const OWN_PAYMENT={type:'native',from:WALLET,from_ed25519_address:WALLET,to:PAYEE,amount:AMOUNT,nonce:7,data:['native',{nativeOperation:'send',args:[PAYEE,AMOUNT]}]};
@@ -25,9 +26,11 @@ function world(t,{observation=INCLUDED,body={},native=false,classifier,settlemen
  t.after(()=>{db.close();rmSync(dir,{recursive:true,force:true});});
  const ops=createOperationStore({db,handoffSecret:'TEST-'.repeat(8)}),coordinates=createCoordinateStore({db}),reads=[];
  db.prepare('INSERT INTO accounts (id,auth_issuer,auth_subject,created_at) VALUES (?,?,?,?)').run('TEST-buyer','TEST','TEST-buyer',new Date().toISOString());
+ const transactionBody=hash=>({hash,status:'confirmed',blockNumber:10,content:OWN_PAYMENT,...body});
  const chain={network:'testnet',pinnedIdentity:CHAIN,rpcOrigin:'https://rpc.invalid',evidenceMode:'TEST-stub',networkIdentity:async()=>({identity:CHAIN,mode:'public-chain-read'}),
-  async observeTransfer(hash){reads.push('observe');return {...observation,txHash:hash};},
-  async getTransaction(hash){reads.push('body');return {hash,status:'confirmed',blockNumber:10,content:{from:WALLET,from_ed25519_address:WALLET,nonce:7},...body};}};
+  async observeTransfer(hash){reads.push('observe');const seen={...observation,txHash:hash};
+   return seen.status==='included'?withTransaction(seen,transactionBody(hash)):seen;},
+  async getTransaction(hash){reads.push('body');return transactionBody(hash);}};
  const terms={buyer:{wallet:WALLET},seller:{payee:PAYEE,claim:'TEST-seller'},price:{amountOs:AMOUNT,amount:'2.5'},listing:{listingId:'TEST-listing',version:1,contentHash:CHAIN},network:'testnet',rail:'demos-native:DEM',domain:{network:'testnet',rail:'demos-native:DEM',mode:'public-chain-read',chainIdentity:CHAIN},...(native?NATIVE_TERMS:{})};
  const op=ops.createIdempotent({accountId:'TEST-buyer',kind:'purchase',idempotencyKey:'TEST-once',request:{},status:'broadcast_reported',terms,termsHash:CHAIN,expiresAt:new Date(Date.now()+3600000).toISOString()}).operation;
  coordinates.save({operationId:op.id,kind:'native-dem-transfer',network:'testnet',from:WALLET,nonceFence:6,expectedNonce:7,target:PAYEE,amountOs:AMOUNT,payload:{content:{nonce:7}}});
@@ -137,7 +140,8 @@ for(const [name,payer] of [['missing',{from:undefined,from_ed25519_address:undef
 for(const [name,content,reason] of [['another nonce',{nonce:'8'},'transaction nonce is not the pre-saved expected nonce'],
  ['another payer',{from_ed25519_address:'0x'+'b'.repeat(64)},'payer is not the approved buyer wallet']]) {
  test(`node2-shaped body: a readable ${name} still rejects the pointer`,async t=>{
-  const w=world(t,{body:{content:{...node2Body(HASH).content,...content}}}),{operation,verification}=await w.verify();
+  const observation={...INCLUDED,nonce:Number(content.nonce??7),payer:content.from_ed25519_address??WALLET};
+  const w=world(t,{observation,body:{content:{...node2Body(HASH).content,...content}}}),{operation,verification}=await w.verify();
   assert.equal(verification.outcome,'pointer_rejected');assert.deepEqual(verification.mismatches,[reason]);
   assert.equal(operation.status,'payment_uncertain');assert.equal(w.state().coordinate.reportedTxHash,null);
   assert.equal(w.state().consumed,0);

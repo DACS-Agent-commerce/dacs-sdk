@@ -1,5 +1,6 @@
 // The explicit resume of a withheld seller or buyer Vet CREATE on the context route, over the production seller host in its
 // orchestrator Vet mode. Each Vet is withheld by re-applying the client's purchase hold as the node answers its confirmation.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
 import { join } from 'node:path';
@@ -13,10 +14,12 @@ import { PAST_LEASE_MS, REOPEN_POINTS, approvedLines, assertRefusedBeforeRegiste
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
 const { sellerContextScopeHash } = await import('../src/dacs/seller-transport-auth.mjs');
-const { losingNode, spendNumber } = await import('./helpers/lost-write-node.mjs');
+const { losingNode, passWindow, spendNumber } = await import('./helpers/lost-write-node.mjs');
 const { withDatabase } = await import('./helpers/delegated-custody-fixture.mjs');
 
 const RESUME_TEST = { timeout: 300_000 };
+// The first wait between two confirmations of the same signed CREATE; each later one is twice as long.
+const CONFIRMATION_WAIT_MS = 600_000;
 const PROOF_LIFETIME_MS = 30_000;
 // The two Vets the orchestrator writes for a job, in their order: the seller's own, then the buyer's.
 const VETS = Object.freeze([
@@ -65,8 +68,9 @@ test('in the host\'s orchestrator Vet mode, a first context request whose seller
 });
 
 test('through the context route over the real host in orchestrator Vet mode, a re-hold-withheld seller Vet and buyer Vet each keep the accepted admission running; an ordinary recovery or one with a refused proof sends nothing, and the next context request remains held or returns the stored refusal', RESUME_TEST, async (t) => {
+  const deployment = windowDeployment(t);
   for (const [index, vet] of VETS.entries()) {
-    const r = await ownKeyWorld(t, { vetResume: true });
+    const r = await ownKeyWorld(t, { vetResume: true, deployment });
     const jobId = resumeJob(205 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     const before = r.effects();
@@ -82,6 +86,7 @@ test('through the context route over the real host in orchestrator Vet mode, a r
 });
 
 test('for each seller and buyer Vet, on a live accepted recovery attempt under its job effect mutex, a lane-hook action minted by the real wire verifier with a signed agreementHash different from the accepted row\'s contextScopeHash is consumed at admit and then refuses explicit_resume_mismatch at the anchor before registration; a separately changed accepted-row binding or scope hash refuses at the provider before admit with the proof unconsumed; both send nothing; matching re-hold route recovery answers 200, the next readback reads present and the job-resume pass broadcasts the retained transaction once', RESUME_TEST, async (t) => {
+  const deployment = windowDeployment(t);
   for (const [index, vet] of VETS.entries()) {
     // The capability's resume member as the test composes it: the live route calls it from its recovery attempt's `run` callback with
     // that attempt's `writable` check and `signal`, the accepted row's scope hash and the request's own admission. With `change` set,
@@ -97,7 +102,7 @@ test('for each seller and buyer Vet, on a live accepted recovery attempt under i
       attempts.push({ label: changed.label, writable: options.writable(), aborted: options.signal?.aborted === true });
       return provider.resumeWithheldVet(changed.body ?? given, { ...options, expectedAgreementHash: changed.expectedAgreementHash ?? options.expectedAgreementHash, admitResume });
     };
-    r = await ownKeyWorld(t, { vetResume });
+    r = await ownKeyWorld(t, { vetResume, deployment });
     jobId = resumeJob(210 + index);
     const withheld = await withheldVet(r, jobId, vet), { body, retained } = withheld;
     address = withheld.address;
@@ -136,8 +141,9 @@ test('for each seller and buyer Vet, on a live accepted recovery attempt under i
 });
 
 test('for each seller and buyer Vet, while its CREATE is withheld a new seller CREATE is refused indeterminate; after one authorized re-hold resume, a repeat, a fresh-proof retry after refusal and two concurrent explicit recoveries register and broadcast no second transaction and make no new signature', RESUME_TEST, async (t) => {
+  const deployment = windowDeployment(t);
   for (const [index, vet] of VETS.entries()) {
-    const r = await ownKeyWorld(t, { vetResume: true });
+    const r = await ownKeyWorld(t, { vetResume: true, deployment });
     const jobId = resumeJob(215 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     // The next seller CREATE, another job's Vet, is refused as indeterminate while this one is withheld.
@@ -198,14 +204,16 @@ async function recoveryAnswers(t) {
 }
 
 test('in manual approval mode, an explicit context resume of a withheld seller Vet, and separately of a withheld buyer Vet, asks the operator to approve the retained bytes again: a declined approval answers 503 seller_stopped with cause approval_required and sends nothing, and an approved one sends the identical retained transaction once and records one new approved ledger line for those exact bytes', RESUME_TEST, async (t) => {
+  const deployment = windowDeployment(t);
   for (const [index, vet] of VETS.entries()) {
     let operatorSays = true;
-    const r = await ownKeyWorld(t, { vetResume: true, operator: async () => operatorSays });
+    const r = await ownKeyWorld(t, { vetResume: true, deployment, operator: async () => operatorSays });
     const jobId = resumeJob(250 + index);
     const { address, body, retained } = await withheldVet(r, jobId, vet);
     const [first, ...others] = approvedLines(r, address);
     assert.deepEqual(others, [], `${vet.name}: the withheld attempt's own approval is the one recorded for its CREATE`);
     operatorSays = false;
+    r.clock.advance(CONFIRMATION_WAIT_MS);
     const before = r.effects();
     const declined = await r.send(PATHS.context, jobId, body, { resume: true, address });
     assert.deepEqual([declined.status, declined.body.error, declined.body.cause], [503, 'seller_stopped', 'approval_required'], `${vet.name}: ${JSON.stringify(declined.body)}`);
@@ -213,7 +221,7 @@ test('in manual approval mode, an explicit context resume of a withheld seller V
     assert.equal(await r.eligibility(jobId, address), 'never-transmitted');
     assert.equal(approvedLines(r, address).length, 1, `${vet.name}: the declined ask recorded no approval`);
     operatorSays = true;
-    r.clock.advance(PAST_LEASE_MS);
+    r.clock.advance(2 * CONFIRMATION_WAIT_MS);
     await assertWithheld(r, jobId, await r.send(PATHS.context, jobId, body), address);
     r.clock.advance(PAST_LEASE_MS);
     // The resume asks once more and the operator approves: one new approved line for the exact bytes of the first approval.
@@ -225,14 +233,15 @@ test('in manual approval mode, an explicit context resume of a withheld seller V
 });
 
 test('for each seller and buyer Vet, a release of the job\'s context that begins while its explicit resume awaits the node, at the first node request after the reopen recorded its dispatch and at the reopen\'s final authority read, and a sweep of the job at that final read, revoke that resume: its last check before the broadcast refuses and nothing is sent for the ended context', RESUME_TEST, async (t) => {
-  const observed = [], expected = [];
+  const observed = [], expected = [], deployment = windowDeployment(t);
   const cases = [...REOPEN_POINTS.map((point) => ({ point, end: 'release' })), { point: 'authority', end: 'sweep' }];
   for (const [index, vet] of VETS.entries()) {
     for (const [at, { point, end }] of cases.entries()) {
       let provider = null, ending = null;
-      const r = await ownKeyWorld(t, { vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
+      const r = await ownKeyWorld(t, { deployment, vetResume: (composed) => { provider = composed; return composed.resumeWithheldVet; } });
       const jobId = resumeJob(270 + 3 * index + at);
       const { address, body } = await withheldVet(r, jobId, vet);
+      r.clock.advance(CONFIRMATION_WAIT_MS);
       const before = r.effects();
       // The release or sweep revokes the job's running work as it is called; its durable end completes on its own.
       const armed = await atReopen(r, jobId, address, point, () => { ending = end === 'release' ? provider.release({ jobId }) : provider.sweep((ended) => ended === jobId); });
@@ -339,10 +348,12 @@ test('a first context request whose Vet CREATE may have left keeps its row and s
   }
 });
 
-test('the proof that another transaction used the account number of a Vet CREATE that may have left ends the start on its next repeat: nothing is signed or sent in its place, the slot is released, and a later repeat is refused as an ended job', RESUME_TEST, async (t) => {
-  const r = await resumeHostWorld(t), jobId = resumeJob(260), { send, spend, made } = await lostVetAnswer(r, jobId, VETS[0]);
+test('once another transaction used the account number of a Vet CREATE that may have left, only the proof that this CREATE can never run ends the start on its next repeat: nothing is signed or sent in its place, the slot is released, and a later repeat is refused as an ended job', RESUME_TEST, async (t) => {
+  const r = await resumeHostWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(260), { send, spend, made } = await lostVetAnswer(r, jobId, VETS[0]);
   spend();
-  // The seller's next write, of another job, finds that transaction as it settles the earlier CREATE.
+  const first = made();
+  await passWindow(r.node, async () => assert.deepEqual([await send(), made(), rowOf(r, jobId)], [UNDECIDED, first, ['running', null, 'live']], 'the used number ends nothing'));
+  // The seller's next write, of another job, proves that the earlier CREATE can never run as it settles it.
   const next = await r.firstContext(resumeJob(261));
   assert.equal(next.answer.status, 200, JSON.stringify(next.answer.body));
   const before = made();

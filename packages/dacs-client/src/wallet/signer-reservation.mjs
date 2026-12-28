@@ -344,8 +344,8 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       const signed = keptDomain === undefined ? { txHash, inputDigest, projectionText } : { txHash, inputDigest, projectionText, signatureDomain: keptDomain };
       validateSigned(signed, signer, active.nonce);
       // Only a new evidence signature carries positive evidence that dispatch has never started.
-      if (active.keyCall) check(liveCalls.delete(reservation) && active.keyCall.closing === null, 'key call no longer current');
       const { keyCall, ...bound } = active;
+      if (keyCall) check(liveCalls.delete(reservation) && keyCall.closing === null, 'key call no longer current');
       return { ...bound, signed, ...(active.operation === 'payment-evidence' ? { unsentHash: txHash } : {}) };
     });
   }
@@ -369,16 +369,18 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    */
   const noteReferenceBlock = (reservation, block) => saveReferenceBlock(reservation, block, false);
   // Only for the adapter already holding the lane and signer locks through dispatch.
-  const noteReferenceBlockLocked = (reservation, block) => saveReferenceBlock(reservation, block, true);
-  async function saveReferenceBlock(reservation, referenceBlock, locked) {
+  const noteReferenceBlockLocked = (reservation, block, finalDispatch) => saveReferenceBlock(reservation, block, true, finalDispatch);
+  async function saveReferenceBlock(reservation, referenceBlock, locked, finalDispatch = false) {
     check(isCount(referenceBlock), 'invalid reference block');
     return update(reservation, ({ active }) => {
       check(active.signed !== null && active.signed.closed === undefined, 'open signed bytes required');
-      if (referenceBlock <= (active.signed.referenceBlock ?? -1)) return UNCHANGED;
+      if (referenceBlock <= (active.signed.referenceBlock ?? -1)) {
+        return finalDispatch ? { ...active, finalDispatch: active.signed.txHash } : UNCHANGED;
+      }
       const next = { ...active, signed: { ...active.signed, referenceBlock } };
       if (active.operation === 'payment-evidence') {
         const signedAt = JSON.parse(active.signed.projectionText).content.reference_block;
-        if (referenceBlock >= signedAt + EXECUTION_WINDOW_BLOCKS) next.finalDispatch = active.signed.txHash;
+        if (finalDispatch || referenceBlock >= signedAt + EXECUTION_WINDOW_BLOCKS) next.finalDispatch = active.signed.txHash;
         delete next.unsentHash;
       }
       return next;

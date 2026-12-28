@@ -6,7 +6,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 import { orchestratorFixture, assertPresent, blocked, address, BUYER, SELLER, OTHER, JOB } from './helpers/vet-orchestrator-fixture.mjs';
 import { fixture as counterpartyFixture } from './helpers/bilateral-vet-fixture.mjs';
 
@@ -24,6 +24,8 @@ async function issuedWorld({ pendingReads = Infinity, onSleep = () => {} } = {})
   const sleeps = [], reads = [], recoveries = [];
   const w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock,
     sleep: async (ms) => { sleeps.push(ms); clock += ms; onSleep(sleeps.length); } });
+  // The seller keeps the operator's approval of each CREATE; a recovery check needs it.
+  recordCommitmentApprovals(w);
   w.source.observeBinding = async () => {};
   w.source.binding = async ({ hash }) => { reads.push(hash); return { disposition: reads.length > pendingReads ? 'included' : 'pending' }; };
   w.source.recoverStorageWrite = async ({ signedTransaction }) => { recoveries.push(signedTransaction.hash); return { resent: false }; };

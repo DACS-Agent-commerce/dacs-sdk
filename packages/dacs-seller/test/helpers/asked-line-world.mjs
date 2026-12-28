@@ -39,8 +39,9 @@ export function walletKey() {
  * block and uses its number. `blockHash(n)` is each block's hash, `forks` what the node reports, `build` its qualified build, and
  * `connectionId` and `identity` those of its connection. `answer(message, data, count)` may give a read's response instead (`count` is how
  * often this message was read, from 1) or throw; `reads` lists the messages read. `reads()` for createNeverSignedProof is `source`.
+ * With `searched` a build with the window answers for a transaction it does not hold as 1.0.0-rc.33 does: 404 with the last block it searched.
  */
-export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {}) {
+export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1, searched = false } = {}) {
   const included = new Map(), counts = new Map();
   const chain = { head, number, forks: { ...FATE_FORKS }, build: null, connectionId: randomUUID(), identity: sourceBinding.chainIdentity, reads: [], answer: () => undefined,
     blockHash: (block) => (block === 0 ? sourceBinding.chainIdentity : block.toString(16).padStart(64, '0')),
@@ -64,6 +65,11 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {
     counts.set(message, count);
     chain.reads.push(message);
     const own = await chain.answer(message, data, count);
+    if (own === undefined && searched && Object.hasOwn(chain.forks, 'referenceBlockRoom10') && !included.has(data?.hash)) {
+      const absent = { result: 404, require_reply: false }, checkedThroughBlock = chain.head;
+      if (message === 'getTransactionStatus') return Response.json({ ...absent, response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+      if (message === 'getTxByHash') return Response.json({ ...absent, response: null, extra: { reason: 'not_found', checkedThroughBlock } });
+    }
     // A body the node does not have, as the node answers it.
     if (own === undefined && message === 'getTxByHash' && !included.has(data.hash)) return Response.json({ ...envelope('error'), result: 400 });
     return Response.json(envelope(own === undefined ? answers[message](data) : own));
@@ -87,12 +93,12 @@ export function scriptedChain({ head = REFERENCE_BLOCK, number = NONCE - 1 } = {
  * - `saveSigned(tx, operationId, states)`: puts the signed bytes of `tx` in the history, as `operationId` saved them, and the later `states`
  *   of that transaction, by default a confirmation and a broadcast that were started.
  */
-export async function askedLineSeller(t, { named = true, asked = true } = {}) {
+export async function askedLineSeller(t, { named = true, asked = true, searched = false } = {}) {
   const directory = await realpath(await mkdtemp(join(tmpdir(), 'TEST-asked-line-')));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'ledger'), stateLock = await acquireSellerStateLock(directory);
   t.after(() => stateLock.release());
-  const key = walletKey(), chain = scriptedChain(), history = [], clock = { now: T0 };
+  const key = walletKey(), chain = scriptedChain({ searched }), history = [], clock = { now: T0 };
   const purchase = (jobId) => ({ jobId, seller: key.claim, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding, agreementHash: 'e'.repeat(64), amountOs: '1000000000',
     paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
   const requestOf = (options = {}) => requestFor({ nonce: NONCE, walletAddress: key.address, writer: key.claim, artifact: { producer: key.claim }, ...options });

@@ -29,6 +29,7 @@ import { createWriteBudget } from './journal-write-budget.mjs';
 import { inspectJournal } from './journal-inspection.mjs';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
 import { nativeWalletLaneKey } from './effect-history.mjs';
+import { savingReopen } from './not-sent-refusal.mjs';
 import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
 import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 
@@ -336,12 +337,13 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return { text, bytes };
   };
 
-  // The initial broadcast intent under its own wallet lock also records the lane.
+  // The initial broadcast and an explicit reopen under their own wallet lock also record the lane.
   // Readback, recovery and ordinary single-key writes keep their own ordering.
   function broadcastLane(key, value) {
     if (value?.stage !== 'broadcast-started' || key !== `devnet/native-transfer/${value.hash}`
         || !value.networkBinding || value.signedTransaction?.hash !== value.hash || !value.signedTransaction?.content?.from
-        || value.closing !== undefined || value.storageWriteResends !== undefined || value.storageWriteTries?.count > 0) return null;
+        || value.closing !== undefined || value.storageWriteResends !== undefined
+        || (value.storageWriteTries?.count > 0 && !savingReopen(value))) return null;
     const lane = nativeWalletLaneKey(value.networkBinding, value.signedTransaction.content.from);
     return held.getStore()?.has(lane) ? checkKey(lane) : null;
   }

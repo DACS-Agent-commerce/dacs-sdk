@@ -51,7 +51,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     if (call.extra === 'confirmTx') {
       confirms.push(call.data.hash);
       if (confirm === 'silent') return neverAnswered(signal);
-      return answer({ data: { valid: confirm === 'accept', gas_operation: null, transaction: call.data } });
+      return answer({ data: { valid: confirm === 'accept', reference_block: call.data.content.reference_block, gas_operation: null, transaction: call.data } });
     }
     if (call.extra === 'broadcastTx') {
       const txHash = call.data.response.data.transaction.hash;

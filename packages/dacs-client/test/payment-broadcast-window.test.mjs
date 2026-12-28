@@ -158,6 +158,34 @@ for (const stage of ['broadcast-started', 'broadcast-answered']) {
   });
 }
 
+for (const mode of ['400', '404']) {
+  test(`a ${mode} transaction lookup without a searched height keeps the payment held`, async t => {
+    const world = await issued(t, 'broadcast-answered'), { w, p, request, chain, rows, cancel } = world;
+    chain.later(11);
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    const held = await rows();
+    assert.deepEqual(held.map(row => row.closing.block.number), [111, 111]);
+    chain.later(16);
+    chain.notFoundMode = mode;
+    const { readNode } = w;
+    let lookups = 0;
+    w.readNode = (message, data) => {
+      if (message === 'getTxByHash' && data.hash === request.hash) {
+        lookups++;
+        if (mode === '404') return Response.json({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found' } });
+      }
+      return readNode(message, data);
+    };
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    assert.ok(lookups > 0);
+    await assert.rejects(cancel(), { code: 'invalid_state' });
+    assert.deepEqual(await rows(), held);
+    await staysLocal(world);
+    await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), { code: 'unresolved_payment' });
+    assert.equal(w.sends(), 0);
+  });
+}
+
 test('a payment stopped between a pass start and its end closes only when no earlier dispatch lacked an end', async t => {
   const cases = [
     ['earlier confirm missing end, broadcast-started unknown', 'broadcast-started', 'confirm-missing', 'dispatch-unknown', true],
@@ -613,7 +641,19 @@ for (const cut of ['mark', 'block', 'failure']) {
     const [lane, saved] = await rows();
     assert.notDeepEqual(lane, saved);
     assert.deepEqual(lane.signedTransaction, saved.signedTransaction);
+    assert.equal(saved.storageWriteReferenceBlock, 100);
+    if (cut === 'mark') {
+      assert.equal(Object.hasOwn(lane, 'storageWriteReferenceBlock'), false);
+      for (const storageWriteReferenceBlock of [-1, Number.MAX_SAFE_INTEGER + 1]) {
+        const invalid = { ...saved, storageWriteReferenceBlock };
+        await w.durable.put(intent, invalid);
+        assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+        assert.deepEqual(await rows(), [lane, invalid]);
+      }
+      await w.durable.put(intent, saved);
+    }
     for (const change of [{ nonce: lane.nonce + 1 }, { networkBinding: { ...lane.networkBinding, pinVersion: 'other' } },
+      { storageWriteReferenceBlock: 99 },
       { signedTransaction: { ...lane.signedTransaction, signature: null } }, { failure: { withheld: true } }]) {
       const other = { ...lane, ...change };
       const laneKey = nativeWalletLaneKey(w.native.source.pins, request.address);
@@ -637,5 +677,7 @@ for (const cut of ['mark', 'block', 'failure']) {
     const { next } = w.service.status(w.accountId, p.operationId, p.token);
     assert.equal(next, 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.');
     assert.equal(w.sends(), 0);
+    const following = await w.issue('TEST-next', { createNonce: 2 });
+    assert.equal(w.operation(following).status, 'payment_handoff');
   });
 }

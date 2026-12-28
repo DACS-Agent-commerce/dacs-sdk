@@ -171,6 +171,14 @@ export function storageWriteFateBlocks(
 
   function checkChain(number: number, block: Record<string, unknown>, content: Record<string, unknown>): void {
     if (!onChain(block) || !onChain(content)) mismatch(`block ${number} belongs to another chain`);
+    // Both the linked scan and the resumable scan compare against a canonical hash.
+    const entries = content.ordered_transactions;
+    if (!Array.isArray(entries)) mismatch(`block ${number} cannot be read`);
+    const hashes = Array.from(entries, (tx: unknown) => {
+      if (typeof tx !== "string" || !/^(?:0x)?[0-9a-f]{64}$/i.test(tx)) mismatch(`block ${number} cannot be read`);
+      return tx.slice(-64).toLowerCase();
+    });
+    if (hashes.some((tx, i) => tx !== entries[i])) content.ordered_transactions = hashes;
   }
 
   function identify(connection: unknown, info: Record<string, unknown>, rule: string): void {

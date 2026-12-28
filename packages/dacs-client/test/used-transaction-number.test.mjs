@@ -8,6 +8,7 @@ import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
+import { withTransaction } from '../src/dacs/transfer-record.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
@@ -43,7 +44,10 @@ async function openWorld(t, { cancelled = true, slotProof = false } = {}) {
       feeCeilingOs: PAID_WRITE_FEE_CEILING_OS, config: { demAmountEncoding: 'os-string', nonceSlotProof: 'account' } });
   }
   const earlier = reserve(w, next, 'TEST-earlier');
-  if (cancelled) assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: earlier.operationId })).cancelled, true);
+  if (cancelled) {
+    assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: earlier.operationId })).cancelled, true);
+    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] });
+  }
   return { w, next, earlier };
 }
 
@@ -57,8 +61,13 @@ const walletUse = (w, hash) => [{ from_address: w.wallet.address, network: 'test
 // The node holds `hash` as `purchase`'s confirmed transfer, signed by the wallet, with members replaced.
 function lands(w, purchase, hash, { observation = {}, body = {}, content = {} } = {}) {
   const coords = saved(w, purchase);
-  w.node.answer(hash, { observation: { status: 'included', txHash: hash, payer: coords.from, payee: coords.target, amountOs: coords.amountOs, blockNumber: 7, ...observation },
-    body: { hash, status: 'confirmed', blockNumber: 7, content: { ...transferContent(coords), ...content }, ...body } });
+  const amountOs = observation.amountOs ?? coords.amountOs;
+  const transfer = { ...transferContent({ ...coords, amountOs }), ...content };
+  const confirmed = { hash, status: 'confirmed', blockNumber: 7, content: transfer };
+  const seen = { status: 'included', txHash: hash, payer: transfer.from_ed25519_address, payee: coords.target, amountOs,
+    blockNumber: 7, execution: 'executed', nonce: transfer.nonce, ...observation };
+  // The last read can disagree with the transaction the observer authenticated.
+  w.node.answer(hash, { observation: withTransaction(seen, seen.status === 'failed' ? null : confirmed), body: { ...confirmed, ...body } });
 }
 const MISMATCH = { observation: { amountOs: '7' } };
 const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a native transfer' } };

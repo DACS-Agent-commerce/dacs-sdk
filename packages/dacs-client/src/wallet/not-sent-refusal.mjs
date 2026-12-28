@@ -26,11 +26,17 @@ export function notSentRefusal(error) {
 /** Whether `error` or a link of its `cause` chain (at most eight links) was marked by markNotSent. */
 export const wasNotSent = (error) => notSentRefusal(error) !== undefined;
 
+// Only the issued object being saved by this pass can pair a counted intent with its lane.
+const reopening = new WeakSet();
+export const savingReopen = (value) => reopening.has(value);
+
 // The journal commits the intent and lane together. Both reads must show this write absent.
 // A different finished write can still occupy the lane. An unreadable row keeps the pass uncertain.
 export async function saveBroadcastRows(journal, intent, lane, issued) {
   try {
-    await journal.put(intent, issued);
+    if (issued.storageWriteReopened === true) reopening.add(issued);
+    try { await journal.put(intent, issued); }
+    finally { reopening.delete(issued); }
   } catch (error) {
     try {
       if (await journal.get(intent) === undefined) {

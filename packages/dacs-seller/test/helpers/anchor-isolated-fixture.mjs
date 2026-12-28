@@ -36,9 +36,9 @@ export async function anchorFixture({journal=memoryJournal(),sourceJournal=memor
  // controls.runCreate, controls.stopped and controls.withheldReopen (optional): the runCreate, the host stop check and the
  // wallet's withheld-broadcast reopen of anchors opened after they are set. controls.approvedCreateRequests (optional) is the
  // anchor's reader of recorded approvals; controls.approveRecorded (optional) the wallet's new approval of one of them, which
- // by default gives a hold.
+ // by default gives a hold. controls.evidenceResend (optional) answers whether kept payment evidence may go out again.
  const open=()=>withPassDefaults(assembleArtifactAnchor({runCreate:controls.runCreate??passThroughRunCreate,stopped:controls.stopped??(()=>false),qualify:input=>controls.qualify(input),
-  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,readNetworkInfo:controls.readNetworkInfo,approvedCreateRequests:controls.approvedCreateRequests??null,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
+  withheldReopen:Object.hasOwn(controls,'withheldReopen')?controls.withheldReopen:unreachableReopen(),sourceCapability:source,journal,buyerAccess,readNetworkInfo:controls.readNetworkInfo,approvedCreateRequests:controls.approvedCreateRequests??null,evidenceResend:controls.evidenceResend,walletFactory:()=>({getPublicAccount:()=>({address:owner}),getWriteProfile:()=>({demoArtifactPublication:{policy:DEVNET_DEMO_ARTIFACT_POLICY}}),guardsSigning:controls.guardsSigning!==false,
   // As the operator custody wallet: approveAhead captures the request and awaits the operator's approval (controls.approval),
   // then the write's own check runs; a refusal is its answer, an acceptance a hold. The request run on that hold asks the
   // write's check again before anything is signed; a request without a hold is approved and checked in the request.
@@ -70,7 +70,7 @@ export function recordCommitmentApprovals(w) {
   const debit={storageFeeDem:'1',sellerAmountDem:'0',sdkGasDem:'1',networkFeeDem:'1',rpcFeeDem:'0',additionalFeeDem:'0',totalDem:'3',totalOs:'3000000000',note:'TEST'};
   const request={method:'sendTransaction',address:w.owner,content:{kind:'devnet-demo-artifact-storage-create',artifactKind:m.artifactKind,jobId,owner:w.seller,wallet:w.owner,
    logicalAddress:m.logicalAddress,storageAddress:c.to,programName:create.programName,contentHash:m.contentHash,envelopeHash:m.envelopeHash,exactStorageBytes:JSON.stringify(create.data),
-   exactCreate:JSON.stringify(create),nonce:c.nonce,timestamp:c.timestamp,network:c.network,chainIdentity:c.chainIdentity,debit}};
+   exactCreate:JSON.stringify(create),...(m.deliveryBinding?{deliveryBinding:m.deliveryBinding}:{}),nonce:c.nonce,timestamp:c.timestamp,network:c.network,chainIdentity:c.chainIdentity,debit}};
   decisions.push({request,approved:true,approvalHash:core.sha256Hex(JSON.stringify(request))});
  };
  w.controls.approvedCreateRequests=async()=>structuredClone(decisions);

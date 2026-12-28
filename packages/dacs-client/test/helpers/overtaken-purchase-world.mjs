@@ -52,6 +52,11 @@ function createNode(signHex) {
     node.calls.push(message);
     await node.before(message);
     if (node.down) throw new Error('TEST the node is down');
+    if (node.notFoundMode === '404' && !known.has(call.data?.hash)) {
+      const checkedThroughBlock = node.head;
+      if (message === 'getTransactionStatus') return Response.json({ result: 404, response: { state: 'unknown', checkedThroughBlock }, require_reply: false, extra: { reason: 'not_found' } });
+      if (message === 'getTxByHash') return Response.json({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock } });
+    }
     if (message === 'getTxByHash' && !known.has(call.data.hash)) return Response.json({ result: 400, response: 'error', require_reply: false, extra: null });
     return Response.json({ result: 200, response: answers[message](call), require_reply: false, extra: null });
   };

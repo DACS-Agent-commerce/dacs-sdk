@@ -91,7 +91,11 @@ test('signer-reservation checks a write signed before the switch in its saved fo
   const bare = signedFor(), saved = { activated: false, chainId: null };
   const inactiveDomain = signatureDomainFromNetworkInfo(inactiveInfo()), activeDomain = signatureDomainFromNetworkInfo(activeInfo(1337, 105));
   const bound = await reservations.bindSigned(await reserveAndApprove(reservations), { ...bare, signatureDomain: inactiveDomain });
-  const closed = await reservations.recordClosingBlock(await reservations.closeSigned(bound), { number: 111, hash: 'c'.repeat(64) });
+  const build = '1.0.0-rc.33', block = { number: 111, hash: 'c'.repeat(64) };
+  const marked = await reservations.closeSigned(bound);
+  await assert.rejects(reservations.recordClosingBlock(marked, block), { code: 'signer_reservation_invalid' });
+  assert.deepEqual(await reservations.current(signer), marked);
+  const closed = await reservations.recordClosingBlock(marked, block, build);
   assert.deepEqual(closed.active.signed.signatureDomain, saved);
 
   // A row that names the new form for the earlier signature is refused and stays held.
@@ -108,7 +112,10 @@ test('signer-reservation checks a write signed before the switch in its saved fo
   const held = await later.current(signer);
   assert.deepEqual(held, closed);
   await assert.rejects(later.reserve(args('TEST-evidence-b')), { code: 'signer_lane_busy' });
-  const ended = await later.retireNeverExecuted(held, { status: 'never-executed', txHash: bare.txHash, projectionText: bare.projectionText, numberUsedBy: null });
+  const proof = { status: 'never-executed', txHash: bare.txHash, projectionText: bare.projectionText, numberUsedBy: null };
+  await assert.rejects(later.retireNeverExecuted(held, proof), { code: 'signer_execution_unproven' });
+  assert.deepEqual(await later.current(signer), held);
+  const ended = await later.retireNeverExecuted(held, { ...proof, build });
   assert.equal(ended.active, null);
 
   const approved = await reserveAndApprove(later);

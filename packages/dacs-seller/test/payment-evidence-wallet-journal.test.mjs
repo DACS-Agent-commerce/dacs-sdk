@@ -9,9 +9,9 @@ import DatabaseSync from 'better-sqlite3';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createPaymentEvidenceWalletJournal } from '../src/index.mjs';
+import { createDeliverableWalletJournal, createPaymentEvidenceWalletJournal } from '../src/index.mjs';
 import { evidenceResendCheck, isPaymentEvidenceWalletJournalPair } from '../src/dacs/payment-evidence-wallet-journal.mjs';
-import { evidenceInput, keepUncheckedCreate, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
+import { deliverableInput, evidenceInput, keepUncheckedCreate, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { sdkRegeneratesSignedCreate, sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 
 const CRASH_CHILD = fileURLToPath(new URL('./helpers/payment-evidence-wallet-crash.mjs', import.meta.url));
@@ -947,6 +947,40 @@ async function keepHeldCreate(w) {
   w.chain.signed[kept.hash] = kept.content.nonce;
   return { input, kept, ask: { logicalAddress: input.logicalAddress, txHash: kept.hash } };
 }
+for (const [kind, create, table] of [
+  ['evidence', createPaymentEvidenceWalletJournal, 'evidence_creates'],
+  ['Deliverable', createDeliverableWalletJournal, 'deliverable_creates'],
+]) {
+  test(`clearHeldWrite saves the reader's proof for a held ${kind} CREATE`, async t => {
+    const w = wallet(t), delivery = deliverableInput(w.input().writer);
+    const input = kind === 'evidence' ? w.input() : { ...delivery, artifact: delivery.report, artifactKind: kind };
+    const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: HELD_FEE });
+    const ask = { logicalAddress: input.logicalAddress, txHash: kept.hash };
+    const proof = { block: { number: 111, hash: 'ab'.repeat(32) }, build: '1.0.0-rc.33' };
+    const reads = [];
+    const journal = create({
+      path: w.path, readNetworkInfo: async () => w.network.answer, readAccountNonce: async () => 0,
+      signCreate: () => assert.fail('unexpected signature'), broadcast: () => assert.fail('unexpected broadcast'),
+      readTransactionState: async ({ txHash }) => {
+        reads.push(txHash);
+        return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false, proof };
+      },
+    });
+    t.after(() => journal.close());
+    keepUncheckedCreate(w.path, table, input, kept);
+    const cleared = await journal.clearHeldWrite(ask);
+    assert.deepEqual(cleared, { status: 'superseded', txHash: kept.hash });
+    assert.deepEqual(await journal.clearHeldWrite(ask), cleared);
+    assert.deepEqual(reads, [kept.hash]);
+    const db = new DatabaseSync(w.path, { readonly: true });
+    try {
+      const mark = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(`never-executed:${kept.hash}`);
+      assert.deepEqual(JSON.parse(mark.value).proof, proof);
+      assert.ok(db.prepare(`SELECT superseded_at FROM ${table} WHERE tx_hash = ?`).get(kept.hash).superseded_at !== null);
+    } finally { db.close(); }
+  });
+}
+
 test('clearHeldWrite supersedes a held evidence CREATE the chain can no longer execute, and the address is signed anew', async (t) => {
   const w = wallet(t), journal = w.open(); t.after(() => journal.close());
   const { input, kept, ask } = await keepHeldCreate(w);

@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
-import {anchorFixture,recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const jobs=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
@@ -80,7 +80,8 @@ test('a retained CREATE holds the next job until its own proof is saved',async()
  const again=async()=>{
   const answer=await w.publish(w.open(),jobs[0]);
   assert.equal(answer.status,'indeterminate');
-  assert.match(answer.reason,new RegExp(`^the CREATE ${hash} stays held and is not signed again`));
+  assert.equal(answer.reason, `the CREATE ${hash} stays held until its own chain proof is available`);
+  assert.equal(answer.noResend, true);
  };
  await again();
  assert.equal(w.captured.length,1);

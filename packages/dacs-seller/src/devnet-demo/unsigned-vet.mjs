@@ -67,7 +67,9 @@ export function endedVetWrite(decisions, retained, key, owner, canonicalize) {
   const denied = stage === 'denied' && error === 'user_rejected';
   const nonceChanged = stage === 'unsigned' && error === 'nonce-lane-changed';
   if (!denied && !nonceChanged && (stage !== 'intent' || Object.hasOwn(retained, 'error'))) return false;
-  if (Object.keys(retained).some(name => !['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error'].includes(name))
+  // The mark `asked` is saved after an approval and before the last checks. The approval's own closed end, required below, says whether the key was asked.
+  if (Object.hasOwn(retained, 'asked') && (denied || retained.asked !== true)) return false;
+  if (Object.keys(retained).some(name => !['input', 'inputHash', 'transaction', 'signatureDomain', 'stage', 'error', 'asked'].includes(name))
     || !retained.signatureDomain || inputHash !== digest(canonicalize(input))
     || transaction?.signature !== null || transaction.hash !== '') return false;
   const { content } = transaction, create = content.data[1], binding = create.metadata.artifactBinding;

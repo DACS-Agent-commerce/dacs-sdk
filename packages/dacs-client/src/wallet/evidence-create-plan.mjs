@@ -1,7 +1,6 @@
 // The plan of one payment-evidence CREATE: its content, its approval request, its debit and the check of the finalized content.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
-import { EmbeddedWalletError } from '../public/portal/embedded-wallet/sdk-provider.mjs';
 import { isObject, isHeight, sameJson } from './payment-evidence-intake.mjs';
 import { storageFeeOs } from './signed-write-fees.mjs';
 
@@ -19,7 +18,7 @@ export function debitOf(operation, networkFeeDem, rpcFeeDem) {
 // The CREATE as the journal checks it, its approval request, and the closure that compares the SDK's finalized content with both.
 // Like the SR-2 adapter's source writes, the CREATE names the pinned network and chain in its content and the source's transport
 // binding in its metadata, which the seller host's readback requires. Neither the plan nor the request has a block height.
-export function planCreate(request, { signer, nonce, timestamp, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked }) {
+export function planCreate(request, { signer, nonce, timestamp, networkFeeDem, rpcFeeDem, pins, networkBinding, assertUnlocked, EmbeddedWalletError }) {
   const storageAddress = deriveStorageAddress(signer, request.programName, nonce, '');
   const transaction = buildStorageProgramCreatePayload({ from: signer, storageAddress, programName: request.programName,
     logicalAddress: request.logicalAddress, signedListing: request.artifact, nonce, timestamp });

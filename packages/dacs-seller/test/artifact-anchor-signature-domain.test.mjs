@@ -449,7 +449,7 @@ test('anchorJournal.put routes key-call and number-lock keys to shared keys over
         getWriteProfile: () => ({ demoArtifactPublication: { policy: DEVNET_DEMO_ARTIFACT_POLICY } }),
       };
     },
-  });
+  }, { reader: f.controls.reader, signRpc: null });
   const laneKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner]);
   const callKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner, 'stor-' + '1'.repeat(40)]);
   const lockKey = JSON.stringify([f.source.pins.network, f.source.pins.chainIdentity, f.owner, 7]);

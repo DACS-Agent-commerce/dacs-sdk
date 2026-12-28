@@ -40,7 +40,7 @@ function recordRow(nonce: number, fee: unknown = FEE, data: Record<string, unkno
   const hash = String(nonce).padStart(64, "0");
   const signed = {
     hash,
-    content: { type: "storageProgram", from: WALLET, nonce, data: ["storageProgram", { data }], transaction_fee: fee },
+    content: { type: "storageProgram", from: WALLET, nonce, reference_block: 100, data: ["storageProgram", { data }], transaction_fee: fee },
   };
   return {
     writeId: `record-${nonce}`, kind: "immutable", operation: "create", stage: "native-visible",
@@ -48,6 +48,13 @@ function recordRow(nonce: number, fee: unknown = FEE, data: Record<string, unkno
     nativeAddress: `stor-${nonce}`, valueHash: "12".repeat(32), nonce, txRef: hash,
     signedTransaction: canonicalize(signed), signedTransactionHash: demosSignedTransactionProofHash(signed),
     updatedAt: 1,
+  };
+}
+
+function closedRecord(nonce: number, generation: number): DemosWriteJournalRecord {
+  return {
+    ...recordRow(nonce), generation, stage: "broadcast-intent",
+    closingBuild: "1.0.0-rc.33", closingBlock: { number: 111, hash: "34".repeat(32) },
   };
 }
 
@@ -324,9 +331,7 @@ describe.each(WRITES)("$kind record write after earlier writes of the wallet", (
     const wallet = await openWallet([]);
     const generation = wallet.lease.generation;
     await saveWriteFailure(wallet.lease, { ...recordRow(1), generation }, "not-sent");
-    await saveWriteFailure(wallet.lease, {
-      ...recordRow(2), generation, closingBlock: { number: 111, hash: "34".repeat(32) },
-    }, "never-executed");
+    await saveWriteFailure(wallet.lease, closedRecord(2, generation), "never-executed");
     await wallet.lease.release();
     expectRefused(await attempt(wallet, write, { balance: COST - 1n }), /add DEM and write it again/);
     expect((await attempt(wallet, write, { balance: COST })).signatures).toBe(1);
@@ -370,8 +375,7 @@ describe.each(WRITES)("$kind record write after earlier writes of the wallet", (
 
   it("does not count a write with a saved proof that it never runs", async () => {
     const wallet = await openWallet([]);
-    const row = { ...recordRow(1), generation: wallet.lease.generation, closingBlock: { number: 111, hash: "34".repeat(32) } };
-    await saveWriteFailure(wallet.lease, row, "never-executed");
+    await saveWriteFailure(wallet.lease, closedRecord(1, wallet.lease.generation), "never-executed");
     await wallet.lease.release();
     expect((await attempt(wallet, write, { balance: COST, nonce: 0 })).signatures).toBe(1);
   });

@@ -7,7 +7,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { finalityCommitmentAddress } from '@kynesyslabs/dacs';
-import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
+import { anchorFixture, recordCommitmentApprovals, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 
 const T0 = 1800000000000, JOB_ID = '01ARZ3NDEKTSV4RRFFQ69G5FAW';
 const WATCH_MS = 30 * 60_000, BLOCK_MS = 10_000, R = 100, WINDOW = 11, LAST = R + WINDOW;
@@ -26,6 +26,8 @@ async function lateWriteWorld({ blockMs = BLOCK_MS, onSleep = () => {}, onRecove
   const head = () => chain.start + Math.floor((clock - T0) / blockMs);
   const w = await anchorFixture({ signRpc: async () => 'TEST rpc authentication', now: () => clock,
     sleep: async (ms) => { sleeps.push(ms); clock += ms; onSleep(sleeps.length); } });
+  // The approval ledger keeps the operator's yes to this CREATE, as every real seller's does.
+  recordCommitmentApprovals(w);
   w.source.observeBinding = async () => {};
   w.source.binding = async ({ hash }) => {
     reads.push(hash);

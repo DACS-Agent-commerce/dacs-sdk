@@ -1,6 +1,7 @@
 // `dacs-seller start` and the delegated sessions setting: with the `delegatedSessions` member in seller.json the host gets
 // the key from the one fixed file in the data directory and serves the session routes; without it the host serves no session
 // route. Every refusal at the key read happens before the lock and any store, and the start process zero-fills its own copy.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { request as httpRequest } from 'node:http';
@@ -20,6 +21,7 @@ const { writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { testWallet } = await import('./helpers/protocol-fixture.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { START_DRAIN_DEADLINE_MS } = await import('../src/cli/start.mjs');
+const { recordedReads } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
 const SESSION_KEY_FORMAT = 'dacs-seller-session-key/v1';
 const SESSION_KEY_PATTERN = /^did:demos:agent:[0-9a-f]{64}$/;
 const JOB_ID = '01J8N4YV7YVYQ4DB7M8T000001';
@@ -208,6 +210,12 @@ test('the start process zero-fills its own copy of the session key once the host
   assert.equal(sellerDelegatedKeyProbe(refused.delegatedSessions).keyCopyZeroed(), true, 'the host zero-filled its own copy');
 });
 
+/** Block `number` of `node` at `timestamp` (seconds) with these transaction hashes, in every column of a recorded node block. */
+function nodeBlock(node, number, timestamp, transactions) {
+  const { response } = JSON.parse(recordedReads.reads.find(read => read.message === 'getBlockByNumber').rawAnswer);
+  return { ...response, number, hash: node.blockHash(number), content: { ...response.content, timestamp, previousHash: node.blockHash(number - 1), ordered_transactions: transactions } };
+}
+
 // A buyer whose Agreement writes are also the account history read by the seller.
 // Each Agreement has its own block before the seller's commitment block.
 async function unpaidBuyer(world, started) {
@@ -231,6 +239,14 @@ async function unpaidBuyer(world, started) {
       if (message === 'getTransactionHistory') return jsonResponse(ok([...history].reverse().slice(data.start, data.start + data.limit)));
     }
     return previous?.(row);
+  };
+  // The world answers for a served record without the envelope of a node's reply.
+  const { fetch } = node;
+  node.fetch = async (url, init) => {
+    const answer = await fetch(url, init);
+    if (new URL(url).pathname !== '/') return answer;
+    const reply = await answer.clone().json();
+    return Object.hasOwn(reply, 'extra') ? answer : jsonResponse({ ...reply, require_reply: false, extra: null });
   };
   return async jobId => {
     const context = await http.requestContext(jobId);
@@ -257,8 +273,7 @@ async function unpaidBuyer(world, started) {
     const tx = nodeTransactionAnswer(signedProjection, { blockNumber }), native = nodeStorageAnswer(signedProjection);
     history.push(tx);
     node.serveRecord({ tx, native, state: { rows: [nodeSearchRow(native)] },
-      block: { number: blockNumber, status: 'confirmed', hash: node.blockHash(blockNumber), validation_data: { simulated: true },
-        content: { timestamp: Math.floor(Date.now() / 1000), previousHash: node.blockHash(blockNumber - 1), ordered_transactions: [tx.hash] } } });
+      block: nodeBlock(node, blockNumber, Math.floor(Date.now() / 1000), [tx.hash]) });
     const answer = await send(DACS_SELLER_HTTP_PATHS.commitments, { jobId, signedProjection });
     assert.equal(answer.body.status, 'committed', answer.text);
     return agreement.terms.deadline;
@@ -284,22 +299,31 @@ test('start with default limits returns committed orders to capacity on complete
   const { T0, blockAfterPayments, jsonResponse, ok } = await import('./helpers/seller-node-wallet-world.mjs');
   const { DEFAULT_NONCE_WINDOW_MS, retainedReservationRead } = await import('../src/dacs/seller-transport-auth.mjs');
   const hour = 3_600_000, mark = 20;
+  // Only a build with a last block for a signed write lets the seller close an unpaid order. The seller published its Listing over the
+  // same node connection, so the Listing's CREATE records the started session's exact binding.
+  const deployment = windowDeployment(t), build = { version: '1.0.0-rc.33', room10: true };
+  const publisher = await purchaseWorld(t, { deployment });
+  Object.assign(publisher.node, build);
+  const published = await publisher.start(), listingBinding = structuredClone(published.binding);
+  await published.close();
+  startEvidence.deployment = deployment;
+  t.after(() => { startEvidence.deployment = null; });
   let sweep;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
     if (ms === 60_000) sweep = callback;
     return every(callback, ms, ...args);
   });
-  const world = await purchaseWorld(t), { node } = world;
+  const world = await purchaseWorld(t, { deployment, listingBinding }), { node } = world;
+  writeConfig(world.dataDirectory, world.config);
   const listing = new Set(node.applied.keys());
   node.blockOf = tx => listing.has(tx.hash) ? 1 : 8;
-  node.head = 8;
+  Object.assign(node, build, { head: 8 });
   node.reply = row => {
     const call = row.body?.params?.[0], number = call?.data?.blockNumber;
     if (call?.message !== 'getBlockByNumber' || !(number >= mark)) return undefined;
     const included = [...node.applied.values()].filter(tx => node.blockOf(tx) === number);
-    return jsonResponse(ok({ number, status: 'confirmed', hash: node.blockHash(number), validation_data: { simulated: true },
-      content: { timestamp: (T0 + hour) / 1000, previousHash: node.blockHash(number - 1), ordered_transactions: included.map(tx => tx.hash) } }));
+    return jsonResponse(ok(nodeBlock(node, number, (T0 + hour) / 1000, included.map(tx => tx.hash))));
   };
   const run = await runStartOver(t, world);
   assert.ok(run.started);
@@ -360,7 +384,8 @@ test('start with default limits returns committed orders to capacity on complete
   node.head = mark + 16;
   await sweep();
   assert.deepEqual((await proofs()).map(proof => Boolean(proof.digest)), jobs.map(() => true));
-  assert.deepEqual(taken(), { ...held, places: 0, live: 0, kept: 0, written: 6 * n, charged: 0 });
+  // One line per order replaces its accounting rows with the return of its place.
+  assert.deepEqual(taken(), { ...held, places: 0, live: 0, kept: 0, written: 6 * n, charged: 0, stored: 0 });
   assert.equal(count('kit_slot_retirements WHERE job_retired = 1 AND context_retired = 1'), n);
   assert.deepEqual(writes(), before);
   assert.ok(room().ordersFit > 0);

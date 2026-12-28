@@ -13,6 +13,8 @@ import {createDevnetDemoDeliveryCapability} from '../src/devnet-demo/native-deli
 import {isDeadRefusedCreate,mayPublishAgain,reconcileNativeDemDelivery,readNativeDemDelivery,submitNativeDemDelivery} from '../src/dacs/native-dem-delivery-consumer.mjs';
 
 const JOB='01ARZ3NDEKTSV4RRFFQ69G5FAW';
+// The seller asks again for a signed CREATE, and replaces a dead one, only after its saved confirmation interval.
+const CONFIRMATION_WAIT_MS=600_000;
 const resendWith=(authorizeResend)=>({resend:true,authorizeResend});
 
 // The wallet signs and keeps the first CREATE and the node refuses its broadcast; the next one it signs is accepted.
@@ -68,10 +70,10 @@ test('after another write took its nonce, a refused Deliverable CREATE stays unc
  assert.equal(w.captured.length,1);assert.deepEqual(resends,[]);
 });
 test('the new submission signs one replacement through the seller\'s authorization, and a later submission or read signs nothing',async()=>{
- const {w,use,over,input,capability,authorize,stages}=await refusedDeliverable();
- use(1);await over();
+ const clock={time:1800000000000},{w,use,over,input,capability,authorize,stages}=await refusedDeliverable({now:()=>clock.time});
+ use(1);await over();clock.time+=CONFIRMATION_WAIT_MS;
  const accepted=await submitNativeDemDelivery(capability(),input,authorize);
- assert.equal(accepted.status,'accepted');
+ assert.equal(accepted.status,'accepted',accepted.reason);
  // Each send asks the intent check, the signing check at its approval before the pass, the intent check again after the approval,
  // the signing check just before the pass opens and the signing check in the pass.
  const send=['intent','signing','intent','signing','signing'];
@@ -84,14 +86,14 @@ test('the new submission signs one replacement through the seller\'s authorizati
 // The Deliverable is the retained report, with no re-derived time, so its replacement does not wait on a standing clock either.
 test('a dead refused Deliverable CREATE is replaced once with the clock a second later, across a restart',async()=>{
  const clock={time:1800000000000},{w,use,over,input,capability,authorize}=await refusedDeliverable({now:()=>clock.time});
- use(1);await over();clock.time+=1000;
+ use(1);await over();clock.time+=CONFIRMATION_WAIT_MS+1000;
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');
  assert.equal((await submitNativeDemDelivery(capability(),input,authorize)).status,'accepted');
  assert.equal(w.captured.length,2,'one wallet signature for the replacement');
 });
 test('a withdrawn authorization signs no replacement for a dead refused Deliverable CREATE',async()=>{
- const {w,use,over,input,capability}=await refusedDeliverable();
- use(1);await over();
+ const clock={time:1800000000000},{w,use,over,input,capability}=await refusedDeliverable({now:()=>clock.time});
+ use(1);await over();clock.time+=CONFIRMATION_WAIT_MS;
  await assert.rejects(submitNativeDemDelivery(capability(),input,()=>false),{code:'not-authorized'});
  assert.equal(w.captured.length,1);
 });

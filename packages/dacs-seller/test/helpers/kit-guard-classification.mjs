@@ -211,7 +211,6 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/delegated-answer.mjs': { effect: {}, pure: ['matchesCommandAnswer', 'matchesCommandRefusal', 'wireRefusalCheck'] },
   'src/dacs/stored-payment-suspension.mjs': { effect: {}, pure: ['checkStoredSuspension', 'storedPaymentSuspension'] },
   'src/devnet-demo/prior-source-proofs.mjs': { effect: {}, pure: ['reviewPriorWrites'] },
-  'src/devnet-demo/retained-resume.mjs': { effect: { resumeRetainedCreate: ['resumeRetained'] }, pure: ['assertApprovedCreate', 'refusedBeforeRegister', 'retainedApprovalIncluded', 'unsignedProofOf', 'withheldCreatesOf'] },
   'src/devnet-demo/withheld-vet.mjs': { effect: {}, pure: ['closeWithheldVet'] },
   'src/devnet-demo/artifact-projection-check.mjs': { effect: {}, pure: ['createAnchorProjectionChecker', 'indexKeptSignatureDomains', 'keptCreates', 'projectionContentText', 'projectionShapeAdmitted', 'projectionWithinBudget', 'receiptBlockNumber', 'savedSignatureDomainEntries', 'sdkSignedCandidate'] },
   'src/devnet-demo/wallet-lane-hold.mjs': { effect: {}, pure: ['artifactRowSuppression', 'blockingSourceRows', 'expiredCommitment', 'findHeldWrite', 'isBlockingWalletLaneRow', 'isFreeTransportRow', 'isProvenOnChainFailure', 'isReleasedRow', 'isWithheldTransportRow', 'retiredVet'] },

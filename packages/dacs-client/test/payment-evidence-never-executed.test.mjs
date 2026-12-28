@@ -39,6 +39,8 @@ async function signedOnce({ before = () => {}, journal } = {}) {
     counts: () => ({ signatures: wallet.signatures, sends: chain.broadcasts.length }) };
 }
 const dropped = chain => { chain.onBroadcast = () => 'dropped'; };
+const droppedStatus = hash => (message, data) => message === 'getTransactionStatus' && data.hash === hash
+  ? { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false } : undefined;
 const WAYS = [
   { title: 'refused at its confirmation because its reference block is too old', before: chain => chain.later(11), sent: 'outcome_unknown', sends: 0 },
   { title: 'accepted and never put in a block', before: dropped, sent: 'accepted', sends: 1 },
@@ -851,9 +853,11 @@ test('a late inclusion on the old rule is applied after a node change', async ()
   chain.onBroadcast = () => 'dropped';
   assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
   chain.head = CLOSE_AT;
+  chain.reply = droppedStatus(kept.txHash);
   assert.deepEqual(await wallet.adapter.readTransactionState(kept), PENDING);
   assert.deepEqual(await closedMark(wallet), undefined);
   chain.head = OVER + 1;
+  chain.reply = () => undefined;
   chain.injectConfirmed(kept.txHash);
   chain.rule = 'new';
   chain.room10 = true;
@@ -1013,7 +1017,11 @@ test('old rule: bytes confirmed and sent again 10 blocks after the first send la
   assert.equal(await outcome(resendWallet.adapter.broadcast(firstBytes)), 'accepted');
   resendChain.head = REFERENCE + 10;
   resendChain.onBroadcast = () => {};
+  await assert.rejects(resendWallet.adapter.broadcast(firstBytes), { code: 'retained_transaction_invalid' });
+  assert.equal(resendChain.broadcasts.length, 1);
+  resendChain.reply = droppedStatus(firstBytes.txHash);
   assert.equal(await outcome(resendWallet.adapter.broadcast(firstBytes)), 'accepted');
+  resendChain.reply = () => undefined;
   assert.deepEqual(await resendWallet.adapter.readTransactionState(firstBytes), { state: 'applied' });
   assert.deepEqual(resendChain.programs(evidenceOf('a').logicalAddress), [firstBytes.txHash]);
 
@@ -1025,8 +1033,10 @@ test('old rule: bytes confirmed and sent again 10 blocks after the first send la
   chain.onBroadcast = () => 'dropped';
   assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
   chain.head = CLOSE_AT;
+  chain.reply = droppedStatus(kept.txHash);
   assert.deepEqual(await wallet.adapter.readTransactionState(kept), PENDING, 'closing alone frees nothing');
   assert.equal((await wallet.reservation()).active.signed.closed, undefined);
+  chain.reply = () => undefined;
   chain.head = OVER;
 
   // Missing, other commit, other connection, or gone at the second read all stay held.
@@ -1291,9 +1301,12 @@ test('an unbounded build requires fresh agreement on the held evidence hash and 
   assert.equal(await send({ ...kept, txHash: payment.hash, signedTransaction: JSON.stringify(payment) }), 'retained_transaction_invalid');
   assert.equal(await send({ ...kept, signedTransaction: kept.signedTransaction + ' ' }), 'retained_transaction_invalid');
   chain.head = CLOSE_AT + 1;
+  const drop = droppedStatus(kept.txHash);
+  chain.reply = drop;
   assert.deepEqual(await wallet.adapter.readTransactionState(kept), PENDING);
   const reply = (result, response, extra = null) => ({ result, response, extra, require_reply: false });
   for (const [name, answer] of [
+    ['getTransactionStatus', reply(200, { state: 'dropped', hash: '0'.repeat(64) })],
     ['getTransactionStatus', reply(200, { state: 'pending' })],
     ['getTransactionStatus', reply(200, { state: 'unknown' })],
     ['getTransactionStatus', reply(404, { state: 'unknown', checkedThroughBlock: REFERENCE }, { reason: 'not_found' })],
@@ -1306,13 +1319,13 @@ test('an unbounded build requires fresh agreement on the held evidence hash and 
     const reads = [];
     chain.reply = (message, data) => {
       if (['getTransactionStatus', 'getTxByHash'].includes(message)) reads.push([message, data.hash]);
-      return message === name ? answer : undefined;
+      return message === name ? answer : drop(message, data);
     };
     await assert.rejects(wallet.adapter.broadcast(kept));
     assert.deepEqual(reads, [['getTransactionStatus', kept.txHash], ['getTxByHash', kept.txHash]]);
     assert.deepEqual([wallet.signatures, chain.broadcasts.length], [1, 1]);
   }
-  chain.reply = () => undefined;
+  chain.reply = drop;
   const handle = chain.handle;
   chain.handle = async body => {
     const answer = await handle(body);
@@ -1328,12 +1341,40 @@ test('an unbounded build requires fresh agreement on the held evidence hash and 
   assert.deepEqual(chain.broadcasts[1], chain.broadcasts[0]);
 });
 
+test('an unbounded resend consumes the last dispatch even at the original height and across restart', async () => {
+  for (const gap of [0, 10, 12]) {
+    const chain = evidenceChain({ head: REFERENCE, rule: 'old' }), wallet = evidenceAdapter({ chain });
+    dropped(chain);
+    const kept = await wallet.adapter.signCreate(evidenceOf('a'));
+    const send = w => outcome(w.adapter.broadcast(kept));
+    assert.equal(await send(wallet), 'accepted');
+    chain.later(gap);
+    const before = await wallet.reservation();
+    for (const reply of [() => undefined, droppedStatus('0'.repeat(64))]) {
+      chain.reply = reply;
+      assert.equal(await send(wallet), 'retained_transaction_invalid');
+      assert.deepEqual(await wallet.reservation(), before);
+      assert.equal(chain.broadcasts.length, 1);
+    }
+    chain.reply = droppedStatus(kept.txHash);
+    assert.equal(await send(wallet), 'accepted');
+    assert.equal((await wallet.reservation()).active.finalDispatch, kept.txHash);
+    assert.equal(await send(wallet), 'retained_transaction_invalid');
+    const restarted = evidenceAdapter({ chain, journal: wallet.journal, approval: wallet.approval });
+    chain.later(20);
+    assert.equal(await send(restarted), 'retained_transaction_invalid');
+    assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction, kept.signedTransaction]);
+    assert.deepEqual([wallet.signatures, restarted.signatures], [1, 0]);
+  }
+});
+
 test('a Deliverable cannot use the unbounded evidence replay', async () => {
   const chain = evidenceChain({ head: REFERENCE, rule: 'old' }), wallet = evidenceAdapter({ chain });
   dropped(chain);
   const kept = await wallet.adapter.signCreate({ ...evidenceOf('a'), artifactKind: 'Deliverable' });
   assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
   chain.head = CLOSE_AT;
+  chain.reply = droppedStatus(kept.txHash);
   await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
   assert.deepEqual([wallet.signatures, chain.broadcasts.length], [1, 1]);
 });
@@ -1345,12 +1386,16 @@ test('a dropped dispatch can resend its own bytes before a window becomes availa
   dropped(chain);
   assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
   chain.head = CLOSE_AT + 1;
+  await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+  assert.equal(chain.broadcasts.length, 1);
+  chain.reply = droppedStatus(kept.txHash);
   assert.deepEqual([await state(), await closedMark(wallet), await outcome(sign('b'))], [PENDING, undefined, 'signer_lane_busy']);
   assert.deepEqual(await sign('a'), kept);
   assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
   assert.deepEqual(chain.broadcasts.map(tx => tx.hash), [kept.txHash, kept.txHash]);
   assert.deepEqual([wallet.signatures, settlements(wallet, 'released')], [1, 0]);
   assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction, kept.signedTransaction]);
+  chain.reply = () => undefined;
   chain.rule = 'new';
   chain.room10 = true;
   chain.later(11);
@@ -1493,8 +1538,12 @@ test('a refused last resend on 0.9.8 keeps the reference and the next dispatch a
     const before = await wallet.reservation();
     assert.equal(before.active.signed.referenceBlock, 100);
     chain.head = 115;
+    await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });
+    assert.deepEqual(await wallet.reservation(), before);
+    assert.equal(chain.broadcasts.length, 1);
+    const drop = droppedStatus(kept.txHash);
     let locked = false, refused = false;
-    chain.reply = message => {
+    chain.reply = (message, data) => {
       if (locked && change === 'advance' && message === 'getLastBlockNumber') {
         refused = true;
         chain.head = 116;
@@ -1504,12 +1553,13 @@ test('a refused last resend on 0.9.8 keeps the reference and the next dispatch a
         return { result: 503 };
       }
       if (message === 'getAddressNonce') locked = true;
+      return drop(message, data);
     };
     await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' }, change);
     assert.equal(refused, true, change);
     assert.deepEqual(await wallet.reservation(), before, change);
     assert.equal(chain.broadcasts.length, 1);
-    chain.reply = () => undefined;
+    chain.reply = drop;
     assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
     assert.equal((await wallet.reservation()).active.finalDispatch, kept.txHash);
     await assert.rejects(wallet.adapter.broadcast(kept), { code: 'retained_transaction_invalid' });

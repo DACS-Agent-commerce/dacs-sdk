@@ -84,7 +84,7 @@ test('a recorded signature is not made again, and one that differs from the save
   w.clock.time += HOUR_MS;
   for (let run = 0; run < 2; run += 1) {
     const { value } = await settled(w.publish());
-    assert.deepEqual([value?.status, value?.reason], ['indeterminate', `the replacement ${signed.hash} was signed and no record says that it was sent; it is not signed again, a person must decide`]);
+    assert.deepEqual([value?.status, value?.reason], ['indeterminate', `the signed CREATE ${signed.hash} awaits chain proof of non-execution on a node with a bounded execution window`]);
   }
   assert.deepEqual([w.asked.length, w.keyed.length, w.chain, (await w.row())[1]], [1, 1, [], saved], 'nothing is asked, signed or changed');
 
@@ -96,9 +96,9 @@ test('a recorded signature is not made again, and one that differs from the save
   const different = signedOf(changed);
   await other.sourceJournal.put(...signedRow(other, `demo/replacement/${other.lostHash}`, different));
   other.clock.time += HOUR_MS;
-  const { value } = await settled(other.publish());
-  assert.equal(value?.status, 'indeterminate');
-  assert.match(value.reason, new RegExp(`^the replacement ${different.hash} was signed and differs from the content saved for it; .* a person must decide$`));
+  const { error } = await settled(other.publish());
+  assert.equal(error?.code, 'indeterminate');
+  assert.match(error.message, /^the signed job CREATE does not authenticate for its publication$/);
   assert.deepEqual([other.asked.length, other.keyed.length, (await other.row())[1]], [1, 0, kept], 'nothing is asked, signed or changed');
 });
 

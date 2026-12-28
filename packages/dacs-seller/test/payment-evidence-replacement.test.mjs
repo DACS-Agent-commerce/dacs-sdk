@@ -558,8 +558,8 @@ for (const live of [true, false]) {
   });
 }
 
-// While the proof cannot be read, a live record whose bytes were closed is refused at its send, and an ended one before a new signature.
-for (const [third, live, refusal] of [['live', true, 'retained_transaction_invalid'], ['ended', false, HELD]]) {
+// While the proof cannot be read, a live record whose bytes were closed is held before its send, and an ended one before a new signature.
+for (const [third, live, refusal] of [['live', true, HELD], ['ended', false, HELD]]) {
   test(`claims that a slow node holds end inside their lease and spend none of the 16 attempts, and the first ones on a faster node deliver once: the third record ${third}`, async (t) => {
     const { s, node, claim } = await slowClaims(t, { live }), directory = mkdtempSync(join(tmpdir(), 'evidence-replacement-wire-'));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -914,6 +914,9 @@ test('the saved confirmation wait also paces a dropped evidence CREATE on an unb
   drops(chain);
   const counts = () => [s.counts().signatures, chain.confirms.length, chain.broadcasts.length];
   assert.equal(await s.ask(), 'submitted');
+  const first = chain.broadcasts[0];
+  chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === first.hash
+    ? { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false } : undefined;
   chain.later(12);
   for (const restart of [false, true]) {
     if (restart) await s.restart();
@@ -925,4 +928,26 @@ test('the saved confirmation wait also paces a dropped evidence CREATE on an unb
   await s.ask();
   assert.deepEqual(counts(), [1, 2, 2]);
   assert.deepEqual(chain.broadcasts[1], chain.broadcasts[0]);
+  for (const restart of [false, true]) {
+    if (restart) await s.restart();
+    t.mock.timers.tick(86_400_000);
+    await s.ask();
+    assert.deepEqual(counts(), [1, 2, 2]);
+  }
+});
+
+test('a missing record on an unbounded build stays held past the saved wait and restart', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 1_793_102_400_000 });
+  const s = await evidenceSeller(t), { chain } = s;
+  chain.rule = 'old';
+  chain.room10 = false;
+  drops(chain);
+  assert.equal(await s.ask(), 'submitted');
+  chain.later(12);
+  for (const restart of [false, true]) {
+    if (restart) await s.restart();
+    t.mock.timers.tick(86_400_000);
+    await s.ask();
+    assert.deepEqual(s.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+  }
 });

@@ -82,7 +82,7 @@ async function assertReplacedOnce(w, lost, message) {
   assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, message);
 }
 
-test('a lost Listing whose number another transaction used stays held, and nothing is signed again', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+test('a lost Listing whose number another transaction used stays held until its own window is proven over, and nothing is signed again',{ timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose(), before = await w.rows(lost.hash);
   w.spend();
   w.control.next = 'lands';
@@ -97,9 +97,11 @@ test('a lost Listing whose number another transaction used stays held, and nothi
   await held('the number is used');
   await w.world.restart();
   await held('after a restart');
-  // Blocks that pass prove nothing of a write whose closing block was not saved while its number was unused.
+  // The used number never ends it. Its own whole window does, on a known build that has one, and that read asks and signs nothing.
   await w.over();
-  await held('after its window');
+  const ended = await w.read(active);
+  assert.deepEqual([ended.status, isDeadRefusedCreate(ended)], ['rejected', true], `after its window: ${ended.reason}`);
+  assert.deepEqual([w.effects(), w.approvals()], [[1, 1], 1], 'after its window: nothing is asked, signed or sent');
   // It is in a block after all: it is the one record, and nothing is made beside it.
   w.node.applied.set(lost.hash, lost);
   assert.equal((await w.publish()).status, 'present');
@@ -830,7 +832,8 @@ for (const proven of [false, true]) test(`a superseded wallet row whose readback
   await w.world.session.artifactJournal.put(artifactKey, { ...base, stage: 'intent', supersedes: { hash: lost.hash, transaction: lost, earlier: [] } });
   w.control.shown.set(lost.hash, SHOWN.pending);
   const beforeApprovals = w.approvals(), beforeEffects = w.effects();
-  const refused = proven ? new RegExp(`does not prove that the CREATE ${lost.hash} can never run .*stays held and nothing was signed`) : /retained seller source transaction requires readback \(pending\)/;
+  // The wallet's own row is read again before a replacement is prepared, and a pending answer holds it there.
+  const refused = proven ? new RegExp(`retained seller wallet CREATE requires readback \\(pending\\); write ${lost.hash}; its bytes are not sent again`) : /retained seller source transaction requires readback \(pending\)/;
   for (let round = 0; round < 2; round += 1) await assert.rejects(w.publish(), { code: 'indeterminate', message: refused });
   assert.deepEqual([w.approvals() - beforeApprovals, w.effects()[0] - beforeEffects[0], w.effects()[1] - beforeEffects[1]], [0, 0, 0]);
   if (proven) return;

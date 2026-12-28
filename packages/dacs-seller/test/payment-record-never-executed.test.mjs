@@ -30,6 +30,8 @@ function operatorNotice(t) {
 // The journal, approval ledger and signer reservation on a node that can prove the signed write over.
 async function deliveredAfterProof(t, fault, sends, label = 'a') {
   const seller = await evidenceSeller(t), { chain } = seller;
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
   fault(chain);
   await seller.ask();
   assert.deepEqual(seller.counts(), { signatures: 1, sends, records: 0, deliveries: 0 });
@@ -42,6 +44,13 @@ async function deliveredAfterProof(t, fault, sends, label = 'a') {
   chain.onConfirm = () => {};
   chain.onBroadcast = () => {};
   await seller.ask(label);
+  if (sends === 0 && label === 'a') {
+    // The order's own record was refused at its confirmation. It is replaced only once that record's saved wait has ended.
+    assert.equal(seller.order(label).error.code, 'outcome_unknown');
+    assert.deepEqual(seller.counts(label), { signatures: 1, sends, records: 0, deliveries: 0 });
+    at += 600_000;
+    await seller.ask(label);
+  }
   assert.equal(await seller.ask(label), 'recorded');
   assert.deepEqual(seller.counts(label), { signatures: 2, sends: sends + 1, records: 1, deliveries: 1 });
 }
@@ -190,6 +199,13 @@ for (const { title, fault, sends } of WAYS) {
     assert.equal(r.broadcasts(paymentRecord).length, sends, 'how often the record was sent');
     await r.pay(order);
     await r.restart();
+    if (sends === 0) {
+      // A record refused at its confirmation is replaced only once its saved wait has ended.
+      const held = await r.pay(order);
+      assert.equal(held.body?.status, 'held', brief(held));
+      assert.deepEqual([r.executed(order), r.broadcasts(paymentRecord).length], [HELD, sends]);
+      await r.later(600_000);
+    }
     assertDelivered(await r.pay(order), 'after a restart');
     assert.deepEqual(r.executed(order), ONCE, 'what the chain executed for the order');
   });

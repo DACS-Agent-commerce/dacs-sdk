@@ -4,7 +4,7 @@ import { nativePaymentContent, signedTransaction } from '../../../test/helpers/n
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
 import { BLOCK_SECONDS } from './helpers/agreement-create-node.mjs';
 import { networkInfoBeforeNonceFork } from './helpers/network-info.mjs';
-import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { withTransaction } = await import('../src/dacs/transfer-record.mjs');
@@ -1411,18 +1411,21 @@ test('retireSignedCreate reads neither the number nor the transaction that used 
   // 3. a committed competing spend: it is not looked up, and the CREATE stays held beside it until its own blocks end it.
   {
     const stopped = await signedStop(t, 'issued'), { w, id, plan } = stopped;
-    await otherSpend(stopped);
-    const prev = w.node.readSpend;
-    let searches = 0;
+    const other = await otherSpend(stopped), otherHash = other.anchorParent.content.ordered_transactions[0];
+    const prev = w.node.readSpend, pages = [], lookups = [];
     w.node.readSpend = request => {
-      if (request?.message === 'getTransactionHistory') searches += 1;
+      if (request?.message === 'getTransactionHistory') pages.push(request.data);
+      if (request?.data?.hash === otherHash) lookups.push(request.message);
       return prev?.(request);
     };
     await assert.rejects(w.retire(id), heldCreate);
     assert.deepEqual(await w.planOf(id), plan);
     await passOwnWindow(stopped);
+    assert.deepEqual(pages, []);
     assert.deepEqual(await w.retire(id), { retired: true });
-    assert.deepEqual([(await w.planOf(id)).retirement.proof.neverExecuted, searches], [true, 0]);
+    assert.equal((await w.planOf(id)).retirement.proof.neverExecuted, true);
+    assert.deepEqual(pages, [{ address: plan.owner, type: 'all', start: 0, limit: 10 }]);
+    assert.deepEqual(lookups, []);
   }
   // 4. early included: a CREATE that is on the chain directs caller to settleRetainedAgreement.
   {

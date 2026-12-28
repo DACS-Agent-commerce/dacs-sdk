@@ -1,8 +1,10 @@
 // The client's offline demo transport writes the history under a seller job pass.
 import { createWorld, NOW } from '../../../dacs-client/test/helpers/native-create-world.mjs';
+import { releaseNetworkInfo } from '../../../dacs-client/test/helpers/network-info.mjs';
 import { BOUND_PIN_VERSION } from '../../../dacs-client/test/helpers/transport-boundary.mjs';
 import { setPurchaseAdmission } from '../../../dacs-client/test/helpers/effect-boundary-fixture.mjs';
 import { passContext, runInPassContext } from '../../../dacs-client/src/wallet/pass-context.mjs';
+import { createReopenGrants } from '../../../dacs-client/src/wallet/withheld-reopen-grants.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../../../dacs-client/src/dacs/wallet-transactions.mjs';
 import assert from 'node:assert/strict';
 import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
@@ -54,11 +56,28 @@ async function recordPass(world, source, operationId, tx, stop) {
   assert.deepEqual(world.sent.broadcasts, []);
 }
 
+// A later pass over the same signed bytes: the wallet reopens its withheld CREATE, as a job continuation asks it to.
+async function recordReopenedPass(world, source, grants, operationId, tx, stop) {
+  source.appendUnderLock = async (lane, key, record) => {
+    assert.ok(source.locks.has(lane));
+    assert.ok(!source.rows.has(key));
+    source.rows.set(key, structuredClone(record));
+    if (record.state === stop && stop === 'confirm-started') throw new Error('TEST interrupted save');
+  };
+  const capability = grants.register({ operationId, lane: world.laneKey, hash: tx.hash, operationClass: 'job-create',
+    currentAuthorization: () => stop !== 'confirm-withheld' });
+  await assert.rejects(world.capability.reopenWithheldBroadcast({ capability, signRpc: async (message) => world.wallet.signText(message) }),
+    { code: stop === 'confirm-started' ? 'eb_persist_failed' : 'context_authorization_refused' });
+  assert.deepEqual(world.sent.broadcasts, []);
+}
+
 // The two journals of a Vet publication. The fixture authenticates only its own saved projection.
 export async function withheldVet({ writer: hostWriter, logicalAddress = 'dacs2:composite:01J8N4YV7YVYQ4DB7M8TWWWWWW:seller',
   stop = 'confirm-withheld', repeat = false, supersedes } = {}) {
   const source = journal(), kept = journal(), wallet = 'demo/wallet/test';
-  const world = createWorld({ journal: source, answer: message => message === 'confirmTx' && stop === 'confirm-unknown'
+  const grants = repeat ? createReopenGrants() : null;
+  // A wallet reopens a CREATE only on a node that names its reference block rule.
+  const world = createWorld({ journal: source, ...(grants ? { reopenGrants: { consume: grants.consume }, networkInfoAnswer: () => releaseNetworkInfo() } : {}), answer: message => message === 'confirmTx' && stop === 'confirm-unknown'
     ? { result: 200, response: { data: { valid: false } }, extra: null, require_reply: false } : undefined });
   const { address: owner, claim: writer } = world.wallet, jobId = logicalAddress.split(':')[2], artifactKind = 'CompositeVerificationRecord';
   const lane = world.laneKey, [network, chainIdentity] = JSON.parse(lane.slice('devnet/native-wallet/'.length));
@@ -73,7 +92,8 @@ export async function withheldVet({ writer: hostWriter, logicalAddress = 'dacs2:
   const artifactBinding = { version: '1', policy, authority, jobId, logicalAddress, writer, artifactKind };
   const programName = logicalToStorageProgramName(logicalAddress), storageAddress = deriveStorageAddress(owner, programName, 1, '');
   const tx = buildStorageProgramCreatePayload({ from: owner, storageAddress, programName, logicalAddress, signedListing: artifact, nonce: 1, timestamp: NOW });
-  Object.assign(tx.content, { network, chainIdentity });
+  // Signed bytes name their reference block; a wallet reopens no others.
+  Object.assign(tx.content, { network, chainIdentity, ...(repeat ? { reference_block: 0 } : {}) });
   Object.assign(tx.content.data[1].metadata, { artifactKind, artifactBinding, contentHash: contentHash(artifact), networkBinding: profile.transportBinding });
   const hash = sha256Hex(JSON.stringify(tx.content)), transfer = 'devnet/native-transfer/' + hash;
   tx.hash = hash;
@@ -81,7 +101,8 @@ export async function withheldVet({ writer: hostWriter, logicalAddress = 'dacs2:
   const operationId = supersedes ? 'demo/replacement/' + supersedes.hash : key;
   try {
     if (repeat) await recordPass(world, source, operationId, tx, 'confirm-withheld');
-    await recordPass(world, source, operationId, tx, stop);
+    if (repeat) await recordReopenedPass(world, source, grants, operationId, tx, stop);
+    else await recordPass(world, source, operationId, tx, stop);
   } finally { setPurchaseAdmission('held'); }
   const history = () => [...source.rows].filter(([name]) => name.startsWith('eb/')).map(([, value]) => value);
   assert.equal(history().at(-1).state, stop);
@@ -91,12 +112,19 @@ export async function withheldVet({ writer: hostWriter, logicalAddress = 'dacs2:
   const scope = { jobId, seller: writer, state: 'compensating', vetAddresses: { seller: logicalAddress, buyer: 'other' } };
   const released = new Set();
   const request = { hash, content: { logicalAddress } }, approvalHash = sha256Hex(canonicalize(request));
+  // As on the durable journal, a second caller of the approval queue waits for its turn. The host reads both Vet addresses at once.
+  let turn = Promise.resolve();
+  const approvalQueue = work => {
+    const next = turn.then(() => kept.withWalletLock('approvals', work));
+    turn = next.catch(() => {});
+    return next;
+  };
   const publication = {
     async approvedCreateRequests({ writesTo, asked }) {
       return writesTo === logicalAddress && asked ? [{ request, approvalHash, approved: true }] : [];
     },
     pins, owner, claim: writer, journal: kept, source, keyFor: () => key,
-    approvalQueue: work => kept.withWalletLock('approvals', work),
+    approvalQueue,
     underPublicationLocks: (address, work) => source.withWalletLock(lane, () => kept.withWalletLock(key, work)),
     retainedValidInVetMode: () => true,
     async authenticate(row, signed) {

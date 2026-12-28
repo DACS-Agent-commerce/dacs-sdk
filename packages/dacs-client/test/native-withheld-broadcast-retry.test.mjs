@@ -96,18 +96,34 @@ test('a withheld transfer is found by the payment lookup, and one the source kee
   assert.deepEqual(w.node.broadcasts, []);
 });
 
-for (const [writes, cut] of [
-  ['the lane row',(key, value) => value.stage === 'failed' && key.startsWith(LANE_PREFIX)],
-  ['both rows', (key, value) => value.stage === 'failed'],
-]) {
-  test(`the payment lookup keeps a withheld transfer issued when the write that finishes ${writes} failed`, async t => {
-    const { w, tx } = await withheldWorld(t, cut);
+test('the payment lookup holds an interrupted lane update until readback repairs it', async t => {
+  const { w, tx } = await withheldWorld(t, (key, value) => value.stage === 'failed' && key.startsWith(LANE_PREFIX));
+  const split = async () => {
+    assert.deepEqual((await nativeRows(w)).map(([stage]) => stage).sort(), ['broadcast-started', 'failed']);
+    await assert.rejects(lookup(w, tx), { code: 'payment_recovery_uncertain' });
     assert.deepEqual(w.node.broadcasts, []);
-    assert.equal((await lookup(w, tx)).status, 'issued');
-    await w.restart({});
-    assert.equal((await lookup(w, tx)).status, 'issued');
-  });
-}
+  };
+  await split();
+  await w.restart({});
+  await split();
+  w.stopped = false;
+  const read = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
+  assert.equal(read.disposition, 'failed');
+  assert.equal(read.resolved, false);
+  assert.deepEqual(await nativeRows(w), [['failed', tx.hash], ['failed', tx.hash]]);
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  await w.restart({});
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  assert.deepEqual(w.node.broadcasts, []);
+});
+
+test('the payment lookup keeps a withheld transfer issued when the write that finishes both rows failed', async t => {
+  const { w, tx } = await withheldWorld(t, (key, value) => value.stage === 'failed');
+  assert.deepEqual(w.node.broadcasts, []);
+  assert.equal((await lookup(w, tx)).status, 'issued');
+  await w.restart({});
+  assert.equal((await lookup(w, tx)).status, 'issued');
+});
 
 test('the payment lookup refuses a withheld transfer whose later send stopped between its lane row and its intent row', async t => {
   let resending = false, legacy;

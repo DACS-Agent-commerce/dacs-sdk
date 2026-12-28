@@ -170,3 +170,13 @@ test('a saved operator refusal needs one check and no approval after the session
   assert.deepEqual(w.effects(), before);
   assert.deepEqual(w.agent().durableSessionOf(w.s.jobId), prior);
 });
+
+test('a payment refused before evidence intake remains rejected', async t => {
+  const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+  const w = await nativePaymentWorld(t), p = await w.purchase();
+  const txHash = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: '1' });
+  const answer = await p.claim(txHash);
+  assert.deepEqual([answer.status, answer.reason], ['rejected', 'payment-amount-mismatch']);
+  assert.equal(w.counts.walletSignatures, 0);
+  assert.equal(w.createsAt('dacs4:deliverable:' + p.jobId), 0);
+});

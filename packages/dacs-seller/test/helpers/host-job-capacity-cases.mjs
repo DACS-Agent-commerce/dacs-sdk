@@ -28,6 +28,8 @@ const purchaseHold = (directory, job) => readStore(directory, 'transport/transpo
   closures: db.prepare('SELECT COUNT(*) AS n FROM kit_terminal_closures WHERE jobId = ?').get(job).n,
 }));
 const savedSession = (directory, job) => JSON.parse(retainedRows(directory).jobs.find(row => row.job === job).value).payload.body.session;
+// The saved wait before the same bytes go out again runs on the host's clock, which these cases advance.
+const SENT_AND_UNREAD = 'its payment evidence is sent and unread';
 // Payment claims cut off with work left over: what stays unfinished, the lifecycle readings and
 // restarts to cover, and the fault that leaves it so.
 const UNFINISHED_PAYMENTS = [
@@ -36,7 +38,7 @@ const UNFINISHED_PAYMENTS = [
     assert.equal((await claim()).status, 'held');
     assert.equal(savedSession(w.dataDirectory, first.jobId).nativeEvidenceWork.anchorOutcome, 'not-sent');
   }],
-  ['its payment evidence is sent and unread', ['aborted-by-other', 'finalised'], [false, true], async (w, first, claim) => {
+  [SENT_AND_UNREAD,['aborted-by-other', 'finalised'], [false, true], async (w, first, claim) => {
     w.faults.broadcast.push('drop');
     const held = await claim();
     assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], JSON.stringify(held));
@@ -104,7 +106,7 @@ export function hostJobCapacityTests(world) {
   for (const [work, states, restarts, interrupt] of UNFINISHED_PAYMENTS) for (const state of states) for (const restart of restarts) {
     test(`a job stays counted while ${work}, and its retry finishes (${state}, restart=${restart})`, async t => {
       const ended = new Map();
-      const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true,
+      const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true, walletClock: work === SENT_AND_UNREAD,
         contextSessionState: ({ jobId }) => ended.get(jobId) ?? null });
       const first = await w.purchase(), tx = first.pay();
       await interrupt(w, first, () => first.claim(tx));
@@ -137,7 +139,7 @@ export function hostJobCapacityTests(world) {
   for (const [work, [state], , interrupt] of UNFINISHED_PAYMENTS) {
     test(`a restart between the payment record and the completed outcome keeps the paid job open, and one retry finishes and delivers once (${work})`, async t => {
       const ended = new Map();
-      const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true,
+      const w = await world(t, { maxJobs: 1, deliveryEvidenceEnabled: true, walletClock: work === SENT_AND_UNREAD,
         contextSessionState: ({ jobId }) => ended.get(jobId) ?? null });
       const first = await w.purchase(), tx = first.pay();
       await interrupt(w, first, () => first.claim(tx));

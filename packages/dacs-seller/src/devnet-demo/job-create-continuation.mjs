@@ -141,7 +141,7 @@ function nextConfirmation(retained, projection, at) {
 
 // A saved interval follows the signed bytes through both an explicit and a paid resume.
 export async function reserveConfirmation(anchor, state) {
-  const { retained, projection, scope } = state;
+  const { retained, projection } = state;
   const { logicalAddress, artifactKind } = retained.input;
   if (!anchor.continuation && retained.confirmationTries === undefined && !jobKinds.has(artifactKind)) return;
   const next = nextConfirmation(retained, projection, anchor.now());
@@ -264,7 +264,8 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
     const { operationId } = scope;
     return { released: prior, resumeClosed: (currentAuthorization) => resumeClosedOperation(anchor, operationId, hash, prior, currentAuthorization) };
   };
-  if ((ended || closing) && !confirmationDue(retained, anchor.now())) {
+  const replacingCommitment = publish && !restart && artifactKind === 'FinalityCommitmentRecord' && ended && closing && state.unused?.has(hash);
+  if ((ended || closing) && !replacingCommitment && !confirmationDue(retained, anchor.now())) {
     return { answer: held('the next confirmation of the signed CREATE is not due') };
   }
   if (ended && !hashes) {
@@ -280,7 +281,7 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
   }
   if (closing || ended || await anchor.accountNonce() >= projection.content.nonce || await expiredReference(anchor, projection)) {
     const end = await transportEnd(anchor, retained, projection);
-    if (end.released && !confirmationDue(retained, anchor.now())) return { answer: held('the next confirmation is not due') };
+    if (end.released && !replacingCommitment && !confirmationDue(retained, anchor.now())) return { answer: held('the next confirmation is not due') };
     return end.released ? released(end.released) : end;
   }
   if (restart) {

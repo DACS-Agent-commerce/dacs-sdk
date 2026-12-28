@@ -96,7 +96,7 @@ export function createNodeAuthorityReader(inputs) {
 // the CREATEs approved for this seller's claim, wallet address and transport binding. The anchor's
 // own unsigned proof asks the same reader about every write to one address. Approval reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
 // run; its chain part reads through `passiveSource` and, for a node build that does not report its block window, `readQualifiedBuild`.
-function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, approvalMode, passiveSource, readQualifiedBuild, stateLock, domainLatch }) {
+function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
     ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
   const chain = { source: passiveSource, readQualifiedBuild };
@@ -118,7 +118,7 @@ function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAcc
   const anchor = createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
     approvedCreateRequests, reconcileApprovals, evidenceResend, journalRoom: session.journalRoom, passiveSource,
-    readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch, manualMode: approvalMode === 'manual' });
+    readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
   return anchor;
 }
 
@@ -314,7 +314,7 @@ export function createSellerWalletSession(options) {
         evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity, domainLatch });
         const readQualifiedBuild = ({ signal }) => readQualificationObservation({ binding, currentLocal: owner.currentLocal, observer: wallet.observer, source: wallet.sourceCapability, readDeploymentEvidence, clock, signal });
         const composedAnchor = composeSellerArtifactAnchor({ session: finalized, evidenceResend: evidenceResendCheck(evidence.journal), signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
-          withheldReopen: wallet.withheldReopen, approve, approvalMode, passiveSource, readQualifiedBuild, stateLock, domainLatch });
+          withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;

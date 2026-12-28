@@ -154,7 +154,7 @@ function holdError(error) {
 }
 
 // Only a verified key closure supplies REFUSED. Other provider codes can reach the caller without that proof.
-export async function duringPayment(source, purchases, request, send) {
+export async function duringPayment(source, purchases, request, send, recordCause) {
   const payload = request?.params?.[0];
   if (request?.method !== 'sendTransaction' || payload?.content?.type !== 'native') return send();
   let attempt, requestHash;
@@ -162,7 +162,10 @@ export async function duringPayment(source, purchases, request, send) {
     requestHash = requestHashOf(payload);
     attempt = await take(source, purchases, payload);
   } catch (error) {
-    return { success: false, data: null, error: holdError(error) };
+    const answer = { success: false, data: null, error: holdError(error) };
+    // This journal read can fail before the SDK session records the private cause.
+    if (error?.code === 'journal-integrity') recordCause?.(answer, error);
+    return answer;
   }
   if (attempt?.replay) return { success: false, data: null, error: attempt.replay };
   let answer = await active.run({ attempt, payload, requestHash }, send);
@@ -197,7 +200,7 @@ export async function paymentKeyCall(source, content, check, start, observed) {
       // Without a prepared key row the purchase still owns the exact handoff request.
       if (observed && payload) observed.checkPayment = operation => {
         const own = binding(operation, payload);
-        if (own.requestHash !== requestHash || own.nonce !== content.nonce
+        if (own.requestHash !== requestHash || own.nonce !== content.nonce || payload.content.timestamp !== content.timestamp
           || !same(nativeTransferTerms(payload.content), nativeTransferTerms(content))) held();
         checkPaymentEvents(journal, own);
       };

@@ -2493,7 +2493,7 @@ signed. Three writes have none:
 
 - A Listing, also in policy mode, and every write in manual mode. The ledger keeps only the operator's
   answer for them. It holds no account number for them, and does not check whether an open approval
-  holds theirs. In manual mode the wallet also checks its signed history before signing a new job CREATE.
+  holds theirs. In both modes the wallet reads back every kept signed CREATE before asking for a new job CREATE.
 - A payment evidence write. In policy mode its approval holds the account number, but the ledger does not
   say that its key was asked: its own journal, `seller-payment-evidence.sqlite`, keeps what was signed
   and sent.

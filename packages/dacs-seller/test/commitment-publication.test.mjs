@@ -12,7 +12,8 @@ import { provableEnds } from './helpers/transport-tries.mjs';
 const first = '01ARZ3NDEKTSV4RRFFQ69G5FAW', next = '01ARZ3NDEKTSV4RRFFQ69G5FAX';
 
 test('publication reuses the number of a closed replacement while the wallet still names the original CREATE', async () => {
-  const w = await anchorFixture();
+  let clock = 1800000000000;
+  const w = await anchorFixture({ now: () => clock });
   const { journal, source, sourceJournal, controls } = w;
   const wallet = 'demo/wallet/lane', lane = nativeWalletLaneKey(source.pins, w.owner);
   const included = new Set();
@@ -44,6 +45,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
   await w.publish(w.open(), first);
   use(1);
   await over();
+  clock += 600_000; // The saved wait until the signed bytes may be confirmed again.
   await assert.rejects(w.publish(w.open(), first), /stop after confirmation/);
   const key = commitmentKey(replacement.content), intent = await journal.get(key);
   const bytes = Buffer.from(JSON.stringify(replacement)), artifactHash = sha256Hex(bytes);
@@ -53,11 +55,19 @@ test('publication reuses the number of a closed replacement while the wallet sti
       { ...signed, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) });
   }
   // Reopen between the proof save and the final artifact save.
-  const node = scriptedChain({ head: 126 });
+  const node = scriptedChain({ head: 126, number: 1 }); // Another transaction used the original's number.
   node.identity = source.pins.chainIdentity;
   const read = node.proof.source.fetchImpl;
+  // A transaction the node did not find names the last block it searched.
+  const notFound = (options) => {
+    const message = typeof options?.body === 'string' ? JSON.parse(options.body).params?.[0]?.message : null;
+    if (message !== 'getTransactionStatus' && message !== 'getTxByHash') return null;
+    const checkedThroughBlock = node.head, status = message === 'getTransactionStatus';
+    return new Response(JSON.stringify({ result: 404, response: status ? { state: 'unknown', checkedThroughBlock } : null,
+      extra: { reason: 'not_found', ...(status ? {} : { checkedThroughBlock }) }, require_reply: false }), { status: 200, headers: { 'content-type': 'application/json' } });
+  };
   node.proof.source.fetchImpl = (url, options) => String(url).includes('/storage-program/')
-    ? new Response(null, { status: 404 }) : read(url, options);
+    ? new Response(null, { status: 404 }) : notFound(options) ?? read(url, options);
   node.answer = message => message === 'searchStoragePrograms' ? [] : undefined;
   bindCommitmentWindow(journal, jobId => ({ agreementHash: intent.input.artifact.agreementHash,
     agreement: { terms: { deadline: jobId === first ? 60_000 : 120_000 } } }), () => 0);

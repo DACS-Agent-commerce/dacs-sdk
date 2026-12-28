@@ -14,6 +14,11 @@ const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
 const { deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
 
+// The seller asks the node about signed bytes again once this time has passed since the last confirmation.
+const CONFIRMATION_WAIT_MS = 600_000;
+// A signature runs until this many blocks after its reference block. By the commitment's deadline the chain has passed them.
+const EXECUTION_WINDOW_BLOCKS = 11;
+
 /** The replies for a CREATE the node did not find, searched through block `checkedThroughBlock`. */
 function notFoundReply(call, hash, checkedThroughBlock) {
   if (call?.data?.hash !== hash) return undefined;
@@ -40,6 +45,7 @@ for (const restart of [false, true]) {
     assert.equal(refused.buyerClass, 'suspended');
     assert.equal(asks, initial);
     assert.deepEqual(r.broadcasts(first), []);
+    r.node.head = kept.content.reference_block + EXECUTION_WINDOW_BLOCKS;
     const closing = r.node.head;
     await sweepCommitments(artifacts);
     assert.match((await readHeldWrite(r.files.dataDirectory)).write.reason, new RegExp(`Needs block ${closing + 16}`));
@@ -82,7 +88,7 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
     });
     const first = resumeJob(603), second = resumeJob(604);
     const kept = await assertWithheld(r, first, await r.commit(first, { withhold: true }));
-    r.clock.advance(PAST_LEASE_MS);
+    r.clock.advance(Math.max(PAST_LEASE_MS, CONFIRMATION_WAIT_MS));
     let attempts = 0;
     const reply = ({ body }) => {
       const call = body?.params?.[0];
@@ -106,6 +112,7 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
       assert.equal(await r.eligibility(first), 'earlier-possible');
       const { deadline } = r.job(first).agreement.terms;
       r.clock.advance(deadline - 60_000 - r.clock.now());
+      r.node.head = kept.content.reference_block + EXECUTION_WINDOW_BLOCKS;
       const closing = r.node.head;
       await sweepCommitments(artifacts);
       const needed = new RegExp(`Needs block ${closing + 17}`);
@@ -210,6 +217,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
   const attempt = inspectWireOperation(wire, target);
   assert.equal(attempt.state, 'pending');
   r.clock.advance(3_600_000);
+  r.node.head = kept.content.reference_block + EXECUTION_WINDOW_BLOCKS;
   assert.ok(attempt.leaseUntil < r.clock.now());
   const before = allocation();
   assert.equal(before.state, 'live');

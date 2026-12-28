@@ -28,6 +28,7 @@ const { resumeAllSuspended } = await import('./helpers/effect-boundary-fixture.m
 const { PATHS } = await import('./helpers/wire-routes-world.mjs');
 const { contestSettlement } = await import('./helpers/settlement-contest.mjs');
 const { losingNode } = await import('./helpers/lost-write-node.mjs');
+const { recordedCreateApproval } = await import('./helpers/recorded-create-approval.mjs');
 const { MONOTONIC_CLOCK, TEST_BINDING, TEST_PASS_SESSION, integrityRoleOf, readOnlyRoleOf, testEffectBoundary, testRunCreate } = await import('./helpers/agent-signing.mjs');
 const { createSellerCreatePass, isSellerCreatePass, lateSellerCreatePass } = await import('../src/devnet-demo/create-pass.mjs');
 const { signInPass, signRetainedInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
@@ -174,18 +175,24 @@ test('a runCreate refusal after publish stored its intent makes no CREATE, and t
 });
 
 test('a runCreate stop refusal before a retained CREATE\'s resend leaves the read answering its readback, records no recovery intent and sends nothing, so the one resend stays open for the next read', async () => {
-  const f = await anchorFixture({ signRpc: async () => 'TEST-rpc-auth' }), resends = [];
+  let at = 1_800_000_000_000, signed;
+  const f = await anchorFixture({ signRpc: async () => 'TEST-rpc-auth', now: () => at }), resends = [];
   f.source.binding = async () => ({ disposition: 'pending' });
   f.source.recoverStorageWrite = async ({ signedTransaction }) => { resends.push(signedTransaction.hash); return {}; };
   f.controls.request = async (request) => {
     const signedTransaction = await signSdkCreate(request.transaction), hash = signedTransaction.hash;
+    signed = signedTransaction;
     await f.journal.put(`demo/wallet/${request.jobId}`, { stage: 'broadcast-started', hash, signedTransaction });
     await f.sourceJournal.put(`source/${request.jobId}`, { stage: 'signed', hash, signedTransaction });
     return { success: false, error: { code: 'internal_error' } };
   };
   await f.publish(f.open(), FIXTURE_JOB);
+  f.controls.approvedCreateRequests = async () => [recordedCreateApproval(signed, f.seller)];
   const { input } = [...f.journal.rows.values()].find((row) => row.input);
   const resend = { resend: true, authorizeResend: () => true };
+  await f.open().read(input, resend);
+  assert.deepEqual(resends, [], 'nothing is resent before the saved wait ends');
+  at += 600_000;
   f.controls.runCreate = refusingRunCreate;
   assert.equal(typeof (await f.open().read(input, resend)).status, 'string', 'the stopped read answers its readback');
   assert.deepEqual(resends, [], 'nothing was resent');
@@ -1124,7 +1131,7 @@ const unsignedRow = (row, error) => { assert.deepEqual([row.stage, row.error], [
 async function createLaneMatrix(t) {
   const { paymentEvidenceHostWorld, createCut, otherChainAnswer: otherChain } = await import('./helpers/payment-evidence-host-world.mjs');
   for (const [name, kind] of Object.entries(MATRIX_KINDS)) {
-    const fresh = async (t) => { const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, live: null }); return { world, create: await kind.build(world) }; };
+    const fresh = async (t) => { const world = await paymentEvidenceHostWorld(t, { purchases: kind.purchases, readableApprovals: true, live: null }); return { world, create: await kind.build(world) }; };
     const cut = (create, which, pair) => createCut(create.address, { cut: which, pair, startAfter: create.startAfter });
     let pairs, reach;
     await t.test(`${name}: the unheld pass the cuts are measured on`, async (t) => {
@@ -1394,11 +1401,18 @@ test('an answer carrying the co-signature is withheld when the context session e
 // ---- The payment-evidence lane through the boundary ----
 
 const REFUSED_BROADCAST = () => jsonResponse({ result: 400, response: 'TEST-refused' });
-// Runs `call` while the node refuses every broadcast, so the CREATE it signs is kept and unsent.
+// The node names the block it searched through for a transaction it does not hold, in the recorded form of its build.
+const searchedThroughHead = (node) => (row) => {
+  const { message, data } = row.body?.params?.[0] ?? {}, checkedThroughBlock = node.head;
+  if (!['getTransactionStatus', 'getTxByHash'].includes(message) || node.applied.has(data.hash)) return undefined;
+  const [response, extra] = message === 'getTxByHash' ? [null, { checkedThroughBlock }] : [{ state: 'unknown', checkedThroughBlock }, {}];
+  return jsonResponse({ result: 404, response, require_reply: false, extra: { reason: 'not_found', ...extra } });
+};
+// Runs `call` while the node refuses every broadcast, so the CREATE it signs is kept and unsent. The node then answers for it as not found.
 async function keptUnsent(node, call) {
   replyTo(node, 'broadcastTx', REFUSED_BROADCAST);
   await settled(call());
-  node.reply = null;
+  node.reply = searchedThroughHead(node);
 }
 const releasesOf = (ledger, ledgerId) => ledger.settlements.filter((entry) => entry.ledgerId === ledgerId && entry.outcome === 'released').length;
 // A hold no adapter issued: the pass accepts its shape, and the boundary or the adapter refuses it before any signature or send.
@@ -1451,7 +1465,7 @@ test('the payment-evidence lane sends again only the exact retained CREATE under
   assert.deepEqual(counts(), before, 'it asked and sent nothing');
   world.node.reply = otherChainBlocks;
   assert.ok((await settled(evidenceAt(journal, input))).error, 'the node\'s chain check refuses before sending');
-  world.node.reply = null;
+  world.node.reply = searchedThroughHead(world.node);
   assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx, broadcastTx: before.broadcastTx }, 'nothing was sent');
   assert.deepEqual(await evidenceAt(journal, input), { status: 'submitted', txHash: kept.hash }, 'under fresh checks the kept CREATE goes out again');
   assert.deepEqual(executeCounts(world.node), { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 }, 'once');
@@ -1516,7 +1530,7 @@ test('a payment-evidence signature pass that waits for the effect fence past the
   assert.deepEqual({ signatures: signatures.length, asked: ledger.prepared.length, ...executeCounts(world.node) }, { signatures: 1, asked: 2, confirmTx: 1, broadcastTx: 1 });
 });
 
-test('a payment-evidence signature that finishes after the journal\'s deadline grants no send: the late signature is dropped, its reservation is retired and its approval released once, the journal keeps nothing, and the next authorized call asks the ledger once more, signs once at the same nonce and sends once', async (t) => {
+test('a payment-evidence signature that finishes after the journal\'s deadline grants no send: the late signature is dropped, the journal keeps nothing, and its reservation and approval stay held, so the next authorized call asks for nothing, signs nothing and sends nothing', async (t) => {
   // The adapter's drop of a late signature is the client's rule: that half is regression coverage.
   let hold = null;
   const signatures = await spyTransactionSignatures(t.mock, () => { const held = hold; hold = null; return held; });
@@ -1526,17 +1540,16 @@ test('a payment-evidence signature that finishes after the journal\'s deadline g
   hold = new Promise((resolve) => { finish = resolve; });
   assert.equal((await settled(evidenceAt(journal, input))).error?.code, 'wallet_sign_timeout', 'the first signature finishes after the deadline');
   assert.equal(await journal.readSignedProjection(input), null, 'the journal kept nothing');
-  // The first call's retirement runs in the adapter's queue ahead of the next call's ask, so it is asserted once that ask is made.
-  const asked = new Promise((resolve) => { ledger.script.push(() => resolve()); });
-  const next = settled(evidenceAt(journal, input));
-  await asked;
-  assert.equal(releasesOf(ledger, 'TEST-ledger-1'), 1, 'the late signature\'s reservation was retired and its approval released once');
+  // The key was asked and its bytes were never saved. The signer stays reserved until the chain proves the end of such a write.
+  const held = async (when) => {
+    assert.ok(causeCodes((await settled(evidenceAt(journal, input))).error).includes('signer_lane_busy'), when);
+    assert.deepEqual([ledger.prepared.length, releasesOf(ledger, 'TEST-ledger-1'), signatures.length], [1, 0, 1], when);
+    assert.deepEqual(executeCounts(world.node), { confirmTx: 0, broadcastTx: 0 }, when);
+  };
+  await held('while the signature is pending');
   finish();
-  assert.equal((await next).value?.status, 'submitted');
-  assert.equal(ledger.prepared.length, 2, 'the next call asked the ledger once more');
-  assert.equal(signatures.length, 2, 'two transaction signatures');
-  assert.equal(signatures[0], signatures[1], 'both at the same nonce');
-  assert.deepEqual(executeCounts(world.node), { confirmTx: 1, broadcastTx: 1 }, 'only the next call\'s CREATE was sent');
+  await new Promise(setImmediate);
+  await held('after the late signature');
 });
 
 test('a failed or lost commit between signCreate and the stored row sends nothing; a committed row is replayed only as the identical CREATE under fresh authorization', async (t) => {
@@ -1571,7 +1584,8 @@ test('an applied row never broadcasts again; supersession needs the proof for th
   // The journal's rules through its approve-ahead rounds over the stand-in wallet chain.
   const directory = privateDataDirectory(t), path = join(directory, PAYMENT_EVIDENCE_JOURNAL), chainFile = join(directory, 'chain.json');
   writeFileSync(chainFile, JSON.stringify(newWalletChainState()));
-  let wallet, later = 0;
+  // The children run on the real clock, so the first sends lie before it.
+  let wallet, later = -1_800_000;
   const reopen = () => { wallet = walletChain({ file: chainFile }); return approvingChainJournal(path, wallet, { now: () => Date.now() + later }); };
   const sent = () => wallet.chain.sent ?? [];
   let journal = reopen();
@@ -1585,6 +1599,8 @@ test('an applied row never broadcasts again; supersession needs the proof for th
 
   const input = chainEvidenceInput(wallet.claim);
   const original = await evidenceAt(journal, input);
+  await assert.rejects(evidenceAt(journal, input), { code: 'outcome_unknown', message: /waiting for its next confirmation/ }, 'before its saved wait ends the CREATE is not sent again');
+  later = -1_200_000;
   assert.deepEqual(await evidenceAt(journal, input), original, 'while its nonce is free, a fenced absence supersedes nothing: the same CREATE goes out again');
   wallet.other();
   await assert.rejects(evidenceAt(journal, input), { code: 'wallet_journal_conflict', message: /stays held, nothing is signed again/ }, 'a used nonce with a fenced absence supersedes nothing');
@@ -1601,6 +1617,7 @@ test('an applied row never broadcasts again; supersession needs the proof for th
   }
   const committed = await replace('kept');
   assert.equal(committed.signal, 'SIGKILL', committed.stderr);
+  later = 0;
   journal = reopen();
   const successor = await journal.readSignedProjection(input);
   assert.notEqual(successor.hash, original.txHash, 'after the commit the replacement is the live CREATE');

@@ -56,12 +56,13 @@ function scriptHead(node, chain, windowed) {
 // The host started again after the kill: `orders` as the child's buyer held them, `chain.head` the node's last block, `line()` the
 // killed write's sign line, `sent()` the artifact kinds of the writes sent since the start and `newJobId()` an id no order has.
 async function restartedHost(t, windowed = false) {
-  const created = await purchaseWorld(t, { keepChain: true });
-  const exited = await runWalletChild('the second order\'s commitment', null, null, { child: { url: CHILD, args: [created.dataDirectory] } });
+  // The killed process and the next start use the same node: its endpoint is part of the binding that the first one saved.
+  const deployment = windowed ? windowDeployment(t) : null, created = await purchaseWorld(t, { keepChain: true, deployment });
+  const exited = await runWalletChild('the second order\'s commitment', null, null, { child: { url: CHILD, args: [created.dataDirectory, ...(windowed ? ['window'] : [])] } });
   assert.equal(exited.signal, 'SIGKILL', `the child was killed at its cut\n${exited.stderr}`);
   const orders = JSON.parse(readFileSync(join(dirname(created.dataDirectory), 'orders.json'), 'utf8'));
   const world = await purchaseWorld(t, { dataDirectory: created.dataDirectory, stewardTag: 'TEST asked line',
-    deployment: windowed ? windowDeployment(t) : null }), chain = { head: 1 }, { node } = world, before = node.broadcasts.length;
+    deployment }), chain = { head: 1 }, { node } = world, before = node.broadcasts.length;
   scriptHead(node, chain, windowed);
   const [open] = world.ledger().rows.filter((row) => row.signAuthorized && row.outcome === null);
   assert.deepEqual([open.jobId, open.artifactKind, open.walletAsked, open.referenceBlock], [orders.agreed.jobId, 'FinalityCommitmentRecord', true, 1], 'the kill left the commitment\'s line open');

@@ -97,10 +97,10 @@ export async function approvedPaidPurchase(b) {
  * Asserts that the seller's answer `at` (from the end by default) to purchase `p` on `route` is an undecided one: the seller refused with
  * `base`, a pattern of its status and code, and its key signs no undecided answer, so the buyer got the unsigned 503. The order, what is
  * held for it and the wallet number at the seller are `before` (now, by default), and the buyer keeps its first request open with no
- * refusal saved. Returns the state of the order.
+ * refusal saved. For a refusal before signing, pass the recorded Base dispatches. Returns the state of the order.
  */
-export function assertUndecidedAnswer(b, p, route, base, { at = -1, before = b.host.order(p.jobId) } = {}, label = '') {
-  const ask = b.host.asked.filter(({ request }) => request.route === route).at(at), { host } = b.relayed(route).at(at), [[, first]] = entriesOn(b, p, route);
+export function assertUndecidedAnswer(b, p, route, base, { at = -1, before = b.host.order(p.jobId), dispatches = b.host.asked } = {}, label = '') {
+  const ask = dispatches.filter(({ request }) => request.route === route).at(at), { host } = b.relayed(route).at(at), [[, first]] = entriesOn(b, p, route);
   assert.match(`${ask.status} ${ask.answer.error}`, base, `${label} the seller's own answer`);
   assert.deepEqual([host.status, JSON.parse(host.body.toString('utf8')).error, host.headers[DACS_SELLER_HTTP_HEADER]], [503, 'operation_uncertain', undefined], `${label} an undecided answer is not signed`);
   assert.deepEqual(ask.state, before, `${label} the order, what is held for it and the wallet number at the seller stay as they are`);

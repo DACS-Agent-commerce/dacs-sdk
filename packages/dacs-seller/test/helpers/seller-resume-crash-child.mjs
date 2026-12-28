@@ -81,13 +81,18 @@ if (mode === 'resumed-write-die') {
   syncBuiltinESMExports();
 }
 
-const { ownKeyWorld, resumeHostWorld } = await import('./seller-resume-host-world.mjs');
+// With `windowed` in the input, the world runs on a listed node build with an execution window. That module loads before the wallet.
+const windowed = input.windowed === true ? await import('./asked-line-deployment.mjs') : null;
+const worlds = await import('./seller-resume-host-world.mjs');
 // The child is killed, so the world's cleanups never run: a test context whose after() keeps nothing.
 const context = { after() {}, mock };
+const ownKeyWorld = (t, options) => worlds.ownKeyWorld(t, { ...listed, ...options });
+const resumeHostWorld = (t, options) => worlds.resumeHostWorld(t, { ...listed, ...options });
 const files = { dataDirectory, vetDirectory };
+const deployment = windowed?.windowDeployment(context), listed = windowed ? { deployment } : {};
 
 if (RESUME_CUTS.includes(mode)) {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deployment });
   const answer = await r.commit(input.jobId, { resume: { nonce: input.nonce } });
   report({ killed: false, answer: { status: answer.status, body: answer.body } });
   process.exit(1);
@@ -97,7 +102,7 @@ if (mode === 'included-before-settlement') {
   const { PAST_LEASE_MS } = await import('./seller-resume-host-world.mjs');
   const r = await resumeHostWorld(context, { files, stateFile, approval: 'policy', prePaymentOpen: input.prePaymentOpen });
   await r.commit(input.jobId, { withhold: true });
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(input.windowed === true ? 2 * PAST_LEASE_MS : PAST_LEASE_MS);
   const policy = r.policy(), settle = policy.settle;
   policy.settle = async (request, outcome, ...rest) => {
     if (request.content.jobId === input.jobId && request.content.artifactKind === 'FinalityCommitmentRecord' && outcome === 'spent') {
@@ -145,7 +150,7 @@ if (mode === 'policy-resume') {
 }
 
 if (mode === 'claim-then-die') {
-  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept });
+  const r = await resumeHostWorld(context, { files, stateFile, kept: input.kept, deployment });
   const resume = { nonce: input.nonce };
   const answer = input.payment ? await r.payment(input.jobId, { resume, address: input.payment }) : await r.commit(input.jobId, { resume });
   report({ killed: false, answer: { status: answer.status, body: answer.body }, ledger: r.ledgerFiles() });
@@ -168,7 +173,7 @@ if (mode === 'vet-die') {
   process.exit(1);
 }
 
-const r = await resumeHostWorld(context, { files, stateFile, vetResume: mode === 'vet-stop' });
+const r = await resumeHostWorld(context, { files, stateFile, vetResume: mode === 'vet-stop', deployment });
 const stoppedAt = mode === 'vet-stop' ? compositeVerificationAddress(input.jobId, r.world.signer.claim) : finalityCommitmentAddress(input.jobId);
 let stopped = false;
 r.world.addReply((row) => {

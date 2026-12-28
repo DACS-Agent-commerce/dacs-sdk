@@ -33,7 +33,7 @@ test('the order waits for its commitment and preserves the observed transfer acr
   s.node.head = 118;
   await reopened();
   assert.ok(s.node.blocks.some(read => read.number === 99));
-  assert.equal(s.node.calls.includes('getAddressNonce'), false);
+  assert.equal(s.node.calls.includes('getAddressNonce'), true, 'the complete window proof reads the account number');
   assert.equal(s.held().state, 'held');
   assert.equal(s.ended(), undefined);
   assert.equal(s.released(), false);
@@ -197,8 +197,8 @@ test('an asked commitment waits for the highest saved confirmation and its exact
       const { message, data } = JSON.parse(options.body).params[0];
       if (message === 'getLastBlockNumber') return json(ok(head));
       if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
-      if (message === 'getTransactionStatus') return json(ok({ state: 'unknown' }));
-      if (message === 'getTxByHash') return json({ result: 400, response: 'error', extra: null, require_reply: false });
+      if (message === 'getTransactionStatus') return json({ result: 404, response: { state: 'unknown', checkedThroughBlock: head }, extra: { reason: 'not_found' }, require_reply: false });
+      if (message === 'getTxByHash') return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: head }, require_reply: false });
       assert.equal(message, 'getBlockByNumber');
       return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)),
         content: { previousHash: sha256Hex(String(data.blockNumber - 1)), ordered_transactions: listed && data.blockNumber === 101 ? [tx.hash] : [] } }));
@@ -266,8 +266,8 @@ test('an asked commitment saves a later close for a higher confirmation and wait
       const { message, data } = JSON.parse(options.body).params[0];
       if (message === 'getLastBlockNumber') return json(ok(head));
       if (message === 'getNetworkInfo') return json(ok({ nodeVersion: { version: '1.0.0-rc.33' }, forks: { referenceBlockRoom10: { activated: true } } }));
-      if (message === 'getTransactionStatus') return json(ok({ state: 'unknown' }));
-      if (message === 'getTxByHash') return json({ result: 400, response: 'error', extra: null, require_reply: false });
+      if (message === 'getTransactionStatus') return json({ result: 404, response: { state: 'unknown', checkedThroughBlock: head }, extra: { reason: 'not_found' }, require_reply: false });
+      if (message === 'getTxByHash') return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: head }, require_reply: false });
       assert.equal(message, 'getBlockByNumber');
       return json(ok({ number: data.blockNumber, status: 'confirmed', hash: sha256Hex(String(data.blockNumber)),
         content: { previousHash: sha256Hex(String(data.blockNumber - 1)), ordered_transactions: [] } }));

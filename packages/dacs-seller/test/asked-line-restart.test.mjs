@@ -6,7 +6,7 @@
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { JOBS, killedSeller, openLines, openSignLineWorld, sellerFiles, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
+import { JOBS, T0, killedSeller, openLines, openSignLineWorld, sellerFiles, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
 import { jsonResponse, ok, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { approvalLedgerLines } from './helpers/seller-wallet-session-world.mjs';
 import { jobCallerWorld } from './helpers/seller-job-caller-world.mjs';
@@ -133,3 +133,100 @@ test('on the old build an asked line holds its number across restarts without si
   assert.match(told()[0].says, /only a person can close it/);
   assert.deepEqual([closedLines(files.directory), signatures.length, seller.sent()], [[], 0, []]);
 });
+
+const { journalRows } = await import('./helpers/wallet-journal-room-world.mjs');
+const { continuingPayment } = await import('../src/devnet-demo/job-create-continuation.mjs');
+
+async function savedCreate(t, kind, artifactKind) {
+  const files = sellerFiles(t);
+  await killedSeller(t, files, 'saved', kind);
+  const { history, native, artifact } = journalRows(files.directory);
+  assert.deepEqual(history.map(({ value }) => value.state), ['signed']);
+  const tx = JSON.parse(Buffer.from(history[0].value.bytes, 'base64'));
+  assert.equal(tx.content.data[1].metadata.artifactKind, artifactKind);
+  assert.equal(tx.content.reference_block, REFERENCE_BLOCK);
+  assert.equal(native.some(({ key }) => key.startsWith('devnet/native-transfer/')), false);
+  assert.equal(artifact.some(({ key }) => key.startsWith('demo/wallet/')), false);
+  assert.equal(openLines(files.directory).length, 1);
+  const signatures = await spyTransactionSignatures(t.mock);
+  let asked = 0;
+  const seller = await openSignLineWorld(t, files, {
+    open: true, deliveryEvidence: kind === 'evidence', deployment: windowDeployment(t),
+    now: () => T0 + 600_000, decided: () => { asked++; },
+    script(node) {
+      Object.assign(node, { version: '1.0.0-rc.33', room10: true });
+      losingNode({ node }, { next: 'lands', unsent: tx.hash });
+    },
+  });
+  const { node } = seller;
+  const another = () => writeKind(seller, 'delivery', JOBS[1]);
+  const held = async () => {
+    const answer = await another();
+    assert.deepEqual([answer.status, answer.noResend], ['indeterminate', true]);
+    assert.match(answer.reason, new RegExp(tx.hash));
+    assert.deepEqual([asked, signatures, node.confirms, node.broadcasts], [0, [], [], []]);
+    assert.equal(signLines(files.directory).signed.length, 1);
+  };
+  const sentOnce = async nonce => {
+    assert.equal((await another()).status, 'present');
+    assert.deepEqual(signatures, [nonce]);
+    assert.equal(node.broadcasts.length, 1);
+    assert.deepEqual(node.confirms, node.broadcasts);
+    assert.equal(node.broadcasts[0].content.data[1].metadata.logicalAddress, 'dacs4:deliverable:' + JOBS[1]);
+    assert.notEqual(node.broadcasts[0].hash, tx.hash);
+    assert.equal(signLines(files.directory).signed.length, 2);
+  };
+  return { seller, tx, signatures, node, held, sentOnce };
+}
+
+for (const [kind, artifactKind] of [
+  ['commitment', 'FinalityCommitmentRecord'], ['delivery', 'Deliverable'],
+  ['evidence', 'SettlementEvidence'], ['buyerVet', 'CompositeVerificationRecord'],
+]) {
+  const options = { timeout: PROCESS_TEST_TIMEOUT_MS };
+  for (const used of [false, true]) {
+    test(`policy waits for the saved ${artifactKind} window at an ${used ? 'already used' : 'unused'} number`, options, async t => {
+      const { seller, tx, node, held, sentOnce } = await savedCreate(t, kind, artifactKind);
+      if (used) assert.notEqual(spendNumber(node, tx.content.from), tx.hash);
+      await held();
+      node.head = CLOSES_AT;
+      await held();
+      const saved = () => seller.world.session.transport.journal.get('devnet/native-transfer/' + tx.hash);
+      const closing = (await saved()).closing;
+      assert.deepEqual([closing.block.number, closing.block.hash, closing.build], [CLOSES_AT, node.blockHash(CLOSES_AT), node.version]);
+      await seller.world.restart();
+      node.head = OVER_AT - 1;
+      await held();
+      const reply = node.reply;
+      node.head = OVER_AT;
+      node.reply = row => {
+        const call = row.body?.params?.[0];
+        if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 4) throw new Error('TEST missing block');
+        return reply(row);
+      };
+      await held();
+      node.reply = reply;
+      await sentOnce(used ? 2 : 1);
+      const proof = await saved();
+      assert.equal(proof.hash, tx.hash);
+      assert.deepEqual(proof.closing, closing);
+      assert.equal(proof.failure.blockNumber, CLOSES_AT);
+    });
+  }
+
+  test(`policy continues the original saved ${artifactKind} bytes without another signature`, options, async t => {
+    const { seller, tx, node, signatures } = await savedCreate(t, kind, artifactKind);
+    const resume = () => writeKind(seller, kind);
+    const answer = kind === 'delivery' || kind === 'evidence' ? await continuingPayment(JOBS[0], resume) : await resume();
+    assert.equal(answer.status, 'present', answer.reason);
+    assert.deepEqual([signatures, node.confirms, node.broadcasts], [[], [tx], [tx]]);
+  });
+
+  test(`policy proceeds once the original saved ${artifactKind} is included`, options, async t => {
+    const { node, tx, sentOnce } = await savedCreate(t, kind, artifactKind);
+    node.applied.set(tx.hash, structuredClone(tx));
+    node.nonce = tx.content.nonce;
+    node.head = OVER_AT;
+    await sentOnce(tx.content.nonce + 1);
+  });
+}

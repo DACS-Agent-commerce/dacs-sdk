@@ -6,9 +6,10 @@
 import { once } from 'node:events';
 import { durableJournals, replacementWorld } from './commitment-replacement-world.mjs';
 
-const [directory, time, mode, stop] = process.argv.slice(2);
+// A fifth argument `recorded` opens the world with its recorded approvals.
+const [directory, time, mode, stop, recorded] = process.argv.slice(2);
 const { journals, close } = await durableJournals(directory, 'open');
-const w = await replacementWorld({ journals, directory, time: Number(time), stop: () => { process.kill(process.pid, 'SIGKILL'); } });
+const w = await replacementWorld({ journals, directory, time: Number(time), recorded: recorded === 'recorded', stop: () => { process.kill(process.pid, 'SIGKILL'); } });
 if (stop) {
   const refusal = { success: false, error: { code: stop } };
   if (stop === 'wallet-refused') w.controls.request = async () => refusal;

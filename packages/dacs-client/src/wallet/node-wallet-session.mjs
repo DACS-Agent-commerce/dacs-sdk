@@ -735,7 +735,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
       // A failed answer's original error goes to the current pass's request-refusal callback, which is awaited before the answer is returned.
       const send = async request => {
         network.assertSame();
-        const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)));
+        const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)), recordCause);
         const cause = internalCauseOf(answer), onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
         if (onRefusal !== null) await onRefusal(cause);
         return answer;

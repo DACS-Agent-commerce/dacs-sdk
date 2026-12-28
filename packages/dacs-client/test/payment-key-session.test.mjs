@@ -159,6 +159,20 @@ test('the signature gate requires the issued request hash at the key', async t =
   assert.equal(w.node.broadcasts.length, 0);
 });
 
+test('a purchase with two journals refuses a changed transaction timestamp before the key', async t => {
+  const { w, coords, send } = await paymentSession(t, true);
+  const sign = w.nodeDemosPrototype.sign;
+  const changed = t.mock.method(w.nodeDemosPrototype, 'sign', function changeTime(transaction, options) {
+    transaction.content.timestamp++;
+    return Reflect.apply(sign, this, [transaction, options]);
+  });
+  const answer = await send(structuredClone(coords.payload));
+  assert.equal(changed.mock.callCount(), 1);
+  assert.equal(answer.error?.code, 'paid_approval_used');
+  assert.equal(w.signsInsideSign, 0);
+  assert.equal(w.node.broadcasts.length, 0);
+});
+
 for (const change of ['exact', 'amount', 'number', 'timestamp', 'missing', 'unreadable', 'saved hash', 'saved number']) {
   test('a purchase with two journals checks its saved request at the key for ' + change, async t => {
     const { w, coords, send, save } = await paymentSession(t, change === 'amount' ? 'both' : true);

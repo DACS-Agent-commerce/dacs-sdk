@@ -44,7 +44,7 @@ function writesIn(file) {
  * started seller does; `w.clock.time` is that clock. `w.asked` are the replacement writes the operator was asked for, `w.keyed` the ones
  * the key signed, `w.chain` the ones that were sent. `w.cut(point)` ends the process at that point of the next request, by `stop`, which
  * throws by default. `w.row()` is the order's saved row as [key, row]. `lost: false` leaves the first commitment unmade. `journals`
- * replaces the memory journals; with `directory`, what was signed and sent is kept there, and a world whose `journals` already hold the
+ * replaces the memory journals; `recorded` signs with the SDK's edits and keeps the approvals; with `directory`, what was signed and sent is kept there, and a world whose `journals` already hold the
  * refused commitment goes on from it.
  */
 export async function replacementWorld({ lost = true, journals = {}, time = START, directory = null, recorded = false, stop = (point) => { throw new Error(`TEST the process ended: ${point}`); } } = {}) {
@@ -79,6 +79,12 @@ export async function replacementWorld({ lost = true, journals = {}, time = STAR
   };
   w.controls.approval = async () => { ends('while the operator is asked'); };
   if (recorded) recordCommitmentApprovals(w);
+  if (recorded && directory) {
+    // The decisions of every process over this directory, as the seller's approval ledger keeps them.
+    const { writes: decisions, add } = writesIn(join(directory, 'approvals.jsonl')), { approval, approvedCreateRequests } = w.controls;
+    w.controls.approval = async (input) => { await approval(input); add((await approvedCreateRequests()).at(-1)); };
+    w.controls.approvedCreateRequests = async () => structuredClone(decisions);
+  }
   const keep = async (signed, stage) => {
     await w.journal.put('demo/wallet/lane', { stage, hash: signed.hash, signedTransaction: signed });
     await w.sourceJournal.put(`source/${signed.hash}`, { stage: 'signed', hash: signed.hash, signedTransaction: signed });
@@ -113,7 +119,8 @@ export async function replacementWorld({ lost = true, journals = {}, time = STAR
   }
   w.captured.length = 0;
   // The replacement starts at the head of the original proof. Its last block is 39 and its proof runs through 55.
-  if (recorded) w.controls.proofRead = message => message === 'getLastBlockNumber' && clock.time >= time + HOUR_MS
+  // A directory's chain goes on from the first process, which starts at START.
+  if (recorded) w.controls.proofRead = message => message === 'getLastBlockNumber' && clock.time >= (directory ? START : time) + HOUR_MS
     ? { result: 200, response: 55, require_reply: false, extra: null } : undefined;
   if (chain.length) w.controls.nonce = chain.at(-1).content.nonce;
   return { ...w, clock, use, keyed, chain, row, publish, lostHash: [...refused][0], get asked() { return w.captured; }, cut: (point) => { cut = point; } };

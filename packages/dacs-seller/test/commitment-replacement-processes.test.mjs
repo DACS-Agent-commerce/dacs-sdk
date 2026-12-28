@@ -12,22 +12,22 @@ import { HOUR_MS, START, contentsPerNumber, durableJournals, replacementWorld } 
 const CHILD = new URL('./helpers/commitment-replacement-child.mjs', import.meta.url), TIMEOUT_MS = 120_000;
 
 /** A private directory whose journals hold the refused commitment, made by a seller that has ended. */
-async function refusedIn(t) {
+async function refusedIn(t, recorded = false) {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'commitment-replacement-')));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   chmodSync(directory, 0o700);
   const { journals, close } = await durableJournals(directory, 'create');
-  await replacementWorld({ journals, directory });
+  await replacementWorld({ journals, directory, recorded });
   close();
   return directory;
 }
 /** Runs `work(world)` as the seller started again over `directory` at `time`. */
-async function startedAgain(directory, time, work) {
+async function startedAgain(directory, time, work, recorded = false) {
   const { journals, close } = await durableJournals(directory, 'open');
-  try { return await work(await replacementWorld({ journals, directory, time })); } finally { close(); }
+  try { return await work(await replacementWorld({ journals, directory, time, recorded })); } finally { close(); }
 }
-function childOf(t, directory, time, mode, stop = '') {
-  const child = fork(CHILD, [directory, String(time), mode, stop], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }), run = { child, stderr: '', ended: once(child, 'exit') };
+function childOf(t, directory, time, mode, stop = '', recorded = false) {
+  const child = fork(CHILD, [directory, String(time), mode, stop, recorded ? 'recorded' : ''], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] }), run = { child, stderr: '', ended: once(child, 'exit') };
   t.after(() => { child.kill('SIGKILL'); });
   child.stderr.on('data', (chunk) => { run.stderr += chunk; });
   return run;
@@ -40,11 +40,12 @@ const KILLS = {
   'while the operator is asked': { keyed: 0, end: 'indeterminate', createdAt: START },
   'when the key is asked': { keyed: 0, end: 'indeterminate', createdAt: START },
   'after the signature': { keyed: 1, end: 'indeterminate', createdAt: START },
-  'after the signature is recorded': { keyed: 1, end: 'indeterminate', held: /^the replacement [0-9a-f]{64} was signed and no record says that it was sent; it is not signed again, a person must decide$/ },
+  'after the signature is recorded': { keyed: 1, end: 'indeterminate', held: /^the signed CREATE [0-9a-f]{64} awaits chain proof of non-execution on a node with a bounded execution window$/ },
 };
 for (const [point, { keyed, end, createdAt, held }] of Object.entries(KILLS)) {
   test(`a seller killed ${point} of a commitment's replacement leaves one content and one commitment`, { timeout: TIMEOUT_MS }, async (t) => {
-    const directory = await refusedIn(t), killed = childOf(t, directory, START, point);
+    // A held signature is read beside the approvals the seller recorded.
+    const recorded = Boolean(held), directory = await refusedIn(t, recorded), killed = childOf(t, directory, START, point, '', recorded);
     assert.deepEqual(await killed.ended, [null, 'SIGKILL'], killed.stderr);
     await startedAgain(directory, START + HOUR_MS, async (w) => {
       const [, before] = await w.row(), { status, reason } = await w.publish();
@@ -57,7 +58,7 @@ for (const [point, { keyed, end, createdAt, held }] of Object.entries(KILLS)) {
         assert.deepEqual(w.chain.map(({ content }) => content.data[1].data.createdAt), [createdAt]);
         assert.equal((await w.row())[1].stage, 'verified');
       }
-    });
+    }, recorded);
   });
 }
 

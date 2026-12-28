@@ -550,8 +550,10 @@ test('a retained resume asks with no lock held: another write reaches its own pr
   const first = r.resume(), ask = await first.ask();
   assert.equal(r.releases.length, 1, 'the earlier decision\'s unsent lines were released once, before the ask');
   const other = await settled(otherPublication(r.w));
-  // Its preparation reads the withheld CREATE back for the wallet nonce under the locks, which refuses it; a held lock would be journal-busy.
-  assert.equal(other.code, 'not_issued', `the other write prepared under the locks while the answer waited: ${other.error?.message}`);
+  // Its preparation reads the withheld CREATE back under the locks and is held by its account number; a held lock would be journal-busy.
+  assert.deepEqual([other.error, other.value?.status, other.value?.noResend], [undefined, 'indeterminate', true], `the other write prepared under the locks while the answer waited: ${other.error?.message}`);
+  assert.match(other.value.reason, new RegExp(`^the unsent Listing ${r.retained.hash} holds account number ${r.retained.content.nonce} .*no approval was asked$`));
+  assert.equal(r.w.signatures.length, signatures, 'the other write signed nothing');
   assert.equal(first.settled, false, 'the answer still waits');
   for (const second of [r.resume(), r.resume(() => true, { expectedAgreementHash: 'f'.repeat(64) })]) {
     await second.done;
@@ -657,6 +659,9 @@ test('a matching answer whose pass is refused by current authorization at the re
   assert.deepEqual([r.w.node.broadcasts, r.settlements], [[r.retained], ['released', 'spent']], 'the next resume sent the retained CREATE once');
 });
 
+// The retained CREATE's next confirmation is due ten minutes after its signature, which is later than the end of the attempt's lease.
+const PAST_CONFIRMATION_MS = PAST_LEASE_MS + 300_000;
+
 // A job route over the real host in policy mode: the purchase's cancellation is unknown, so the policy holds each write for the
 // operator, who is asked through a real channel (`manualAuthorize`). The commitment CREATE of the job is withheld at its first
 // broadcast, the host restarted and the attempt's lease ended. `resume()` sends a resume request for it with a fresh proof and
@@ -674,7 +679,7 @@ async function jobResumeWorld(t, suffix) {
   } });
   const jobId = resumeJob(suffix), retained = await assertJobWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
   await r.restart();
-  r.clock.advance(PAST_LEASE_MS);
+  r.clock.advance(PAST_CONFIRMATION_MS);
   route.toChannel = true;
   const ledger = () => parsePolicyLedger(readFileSync(join(r.files.dataDirectory, APPROVAL_LEDGER), 'utf8'));
   return Object.assign(world, { r, jobId, retained, ledger,

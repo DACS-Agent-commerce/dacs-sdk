@@ -11,6 +11,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { artifactWrite, FIXTURE_MNEMONIC, jsonResponse, ok, outcomes, preparedWrite, refuseConfirmation, replayNode, replyTo, sendWrite, settlingApproval, settlingWorld,
   spyTransactionSignatures, T0, writesOf } from './helpers/seller-node-wallet-world.mjs';
+import { answerDropped } from './helpers/dropped-write-node.mjs';
 import { JOBS, ledgerWorld } from './helpers/seller-node-wallet-ledger-world.mjs';
 import { artifactAuthority, confirmationFor, deliveredHashFor, PAYMENT_TX_REF, pin, requestFor } from './helpers/d5-policy-fixtures.mjs';
 import { liveAdapter } from './helpers/sr2-live-fixture.mjs';
@@ -406,7 +407,7 @@ test('with maxWritesPerHour 1, a payment-evidence CREATE reopened and reconfirme
     assert.equal((await world.reconcile(input)).status, 'pending', 'the replay is confirmed again and its acknowledgement is lost again');
     await assertHeld(world, id, `after restart ${restart + 1}`);
   }
-  world.node.reply = null;
+  answerDropped(world.node);
   await world.reopen();
   assertSent(await world.reconcile(input));
   assert.equal((await world.reconcile(input)).status, 'applied');
@@ -460,7 +461,7 @@ test('through the real journal and ledger, confirm successfully then lose broadc
     state.purchaseError = null;
     state.purchase = state.paid;
   }
-  world.node.reply = null;
+  answerDropped(world.node);
   assertSent(await world.reconcile(input));
   assert.equal((await world.reconcile(input)).status, 'applied');
   assert.equal((await world.ledger.linked(id)).length, 1, 'no second linked confirmation');

@@ -489,13 +489,26 @@ test('the seller admits one delivery across overlapping resumes and a late repor
   assert.equal(b.host.counts.buyerTransfers, 1);
 });
 
+// An unanswered parent held by the resume has no suspension answer to replay.
+// Its undecided lookup saves a wait before the ordinary recheck can report late.
+async function recheckAfterLookup({ b, p, signatures }) {
+  const count = lookups(b).length;
+  await p.call('protocolRecheck');
+  const progress = protocolOf(b, p).paymentProgress;
+  assert.deepEqual([progress.lateAfterLookup, progress.pause, lookups(b).at(-1)], [true, REASK_GAP_MS, true]);
+  assert.deepEqual([writes(b), b.host.counts.buyerTransfers, b.signatures()], [[], 1, signatures]);
+  b.advanceBoth(REASK_GAP_MS);
+  await p.call('protocolRecheck');
+  assert.equal(lookups(b).slice(count).filter(lookup => !lookup).length, 1);
+}
+
 test('an unanswered resume from a pending report permits a late report for the prepared delivery', async (t) => {
   const order = await declinedResume(t), { b, p, view } = order;
   b.markKilledBeforeSend(p.jobId);
   b.advanceBoth(protocolOf(b, p).sessionCommandCapability.expiresAt - b.now() + 1);
   b.restart();
   assert.match(view().next, /late report/);
-  await p.call('protocolRecheck');
+  await recheckAfterLookup(order);
   assert.ok(lookups(b).includes(true));
   assert.deepEqual([lookups(b).at(-1), paymentHeaders(b).filter((h) => h[scopeHeader]).length], [false, 1]);
   await checkDelivery(order);
@@ -510,7 +523,7 @@ test('a saved scope refusal on a resume permits late reporting of its pending pa
   b.markKilledBeforeSend(p.jobId);
   b.advanceBoth(state.sessionCommandCapability.expiresAt - b.now() + 1);
   b.restart();
-  await p.call('protocolRecheck');
+  await recheckAfterLookup(order);
   assert.deepEqual(lookups(b).slice(-2), [true, false]);
   assert.equal(paymentHeaders(b).filter(h => h[scopeHeader]).length, 1);
   await checkDelivery(order);

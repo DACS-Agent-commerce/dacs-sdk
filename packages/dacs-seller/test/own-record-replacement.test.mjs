@@ -17,11 +17,12 @@ import { SELLER_APPROVAL_LEDGER_FILE } from '../src/cli/config.mjs';
 import { REPORT_LEDGER_MAX_BYTES } from '../src/cli/report-limits.mjs';
 
 async function listing(t, options = {}) {
-  const w = await lostWorld(t, { options }), chain = createReferenceBlockNode({ address: w.address, expiredMode: 'drop' });
+  const w = await lostWorld(t, { options }), chain = createReferenceBlockNode({ address: w.address, expiredMode: 'drop', notFoundMode: '404' });
   const reply = w.node.reply;
   chain.onBroadcast = () => 'held';
   w.node.reply = async row => {
     const call = row.body.params[0];
+    w.node.head = chain.head; // One chain: a "not found" names the last block that this node searched.
     if (call.extra === 'broadcastTx') {
       const answer = await chain.handle(row.body);
       if (answer.result !== 200) return Response.json(answer);
@@ -31,11 +32,8 @@ async function listing(t, options = {}) {
         || (call.message === 'getTxByHash' && w.node.broadcasts.some(tx => tx.hash === call.data.hash))) {
       return Response.json(await chain.handle(row.body));
     }
-    if (call.message === 'getNetworkInfo') {
-      const info = await chain.handle(row.body);
-      delete info.response.nodeVersion; // The seller fixture supplies its reviewed version.
-      return Response.json(info);
-    }
+    // The version of the build whose window rule this node follows, beside its forks.
+    if (call.message === 'getNetworkInfo') return Response.json(await chain.handle(row.body));
     return reply(row);
   };
   return { w, chain };

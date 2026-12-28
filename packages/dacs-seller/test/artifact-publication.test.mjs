@@ -170,8 +170,9 @@ test('publication snapshots each journal a constant number of times as unsigned 
       journal.entries = async () => { scans++; return entries(); };
     }
     await f.publish(f.open(), JOB);
-    // Phase 2, after the approval, determines the nonce again: a fixed number of scans more, whatever the history.
-    assert.ok(scans <= 16, `${count} historical rows caused ${scans} scans`);
+    // The check for a kept unsent number reads both journals once before the approval. Phase 2, after the approval, determines the
+    // nonce again: a fixed number of scans more, whatever the history.
+    assert.ok(scans <= 18, `${count} historical rows caused ${scans} scans`);
   }
 });
 

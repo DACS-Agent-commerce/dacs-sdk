@@ -3190,6 +3190,63 @@ test('a process killed after the permit and before the handoff leaves a wallet t
   assert.deepEqual([code, counts, await keyRow(alive), (await alive.plan()).stage], ['handoff-already-issued', NONE, null, 'denied-unsigned']);
 });
 
+for (const withRow of [true, false]) for (const route of ['retry', 'cancel', 'next purchase', 'recheck']) {
+  test(`a stopped Agreement before the key retires on ${route} after restart ${withRow ? 'with a closed row' : 'with an unfetched host request'}`, async t => {
+    const file = keystoreDir(t).file();
+    let stopped = false, store, delivery;
+    const input = { stopped: () => stopped, purchases: { findByJobId(jobId) {
+      const row = store.db.prepare('SELECT account_id, id FROM operations WHERE job_id = ?').get(jobId);
+      return row ? store.ops.get(row.account_id, row.id) : null;
+    } } };
+    let world = await paidWalletWorld(t, input, {}, file);
+    const { journal } = world.w;
+    const hooked = { ...journal, put: async (key, value) => {
+      await journal.put(key, value);
+      if (value.stage === 'key-called') stopped = true;
+    } };
+    const walletAgreement = withRow ? { ...world.walletAgreement, journal: hooked }
+      : { ...world.walletAgreement, readAgreementDelivery: request => delivery.read(request) };
+    const first = await endablePurchase(t, { ...world, walletAgreement }, { answer: approve => approve(),
+      sending: { respond: async (send, request) => {
+        if (withRow) return send();
+        delivery.save(request);
+        return refusalAnswer('writes_stopped');
+      } } });
+    store = first.purchase.share;
+    delivery = hostDelivery(store);
+    const { op, path } = store;
+    store.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(op.id);
+    await first.submit();
+    const before = await first.plan(), hash = requestHashOf(first.operation.requests[0]);
+    assert.match(attemptReason(first), /writes_stopped/);
+    assert.deepEqual([first.purchase.get().status, before.stage, await keyRow(first), countsOf(first)],
+      ['agreement_rejected', 'handoff-issued', withRow ? closedRow(hash) : null, NONE]);
+    store.db.close();
+    await first.w.close();
+    stopped = false;
+    store = { ...openPurchase(t, path), op };
+    world = await paidWalletWorld(t, input, { path: first.w.path }, file);
+    if (!withRow) world.walletAgreement = { ...world.walletAgreement, readAgreementDelivery: hostDelivery(store).read };
+    const purchase = purchaseService(t, { ...world.walletAgreement, bridgeFor: () => assert.fail('requested another wallet') }, first.input, { share: store });
+    const service = purchasesFor(purchase), page = { operationId: op.id, token: store.ops.handoffTokenFor(op.id) };
+    if (route === 'retry') await assert.rejects(service.agreementSubmit(page), { code: 'invalid_state' });
+    if (route === 'cancel') await assert.rejects(service.cancel(first.request), { code: 'invalid_state' });
+    if (route === 'recheck') assert.equal((await service.protocolRecheck(page)).operation.status, 'agreement_rejected');
+    assert.deepEqual(countsOf(world), NONE);
+    const plan = () => planOf(world.w, first.input);
+    if (route === 'next purchase') assert.deepEqual(await plan(), before);
+    const next = await endablePurchase(t, world, { jobId: SECOND_JOB, store, answer: approve => approve() });
+    assert.equal(next.input.writer, first.input.writer);
+    if (route === 'next purchase') await next.submit();
+    assert.deepEqual(await plan(), retiredPlan(before, withRow ? KEY_NEVER_CALLED : UNFETCHED));
+    assert.deepEqual(await world.w.journal.get(keyRowKey(world, before)), closedRow(hash));
+    assert.deepEqual(eventsOf({ purchase }), [withRow ? 'handoff-never-signed' : 'request-not-fetched']);
+    await next.submit();
+    assert.deepEqual([next.operation.requests.length, countsOf(next), (await next.plan()).stage], [1, ONE_SEND, 'verified']);
+    assert.equal(purchase.get().status, 'agreement_rejected');
+  });
+}
+
 test('a refusal between the saved row and the key call closes the row and frees the wallet', async t => {
   for (const [label, code] of [['stop', 'writes_stopped'], ['pass deadline', 'stop_check_timeout'], ['time limit', 'paid_approval_expired']]) {
     let stopped = false, steady = 0;

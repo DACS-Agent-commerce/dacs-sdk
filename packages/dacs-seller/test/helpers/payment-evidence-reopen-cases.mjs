@@ -123,6 +123,18 @@ for (const { stop, cut, fresh } of cases) {
     try {
       const owner = evidenceAdapter({ chain, approval, journal: reopened });
       await owner.reservations.recover({ stateOwnership: { directory, held: async () => true } });
+      if (cut === 'key' || cut === 'unsigned') {
+        // Recovery keeps a possible key call. A first retry records its closing block.
+        const { active } = await owner.reservation();
+        assert.equal(active.keyCall.closing, null);
+        chain.head = closeAt(active.keyCall.referenceBlock);
+        await assert.rejects(owner.adapter.signCreate(order), { code: 'signer_lane_busy' });
+        assert.deepEqual((await owner.reservation()).active.keyCall.closing, {
+          block: { number: chain.head, hash: chain.blockHash(chain.head) }, build: '1.0.0-rc.33',
+        });
+        assert.deepEqual([approval.settlements.length, chain.broadcasts.length], [0, 0]);
+        chain.head = overAt(chain.head);
+      }
       assert.equal(owner.signatures, 0);
     } finally { reopened.close(); }
     const answers = await resumeTogether(directory, chain, approval);
@@ -131,6 +143,7 @@ for (const { stop, cut, fresh } of cases) {
     assert.ok(record && answers.some(answer => answer.txHash === record), JSON.stringify(answers));
     assert.deepEqual(chain.programs(order.logicalAddress), [record]);
     const live = chain.broadcasts.slice(cut === 'over' ? 1 : 0);
+    if (cut === 'key' || cut === 'unsigned') assert.equal(live.length, 1);
     assert.equal(live.length > 0, true);
     for (const tx of live) {
       assert.equal(tx.hash, record);

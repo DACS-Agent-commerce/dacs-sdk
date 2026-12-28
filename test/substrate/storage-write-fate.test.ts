@@ -341,6 +341,17 @@ describe("shared storage-write fate proof module", () => {
     expect(early.blocksRead).toEqual(through(20, END));
   });
 
+  it("checks each transaction hash before using a block as proof of absence", async () => {
+    const prove = (entries: unknown[]) => proveOwn(scriptedNode({ listed: { [REFERENCE + 1]: entries } }));
+    for (const value of [null, 7, { hash: HASH }, "", HASH.slice(1), HASH + "0", "z".repeat(64)]) {
+      await expect(prove(["d".repeat(64), value])).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+    for (const value of [HASH.toUpperCase(), "0x" + HASH, "0X" + HASH.toUpperCase()]) {
+      await expect(prove([value])).rejects.toMatchObject({ code: substrate.FATE_UNPROVEN });
+    }
+    await expect(prove(["0x" + "B".repeat(64)])).resolves.toEqual(NEVER);
+  });
+
   it("keeps a write with its reference block held while any part of its own proof is missing", async () => {
     const missing: Record<string, [Record<string, unknown>, Asked?]> = {
       "its hash is unknown": [{}, { hash: null }],

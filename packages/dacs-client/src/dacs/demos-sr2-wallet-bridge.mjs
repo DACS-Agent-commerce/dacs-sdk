@@ -265,6 +265,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
       if (retryUnfetched && !ownClosed && row.stage === 'key-closed') return keyCallRow.keyless ? 'none' : 'closed';
       return 'never-called';
     },
+    missing: async plan => (await journal.get(rowKey(plan))) == null,
     keyless: typeof sourceCapability.rpc !== 'function',
     closeUncalled: (plan, record) =>
       closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed }),
@@ -480,8 +481,8 @@ export async function preparedAgreementPlans({ rpcUrl, network, journal, sourceC
   const candidates = [];
   for (const plan of plans) {
     if (plan.stage === 'prepared') candidates.push(plan);
-    else if (Boolean(readAgreementDelivery) === keyCallRow.keyless
-      && await keyCallRow.read(plan) === 'never-called') {
+    else if ((Boolean(readAgreementDelivery) === keyCallRow.keyless && await keyCallRow.read(plan) === 'never-called')
+      || (readAgreementDelivery && await keyCallRow.missing(plan))) {
       candidates.push({ ...plan, requestHash: requestHash(plan) });
     }
   }
@@ -732,6 +733,12 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, walletFac
       const code = answer?.error?.code, refusedEarly = REFUSED_BEFORE_KEY_CODES.includes(code) || (permit !== undefined && needsPermitProof(code));
       const requestProof = needsRequestProof(code);
       if (input.artifactKind === 'Agreement' && (refusedEarly || requestProof)) handoff = await retireRefused(input, handoff, permit, requestProof && permit === undefined);
+      // A stopped host can still prove exclusive possession of an unfetched request. Close this permit first.
+      if (code === 'writes_stopped' && input.artifactKind === 'Agreement' && permit && claim) {
+        const saved = await adapterJournal.get(plan.planId);
+        if (saved?.stage === 'handoff-issued' && await keyCallRow.missing(saved) && closeKeyCall(permit, saved.nativeAddress)
+          && !await signedInRecords(saved)) return result('rejected', { plan: handoff, code, stoppedBeforeRequest: true });
+      }
       // An unknown outcome remains unknown even when a fixture may have
       // applied it. An explicit later anchor/resume performs readback only.
       // A shutdown cut (OPERATOR_CLOSING) is no decision: nothing was signed,

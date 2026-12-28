@@ -8,6 +8,7 @@ import { contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslab
 import { DACS_SELLER_HTTP_PATHS as paths, completeWireEffect, inspectWireOperation, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { setJournalLimits } from './helpers/wallet-journal-room-world.mjs';
 import { PAST_LEASE_MS, forkResumeChild, resumeHostWorld, resumeJob, sharedFiles } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
@@ -15,7 +16,7 @@ import { buyer, testWallet } from './helpers/protocol-fixture.mjs';
 
 // Loaded after the worlds, whose purchase switch the product must see.
 const { WINDOW_BUILD, knownVersion, scriptedChain, windowNetworkInfo } = await import('./helpers/asked-line-world.mjs');
-const { networkInfo } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
+const { networkInfo, recordedReads } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
 const { closedCommitmentProof } = await import('../src/devnet-demo/never-signed-line.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
 const { agreementTerms, deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
@@ -191,14 +192,17 @@ async function proveUnpaid(f, job, early) {
   if (!early) assert.equal(f.places(), 0);
   remove();
 }
-// The node shows the transfer and the block it is in, whose time stays the same at every later read.
-function showTransfer({ r }) {
+// The seller's writes follow the buyer's transfer. The wallet checks the full block
+// when it reads the payment evidence back before broadcasting the Deliverable.
+function showSellerBlock({ r }) {
+  const { response: block } = JSON.parse(recordedReads.reads.find(read => read.message === 'getBlockByNumber').rawAnswer);
   const timestamp = Math.floor(r.clock.now() / 1000);
-  r.world.addReply(({ body }) => {
+  return r.world.addReply(({ body }) => {
     const call = body?.params?.[0];
     if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
-    return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
-      content: { timestamp, previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
+    const included = [...r.node.applied.values()].filter(tx => r.node.blockOf(tx) === 1000).map(tx => tx.hash);
+    return response({ ...block, number: 1000, hash: r.node.blockHash(1000),
+      content: { ...block.content, timestamp, previousHash: r.node.blockHash(999), ordered_transactions: included } });
   });
 }
 
@@ -735,12 +739,7 @@ for (const restart of [false, true]) {
     await f.refresh();
     assert.equal(f.places(), 1);
     remove();
-    r.world.addReply(({ body }) => {
-      const call = body?.params?.[0];
-      if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
-      return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
-        content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
-    });
+    showSellerBlock(f);
     const result = await r.send(paths.payments, job, { jobId: job, txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
     assert.equal(result.status, 200, JSON.stringify(result.body));
     assert.equal(r.broadcasts(job, deliverableAddress(job)).length, 1);
@@ -785,7 +784,7 @@ for (const [label, { stop = null, next = false, early = false, asks = false, pas
   const places = f.places(), allocations = live();
   assert.equal(places, next ? 1 : 0);
   assert.equal(allocations.includes(job), false);
-  showTransfer(f);
+  showSellerBlock(f);
   const address = deliverableAddress(job), signatures = () => r.world.trace.events().filter(event => event === 'sign').length;
   const signedBefore = signatures(), answers = await Promise.all(Array.from({ length: reports }, () => reportPayment(f, job, txHash)));
   const first = answers.find(answer => answer.status === 200);
@@ -843,7 +842,7 @@ test('a transfer included before the deadline is delivered once when it is repor
   const places = after.places(), allocations = live();
   assert.equal(places, 0);
   assert.equal(allocations.includes(job), false);
-  showTransfer(after);
+  showSellerBlock(after);
   const address = deliverableAddress(job), signatures = () => after.r.world.trace.events().filter(event => event === 'sign').length;
   const signedBefore = signatures(), first = await reportPayment(after, job, txHash);
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -858,6 +857,10 @@ test('a transfer included before the deadline is delivered once when it is repor
 });
 
 test('a transfer included before the deadline is delivered once when /ready retires the unpaid order through fitsNewPurchase', async t => {
+  // A whole order reserves 90 history rows. Leave room for one beside the
+  // committed order, and less than two even after retirement frees its slots.
+  t.after(() => setJournalLimits());
+  setJournalLimits({ maxRecords: 2 * 90 - 1 });
   const f = await shop(t), { r } = f, job = resumeJob(213);
   const deadline = await f.begin(job);
   f.advanceTo(deadline - 1000);
@@ -873,6 +876,7 @@ test('a transfer included before the deadline is delivered once when /ready reti
   assert.deepEqual(jobRows(f, job), { job: 1, retired: 0, closed: 0 });
   remove();
   // Fill the remaining room for another whole order, then advance past the hour without running any pass.
+  assert.equal(f.ordersFit(), 1);
   f.openOthers(f.ordersFit());
   assert.equal(f.ordersFit(), 0);
   f.advanceTo(f.admitted(job) + HOUR);
@@ -881,12 +885,14 @@ test('a transfer included before the deadline is delivered once when /ready reti
   // Other orders hold all the room, so the seller stays closed for a new one; asking still returns this order's place.
   const reply = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(`${r.world.url}/ready`), text = await reply.text();
   assert.equal(reply.status, 503, text);
+  assert.deepEqual(JSON.parse(text).causes, ['kit_capacity_drain']);
   assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
+  assert.equal(f.ordersFit(), 0);
   const live = () => f.db.prepare("SELECT jobId FROM kit_allocations WHERE state = 'live' ORDER BY jobId").pluck().all();
   const places = f.places(), allocations = live();
   assert.equal(places, 0);
   assert.equal(allocations.includes(job), false);
-  showTransfer(f);
+  showSellerBlock(f);
   const address = deliverableAddress(job), signatures = () => r.world.trace.events().filter(event => event === 'sign').length;
   const signedBefore = signatures(), first = await reportPayment(f, job, txHash);
   assert.equal(first.status, 200, JSON.stringify(first.body));
@@ -906,7 +912,7 @@ test('a delivered order whose payment wire attempt ended without an answer repla
   const own = await shop(t);
   own.advanceTo(await own.begin(job) - 1000);
   const { txHash: ownTx } = await own.r.world.payShared([{ jobId: job }]);
-  showTransfer(own);
+  showSellerBlock(own);
   const control = await reportPayment(own, job, ownTx);
   assert.deepEqual([control.status, control.body.delivery?.status], [200, 'delivered'], JSON.stringify(control.body));
   await own.close();
@@ -927,7 +933,7 @@ test('a delivered order whose payment wire attempt ended without an answer repla
   const { txHash, includedAt } = await r.world.payShared([{ jobId: job }]);
   assert.ok(includedAt < deadline);
   assert.equal(txHash, ownTx);
-  showTransfer(f);
+  showSellerBlock(f);
   // Fail only the Deliverable transaction readback once the delivered session is persisted:
   // the first request stops in revalidation (leaving the attempt pending), and the retry is held (ending it with no outcome).
   const stopReads = r.world.addReply(({ body }) => {
@@ -954,12 +960,7 @@ test('a delivered order whose payment wire attempt ended without an answer repla
 
   // For the retry the node shows another time for the block of the payment evidence, so the saved receipt is not confirmed.
   r.clock.advance(PAST_LEASE_MS);
-  const otherTime = r.world.addReply(({ body }) => {
-    const call = body?.params?.[0];
-    if (call?.message !== 'getBlockByNumber' || call.data.blockNumber !== 1000) return undefined;
-    return response({ number: 1000, status: 'confirmed', hash: r.node.blockHash(1000), validation_data: { simulated: true },
-      content: { timestamp: Math.floor(r.clock.now() / 1000), previousHash: r.node.blockHash(999), ordered_transactions: [...r.node.applied.keys()] } });
-  });
+  const otherTime = showSellerBlock(f);
   const held = await reportPayment(f, job, txHash);
   assert.deepEqual([held.status, held.body.status], [200, 'held'], JSON.stringify(held.body));
   assert.equal(inspectWireOperation(journal, target).state, 'ended');
@@ -1030,7 +1031,7 @@ for (const [label, { closed = false, late = false }] of Object.entries({
     await askChallenge(f, other);
     assert.deepEqual(jobRows(f, job), { job: 0, retired: 1, closed: 1 });
   }
-  showTransfer(f);
+  showSellerBlock(f);
   const effects = r.effects(), refused = await reportPayment(f, job, txHash);
   assert.deepEqual([refused.status, refused.body.error], closed ? [409, 'context_job_closed'] : [200, undefined]);
   if (late) assert.deepEqual(refused.body, { status: 'rejected', reason: 'payment-after-deadline' });

@@ -92,7 +92,7 @@ test('a resolved inclusion enters unpaid review when the commitment verifies', a
   await sweep();
   row.unpaidClose = { digest: 'saved' };
   await sweep(true);
-  assert.deepEqual(visits, [['verified', true], ['verified', false]]);
+  assert.deepEqual(visits, [['verified', true], ['verified', true]]);
   assert.equal(ended.size, 0);
 });
 

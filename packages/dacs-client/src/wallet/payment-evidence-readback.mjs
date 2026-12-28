@@ -2,7 +2,7 @@
 // can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
 // write is stored, in its reservation.
 import { storageWriteAbsentThrough, SAFETY_MARGIN_BLOCKS, closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
-import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withSignedReferenceBlock } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withoutDemosFailureText, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
 import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
@@ -22,6 +22,22 @@ const MAX_BLOCK_TRANSACTIONS = 10_000;
 
 // Under a selected profile an inclusion counts only when the profile accepts its height and its result as committed.
 const isCommitted = (status, blockNumber) => !activeRig() || committedRigInclusion(status, blockNumber);
+
+function committedFailure(answer) {
+  if (!rpcEnvelope(answer, 200, extra => extra === null || extra === '') || answer.response?.state !== 'failed') return null;
+  const status = { ...withoutDemosFailureText(answer.response), state: 'included' };
+  const inclusion = decodeDemosCommittedInclusion(status);
+  return inclusion?.state === 'committed' && isCommitted(status, inclusion.blockNumber) ? status : null;
+}
+
+// Nodes can be a few blocks apart, so a later read may have searched less far. The failed block and its committed result must stay the same,
+// and an answer that reported coverage before must still report it.
+function sameFailure(saved, current) {
+  const before = committedFailure(saved), after = committedFailure(current);
+  return before !== null && after !== null && before.blockNumber === after.blockNumber
+    && (before.resultCommittedInBlock === undefined || after.resultCommittedInBlock === before.resultCommittedInBlock)
+    && (before.checkedThroughBlock === undefined || Number.isSafeInteger(after.checkedThroughBlock));
+}
 
 /**
  * Creates the readback for the writes of `signer` on the chain of `pins`. `post(body, headers, signal)`, `fetchPinned(url, options,
@@ -120,7 +136,7 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       if (state?.state !== 'included') {
         const body = await fateReads(tx, closing.build).call('getTxByHash', { hash: tx.hash }, signal);
         const clear = closing.failed
-          ? sameJson(statusAnswer, closing.failed) && rpcEnvelope(body, 200, extra => extra === null || extra === '') && body.response?.blockNumber === state.blockNumber && failedMatches(body.response, tx)
+          ? sameFailure(closing.failed, statusAnswer) && rpcEnvelope(body, 200, extra => extra === null || extra === '') && body.response?.blockNumber === state.blockNumber && failedMatches(body.response, tx)
           : statusAnswer?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(statusAnswer, body, Math.max(highestConfirmed, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS));
         if (!clear) throw refuse(FATE_UNPROVEN);
         return addressWrite(tx, signal, connection);
@@ -270,9 +286,9 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     // Preserve the dispatch fence on an unknown build. A known unbounded build has no last block even after dispatch.
     if (rule === 'unknown' && unsent) throw refuse(FATE_UNPROVEN);
     if (rule === 'height-unchecked') {
-      // isRecordedFailed matched the signed transaction and its block. Stop
-      // dispatch without retiring it. A dropped record has no such proof.
-      if (readbackCode === READBACK_UNVERIFIED) {
+      // A confirmed failure or a dispatched hash the node cannot find stops sends without retiring the bytes.
+      // An explicit drop does not decode as an unknown transaction and never reaches this branch.
+      if (!unsent) {
         await reservations.closeSigned(held);
         return refuseUnbounded(tx, signal, 'closedHash');
       }

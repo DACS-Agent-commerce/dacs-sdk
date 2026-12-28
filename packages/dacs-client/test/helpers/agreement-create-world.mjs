@@ -1,6 +1,7 @@
 // One buyer wallet's Agreement CREATEs over real files: the purchase store and the durable wallet journal are SQLite files that
 // `reopen()` closes and opens again, as after a restart. The purchase service, protocol, wallet bridge, adapter and payment lane
 // checks are the real ones; the node, the wallet's signer and the seller exchange are stand-ins. Every key is made at test time.
+import { BARE_HASH_DOMAIN } from '../../src/dacs/transaction-signature-domain.mjs';
 import { spawnSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { cpSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -113,7 +114,11 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       for (const [state, extra] of [['signed', { bytes: bytes.toString('base64') }], ['confirm-started', {}]]) { await history.append({ ...pass, ...extra, state }); await world.at?.(state); }
       const record = { stage: 'broadcast-started', hash, nonce: content.nonce, signedTransaction, networkBinding: await open.source.observeBinding() };
       const lane = walletLane({ network: NETWORK, chainIdentity: IDENTITY, address: buyer.address });
+      if (world.wallet.keepDomain) {
+        await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved), signatureDomain: BARE_HASH_DOMAIN });
+      } else {
       await anchorJournal.put(lane, { ...record, lane, approved: structuredClone(approved) });
+      }
       await world.afterLane?.();
       for (const key of [nativeWalletLaneKey(expected, buyer.address), `devnet/native-transfer/${hash}`]) await open.journal.put(key, record);
       await world.at?.('lane-record');
@@ -215,6 +220,13 @@ export function agreementCreateWorld(t, { serviceBridge = false, readAgreementDe
       return { offered, guard: guard.stage, issued: row(id).state.protocol.nativePaymentLaneIssued };
     },
   }));
+}
+
+// This node reports the signature fork inactive and the wallet signs the bare hash.
+export function agreementCreateWorldWithDomain(t, options) {
+  const w = agreementCreateWorld(t, options);
+  w.wallet.keepDomain = true;
+  return w;
 }
 
 // When run as a child, stop inside the wallet lock with the claim committed and the handoff still in memory.

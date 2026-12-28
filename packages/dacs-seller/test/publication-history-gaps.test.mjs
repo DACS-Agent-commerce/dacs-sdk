@@ -98,7 +98,12 @@ for (const stage of ['unsigned', 'intent']) {
     assert.equal((await w.open().publish(w.input)).status, 'indeterminate');
     assert.equal(w.asked(), asked + 1);
     await w.put(signedHistory(signedTransaction((await w.journal.get(w.key)).transaction.content), { lane: w.lane, operationId: w.operationId }));
-    for (let round = 0; round < 2; round += 1) assert.match((await w.open().publish(w.input)).reason, /^the replacement [0-9a-f]{64} was signed and no record says that it was sent/);
+    for (let round = 0; round < 2; round += 1) {
+      const answer = await w.open().publish(w.input);
+      assert.equal(answer.status, 'indeterminate');
+      assert.equal(answer.reason, 'the signed CREATE has no matching recorded approval');
+      assert.equal(answer.noResend, true);
+    }
     assert.equal(w.asked(), asked + 1, 'the wallet is not asked again');
   });
 }
@@ -157,7 +162,7 @@ test('a Listing whose CREATE ended with proof is free only while the other recor
   const other = (fields) => signedHistory(signedTransaction({ from: w.owner, nonce: 2 }), { lane, operationId: 'demo/artifact/TEST-other', ...fields });
   for (const beside of [[], other(), other({ lane: otherLane })]) assert.deepEqual(await read([...rows, ended, ...beside]), { signed: null, records: [], submission: null });
   // Both rows of the write name its closing block without the node build it was read on: it has not ended.
-  const { build, ...closing } = ended[1].closing, unended = { ...ended[1], closing };
+  const unended = { ...ended[1], closing: { block: ended[1].closing.block } };
   assert.equal((await read([...rows, [lane, unended], [ended[0], unended]])).signed.tx.hash, create.hash);
   assert.equal((await read([...rows, [lane, ended[1]], ended])).signed, null);
   const messageLane = 'wallet-message:38ebf47c-8e04-4ac7-8c39-a3faa01dbff9';

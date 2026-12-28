@@ -61,10 +61,13 @@ test('the first confirmation and its saved answer share one writer reservation',
       await due.reserve();
       await due.run(async () => {});
       assert.equal(j.read().code, null);
+      j.move(gap);
     }
     const first = j.ask(), second = j.ask(j.other);
-    await first.reserve();
     await second.reserve();
+    // Let the other writer's reservation expire while it waits for approval.
+    if (afterSuccess) j.move(gap);
+    await first.reserve();
     let calls = 0;
     await assert.rejects(first.run(async () => {
       calls++;
@@ -105,7 +108,8 @@ test('a process that reaches its first request after another one saved its time 
   } });
   await first.reserve();
   await first.run(async () => { calls++; });
-  assert.deepEqual([calls, j.read()], [1, null]);
+  assert.deepEqual([calls, j.read()], [1, { count: 0, lastAt: 123, code: null }]);
+  await assert.rejects(j.ask(j.other).reserve(), { code: 'outcome_unknown' });
 });
 
 test('a wait after a refusal and a wait after an unknown outcome both give the reason of the hold and keep their codes', async t => {
@@ -117,19 +121,27 @@ test('a wait after a refusal and a wait after an unknown outcome both give the r
   }
 });
 
-test('a first request without a refusal leaves the schedule as it was', async t => {
-  const j = journals(t);
+test('a successful confirmation starts a new interval and a due attempt retains its reservation on error', async t => {
   for (const earlier of [null, { count: 3, lastAt: 7, code: null }]) {
-    if (earlier) j.db.prepare('INSERT INTO journal_meta VALUES (?,?)').run(`confirmation-wait:${hash}`, JSON.stringify(earlier));
     for (const [error, asked] of [[undefined, true], [{ code: 'outcome_unknown' }, true], [{ code: 'wallet_not_authorized' }, false]]) {
+      const j = journals(t);
+      if (earlier) {
+        j.db.prepare('INSERT INTO journal_meta VALUES (?,?)').run(`confirmation-wait:${hash}`, JSON.stringify(earlier));
+        j.move(8 * gap);
+      }
+      const lastAt = earlier ? 123 + 8 * gap : 123;
+      const success = { count: 0, lastAt, code: null };
+      const reserved = earlier ? { ...earlier, lastAt } : { ...success, waiting: true };
       const attempt = j.ask();
       await attempt.reserve();
       const request = attempt.run(async () => {
-        assert.deepEqual(j.read(), { count: 0, lastAt: 123, code: null, waiting: true });
+        assert.deepEqual(j.read(), reserved);
         if (error) throw error;
       }, true, () => asked);
       await (error ? assert.rejects(request, error) : request);
-      assert.deepEqual(j.read(), earlier);
+      const onError = earlier ? { ...reserved, ...(asked ? { waiting: true } : {}) } : null;
+      assert.deepEqual(j.read(), error ? onError : success);
+      if (!error || earlier) await assert.rejects(j.ask(j.other).reserve(), { code: 'outcome_unknown' });
     }
   }
 });
@@ -186,6 +198,9 @@ test('a later unknown outcome keeps the interval and replaces the refusal reason
   await next.reserve();
   await next.run(async () => {});
   assert.equal(j.read().code, null);
+  j.move(gap - 1);
+  await assert.rejects(j.ask().reserve(), { code: 'outcome_unknown' });
+  j.move(1);
   await j.ask().reserve();
 });
 

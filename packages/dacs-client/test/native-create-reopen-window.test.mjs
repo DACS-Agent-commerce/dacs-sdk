@@ -56,3 +56,69 @@ for (const legacy of [true, false]) test(legacy
   else await assert.rejects(result, { code: 'native_confirmation_required' });
   assert.equal(c.calls.broadcastTx, legacy ? 1 : 0);
 });
+
+const { releaseNetworkInfo } = await import('./helpers/network-info.mjs');
+const reply = (response, extra = null, result = 200) => ({ result, response, extra, require_reply: false });
+const gap = 600_000;
+
+async function droppedCommitment(t) {
+  const c = await boundedCreateWorld(t, { networkInfoAnswer: releaseNetworkInfo });
+  const { wallet } = c.world, made = await c.world.makeCreate(JOB_IDS[0], 1);
+  const tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex) };
+  c.referenceBlock = 1;
+  const lease = await c.world.lease();
+  await c.world.broadcast(lease, await c.world.confirm(tx), tx.hash);
+  assert.deepEqual(c.world.sent.broadcasts, [tx.hash]);
+  const node = { head: 1, number: 0, build: '1.0.0-rc.33', status: { state: 'dropped' }, found: null };
+  c.answer = message => {
+    if (message === 'getNetworkInfo') return reply({ ...releaseNetworkInfo(), nodeVersion: { version: node.build } });
+    if (message === 'getLastBlockNumber') return reply(node.head);
+    if (message === 'getAddressNonce') return reply(node.number);
+    if (message === 'getTransactionStatus') return reply(node.status);
+    if (message === 'getTxByHash') return node.found ?? reply(null, { reason: 'not_found', checkedThroughBlock: node.head }, 404);
+  };
+  c.elapsedMs = gap;
+  return { c, node, tx, recover: () => c.world.recover(tx) };
+}
+
+test('a dropped commitment waits for its saved due time and goes out once more with the same bytes', async t => {
+  const { c, tx, recover } = await droppedCommitment(t);
+  c.elapsedMs--;
+  await recover();
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  c.elapsedMs++;
+  const broadcasts = [];
+  c.nodeHook = (message, call) => {
+    if (message === 'broadcastTx') broadcasts.push(call.data.response.data.transaction);
+  };
+  assert.equal((await recover()).reason, 'sent_again');
+  assert.deepEqual(broadcasts, [tx]);
+  c.elapsedMs += 100 * gap;
+  await recover();
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 });
+});
+
+for (const [change, mutate] of Object.entries({
+  'the window ends': node => { node.head = 12; },
+  'the build changes': node => { node.build = '0.9.8'; },
+  'the connection changes': (_, c) => {
+    const current = c.owner.getContext;
+    c.owner.getContext = async () => ({ ...await current(), connectionId: 'TEST-reconnected' });
+  },
+  'the account number is used': node => { node.number = 1; },
+  'the status becomes unknown': node => { node.status = { state: 'unknown' }; },
+  'the transaction is found': node => { node.found = reply({ status: 'confirmed' }); },
+  'the transaction index falls behind': node => { node.head = 2; node.found = reply(null, { reason: 'not_found', checkedThroughBlock: 1 }, 404); },
+  'the lane row changes': async (_, c) => {
+    const key = c.world.laneKey, row = await c.journal.get(key);
+    await c.journal.put(key, { ...row, storageWriteResends: 1 });
+  },
+})) {
+  test('a dropped commitment stays held when ' + change + ' at confirmation', async t => {
+    const { c, node, tx, recover } = await droppedCommitment(t);
+    c.nodeHook = message => message === 'confirmTx' ? mutate(node, c) : undefined;
+    await recover();
+    assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 });
+    assert.deepEqual(c.world.sent.broadcasts, [tx.hash]);
+  });
+}

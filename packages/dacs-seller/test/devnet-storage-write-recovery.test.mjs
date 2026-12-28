@@ -13,6 +13,7 @@ import {nativeWalletLaneKey} from '@kynesyslabs/dacs-client/wallet/effect-histor
 import {requestFor,sourceBinding,transportBinding} from './helpers/d5-policy-fixtures.mjs';
 import {anchorFixture,recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,provableEnds} from './helpers/transport-tries.mjs';
+import {checkCommitmentBlocks} from '../src/devnet-demo/commitment-blocks.mjs';
 import {isProvenUnsignedAbsence} from '../src/dacs/native-dem-delivery-consumer.mjs';
 import {composeSellerApproval,createExactOperatorApproval,OPERATOR_CLOSING} from '../src/devnet-demo/operator-approval.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
@@ -817,4 +818,32 @@ test('native passive read and readRetained never recover a pending accepted CREA
  const active=w.open();
  for(let reads=0;reads<2;reads++)await active.readRetained(w.retainedInput,{resend:true,authorizeResend:async()=>true});
  assert.deepEqual([w.counts.recoveries,w.resends[0]],[1,w.signed.signedTransaction]);
+});
+
+test('a commitment window needs readable transaction hashes in every block', async () => {
+  const hash = 'ab'.repeat(32), closingBlock = { number: 2, hash: 'c'.repeat(64) };
+  const checkpoints = [];
+  const scan = entries => checkCommitmentBlocks({
+    hash, reference: 1, referenceBlock: 1, closingBlock, start: closingBlock, needed: 2,
+    build: '1.0.0-rc.33', pins: { network: 'demos-testnet', chainIdentity: 'd'.repeat(64) },
+    signal: new AbortController().signal, verify: async () => {}, checkpoint: async mark => checkpoints.push(mark),
+    reads: { node: async (_, { blockNumber }) => ({
+      number: blockNumber, status: 'confirmed', hash: blockNumber === 2 ? closingBlock.hash : 'e'.repeat(64),
+      content: { previousHash: 'e'.repeat(64), ordered_transactions: blockNumber === 2 ? entries : [] },
+    }) },
+  });
+  const held = detail => error => {
+    assert.equal(error.code, 'storage_write_fate_unproven');
+    assert.match(error.cause.message, detail);
+    return true;
+  };
+  for (const tx of [null, 0, { hash }, '', hash.slice(1), hash + '0', 'z'.repeat(64)]) {
+    await assert.rejects(scan(['d'.repeat(64), tx]), held(/block 2 cannot be read/));
+  }
+  for (const tx of [hash.toUpperCase(), '0x' + hash, '0X' + hash.toUpperCase()]) {
+    await assert.rejects(scan([tx]), held(/block 2 lists the commitment/));
+  }
+  assert.equal(checkpoints.length, 0);
+  assert.equal(await scan(['0x' + 'B'.repeat(64)]), true);
+  assert.equal(checkpoints.length, 1);
 });

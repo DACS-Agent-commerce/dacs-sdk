@@ -7,6 +7,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { createDemosPublicChainReader } from '../../packages/dacs-client/src/substrate/demos.mjs';
 import { addressForClaim } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
 import { PURCHASE_CREATE_CHECKPOINTS } from '../../packages/dacs-client/src/index.mjs';
+import { spyTransactionSignatures } from '../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs';
 import { NOW, beginCompletedPurchase, completedWorld, crashCut, driveCompletedPurchase, openCompletedBuyerWorld, payCompletedPurchase, protocolStatus, readBuyerEvents,
   resumeCompletedPurchase, savedOperation, sendNativePayment, submitCompletedAgreement } from './client-purchase.mjs';
 
@@ -103,18 +104,58 @@ test('the approval attempt is recorded before the wallet send and the grant and 
 });
 
 test('a wallet refusal leaves an approval attempt with no grant, no send and no node send', async (t) => {
+  const { node, world, paths, fixture } = await completedWorld(t);
+  const { operationId, payload } = await driveCompletedPurchase(world, { until: 'handoff' });
+  // Reopen with the saved handoff and a fresh approver that has granted no requests.
+  await world.close();
+  const reopened = await openCompletedBuyerWorld({ ...paths, fixture, now: () => NOW, node });
+  t.after(() => reopened.close());
+  const answer = await sendNativePayment(reopened, { method: 'sendTransaction', params: [payload] }, { operationId });
+  assert.deepEqual({ success: answer.success, code: answer.error?.code }, { success: false, code: 'user_rejected' });
+  assert.equal(reopened.approver.seen.length, 1);
+  assert.equal(reopened.approver.seen.at(-1).granted, false);
+  const frames = readBuyerEvents(paths.buyerEventsPath);
+  assert.deepEqual(frames.map(({ kind }) => kind), ['guard-issue', 'approval-attempt'], 'one attempt and nothing after the refusal');
+  assert.equal(frames[1].requestHash, sha256Hex(canonicalize(payload)), 'the attempt names the payload the wallet was asked');
+  assert.equal(node.broadcasts.filter((tx) => tx.content.type === 'native').length, 0, 'no node send');
+});
+
+test('a changed recipient stops the payment before the wallet asks for approval', async (t) => {
+  const signed = [];
+  await spyTransactionSignatures(t.mock, (tx) => { if (tx.content.type === 'native') signed.push(tx.hash); });
   const { node, world, paths } = await completedWorld(t);
   const { operationId, payload } = await driveCompletedPurchase(world, { until: 'handoff' });
+  const { target, amountOs } = world.coordinates.get(operationId);
+  const before = structuredClone(world.approver.seen);
   const changed = structuredClone(payload);
   changed.content.to = `0x${'1'.repeat(64)}`;
   changed.content.data[1].args[0] = changed.content.to;
   const answer = await sendNativePayment(world, { method: 'sendTransaction', params: [changed] }, { operationId });
-  assert.deepEqual({ success: answer.success, code: answer.error?.code }, { success: false, code: 'user_rejected' });
-  assert.equal(world.approver.seen.at(-1).granted, false);
+  assert.deepEqual({ success: answer.success, code: answer.error?.code }, { success: false, code: 'paid_approval_used' });
+  assert.deepEqual(world.approver.seen, before, 'no payment approval was requested');
   const frames = readBuyerEvents(paths.buyerEventsPath);
   assert.deepEqual(frames.map(({ kind }) => kind), ['guard-issue', 'approval-attempt'], 'one attempt and nothing after the refusal');
   assert.equal(frames[1].requestHash, sha256Hex(canonicalize(changed)), 'the attempt names the payload the wallet was asked');
   assert.equal(node.broadcasts.filter((tx) => tx.content.type === 'native').length, 0, 'no node send');
+  assert.deepEqual(signed, []);
+
+  const retry = () => sendNativePayment(world, { method: 'sendTransaction', params: [payload] }, { operationId });
+  const sent = await retry();
+  assert.equal(sent.success, true);
+  const assertSentOnce = () => {
+    assert.equal(world.approver.seen.length, before.length + 1);
+    assert.equal(world.approver.seen.at(-1).granted, true);
+    const payments = node.broadcasts.filter((tx) => tx.content.type === 'native');
+    assert.equal(payments.length, 1);
+    const [{ hash, content }] = payments;
+    assert.deepEqual(signed, [hash]);
+    assert.deepEqual([content.to, content.amount], [target, amountOs]);
+    assert.deepEqual(content.data[1].args, [target, amountOs]);
+  };
+  assertSentOnce();
+  const repeated = await retry();
+  assert.deepEqual({ success: repeated.success, code: repeated.error?.code }, { success: false, code: 'paid_approval_used' });
+  assertSentOnce();
 });
 
 // The CREATE roles of a checkpoint stage this world writes to the ledger: the two verification records are kept by the seller-side

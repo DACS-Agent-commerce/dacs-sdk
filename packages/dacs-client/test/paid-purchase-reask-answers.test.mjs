@@ -3,7 +3,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld, SESSION_LIFETIME_MS } = await import('./helpers/delegated-buyer-world.mjs');
@@ -505,6 +505,10 @@ test('a slow declined resume followed by an undecided report offers the report f
   const view = protocolView(b.stored(p.id), { now: b.now });
   assert.deepEqual([view.sellerSuspension, view.resumeSuspensionId], [undefined, plainId]);
   assert.deepEqual([effectsOf(b, p).transfers, effectsOf(b, p).deliverable, b.approval.decisions], [1, 0, 2]);
+  // The earlier resume answered in progress. Its signed request still owns
+  // the retained CREATE until it expires, even after the buyer restarts.
+  b.advanceBoth(DACS_SELLER_HTTP_LIMITS.maxSignedLifetimeMs);
+  assert.ok(b.now() < protocolOf(b, p).sessionCommandCapability.expiresAt);
   await p.call('protocolRecheck', { resumeSuspensionId: plainId });
   assert.equal(entriesOn(b, p).at(-1)[1].resumeOf, plainId);
   assert.notEqual(firstId, plainId);
@@ -734,3 +738,56 @@ test('a verified delivery reads evidence from the newer kept answer while the se
   assert.equal(saved.delivery.evidencePublication, 'native-read-back');
   assert.deepEqual(saved.sellerAnswer, newer);
 });
+
+// A second view of the same fixture chain shows a seller-signed record with a different payment amount.
+// Both views have the buyer's one transfer. Only the seller's evidence reader sees the second view.
+async function conflictingEvidence(b, p, txHash) {
+  const { ARTIFACT_SEPARATORS, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
+  const { scriptedDemosNode } = await import('../../dacs-seller/test/helpers/native-payment-node.mjs');
+  const { node, sellerKey, buyerKey, clock } = b.native;
+  const other = scriptedDemosNode(clock, { buyer: buyerKey });
+  other.restore(structuredClone(node.retain()));
+  const { railId, phaseIndex } = b.native.agreementOf(p.jobId).terms.payoutBindings[0];
+  const logicalAddress = paymentEvidenceAddress(p.jobId, railId, phaseIndex);
+  const { includedAt, blockNumber } = node.inclusion(txHash);
+  const artifact = await signComponentArtifact({
+    evidenceVersion: '1', jobId: p.jobId, phase: 'pay-dem', outcome: 'success', observedAt: includedAt,
+    paymentTxRefs: [{ kind: 'demos', txHash, blockNumber }], paymentAmount: { amount: '3', currency: 'DEM' },
+    settlementFinality: { model: 'bft-final', finalityObservedAt: includedAt },
+  }, ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: sellerKey.claim, sign: sellerKey.signBytes });
+  const signed = other.create(sellerKey, { logicalAddress, artifact, artifactKind: 'SettlementEvidence' });
+  other.apply(signed);
+  return { node: other, signed };
+}
+
+for (const persistent of [false, true]) {
+  test(`a paid buyer keeps asking after ${persistent ? 'repeated conflicting evidence reads' : 'one conflicting evidence read and receives one delivery'}`, async t => {
+    const { createNativePaymentEvidenceConsumer } = await import('../../dacs-seller/src/dacs/native-payment-evidence-consumer.mjs');
+    let conflict, b;
+    const capabilities = built => ({ ...built, nativePaymentEvidence: createNativePaymentEvidenceConsumer({
+      rpcUrl: built.nativePaymentEvidence.rpcOrigin, anchorEvidence: built.nativePaymentEvidence.anchorEvidence,
+      now: () => b.native.clock(), fetchImpl: (...args) => (conflict?.node ?? b.native.node).fetchImpl(...args),
+      readSignedProjection: async () => conflict?.signed,
+    }) });
+    b = await delegatedBuyerWorld(t, { paid: true, paidHost: { capabilities } });
+    const p = await approvedPaidPurchase(b), txHash = b.buyerPays(p);
+    conflict = await conflictingEvidence(b, p, txHash);
+    const signatures = b.signatures();
+    await p.call('reportWalletResult', { txHash });
+    const checkOpen = count => {
+      const answer = entriesOn(b, p).at(-1)[1].answer.result.answer;
+      assert.deepEqual([sends(b), b.stored(p.id).status, protocolOf(b, p).delivery], [count, 'settled_verified', null]);
+      assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+      assert.deepEqual([answer.reason, answer.readback, answer.status], ['native-payment-evidence-scope-mismatch', 'rejected', 'held']);
+    };
+    checkOpen(1);
+    if (!persistent) conflict = null;
+    for (let count = 2; count <= 3; count++) {
+      b.advanceBoth(REASK_GAP_MS);
+      await p.call('protocolRecheck');
+      if (persistent) checkOpen(count);
+      else assertReceiptHeld(b, p);
+      assert.equal(b.signatures(), signatures);
+    }
+  });
+}

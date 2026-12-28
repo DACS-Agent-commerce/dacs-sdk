@@ -26,6 +26,19 @@ export const preparedDelivery = Object.freeze({
   run(jobId, ended, work) {
     return claims.run({ jobId, ended }, work);
   },
+  // The initial review and the payment claim must agree on one signed predecessor.
+  pin(jobId, hash) {
+    const claim = claims.getStore();
+    if (!claim) return;
+    if (claim.jobId !== jobId || (claim.hash && claim.hash !== hash)) held();
+    claim.hash = hash;
+  },
+  checkReplacement(input, live, observed) {
+    const claim = claims.getStore();
+    if (!claim?.hash) return;
+    if (claim.jobId !== input.jobId || live?.txHash !== claim.hash || observed?.txHash !== claim.hash ||
+        !(observed.checked?.applied || (observed.checked?.neverExecuted && observed.checked.nonceFree))) held();
+  },
   resume(jobId, scope, work) {
     const claim = claims.getStore();
     if (claim?.jobId !== jobId || !claim.ended()) held();

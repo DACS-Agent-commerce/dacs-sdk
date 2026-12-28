@@ -203,7 +203,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // approval starts where its timestamp is fixed.
   async function planFresh(request, reservation, nonce, signal) {
     const { window, ...debitInputs } = await readDebitInputs(signal), timer = approvalTimer();
-    const plan = planCreate(request, { signer, nonce, timestamp: clock.now(), pins, networkBinding: JSON.parse(bindingText), assertUnlocked, ...debitInputs });
+    const plan = planCreate(request, { signer, nonce, timestamp: clock.now(), pins, networkBinding: JSON.parse(bindingText), assertUnlocked, ...debitInputs, EmbeddedWalletError });
     const requestText = JSON.stringify(plan.approvalRequest);
     signal.throwIfAborted();
     return { held: await reservations.bindApprovalIntent(reservation, requestText), plan, requestText, debitInputs, window, timer };
@@ -485,7 +485,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     return validity;
   }
   // Check again after approval, before advancing the dispatch mark. A build with no last block
-  // needs both indexes to have looked for these bytes and the number to be next.
+  // requires an explicit drop of these bytes and the number to be next.
   async function requireResend(tx, held, confirmedAt, signal) {
     const { content } = tx;
     const window = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
@@ -499,7 +499,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (bounded ? head >= end : !window.surelyAccepted(confirmedAt, head)) throw refuse(RETAINED_INVALID);
     await requireAbsence(tx, head, bounded, signal);
     // Keep the original boundary even if this confirmation advances the saved reference.
-    return async () => {
+    const checkHead = async () => {
       const current = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
       if (current.version !== window.version || current.rule !== rule) throw refuse(RETAINED_INVALID);
       const latest = await nodeRead('getLastBlockNumber', {}, signal);
@@ -510,6 +510,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
         if (!isHeight(after) || after < latest || after >= end) throw refuse(RETAINED_INVALID);
       }
     };
+    return { checkHead, finalDispatch: !bounded };
   }
   async function requireAbsence({ hash, content }, head, bounded, signal) {
     const lookup = message => post({ method: 'nodeCall', params: [{ message, data: { hash } }] }, {}, signal);
@@ -517,7 +518,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     const dropped = rpcEnvelope(status, 200, emptyOrNull) && hasKeys(status.response, ['state']) && status.response.state === 'dropped'
       && rpcEnvelope(body, 404, extra => hasKeys(extra, ['reason', 'checkedThroughBlock']) && extra.reason === 'not_found'
         && isHeight(extra.checkedThroughBlock) && extra.checkedThroughBlock >= head) && body.response === null;
-    const absent = status?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(status, body, head);
+    const absent = bounded && status?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(status, body, head);
     if (!dropped && !absent) throw refuse(RETAINED_INVALID);
     if (!bounded) {
       const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
@@ -544,20 +545,20 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       } catch (cause) { throw signal.aborted ? cause : refuse('approval_required', cause); }
       signal.throwIfAborted();
       if (hold && hold.revision() === null) throw refuse('approval_required', new Error('the approval held for this send is no longer current; nothing was sent'));
-      const checkHead = held.active.unsentHash === tx.hash ? undefined : await requireResend(tx, held, validity.response.data.reference_block, signal);
-      return await dispatchHeld(retained, validity, signal, hold, checkHead, held);
+      const resend = held.active.unsentHash === tx.hash ? undefined : await requireResend(tx, held, validity.response.data.reference_block, signal);
+      return await dispatchHeld(retained, validity, signal, hold, resend, held);
     } finally {
       const remaining = (activeSends.get(tx.hash) ?? 1) - 1;
       if (remaining > 0) activeSends.set(tx.hash, remaining); else activeSends.delete(tx.hash);
     }
   }
   // Persist the first dispatch even when confirmation did not advance the reference block.
-  async function noteReferenceBlock(retained, before, referenceBlock) {
+  async function noteReferenceBlock(retained, before, referenceBlock, finalDispatch) {
     const held = await replayReservation(retained);
     if (held.active.unsentHash !== before.active.unsentHash) throw refuse(RETAINED_INVALID);
-    await reservations.noteReferenceBlockLocked(held, referenceBlock);
+    await reservations.noteReferenceBlockLocked(held, referenceBlock, finalDispatch);
   }
-  function dispatchHeld(retained, validity, signal, hold, checkHead, before) {
+  function dispatchHeld(retained, validity, signal, hold, { checkHead, finalDispatch } = {}, before) {
     return trackNetworkWrite(network, rigSelection, async () => {
       await assertRigNodeCurrent(signal);
       let refusedAtBarrier = false;
@@ -570,7 +571,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return withSendLocks(async () => {
         if (await sendableReservation(retained) === null) throw refuse(RETAINED_INVALID);
         signal.throwIfAborted(); network.assertWrite();
-        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block);
+        const mark = () => noteReferenceBlock(retained, before, validity.response.data.reference_block, finalDispatch);
         const dispatch = { finalCheck, checkHead, mark, attempted: false };
         try {
           const answer = await execute('broadcastTx', validity, retained, signal, dispatch);

@@ -335,7 +335,15 @@ function pendingPaymentId(tx, row, { now, inFlight }, { signed, pending, availab
     // A signed suspension and an unanswered payment under one owner share that CREATE, so either one's attempt names both.
     const companion = [...signed, ...pending].some(other => other.resumedBy === holder.requestId && other.scope === pointer && matches(other) &&
       attemptHash(other) === last.requestHash);
-    if (!known || !(original || dispatched || companion || priorAttempt())) scopeRefused();
+    // After an expired resume the buyer can obtain a fresh signed suspension
+    // on an ordinary report. That report now owns the last ended attempt.
+    // Both suspensions move together, after checking every signed row below.
+    const reported = () => last.state === 'ended' && payment.state === 'resuming' && payment.text !== null &&
+      !prepared && (holder.state === 'pending' || holder.progress === 1) && holder.expiresAt <= time &&
+      signed.some(other => other.state === 'suspended' && other.pointer === null && other.resumedBy === null &&
+        other.scope === pointer && matches(other) && other.nonce === commandNonce(other) &&
+        !active(other.requestId) && attemptHash(other) === last.requestHash);
+    if (!known || !(original || dispatched || companion || priorAttempt() || reported())) scopeRefused();
     // An initial preparation can be replaced immediately. An unanswered row
     // already in resuming keeps its replacement preparation through expiry. A
     // signed suspension proves its own attempt stopped, so it needs no expiry.

@@ -47,9 +47,11 @@ test('an address is signed once and the kept CREATE is rebroadcast as the same b
   await assert.rejects(anchor(world), 'a broadcast whose answer is lost after signing throws');
   world.node.reply = null;
   await world.restart();
+  let dropped = false;
   world.node.reply = row => {
     const { message, data } = row.body.params[0];
     if (data?.hash !== world.node.broadcasts[0].hash || world.node.applied.has(data.hash)) return undefined;
+    if (dropped && message === 'getTransactionStatus') return jsonResponse(ok({ state: 'dropped' }));
     const checkedThroughBlock = world.node.head;
     if (message === 'getTransactionStatus') return jsonResponse({ result: 404, require_reply: false,
       response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
@@ -57,6 +59,9 @@ test('an address is signed once and the kept CREATE is rebroadcast as the same b
       response: null, extra: { reason: 'not_found', checkedThroughBlock } });
     return undefined;
   };
+  assert.equal((await reconcile(world)).status, 'pending');
+  assert.equal(world.node.broadcasts.length, 1);
+  dropped = true;
   const replayed = await reconcile(world);
   assert.equal(replayed.status, 'rebroadcast', JSON.stringify(replayed));
   assert.deepEqual(await anchor(world), { status: 'applied', txHash: replayed.txHash }, 'a second anchor reports the applied CREATE');

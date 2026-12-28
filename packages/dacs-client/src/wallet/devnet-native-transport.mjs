@@ -784,6 +784,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(row.stage !== retained.stage) return unavailable('the lane and intent rows are at different stages');
     } else if(unfinished(row)) return unavailable('the lane holds another unfinished transfer');
     const history=classifyDispatchHistory(records);
+    if(history.status==='never-transmitted' && retained && sellerArtifactCreate(tx.content)) {
+      if(row.storageWriteResends!==undefined || retained.storageWriteResends!==undefined) return unavailable('a resend was reserved for this CREATE');
+      if(row.storageWriteTries!==undefined || retained.storageWriteTries!==undefined) {
+        const wallet=triesOf(row), intentTries=triesOf(retained);
+        if(!wallet || !intentTries || ((wallet.count || intentTries.count) && JSON.stringify(row)!==JSON.stringify(retained)))
+          return unavailable('the counted CREATE needs two matching rows');
+      }
+    }
     if(history.status==='never-transmitted' && !await currentSellerCreate(tx)) return unavailable('the retained CREATE is no longer current');
     return { ...history,tx };
   }
@@ -1583,9 +1591,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(order && (!agreement || !kept || consumedByHash!==undefined || r.hash!==order.plan.authorizedTransaction.hash)) fail('readback_unverified','the claimed CREATE needs its original intent');
       const unissued=r || consumedByHash!==undefined ? null : await unissuedWrite(address,hash);
       if (unissued) {
-        // A signed write with no row: it is not issued, until its end is proven or has begun to be.
         const changes={ stage:'failed',failure:{ unsent:true },...(sellerArtifactCreate(unissued.signedTransaction.content) ? { storageWriteTries:{ count:0,lastAt:now() } } : {}) };
-        const closed=await closeUnrun(address,unissued,latest,await binder.bind(),{ changes });
+        const binding=await binder.bind();
+        if(changes.storageWriteTries) {
+          const status=await readStatus(hash);
+          if(verifiedInclusion(status)) {
+            const receipt=await inclusionReceipt(address,hash,unissued,binding,status);
+            await retain(intent(hash),{ ...unissued,stage:'observed',receipt,networkBinding:binding });
+            return { disposition:'included',receipt,noResend:true };
+          }
+          if(status?.state!=='unknown') return { disposition:'pending',hash,nonce:unissued.nonce,noResend:true };
+        }
+        const closed=await closeUnrun(address,unissued,latest,binding,{ changes });
         if(closed) return closedEnd(closed) ? finalEnd(closed) : { disposition:'pending',hash,nonce:closed.nonce,noResend:true };
       }
       if (!r || r.hash !== hash || r.signedTransaction?.content?.from !== address) fail('not_issued','this hash is not the retained native transfer by this writer');
@@ -1729,6 +1746,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const sellerEvidence=settlement && isPaymentEvidence(op),own=sellerArtifactCreate(tx?.content);
     if(tx?.content?.type!=='storageProgram' || (!operatorArtifact&&!sellerEvidence) || typeof signRpc!=='function'
       || !ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('storage_recovery_only','only an original operator storage CREATE may be recovered');
+    const record=own && ['Listing','FinalityCommitmentRecord'].includes(op.metadata.artifactKind);
     const answered=(reason) => ({disposition:'pending',hash,noResend:true,...(own ? { reason } : {})});
     const pass=currentPassContext(), pending=answered('not_sent_again');
     // Recovery holds the original operation's fence and uses its signed history.
@@ -1743,6 +1761,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(!r || r.hash!==hash || JSON.stringify(r.signedTransaction)!==JSON.stringify(tx) || latest?.hash!==hash
         || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || r.nonce!==tx.content.nonce || !Object.hasOwn(r,'storageWriteGas')) return pending;
       if(r.closing!==undefined || latest.closing!==undefined || (!own && !evidenceMayGoAgain(r))) return pending;
+      if(record && (!r.networkBinding || canonicalize(r)!==canonicalize(latest) || (r.storageWriteResends!==undefined && r.storageWriteResends!==0)
+        || !Number.isSafeInteger(r.storageWriteReferenceBlock) || r.storageWriteReferenceBlock<0)) return pending;
       if(own && (r.storageWriteReopened || latest.storageWriteReopened || !await currentSellerCreate(tx))) return pending;
       // The intent row first: it decides, also after a crash between the two.
       const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
@@ -1765,25 +1785,58 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const answer=await raw({method:'nodeCall',params:[{message:'getAddressNonce',data:{address}}]});
           return rpcEnvelope(answer,200,activeRig()?emptyOrNull:null)?storageWriteAccountNonce(answer.response):null;
         };
+        const unchanged=async()=>[await journal.get(intent(hash)),await journal.get(lane(address))].every(row=>
+          JSON.stringify(row?.signedTransaction)===JSON.stringify(tx) && canonicalize(row)===canonicalize(r));
+        let windowRule, firstHead;
+        // The block at which the window these bytes were signed for is over, once the node said that it dropped them.
+        let droppedBefore=null;
+        // A seller record that the node itself calls dropped may go again inside that window, on a known build that has one, when the
+        // node searched for it through its head. The window never moves with a later confirmation.
+        const droppedInWindow=async(status,found)=>{
+          const signedAt=tx.content.reference_block;
+          if(!own || !rpcEnvelope(status,200,emptyOrNull) || !hasKeys(status.response,['state']) || status.response.state!=='dropped' || !Number.isSafeInteger(signedAt)
+            || !rpcEnvelope(found,404,(extra)=>hasKeys(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found' && Number.isSafeInteger(extra.checkedThroughBlock))
+            || found.response!==null || referenceBlockWindow(await node('getNetworkInfo',{})).rule!=='room-10') return false;
+          const head=await node('getLastBlockNumber',{}),end=lastRunBlock(signedAt);
+          if(!Number.isSafeInteger(head) || head<signedAt || head>=end || found.extra.checkedThroughBlock<head) return false;
+          droppedBefore=end;
+          return true;
+        };
         const absent=async()=>{
           const status=await raw({method:'nodeCall',params:[{message:'getTransactionStatus',data:{hash}}]});
           const found=await raw({method:'nodeCall',params:[{message:'getTxByHash',data:{hash}}]});
           const nonce=await readNonce();
-          return storageWriteAbsent(status,found,r.storageWriteReferenceBlock,tx.content.reference_block) && nonce===storageWriteAccountNonce(r.nonce)-1
-            && storageWriteAccountNonce(r.nonce)>0;
+          if(nonce!==storageWriteAccountNonce(r.nonce)-1 || !(storageWriteAccountNonce(r.nonce)>0)) return false;
+          const reference=tx.content.reference_block;
+          if(!record) return storageWriteAbsent(status,found,r.storageWriteReferenceBlock,reference) || await droppedInWindow(status,found);
+          // A drop permits one resend of these bytes. It never proves the end of the CREATE.
+          if(!rpcEnvelope(status,200,emptyOrNull) || status.response?.state!=='dropped' || Object.keys(status.response).length!==1
+            || !rpcEnvelope(found,404,extra=>extra?.reason==='not_found' && Object.keys(extra).length===2
+              && Number.isSafeInteger(extra.checkedThroughBlock)) || found.response!==null) return false;
+          const read=async message=>{
+            const reply=await raw({method:'nodeCall',params:[{message,data:{}}]});
+            return rpcEnvelope(reply,200,emptyOrNull) ? reply.response : null;
+          };
+          const info=await read('getNetworkInfo'), rule=referenceBlockWindow(info), build=closingVersion(info);
+          const head=await read('getLastBlockNumber');
+          windowRule??={build,rule:rule.rule};
+          firstHead??=head;
+          return windowRule.build===build && windowRule.rule===rule.rule && rule.surelyAccepted(reference,head)
+            && head>=firstHead && head>=r.storageWriteReferenceBlock && head<lastRunBlock(reference,r.storageWriteReferenceBlock)
+            && found.extra.checkedThroughBlock===head && binding.connectionId===originalContext.connectionId
+            && sameContext(originalContext,await context());
         };
         try {
-          // The chain and the absence of the write are read here, before the confirmation. Between the confirmation and
-          // the resend the node receives no write and no other confirmation. Only local checks run, plus at most one
-          // getNetworkInfo read for the signature-domain check, made only when the kept answer is older than a minute or
-          // is inactive and does not cover the signature, or a profile is selected. That read never changes the kept reference block.
+          // Dropped seller records repeat the index, number and window checks immediately before broadcast.
           binding=await storageRecoveryBinder.recover(r.networkBinding);
-          if(!await absent()) return answered('write_not_clearly_unknown');
+          if(!await absent() || (record && !await unchanged())) return answered('write_not_clearly_unknown');
           // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
           // process starts a try in it.
           const tryAt=now();
           if(!Number.isSafeInteger(tryAt) || tryAt<0) return pending;
           await save({ [mark]:{ count:tried ? r[mark].count+1 : 0,lastAt:tryAt } });
+          // A first dispatch can be withheld while recovery waits for the fence. Check again before its first request.
+          if(own && r.stage==='broadcast-started' && (await historyOf(signed)).some(record=>record.state==='dispatch-withheld')) return pending;
           const headers=async()=>{
             const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
             return {identity,timestamp,signature:await boundary.signAuthentication(()=>signRpc(sha(`${identity}:${timestamp}`)))};
@@ -1800,12 +1853,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               && canonicalize(answer.response.data.gas_operation ?? null)===canonicalize(r.storageWriteGas);
           };
           const confirmation=await boundary.dispatchPass(signed,(bytes,final) => transmit(confirmBody,auth,{ final,pass,tx }),{ explicit:true,stage:'recovery-confirm',repeat:own,material:(answer) => confirms(answer) ? {} : undefined });
-          if(!confirms(confirmation)) return answered('resend_not_confirmed');
+          if(!confirms(confirmation) || (droppedBefore!==null && confirmation.response.data.reference_block>=droppedBefore)) return answered('resend_not_confirmed');
           const broadcastAuth=await headers();
           if(!sameContext(originalContext,await context())) return pending;
           const resendOnce=async(bytes,final)=>{
             // Recheck the domain immediately before reserving the send.
             await verifyTransactionSignature(tx);
+            if(record && !await unchanged()) fail('recovery_not_resendable','the saved CREATE changed during confirmation');
             // Count the exact-byte resend and its reference block before the request.
             await save({ storageWriteResends:(r.storageWriteResends ?? 0)+1,networkBinding:binding,storageWriteReferenceBlock:referenceBlockOf(confirmation,r.storageWriteReferenceBlock) });
             if(!sameContext(originalContext,await context())) fail('recovery_not_resendable','the connection changed after the resend was reserved');
@@ -1813,7 +1867,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const notice={hash,writer:address,jobId:op?.metadata?.artifactBinding?.jobId ?? op?.data?.jobId ?? null,artifactKind:op?.metadata?.artifactKind ?? null};
             // An async listener runs here too; its rejection is consumed, never left unhandled.
             for(const listener of resendListeners) { try { const result=listener({...notice}); void Promise.resolve(result).catch(()=>{}); } catch { /* telemetry cannot authorize or interrupt a write */ } }
-            return transmit({method:'execute',params:[{extra:'broadcastTx',data:confirmation}]},broadcastAuth,{ tx,final:(check,effect) => final(check,() => { sent=true; return effect(); }),pass });
+            return transmit({method:'execute',params:[{extra:'broadcastTx',data:confirmation}]},broadcastAuth,{ tx,pass,final:async(check,effect)=>{
+              if(record && (!await absent() || !await unchanged() || !sameContext(originalContext,await context()))) fail('recovery_not_resendable','the dropped CREATE no longer meets the resend checks');
+              return final(check,() => { sent=true; return effect(); });
+            }});
           };
           // The resend's fee ceiling reads the debit of the signed transaction it resends, as the broadcast's does;
           // a refusal there comes before the attempt is reserved, and nothing is sent.
@@ -2045,7 +2102,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             }
             // Kept rows get the time of this send too, so that no timed try starts inside its gap. Rows without a mark stay without one.
             const marked=sellerArtifactCreate(tx.content) && (!rowsKept || triesOf(issued) !== null);
-            if(marked) issued.storageWriteTries={ count:rowsKept ? issued.storageWriteTries.count : 0,lastAt:now() };
+            // A last check that withheld a reopen also leaves its count on the finished intent.
+            const count=reopen?.hash===tx.hash ? issuedBefore?.storageWriteTries?.count ?? 0 : 0;
+            if(marked) issued.storageWriteTries={ count,lastAt:now() };
             if(reopen?.hash===tx.hash && sellerArtifactCreate(tx.content)) issued.storageWriteReopened=true;
             // The one transmission, with the lane's intent retained just before it.
             const dispatch=async(bytes,final)=>{

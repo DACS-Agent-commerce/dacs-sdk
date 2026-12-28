@@ -206,7 +206,7 @@ test('an approval proven never to run stays free when another write uses its num
   await s.open()();
   assert.equal(s.held().state, 'free');
   assert.deepEqual(s.saved, Array(4).fill(s.first.key));
-  assert.equal(s.node.calls.includes('getAddressNonce'), false);
+  assert.equal(s.node.calls.includes('getAddressNonce'), true, 'the complete window proof reads the account number');
 });
 
 test('the commitment stays held until its own proof arrives', async () => {
@@ -813,7 +813,7 @@ test('a sent commitment needs its own full window after another transaction used
   await sweep();
   s.node.number = 1;
   await sweep();
-  assert.match(s.held().write.reason, /number used/);
+  assert.match(s.held().write.reason, /waiting for confirmed blocks/);
   time += 120_000;
   const other = sha256Hex('other');
   for (const key of [s.first.transfer, lane]) {
@@ -833,8 +833,8 @@ test('a sent commitment needs its own full window after another transaction used
   await sweep();
   assert.equal(s.artifacts.get(s.first.key).commitmentClose.proven, true);
   assert.equal(s.held().state, 'free');
-  assert.equal(s.released(), false);
-  assert.equal(s.source.get(lane).failure.supersededByHash, other);
+  assert.equal(s.released(), true, 'the approval ends with the commitment\'s own full window proof');
+  assert.equal(s.source.get(lane).expiredCommitment.failure.supersededByHash, other);
   const calls = s.node.calls.length;
   s.source.set(lane, { hash: other, stage: 'broadcast-started', nonce: 2 });
   await s.open()();

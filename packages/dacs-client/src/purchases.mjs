@@ -2023,6 +2023,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       throw error;
     }
     const operation = protocolOperation(operationId, token);
+    if (operation.status === 'agreement_rejected' && protocol.retryRejectedAgreement) {
+      await protocol.retryRejectedAgreement(operation);
+      return continueProtocol({ operation: ops.get(operation.accountId, operation.id), verification: null }, resumeSuspensionId);
+    }
     return continueProtocol(await recoverPayment(operation) ?? { operation, verification: null }, resumeSuspensionId);
   }
 
@@ -2191,6 +2195,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const found = ownedPurchase(accountId, operationId);
     protocol?.assertBuyerAccess?.(found.terms.buyer.wallet, found);
     const operation = expireIfNeeded(found);
+    await protocol?.retryRejectedAgreement?.(operation);
     if (!CANCELLABLE.has(operation.status)) throw new OperationError('invalid_state', `purchase is ${operation.status} and cannot be cancelled`);
     const coords = coordinates.get(operation.id);
     if (coords) {

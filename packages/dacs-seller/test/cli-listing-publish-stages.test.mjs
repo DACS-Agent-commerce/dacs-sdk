@@ -3,6 +3,7 @@
 // the real command, key, approval, publisher, port and stages over the client's scripted TP-1 node, which confirms, applies and
 // serves what it is sent. The world that builds the client wallet is imported first: it installs the client's purchase-hold hook
 // before any client module links, and the wallet loads the chain SDK before anything else in this process does.
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
@@ -1111,15 +1112,26 @@ export default function produce({ agreement }) {
 });
 
 test('when a Listing was not sent and the wallet is free a new listingId publishes; when a withheld broadcast\'s later confirmation fails, the command says the wallet stays held and a new listingId is refused', async (t) => {
-  // Case 1: first-run confirmation-unknown leaves the wallet free, so publishing a new listingId succeeds.
-  const free = await commandWorld(t);
-  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); };
+  // Case 1: after a first-run confirmation-unknown the chain proves the unsent write over, so the wallet is free and a new listingId publishes.
+  const free = await commandWorld(t, { deployment: windowDeployment(t) });
+  Object.assign(free.node, { version: '1.0.0-rc.33', room10: true });
+  losingNode(free, { next: 'lands' });
+  const { reply } = free.node;
+  free.node.reply = (row) => { if (row.body?.params[0].extra === 'confirmTx') throw new Error('TEST confirm lost'); return reply(row); };
   assert.notEqual((await runCommand(free)).error, null);
-  free.node.reply = null;
+  // The node names the block through which it searched for the write that never reached it.
+  free.node.reply = reply;
+  losingNode(free, { next: 'lands', unsent: free.node.confirms.at(-1).hash });
   const unresolvedFree = await runCommand(free);
   assert.deepEqual({ code: unresolvedFree.error?.code, detail: unresolvedFree.error?.detail, stdout: unresolvedFree.stdout },
     { code: 'listing_publication_unresolved', detail: 'confirmation-unknown', stdout: NOT_SENT });
   writeConfig(free.dataDirectory, { ...free.config, listing: { ...free.config.listing, listingId: `${LISTING_ID}-next` } });
+  // Block 12 closes the unsent write's window and block 28 ends its proof; until then its account number stays taken.
+  const unsent = effectsOf(free);
+  free.node.head = 12;
+  assert.equal((await runCommand(free)).error?.code, 'listing_publication_unresolved');
+  assert.deepEqual({ creates: effectsOf(free).creates, broadcasts: effectsOf(free).broadcasts }, { creates: unsent.creates, broadcasts: unsent.broadcasts });
+  free.node.head = 28;
   const publishedNext = await runCommand(free);
   assert.equal(publishedNext.error, null, `a new listingId publishes when the wallet is free: ${publishedNext.error?.message}`);
 

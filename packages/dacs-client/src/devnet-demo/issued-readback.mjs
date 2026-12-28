@@ -156,7 +156,11 @@ function interruptedClose(lane, intent, pins, nonce) {
       || older.expiresAt - older.observedAt !== expiresAt - observedAt
       || !isDeepStrictEqual({ ...older, connectionId, observedAt, expiresAt }, current)) return false;
   } else if (!isDeepStrictEqual(older, current)) return false;
-  return isDeepStrictEqual({ ...lane, networkBinding: current, closing, ...(failed ? { stage: 'failed', failure: intent.failure } : {}) }, intent);
+  // The first mark can add the confirmation height before the lane save. The close rechecks the dispatch history.
+  const { storageWriteReferenceBlock } = intent;
+  const firstHeight = closing.block === null && !Object.hasOwn(lane, 'storageWriteReferenceBlock')
+    && Number.isSafeInteger(storageWriteReferenceBlock) && storageWriteReferenceBlock >= 0 ? { storageWriteReferenceBlock } : {};
+  return isDeepStrictEqual({ ...lane, ...firstHeight, networkBinding: current, closing, ...(failed ? { stage: 'failed', failure: intent.failure } : {}) }, intent);
 }
 
 /**

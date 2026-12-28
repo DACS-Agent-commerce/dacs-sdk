@@ -7,7 +7,7 @@ import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {seller} from './helpers/protocol-fixture.mjs';
-import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {anchorFixture,recordCommitmentApprovals,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries} from './helpers/transport-tries.mjs';
 import {deliverySweep} from '../src/devnet-demo/delivery-sweep.mjs';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
@@ -35,10 +35,18 @@ async function crashedBeforeReadback({resendLands=true,bindingJobId,listingOrder
  const tries=countTries(w.source);
  w.controls.reader.read=async()=>({status:'present',artifact:report,receipt:{contentHash:receiptContentHash,transactionRef:{value:'a'.repeat(64)},writer:w.seller},demosEvidence:{}});
  w.controls.reader.verifyReceipt=async()=> 'valid';
- w.controls.request=async request=>{
+ // The operator approves, and the ledger records, exactly the CREATE the wallet signs.
+ const presented=request=>{
+  if(!bindingJobId)return request;
   const transaction=structuredClone(request.transaction);
-  if(bindingJobId)transaction.content.data[1].metadata.artifactBinding.jobId=bindingJobId;
-  const signedTransaction=await signSdkCreate(transaction),{hash}=signedTransaction;
+  transaction.content.data[1].metadata.artifactBinding.jobId=bindingJobId;
+  return {...request,jobId:bindingJobId,transaction};
+ };
+ recordCommitmentApprovals(w);
+ const record=w.controls.approval;
+ w.controls.approval=request=>record(presented(request));
+ w.controls.request=async request=>{
+  const signedTransaction=await signSdkCreate(presented(request).transaction),{hash}=signedTransaction;
   await w.journal.put('demo/wallet/lane',{stage:'broadcast-accepted',hash,signedTransaction});
   await w.sourceJournal.put(`source/${hash}`,{stage:'signed',hash,signedTransaction});
   return {success:true,data:{hash}};

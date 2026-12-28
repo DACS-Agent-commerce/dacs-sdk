@@ -88,6 +88,7 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A session of another world is refused with a `TEST` error.
  */
 export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, listingNotAfterMs, maxReservationUnits, storeAgreement = true, vettedContext = null, sourceBinding = null,
+  commitmentDispatches,
   onAgent, capabilities = (built) => built, ticking = false, stampedAt, commitOnSignature = false, deadlineSecAfterCommit, nativeOptions = {} } = {}) {
   if (typeof commitOnSignature !== 'boolean') throw new TypeError('TEST commitOnSignature is a boolean');
   if (commitOnSignature) withCommitmentOnSignature(t);
@@ -111,6 +112,15 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
       return { handlers: made.handlers, command: async (ctx) => {
         counts.commandScopes.push(ctx.explicitResumeScope);
         const answer = await made.command({ ...ctx,
+          // A replay can stop before the command asks the key to sign the Base answer.
+          ...(commitmentDispatches && { dispatchSellerCommand: async (input) => {
+            const result = await ctx.dispatchSellerCommand(input);
+            if (input.path === COMMITMENTS) commitmentDispatches.push({
+              request: { route: input.path, requestId: input.requestId }, status: result.status,
+              answer: JSON.parse(result.text), state: order(input.jobId),
+            });
+            return result;
+          } }),
           signCommandAnswer: async (input) => { const ask = askedToSign(input); asked.push({ ...ask, state: order(ask.request.jobId) }); const header = await ctx.signCommandAnswer(input); counts.responseSignatures++; return header; } });
         if (pausing === null) return answer;
         const held = pausing;

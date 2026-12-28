@@ -515,8 +515,27 @@ test("signCreate refuses signer_lane_busy while the transport lane holds an issu
   assert.equal(lane.node.broadcasts.length, 1);
 });
 
+// Policy sellers check each confirmed write. A manual seller also holds the earlier
+// signed but unsent job, independently of the evidence reservation.
+const policySeller = t => adapterWorld(t, { sessionOptions: { approveConfirmedWrite: async () => true } });
+
+test("a manual seller retains the refused job even after the evidence reservation ends", async t => {
+  const w = await adapterWorld(t, { approval: recordingApproval({ manual: true }) }), signed = await signIn(w, evidenceInput(w));
+  assert.equal((await recordOf(w)).active.approvalId, null);
+  const create = () => inPass(w, async () => w.session.wallet.request(await agreementRequest(w)));
+  const refused = await create();
+  assert.equal(refused.error.code, 'signer_lane_busy');
+  const confirmations = w.node.confirms.length;
+  assert.equal(confirmations, 1);
+  applyWithoutBroadcast(w, signed);
+  assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
+  assert.equal((await create()).error.code, 'signer_lane_busy');
+  assert.equal(w.node.confirms.length, confirmations);
+  assert.equal(w.node.broadcasts.length, 0);
+});
+
 test("a native write is refused while a stored evidence CREATE holds the signer, also once the reserved nonce is used, and goes out once the chain shows that CREATE executed", async t => {
-  const w = await adapterWorld(t), signed = await signIn(w, evidenceInput(w));
+  const w = await policySeller(t), signed = await signIn(w, evidenceInput(w));
   const refused = await inPass(w, () => w.send());
   assert.equal(refused.success, false); assert.equal(refused.error.code, 'signer_lane_busy', JSON.stringify(refused));
   assert.ok(codes(w.session.internalCauseOf(refused)).includes('signer_lane_busy'), 'the refusal keeps its cause');
@@ -537,7 +556,7 @@ test("a seller storage CREATE refused while a stored evidence CREATE holds the s
   const nativeRequest = w => inPass(w, () => w.session.wallet.request({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: signerOf(w), to: `0x${'2'.repeat(64)}`,
     amountOs: '2500000000', nonce: w.node.nonce + 1, timestamp: T0, encoding: 'os-string' })] }));
   for (const [name, next] of [['storage CREATE', createRequest], ['native write', nativeRequest]]) {
-    const w = await adapterWorld(t), signed = await signIn(w, evidenceInput(w));
+    const w = await policySeller(t), signed = await signIn(w, evidenceInput(w));
     const refused = await createRequest(w);
     assert.equal(refused.success, false); assert.equal(refused.error.code, 'signer_lane_busy', JSON.stringify(refused));
     assert.equal(w.node.broadcasts.length, 0, 'nothing was sent');
@@ -552,7 +571,7 @@ test("a seller storage CREATE refused while a stored evidence CREATE holds the s
 });
 
 test("the transaction a reservation holds is not refused when it is sent through the native transport, while another write at its nonce is", async t => {
-  const w = await adapterWorld(t), wallet = await signingWallet(w), signer = wallet.address, tx = signedTransaction(wallet, w.request.params[0]);
+  const w = await policySeller(t), wallet = await signingWallet(w), signer = wallet.address, tx = signedTransaction(wallet, w.request.params[0]);
   const requestText = JSON.stringify({ TEST: 'reserved native send' }), holder = deadProcess(w);
   let held = (await holder.reserve({ signer, operation: 'native', operationKey: 'TEST-reserved-send', readChainNonce: async () => 0 })).reservation;
   assert.equal(held.active.nonce, tx.content.nonce);
@@ -749,9 +768,37 @@ test("signCreate signs the journal's three-member projection with one signature 
   assert.equal(w.signsInsideSign, 1, 'broadcast signs nothing');
 });
 
+// Keep the first dispatch out of the block. The indexes then cover the same head
+// for this hash on both reads, including the last read under the send locks.
+async function retryWorld(t) {
+  const w = await replayWorld(t);
+  Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
+  return w;
+}
+
+function prepareRetry(w, signed, { withheld = false, observe } = {}) {
+  const now = w.clock.now() + 5000;
+  w.clock.now = () => now;
+  // A replacement authorization first checks the index for an unknown hash.
+  // The node reports a dropped submission when the next confirmation arrives.
+  let confirmed = false;
+  w.reply = async row => {
+    if (messageOf(row) === 'confirmTx') confirmed = true;
+    await observe?.(row);
+    const { message, data } = row.body.params[0];
+    if (data?.hash !== signed.txHash || w.node.applied.has(signed.txHash)) return;
+    if (message === 'getTransactionStatus') return responseOf(withheld || !confirmed
+      ? { result: 404, response: { state: 'unknown', checkedThroughBlock: w.node.head }, require_reply: false, extra: { reason: 'not_found' } }
+      : ok({ state: 'dropped' }));
+    if (message === 'getTxByHash') return responseOf({ result: 404, response: null, require_reply: false,
+      extra: { reason: 'not_found', checkedThroughBlock: w.node.head } });
+  };
+}
+
 test("after reopening the journal and the composition, a replay confirms and dispatches the same three-member projection; no second signature is made", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  await broadcastIn(w, signed); await w.restart();
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+  keepBroadcastsOffChain(w);
+  await broadcastIn(w, signed); await w.restart(); prepareRetry(w, signed);
   await broadcastIn(w, signed);
   assert.equal(w.node.confirms.length, 2); assert.equal(w.node.broadcasts.length, 2);
   assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
@@ -805,8 +852,9 @@ test("a lost broadcast acknowledgement after the receiver recorded the bytes is 
 });
 
 test("each explicit broadcast call re-dispatches the identical bytes once with fresh authentication headers; no second signature is made", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  await broadcastIn(w, signed); await broadcastIn(w, signed);
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+  keepBroadcastsOffChain(w);
+  await broadcastIn(w, signed); prepareRetry(w, signed); await broadcastIn(w, signed);
   assert.deepEqual(w.node.broadcasts.map(tx => JSON.stringify(tx)), [signed.signedTransaction, signed.signedTransaction]);
   const stamps = w.node.calls.filter(row => row.headers.identity?.startsWith('ed25519:') && ['confirmTx', 'broadcastTx'].includes(row.body.params[0].extra)).map(row => Number(row.headers.timestamp));
   assert.equal(stamps.length, 4); stamps.slice(1).forEach((stamp, index) => assert.ok(stamp > stamps[index], 'each stamp is above the last'));
@@ -814,9 +862,17 @@ test("each explicit broadcast call re-dispatches the identical bytes once with f
 });
 
 test("two overlapping broadcast calls for one CREATE serialize; each dispatches at most once", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
   let running = 0, most = 0;
-  w.reply = async () => { running += 1; most = Math.max(most, running); await settle(); running -= 1; };
+  keepBroadcastsOffChain(w);
+  const first = w.reply;
+  const observe = async () => { running += 1; most = Math.max(most, running); await settle(); running -= 1; };
+  w.reply = async row => {
+    await observe();
+    const response = first(row);
+    if (response) prepareRetry(w, signed, { observe });
+    return response;
+  };
   await inPass(w, () => Promise.all([w.adapter.broadcast(signed), w.adapter.broadcast(signed)]));
   assert.equal(most, 1, 'one request at a time'); assert.equal(w.node.broadcasts.length, 2, 'one dispatch per call');
 });
@@ -1122,8 +1178,10 @@ test("readAccountNonce and readTransactionState honour the received signal: afte
 });
 
 test("the inner signature and each confirm and broadcast transmission run through the effect gate; a gate refusal after signing keeps the bytes, records no transmission and transmits 0", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), events = [];
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w)), events = [];
+  keepBroadcastsOffChain(w);
   await (await openPass(w, { events })).run(() => w.adapter.broadcast(signed));
+  prepareRetry(w, signed);
   assert.ok(events.indexOf('authority:confirmTx') < events.indexOf('authority:broadcastTx') && events.includes('authority:broadcastTx'), 'both transmissions are gated in order');
   for (const phase of ['confirmTx', 'broadcastTx']) {
     const sentBefore = w.node.broadcasts.length, confirmedBefore = w.node.confirms.length;
@@ -1136,12 +1194,12 @@ test("the inner signature and each confirm and broadcast transmission run throug
 });
 
 test("a broadcast that never left the process because the gate refused it after the confirmation leaves the bytes and authorization as they were, and a restarted replay sends exactly those bytes once with no second signature", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
   const pass = await openPass(w, { pass: { synchronousChecks: [({ phase }) => { if (phase === 'broadcastTx') throw new Error('TEST-gate-refused'); }] } });
   await assert.rejects(pass.run(() => w.adapter.broadcast(signed)), error => causeChain(error).some(link => /TEST-gate-refused/.test(link.message)));
   assert.equal(w.node.confirms.length, 1, 'the confirmation was sent'); assert.equal(w.node.broadcasts.length, 0, 'the broadcast was not');
   const held = (await recordOf(w)).active;
-  await w.restart(); await broadcastIn(w, signed);
+  await w.restart(); prepareRetry(w, signed, { withheld: true }); await broadcastIn(w, signed);
   assert.equal(w.node.broadcasts.length, 1); assert.equal(JSON.stringify(w.node.broadcasts[0]), signed.signedTransaction, 'the retained bytes, unchanged');
   const after = (await recordOf(w)).active;
   assert.equal(after.signed.projectionText, held.signed.projectionText); assert.equal(after.approvalId, held.approvalId);
@@ -1150,17 +1208,22 @@ test("a broadcast that never left the process because the gate refused it after 
 });
 
 test("after a restart, a replay reopens the original authorization by ledgerId and creates no second budgeted write; an authorization the operator released is replaced only by the exact request's open or new authorization, linked before any egress", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  await w.restart(); await broadcastIn(w, signed); w.node.applied.delete(signed.txHash); // the chain has not executed the CREATE yet
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+  await w.restart(); keepBroadcastsOffChain(w); await broadcastIn(w, signed);
   assert.equal(w.approval.prepared.length, 1, 'no second write'); assert.equal((await recordOf(w)).active.approvalId, 'TEST-ledger-1');
   await w.approval.settle(w.approval.bindingOf('TEST-ledger-1'), 'released', 'TEST-operator-released');
   const linkedBeforeEgress = [];
-  w.reply = async row => { if (messageOf(row) === 'confirmTx') linkedBeforeEgress.push((await recordOf(w)).active.approvalId); };
-  await broadcastIn(w, signed); w.node.applied.delete(signed.txHash);
+  prepareRetry(w, signed, { observe: async row => { if (messageOf(row) === 'confirmTx') linkedBeforeEgress.push((await recordOf(w)).active.approvalId); } });
+  const lookup = w.reply;
+  keepBroadcastsOffChain(w);
+  const pending = w.reply;
+  w.reply = async row => pending(row) ?? await lookup(row);
+  await broadcastIn(w, signed);
   assert.equal(w.approval.prepared.length, 2, 'a new authorization'); assert.deepEqual(linkedBeforeEgress, ['TEST-ledger-2'], 'linked before the first transmission');
   assert.equal(w.approval.confirmations.at(-1).binding.ledgerId, 'TEST-ledger-2');
   await w.approval.settle(w.approval.bindingOf('TEST-ledger-2'), 'released', 'TEST-operator-released');
   w.approval.entries.push({ ledgerId: 'TEST-ledger-open', requestText: w.approval.entries[0].requestText });
+  prepareRetry(w, signed);
   await broadcastIn(w, signed);
   assert.equal(w.approval.prepared.length, 2, 'the exact request\'s open authorization is used'); assert.equal((await recordOf(w)).active.approvalId, 'TEST-ledger-open');
   assert.equal((await w.adapter.readTransactionState(signed)).state, 'applied');
@@ -1193,9 +1256,9 @@ test("the confirmed-write callback runs once on the validated confirmation again
 });
 
 test("after successful confirmation and a lost broadcast answer, every replay calls the current policy again; unavailable purchase resolution, revoked payment observation or changed bound purchase data each broadcasts zero and retains the same authorization; valid evidence restored permits the exact-byte replay", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
-  replyFor(w, 'broadcastTx', row => { const tx = row.body.params[0].data.response.data.transaction; w.node.applied.set(tx.hash, tx); throw new Error('TEST-acknowledgement-lost'); });
-  await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }); w.reply = null;
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
+  replyFor(w, 'broadcastTx', () => { throw new Error('TEST-acknowledgement-lost'); });
+  await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }); prepareRetry(w, signed);
   for (const refusal of ['purchase resolution unavailable', 'payment observation revoked', 'bound purchase data changed']) {
     w.approval.confirmResult = new Error(`TEST-${refusal}`);
     await assert.rejects(broadcastIn(w, signed), { code: 'approval_required' }, refusal);
@@ -1207,9 +1270,9 @@ test("after successful confirmation and a lost broadcast answer, every replay ca
 });
 
 test("a lost broadcast answer followed by a withheld replay keeps the bytes and the authorization through two restarts, and a later permitted replay sends the same bytes", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w));
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w));
   replyFor(w, 'broadcastTx', () => { throw new Error('TEST-acknowledgement-lost'); });
-  await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }); w.reply = null; w.approval.confirmResult = false;
+  await assert.rejects(broadcastIn(w, signed), { code: 'outcome_unknown' }); prepareRetry(w, signed); w.approval.confirmResult = false;
   const held = await recordOf(w);
   for (let reopen = 0; reopen < 2; reopen += 1) {
     await w.restart(); await assert.rejects(broadcastIn(w, signed), { code: 'approval_required' });
@@ -1274,11 +1337,11 @@ test("a node reply over 4 MiB is refused before it is decoded and a block listin
 });
 
 test("broadcast with a never-settling fetch, aborted by the journal deadline: the call rejects, the signed bytes and authorization stay, and the next call is not blocked", async t => {
-  const w = await replayWorld(t), signed = await signIn(w, evidenceInput(w)), deadline = new AbortController();
+  const w = await retryWorld(t), signed = await signIn(w, evidenceInput(w)), deadline = new AbortController();
   w.reply = row => { if (messageOf(row) === 'broadcastTx') { deadline.abort(new Error('TEST-deadline')); return new Promise(() => {}); } };
   await assert.rejects(broadcastIn(w, signed, { signal: deadline.signal }), error => error.code === 'outcome_unknown' && causeChain(error).some(link => /TEST-deadline/.test(link.message)));
   assert.equal((await recordOf(w)).active.signed.txHash, signed.txHash); assert.deepEqual(w.approval.settlements, []);
-  w.reply = null; assert.equal((await broadcastIn(w, signed)).status, 'accepted', 'the queue is free again');
+  prepareRetry(w, signed); assert.equal((await broadcastIn(w, signed)).status, 'accepted', 'the queue is free again');
 });
 
 test("a broadcast retried after an executed write whose settlement was not recorded sends nothing and opens no second authorization", async t => {
@@ -1560,7 +1623,7 @@ test("a broadcast that reaches its send while another holder has the signer lock
     await lockAcquired;
     return true;
   };
-  await assert.rejects(broadcastIn(w, signed), { code: 'signer_reservation_stale' });
+  await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
   await holder;
   assert.equal(w.node.broadcasts.length, 0, 'no broadcastTx');
 });

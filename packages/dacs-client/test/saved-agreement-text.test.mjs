@@ -7,6 +7,7 @@ import { canonicalize, contentHash, fixedPriceAgreementLogicalAddress } from '@k
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 import { IDENTITY } from './helpers/agreement-create-node.mjs';
+import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import { JOB_ID } from './helpers/commitment-fixture-node.mjs';
 
 const { createDemosSr2Adapter, createInMemoryDemosSr2Journal } = await import('../src/dacs/demos-sr2-adapter.mjs');
@@ -34,7 +35,7 @@ async function sentCreate(t, count) {
   const plan = await adapter().planWrite(wanted);
   const { unsignedTransaction, ...handoff } = await adapter().takeStorageAnchorHandoff({ planId: plan.planId, walletAddress: w.buyer.address, network: 'testnet' });
   const signedTransaction = w.signCreate(unsignedTransaction.content), { hash } = signedTransaction;
-  await adapter().adoptWalletAuthorization({ planId: plan.planId, walletRecord: { stage: 'broadcast-started', hash, signedTransaction,
+  await adapter().adoptWalletAuthorization({ planId: plan.planId, domain: BARE_HASH_DOMAIN, walletRecord: { stage: 'broadcast-started', hash, signedTransaction,
     approved: { owner: writer, logicalAddress, contentHash: handoff.contentHash, envelopeHash: handoff.envelopeHash, artifactKind: 'Agreement', transaction: unsignedTransaction } } });
   await w.journal.put(`devnet/native-transfer/${hash}`, { stage: 'broadcast-started', hash, nonce: signedTransaction.content.nonce, signedTransaction });
   w.node.take(signedTransaction);
@@ -133,7 +134,7 @@ test('the payment gate verifies the Agreement of the order after a restart whate
   const anchorReceipt = await adapter().write({ ...wanted, transactionHash: hash });
   w.reopen();
   const payment = nativeAgreementPaymentConfig(w.source, { walletConfig: { rpcUrl: ENDPOINT, journal: w.journal, sourceCapability: w.source },
-    sellerSr2Commitment: { publicProjection: true }, coordinates: w.coordinates, fetchImpl: w.node.fetch, now: () => Date.now() });
+    sellerSr2Commitment: { publicProjection: true }, ops: w.ops, coordinates: w.coordinates, fetchImpl: w.node.fetch, now: () => Date.now() });
   const order = (saved) => ({ id: 'TEST-order', status: 'approved', terms: { network: 'testnet', buyer: { wallet: w.buyer.address }, domain: { mode: 'public-chain-read', chainIdentity: IDENTITY }, protocol: { transportBinding: w.source.transportBinding } },
     state: { protocol: { agreement: { artifact: saved, hash: contentHash(artifact), ref: { anchor: { locator: logicalAddress } }, signedProjection: signedTransaction, anchorReceipt } } } });
   await payment.verifyAgreement(order(artifact));

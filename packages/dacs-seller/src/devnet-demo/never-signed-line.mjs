@@ -344,8 +344,8 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
       if (line.walletAsked) beside = openBeside({ line, rows: ledgerRows, evidenceSigned: signedByEvidenceSigner(rows, { address, nonce }), address });
       const records = await createEffectHistoryReader({ entries: async () => rows }).readOperation({ lane, operationId: line.operationId });
       own = records.length > 0 && !(line.walletAsked && onlyConfirmed(records, line, rows));
-      const closed = own && line.walletAsked && classifyDispatchHistory(records).status === 'earlier-possible'
-        ? deliveryLine.closed(line, records, rows, lane, pins) : null;
+      const closed = line.walletAsked && records.length > 0 && (!own || classifyDispatchHistory(records).status === 'earlier-possible')
+        ? deliveryLine.closed(line, records, rows, lane, pins, { neverTransmitted: !own }) : null;
       if ((!own || closed) && records.length) {
         const result = await judgeSigned(rows, { lane, address, operationId: line.operationId });
         const tx = result.transactions?.[0];

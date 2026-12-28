@@ -10,14 +10,17 @@ export const longWindow = (reference, close) => close.number - reference > PER_T
 
 export async function checkCommitmentBlocks({ reads, hash, reference, referenceBlock, closingBlock, start, needed,
   checked, checkpoint, build, pins, verify, signal }) {
-  const scope = JSON.stringify(['linked-v1', pins.network, pins.chainIdentity, build, hash, reference, referenceBlock, closingBlock.number, closingBlock.hash, start.number, start.hash]);
+  const scope = JSON.stringify(['linked-v2', pins.network, pins.chainIdentity, build, hash, reference, referenceBlock, closingBlock.number, closingBlock.hash, start.number, start.hash]);
   const read = async number => {
     const block = await reads.node('getBlockByNumber', { blockNumber: number });
     signal.throwIfAborted();
     if (block?.number !== number || block.status !== 'confirmed' || typeof block.hash !== 'string' || !HASH.test(block.hash)
       || !Array.isArray(block.content?.ordered_transactions)
       || !onStorageWriteChain(block, pins) || !onStorageWriteChain(block.content, pins)) throw new StorageWriteFateError(`block ${number} cannot be read`);
-    if (block.content.ordered_transactions.includes(hash)) throw new StorageWriteFateError(`block ${number} lists the commitment`);
+    for (const tx of block.content.ordered_transactions) {
+      if (typeof tx !== 'string' || !/^(?:0x)?[0-9a-f]{64}$/i.test(tx)) throw new StorageWriteFateError(`block ${number} cannot be read`);
+      if (tx.slice(-64).toLowerCase() === hash) throw new StorageWriteFateError(`block ${number} lists the commitment`);
+    }
     if ((number === closingBlock.number && block.hash !== closingBlock.hash) || (number === start.number && block.hash !== start.hash)) {
       throw new StorageWriteFateError('the closing block changed');
     }

@@ -22,6 +22,7 @@ const { buyer, seller: writer } = await import('../../../dacs-seller/test/helper
 const { FIXTURE_ENDPOINT: sellerOrigin } = await import('../../../dacs-seller/test/helpers/wire-buyer.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
 const { signSdkCreate } = await import('../../../dacs-seller/test/helpers/anchor-isolated-fixture.mjs');
+const { BARE_HASH_DOMAIN } = await import('../../src/dacs/transaction-signature-domain.mjs');
 const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
@@ -86,7 +87,8 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     const tx = structuredClone(approved.transaction);
     tx.content.from_ed25519_address = buyer.address;
     const signed = await signSdkCreate(tx, { writer: buyer, postFork: true });
-    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce, networkBinding: await source.observeBinding() };
+    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce,
+      signatureDomain: BARE_HASH_DOMAIN, networkBinding: await source.observeBinding() };
     await journal.put(walletLaneKey(lane), { ...row, stage: 'broadcast-started' });
     node.receive(JSON.stringify(signed));
     await journal.put('devnet/native-transfer/' + signed.hash, { ...row, stage: 'broadcast-accepted' });

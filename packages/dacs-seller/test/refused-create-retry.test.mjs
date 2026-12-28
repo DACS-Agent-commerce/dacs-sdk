@@ -2,7 +2,8 @@
 // replaced by one new signature once the chain proves for its own hash that it can never run; a used nonce replaces nothing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
+import {finalityCommitmentAddress} from '@kynesyslabs/dacs';
+import {recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
@@ -20,8 +21,15 @@ const METHODS={
 //  ambiguous: signs, journals the bytes, the outcome is unknown
 //  accepted: signs, journals the bytes, the CREATE is included
 //  crash-unsigned / crash-signed: the process dies before / after signing
-async function refusedWorld(outcomes,{resendLands=false,now}={}){
- const w=await anchorFixture({signRpc:async()=> 'TEST rpc authentication',now}),resends=[],signed=[],included=new Set();
+// The wallet's approvals are recorded, and a kept CREATE waits ten minutes for its next try. publish() signs a job's artifact once and
+// lets that wait pass after each call. With restamped, each publish signs it at the current time, and only advance() moves the clock.
+async function refusedWorld(outcomes,{resendLands=false,restamped=false}={}){
+ const w=await recoveryFixture({signRpc:async()=> 'TEST rpc authentication'}),resends=[],signed=[],included=new Set(),artifacts=new Map();
+ const artifactOf=async job=>{if(restamped)return w.artifact(job);if(!artifacts.has(job))artifacts.set(job,await w.artifact(job));return artifacts.get(job);};
+ const publish=async(anchor,job)=>{
+  try{return await anchor.publish({logicalAddress:finalityCommitmentAddress(job),artifact:await artifactOf(job),artifactKind:'FinalityCommitmentRecord'});}
+  finally{if(!restamped)w.advance();}
+ };
  w.source.observeBinding=async()=>{};
  w.source.binding=async({hash})=>({disposition:included.has(hash)?'included':'pending'});
  // A resend that lands uses its account number.
@@ -50,7 +58,7 @@ async function refusedWorld(outcomes,{resendLands=false,now}={}){
  const artifactRow=job=>[...w.journal.rows.values()].find(row=>row.input?.artifact.jobId===job);
  // Why the source still holds the refused CREATE of `job`, as its recovery row keeps it.
  const reason=async()=>(await w.journal.get(`demo/recovery/${signed[0].hash}`))?.reason;
- return {...w,resends,tries,use,over,reason,signed,included,artifactRow,input:job=>artifactRow(job).input};
+ return {...w,publish,resends,tries,use,over,reason,signed,included,artifactRow,input:job=>artifactRow(job).input};
 }
 const requestedNonces=(w)=>w.captured.map(request=>request.transaction.content.nonce);
 
@@ -82,6 +90,15 @@ for(const method of ['read','readRetained'])test(`a passive ${method} never rese
  await w.publish(w.open(),JOBS[0]);
  for(let i=0;i<2;i++)assert.equal((await w.open()[method](w.input(JOBS[0]),{resend:false})).status,'indeterminate');
  assert.equal(w.resends.length,0);
+});
+for(const method of ['read','readRetained'])test(`${method} sends a refused CREATE again only once its first ten minutes have passed`,async()=>{
+ const w=await refusedWorld(['refused'],{resendLands:true,restamped:true});
+ await w.publish(w.open(),JOBS[0]);w.advance(599_999);
+ assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'indeterminate');
+ assert.equal(w.resends.length,0);
+ w.advance(1);
+ assert.equal((await w.open()[method](w.input(JOBS[0]),allowResend())).status,'present');
+ assert.deepEqual(w.resends,[w.signed[0]]);assert.equal(w.captured.length,1);
 });
 test('publishing another artifact first sends a refused CREATE whose readback is pending again, unchanged, while its nonce is free',async()=>{
  const w=await refusedWorld(['refused','accepted'],{resendLands:true});
@@ -346,10 +363,10 @@ test('a replacement that was refused too is not marked dead when its nonce is us
 
 // The seller re-derives some fields on each attempt (the commitment's createdAt), so a retry's input can differ from the
 // retained intent's. A dead refused CREATE is replaced all the same; a live or uncertain one keeps the conflict.
-const CLOCK_START=1800000000000,LATER_MS=1000;
+const CLOCK_START=1800000000000,LATER_MS=600_000;
 const clockedRefusedWorld=async(outcomes)=>{
- const clock={time:CLOCK_START},w=await refusedWorld(outcomes,{now:()=>clock.time});
- return {...w,clock,advance:()=>{clock.time+=LATER_MS;}};
+ const w=await refusedWorld(outcomes,{restamped:true}),{advance}=w;
+ return {...w,advance:()=>advance(LATER_MS)};
 };
 test('a dead refused CREATE is replaced by one signature when the retry input carries a later createdAt',async()=>{
  const w=await clockedRefusedWorld(['refused','accepted']);
@@ -364,8 +381,9 @@ test('a dead refused CREATE is replaced by one signature when the retry input ca
 });
 test('a dead refused CREATE whose retry input changed is replaced after a resend too',async()=>{
  const w=await clockedRefusedWorld(['refused','accepted']);
- await w.publish(w.open(),JOBS[0]);
+ await w.publish(w.open(),JOBS[0]);w.advance();
  await w.open().readRetained(w.input(JOBS[0]),allowResend());
+ assert.equal(w.resends.length,1,'the refused bytes were sent again');
  w.use(1);await w.over();w.advance();
  assert.equal((await w.publish(w.open(),JOBS[0])).status,'present');
  assert.deepEqual(requestedNonces(w),[1,2]);
@@ -385,7 +403,8 @@ const CHANGED_INPUT_KEPT={
  'its nonce is still free':async()=>{},
  'the transaction that used its nonce is not found':async w=>{w.controls.nonce=1;},
  'its refused bytes were sent again and the transaction that used its nonce is not found':async w=>{
-  await w.open().readRetained(w.input(JOBS[0]),allowResend());w.controls.nonce=1;
+  w.advance();await w.open().readRetained(w.input(JOBS[0]),allowResend());w.controls.nonce=1;
+  assert.equal(w.resends.length,1,'the refused bytes were sent again');
  },
 };
 for(const [label,arrange] of Object.entries(CHANGED_INPUT_KEPT))test(`a different artifact for the address is a conflict while ${label}`,async()=>{

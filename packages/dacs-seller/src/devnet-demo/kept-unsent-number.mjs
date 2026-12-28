@@ -17,6 +17,7 @@ const operationMetadata = (record) => Object.fromEntries(OPERATION_FIELDS.filter
 const sameOperation = (record, first) => record.artifactHash === first.artifactHash && isDeepStrictEqual(operationMetadata(record), operationMetadata(first));
 const kindOf = (entry) => entry.tx?.content?.data?.[1]?.metadata?.artifactKind ?? 'write';
 const held = (reason) => ({ answer: { status: 'indeterminate', reason, noResend: true } });
+export const WALLET_NUMBER_HELD = 'wallet-number-held';
 
 // Keep a saved supersession on readback until the transport records this write's own proof.
 const keepsNumber = (row) => withheldRow(row) || (row?.stage === 'failed' && (row.failure?.unsent === true
@@ -126,12 +127,11 @@ function holdMessage(hash, entry, row, head, proof) {
  * Checks kept unsent writes before asking the operator for a new CREATE, reads each retained transaction,
  * and returns a held answer naming the holding write and approximate block height while any proof remains open.
  */
-export async function reconcileUnsentNumber(anchor, { manualMode = false, excludeHash } = {}) {
+export async function reconcileUnsentNumber(anchor, { excludeHash } = {}) {
   const state = await anchor.snapshot(), lane = nativeWalletLaneKey(anchor.pins, anchor.owner);
   const found = findKeptUnsentEntries(state.sourceRows, lane, excludeHash);
   if (found.unreadable) return held('an unreadable dispatch record still holds the seller wallet number; the transaction hash is unknown; no approval was asked');
-  const targets = found.entries.filter(([, entry]) => manualMode || !entry.tx || kindOf(entry) === 'Listing');
-  for (const [hash, entry] of targets) {
+  for (const [hash, entry] of found.entries) {
     const content = entry.tx?.content;
     if (entry.tx?.hash !== hash || content?.from !== anchor.owner || content.nonce !== entry.nonce
         || !Number.isSafeInteger(content.reference_block) || content.reference_block < 0 || sha256Hex(JSON.stringify(content)) !== hash) {
@@ -143,11 +143,15 @@ export async function reconcileUnsentNumber(anchor, { manualMode = false, exclud
       if (error?.code !== 'not_issued') throw error;
     }
     const latestState = await anchor.snapshot();
+    // Inclusion spends the number. The next CREATE still checks the current account and the live lane.
+    if (proof?.disposition === 'included' && proof.receipt?.hash === hash
+        && (proof.hash === undefined || proof.hash === hash) && (proof.nonce === undefined || proof.nonce === entry.nonce)
+        && proof.consumedByHash === undefined && proof.neverExecuted !== true) continue;
     if (proof?.disposition === 'failed' && proof.resolved === true && proof.noResend === true && proof.hash === hash
         && proof.nonce === entry.nonce && proof.neverExecuted === true && proof.consumedByHash === undefined
         && latestState.unused?.has(hash)) continue;
     const row = latestState.sourceRows.find(([key]) => key === `devnet/native-transfer/${hash}`)?.[1] ?? entry.row;
-    return held(holdMessage(hash, entry, row, await readHead(anchor), proof));
+    return held(`${WALLET_NUMBER_HELD}: ${holdMessage(hash, entry, row, await readHead(anchor), proof)}`);
   }
   return null;
 }

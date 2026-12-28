@@ -20,6 +20,12 @@ const { createWorld, JOB_IDS, NOW, operation } = await import('./helpers/native-
 const CHILD = fileURLToPath(new URL('./helpers/native-lock-order-child.mjs', import.meta.url));
 const SETTLED = () => {};
 // The first gap before a lost CREATE's same bytes may go out again.
+// A storage CREATE takes its account number lock inside the lane and outside the send lock.
+function createNumberKey(world, tx) {
+  const [network, chainIdentity] = JSON.parse(world.laneKey.slice('devnet/native-wallet/'.length));
+  return JSON.stringify([network, chainIdentity, tx.content.from, tx.content.nonce]);
+}
+
 const GAP = 10 * 60_000;
 
 function tempJournal(t, options = {}) {
@@ -52,15 +58,16 @@ test('a real child killed at broadcast-started, and separately after recovery co
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
     const left = journal.inspectLocks();
     // The commitment's own send lock is taken around the request, so the killed process left it too.
+    const numberKey = createNumberKey(world, leased);
     const sendKey = `devnet/commitment-send/${leased.hash}`;
-    assert.deepEqual(left.map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [world.reservationKey, 'exited'], [sendKey, 'exited']]);
+    assert.deepEqual(left.map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [world.reservationKey, 'exited'], [numberKey, 'exited'], [sendKey, 'exited']]);
     const lane = await journal.get(world.laneKey);
     assert.equal(lane.stage, 'broadcast-started');
     assert.equal(lane.hash, leased.hash);
 
     assert.deepEqual(await world.readback(leased.hash), { disposition: 'pending', hash: leased.hash, nonce: 2, noResend: true, referenceBlock: 0, tries: { count: 0, nextAt: NOW + GAP } });
     // A readback never takes the send lock. The next send of these bytes takes it over from the exited process.
-    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[sendKey, 'exited']], 'the readback reclaimed the dead holder\'s lane lock');
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[numberKey, 'exited'], [sendKey, 'exited']], 'the readback reclaimed the dead holder\'s lane lock');
     assert.ok(!journal.inspectLocks().some((lock) => lock.key === world.reservationKey), 'the readback cleared the dead holder\'s reservation lock row');
     assert.equal(await journal.get(world.reservationKey), undefined, 'the readback wrote no reservation record');
     await assert.rejects(world.lease(), { code: 'outcome_unknown' });
@@ -75,15 +82,16 @@ test('a real child killed at broadcast-started, and separately after recovery co
     const crashed = await killedChild(t, { path, scenario: 'recovery' });
     assert.equal(crashed.signal, 'SIGKILL');
     assert.deepEqual(crashed.reports, [{ event: 'at-broadcast', sentBefore: 0 }]);
+    const numberKey = createNumberKey(world, retained);
     const sendKey = `devnet/commitment-send/${retained.hash}`;
-    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [sendKey, 'exited']]);
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[world.laneKey, 'exited'], [numberKey, 'exited'], [sendKey, 'exited']]);
     const lane = await journal.get(world.laneKey);
     assert.deepEqual([lane.storageWriteResends, lane.storageWriteTries], [1, { count: 1, lastAt: NOW }], 'the resend was counted before the kill');
 
     for (let attempt = 0; attempt < 2; attempt += 1) {
       assert.deepEqual(await world.recover(retained), { disposition: 'pending', hash: retained.hash, noResend: true, reason: 'resend_not_due' });
     }
-    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[sendKey, 'exited']]);
+    assert.deepEqual(journal.inspectLocks().map((lock) => [lock.key, lock.holder]), [[numberKey, 'exited'], [sendKey, 'exited']]);
     assert.deepEqual(await journal.get(world.laneKey), lane, 'the lane record is untouched');
     assert.deepEqual(world.sent, { confirms: [], broadcasts: [] }, 'recovery resends nothing inside the gap');
   }
@@ -158,7 +166,11 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   assert.deepEqual(recovery.other, { disposition: 'pending', hash: recovery.retained.hash, noResend: true, reason: 'sent_again' });
   assert.deepEqual(recovery.c.world.sent.broadcasts, [recovery.retained.hash], 'the one broadcast is the resend');
   assert.deepEqual(recovery.lanes.reacquired, []);
-  assert.deepEqual(recovery.events.filter((e) => e.op === 'recovery').map((e) => e.kind), ['fence', 'lane', 'send', 'send']);
+  const numberKey = createNumberKey(recovery.c.world, recovery.retained);
+  const sendKey = `devnet/commitment-send/${recovery.retained.hash}`;
+  const eventsDuringRecovery = recovery.events.filter(e => e.op === 'recovery');
+  assert.deepEqual(eventsDuringRecovery.map(e => e.kind), ['fence', 'lane', 'lane', 'send', 'lane', 'send']);
+  assert.deepEqual(eventsDuringRecovery.slice(1).map(e => e.key), [recovery.c.world.laneKey, numberKey, sendKey, numberKey, sendKey]);
   assert.deepEqual(recovery.c.calls, { confirmTx: 3, broadcastTx: 1 }, 'recovery confirmed, and its resend waited for the lease to end');
   const duringBroadcast = await boundedOverlap(t, { name: 'recovery', arrival: 'broadcast' });
   assert.equal(duringBroadcast.leasedOutcome, 'accepted');
@@ -181,7 +193,7 @@ test('actual broadcast, confirmation and CREATE recovery with the real history a
   const lease = await foreign.world.lease(), pending = await foreign.world.makeCreate(JOB_IDS[0], 1);
   const outsideLock = AsyncLocalStorage.snapshot();
   await foreign.journal.withWalletLock(foreign.world.laneKey, async () => {
-    await assert.rejects(outsideLock(() => foreign.world.confirm(pending)), (error) => error.code === 'eb_persist_failed' && error.cause?.code === 'journal-busy');
+    await assert.rejects(outsideLock(() => foreign.world.confirm(pending)), { code: 'journal-busy', message: 'the wallet lane is held by another holder; no work was started' });
   });
   assert.deepEqual(foreign.calls, { confirmTx: 0, broadcastTx: 0 });
   await foreign.world.release(lease);

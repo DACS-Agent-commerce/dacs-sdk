@@ -9,7 +9,7 @@ import fs from 'node:fs';
 import { writeFile } from 'node:fs/promises';
 import { syncBuiltinESMExports } from 'node:module';
 import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
-import { JOBS, NONCE, REFERENCE_BLOCK, WINDOW_BUILD, askedLineSeller, knownVersion, scriptedChain, toldLines, walletKey, windowNetworkInfo } from './helpers/asked-line-world.mjs';
+import { JOBS, NONCE, REFERENCE_BLOCK, WINDOW_BUILD, askedLineSeller as openAskedLineSeller, knownVersion, scriptedChain, toldLines, walletKey, windowNetworkInfo } from './helpers/asked-line-world.mjs';
 import { sourceBinding, T0 } from './helpers/d5-policy-fixtures.mjs';
 import { closedCommitmentProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { OperationError } from '../src/operations.mjs';
@@ -22,6 +22,8 @@ const CLOSES_AT = REFERENCE_BLOCK + 11, OVER_AT = CLOSES_AT + 16;
 const CLOSED_FORMAT = 'dacs-node2-seller-policy-wallet-closed/v1', ASKED_FORMAT = 'dacs-node2-seller-policy-wallet-asked/v1';
 const SIGN_FORMAT = 'dacs-node2-seller-policy-sign-authorization/v1', ENDED_FORMAT = 'dacs-node2-seller-policy-attempt/v1', APPROVAL_FORMAT = 'dacs-node2-operator-approval-evidence/v1';
 const LEGACY_BUILD = 'e6af8f4023fa4e77f482503dae97f1ca00834bf9';
+// The node names the last block it searched for a transaction it does not hold, as 1.0.0-rc.33 does.
+const askedLineSeller = (t, options) => openAskedLineSeller(t, { searched: true, ...options });
 const linesOf = async (seller, format) => (await seller.text()).trim().split('\n').map((line) => JSON.parse(line)).filter((line) => line.format === format);
 const endsOf = async (seller) => (await seller.text()).trim().split('\n').map((line) => JSON.parse(line)).filter((line) => line.outcome && line.reservationId === seller.reservationId).map(({ outcome, reason }) => ({ outcome, reason }));
 // Whether another write is approved at the line's number.

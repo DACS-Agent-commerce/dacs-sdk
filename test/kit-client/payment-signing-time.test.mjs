@@ -8,9 +8,13 @@ import { mock, test } from 'node:test';
 import { installPaidWorldSeams } from './paid-world-seams.mjs';
 
 const seams = await installPaidWorldSeams({ mock });
-const { T0 } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
+const { T0, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
 const { createRunLatch } = await import('../../scripts/testnet-buy/limits.mjs');
 const { createPaidWorld, stampBlocks, assertPaidResult } = await import('./paid-world.mjs');
+const { composeTestnetBuyer } = await import('../../scripts/testnet-buy/buyer.mjs');
+const { paymentLane } = await import('../../packages/dacs-client/src/wallet/payment-key-end.mjs');
+const { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } = await import('../../packages/dacs-client/src/wallet/storage-write-fate.mjs');
+const { block, envelope, notFound } = await import('../../packages/dacs-client/test/helpers/used-number-node.mjs');
 
 const isNative = (tx) => tx.content.type === 'native';
 const isAgreement = (tx) => tx.content.type === 'storageProgram' && tx.content.data?.[1]?.metadata?.artifactKind === 'Agreement';
@@ -120,10 +124,73 @@ test('payment signing refuses at or past the saved payment time between prompt a
   }
 });
 
-test('crossing the saved payment time after the payment signature still confirms and broadcasts, while crossing before signature refuses', async (t) => {
-  const limitOffsetMs = 180_000;
-  const pastLimitOffsetMs = 181_000;
-  for (const [label, when] of [['after signature', 'after'], ['control before signature', 'before']]) {
+// Keep the world's existing blocks and advance only the empty blocks after the signed payment's reference.
+function advancePaymentBlocks(node, { hash, content }) {
+  const prior = node.intercept, reference = content.reference_block;
+  assert.ok(Number.isSafeInteger(reference));
+  node.version = '1.0.0-rc.33';
+  node.room10 = true;
+  node.intercept = async (row) => {
+    const { message, data } = row.body?.params?.[0] ?? {};
+    if (message === 'getLastBlockNumber') return Response.json(ok(node.head));
+    if (message === 'getBlockByNumber' && data.blockNumber > reference && data.blockNumber <= node.head) {
+      return Response.json(ok(block(data.blockNumber, [], node.blockHash)));
+    }
+    if (data?.hash === hash && !node.applied.has(hash)) {
+      if (message === 'getTransactionStatus') return Response.json(envelope(404, { state: 'unknown', checkedThroughBlock: node.head }, { reason: 'not_found' }));
+      if (message === 'getTxByHash') return Response.json(notFound(node.head));
+    }
+    return prior(row);
+  };
+  return (blocks) => { node.head = node.reportedHeight = reference + blocks; };
+}
+
+async function checkExpiredLease(t, world, buyer) {
+  const { accountId, operationId, token } = buyer.soleRetainedPurchase();
+  const payment = world.signedTransactions.find(isNative);
+  const { key } = paymentLane(seams.walletTransport, payment.content);
+  const assertHeld = async (current, status) => {
+    const saved = current.service.status(accountId, operationId, token);
+    assert.equal(saved.operation.status, status);
+    assert.equal(saved.coordinates.reportedTxHash, null);
+    assert.deepEqual(await seams.walletTransport.journal.get(key), { stage: 'key-called' });
+    assert.deepEqual([...world.nativeSignatures], [payment.hash]);
+    assert.equal(world.node.confirms.filter(isNative).length, 0);
+    assert.equal(world.node.broadcasts.filter(isNative).length, 0);
+  };
+  const recheck = (current) => assert.rejects(current.service.protocolRecheck({ operationId, token }),
+    { code: 'payment_recovery_uncertain', details: { operationId, keyCalled: true } });
+
+  await assertHeld(buyer, 'payment_handoff');
+  await recheck(buyer);
+  await assertHeld(buyer, 'payment_handoff');
+  const advance = advancePaymentBlocks(world.node, payment);
+  advance(EXECUTION_WINDOW_BLOCKS);
+  const first = await buyer.service.cancel({ accountId, operationId });
+  assert.equal(first.cancelled, false);
+  await assertHeld(buyer, 'payment_uncertain');
+  await assert.rejects(buyer.service.prepare({ ...world.selection(buyer), idempotencyKey: 'TEST-after-expired-lease' }),
+    { code: 'unresolved_payment' });
+
+  await buyer.close();
+  advance(2 * EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+  const reopened = await composeTestnetBuyer({ ...world.options, mode: 'resume', latch: createRunLatch() });
+  t.after(() => reopened.close());
+  assert.deepEqual(reopened.soleRetainedPurchase(), { accountId, operationId, token });
+  await assertHeld(reopened, 'payment_uncertain');
+  await recheck(reopened);
+  const again = await reopened.service.cancel({ accountId, operationId });
+  assert.equal(again.cancelled, false);
+  await assertHeld(reopened, 'payment_uncertain');
+}
+
+test('payment signing checks the saved time at the key and needs a live lease to confirm and broadcast', async (t) => {
+  for (const [label, when, limitOffsetMs, offsetMs] of [
+    // Only the first jump crosses the two-minute signing threshold with a live lease.
+    ['after signature with a live lease', 'after', 125_000, 6_000],
+    ['after signature with an expired lease', 'expired', 180_000, 181_000],
+    ['control before signature', 'before', 180_000, 181_000],
+  ]) {
     await t.test(label, async (t) => {
       const world = await createPaidWorld(t, { seams });
       stampBlocks(world);
@@ -131,11 +198,11 @@ test('crossing the saved payment time after the payment signature still confirms
       seams.beforePaymentPreview = () => { setPaymentDeadline(world, T0 + limitOffsetMs); };
       t.after(() => { delete seams.beforePaymentPreview; });
       if (when === 'before') {
-        onPaymentPrompt(world, () => { world.wall.offsetMs = pastLimitOffsetMs; });
+        onPaymentPrompt(world, () => { world.wall.offsetMs = offsetMs; });
       } else {
         const push = world.nativeSignatures.push.bind(world.nativeSignatures);
         world.nativeSignatures.push = (...args) => {
-          world.wall.offsetMs = pastLimitOffsetMs;
+          world.wall.offsetMs = offsetMs;
           return push(...args);
         };
       }
@@ -144,7 +211,14 @@ test('crossing the saved payment time after the payment signature still confirms
         assert.equal(world.nativeSignatures.length, 1);
         assert.equal(world.node.confirms.filter(isNative).length, 1);
         assert.equal(world.node.broadcasts.filter(isNative).length, 1);
-        assert.equal(world.wall.offsetMs, pastLimitOffsetMs);
+        assert.equal(world.wall.offsetMs, offsetMs);
+      } else if (when === 'expired') {
+        assert.equal(world.nativeSignatures.length, 1);
+        assert.equal(world.node.confirms.filter(isNative).length, 0);
+        assert.equal(world.node.broadcasts.filter(isNative).length, 0);
+        assert.equal(world.wall.offsetMs, offsetMs);
+        assert.equal(record.success, false);
+        await checkExpiredLease(t, world, buyer);
       } else {
         await assertRefusedBeforeKey(world, buyer, record, 'payment_window_elapsed');
       }

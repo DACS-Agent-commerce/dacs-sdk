@@ -1,3 +1,4 @@
+import { windowDeployment } from './helpers/asked-line-deployment.mjs'; // Loaded before the wallet and the factory.
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -39,12 +40,13 @@ function admissionState(w, jobId) {
   return { store, state };
 }
 
-async function refusal(t, cut = null, answer = 'declined') {
+// `deployment` gives the node a listed build whose writes have a last block. The default node's writes have none.
+async function refusal(t, cut = null, answer = 'declined', deployment = null) {
   let keys = 0;
   const approved = answer !== 'declined', lost = answer === 'lost';
   let losing = lost;
   const signed = Promise.withResolvers(), answerReady = Promise.withResolvers();
-  const w = await purchaseWorld(t, {
+  const w = await purchaseWorld(t, { deployment,
     async onSigned() {
       if (losing) {
         losing = false;
@@ -54,6 +56,7 @@ async function refusal(t, cut = null, answer = 'declined') {
       }
     },
     onInnerSign({ inTransaction }) { if (inTransaction) keys++; } });
+  if (deployment) Object.assign(w.node, { version: '1.0.0-rc.33', room10: true });
   let running = await w.start();
   const jobId = running.buyer.newJobId(), ledger = join(w.dataDirectory, 'seller-approvals.jsonl');
   const { store, state } = admissionState(w, jobId);
@@ -351,7 +354,7 @@ test('a key call without a wallet answer keeps the admission and its holds throu
 });
 
 test('the number of a Vet write whose key gave no answer is free for another order once the chain proves the write over, without a restart, and the first order stays held', async t => {
-  const f = await refusal(t, null, 'lost'), { node } = f.w, { intercept } = node, [number] = f.w.signatures;
+  const f = await refusal(t, null, 'lost', windowDeployment(t)), { node } = f.w, { intercept } = node, [number] = f.w.signatures;
   // The key was asked at block 1, so block 12 closes the line and block 28 proves it over.
   let head = 1;
   node.intercept = async row => (row.body?.params?.[0]?.message === 'getLastBlockNumber' ? jsonResponse(ok(head)) : intercept(row));

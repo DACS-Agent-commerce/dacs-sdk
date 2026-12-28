@@ -19,6 +19,7 @@ const { composeSellerApproval, createExactOperatorApproval, parsePolicyLedger } 
 
 export { JOBS, T0, approvalLedgerLines };
 const CHILD = new URL('./open-sign-line-child.mjs', import.meta.url);
+const WINDOW_DEPLOYMENT = new URL('./asked-line-deployment.mjs', import.meta.url).href;
 const CLAIM_PREFIX = 'did:demos:agent:';
 const OPERATOR_MAX_TOTAL_OS = '50000000000';
 const SHARED_BINDING_MEMBERS = ['network', 'chainIdentity', 'pinVersion', 'bindingVersion'];
@@ -54,11 +55,12 @@ export const openLines = (directory) => parsePolicyLedger(approvalLedgerLines(di
  * `agree` and `pay` set the purchase the policy reads for a job, `payEvidence(job)` pays it and writes its payment evidence, `sent()` lists
  * the artifact kind of each CREATE the node was sent, and `stop()` closes the seller and gives its lock back, for a later start in this test.
  */
-export async function openSignLineWorld(t, files, { open = false, deployment = null, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
+export async function openSignLineWorld(t, files, { open = false, deliveryEvidence = false, deployment = null, limits = {}, now = () => T0, reports = {}, operator = () => { throw new Error('TEST the operator was asked'); }, decided = null, gateAnswered = null, script = null, stopped } = {}) {
   const signer = await mnemonicSigner(), purchases = new Map(), state = { pin: null };
+  const delivered = new Map();
   const inputs = { address: `0x${signer.claim.slice(CLAIM_PREFIX.length)}`, seller: signer.claim, sourceBinding: { ...buyerBindingBase },
     artifactAuthority: sellerPublications().demoArtifactPublication.authority, listingPin: () => state.pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
-    deliveredPayloadHash: () => null, resolvePurchase: async (jobId) => purchases.get(jobId) ?? null };
+    deliveredPayloadHash: (jobId) => delivered.get(jobId) ?? null, resolvePurchase: async (jobId) => purchases.get(jobId) ?? null };
   const policy = createExactOperatorApproval({ maxTotalOs: OPERATOR_MAX_TOTAL_OS, evidencePath: join(files.directory, APPROVAL_LEDGER), now,
     sellerApproval: { mode: 'policy', ...limits }, policy: inputs });
   t.after(() => policy.stop());
@@ -70,7 +72,7 @@ export async function openSignLineWorld(t, files, { open = false, deployment = n
   const approve = Object.assign(thenDecided(composed), composed, { retained: { ...composed.retained, prepare: thenDecided(composed.retained.prepare) } });
   const node = replayNode(files.stateFile);
   script?.(node);
-  const world = await roomWorld(t, { directory: files.directory, node, ...(stopped ? { stopped } : {}),
+  const world = await roomWorld(t, { directory: files.directory, deliveryEvidence, node, ...(stopped ? { stopped } : {}),
     options: { ...deployment, approve, approvalMode: 'policy', clock: { now }, journalMode: open ? 'open' : 'create' } });
   const finalize = world.finalize;
   world.finalize = async (...args) => {
@@ -93,6 +95,7 @@ export async function openSignLineWorld(t, files, { open = false, deployment = n
   };
   const pay = async (job, amount) => {
     await agree(job, amount);
+    if (deliveryEvidence) delivered.set(job, (await records(job)).delivery.deliveryBinding.payloadHash);
     Object.assign(purchases.get(job), { paymentObserved: true, paymentTxRef: { ...PAYMENT_TX_REF }, prePaymentOpen: false });
   };
   const payEvidence = async (job) => {
@@ -110,17 +113,19 @@ export async function openSignLineWorld(t, files, { open = false, deployment = n
  */
 export async function writeKind(seller, kind, job = JOBS[0], options = {}) {
   if (kind === 'paymentEvidence') return seller.payEvidence(job);
-  await (kind === 'delivery' ? seller.pay(job) : seller.agree(job));
+  await (kind === 'delivery' || kind === 'evidence' ? seller.pay(job) : seller.agree(job));
   return seller.publish((await seller.records(job))[kind], options);
 }
 
 /**
  * Forks open-sign-line-child.mjs as another seller process over `files`, writing the record `kind`; it stops as `cut` says (see the
  * child). Resolves the child process, killed after the test when it still runs; `exited` is its exit's `[code, signal]`, and `heard(name)`
- * resolves the message `{ name, ... }` it sends.
+ * resolves the message `{ name, ... }` it sends. With `windowed` its node reports the listed build with an execution window
+ * (asked-line-deployment.mjs, loaded before the child's wallet); without it nothing changes.
  */
-export function sellerProcess(t, files, cut, kind) {
-  const child = fork(CHILD, [files.directory, files.stateFile, cut, kind], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
+export function sellerProcess(t, files, cut, kind, { windowed = false } = {}) {
+  const child = fork(CHILD, [files.directory, files.stateFile, cut, kind, ...(windowed ? ['windowed'] : [])], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'],
+    ...(windowed ? { execArgv: [...process.execArgv, `--import=${WINDOW_DEPLOYMENT}`] } : {}) });
   t.after(() => { if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL'); });
   const messages = [], waiting = [];
   child.stderrText = '';
@@ -136,7 +141,7 @@ export function sellerProcess(t, files, cut, kind) {
 }
 
 /** Runs a seller process that writes `kind` until it kills itself at `cut`; fails with its stderr when it ends any other way. */
-export async function killedSeller(t, files, cut, kind) {
-  const child = sellerProcess(t, files, cut, kind), [code, signal] = await child.exited;
+export async function killedSeller(t, files, cut, kind, options) {
+  const child = sellerProcess(t, files, cut, kind, options),[code, signal] = await child.exited;
   if (code !== null || signal !== 'SIGKILL') throw new Error(`the child did not die at ${cut} (${code}, ${signal}): ${child.stderrText}`);
 }

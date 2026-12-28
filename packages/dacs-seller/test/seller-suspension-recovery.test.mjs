@@ -89,7 +89,7 @@ test('a CREATE pass given a verified resume input and associated suspension ids 
 
 // An isolated anchor (pendingCreate) over a recovery host whose runCreate is its read-time resend's pass.
 async function retainedOver(t, host) {
-  const p = await pendingCreate(t, host.isStopped);
+  const p = await pendingCreate(t, host.isStopped, { resendDue: true });
   p.w.controls.runCreate = countedRunCreate(host.runCreate, p.counts);
   return p;
 }
@@ -305,6 +305,16 @@ async function priorSourceCase(t, host, edit, { suspend = () => [], sign = signS
   const signedTransaction = await sign(transaction), hash = rowHash ?? signedTransaction.hash;
   p.w.sourceJournal.rows.clear();
   await p.w.sourceJournal.put('source/prior', { stage: 'signed', hash, signedTransaction });
+  // What a seller keeps before it signs: the approval of these bytes and, for its anchor's own CREATE, the publication's row. The
+  // payment-evidence journal keeps its own CREATE and answers whether that one may go out again.
+  const { logicalAddress, artifactKind } = transaction.content.data[1].metadata;
+  await p.w.controls.approval({ jobId: RETAINED_JOB, transaction });
+  const retained = await p.w.journal.get(p.publicationKey);
+  if ([retained.input.logicalAddress, DELIVERY_ADDRESS].includes(logicalAddress)) {
+    p.w.journal.rows.delete(p.publicationKey);
+    await p.w.journal.put(publicationId(p.w.seller, logicalAddress), { ...retained, transaction, hash, input: { ...retained.input, logicalAddress, artifactKind } });
+  }
+  p.w.controls.evidenceResend = (projection) => projection.hash === hash;
   for (const id of suspend({ hash, publicationKey: p.publicationKey })) await host.stop(id);
   await host.restart();
   const again = async () => {
@@ -408,7 +418,7 @@ test('retained pay-dem evidence consults its sign and send suspension ids; deliv
 
 test('a later unsent recovery try does not move an issued recovery row back to unsent', async (t) => {
   // Trigger 1: transport answers { resent: false } after an earlier try already recorded stage 'issued'.
-  const p = await pendingCreate(t, () => false);
+  const p = await pendingCreate(t, () => false, { resendDue: true });
   let reply = { disposition: 'pending', reason: 'sent_again' };
   const baseRecover = p.w.source.recoverStorageWrite;
   p.w.source.recoverStorageWrite = async (input) => { await baseRecover(input); return reply; };

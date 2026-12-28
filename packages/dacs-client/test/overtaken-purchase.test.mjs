@@ -27,6 +27,7 @@ async function assertWalletFree(s, one) {
 // An earlier purchase, cancelled, and the purchase that took its number after it. The earlier payment lands at that number.
 async function overtaken(t) {
   const s = await overtakenWorld(t, standIns);
+  s.node.notFoundMode = '404';
   s.earlier = await s.reserve('TEST-earlier', { status: 'cancelled', amountOs: '1500000000' });
   s.p = await s.reserve('TEST-overtaken');
   s.one = await s.open();

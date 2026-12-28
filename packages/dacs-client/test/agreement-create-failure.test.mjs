@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+import { agreementCreateWorldWithDomain as agreementCreateWorld } from './helpers/agreement-create-world.mjs';
 import { BLOCK_SECONDS } from './helpers/agreement-create-node.mjs';
 
 const { nativeWalletLaneKey, createEffectHistory } = await import('../src/wallet/effect-history.mjs');
