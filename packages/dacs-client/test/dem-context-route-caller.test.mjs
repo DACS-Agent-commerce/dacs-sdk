@@ -123,7 +123,7 @@ test('a signed context for another scope or bound input cannot plan an Agreement
       [`a ${role} Vet ref of another anchor kind`, ref((vet) => { vet.anchor.kind = 'storage-other'; }), `${role} Vet ref is not at the canonical composite address`],
       [`a ${role} Vet ref at another job's address`, ref((vet) => { vet.anchor.locator = compositeVerificationAddress(JOB, claim); }), `${role} Vet ref is not at the canonical composite address`],
       [`a ${role} Vet ref naming another signer`, ref((vet) => { vet.signer = other.claim; }), `${role} Vet ref is not signed by the bound phase orchestrator`],
-      [`a ${role} Vet ref whose content hash is not 64 lowercase hex`, ref((vet) => { vet.contentHash = 'E'.repeat(64); }), `${role} Vet ref is not signed by the bound phase orchestrator`]);
+      [`a ${role} Vet ref whose content hash is not 64 lowercase hex`, ref((vet) => { vet.contentHash = 'E'.repeat(64); }), `${role} Vet ref is not an exact orchestrator-signed record ref`]);
   }
   // The seller attests its Vet refs: another well-formed content hash it signs is its answer, and the plan carries it.
   const accepted = ['buyer', 'seller'].map((role) => [`the ${role} ref the seller signed`, (value) => { value.input[role].vetRecordRef.contentHash = OTHER_HEX; }, null, role]);
