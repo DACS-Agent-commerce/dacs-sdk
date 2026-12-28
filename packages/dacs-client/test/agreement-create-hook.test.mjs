@@ -33,13 +33,19 @@ function purchase(t, { status = 'agreement_pending', expiresAt = '2099-01-01T00:
 
 test('the synchronous hook sees the saved claim and stores a separate request without changing the purchase or event format', async (t) => {
   const a = purchase(t), b = purchase(t), seen = [];
+  // A nested BEGIN would itself fail the hook. The store arms its TEMP marker before BEGIN,
+  // sets present inside the transaction and disarms it before COMMIT.
+  const [{ name }] = a.db.prepare("SELECT name FROM temp.sqlite_master WHERE type='table' AND name LIKE 'dacs_purchase_%'").all();
+  const active = () => Boolean(a.db.prepare(`SELECT 1 FROM temp."${name}" WHERE armed = 1 AND present = 1`).get());
+  assert.equal(active(), false);
   const next = a.targets((input) => {
     const { row, events } = a.read();
-    seen.push([inTransaction(a.db), row.state.protocol.walletAnchorClaimed, events.at(-1).type, events.at(-1).data.requestHash, input]);
+    seen.push([active(), row.state.protocol.walletAnchorClaimed, events.at(-1).type, events.at(-1).data.requestHash, input]);
     a.write(input);
     queueMicrotask(() => seen.push(inTransaction(a.db)));
   }).claim(a.operation, create);
   const control = b.targets().claim(b.operation, create);
+  assert.equal(active(), false);
   const expected = { operationId: a.operation.id, accountId: 'account', jobId: scope.jobId, ...identity, request };
   assert.deepEqual(seen, [[true, true, claimed, identity.requestHash, expected]]);
   assert.notEqual(seen[0][4].request.params[0].transaction, request.params[0].transaction);

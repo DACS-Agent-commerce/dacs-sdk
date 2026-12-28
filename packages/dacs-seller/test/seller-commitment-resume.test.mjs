@@ -479,22 +479,28 @@ async function leftWithheld(t, jobId, head = CLOSING_BLOCK) {
   return { r, shared, chain };
 }
 
-// Every way to send the retained CREATE of a freed line: two resumes, an ordinary retry and the read of it. None sends, signs or asks anything.
-async function assertNeverSentAgain(r, jobId) {
-  const before = r.effects(), history = await r.history(jobId), approvals = r.approvals();
+// The ended approval cannot reopen its CREATE, even with fresh resume proofs.
+async function retryResumes(r, jobId, before) {
   for (let ask = 0; ask < 2; ask++) {
     r.clock.advance(resumeWorlds.PAST_LEASE_MS);
     await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
   }
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
-  await assertWithheld(r, jobId, await r.commit(jobId));
-  // Even an explicit drop does not restore permission for these bytes. An unissued write reads back as held.
+}
+
+async function assertNeverSentAgain(r, jobId) {
+  const before = r.effects(), history = await r.history(jobId), approvals = r.approvals();
+  const signatures = await r.signatures(jobId);
+  await retryResumes(r, jobId, before);
+  // Give the ordinary retry and the passive read the same drop, after the window, for this hash only.
   r.node.head = PROVEN_AT;
   reportDropped(r.node, r.withheldTransaction(jobId).hash);
+  await assertWithheld(r, jobId, await r.commit(jobId));
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
   assert.deepEqual([read.status, read.noResend], ['indeterminate', true]);
   assert.match(read.reason, /^the original demo CREATE has no authenticated inclusion readback \(pending:/);
   assert.deepEqual([r.effects(), r.broadcasts(jobId)], [before, []], 'nothing was confirmed or sent');
+  assert.deepEqual(await r.signatures(jobId), signatures, 'nothing was signed');
   assert.deepEqual(await r.history(jobId), history, 'the dispatch history is as it was');
   assert.deepEqual(r.approvals(), approvals, 'no approval was asked, given or ended');
 }
@@ -517,6 +523,27 @@ test('in policy approval mode, once the chain has proved that a withheld commitm
   const after = await resumeElsewhere();
   assert.deepEqual([after.code, after.report?.answer, after.report?.broadcasts], [0, { status: 503, cause: 'not_resumable' }, 0], after.stderr);
   assert.deepEqual(endsOf(r, jobId), FREED, 'the line ended once');
+});
+
+test('with fresh proof for the ended commitment, an ordinary retry sends one replacement and never the withheld CREATE', RESUME_TEST, async (t) => {
+  const jobId = resumeJob(35), { r, chain } = await leftWithheld(t, jobId);
+  const original = r.withheldTransaction(jobId), before = r.effects();
+  chain.head = PROVEN_AT;
+  await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
+  assert.deepEqual(endsOf(r, jobId), FREED);
+  const history = await r.history(jobId), signatures = await r.signatures(jobId);
+  await retryResumes(r, jobId, before);
+  const answer = await r.commit(jobId);
+  assert.deepEqual(COMMITTED(answer), [200, 'committed', 'result'], JSON.stringify(answer.body));
+  assert.equal(r.broadcasts(jobId).length, 1);
+  const [replacement] = r.broadcasts(jobId);
+  assert.notEqual(replacement.hash, original.hash);
+  assert.deepEqual(r.confirms(jobId), [original, replacement]);
+  assert.deepEqual(await r.history(jobId), history, 'the original dispatch stayed withheld');
+  assert.deepEqual(await r.signatures(jobId), { ...signatures, total: signatures.total + 1 });
+  const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
+  assert.equal(read.status, 'present');
+  assert.deepEqual(read.signedProjection, replacement);
 });
 
 test('in policy approval mode, a resume that read the approval line as held sends nothing once another write has ended that line on the chain\'s proof, and its own new line is released', RESUME_TEST, async (t) => {

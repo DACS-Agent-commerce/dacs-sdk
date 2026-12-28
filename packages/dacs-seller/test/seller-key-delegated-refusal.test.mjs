@@ -241,6 +241,7 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/helpers/kit-guard-admitted-worlds-withheld-recorded.mjs': 2,
     'packages/dacs-seller/test/helpers/seller-resume-crash-child.mjs': 1 + 1, // Windowed wrapper and its call.
     'packages/dacs-seller/test/cli-approvals.test.mjs': 1,
+    'packages/dacs-seller/test/kit-operation-switch.test.mjs': 2, // Guarded commitment and Vet resumes.
     'packages/dacs-seller/test/paid-claim-approval-wait.test.mjs': 1 + 1,
     'packages/dacs-seller/test/seller-commitment-resume.test.mjs': 19 + 1 + 1, // Windowed wrapper and the no-window control.
     'packages/dacs-seller/test/seller-delivery-resume.test.mjs': 21,
@@ -251,7 +252,7 @@ test('only the cases about the buyer\'s explicit resume after a signed suspensio
     'packages/dacs-seller/test/seller-suspension-resume.test.mjs': 4,
     'packages/dacs-seller/test/seller-vet-resume.test.mjs': 11,
     'packages/dacs-seller/test/wire-effect-routes.test.mjs': 1 + 1,
-    'packages/dacs-seller/test/seller-delegated-payment-resume.test.mjs': 2 + 9,
+    'packages/dacs-seller/test/seller-delegated-payment-resume.test.mjs': 2 + 9 + 2, // Repeated suspension and sweep during resume approval.
     'packages/dacs-client/test/paid-access.test.mjs': 1 + 2,
     'packages/dacs-client/test/seller-session-command-handoff.test.mjs': 1 + 1,
     'packages/dacs-client/test/seller-session-resume.test.mjs': 2 + 38,
@@ -387,17 +388,27 @@ test('a final command refusal verifies against the Base request and reaches the 
   for (const [path, status, error, bound] of [
     [payments, 409, 'seller_native_evidence_conflict', true],
     [commitments, 422, 'agreement_substituted', true],
-    [wire.DACS_SELLER_HTTP_PATHS.proposals, 409, 'job_taken', false],
+    [wire.DACS_SELLER_HTTP_PATHS.proposals, 409, 'peer_job_mismatch', false],
     [wire.DACS_SELLER_HTTP_PATHS.context, 409, 'context_challenge_consumed', false],
     [wire.DACS_SELLER_HTTP_PATHS.contextChallenge, 409, 'session_context_nonce_changed', false],
     [wire.DACS_SELLER_HTTP_PATHS.state, 409, 'peer_job_mismatch', false],
   ]) {
-    const source = requestPayload(binding, path), projected = projection(source);
+    const proposal = path === PATHS.proposals ? commandRequest() : null;
+    const source = proposal?.payload ?? requestPayload(binding, path), projected = proposal?.request ?? projection(source);
     if (!bound) projected.agreementHash = null;
     if (path === wire.DACS_SELLER_HTTP_PATHS.contextChallenge) projected.contextScopeHash = source.agreementHash;
     const answer = { error, message: 'The request differs from the retained record.' };
     const text = bodyOf(answer, projected), body = Buffer.from(text);
-    const header = await auth.sign(source, status, text);
+    if (proposal) {
+      // Occupancy can change. A binding mismatch is final, but requires the command evidence.
+      const before = cryptoCalls.signs;
+      const taken = bodyOf({ ...answer, error: 'job_taken' }, projected);
+      await assert.rejects(auth.sign(source, status, taken), { code: 'seller_key_role_refused' });
+      await assert.rejects(auth.sign(source, status, taken, EVIDENCE), { code: 'seller_key_role_refused' });
+      await assert.rejects(auth.sign(source, status, text), { code: 'seller_key_role_refused' });
+      assert.equal(cryptoCalls.signs, before);
+    }
+    const header = await auth.sign(source, status, text, proposal ? EVIDENCE : undefined);
     const receipt = await wire.verifyWireResponse(source, { header, body, status, now: T0, binding, local: LOCAL });
     assert.equal(receipt.principal, source.seller);
     const entry = answeredHandoffEntry({ buyer: source.buyer, seller: source.seller, jobId: source.jobId, route: path }, projected, body, status);
