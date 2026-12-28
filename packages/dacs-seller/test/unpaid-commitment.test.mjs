@@ -271,6 +271,10 @@ test('with the shipped limits, batches of unpaid commitments past the room of th
     await f.mark(jobs[0]);
     r.node.head = MARK + 16;
     await f.sweep();
+    // A refused first proof is tried again after its delay and saved before the hour ends.
+    r.clock.advance(120_000);
+    await f.sweep();
+    for (const job of jobs) assert.ok((await f.proof(job))?.digest, job);
     f.advanceTo(f.admitted(jobs[0]) + HOUR);
     await f.refresh();
     assert.deepEqual(taken(), { places: 0, written: batch * SIZE * RETAINED, kept: 0 });
