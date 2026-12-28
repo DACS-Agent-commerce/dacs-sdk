@@ -4,18 +4,7 @@
 // boundary. This module owns the retained logical plan and independent native/block
 // readback. Only an injected operator signer permits identical recovery of a
 // seller evidence CREATE; the user's wallet path remains readback-only.
-import {
-  ARTIFACT_SEPARATORS,
-  canonicalize,
-  contentHash,
-  sha256Hex,
-  isPayeeBoundAgreementDocument,
-  isSettlementEvidence,
-  createFixedPriceAgreementSigningPlan,
-  fixedPriceAgreementSignedBytes,
-  paymentEvidenceAddress,
-  signedBytes,
-} from '@kynesyslabs/dacs';
+import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { bindRequestFeeCeiling, requestFeeCeilingOf, signedGasAndFeesOs } from '../wallet/signed-write-fees.mjs';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
@@ -38,14 +27,10 @@ import { DemosSr2Error, createDemosSr2Adapter, createInMemoryDemosSr2Journal, de
 import { OS_DENOMINATION_REQUIRED, requireOsDenominationActive } from './os-denomination.mjs';
 import { holdsSignedCreate } from './sr2-signed-create.mjs';
 import { BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo, signatureDomainFromSavedRecord } from './transaction-signature-domain.mjs';
-import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND, DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
+import { isDevnetAgreementTransport, isDevnetSettlementTransport, isDevnetDeliveryTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, DEVNET_SETTLEMENT_KIND, DEVNET_DELIVERY_KIND } from '../wallet/devnet-native-transport.mjs';
+import { clone, object, exactKeys, snapshot } from './sr2-artifact-snapshot.mjs';
 
 export const SR2_WALLET_KIND = 'dacs-storage-anchor-create';
-const clone = (v) => structuredClone(v);
-const object = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
-const settlementRail = 'demos-native:DEM';
-const settlementPhaseIndex = 2;
-const exactKeys = (value, keys) => object(value) && JSON.stringify(Object.keys(value).sort()) === JSON.stringify([...keys].sort());
 
 const missingDomain = 'The saved wallet record has no signature domain. The existing handoff remains held.';
 function keptSignatureDomain(record) {
@@ -104,76 +89,6 @@ const createPaths = new WeakMap();
 export const registerCreatePath = (bridge, path) => { createPaths.set(bridge, path); return bridge; };
 /** The CREATE path registered for `bridge`, or undefined. */
 export const createPathOf = (bridge) => createPaths.get(bridge);
-
-// The seller-side SDK producer for this profile emits one exact pay-dem
-// success variant. SettlementEvidence has no artifactType, so its kind is
-// carried separately in CREATE metadata. Keep the accepted surface narrower
-// than the SDK's forward-readable validator: this bridge binds the seller
-// writer, phase, rail, phase index, job, address and original component
-// signature, but never rewrites the signed artifact.
-function settlementEvidenceMatches(input, value, hash) {
-  if (input.artifactKind !== 'SettlementEvidence' || Object.hasOwn(value, 'artifactType') || !isSettlementEvidence(value)
-    || !exactKeys(value, ['evidenceVersion', 'jobId', 'phase', 'outcome', 'paymentTxRefs', 'paymentAmount', 'settlementFinality', 'observedAt', 'signature'])
-    || value.phase !== 'pay-dem' || value.outcome !== 'success'
-    || input.logicalAddress !== paymentEvidenceAddress(value.jobId, settlementRail, settlementPhaseIndex)
-    || !Array.isArray(value.paymentTxRefs) || value.paymentTxRefs.length !== 1
-    || !exactKeys(value.paymentTxRefs[0], ['kind', 'txHash', 'blockNumber']) || value.paymentTxRefs[0].kind !== 'demos'
-    || !/^[0-9a-f]{64}$/.test(value.paymentTxRefs[0].txHash) || !Number.isSafeInteger(value.paymentTxRefs[0].blockNumber) || value.paymentTxRefs[0].blockNumber < 0
-    || !exactKeys(value.paymentAmount, ['amount', 'currency']) || value.paymentAmount.currency !== 'DEM'
-    || !exactKeys(value.settlementFinality, ['model', 'finalityObservedAt']) || value.settlementFinality.model !== 'bft-final'
-    || !Number.isSafeInteger(value.observedAt) || value.observedAt < 0 || value.settlementFinality.finalityObservedAt !== value.observedAt
-    || !exactKeys(value.signature, ['algorithm', 'signer', 'value']) || value.signature.algorithm !== 'ed25519' || value.signature.signer !== input.writer) return false;
-  const message = Buffer.from(signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, hash)).toString('utf8');
-  return verifyDemosSignature({ address: addressForClaim(input.writer), message, signature: value.signature.value });
-}
-
-function deliverableMatches(input, value, hash) {
-  const binding=input.deliveryBinding;
-  return input.artifactKind==='Deliverable' && !Object.hasOwn(value,'artifactType')
-    && exactKeys(value,['reportVersion','kind','jobId','agreementHash','listing','title','settlementId','body'])
-    && value.reportVersion==='1' && value.kind==='dacs-chatgpt-plugin/fixture-test-report' && value.jobId===input.jobId
-    && /^[0-9a-f]{64}$/.test(value.agreementHash ?? '') && Array.isArray(value.body) && value.body.every((line)=>typeof line==='string')
-    && exactKeys(binding,['version','profile','jobId','phase','phaseIndex','listing','agreementHash','fulfilmentId','purchaseAmount','payloadHash'])
-    && binding.version==='1' && binding.profile===DEVNET_DELIVERY_POLICY && binding.jobId===value.jobId
-    && binding.phase==='deliver-storage-program' && Number.isSafeInteger(binding.phaseIndex) && binding.phaseIndex>=0
-    && canonicalize(binding.listing)===canonicalize(value.listing) && binding.agreementHash===value.agreementHash
-    && typeof binding.fulfilmentId==='string' && binding.fulfilmentId.length>0 && binding.fulfilmentId.length<=128
-    && exactKeys(binding.purchaseAmount,['amount','currency']) && binding.purchaseAmount.currency==='DEM' && typeof binding.purchaseAmount.amount==='string'
-    && binding.payloadHash===hash && input.logicalAddress===`dacs4:deliverable:${value.jobId}`;
-}
-
-function snapshot(input) {
-  const value = JSON.parse(canonicalize(input.artifact));
-  const bytes = canonicalize(value);
-  if (!object(value) || typeof value.jobId !== 'string' || !value.jobId || (input.jobId !== undefined && input.jobId !== value.jobId)) fail('invalid', 'artifact kind and matching job are required');
-  if (Buffer.byteLength(bytes) > 24 * 1024) fail('artifact-bound', 'the unchanged wallet relay supports at most 24 KiB of anchor data');
-  if (/[^\x00-\x7f]/.test(bytes)) fail('non-ascii-held', 'the pinned SDK non-ASCII signing-hash mismatch remains held');
-  const hash = contentHash(value);
-  if (input.receiptContentHash !== undefined && input.receiptContentHash !== hash) fail('hash-profile-held', 'this frozen wallet supports only SDK contentHash signed scope');
-  if (Object.hasOwn(value, 'artifactType')) {
-    if (input.artifactKind === 'SettlementEvidence') fail('invalid', 'SettlementEvidence kind is out-of-band and must not be injected into its signed artifact');
-    if (typeof value.artifactType !== 'string' || !value.artifactType || (input.artifactKind !== undefined && input.artifactKind !== value.artifactType)) fail('invalid', 'artifact kind differs from its declared type');
-  } else {
-    // No inference/default: these normative documents have no artifactType.
-    // The separate discriminator is bound in CREATE metadata, never injected.
-    if (input.artifactKind === 'Agreement') {
-      if (!isPayeeBoundAgreementDocument(value) || value.derivedFromPattern !== 'fixed-price'
-        || input.logicalAddress !== `dacs3:agreement:${value.jobId}`) fail('invalid', 'explicit Agreement kind and exact normative job address are required');
-      const buyer = value.parties.find((p) => p.role === 'buyer');
-      const seller = value.parties.find((p) => p.role === 'seller');
-      if (buyer.primaryClaim !== input.writer || canonicalize(value.terms.rail) !== canonicalize({ railId: settlementRail, railVersion: 1 })
-        || value.terms.price.currency !== 'DEM' || canonicalize(value.terms.payoutBindings) !== canonicalize([{ railId: settlementRail, phaseIndex: settlementPhaseIndex, payeeAddress: addressForClaim(seller.primaryClaim) }])) fail('invalid', 'Agreement buyer, DEM rail or payee binding differs from the supported profile');
-      const { signatures, ...draft } = value;
-      const message = Buffer.from(fixedPriceAgreementSignedBytes(createFixedPriceAgreementSigningPlan(draft))).toString('utf8');
-      if (signatures.some((s) => s.algorithm !== 'ed25519' || !verifyDemosSignature({ address: addressForClaim(s.party), message, signature: s.value }))) fail('invalid', 'Agreement signatures do not authorize these exact signed bytes');
-    } else if (!settlementEvidenceMatches(input, value, hash) && !deliverableMatches(input,value,hash)) {
-      fail('invalid', 'explicit SettlementEvidence/Deliverable kind or bound bytes differ');
-    }
-  }
-  return { logicalAddress: input.logicalAddress, artifact: value, writer: input.writer, receiptContentHash: hash,
-    ...(input.artifactKind !== undefined ? { artifactKind: input.artifactKind } : {}),
-    ...(input.deliveryBinding !== undefined ? { deliveryBinding:clone(input.deliveryBinding) } : {}) };
-}
 
 // Planning, handoff and retirement must all see the same records under the same wallet lock.
 function planLane({ network, journal, sourceCapability, retryUnfetched = false, ownClosed = false }) {
@@ -378,7 +293,7 @@ async function readBackSource(source, address, hash, kind) {
 const claimedCreates = new WeakMap();
 
 async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, keepHash, signal) {
-  const expected = snapshot(intent), { adapterJournal } = planLane({ network, journal, sourceCapability });
+  const expected = snapshot(intent, fail), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const saved = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
   const held = saved?.stage === 'prepared' && claim.hostDelivery, plan = held ? preparedRequest(saved, claim, sourceCapability.pins, request => planRequestHash(network, request)) : saved;
   if (!plan || (!held && !['handoff-issued', 'authorization-issued', 'verified'].includes(plan.stage)) || plan.nonce !== claim.nonce || plan.nativeAddress !== claim.nativeAddress
@@ -697,7 +612,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
     const hostDelivery = hostClaim || readAgreementDelivery !== undefined;
     // A host bridge that passes on only the input still carries the limit bound to it.
     const feeCeilingOs = givenCeilingOs ?? requestFeeCeilingOf(raw);
-    const input = snapshot(raw);
+    const input = snapshot(raw, fail);
     const kind=kindFor(input);
     const address = owner(input);
     const { plan, refused } = await planned(input);
@@ -752,7 +667,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   }
 
   async function resume(raw) {
-    const input = snapshot(raw);
+    const input = snapshot(raw, fail);
     const address = owner(input);
     const { plan, refused } = await planned(input);
     if (refused) return refused;
@@ -782,7 +697,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   // changed or not issued is indeterminate. `neverSigned` is the wallet's own proof: its row for this request is closed and no signed copy exists.
   // A prepared host request can be visible before the journal records its handoff.
   async function observe(planId, raw, claim, check) {
-    const input = snapshot(raw);
+    const input = snapshot(raw, fail);
     await retryUnproven();
     const plan = await adapter.retainedPlan(planId, input);
     if (plan?.stage === 'prepared' && claim?.hostDelivery) {
@@ -806,7 +721,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   }
 
   // Only for an explicit wallet denial already recorded by the caller.
-  const retireDenied = async (raw) => retireHandoff(snapshot(raw), wallet.authorizePaidWrite, false);
+  const retireDenied = async (raw) => retireHandoff(snapshot(raw, fail), wallet.authorizePaidWrite, false);
 
   // Frees the wallet in the call that saw the refusal. Without the whole proof the handoff stays issued, and the refusal is the answer.
   async function retireRefused(input, handoff, permit, requireRow) {
