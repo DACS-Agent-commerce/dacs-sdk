@@ -18,7 +18,8 @@ Standard wins — open an issue rather than diverging.
 - A platform that `better-sqlite3` supports. The seller and Node host packages use
   this native module, so a root `npm ci` runs its install script: it downloads a
   prebuilt binary for your Node version and platform, or, when there is none,
-  builds one with `node-gyp`, which needs Python 3, `make` and a C++ compiler.
+  builds one with `node-gyp`, which needs a supported Python 3 and your platform's
+  C++ build toolchain (on Unix, `make` and a C++ compiler).
 
 ## Setup
 
