@@ -21,7 +21,7 @@ const command = (w, jobId, path, body) => {
 const payment = w => ({ jobId: JOBS[0], txHash: TX_HASH, payerPayingKey: w.buyer.claim });
 const replay = (w, path = '/dacs/v1/payments', body = payment(w)) => w.agent.reconcileTransport({ ...command(w, JOBS[0], path, body), readOnly: true });
 const deliveredFixture = async () => {
-  const w = await agentFixture({ lifecycle: true });
+  const w = await agentFixture();
   await w.agent.commit({ jobId: JOBS[0] });
   assert.equal((await w.agent.submitPayment(payment(w))).status, 'delivered');
   return w;
@@ -131,7 +131,7 @@ test('read-only commitment replay of a retained fixture commitment signs nothing
 });
 
 test('read-only commitment replay holds instead of adopting a commitment that was never saved', async () => {
-  const w = await agentFixture({ lifecycle: true });
+  const w = await agentFixture();
   try {
     await w.agent.commit({ jobId: JOBS[0] });
     const session = w.store.loadSession(JOBS[0]);

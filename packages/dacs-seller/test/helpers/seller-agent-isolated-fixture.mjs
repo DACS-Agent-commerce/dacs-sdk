@@ -38,7 +38,7 @@ export function fixtureTransfer(hash) {
  return observeConfirmedNativeTransfer(transfer);
 }
 
-export async function agentFixture({paid=false,collision=false,lifecycle=false,early=false,memory=false,publicEndpoint=null,directory=null,anchorRows=null,roles=null,stopped}={}){
+export async function agentFixture({paid=false,collision=false,early=false,memory=false,publicEndpoint=null,directory=null,anchorRows=null,roles=null,stopped}={}){
  const seller={...sellerKey,sign:sellerKey.signBytes},buyer={...buyerKey,sign:buyerKey.signBytes},dir=directory??mkdtempSync(join(tmpdir(),'TEST-fixture-payment-')),listing=await listingAt(publicEndpoint),pin=listingPin(listing),anchors=localAnchor({now:()=>NOW+2000}),agreements=new Map(),controls={observation:null};
  for(const [address,row] of anchorRows??[])anchors.rows.set(address,row);
  const config={signer:seller,listing,anchors,...(memory?{}:{durableDirectory:dir}),commitOnSignature:early,now:()=>NOW+2000,simulatedFixture:true,observeDemosTransfer:async hash=>controls.observation??await fixtureTransfer(hash)};
