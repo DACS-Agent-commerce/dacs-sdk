@@ -1444,10 +1444,8 @@ test("each pinned preparation manifest hash matches its package's current manife
   }
 });
 
-test("each private package's recorded preparation manifest hash is the hash of its checked-in manifest", () => {
+test("a manifest whose file list was edited after its pin was recorded no longer hashes to the pin", () => {
   const checkedIn = checkedInManifest(client);
-  assert.equal(releaseChecks.manifestSha256(checkedIn), client.preparationManifestSha256);
-  // A manifest edited after the pin was recorded no longer hashes to it, whichever entry changed.
   assert.notEqual(releaseChecks.manifestSha256({ ...checkedIn, files: checkedIn.files.slice(1) }), client.preparationManifestSha256);
   assert.notEqual(releaseChecks.manifestSha256({ ...checkedIn, files: [...checkedIn.files, "src/dacs/extra.mjs"] }), client.preparationManifestSha256);
 });
