@@ -26,16 +26,24 @@ function assertPaidAndOpen(b, p, label) {
   assert.equal(layers.service, 'not-confirmed', label);
 }
 
-for (const trigger of ['status', 'buyer restart', 'expired delegation']) {
-  test(`a saved first late payment finishes on seller restart before another buyer report after ${trigger}`, async t => {
+for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (const asked of [false, true]) {
+  const recovery = asked ? 'waits for the saved buyer report on seller restart' : 'finishes on seller restart before another buyer report';
+  test(`a saved first late payment ${recovery} after ${trigger}`, async t => {
     let stop, cut = false;
-    const onEvent = name => {
-      if (name !== 'workSaved' || cut) return;
+    const interrupt = () => {
+      if (cut) return;
       cut = true;
       writeFileSync(stop, '');
-      throw new Error('TEST stop after saving the payment');
+      if (asked) throw new Error('TEST stop after saving the payment');
+      throw Object.assign(new Error('TEST stop after saving the payment'), { code: 'operator_closing' });
     };
-    const w = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { nativeOptions: { onEvent } } } });
+    // workSaved is inside signCreate. Only an interruption before that call
+    // leaves proof that the wallet was never asked for a signature.
+    const hold = { approval: { release: async () => {} } };
+    const nativeOptions = asked ? { onEvent(name) { if (name === 'workSaved') interrupt(); } } : {
+      walletApprovals: { approveAhead: async () => { interrupt(); return hold; }, approveSendAhead: async () => hold },
+    };
+    const w = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { nativeOptions } } });
     const { b, p, txHash } = w, { sessionCommandCapability, sessionDelegation } = protocolOf(b, p);
     stop = join(b.native.dataDirectory, 'KILL');
     w.minute(11);
@@ -50,6 +58,7 @@ for (const trigger of ['status', 'buyer restart', 'expired delegation']) {
     assert.deepEqual(reports(b).slice(before).map(r => r.lookup), [true, false]);
     const saved = b.host.agent().durableSessionOf(p.jobId);
     assert.equal(saved.nativeEvidenceWork.txHash, txHash);
+    assert.equal(saved.nativeEvidenceWork.evidenceSigning, asked ? true : undefined);
     assert.equal(saved.latePaymentReport.includedBefore, sessionDelegation.payload.expiresAt);
     assert.ok(saved.nativeEvidenceWork.intake.settlementIdentity.includedAt < saved.latePaymentReport.includedBefore);
     assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
@@ -60,13 +69,17 @@ for (const trigger of ['status', 'buyer restart', 'expired delegation']) {
     assert.equal(reports(b).length, before + 2);
     rmSync(stop);
     await b.host.restart();
-    for (let turn = 0; turn < 600 && !b.host.agent().durableSessionOf(p.jobId).deliveryEvidenceWork?.receipt; turn++) {
-      await new Promise(resolve => setTimeout(resolve, 50));
-    }
+    await b.host.agent().initialPaymentPass;
     assert.equal(reports(b).length, before + 2);
-    assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 1, evidenceSent: 1, evidence: 1, deliverable: 1, deliveryEvidence: 1 });
+    if (asked) {
+      assert.equal(await b.host.agent().openPaymentProblem(p.jobId), 'the wallet was asked to sign the payment evidence');
+      assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 0, evidenceSent: 0, evidence: 0, deliverable: 0, deliveryEvidence: 0 });
+    } else {
+      assert.deepEqual(effectsOf(b, p), { transfers: 1, evidenceSigned: 1, evidenceSent: 1, evidence: 1, deliverable: 1, deliveryEvidence: 1 });
+    }
     await recheck(b, p);
     assertReceiptHeld(b, p);
+    if (asked) assert.deepEqual(reports(b).slice(before + 2).filter(r => !r.lookup), [reports(b)[before + 1]]);
     await recheck(b, p);
     assertReceiptHeld(b, p);
   });

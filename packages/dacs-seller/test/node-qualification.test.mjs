@@ -3,6 +3,7 @@
 // current; the node's own version answer must agree on an unchanged connection. The client effect gate runs the check first in
 // every pass, before each transaction signature and each confirmTx and broadcastTx; the artifact anchor runs it as a preflight.
 import { restartOnWindowBuild } from './helpers/window-evidence-world.mjs';
+import { showDrop } from './helpers/dropped-create.mjs';
 import test, { mock } from 'node:test';
 import assert from 'node:assert/strict';
 import dns from 'node:dns';
@@ -16,7 +17,7 @@ import { api, ENDPOINT, evidenceInput, finalization, inWalletPass, jsonResponse,
 import { answerDropped } from './helpers/dropped-write-node.mjs';
 import { mnemonicSigner, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode, rpc } from './helpers/listing-create-fixture.mjs';
-import { makeResendDue } from './helpers/seller-publish-seeder.mjs';
+import { makeResendDue, mirrorSeededTry } from './helpers/seller-publish-seeder.mjs';
 import { journalOverAdapter, journalOverPass } from './helpers/payment-evidence-test-journals.mjs';
 import { RECORDED_REVIEWED_BUILD, shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { EVIDENCE_MAX_AGE_MS, qualificationInputs, signedDeploymentRecord, testDeployerKey } from './helpers/qualification-inputs.mjs';
@@ -126,7 +127,10 @@ async function listingPath(world, chain) {
   };
   const retained = async () => (await transport.journal.entries()).find(([key, value]) => key.startsWith('devnet/native-transfer/') && value?.signedTransaction)?.[1].signedTransaction;
   const resend = async (signedTransaction) => {
-    await makeResendDue({ transport }, signedTransaction.hash);
+    const session = { transport, address: world.wallet.address };
+    await makeResendDue(session, signedTransaction.hash);
+    await mirrorSeededTry(session, signedTransaction.hash);
+    showDrop(world.node, signedTransaction.hash);
     return chain.runCreate({ ...ARTIFACT_OP, operationId: `demo/recovery/${signedTransaction.hash}` }, ({ guardedSigner }) => transport.recoverStorageWrite({
       signedTransaction, signRpc: guardedSigner(async (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`) }));
   };
@@ -656,10 +660,12 @@ test('kill during post-intent qualification then reopen under drift and preserve
   assert.deepEqual([world.node.confirms.length, signatures.length, world.node.broadcasts.length], [confirmed, 0, 0]);
   const { clock } = world.options;
   clock.now = () => T0 + 600_000;
+  showDrop(world.node, world.node.confirms[0].hash);
   const replay = await inWalletPass(world, () => journalOverAdapter(world).reconcilePaymentEvidence(evidenceInput(world)),
     { deadline: clock.now() + 10_000 });
   assert.equal(replay.status, 'rebroadcast', JSON.stringify(replay));
   assert.equal(signatures.length, 0, 'the replay sends the kept bytes');
+  assert.deepEqual(world.node.broadcasts, [world.node.confirms[0]]);
   assert.equal(world.node.broadcasts.length, 1);
 });
 

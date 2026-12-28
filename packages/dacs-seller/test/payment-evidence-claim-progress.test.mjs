@@ -137,6 +137,26 @@ test('a change to the live row during its window prevents the proof save', async
   assert.deepEqual(s.counts(), counts(1));
 });
 
+test('a projection saves nothing and its finished window cannot replace a fresh hash check', async t => {
+  const { s, db, hashes, calls } = await order(t, 2);
+  const hash = hashes[1], asks = s.approval.prepared.length;
+  calls.length = 0;
+  assert.equal((await s.journal.readSignedProjection(INPUT)).hash, hash);
+  assert.equal(calls.filter(c => c.message === 'getTransactionHistory').length, 1);
+  assert.equal(marks(db).length, 1);
+  s.chain.reply = (message, data) => {
+    if (message === 'getTxByHash' && data.hash === hash) return { result: 500, response: null };
+  };
+  await assert.rejects(request(s.journal), { code: HELD });
+  assert.equal(s.approval.prepared.length, asks);
+  assert.equal(marks(db).length, 1);
+  assert.deepEqual(liveRow(db), { tx_hash: hash, nonce_free: 0 });
+  assert.deepEqual(s.counts(), counts(2));
+  s.chain.reply = () => undefined;
+  assert.equal(await s.ask(), 'submitted');
+  assert.deepEqual(s.counts(), counts(3, 1));
+});
+
 test('a saved live proof leaves the number and live row held until approval', async t => {
   const { s, db, hashes } = await order(t, 2);
   s.approval.script.push('refuse');
@@ -333,7 +353,13 @@ for (const [copies, ended, old, budgets] of [
       }
       assert.equal(calls.slice(ask).filter(c => c.message === 'getTransactionHistory').length, 0);
     }
-    if (held) assert.match(s.order('a').error.message, /stays held on every check/);
+    if (held) {
+      assert.match(s.order('a').error.message, /stays held on every check/);
+      // Outside the slow clock the same node can finish the reads within the deadline.
+      assert.equal(await s.ask(), 'submitted');
+      assert.equal(marks(db).length, copies);
+      assert.deepEqual(s.counts(), counts(copies + 1, 1));
+    }
   });
 }
 

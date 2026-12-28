@@ -6,6 +6,7 @@
 // admitted effect and check that nothing more is signed or sent, and that a later switch on resumes nothing by itself.
 // The client's purchase-admission double is installed first, so every source module this process loads links after it.
 import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, readdirSync } from 'node:fs';
@@ -150,10 +151,10 @@ const ADMITTED = {
   'withheldReopen.register': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.registerListingSignedHeld': { outcome: { frozenCapability: true, eligibility: 'never-transmitted' }, signs: 0, sends: 0 },
   'withheldReopen.reopen': { outcome: { disposition: 'included', retainedSent: true }, signs: 0, sends: 1 },
-  // On a withheld commitment CREATE whose attempt left an open unsent sign line in the policy ledger: a new approval of the recorded
-  // request ends that line and opens one new line for the exact request, and the release alone ends the one open line.
-  approveRecorded: { outcome: { answers: ['approval'], hold: true, earlierReleased: true, openNew: true }, signs: 0, sends: 0 },
-  releaseRecordedUnsent: { outcome: { openBefore: 1, openAfter: 0, earlierReleased: true }, signs: 0, sends: 0 },
+  // The key was asked. Outside a job-resume pass neither a new question nor
+  // release of unused approvals can replace or end this sign line.
+  approveRecorded: { outcome: { answers: ['answer'], hold: false, earlierReleased: false, openNew: false }, signs: 0, sends: 0 },
+  releaseRecordedUnsent: { outcome: { openBefore: 1, openAfter: 1, earlierReleased: false }, signs: 0, sends: 0 },
 };
 // The approval asks of each payment call: each approval taken ahead of a CREATE asks once (the send's reopens the CREATE's), and
 // a call the guard refuses asks nothing.
@@ -288,7 +289,7 @@ const RESUME_TEST = { timeout: 300_000 };
 const CONFIRMATION_GAP_MS = 600_000;
 
 test('with the guard on, a fresh explicit commitment resume sends the retained CREATE once when confirmation is due', RESUME_TEST, async t => {
-  const r = await ownKeyWorld(t), jobId = resumeJob(36), address = finalityCommitmentAddress(jobId);
+  const r = await ownKeyWorld(t, { deployment: windowDeployment(t) }), jobId = resumeJob(36), address = finalityCommitmentAddress(jobId);
   const retained = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
   const before = await resumeSnapshot(r, jobId, address);
   r.clock.advance(CONFIRMATION_GAP_MS);
@@ -300,7 +301,7 @@ test('with the guard on, a fresh explicit commitment resume sends the retained C
 });
 
 test('with the guard on, a fresh explicit Vet resume sends the retained CREATE once when confirmation is due', RESUME_TEST, async t => {
-  const r = await ownKeyWorld(t, { vetResume: true }), jobId = resumeJob(37);
+  const r = await ownKeyWorld(t, { vetResume: true, deployment: windowDeployment(t) }), jobId = resumeJob(37);
   const address = compositeVerificationAddress(jobId, r.world.signer.claim);
   const { answer, body } = await r.firstContext(jobId, { withhold: address });
   const retained = await assertWithheld(r, jobId, answer, address);

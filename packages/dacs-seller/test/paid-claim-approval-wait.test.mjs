@@ -102,7 +102,7 @@ async function approvalWorld(t, options = {}) {
   const r = await resumeHostWorld(t, { operator, ...options }), moments = claimMoments(r);
   const operation = (jobId) => inspectWireOperation(openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: LEASE_MS, clock: now }),
     { seller: r.world.signer.claim, jobId, path: PATHS.payments });
-  return Object.assign(w, { r, moments,
+  return Object.assign(w, { r, moments, operator,
     asks: (address) => opened.filter((ask) => ask.address.startsWith(address)).map(({ at }) => at),
     claim: (jobId, options) => { r.clock.advance(AFTER_LEASE_MS); return r.payment(jobId, options); },
     operation, spent: (jobId) => operation(jobId).superseded,
@@ -189,11 +189,36 @@ test('an explicit resume whose ask stays unanswered more often than there are at
   assert.deepEqual([r.broadcasts(jobId, address), (await r.signatures(jobId, address)).resumed], [[kept], 1], 'the kept CREATE, signed once, is sent once');
 });
 
-test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
+test('a withheld Deliverable blocks another paid order on the same wallet only until the explicit resume', TEST, async (t) => {
   const w = await approvalWorld(t, { deployment: windowDeployment(t) }), { r } = w, other = await unansweredOrder(w, 35), jobId = resumeJob(36), address = deliverableAddress(jobId);
   await r.pay(jobId, { withhold: address });
   await r.withholding(jobId, () => w.claim(jobId), address);
+  const scope = await r.scope(jobId, address), kept = r.withheldTransaction(jobId, address), before = w.asks(address).length;
+  r.clock.advance(600_000 - AFTER_LEASE_MS);
+  const busy = await w.claim(other);
+  assert.deepEqual([busy.status, busy.body.status, busy.body.anchorError?.code], [200, 'held', 'signer_lane_busy'], brief(busy));
+  assert.deepEqual([w.asks(EVIDENCE(other)), r.broadcasts(jobId, address)], [[], []]);
+  await r.payment(jobId, { resume: { ...scope }, address });
+  assert.deepEqual([w.asks(address).length - before, r.broadcasts(jobId, address)], [1, [kept]]);
+  const held = await w.claim(other);
+  assert.deepEqual([held.status, held.body.error, w.asks(EVIDENCE(other)).length], [408, 'peer_expired', 1], brief(held));
+  w.decide = () => 'approve';
+  w.moments.assertDelivered(jobId, await w.claim(jobId));
+  w.moments.assertDelivered(other, await w.claim(other));
+});
+
+test('an explicit resume is asked at once while another paid order\'s ask is open', TEST, async (t) => {
+  // Use independent wallet lanes on the same operator channel so the first
+  // order can actually open an ask while the second holds signed bytes.
+  const deployment = windowDeployment(t), w = await approvalWorld(t, { deployment }), other = await unansweredOrder(w, 35);
+  const r = await resumeHostWorld(t, { deployment, operator: w.operator }), jobId = resumeJob(36), address = deliverableAddress(jobId);
+  claimMoments(r); // Give writes after the lease their own confirmed blocks on this node too.
+  await r.pay(jobId, { withhold: address });
+  w.r.clock.advance(AFTER_LEASE_MS);
+  r.clock.advance(AFTER_LEASE_MS);
+  await r.withholding(jobId, () => r.payment(jobId), address);
   const scope = await r.scope(jobId, address), before = w.asks(address).length, wait = w.wait;
+  const kept = r.withheldTransaction(jobId, address);
   let asked = null;
   w.wait = async () => {
     w.wait = wait;
@@ -201,9 +226,11 @@ test('an explicit resume is asked at once while another paid order\'s ask is ope
     asked = w.asks(address).length - before;
     await wait();
   };
-  r.clock.advance(600_000 - AFTER_LEASE_MS); // The other claim advances the remainder before opening its ask.
+  r.clock.advance(600_000);
+  w.r.clock.advance(600_000 - AFTER_LEASE_MS);
   const held = await w.claim(other);
   assert.deepEqual([held.status, held.body.error, asked], [408, 'peer_expired', 1], brief(held));
+  assert.deepEqual([r.broadcasts(jobId, address), (await r.signatures(jobId, address)).resumed], [[kept], 1]);
 });
 
 test('a clean close while a paid order\'s ask is open spends at most one attempt, and the first claim after the restart asks again', TEST, async (t) => {

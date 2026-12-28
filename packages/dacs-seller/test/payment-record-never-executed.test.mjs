@@ -232,6 +232,10 @@ for (const kind of ['Deliverable', 'payment evidence']) for (const restart of [f
     const signed = [], confirms = [];
     const r = await startedSeller(t, { deployment: windowDeployment(t), onSigned: (tx) => signed.push(tx) });
     const order = await r.committed(), delivery = deliverableAddress(order), { paymentRecord } = r.addresses(order);
+    // The fixture Listing uses another connection. Its two Vet writes and commitment
+    // needed manual approval before this payment. Recovery must ask for none.
+    const beforePayment = r.asks;
+    assert.equal(beforePayment, 3);
     const address = kind === 'Deliverable' ? delivery : paymentRecord;
     const signatures = () => signed.filter(tx => addressOf(tx) === address);
     const sends = () => r.broadcasts(address);
@@ -288,7 +292,7 @@ for (const kind of ['Deliverable', 'payment evidence']) for (const restart of [f
     const again = await r.pay(order, 0);
     assertDelivered(again, 'a repeated claim');
     assert.deepEqual(again.body.delivery, delivered.body.delivery);
-    assert.deepEqual([r.payments, r.asks, r.executed(order)], [1, 0, ONCE]);
+    assert.deepEqual([r.payments, r.asks - beforePayment, r.executed(order)], [1, 0, ONCE]);
     assert.deepEqual([signatures().length, sends().length], [2, 2]);
     assert.equal(sends()[0].hash, lost.hash);
     assert.notEqual(sends()[1].hash, lost.hash);

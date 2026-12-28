@@ -6,6 +6,7 @@
 // The reads share one time budget per claim and are repeated before signing.
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { windowVersion } from '@kynesyslabs/dacs/substrate';
+import { createPaymentAdmissions } from './payment-create-admission.mjs';
 import { keptBytesAskWindow } from './payment-ask-turns.mjs';
 
 /** The state of a CREATE that the chain proves can never be executed. */
@@ -49,7 +50,7 @@ export function neverExecutedFate({ txHash, nonce }, answer, accountNonce) {
  * the chain's answer `{state}` for a kept CREATE, or undefined when it cannot be read in `timeoutMs` (`readTimeoutMs` by default).
  * The proof save is one conditional statement. Only the replacement transaction changes the live row.
  */
-export function createReplacements({ db, table, now, readState, readTimeoutMs }) {
+export function createReplacements({ db, table, now, network, readState, readTimeoutMs }) {
   const mark = ({ txHash, signedTransaction }, proof) =>
     JSON.stringify({ txHash, proof, digest: sha256Hex(JSON.stringify([txHash, signedTransaction, proof])) });
   function finished(signed, value = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(MARK_PREFIX + signed.txHash)?.value) {
@@ -65,6 +66,7 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
     const value = mark(signed, answer.proof);
     if (!finished(signed, value)) throw conflict(ROW_CHANGED);
     return () => {
+      network.assertWrite();
       const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta SELECT ?, ? FROM ${table}
         WHERE tx_hash = ? AND signed_transaction = ? AND nonce = ? AND logical_address = ? AND superseded_at IS ?`)
         .run(MARK_PREFIX + signed.txHash, value, signed.txHash, signed.signedTransaction, signed.nonce, signed.logicalAddress, signed.superseded ?? null);
@@ -149,15 +151,31 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
    * `readBack` answer made before the lock for the same live CREATE `kept`, or undefined; it is used only for the same ended CREATEs. Throws
    * `wallet_journal_conflict` when nothing may be signed: a `conflict` fate, or an ended CREATE without a clear answer while none is alive.
    */
-  async function landedAfterAll(logicalAddress, kept, checked, hint) {
+  async function landedAfterAll(logicalAddress, kept, checked, hint, progress) {
     const restored = deliverable && db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(restoredKey(logicalAddress));
     if (restored) {
       if (kept?.txHash !== restored.value) throw conflict(ROW_CHANGED);
       return kept;
     }
-    if (checked?.applied) return null;
+    if (checked?.applied) {
+      // The first direct Deliverable has no send marker. It can land while the
+      // replacement approval is open, after the first writer rolled back its end.
+      // Keep that execution just as we do when restoring an already ended row.
+      const admission = deliverable && createPaymentAdmissions(db).read(logicalAddress);
+      if (admission?.mode === 'direct' && admission.hash === kept.txHash) {
+        db.prepare('INSERT INTO journal_meta VALUES (?, ?)').run(restoredKey(logicalAddress), kept.txHash);
+      }
+      return null;
+    }
     const candidates = ended(logicalAddress), { landed, unclear, saves } = hint?.read === hashesOf(candidates) ? hint : await readBack(candidates, kept, checked);
-    for (const save of saves) save();
+    // A preliminary replacement rolls back before asking. Keep only the proof
+    // statements for that writer, including completed windows on a short read.
+    if (progress && landed === null && (!checked?.alive || checked.conflict || unclear !== null)) {
+      if (!checked?.alive && checked?.saveProof) progress.push(checked.saveProof);
+      progress.push(...saves);
+    } else {
+      for (const save of saves) save();
+    }
     if (landed !== null) return restore(logicalAddress, landed);
     if (checked?.conflict) throw conflict(checked.reason);
     if (unclear !== null) throw conflict(`an earlier signed CREATE of this address, ${unclear}, has no clear answer from the chain; nothing is signed again. If the fresh reads exceed one call, the write stays held on every check`);
@@ -166,11 +184,28 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
 
   // The signed bytes the record of the address is read back with, or null: the live CREATE's, unless the chain executed an ended one
   // and not the live one. Both are signed for the same program address, so the live one's bytes would never recognize that program. One
-  // whose end this claim proved is not read. A finished live proof can be saved here without superseding the row.
+  // whose end this claim proved is not read. The projection never writes. Hand
+  // one finished window to the writer for fresh checks on the same live bytes.
+  const projections = new WeakMap();
+  function takeProjected(signed) {
+    const scope = keptBytesAskWindow() ?? db, pending = projections.get(scope);
+    projections.delete(scope);
+    if (pending?.address !== signed.logicalAddress) return;
+    const proof = finished(signed, pending.value);
+    if (proof) return { proof, saveProof: pending.saveProof };
+  }
   async function bytesToReadBack(logicalAddress) {
+    const scope = keptBytesAskWindow() ?? db;
+    projections.delete(scope);
     const { over } = claimShare(), kept = live(logicalAddress), candidates = ended(logicalAddress).filter(({ txHash }) => !over.has(txHash));
     for (const signed of candidates.length ? [kept, ...candidates.reverse()] : []) {
-      if (signed && (await readState(signed, readTimeoutMs, signed !== kept || !!finished(signed)))?.state === 'applied') return signed.signedTransaction;
+      if (!signed) continue;
+      const executionOnly = signed !== kept || !!finished(signed);
+      const answer = await readState(signed, readTimeoutMs, executionOnly);
+      if (answer?.state === 'applied') return signed.signedTransaction;
+      if (!executionOnly && answer?.saveProof) {
+        projections.set(scope, { address: logicalAddress, value: mark(signed, answer.proof), saveProof: answer.saveProof });
+      }
     }
     return kept?.signedTransaction ?? null;
   }
@@ -181,5 +216,5 @@ export function createReplacements({ db, table, now, readState, readTimeoutMs })
     if (attempt <= MAX_REPLACEMENTS + 1) return attempt;
     throw Object.assign(new Error(`the record of this order was signed ${attempt - 1} times and the chain executed none of them. Nothing more is signed. The order stays open: a person must check the seller's node and wallet, then decide`), { code: PERSON_REQUIRED });
   }
-  return Object.freeze({ finished, prepareSave, live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
+  return Object.freeze({ finished, prepareSave, takeProjected, live, ended, isEnded, supersede, readBack, landedAfterAll, bytesToReadBack, nextAttempt });
 }

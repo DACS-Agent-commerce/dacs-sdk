@@ -3,6 +3,7 @@
 // with the real policy and manual approvers (approval-channel-world.mjs); the retained-resume rows ask through it from the real
 // wallet session over a withheld Listing CREATE (seller-withheld-world.mjs), and the job-route rows over a withheld commitment
 // CREATE of the real host in policy mode (seller-resume-host-world.mjs).
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -668,9 +669,9 @@ const PAST_CONFIRMATION_MS = PAST_LEASE_MS + 300_000;
 // resolves a watched answer whose `ask()` resolves the pending ask; `answer(ask, outcome)` approves it through the channel.
 // `afterAnswer`, when set, runs once the channel answered and before the wallet takes the answer. `asked` lists the records the
 // channel received.
-async function jobResumeWorld(t, suffix) {
+async function jobResumeWorld(t, suffix, deployment = null) {
   const cw = await channelWorld(t), route = { toChannel: false }, asked = [], world = { cw, asked, afterAnswer: null };
-  const r = await ownKeyWorld(t, { approval: 'policy', prePaymentOpen: null, manualAuthorize: async (record) => {
+  const r = await ownKeyWorld(t, { deployment, approval: 'policy', prePaymentOpen: null, manualAuthorize: async (record) => {
     if (!route.toChannel) return true;
     asked.push(record);
     const answer = await cw.channel.authorize(record);
@@ -721,7 +722,7 @@ test('a saved resume question shares a debit only with its exact open wallet aut
 });
 
 test('a due commitment resume counts the original debit once through the question, answer and inclusion', { timeout: 300_000 }, async (t) => {
-  const w = await jobResumeWorld(t, 65), { r, jobId } = w, signatures = r.signatures(jobId).total;
+  const w = await jobResumeWorld(t, 65, windowDeployment(t)), { r, jobId } = w, signatures = r.signatures(jobId).total;
   const [original] = w.open();
   const budget = rows => heldPolicyBudget(rows, r.clock.now(), 'before');
   const counted = () => withContextHolds(w.ledger().rows);
@@ -762,7 +763,7 @@ async function assertOriginalHeld(w, original, signatures) {
 }
 
 test('a job-route resume in policy mode asks through the real channel for the held retained CREATE with its attempt, keeps the original sign line through the ask and spends it once on inclusion', { timeout: 300_000 }, async (t) => {
-  const w = await jobResumeWorld(t, 61), { r, jobId } = w, signatures = r.signatures(jobId).total;
+  const w = await jobResumeWorld(t, 61, windowDeployment(t)), { r, jobId } = w, signatures = r.signatures(jobId).total;
   const [earlier, ...others] = w.open();
   assert.deepEqual([typeof earlier.attemptId, others], ['string', []], 'the withheld attempt\'s sign line is the one open before the resume');
   const outcome = w.resume(), ask = await outcome.ask();

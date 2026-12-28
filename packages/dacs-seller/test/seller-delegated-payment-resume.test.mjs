@@ -1512,7 +1512,12 @@ test('an explicit resume sends the withheld CREATE of a payment whose request ex
   const key = `payment-create:dacs4:deliverable:${s.jobId}`, marker = (value) => withDatabase(w.wallet.path, (db) => db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(value, key));
   const kept = withDatabase(w.wallet.path, (db) => db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(key).value);
   marker('{"TEST":"unreadable"}');
-  await refused('unreadable', scope, body);
+  // A storage failure leaves the scope undecided. No command may claim the payment.
+  const rows = w.rows(), signatures = w.counts.delegatedSignatures;
+  const unreadable = await payWith(w, s, scope, `TEST-resume-unreadable-${s.jobId}`, body);
+  assert.deepEqual([unreadable.status, refusalOf(unreadable)], [503, 'operation_uncertain'], unreadable.text);
+  assertUnsigned(unreadable, 'the journal cannot establish the scope');
+  assert.deepEqual([w.rows(), w.counts.delegatedSignatures], [rows, signatures]);
   marker(kept);
   assert.deepEqual([effects(w), rowOf(w, requestId).state, rowOf(w, requestId).scope], [before, 'pending', null]);
 
@@ -1531,14 +1536,17 @@ test('an explicit resume sends the withheld CREATE of a payment whose request ex
 });
 
 test('a resume declined again after an unanswered payment is suspended and may be resumed again', async (t) => {
-  const w = await controlledDelegatedPaymentWorld(t), { s, body, scope } = await unansweredPayment(w);
+  const w = await ownKeyPaymentWorld(t), { s, body, scope } = await unansweredPayment(w);
   const declinedAgain = await payWith(w, s, scope, `TEST-resume-declined-${s.jobId}`, body);
   assert.deepEqual([declinedAgain.status, causeOf(declinedAgain)], [503, 'explicit_resume_required'], declinedAgain.text);
+  await w.verifyPeer(declinedAgain.text, declinedAgain.peerHeader);
+  assert.equal(rowOf(w, `TEST-resume-declined-${s.jobId}`).state, 'suspended');
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 0]);
   w.wallet.grant.send = 'open';
   const resumed = await payWith(w, s, scope, `TEST-resume-${s.jobId}`, body);
   assert.equal(resumed.status, 200, resumed.text);
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
+  assertPaidOnce(w, s);
 });
 
 test('a first payment cut by a crash at its send approval is resumed once its open attempt has ended', async (t) => {
@@ -1739,7 +1747,7 @@ test('a lookup after the wire lease returns an unsigned stop for the retained pr
 test('a sweep leaves the held Deliverable to the buyer while resume approval is open', async (t) => {
   let approval;
   t.after(() => approval?.release());
-  const w = await controlledDelegatedPaymentWorld(t), { s, scope, body } = await suspendedPayment(w);
+  const w = await ownKeyPaymentWorld(t), { s, scope, body } = await suspendedPayment(w);
   const pass = w.agent().newPaymentPass();
   const before = structuredClone(w.wallet.record.steps);
   await pass();
@@ -1757,4 +1765,5 @@ test('a sweep leaves the held Deliverable to the buyer while resume approval is 
   await w.restart();
   await w.agent().newPaymentPass()();
   assert.deepEqual([w.wallet.record.sign, w.wallet.record.broadcast], [1, 1]);
+  assertPaidOnce(w, s);
 });

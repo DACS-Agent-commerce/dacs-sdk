@@ -44,8 +44,8 @@ async function stopAt({ r, moments, newJob }, moment, stop) {
 // The order stopped before its send comes last: its signed CREATE holds the account's next nonce.
 const STOPS = ['evidence', 'evidenceCreate', 'answer', 'evidenceSend'];
 
-// The evidence send was marked before KILL reached the last gate. Only the window node
-// can report a search through its head for these exact bytes, which it never received for broadcast.
+// The evidence send was marked before KILL reached the last gate. The window node
+// reports a drop of the confirmed hash and a separate body search through its head.
 function searchStoppedEvidence(r, jobId) {
   const address = paymentEvidenceAddress(jobId, 'demos-native:DEM', 2);
   const tx = r.withheldTransaction(jobId, address);
@@ -55,8 +55,8 @@ function searchStoppedEvidence(r, jobId) {
     const { message, data } = body?.params?.[0] ?? {};
     if (data?.hash !== tx.hash || r.node.applied.has(tx.hash)) return undefined;
     const checkedThroughBlock = r.node.head;
-    if (message === 'getTransactionStatus') return Response.json({ result: 404, require_reply: false,
-      response: { state: 'unknown', checkedThroughBlock }, extra: { reason: 'not_found' } });
+    if (message === 'getTransactionStatus') return Response.json({ result: 200, require_reply: false,
+      response: { state: 'dropped' }, extra: null });
     if (message === 'getTxByHash') return Response.json({ result: 404, require_reply: false,
       response: null, extra: { reason: 'not_found', checkedThroughBlock } });
     return undefined;

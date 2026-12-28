@@ -177,6 +177,7 @@ export function closeSource(pins, tx, node, checkClose, isLocked) {
         case 'getAddressNonce': return json(ok(node.number));
         case 'getLastBlockNumber': return json(ok(node.head));
         case 'getBlockByNumber':
+        {
           node.blocks.push({ number: data.blockNumber, locked });
           if (node.missing === data.blockNumber) return json(ok(null));
           if (node.unreadable === data.blockNumber && (!node.onlyLocked || locked)) throw new Error('TEST unreadable block');
@@ -184,6 +185,7 @@ export function closeSource(pins, tx, node, checkClose, isLocked) {
             content: { previousHash: sha256Hex(node.otherParentAt === data.blockNumber ? 'other' : String(data.blockNumber - 1) + (node.fork ?? '')), ordered_transactions: data.blockNumber === node.listedAt ? [hash] : node.entries?.get(data.blockNumber) ?? [] } };
           node.editBlock?.(block, locked);
           return json(ok(block));
+        }
         case 'getNetworkInfo': return json(ok({ nodeVersion: node.versionInfo ?? { version: '1.0.0-rc.33' }, forks: node.forks ?? (node.known ? { referenceBlockRoom10: { activated: true } } : { referenceBlockRoom20: { activated: true } }) }));
         case 'getTransactionStatus': {
           assert.equal(data.hash, hash);

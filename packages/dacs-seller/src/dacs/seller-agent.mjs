@@ -2776,6 +2776,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       network.assertWrite();
       step = 'settlement-binding';
       if (!await bindWhenNoSigningGate(signingGates, intake.settlementId, () => bindSettlement(intake.settlementId, jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
+      // A refused report must leave the order unchanged. Keep the authenticated
+      // report and its signed end only for the verified claim, before signing.
+      if (late) {
+        session.latePaymentReport = { jobId, txHash: hash, payerPayingKey, nativePaymentEvidence: requestedEvidence, includedBefore: late.includedBefore };
+        persist(session);
+      }
       step = 'evidence-signing';
       const evidence = await signEvidence(jobId, structuredClone(intake.evidenceInput));
       if (contentHash(evidence) !== intake.evidenceHash) throw new SellerAgentError('evidence_hash_mismatch', 'SDK signed evidence hash differs', 500);
@@ -2860,11 +2866,6 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       // Continue on its checkpoint so later wallet answers are persisted.
       work = session.nativeEvidenceWork;
     } else {
-      // The delegated gate authenticated this report and its signed end. Keep it with the job before intake.
-      if (late) {
-        session.latePaymentReport = { jobId, txHash: hash, payerPayingKey, nativePaymentEvidence: requestedEvidence, includedBefore: late.includedBefore };
-        persist(session);
-      }
       const started = await startNativePaymentEvidence({ session, jobId, hash, payerPayingKey, late });
       if (!started.work) return started.answer;
       work = started.work;

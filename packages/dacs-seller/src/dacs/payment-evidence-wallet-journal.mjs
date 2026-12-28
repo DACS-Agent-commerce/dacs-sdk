@@ -391,7 +391,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // A crash releases it. Commit the signed bytes before any broadcast.
   db.exec('PRAGMA busy_timeout=0');
   let queue;
-  async function locked(change, wait) {
+  async function locked(change, wait, progress) {
     const immediate = wait === true, checkWait = typeof wait === 'function' ? wait : undefined;
     network.assertWrite();
     if (immediate && queue) throw journalBusy();
@@ -415,7 +415,16 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       const answer = await change();
       db.exec('COMMIT'); begun = false;
       return answer;
-    } catch (error) { if (begun) db.exec('ROLLBACK'); throw error; }
+    } catch (error) {
+      if (begun) db.exec('ROLLBACK');
+      // Still own this handle's turn. Each conditional proof save commits
+      // independently of the abandoned replacement and of the other windows.
+      if (progress?.length && (error instanceof ApprovalNeeded || error?.code === 'wallet_journal_conflict')) {
+        network.assertWrite();
+        for (const save of progress) save();
+      }
+      throw error;
+    }
     finally { if (queue === turn) queue = undefined; release(); }
   }
 
@@ -517,11 +526,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     }
     return neverExecutedAnswer(value) ?? (value?.state === NEVER_EXECUTED ? { state: 'unproven' } : null);
   };
-  const readState = async (signed, ms, executionOnly = false) => {
-    const closing = !executionOnly && replacements.finished(signed), { txHash, signedTransaction, nonce } = signed;
+  const readState = async (signed, ms, executionOnly = false, projected) => {
+    const closing = !executionOnly && (replacements.finished(signed) ?? projected?.proof), { txHash, signedTransaction, nonce } = signed;
     const state = await read(signal => readTransactionState({ txHash, signedTransaction, nonce }, { signal, closing, executionOnly }),
       acceptState, ms, 'timed out. If the fresh chain checks take longer than one call, the write stays held on every check');
     if (closing && !['applied', NEVER_EXECUTED].includes(state.value?.state)) return { value: { state: 'unproven' } };
+    if (projected && closing === projected.proof && state.value.state === NEVER_EXECUTED) state.value.saveProof = projected.saveProof;
     if (!closing && state.value?.proof) state.value.saveProof = replacements.prepareSave(signed, state.value);
     return state;
   };
@@ -529,12 +539,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const nonce = nonceOf(object(value) ? value.nonce : value, 0);
     return nonce === null ? null : { nonce, blockHeight: object(value) ? nonceOf(value.blockHeight, 0) : null };
   });
-  const replacements = createReplacements({ db, table, now, readTimeoutMs, readState: async (...args) => (await readState(...args)).value });
+  const replacements = createReplacements({ db, table, now, network, readTimeoutMs, readState: async (...args) => (await readState(...args)).value });
   // Only the reader's proof for this very hash ends a kept CREATE. The account nonce, read before the transaction state, ends nothing: it
   // decides whether the kept bytes may go out again (while their nonce is free) or are held without a send (once it is used).
-  async function fate(signed) {
+  async function fate(signed, projected) {
     const account = await readAccount(), accountNonce = account.value?.nonce;
-    const from = performance.now(), state = await readState(signed);
+    const from = performance.now(), state = await readState(signed, undefined, false, projected);
     // Execution is authoritative even if the account nonce is stale or unreadable.
     if ('value' in state && state.value.state === 'applied') return { alive: true, applied: true };
     if (state.value?.reason) return { alive: true, conflict: true, reason: state.value.reason };
@@ -570,7 +580,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       if (live && rows(input.logicalAddress).some((row) => heldDebit(row) !== null)) return undefined;
       ended = replacements.ended(input.logicalAddress);
     } catch (error) { if (error.code === 'SQLITE_BUSY') return undefined; throw error; }
-    const checked = live ? await fate(live) : null;
+    const projected = live ? replacements.takeProjected(live) : undefined;
+    const checked = live ? await fate(live, signs ? undefined : projected) : null;
     return { txHash: live?.txHash, checked, ended: await replacements.readBack(ended, live, checked, signs) };
   }
   // The signature domain the node's getNetworkInfo answer selects, read on each call
@@ -585,7 +596,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // Runs `change({ signatureDomain, observedFate })` under the writer lock, after the node was read for it.
   async function lockedAfterObserving(input, change, signs = true) {
     network.assertWrite(); const signatureDomain = await readSignatureDomain(), observedFate = await observeFate(input, signs);
-    return locked(() => change({ signatureDomain, observedFate }));
+    const progress = signs ? undefined : [];
+    return locked(() => change({ signatureDomain, observedFate, progress }), undefined, progress);
   }
   // The live kept CREATE after its fate is known; one that can no longer be
   // included is superseded (compare-and-swap on its live row) and none is live.
@@ -595,7 +607,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     // A write cleared as applied stays applied, whatever the chain answers now.
     const checked = !live ? null : clearedOutcome(live.txHash) === 'applied' ? { alive: true, applied: true }
       : hint?.txHash === live.txHash ? hint.checked : await fate(live);
-    const landed = await replacements.landedAfterAll(input.logicalAddress, live, checked, hint?.txHash === live?.txHash ? hint?.ended : undefined);
+    const landed = await replacements.landedAfterAll(input.logicalAddress, live, checked, hint?.txHash === live?.txHash ? hint?.ended : undefined, observed.progress);
     if (landed) return { live: landed, highestNonce, applied: true };
     if (!live) return { live: null, highestNonce };
     // Only a CREATE that may still be sent must be signed under the domain the node selects now.
@@ -609,7 +621,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     }
     if (checked.waitReason) live.waitReason = checked.waitReason;
     if (checked.alive) return { live, highestNonce, applied: checked.applied, reason: checked.reason, pending: checked.pending };
-    replacements.supersede(input.logicalAddress, live.txHash, checked);
+    replacements.supersede(input.logicalAddress, live.txHash, observed.progress ? { ...checked, saveProof: undefined } : checked);
     return { live: null, highestNonce: keptFor(input).highestNonce, superseded: { txHash: live.txHash, reason: checked.reason } };
   }
 
@@ -765,6 +777,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     const kept = await keptWithApproval(input, permit, async (observed, ahead) => {
       permit();
       preparedDelivery.checkReplacement(input, replacements.live(input.logicalAddress), observed.observedFate);
+      // Resume may commit a supersession directly, without asking for a signature.
+      if (resume) observed.progress = undefined;
       const found = await liveFor(input, observed);
       const scope = admittedScope(mode, input.jobId) ?? (resume && mode === 'direct' ? preparedDelivery.scope(input, journalId, markers, found) : null);
       const send = markers.sendDecision(input, found, scope, replacements.ended);

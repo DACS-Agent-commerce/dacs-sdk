@@ -55,7 +55,7 @@ test('publication reuses the number of a closed replacement while the wallet sti
       { ...signed, state, ...(state === 'signed' ? { bytes: bytes.toString('base64') } : {}) });
   }
   // Reopen between the proof save and the final artifact save.
-  const node = scriptedChain({ head: 126, number: 1 }); // Another transaction used the original's number.
+  const node = scriptedChain({ head: 128, number: 1 }); // Another transaction used the original's number.
   node.identity = source.pins.chainIdentity;
   const read = node.proof.source.fetchImpl;
   // A transaction the node did not find names the last block it searched.
@@ -71,16 +71,18 @@ test('publication reuses the number of a closed replacement while the wallet sti
   node.answer = message => message === 'searchStoragePrograms' ? [] : undefined;
   bindCommitmentWindow(journal, jobId => ({ agreementHash: intent.input.artifact.agreementHash,
     agreement: { terms: { deadline: jobId === first ? 60_000 : 120_000 } } }), () => 0);
-  await journal.put(key, { ...intent, commitmentClose: { hash: replacement.hash, nonce: 2, proven: true,
-    closingBlock: { number: 110, hash: node.blockHash(110), build: WINDOW_BUILD }, head: 126, needed: 126 } });
+  // confirm-started means possibly sent. The seller closed at head 111,
+  // checked that block itself and proved the window from 112 through 128.
+  await journal.put(key, { ...intent, commitmentClose: { hash: replacement.hash, nonce: 2, proven: true, sent: true,
+    closingBlock: { number: 111, hash: node.blockHash(111), build: WINDOW_BUILD }, head: 128, needed: 128 } });
   let time = 0;
   trackCommitments({ session: { transport: source, artifactJournal: journal, address: w.owner }, claim: w.seller,
     chain: node.proof, stateLock: { held: () => true }, approve: {}, authenticate: async () => ({ request: intent.input }) }, () => time);
-  node.head = 125;
+  node.head = 127;
   await sweepCommitments(journal);
   assert.equal((await journal.get(key)).stage, intent.stage);
   assert.equal((await journal.get(wallet)).hash, original.hash);
-  node.head = 126;
+  node.head = 128;
   time += 120_000;
   await sweepCommitments(journal);
   assert.equal((await journal.get(key)).stage, 'expired');

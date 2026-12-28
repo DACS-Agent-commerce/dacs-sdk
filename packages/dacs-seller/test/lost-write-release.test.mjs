@@ -388,12 +388,12 @@ const eventsIn = (file) => readFileSync(file, 'utf8').trim().split('\n').map((li
 const signaturesIn = (file) => eventsIn(file).at(-1).events.filter((event) => event === 'sign').length;
 // `signatures` counts what the key signed for both writes, `sends` every broadcast of them, and `wait` is the time after the crash.
 // A recorded signature with no send recorded never goes out, and no other one is made for the same replacement:
-// the address stays unpublished, the wallet is free and the answer names the write. A write whose send started without a saved row is not sent again and holds it.
+// the address stays unpublished and that signature holds the wallet even before a transport row exists.
 const CUTS = {
   blocks: {}, proof: {}, 'between the rows': {}, released: {}, prepared: {}, approved: {},
   // The key signed and the history does not say so: the bytes never left the process, and the next publish signs.
   unrecorded: { signed: 2, signatures: 3, wait: 1000 },
-  signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'free' },
+  signed: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   kept: { signed: 2, sends: 1, wait: GAP, end: 'indeterminate', state: 'held' },
   // Read back as included: the wallet row it left is finished by the next write, and the status names it until then.
   sent: { signed: 2, sends: 3, wait: GAP, state: 'held' },
@@ -437,7 +437,15 @@ test('a crash at any point of a release makes one replacement', { timeout: 5 * R
       if (cut === 'kept') assert.match(reason, /\(pending: it was signed and no record says that it was sent\)/);
       if (cut === 'signed') assert.match(reason, /^the replacement [0-9a-f]{64} was signed and no record says that it was sent; it is not signed again, a person must decide$/);
     }
-    assert.deepEqual([signed + w.effects()[0], w.node.broadcasts.length, (await w.held()).state], [signatures, sends, state], `${cut}: signatures, sends and wallet`);
+    const report = await w.held();
+    assert.deepEqual([signed + w.effects()[0], w.node.broadcasts.length, report.state], [signatures, sends, state], `${cut}: signatures, sends and wallet`);
+    if (cut === 'signed') {
+      const entries = await w.world.session.transport.journal.entries();
+      const [, row] = entries.find(([key, value]) => key.startsWith('eb/') && value.state === 'signed' && value.operationId === `demo/replacement/${lost.hash}`);
+      const tx = signedIn(JSON.stringify(row));
+      assert.notEqual(tx.hash, lost.hash);
+      assert.deepEqual([report.write.kind, report.write.hash, report.write.nonce], ['Listing', tx.hash, tx.content.nonce]);
+    }
     if (cut === 'sent') assert.equal(w.approvals(), 0, 'the recorded approval covers the exact resend');
     assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, `${cut}: one signed replacement`);
     if (end === 'present') await assertReplacedOnce(w, lost, cut);

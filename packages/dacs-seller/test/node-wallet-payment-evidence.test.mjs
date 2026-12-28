@@ -2,6 +2,7 @@
 // replay rules hold through the composition, with the adapter's readback (which never answers `absent`, so nothing is
 // superseded) and the reservation's settlement of the retained authorization by id.
 import { restartOnWindowBuild } from './helpers/window-evidence-world.mjs';
+import { showDrop } from './helpers/dropped-create.mjs';
 import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
@@ -29,6 +30,9 @@ async function anchorAfterInterval(world, cut, signatures) {
   await assert.rejects(anchor(world), { code: 'outcome_unknown', message: /waiting for its next confirmation/ }, `${cut}: refused for one interval`);
   assert.deepEqual(effects(), before, `${cut}: nothing was confirmed, signed or sent`);
   clock.now = () => now() + 600_000;
+  // A stop after confirmation leaves a possible dispatch. Only this hash's
+  // explicit drop with a current body lookup permits its replay.
+  if (cut === 'qualify:3') showDrop(world.node, world.node.confirms[0].hash);
   try {
     const answer = await inWalletPass(world, () => journalOverAdapter(world).anchorEvidence(evidenceInput(world)), { deadline: clock.now() + 10_000 });
     assert.equal(world.node.broadcasts.length, 1, `${cut}: sent once`);
@@ -392,21 +396,37 @@ test('a sent record on e6af8f4 names the build and hash on readback and cannot b
   const sent = await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input));
   await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.broadcast(sent));
   const message = `Build e6af8f4 has no last block for a signed write. Keep the data directory. Check hash ${sent.txHash} until it runs or a qualified build proves its end.`;
+  // Obtain the approval while the reservation is still sendable. Readback
+  // then closes dispatch on this build without settling the reservation.
+  const { approval } = await world.wallet.paymentEvidenceAdapter.approveSendAhead(sent);
+  assert.ok(approval);
+  const refusal = { code: 'retained_transaction_invalid', message };
   for (const at of [111, 127]) {
     head = at;
     const adapter = world.wallet.paymentEvidenceAdapter, state = await adapter.readTransactionState(sent);
-    assert.deepEqual([state, state.cause?.code, state.cause?.message, state.confirmationWaitReason],
-      [{ state: 'pending' }, 'storage_write_fate_unproven', message, undefined]);
-    const { approval } = await adapter.approveSendAhead(sent);
-    assert.ok(approval);
-    await assert.rejects(inWalletPass(world, () => adapter.broadcast(sent, { approval })),
-      { code: 'retained_transaction_invalid', message: 'retained_transaction_invalid' });
+    assert.deepEqual([state, state.cause, state.confirmationWaitReason], [{ state: 'pending' }, undefined, message]);
+    await assert.rejects(adapter.approveSendAhead(sent), refusal);
+    if (at === 111) await assert.rejects(inWalletPass(world, () => adapter.broadcast(sent, { approval })), refusal);
+    await assert.rejects(inWalletPass(world, () => adapter.broadcast(sent)), error => {
+      assert.deepEqual([error.code, error.message, error.cause.code], [refusal.code, message, refusal.code]);
+      return true;
+    });
+    assert.equal(world.approval.settled.size, 0);
     // The reason stands for these bytes only.
     await assert.rejects(inWalletPass(world, () => adapter.approveSendAhead({ ...sent, txHash: 'f'.repeat(64) })), error => error.message !== message);
     assert.deepEqual(notices.splice(0), [`Seller wallet held. ${message}\n`]);
     assert.equal(world.node.broadcasts.length, 1);
     await world.restart();
   }
+  // The same write can still execute. Read its block and program after restart.
+  const [tx] = world.node.broadcasts;
+  world.node.head = 128;
+  world.node.blockOf = () => 128;
+  world.node.nonce = tx.content.nonce;
+  world.node.applied.set(tx.hash, structuredClone(tx));
+  replyTo(world.node, 'getNetworkInfo', () => jsonResponse(ok(recordedNetworkInfo())));
+  assert.deepEqual(await world.wallet.paymentEvidenceAdapter.readTransactionState(sent), { state: 'applied' });
+  assert.deepEqual([spentIds(world).length, world.node.broadcasts.length], [1, 1]);
 });
 
 test('seller wallet keeps a payment evidence CREATE held on recorded e6af8f4 network info, also with verified deployment evidence on the same connection', async t => {
@@ -474,10 +494,9 @@ test('seller wallet keeps a payment evidence CREATE held on recorded e6af8f4 net
   assert.equal(broadcasts.length, 1);
   const held = await world.wallet.paymentEvidenceAdapter.readTransactionState(first);
   assert.deepEqual(held, { state: 'pending' });
-  assert.equal(held.confirmationWaitReason, undefined);
-  assert.equal(held.cause?.code, 'storage_write_fate_unproven');
-  assert.match(held.cause.message, /Build e6af8f4 has no last block.*Keep the data directory.*hash/);
-  assert.ok(held.cause.message.includes(first.txHash));
+  assert.equal(held.cause, undefined);
+  assert.match(held.confirmationWaitReason, /Build e6af8f4 has no last block.*Keep the data directory.*hash/);
+  assert.ok(held.confirmationWaitReason.includes(first.txHash));
   assert.ok(evidenceReads > readsBefore, 'the verified evidence was read');
   assert.deepEqual(await inWalletPass(world, () => world.wallet.paymentEvidenceAdapter.signCreate(input)), first, 'the kept bytes are answered, never new ones');
   assert.deepEqual([world.approval.prepared.length, world.node.broadcasts.length], [1, 1], 'nothing more is signed or sent');

@@ -1199,7 +1199,12 @@ test("a broadcast that never left the process because the gate refused it after 
   await assert.rejects(pass.run(() => w.adapter.broadcast(signed)), error => causeChain(error).some(link => /TEST-gate-refused/.test(link.message)));
   assert.equal(w.node.confirms.length, 1, 'the confirmation was sent'); assert.equal(w.node.broadcasts.length, 0, 'the broadcast was not');
   const held = (await recordOf(w)).active;
-  await w.restart(); prepareRetry(w, signed, { withheld: true }); await broadcastIn(w, signed);
+  await w.restart();
+  prepareRetry(w, signed, { withheld: true });
+  await assert.rejects(broadcastIn(w, signed), { code: 'retained_transaction_invalid' });
+  assert.equal(w.node.broadcasts.length, 0, 'two empty indexes cannot authorize the replay');
+  prepareRetry(w, signed);
+  await broadcastIn(w, signed);
   assert.equal(w.node.broadcasts.length, 1); assert.equal(JSON.stringify(w.node.broadcasts[0]), signed.signedTransaction, 'the retained bytes, unchanged');
   const after = (await recordOf(w)).active;
   assert.equal(after.signed.projectionText, held.signed.projectionText); assert.equal(after.approvalId, held.approvalId);

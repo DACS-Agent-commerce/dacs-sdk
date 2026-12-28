@@ -747,7 +747,7 @@ async function signedStop(t, at = 'history', readAgreementDelivery, expired = fa
   if (expired) w.ops.transition(id, 'agreement_pending', 'expired');
   else await w.cancel(id);
   w.node.searched = true;
-  return { w, id, plan, hash, key, lane, wallet, intent, record };
+  return { w, id, plan, hash, key, lane, wallet, intent, issued, record };
 }
 
 for (const copy of ['call', 'wallet']) {
@@ -1495,7 +1495,7 @@ test('direct signed retirement checks the scoped receipt and holds the number at
     checks.push(locked);
     return { operationId, complete: true, delivery: { state: 'own-wallet', requestHash } };
   });
-  const { w, id, key, wallet, record, plan, intent } = stopped, { pins } = w.source;
+  const { w, id, key, wallet, issued, record, plan, intent } = stopped, { pins } = w.source;
   const direct = keyCallLane({ ...pins, address: plan.owner, nativeAddress: plan.nativeAddress });
   const lane = walletLane({ ...pins, address: plan.owner }), row = await w.journal.get(key);
   requestHash = row.requestHash;
@@ -1512,7 +1512,7 @@ test('direct signed retirement checks the scoped receipt and holds the number at
   for (const change of [{ stage: 'broadcast-accepted' }, { anchorReceipt: { transactionHash: record.hash } }]) {
     await w.journal.put(wallet, { ...record, ...change });
     await assert.rejects(w.retire(id), heldCreate);
-    assert.deepEqual([await w.journal.get(intent), await w.journal.get(lane), await w.planOf(id)], [record, record, plan]);
+    assert.deepEqual([await w.journal.get(intent), await w.journal.get(lane), await w.planOf(id)], [issued, record, plan]);
     assert.deepEqual(checks, []);
   }
   await w.journal.put(wallet, null);
