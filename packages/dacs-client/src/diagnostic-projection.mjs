@@ -109,7 +109,8 @@ export function projectDiagnostic(value) {
  * Projects a saved purchase operation: only the listed state fields are kept, then the limits apply.
  * A state or protocol state that is not a plain record projects as an empty record.
  * @throws {TypeError} when operation is not a plain record
- * @returns {object} a fresh operation without planned requests, bundles to sign, identities or delegations
+ * @returns {object|string} a fresh operation without planned requests, bundles to sign, identities or delegations,
+ *   or DIAGNOSTIC_OMITTED when the operation has more fields than DIAGNOSTIC_LIMITS.collectionItems
  */
 export function projectDiagnosticOperation(operation) {
   if (!isPlainRecord(operation)) throw new TypeError('a diagnostic operation must be a plain record');

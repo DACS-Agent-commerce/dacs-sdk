@@ -21,20 +21,24 @@ withSqliteStatementGuard(probe, () => {}, () => {});
 probe.close();
 
 let getterRuns = 0;
+const REFUSED = /own next/;
+// A function can be wrapped, but Node itself refuses to replace a non-configurable property.
+const NOT_REDEFINED = /Cannot redefine property: next/;
 const UNWRAPPABLE = [
-  ['an accessor', { get() { getterRuns++; return () => ({ done: true }); }, configurable: true }],
-  ['undefined', { value: undefined, writable: true, configurable: true }],
-  ['a number', { value: 1, writable: true, configurable: true }],
+  ['an accessor', { get() { getterRuns++; return () => ({ done: true }); }, configurable: true }, REFUSED],
+  ['undefined', { value: undefined, writable: true, configurable: true }, REFUSED],
+  ['a number', { value: 1, writable: true, configurable: true }, REFUSED],
+  ['a non-configurable function', { value: () => ({ done: true }), writable: true, configurable: false }, NOT_REDEFINED],
 ];
 
-for (const [name, descriptor] of UNWRAPPABLE) {
+for (const [name, descriptor, message] of UNWRAPPABLE) {
   test(`a guarded statement refuses an iterator whose own next is ${name}`, t => {
     const db = new DatabaseSync(':memory:');
     t.after(() => { ownNext = undefined; db.close(); });
     const statement = db.prepare('SELECT 1 AS one');
     ownNext = descriptor;
     withSqliteStatementGuard(db, () => {}, () => {
-      assert.throws(() => statement.iterate(), { name: 'TypeError', message: /own next/ });
+      assert.throws(() => statement.iterate(), { name: 'TypeError', message });
     });
   });
 
@@ -43,7 +47,7 @@ for (const [name, descriptor] of UNWRAPPABLE) {
     t.after(() => { ownNext = undefined; db.close(); });
     const statement = db.prepare('SELECT 1 AS one');
     ownNext = descriptor;
-    assert.throws(() => statement.iterate(), { name: 'TypeError', message: /own next/ });
+    assert.throws(() => statement.iterate(), { name: 'TypeError', message });
   });
 }
 
