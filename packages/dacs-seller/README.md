@@ -370,9 +370,9 @@ repository checkout.
 ```js
 import { join } from 'node:path';
 import { startSellerHost, createOperatorBuyerAccess, createPaymentEvidenceWalletJournal, createDeliverableWalletJournal } from '@kynesyslabs/dacs-seller';
-// createNativePaymentEvidenceConsumer and createNativeDemDeliveryCapability are internal to the kit: in a repository
-// checkout they come from packages/dacs-seller/src/dacs/native-payment-evidence-consumer.mjs and
-// native-dem-delivery-consumer.mjs.
+// createNativePaymentEvidenceConsumer, createDemDeliveryContext and createNativeDemDeliveryCapability are internal to
+// the kit: in a repository checkout they come from native-payment-evidence-consumer.mjs, dem-delivery-context-consumer.mjs
+// and native-dem-delivery-consumer.mjs in packages/dacs-seller/src/dacs/.
 
 // Runs after the host holds the state lock: opens each journal the host writes through and registers it with the
 // lease, so the host closes it after its own state and before it releases the lock.
@@ -1250,7 +1250,7 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   seller signature whose signer failed released nothing, so the next holder of
   the job signs the same bytes again.
 - The delivery capability owes that proof. The agent records a Deliverable
-  submission and its fulfilment binding before it asks `nativeDemDelivery.submit`.
+  submission and its fulfilment binding before it calls `nativeDemDelivery.submitAuthorized`.
   A present CREATE restores that binding during reconciliation, including for
   earlier checkpoints without it; its payload and receipt still need fresh
   authentication before delivery is ready. A submission that
@@ -2807,8 +2807,8 @@ fetches or builds the native binding. It writes `prepared.json` last. It
 refuses a path that already exists and leaves it untouched; a failed setup
 removes only the directory it created. Without a directory it creates a fresh
 temporary one and prints its path. Tests run every executable seller file in
-`test/` once, except the Node 20 test below, and use the prepared consumer offline; they fail with "prepare a fresh
-directory" when `prepared.json` does not match this checkout's packed files,
+`test/` once, except the Node 20 test below. The files that check the installed package use the prepared consumer
+offline; they fail with "prepare a fresh directory" when `prepared.json` does not match this checkout's packed files,
 lock or Node runtime. Root `npm test` runs the separate TypeScript suite.
 
 The template tests in `test/templates/` run Caddy in front of the installed seller,

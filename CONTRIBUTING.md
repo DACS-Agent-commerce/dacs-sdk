@@ -15,6 +15,10 @@ Standard wins — open an issue rather than diverging.
   `@kynesyslabs/demosdk`) breaks on it with `buffer.SlowBuffer is not a
   constructor`.
 - npm (the repo ships a `package-lock.json`; use `npm ci`).
+- A platform that `better-sqlite3` supports. The seller and Node host packages use
+  this native module, so a root `npm ci` runs its install script: it downloads a
+  prebuilt binary for your Node version and platform, or, when there is none,
+  builds one with `node-gyp`, which needs Python 3, `make` and a C++ compiler.
 
 ## Setup
 

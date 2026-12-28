@@ -483,7 +483,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const signingGates = new Map(); // settlement id -> promise settled when that submission returns
   // The SDK calls claim only after authenticating the complete payment tuple.
   // Keep that tuple before the primitive's provisional election. A payment another job keeps never reaches the primitive.
-  // The delivery runner inspects and consumes the permit before it prepares or sends the Deliverable.
+  // The delivery runner inspects the permit, prepares the Deliverable, then consumes the permit, and only then sends.
   // Each call re-checks the settlement credit: a permit whose settlement is contested is invalid,
   // never a thrown store failure (which the runner would hold as an ambiguous, retryable read).
   const permitCredit = (permit) => !['available', 'already-consumed'].includes(permit?.status) || !permit.claim || hasSettlementCredit(permit.claim.settlementId, permit.claim.jobId);
