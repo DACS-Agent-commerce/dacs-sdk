@@ -52,8 +52,10 @@ own tree under the policy below.
   CI waives exit 4 only when this run's summary independently classifies as 4
   under the same caller policy. Missing, interrupted or inconsistent evidence,
   failed generated tests and independent policy failures remain blocking.
-  Acceptance records evidence and replay fixtures after failures; it does not
-  publish packages.
+  For handled failures after evidence capture is initialized, acceptance attempts
+  to retain evidence and replay fixtures. Early preflight failures, such as
+  unavailable Docker, can stop before that setup and record none. Acceptance does
+  not publish packages.
   The gated prerelease workflow requires acceptance. A run within the recorded
   baseline (exit 4) passes that prerequisite, so baseline-only findings do not
   stop a prerelease. A direct high or critical advisory always does, even when

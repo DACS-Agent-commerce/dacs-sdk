@@ -73,14 +73,8 @@ d231c7d11170fe27dfa85f701c9893b10716708e:packages/dacs-seller/test/mcp-seller-di
 d231c7d11170fe27dfa85f701c9893b10716708e:packages/dacs-seller/test/seller-policy-delivery-evidence.test.mjs:generic-api-key:832
 d231c7d11170fe27dfa85f701c9893b10716708e:packages/dacs-seller/test/seller-policy-delivery-evidence.test.mjs:generic-api-key:905
 d231c7d11170fe27dfa85f701c9893b10716708e:packages/dacs-seller/test/seller-policy-purchase-source-node2.test.mjs:generic-api-key:352
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/mcp-seller-diagnostics.test.mjs:generic-api-key:517
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/mcp-seller-diagnostics.test.mjs:generic-api-key:580
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/mcp-seller-diagnostics.test.mjs:generic-api-key:610
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/mcp-seller-diagnostics.test.mjs:generic-api-key:643
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/mcp-seller-diagnostics.test.mjs:generic-api-key:781
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/seller-policy-delivery-evidence.test.mjs:generic-api-key:830
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/seller-policy-delivery-evidence.test.mjs:generic-api-key:903
-5c7d5e066eed8ebf9b9744b7a44e6cee72abe7f1:packages/dacs-client/test/showcase-ledger-integration.test.mjs:generic-api-key:77
+
+# Test vector, not a credential: the handoff_token_hash SHA-256 fixture in portal-capability.test.mjs; reviewed at 3a414b312ce5312eb605e7cbe44c21e750445361 on 2026-12-28.
 3a414b312ce5312eb605e7cbe44c21e750445361:packages/dacs-client/test/portal-capability.test.mjs:generic-api-key:204
 
 # Stored node storage-proof vectors: each line is a sparse-tree leaf terminal's `key` member, the node's wire name
