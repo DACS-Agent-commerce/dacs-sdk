@@ -63,7 +63,7 @@ test('transport recovery keeps failures uncertain',async t=>{
 
 function command(agent,path,body,agreementHash){const rawBody=Buffer.from(JSON.stringify(body));return{body,rawBody,request:{method:'POST',path,jobId:body.transportIdentity?.jobId??body.jobId,buyer:buyer.claim,seller:seller.claim,listingPin:agent.listingPin,agreementHash,bodyHash:core.sha256Hex(rawBody)}};}
 test('read-only commitment reconciliation neither signs nor publishes absent work and authenticates retained work',async()=>{
- const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],request=command(f.agent,'/dacs/v1/commitments',{jobId},f.agent.durableSessionOf(jobId).agreementHash),before=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'indeterminate');assert.equal(f.anchors.writes.length,before);await f.agent.commit({jobId});const writes=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'present');assert.equal(f.anchors.writes.length,writes);}finally{f.close();}
+ const f=await agentFixture();try{const jobId=JOBS[0],request=command(f.agent,'/dacs/v1/commitments',{jobId},f.agent.durableSessionOf(jobId).agreementHash),before=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'indeterminate');assert.equal(f.anchors.writes.length,before);await f.agent.commit({jobId});const writes=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'present');assert.equal(f.anchors.writes.length,writes);}finally{f.close();}
 });
 test('read-only proposal reconciliation cannot produce a missing contribution and replays a retained one without signing',async t=>{
  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),body=await f.proposal(agent),request=command(agent,'/dacs/v1/agreements/proposals',body,body.proposal.plan.agreementHash),signed=f.signed.length;
@@ -71,10 +71,10 @@ test('read-only proposal reconciliation cannot produce a missing contribution an
 });
 // Historical rvc-r6 C-1.
 test('actual resume recovers a lost fixture evidence answer after reopen without another CREATE',async()=>{
- const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
+ const f=await agentFixture();try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
 });
 test('unfinished work is read from the saved session for the route asked about',async()=>{
- const f=await agentFixture({lifecycle:true});try{
+ const f=await agentFixture();try{
   const jobId=JOBS[0],kept=()=>['/dacs/v1/agreements/proposals','/dacs/v1/payments'].map(path=>f.agent.retainsUnfinishedWork({jobId,path}));
   assert.deepEqual(kept(),[false,false],'an Agreement alone leaves nothing to finish');
   f.anchors.controls.failAfterWrite=`dacs3:commit:${jobId}`;await assert.rejects(f.agent.commit({jobId}));await f.reopen();
@@ -130,7 +130,7 @@ test('recovery refuses a request whose authenticated binding differs from its bo
  assert.equal(f.signed.length,signed);assert.equal(agent.durableSessionOf(JOB),null);
 });
 test('signature commitment recovery of a request with no retained attempt proves no anchor row, then runs the original early operation once',async()=>{
- const w=await agentFixture({lifecycle:true,early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const w=await agentFixture({early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
  try{
   const input=await w.negotiate(next,{anchor:false}),rawBody=Buffer.from(JSON.stringify(input)),writes=w.anchors.writes.length;
   const request={method:'POST',path:'/dacs/v1/commitments/signature',jobId:next,buyer:w.buyer.claim,seller:w.seller.claim,listingPin:w.pin,agreementHash:w.agent.durableSessionOf(next).agreementHash,bodyHash:core.sha256Hex(rawBody)};
@@ -145,7 +145,7 @@ test('signature commitment recovery of a request with no retained attempt proves
  }finally{w.close();}
 });
 test('an unpaid outside buyer only has issued unknown writes inspected; a paid order recovers',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   const jobId=JOBS[0];await w.agent.commit({jobId});let paid=false,reads=0;
   w.config.buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:seller.claim,buyerForJob:()=>w.buyer.address,paymentObserved:()=>paid});

@@ -47,6 +47,8 @@ test('PB-1: a missing payout binding is a payee mismatch', () => {
   assert.equal(boundTermsMismatch(operation(), withoutTerms), 'payee');
 });
 
-test('DV-2: an Agreement pinned to a different Listing is a listing mismatch', () => {
-  assert.equal(boundTermsMismatch(operation(), agreement([binding()], { ...LISTING, contentHash: 'e'.repeat(64) })), 'listing');
-});
+for (const [field, value] of [['listingId', 'TEST-other-listing'], ['version', 2], ['contentHash', 'e'.repeat(64)]]) {
+  test(`DV-2: an Agreement pinned to a Listing with another ${field} is a listing mismatch`, () => {
+    assert.equal(boundTermsMismatch(operation(), agreement([binding()], { ...LISTING, [field]: value })), 'listing');
+  });
+}

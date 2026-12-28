@@ -11,7 +11,7 @@ const payment=w=>({jobId,txHash:HASH,payerPayingKey:w.buyer.claim});
 
 // review rvc C-1 / rvd D-1 / cold-d0e148d F2 / cold2-d0e148d F1 (P2).
 test('read-only recovery authenticates a delivered fixture payment without signing, claiming or writing',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});const delivered=await w.agent.submitPayment(payment(w));assert.equal(delivered.status,'delivered');
   for(const reopen of [false,true]){
@@ -28,7 +28,7 @@ test('read-only recovery authenticates a delivered fixture payment without signi
  }finally{w.close();}
 });
 test('read-only recovery of interrupted fixture payment work completes nothing; a live run then finishes it once',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});const address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);w.anchors.controls.failAfterWrite=address;
   await assert.rejects(w.agent.submitPayment(payment(w)));await w.reopen();
@@ -40,7 +40,7 @@ test('read-only recovery of interrupted fixture payment work completes nothing; 
 });
 // rvd D-1/D-2, cold2-d0e148d F2 (P2): coded reasons that keep the reader's cause.
 for(const failure of ['reader','timeout'])test(`read-only commitment recovery keeps a ${failure} Agreement readback cause`,async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   await w.agent.commit({jobId});const address=core.fixedPriceAgreementLogicalAddress(jobId),cause=failure==='timeout'?new DOMException('TEST read timed out','TimeoutError'):new Error('TEST reader down');
   w.anchors.controls.read=(row,at)=>{if(at===address)throw cause;return row;};
@@ -65,7 +65,7 @@ for(const malformed of ['member','prototype'])test(`native Agreement readback st
 
 // Agreed plan step 4: commitment adoption is validated on a copy and saved once.
 test('a commitment adoption is saved whole or not at all',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   const sign=w.config.signer.sign;let saves=0;
   w.config.signer={...w.config.signer,sign:bytes=>{const text=Buffer.from(bytes).toString();if(text.includes('"kind":"session"')&&text.includes('"commitment":{')&&++saves===2)throw new Error('TEST lost second commitment save');return sign(bytes);}};
