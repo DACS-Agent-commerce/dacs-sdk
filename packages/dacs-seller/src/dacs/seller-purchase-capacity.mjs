@@ -77,7 +77,13 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   }
   const allotment = () => SLOT_UNITS * routes.length;
   journalRoom?.bindOpenOrders(() => liveAllocations().map(({ jobId, slots }) => ({ jobId, openRoutes: Object.keys(slots).filter((route) => slots[route].state === 'open') })));
-  const fitsNewPurchase = () => totals().free >= allotment() && (journalRoom === null || journalRoom.fitsNewOrder());
+  function fitsNewPurchase() {
+    if (totals().free < allotment()) return false;
+    if (journalRoom === null) return true;
+    // Filing reads committed retirement proof and commits to a different database.
+    if (!db.inTransaction) return journalRoom.fitsNewOrder();
+    try { return journalRoom.report().ordersFit > 0; } catch { return false; }
+  }
   function requireWithin() {
     if (!db.inTransaction) throw new TypeError('purchase capacity changes run in the store transaction');
   }

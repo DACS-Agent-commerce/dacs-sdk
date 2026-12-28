@@ -600,8 +600,8 @@ test('a bundle worker that outlives its lease has its late end refused without c
 });
 
 const MAX_EFFECT_ATTEMPTS = 16;
-// Retained payment work without the last hold reason it records, which changes with each recovery.
-const identityOf = (work) => Object.fromEntries(Object.entries(work).filter(([key]) => key !== 'anchorError'));
+// Compare all retained payment work except the two hold reasons that can change during recovery.
+const identityOf = (work) => Object.fromEntries(Object.entries(work).filter(([key]) => key !== 'anchorError' && key !== 'anchorRetryError'));
 
 test('a retained payment that stays held through more lease lapses than the crash limit is never refused as unresolved and still completes', async (t) => {
   const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();

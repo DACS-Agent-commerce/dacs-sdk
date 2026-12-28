@@ -8,6 +8,7 @@ import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, openWireEnvelope, wir
 import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
+import { checkStoredSuspension } from './stored-payment-suspension.mjs';
 
 const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
 
@@ -189,6 +190,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
         if (canonicalize(proof) !== canonicalize(expected)) identityRequired();
         if (proof.expiresAt > wire.now()) return result;
       }
+      checkStoredSuspension(result, payload);
       return { ...result, peerHeader: await auth.sign(payload, result.status, result.text, evidence) };
     } finally { scope?.end(); }
   };
@@ -226,7 +228,9 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
       result = await command(Object.freeze({ rawBody, body, wire, agent,
         dispatchSellerCommand: (input) => dispatchSellerCommand(state, body.requestId, input),
         signCommandAnswer: (input) => signCommandAnswer(state, body, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
-      if (replayOnly) result = await lookupAnswer(body, result);
+      const stored = result;
+      if (replayOnly) result = await lookupAnswer(body, stored);
+      checkStoredSuspension(stored);
     } catch (error) {
       return await unsignedFailure(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);
     }

@@ -113,9 +113,29 @@ the receipt must be present. A pending attempt, including a commitment signature
 with work left for a retry keeps it too. If the order record is missing, the host checks the wire journal for
 completed proposals, commitments, commitment signatures and payments. Any such answer rules out proof of
 nonpayment, as does a `peer_effect_jobs` entry other than the matching `peer_context_admissions` effect.
-The host checks `kit_reservations` separately for outstanding work and retention windows. Retirement keeps reservation
-and hold rows, preserves ownership, and never refunds used purchase units. Completed effects and their context admission
-proofs remain available for retries after restart; retired proofs do not count as active slots.
+The host checks `kit_reservations` separately for outstanding work and retention windows. Retirement preserves ownership
+and the job hold and never refunds used purchase units. Completed effects and their context admission proofs remain available for retries after restart.
+Retired proofs do not count as active slots.
+
+The commitment pass restores saved decisions. Each proven unpaid order returns its place in a transaction of its own,
+started by cleanup or the capacity check. That transaction releases the units, retires the place and replaces the
+`kit_reservations` rows and matching `kit_reservation_results` with one line in `kit_unpaid_order_lines`. Its final
+check covers the complete unpaid proof for this order, the saved answers, the released allocation, completed cleanup
+and that the rows have stopped counting. A payment, payment report, open write or unfinished attempt fails the check.
+If the check does not pass or an error stops it, the whole transaction is rolled back and the order keeps its place,
+units and rows. Other orders are not affected. Later passes leave orders whose places were already returned in their
+existing form, including orders retired by earlier versions.
+
+The line keeps the proof digest and each request's nonce key, operation, request hash and state. A completed answer
+still replays. A nonce stays spent even if another order has a later refusal under the same key. The closure, purchase
+profile and context admission stay. The line uses no unit of maxRecords.
+
+A saved answer or proof that cannot be read during the return keeps the order's place and rows. The seller names the
+order on standard error. Restore its saved records from a verified backup and let cleanup check them again.
+At startup, if a line's request list is unreadable, the seller can hold just that order when the key index and journal
+identify its operation and the store confirms closure, retirement and release. Restore the matching line and index
+together and restart. Missing accounting evidence or a conflicting journal binding keeps readiness false with
+`kit_journal_accounting_mismatch`. Keep the store and journal together and use a version that reads both rows and lines.
 
 A terminal session refuses a fresh proposal or context start with context_session_terminal (409), subject to the
 ownership and closed-job checks above. An accounted retry
@@ -135,7 +155,7 @@ charging.
 Retained accounting rows count against maxRecords; issued challenges count against maxChallenges and context records against maxContextRecords. An accounting row stops
 counting after its request retention window unless it is still reserving or is the first non-refused row for its job
 and route while the job is not retired; once the job has been retired (it has ended, all its work is finished and its
-retention windows have passed) every expired row except a reserving one stops counting. Reservation and hold records remain durable when they stop counting.
+retention windows have passed) every expired row except a reserving one stops counting. Reservation and hold records remain durable when they stop counting, except the reservation rows of a proven unpaid order, which its line replaces.
 
 Nonce retention covers the full minute, with at most 120 new rows per buyer per minute. Cached-effect retries and
 unknown-job state reads insert no rows. Expired completed and no-effect nonces can be reclaimed before new work; the
