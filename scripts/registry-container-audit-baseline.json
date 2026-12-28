@@ -387,13 +387,13 @@
             "check": "engineStrict",
             "finding": "@tufjs/models@5.0.1 at node_modules/@tufjs/models",
             "disposition": "Retain as a #191 transitive dependency finding; production publication remains blocked.",
-            "reason": "The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0 -> @tufjs/models 5.0.1. Both published models 5.x versions require Node 22.22.2 or newer supported majors; pinning 5.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change."
+            "reason": "The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0 -> @tufjs/models 5.0.1. Every recorded models 5.x version requires Node 22.22.2 or newer supported majors; pinning 5.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change."
           },
           {
             "check": "engineStrict",
             "finding": "tuf-js@6.0.1 at node_modules/tuf-js",
             "disposition": "Retain as a #191 transitive dependency finding; production publication remains blocked.",
-            "reason": "The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0. Both published tuf-js 6.x versions require Node 22.22.2 or newer supported majors; pinning 6.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change."
+            "reason": "The packed consumer selects the pinned demosdk -> sigstore ^5.0.0 -> @sigstore/tuf ^5.0.0 -> tuf-js ^6.0.0. Every recorded tuf-js 6.x version requires Node 22.22.2 or newer supported majors; pinning 6.0.0 does not restore Node 20 support. A compatible parent-major change belongs in a separate consumer dependency change."
           },
           {
             "check": "audit",

@@ -92,6 +92,6 @@ describe("baseline evidence preservation", () => {
       expect(baseline.policyFindings[group].length, group).toBeGreaterThan(0);
     }
     expect(createHash("sha256").update(JSON.stringify(baseline.policyFindings)).digest("hex"))
-      .toBe("4a7bbad410ec426192bd3ff9441ce72e43859a82994f22fed5d46be0e4d699e6");
+      .toBe("fd7bbbd3540d73c818564c6dcb8be9ea6d326a9324ad9d468057382f9c03f0bb");
   });
 });

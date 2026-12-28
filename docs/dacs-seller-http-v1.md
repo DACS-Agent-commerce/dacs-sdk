@@ -530,6 +530,22 @@ below):
    be running when another recovers; and reconcile on `recover`. That
    composition is a `not checked` entry in the TP-1 register's composition
    qualification list.
+
+   The journal never prunes its directory, so the host must size the disk for
+   it. Each request that reaches `reserve()` adds one nonce file (`k-`), a
+   repeat of a completed operation included, unless its binding mismatch is
+   found first. Each attempt adds one file (`o-`), its end another (`.end`),
+   and the operation's outcome one more (`.done`). Nonce and attempt files are
+   at most 4 KiB each. End files with an outcome and `.done` files hold the
+   answer's text and are larger for a larger answer. Every file also uses an inode.
+
+   Keep every `k-` and `o-` file, also after a request expires or a job ends.
+   Without its `o-` files an operation runs again as `new`. The packaged seller
+   compares the `k-` files with its own records at start, and can take a missing
+   one for a request that never reached the journal. A crash can leave files
+   whose names start with `tmp-` or `probe-`. The journal does not read them
+   again. They may be deleted, but only while every process that uses the
+   directory is stopped.
 4. `signWireResponse(request, status, text, ctx)`: the kept tuple, before the
    request or the body is read; the retained request's complete shape and hash;
    the lifetime override; the body's size and
