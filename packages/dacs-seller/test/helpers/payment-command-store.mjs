@@ -46,7 +46,7 @@ const commands = source('../../src/dacs/seller-delegated-command.mjs');
 const collaborators = new SyntheticModule(Object.keys(imports), function initialize() {
   for (const [name, value] of Object.entries(imports)) this.setExport(name, value);
 });
-const sources = new Set(['./seller-resume-rows.mjs', './final-command-refusal.mjs', './stored-payment-suspension.mjs', './commitment-replay.mjs']);
+const sources = new Set(['./seller-delegated-payment-rows.mjs', './seller-resume-rows.mjs', './final-command-refusal.mjs', './stored-payment-suspension.mjs', './commitment-replay.mjs']);
 const answers = source('../../src/dacs/delegated-answer.mjs');
 const link = (path) => sources.has(path) || path === './payment-suspension.mjs' ? source(`../../src/dacs/${path.slice(2)}`) : collaborators;
 await commands.link(link);

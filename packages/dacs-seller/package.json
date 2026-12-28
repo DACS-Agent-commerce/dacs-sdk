@@ -27,6 +27,9 @@
   "files": [
     "bin/",
     "src/",
+    "src/dacs/payment-evidence-signed-create.mjs",
+    "src/dacs/seller-delegated-payment-rows.mjs",
+    "src/devnet-demo/artifact-create-release.mjs",
     "templates/",
     "!src/devnet-demo/operator-custody.mjs",
     "!src/devnet-demo/seller-issuance.mjs",

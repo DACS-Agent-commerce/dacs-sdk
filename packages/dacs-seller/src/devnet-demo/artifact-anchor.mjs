@@ -16,7 +16,7 @@ import { createWriteExclusionRule } from './write-exclusion.mjs';
 // CREATE's closing proof, an available account number and fresh approval.
 // The read marks the proven end for the authorized publisher.
 import { deadRefusedCreate, isDeadRefusedCreate, provenUnsignedAbsence } from '../dacs/native-dem-delivery-consumer.mjs';
-import { rpcEnvelope, storageWriteAccountNonce, storageWriteRpcSigner } from './storage-write-recovery.mjs';
+import { rpcEnvelope, storageWriteRpcSigner } from './storage-write-recovery.mjs';
 import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
@@ -26,7 +26,7 @@ import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } f
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { createAnchorProjectionChecker, keptCreates, projectionShapeAdmitted, savedSignatureDomainEntries, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
-import { checkReleasedApproval, confirmationDue, continueJobCreate, resumeSupersededOriginal, retainedJobCreate } from './job-create-continuation.mjs';
+import { confirmationDue, continueJobCreate, resumeSupersededOriginal, retainedJobCreate } from './job-create-continuation.mjs';
 import { reviewPriorWrites } from './prior-source-proofs.mjs';
 import { reconcileUnsentNumber } from './kept-unsent-number.mjs';
 import { approvalsOf, retainedApprovalIncluded, resumeRetainedCreate, unsignedProofOf, withheldCreatesOf } from './retained-resume.mjs';
@@ -36,19 +36,19 @@ import { createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dac
 import { resumeRouteKinds } from '../dacs/explicit-resume.mjs';
 import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 export { LISTING_RESUME_ACTION, refusedBeforeRegister } from './retained-resume.mjs';
-import { MAX_LISTING_CREATES, NEVER_ASKED, RELEASE_NOT_ALLOWED, askedOf, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedCreateOf, signedHashOf } from './retained-create-recovery.mjs';
+import { MAX_LISTING_CREATES, NEVER_ASKED, askedOf, createRetainedCreateRecovery, operationOf, recoveryKeyOf, signedCreateOf, signedHashOf } from './retained-create-recovery.mjs';
 import { assertSavedWrite, savedReplacementAnswer, savedReplacementInput, savedWriteTime, signedReplacementReason } from './saved-replacement.mjs';
 import { UNSIGNED, judgeSigned } from './signed-judge.mjs';
 import { blockingSourceRows, isBlockingWalletLaneRow, isReleasedRow } from './wallet-lane-hold.mjs';
 import { broadcastRejected, publicationSnapshot } from './publication-snapshot.mjs';
 import { deliverySweep } from './delivery-sweep.mjs';
-import { proveCreateEnded } from './create-end-proof.mjs';
+import {
+  fail, HASH, NONCE_READ_LIMITS, nonceAnswer, RELEASE_SEARCH, released, endedByNumber, holdIfNonceUsed, requireStillReleased,
+} from './artifact-create-release.mjs';
 import { DEVNET_AGREEMENT_PROFILE, DEVNET_DEMO_ARTIFACT_KIND, DEVNET_DEMO_ARTIFACT_POLICY, isDevnetDemoTransport } from '../dacs/devnet-source.mjs';
 
 const clone=(v)=>JSON.parse(canonicalize(v));
-const fail=(code,message)=>{throw Object.assign(new Error(message),{code});};
 const exactHash=(v)=>sha256Hex(canonicalize(v));
-const HASH=/^[0-9a-f]{64}$/;
 // A retained intent that provably signed nothing (see signedNothing) reads as
 // a proven absence, so callers publish it again, which asks the wallet again;
 // a 'closing' row with a signed CREATE reads as plain absence.
@@ -62,22 +62,6 @@ const RESEND_UNAUTHORIZED=Object.freeze({status:'rejected',reason:'a resend need
 export const SELLER_WALLET_LANE='seller-wallet';
 // The refusal of a read's resend options, or null when they are usable.
 const resendOptionsRefusal=({resend,authorizeResend})=>typeof resend!=='boolean'?RESEND_OPTION_REFUSED:resend&&typeof authorizeResend!=='function'?RESEND_UNAUTHORIZED:null;
-// The nonce reply has a byte cap before decoding in the source, and a
-// deadline and strict decoded JSON budgets enforced at this boundary.
-const NONCE_READ_LIMITS=Object.freeze({maxBytes:4096,timeoutMs:10_000});
-// The node answers a bare nonce, or exactly {nonce, blockHeight}: the nonce with the block height it was read at.
-const nonceAnswer=(value)=>{
-  if(value===null || typeof value!=='object' || Array.isArray(value)) return {nonce:storageWriteAccountNonce(value),blockHeight:null};
-  // The nonce with a block height is a safe integer, as the wallet journal's fate() requires; a numeric string is not accepted here.
-  const exact=Object.keys(value).length===2 && Number.isSafeInteger(value.nonce) && value.nonce>=0 && Number.isSafeInteger(value.blockHeight) && value.blockHeight>=0;
-  return {nonce:exact?value.nonce:null,blockHeight:exact?value.blockHeight:null};
-};
-// The search of the wallet's history for the transaction that used a lost CREATE's nonce: rows of a page, pages, and the time for all.
-const RELEASE_SEARCH=Object.freeze({limit:20,pages:25,timeoutMs:60_000});
-// Only the CREATE's own proof can release it. A record naming another transaction keeps it held.
-const released=(answer)=>answer?.disposition==='failed' && answer.resolved===true && answer.neverExecuted===true
-  && answer.noResend===true && answer.consumedByHash===undefined && typeof answer.hash==='string' && HASH.test(answer.hash) && Number.isSafeInteger(answer.nonce);
-const endedByNumber=(answer)=>answer?.disposition==='failed' && answer.resolved===true && HASH.test(answer.consumedByHash ?? '');
 
 export function createDevnetDemoArtifactAnchor(options) {
   if(!isDevnetDemoTransport(options.sourceCapability)) throw new TypeError('the explicit devnet demo source capability is required');
@@ -235,28 +219,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   });
   // The transaction the wallet's history names at `nonce`: { status: 'found', hash }, or another status.
   const transactionAt=nonce=>resolveWithDeadline(({signal,limit,pages})=>sourceCapability.chainReader().findTransferAtNonce(owner,nonce,{limit,pages,signal}),RELEASE_SEARCH);
-  // Holds the lost CREATE `hash` once its nonce is used: its bytes are never sent again. Answers null while that nonce is free, else
-  // `observed` once the reason of the hold is kept. The history only names the transaction that used the nonce, for the operator: it
-  // proves nothing about `hash`, which ends only by the source's proof for that hash. A journal error is thrown.
-  async function holdIfNonceUsed(hash,projection,observed) {
-    const {type,nonce}=projection?.content ?? {};
-    if(observed.disposition==='failed' && observed.resolved===false && projection) { await keepReason(hash,projection,Number.isSafeInteger(observed.failure?.blockNumber)?'failed_in_block':'withheld_before_send'); return observed; }
-    if(observed.disposition!=='pending' || type!=='storageProgram' || !Number.isSafeInteger(nonce)) return null;
-    let reason='number_used_read_failed';
-    try {
-      if(await accountNonce()<nonce) return null;
-      if(!Number.isSafeInteger(observed.tries?.count)) reason=RELEASE_NOT_ALLOWED;
-      else {
-        const found=await transactionAt(nonce);
-        reason=found.status!=='found'?'number_used_other_not_found':found.hash===hash?'write_seen_in_history':'number_used_proof_refused';
-      }
-    } catch(error) {
-      for(let cause=error;cause;cause=cause.cause) if(String(cause.code).startsWith('journal')) throw error;
-    }
-    await keepReason(hash,projection,reason);
-    return observed;
-  }
-
   // release: a CREATE whose nonce is used is held with the reason (holdIfNonceUsed) and never resent. Every read that may resend does
   // this first.
   // A resend is off unless asked for, and then only after authorizeResend (the
@@ -269,7 +231,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   async function observeSource(hash,projection,writeProof,{resend=false,release=resend,authorizeResend,currentAuthorization=authorizeResend}={}) {
     if(resend&&typeof authorizeResend!=='function')fail('invalid','a resend needs the caller\'s authorization check');
     const observed=await recovery.readBack(owner,hash,writeProof);
-    const held=release?await holdIfNonceUsed(hash,projection,observed):null;
+    const held=release?await holdIfNonceUsed(hash,projection,observed,accountNonce,keepReason,transactionAt):null;
     if(held) return held;
     if(!await recovery.resendIfEligible(hash,projection,observed,{resend,authorizeResend,currentAuthorization})) return observed;
     return recovery.readBack(owner,hash);
@@ -423,7 +385,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
   // The number is read after the proof, never taken from the ended CREATE: a replacement takes the same one while it is next. Once it is
   // used, the replacement takes the next one only when the wallet's history names a transaction other than the ended CREATEs there.
   async function nextCreateNonce(supersedes) {
-    await requireStillReleased(supersedes);
+    await requireStillReleased(supersedes,resumeParts,snapshot,observeSource,sourceCapability,owner);
     const current=await accountNonce(),priorNonce=supersedes?.transaction.content.nonce;
     if(supersedes && current+1!==priorNonce) {
       if(deliverySweep.active()) fail('indeterminate','the delivery write needs its original account number');
@@ -441,26 +403,6 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       fail('indeterminate',seen.disposition==='included'||released(seen)?'seller nonce RPC has not caught up with retained CREATEs':`a refused seller CREATE requires readback (${seen.disposition})`);
     }
     return current+1;
-  }
-  // Proves for every CREATE a replacement supersedes, by its own hash, that it can never run: right before the replacement is prepared
-  // and again right before it is signed. Otherwise nothing is asked or signed, and the intent stays askable.
-  async function requireStillReleased(supersedes) {
-    if(!supersedes) return;
-    if(deliverySweep.active()&&supersedes.approvalHash) fail('indeterminate','the delivery write needs its closing block');
-    if(supersedes.approvalHash) return checkReleasedApproval(resumeParts,supersedes);
-    const {hash,earlier,transaction}=supersedes;
-    if(earlier===undefined) fail('indeterminate',`the CREATE ${hash} this write replaces was ended by an earlier version because its account number was used, which does not prove that it never runs; it stays held and nothing was signed`);
-    if(!Array.isArray(earlier)||earlier.length+2>MAX_LISTING_CREATES) fail('indeterminate','invalid CREATE history');
-    for(const prior of [...earlier,hash]) {
-      const state=await snapshot(),projection=state.projection(prior);
-      const row=state.unused.has(prior)&&state.sourceRows.find(([key])=>key===`devnet/native-transfer/${prior}`)?.[1];
-      if(!projection||!row) fail('indeterminate','the retained CREATE proof is unavailable');
-      deliverySweep.checkSigned(resumeParts,supersedes,prior,projection);
-      const seen=await observeSource(prior,projection,undefined,{release:!deliverySweep.active()});
-      if(!released(seen)||seen.hash!==prior||seen.nonce!==projection.content.nonce||(prior===hash&&seen.nonce!==transaction.content.nonce))
-        fail('indeterminate',`the CREATE ${prior} this write replaces requires readback (${seen.disposition}); nothing was signed`);
-      await proveCreateEnded({source:sourceCapability,row,signed:projection,address:owner});
-    }
   }
   // True when the source journal retains a signed CREATE of this wallet at `nonce` or later: another writer took the lane.
   async function nonceTakenBySource(nonce) {
