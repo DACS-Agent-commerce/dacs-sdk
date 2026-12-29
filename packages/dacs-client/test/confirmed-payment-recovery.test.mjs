@@ -91,7 +91,7 @@ function startLate(t, input, child) {
     });
     proc.send(input);
     go.wait.then(() => { if (proc.connected) proc.send('go'); });
-    resume.wait.then(() => { if (proc.connected) proc.send('resume'); });
+    if (input.afterNext) resume.wait.then(() => { if (proc.connected) proc.send('resume'); });
   }
   t.after(async () => { go.release(); resume.release(); await task.catch(() => {}); });
   const stopped = task.then(() => { throw new Error('call finished before waiting'); });
@@ -524,8 +524,20 @@ function registerCases() {
       } });
     x.w.native.context.connectionId = owner.currentLocal().connectionId;
     const journal = x.w.native.source.journal;
+    // The purchase fixture calls demos-testnet 'testnet'. Check the actual owner and lease before
+    // adapting just that label. Both calls use the owner's queue, release and fetch unchanged.
+    const context = current => {
+      assert.deepEqual(current, { network: 'demos-testnet', ...owner.currentLocal() });
+      assert.equal(x.pins.network, 'testnet');
+      return { ...current, network: x.pins.network };
+    };
+    const transportOwner = { ...owner, getContext: () => context(owner.getContext()),
+      async acquireConnectionFence(request) {
+        const lease = await owner.acquireConnectionFence(request);
+        return { ...lease, context: context(lease.context) };
+      } };
     const transport = createDevnetAgreementTransport({ expected: x.pins, journal, now: () => NOW,
-      boundary: writingBoundary({ owner, journal }), transportOwner: owner, fetchImpl: owner.fetchImpl });
+      boundary: writingBoundary({ owner, journal }), transportOwner, fetchImpl: owner.fetchImpl });
     const trace = [];
     async function checked(name, run) {
       try {
