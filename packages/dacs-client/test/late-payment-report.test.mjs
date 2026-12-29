@@ -130,7 +130,7 @@ test('a late payment already among eight unresolved hashes delivers once after a
   assert.equal(b.host.counts.evidenceSignatures, 2);
 });
 
-for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessionLifetimeMs: 24 * 60 * MINUTE }]]) test(`with a host that asks for a session until ${host}, a payment included one second before the approval ends is delivered, one at the end or after it is refused, and a request cannot move the end`, async (t) => {
+for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessionLifetimeMs: 24 * 60 * MINUTE }]]) for (const restart of [false, true]) test(`with a host that asks for a session until ${host}, a payment included one second before the approval ends is delivered ${restart ? 'after' : 'without'} a restart, one at the end or after it is refused, and a request cannot move the end`, async (t) => {
   const w = await committedPurchase(t, { world: { ...session, paidHost: { stampedAt: (_kind, now) => now } } }), { b, p } = w, end = protocolOf(b, p).sessionDelegation.payload.expiresAt;
   assert.equal(end, Date.parse(b.stored(p.id).terms.approvalExpiresAt), 'the wallet signed the approval\'s end');
   await loseReport(w, p, { approved: 20, paid: (end - w.start) / MINUTE - 1 / 60 });
@@ -146,7 +146,7 @@ for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessi
     ['one second after the end', withPayment(own, { txHash: after }), { claimed: true, late: null, listed: 'late_payment_after_end' }],
     ['after the end, with another end in the request', withPayment(own, { txHash: after, includedBefore: end + 60 * MINUTE })],
   ]);
-  await b.host.restart();
+  if (restart) await b.host.restart();
   assert.deepEqual(lateIn(await traceOf(b, p)), [atEnd, after].map(txHash => lateRow(withPayment(own, { txHash }), null)));
   assertLateDelivery(await askToEnd(b, withPayment(own, { includedBefore: 0 })), 'the request\'s own end is not read');
   assert.deepEqual(effectsOf(b, p), { ...ONE_OF_EACH, transfers: 3 });
