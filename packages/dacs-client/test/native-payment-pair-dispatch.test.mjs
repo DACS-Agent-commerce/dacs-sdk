@@ -306,6 +306,8 @@ for (const [defect, damage] of [
   });
 }
 
+// Confirmed blocks can be reused on one connection. Each scripted chain is independent.
+let connection = 0;
 const cuts = [
   { fault: 'accepted', split: true }, { fault: 'unaccepted', split: true, unknown: true },
   { fault: 'accepted', unknown: true }, { fault: 'unaccepted' },
@@ -334,7 +336,7 @@ for (const cut of cuts) for (const outcome of ['full window', 'missing block', '
     }
     const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
     const blocks = new Set(), queried = new Set();
-    const relay = openPaymentRelay(view, { async readNode(message, data) {
+    const relay = openPaymentRelay(view, { connectionId: `TEST-restart-${++connection}`, async readNode(message, data) {
       if (message === 'getBlockByNumber' && !data.blockNumber) return;
       if (message === 'getNetworkInfo' && outcome === 'unknown build') return;
       if (message === 'getTransactionStatus' || message === 'getTxByHash') queried.add(data.hash);
