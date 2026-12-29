@@ -357,15 +357,25 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // Returns the network fee it read.
   async function assertBuyerFunds(wallet, price) {
-    let balance, fee;
-    try {
-      [balance, fee] = await Promise.all([chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding }), chain.getTransactionFees({ refuseAdditionalFee: true })]);
-      if (typeof balance !== 'bigint' || balance < 0n || typeof fee !== 'bigint' || fee < 0n) throw new Error('invalid funds read');
-    } catch (error) {
-      if (error?.code === ADDITIONAL_FEE_UNSUPPORTED) throw new OperationError(ADDITIONAL_FEE_UNSUPPORTED, 'The network asks for an additional fee, which the buyer wallet does not pay. The purchase cannot start while it does; no seller write or wallet approval was requested.');
-      // The refusal stays generic; the operator log keeps the cause (kind,
-      // code and message only, with any hex address in the message elided).
-      logger?.warn('buyer_funds_read_failed', { kind: error?.kind ?? null, errorCode: error?.code ?? null, message: String(error?.message ?? error).replace(/0x[0-9a-f]{8,}/gi, '0x…') });
+    // Schedule both reads even if one reader throws before returning a promise.
+    const [funds, fees] = await Promise.allSettled([
+      Promise.resolve().then(() => chain.getAddressBalance(wallet, { encoding: config.demAmountEncoding })),
+      Promise.resolve().then(() => chain.getTransactionFees({ refuseAdditionalFee: true })),
+    ]);
+    const balance = funds.value, fee = fees.value;
+    if (typeof balance !== 'bigint' || balance < 0n || typeof fee !== 'bigint' || fee < 0n) {
+      const refused = fees.status === 'rejected' && fees.reason?.code === ADDITIONAL_FEE_UNSUPPORTED;
+      // A rejected read keeps the reader's own code, including its absence.
+      // Local validation has no reader error code to report.
+      const error = refused ? fees.reason : funds.status === 'rejected' ? funds.reason
+        : fees.status === 'rejected' ? fees.reason : null;
+      const scrub = (text) => text.replace(/0x[0-9a-f]{8,}/gi, '0x…');
+      logger?.warn('buyer_funds_read_failed', {
+        kind: typeof error?.kind === 'string' ? scrub(error.kind) : null,
+        errorCode: typeof error?.code === 'string' ? scrub(error.code) : null,
+        message: scrub(typeof error?.message === 'string' ? error.message : 'invalid funds read'),
+      });
+      if (refused) throw new OperationError(ADDITIONAL_FEE_UNSUPPORTED, 'The network asks for an additional fee, which the buyer wallet does not pay. The purchase cannot start while it does; no seller write or wallet approval was requested.');
       throw buyerFundingError(new OperationError('buyer_balance_unavailable', 'The buyer balance or buyer fees could not be read exactly from the bound chain. Try again after the chain read is available; no seller write or wallet approval was requested.'), { wallet, price, config, network: chain.network });
     }
     // The native wallet bounds CREATE artifacts at 24 KiB, charged per 10 KiB.
