@@ -628,7 +628,9 @@ export async function checkStorageWriteFate({
     const { end, head } = await reachedEnd(closing);
     const listing = progress
       ? await readEveryBlock(signedReference, end, closing, { build: atStart.build, head })
-      : await blocks.scan(signedReference, end, closing, hash);
+      : await blocks.scan(signedReference, end, closing, hash, {
+        proof: JSON.stringify([address, nonce, hash, signedReference, referenceBlock, closing.number, closing.hash]), signal,
+      });
     const own = await ownReplies(listing, end);
     signal.throwIfAborted();
     const unknown = listing.length === 0 && absentThrough(own.status, own.body, head, false);

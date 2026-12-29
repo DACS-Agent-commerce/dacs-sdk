@@ -275,15 +275,16 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
   // A replacement also checks the original operation's suspension. Only this paid job may
   // acknowledge its original's proven end, under the same stop and authorization checks.
   const released = (prior) => {
+    // Let reads finish the exact proof during the gap. A writer may neither
+    // resume the closed operation nor prepare a successor until it is due.
+    if (restart || (active && !confirmationDue(retained, anchor.now()))) {
+      return { answer: held('the next confirmation of the signed CREATE is not due') };
+    }
     if (!publish) return { released: prior, projection };
     if (!paidResume) return { released: prior };
     const { operationId } = scope;
     return { released: prior, resumeClosed: (currentAuthorization) => resumeClosedOperation(anchor, operationId, hash, prior, currentAuthorization) };
   };
-  const replacingCommitment = publish && !restart && artifactKind === 'FinalityCommitmentRecord' && ended && closing && state.unused?.has(hash);
-  if ((ended || closing) && !replacingCommitment && !confirmationDue(retained, anchor.now())) {
-    return { answer: held('the next confirmation of the signed CREATE is not due') };
-  }
   if (ended && !hashes) {
     if (atReplacementLimit(retained.supersedes)) return limitReached();
     if (retained.supersedes) return { answer: held('the replacement CREATE can never run and is not replaced again') };
@@ -299,7 +300,6 @@ async function inspectJobCreate(anchor, retained, { state, publish = false, rese
   if (checkEnd === null) return { answer: held(`the signed CREATE ${hash} awaits chain proof of non-execution on a node with a bounded execution window`) };
   if (checkEnd) {
     const end = await transportEnd(anchor, retained, projection);
-    if (end.released && !replacingCommitment && !confirmationDue(retained, anchor.now())) return { answer: held('the next confirmation is not due') };
     return end.released ? released(end.released) : end;
   }
   if (restart) {

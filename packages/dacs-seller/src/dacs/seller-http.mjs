@@ -35,7 +35,7 @@ import { createRequestPlaces } from './seller-request-places.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { createPaymentDispatch, DispatchedAnswer, SELLER_BACKGROUND_PAYMENTS_MAX } from './seller-payment-dispatch.mjs';
 import { commitmentBody } from './commit-on-signature.mjs';
-import { createPaymentAskTurns } from './payment-ask-turns.mjs';
+import { ASK_LEASE_MARGIN_MS, createPaymentAskTurns } from './payment-ask-turns.mjs';
 import { failureCause, SellerRefusedError, SellerUnavailableError } from './seller-client-failures.mjs';
 export { SELLER_DERIVED_REQUEST_HEADER_MAX_LENGTH } from './seller-delegated-commands.mjs';
 export { sellerFailureAttempt, sellerFailureCause, SellerRefusedError, SellerTlsUnusableError, SellerUnavailableError } from './seller-client-failures.mjs';
@@ -57,8 +57,6 @@ export const refusalMessage = (message, cause) => (cause === undefined ? message
 const MAX_CLIENT_TIMEOUT_MS = 2 ** 31 - 1;
 // How long a wire route waits for the agent's settlement-credit check before it withholds a signed 200.
 const SETTLEMENT_CREDIT_TIMEOUT_MS = 10000;
-// An operator ask of a payment claim ends this long before the attempt's lease, so the claim can still settle and answer `held`.
-const ASK_LEASE_MARGIN_MS = 90_000;
 // How long an order keeps its place in the ask queue between two claims: the length of an attempt's lease.
 const ASK_PLACE_KEPT_MS = 300_000;
 const LOOPBACK_HOSTS = new Set(['localhost', '127.0.0.1', '[::1]', '::1']);

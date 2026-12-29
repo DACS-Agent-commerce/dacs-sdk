@@ -6,6 +6,9 @@ import { APPROVAL_POLL_INTERVAL_MS, SYSTEM_CLOCK } from '../cli/approval-files.m
 import { runWithAskLimit } from '../devnet-demo/create-operation.mjs';
 import { operatorClosingError } from '../devnet-demo/operator-approval.mjs';
 
+// Time left in the payment lease after the operator's answer.
+export const ASK_LEASE_MARGIN_MS = 90_000;
+
 // The payment claim that runs in the current async scope.
 const claims = new AsyncLocalStorage();
 
