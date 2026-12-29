@@ -94,7 +94,9 @@ async function recheckWorld(t, interrupt, readback = (source, req) => source.bin
   chain.later(10);
   const counts = () => ({ signs, confirms: relay.confirms.length, sends: relay.broadcasts.length + w.counters.broadcasts });
   const stages = async () => [(await w.durable.get(lane)).stage, (await w.durable.get(intent)).stage];
-  return { w, p, hash, lane, stages, counts, readbacks };
+  const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent)]);
+  return { w, p, hash, lane, stages, counts, readbacks, chain, rows,
+    cancel: () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId }) };
 }
 
 test('a normal accepted payment keeps the same read, signature and send counts through recheck', async t => {
@@ -121,6 +123,58 @@ for (const restart of [false, true]) {
     assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
   });
 }
+
+test('a repaired withheld payment finishes by its reported hash after restart and can be cancelled', async t => {
+  const { w, p, hash, stages, counts, readbacks, chain, rows, cancel } = await recheckWorld(t, true);
+  assert.deepEqual(await stages(), ['broadcast-started', 'failed']);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+  assert.deepEqual(await stages(), ['failed', 'failed']);
+  assert.deepEqual(readbacks, [hash]);
+  assert.equal(w.sends(), 0);
+  await w.restart();
+  chain.later(1);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.deepEqual((await rows()).map(row => row.closing.block.number), [111, 111]);
+  chain.later(16);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.deepEqual(readbacks, [hash, hash, hash]);
+  assert.ok((await rows()).every(row => row.hash === hash && row.failure.blockNumber === 111 && row.failure.nonceFence === 1));
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.operation(p).status, 'cancelled');
+  assert.equal(w.history(p).at(-1).data.txHash, hash);
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  assert.equal(w.sends(), 0);
+});
+
+test('a late withheld repair stays held one block short and with a missing block at the deadline', async t => {
+  const { w, p, hash, counts, readbacks, chain, rows, cancel } = await recheckWorld(t, true);
+  chain.later(16);
+  assert.equal(chain.head, 126);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+  assert.equal(w.operation(p).status, 'broadcast_reported');
+  const held = await rows();
+  assert.ok(held.every(row => row.hash === hash && row.failure.withheld && row.closing.block.number === 111));
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  chain.later(1);
+  const readNode = w.readNode;
+  let missing = false;
+  w.readNode = (message, data) => {
+    if (message !== 'getBlockByNumber' || data.blockNumber !== 105) return readNode(message, data);
+    missing = true;
+    return Response.json({ result: 200, response: null, require_reply: false, extra: null });
+  };
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(missing, true);
+  assert.deepEqual(await rows(), held);
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  w.readNode = readNode;
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.ok(readbacks.every(value => value === hash));
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  assert.equal(w.sends(), 0);
+});
 
 test('one readback without a saved repair leaves the payment on hold', async t => {
   const { w, p, hash, counts, readbacks, stages } = await recheckWorld(t, true,
