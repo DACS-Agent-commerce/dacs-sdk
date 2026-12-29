@@ -7,13 +7,15 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { reserveEffectRequest } from '../../../dist/wire/envelope.js';
 import { journalStore } from '../../../dist/wire/journal.js';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
+import { paymentReports } from '../src/dacs/refused-payment-reports.mjs';
+import { LatePaymentRefusal } from '../src/dacs/seller-agent.mjs';
 import { createOpenPaymentPass } from '../src/dacs/seller-open-payments.mjs';
 import { asOneRequest, requestChainCheck } from '../src/dacs/request-chain-check.mjs';
-import { SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
+import { createSellerTransportStore, sellerStoreInternals, SellerTransportError } from '../src/dacs/seller-transport-auth.mjs';
 import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const ENDPOINT = 'https://seller.invalid', BUYER = 'did:demos:agent:TEST-buyer', SELLER = 'did:demos:agent:TEST-seller';
@@ -39,19 +41,24 @@ function reportOf(jobId, change = () => {}) {
  * calls, the jobs whose units were released, the parties entered and left, and the operator's log. `ask(body, more)` runs one command
  * and resolves with `{ answer }` or `{ refused }`. The options replace a stand-in each.
  */
-function lateHost(t, { run, gateRefusal = error('seller_session_capability_expired', 408), readback, trackWork, releaseUnits, saveClaim, retainsPaymentClaim = () => false } = {}) {
+function lateHost(t, { run, gateRefusal = error('seller_session_capability_expired', 408), readback, trackWork, releaseUnits, saveClaim, retainsPaymentClaim = () => false, dir } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const seen = { runs: [], released: [], entered: 0, left: 0, log: [], claims: [] };
-  // The late path writes one thing, the transaction claim. Any other statement fails.
+  dir ??= fs.mkdtempSync(join(tmpdir(), 'TEST-late-report-'));
+  const store = createSellerTransportStore({ path: join(dir, 'transport.sqlite'), now: () => NOW });
+  t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
+  const { db, transaction } = sellerStoreInternals(store);
+  // Only the late report and the transaction claim may be written. Never a command row.
   const tx = { assertLease() {}, db: { prepare(sql) {
+    if (sql.startsWith('INSERT INTO kit_late_payment_reports ') || sql.startsWith('UPDATE kit_late_payment_reports SET reason = ? ')) return db.prepare(sql);
     if (sql !== 'INSERT OR IGNORE INTO kit_payment_transactions VALUES (?, ?, ?)') throw new Error('TEST a late report reads and writes no command row');
-    return { run: (...claim) => { seen.claims.push(claim); } };
+    return { run: (...claim) => { seen.claims.push(claim); return db.prepare(sql).run(...claim); } };
   } } };
   t.mock.method(fs, 'write', (_fd, line, done) => { seen.log.push(line); done(null); });
   const agent = { submitLatePayment: (input) => { seen.runs.push(input); return run(input); }, assertSettlementCredit: () => {}, retainsPaymentClaim };
   const wire = { signer: { claim: SELLER }, bootstrap: { enter: () => { seen.entered++; return { end: () => { seen.left++; } }; } },
     readSigner: async () => ({ sign: async () => Buffer.alloc(64, 1) }) };
-  const { command } = createDelegatedCommand({ handle: { registerSchema() {}, transaction: saveClaim ?? (work => work(tx)) },
+  const { command } = createDelegatedCommand({ handle: { registerSchema() {}, transaction: saveClaim ?? (work => transaction(() => work(tx))) },
     hostLease: {}, sessions: { state: () => ({ status: 'live', expiresAt: END }) }, sessionStore: { delegatedDigest: () => HASH },
     capabilities: { requireDelegatedCapability: () => { throw gateRefusal; },
       requirePaymentReadback: readback ?? (({ capability }) => { const jobId = capability.replace('TEST-capability-', ''), { scope } = reportOf(jobId); return { jobId, scope: { ...scope, endpoint: ENDPOINT } }; }) },
@@ -60,7 +67,7 @@ function lateHost(t, { run, gateRefusal = error('seller_session_capability_expir
   const ask = (body, more = {}) => command({ rawBody: Buffer.from(canonicalize(body)), body, wire, agent, explicitResumeScope: null, ...more })
     .then((answer) => ({ answer }), (refused) => ({ refused }));
   const pass = async (ms) => { t.mock.timers.tick(ms); await settle(); };
-  return { ask, seen, pass, gateRefusal, agent };
+  return { ask, seen, pass, gateRefusal, agent, db, dir, store };
 }
 // The outcome of `asked`, or that it still runs, so a report that should have been refused fails its assertion and hangs nothing.
 const now = (asked) => Promise.race([asked, settle().then(() => ({ refused: 'it was started' }))]);
@@ -105,6 +112,54 @@ test('a late report claims its transaction for the order before the chain is rea
   const failing = lateHost(t, { run: async () => DELIVERED, saveClaim: () => { throw new Error('TEST the store cannot be written'); } });
   assert.equal((await failing.ask(reportOf('one'))).refused, failing.gateRefusal);
   assert.deepEqual(failing.seen.runs, []);
+});
+
+test('one open late report holds the order across restart until its transfer is proven to pay someone else', async t => {
+  const body = reportOf('one'), other = reportOf('one', command => { command.body.payload.txHash = 'cd'.repeat(32); });
+  const binding = wireOperationBinding({ ...body.scope, profile: body.delegation.payload.profile });
+  const review = w => paymentReports(w.db, { jobId: 'one', seller: SELLER, binding, view: { state: 'none' } });
+  const first = heldRuns(), w = lateHost(t, { run: first.run }), asked = w.ask(body);
+  await settle();
+  assert.equal(review(w), false);
+  assert.equal((await now(w.ask(other))).refused, w.gateRefusal);
+  assert.deepEqual(w.seen.claims, [claimOf('one', HASH)]);
+  await first.fail('one', error('late_payment_unproven', 408));
+  assert.equal((await asked).refused, w.gateRefusal);
+  w.store.close();
+  t.mock.timers.reset();
+
+  const runs = heldRuns(), next = lateHost(t, { dir: w.dir, run: runs.run });
+  assert.equal((await now(next.ask(other))).refused, next.gateRefusal);
+  assert.deepEqual([next.seen.runs, next.seen.claims], [[], []]);
+  assert.equal(review(next), false);
+  const reason = 'demos-transfer-payee-mismatch';
+  const refused = () => new LatePaymentRefusal('late_payment_unproven', 'refused', 408, { cause: { status: 'rejected', reason } });
+  const retry = next.ask(body);
+  await settle();
+  await runs.fail('one', refused());
+  assert.equal((await retry).refused, next.gateRefusal);
+  const proof = review(next);
+  assert.deepEqual(proof.reports.map(r => [r.claim.tx, r.reason]), [[HASH, reason]]);
+  next.store.close();
+  t.mock.timers.reset();
+
+  const last = lateHost(t, { dir: w.dir, run: runs.run });
+  assert.deepEqual(review(last), proof);
+  const again = last.ask(body);
+  await settle();
+  assert.equal(review(last), false, 'a running read holds even a previously refused transaction');
+  await runs.fail('one', refused());
+  assert.equal((await again).refused, last.gateRefusal);
+  assert.deepEqual(review(last), proof);
+  const foreign = claimOf('two', other.body.payload.txHash);
+  last.db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(...foreign);
+  const different = last.ask(other);
+  await settle();
+  assert.equal(review(last), false, 'the second read holds this order even when another order named the hash first');
+  await runs.fail('one', error('late_payment_unproven', 408));
+  assert.equal((await different).refused, last.gateRefusal);
+  assert.equal(review(last), false);
+  assert.deepEqual(last.db.prepare('SELECT * FROM kit_payment_transactions WHERE tx = ?').raw().get(foreign[0]), foreign);
 });
 
 test('late reports of many orders run at once, one for each order', async (t) => {

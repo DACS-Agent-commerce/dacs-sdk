@@ -11,7 +11,7 @@ import { DACS_SELLER_HTTP_PATHS as paths, wireOperationId } from '@kynesyslabs/d
 export const UNPAID_LINE_TABLE = `
   CREATE TABLE IF NOT EXISTS kit_unpaid_order_lines (jobId TEXT PRIMARY KEY, proof TEXT NOT NULL, requests TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS kit_unpaid_keys (key BLOB PRIMARY KEY, jobId TEXT NOT NULL REFERENCES kit_unpaid_order_lines(jobId)) WITHOUT ROWID;
-  -- Why each reported payment did not count, by the request's nonce key: the deleted rows held the saved rejection.
+  -- Why each reported payment did not count, by nonce key or by order and transfer for a late report.
   CREATE TABLE IF NOT EXISTS kit_unpaid_reports (key TEXT PRIMARY KEY, jobId TEXT NOT NULL REFERENCES kit_unpaid_order_lines(jobId), tx TEXT NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS kit_unpaid_totals (id INTEGER PRIMARY KEY CHECK (id = 1), requests INTEGER NOT NULL);
   CREATE TRIGGER IF NOT EXISTS kit_index_unpaid_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
@@ -84,7 +84,9 @@ export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, 
     try {
       if (reports) {
         const view = inspect({ jobId, seller, path: paths.payments });
-        if (view?.state !== 'ended' || view.delivered || !isDeepStrictEqual(reports, paymentReports(db, { jobId, seller, binding: reports.binding, view }))) return false;
+        // Late reports alone leave the wire untouched. Recheck that no wire request has appeared.
+        if ((view?.state !== 'ended' && !(view?.state === 'none' && reports.view.state === 'none')) || view.delivered
+          || !isDeepStrictEqual(reports, paymentReports(db, { jobId, seller, binding: reports.binding, view }))) return false;
       }
       written = writeLine(db, retained, jobId, seller, proof, views, reports);
       return written;
@@ -100,6 +102,7 @@ function writeLine(db, retained, jobId, seller, proof, views, reports) {
   const rows = db.prepare('SELECT key, operationId, route, requestHash, state FROM kit_reservations WHERE jobId = ? ORDER BY rowid').all(jobId);
   if (!reports && (rows.some(row => row.route === paths.payments)
     || get('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?', jobId)
+    || get('SELECT 1 FROM kit_late_payment_reports WHERE jobId = ?', jobId)
     || (get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'")
       && get('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?', jobId, paths.payments)))) return false;
   if (rows.length === 0 || !isHash(proof)

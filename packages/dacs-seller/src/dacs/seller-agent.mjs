@@ -82,6 +82,7 @@ export class SellerAgentError extends Error {
 }
 
 class OpenCommitmentError extends SellerAgentError {}
+export class LatePaymentRefusal extends SellerAgentError {}
 
 // What the native profile reads and writes instead of a fixture substrate.
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
@@ -3128,7 +3129,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!session.nativeEvidenceWork) {
       // The buyer's money can still have reached this seller, so the operator sees the transfer although the report is not taken.
       if (late.refused === 'late_payment_after_end') await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: paymentTxHash(payment.txHash), at: now(), code: late.refused }));
-      refuseLate(late.refused ?? 'late_payment_unproven');
+      // Keep the intake answer for accounting only. The buyer still gets the same expired capability refusal.
+      const cause = late.refused === 'late_payment_other_order'
+        ? refusedPayment({ reason: 'settlement-identity-replay' }, payment.txHash, jobId) : answer;
+      throw new LatePaymentRefusal(late.refused ?? 'late_payment_unproven', 'the late payment report is not taken', 408, { cause });
     }
     return answer;
   }

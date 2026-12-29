@@ -14,6 +14,19 @@ const PROVES_OTHER = new Set(['demos-transfer-payee-mismatch', AMOUNT_MISMATCH, 
 const rejected = answer => answer?.status === 'rejected' && PROVES_OTHER.has(answer.reason);
 const path = paths.payments;
 
+// A late report has no wire nonce. Keep its own order held even if another order first named the hash.
+export function startLateReport(db, { jobId, txHash }, binding) {
+  const saved = db.prepare(`INSERT INTO kit_late_payment_reports SELECT ?, ?, ?, NULL
+    WHERE NOT EXISTS (SELECT 1 FROM kit_late_payment_reports WHERE jobId = ? AND reason IS NULL AND tx <> ?)
+    ON CONFLICT(jobId, tx) DO UPDATE SET reason = NULL WHERE binding = excluded.binding`).run(jobId, txHash, binding, jobId, txHash);
+  return saved.changes === 1;
+}
+
+export function recordLateRefusal(db, { jobId, txHash }, answer) {
+  if (rejected(answer)) db.prepare('UPDATE kit_late_payment_reports SET reason = ? WHERE jobId = ? AND tx = ? AND reason IS NULL')
+    .run(answer.reason, jobId, txHash);
+}
+
 export function recordPaymentRefusal(db, request, attempt, txHash, text) {
   const answer = JSON.parse(text);
   if (!rejected(answer)) return;
@@ -42,8 +55,11 @@ export function paymentReports(db, { jobId, seller, binding, view }) {
   const commands = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get()
     ? db.prepare('SELECT * FROM delegated_command_requests WHERE jobId = ? AND route = ? ORDER BY rowid').all(jobId, path) : [];
   const rows = db.prepare('SELECT * FROM kit_reservations WHERE jobId = ? AND route = ? ORDER BY key').all(jobId, path);
-  if (view.state === 'none') return claims.length || commands.length || rows.length ? false : null;
-  if (view.state !== 'ended' || view.binding !== binding || view.superseded !== 0 || !rows.length || view.attempt !== rows.length - 1) return false;
+  const late = db.prepare('SELECT * FROM kit_late_payment_reports WHERE jobId = ? ORDER BY tx').all(jobId);
+  if (view.state === 'none') {
+    if (commands.length || rows.length) return false;
+    if (!late.length) return claims.length ? false : null;
+  } else if (view.state !== 'ended' || view.binding !== binding || view.superseded !== 0 || !rows.length || view.attempt !== rows.length - 1) return false;
   const operationId = wireOperationId({ jobId, seller, path });
   const archived = new Map(), hashes = new Set(), attempts = new Set();
   for (const command of commands) {
@@ -54,6 +70,13 @@ export function paymentReports(db, { jobId, seller, binding, view }) {
   const claimOf = db.prepare('SELECT * FROM kit_payment_transactions WHERE tx = ?');
   const attemptOf = db.prepare('SELECT a.*, x.result FROM kit_payment_attempts a LEFT JOIN kit_reservation_results x USING(key) WHERE a.key = ?');
   const reports = [];
+  for (const { tx, reason, binding: held } of late) {
+    const claim = claimOf.get(tx);
+    if (held !== binding || !PROVES_OTHER.has(reason) || !/^[0-9a-f]{64}$/.test(tx)
+      || !claim || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })) return false;
+    reports.push({ saved: { key: sha256Hex(canonicalize({ jobId, binding, tx })) }, claim, reason });
+    hashes.add(tx);
+  }
   for (const row of rows) {
     const saved = attemptOf.get(row.key), command = archived.get(row.key);
     if (row.operationId !== operationId || saved?.binding !== binding || !Number.isSafeInteger(saved.attempt)
