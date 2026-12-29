@@ -129,7 +129,7 @@ it("gives a real Agent's queued request its full socket deadline", async () => {
   const blocker = request(options); blocker.on("response", reply => reply.resume()); await once(blocker, "socket");
   const queued = transport.request(options);
   const completed = new Promise<Buffer>((resolve, reject) => { queued.on("error", reject); queued.on("response", async reply => {
-    const chunks: Buffer[] = []; for await (const chunk of reply) chunks.push(chunk); resolve(Buffer.concat(chunks));
+    try { const chunks: Buffer[] = []; for await (const chunk of reply) chunks.push(chunk); resolve(Buffer.concat(chunks)); } catch (error) { reject(error); }
   }); });
   queued.end();
   try {

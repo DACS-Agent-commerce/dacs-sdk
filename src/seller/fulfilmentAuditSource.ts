@@ -432,9 +432,12 @@ export const SELLER_FULFILMENT_VET_MODES = Object.freeze({
 export type SellerFulfilmentVetMode =
   (typeof SELLER_FULFILMENT_VET_MODES)[keyof typeof SELLER_FULFILMENT_VET_MODES];
 
+/** The Vet mode of a fulfilment call that names none. */
+export const DEFAULT_SELLER_FULFILMENT_VET_MODE: SellerFulfilmentVetMode = SELLER_FULFILMENT_VET_MODES.counterparty;
+
 /** Resolve a Vet mode option: `undefined` is `counterparty`, a supported name itself, else `null` (refuse). */
 export function sellerFulfilmentVetModeOf(value: unknown): SellerFulfilmentVetMode | null {
-  if (value === undefined) return SELLER_FULFILMENT_VET_MODES.counterparty;
+  if (value === undefined) return DEFAULT_SELLER_FULFILMENT_VET_MODE;
   return Object.values(SELLER_FULFILMENT_VET_MODES).find((mode) => mode === value) ?? null;
 }
 

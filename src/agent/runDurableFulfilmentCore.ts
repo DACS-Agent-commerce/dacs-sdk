@@ -21,7 +21,7 @@ import {
 } from "../seller/paymentIntake.js";
 import {
   SELLER_FULFILMENT_AUDIT_SOURCE_COMMITMENT_SEPARATOR,
-  SELLER_FULFILMENT_VET_MODES,
+  DEFAULT_SELLER_FULFILMENT_VET_MODE,
   isSellerFulfilmentAuditSource,
   isSellerFulfilmentSessionRecord,
   sellerFulfilmentRetainedVetModeViolation,
@@ -1727,7 +1727,7 @@ class DurableCoordinator {
     // Every replay, handle projection and resume runs after establishment, so one check here keeps
     // retained Vet provenance of the other mode from being continued.
     const vetModeViolation = sellerFulfilmentRetainedVetModeViolation(
-      authority.handoff.auditSource, this.#deps.vetMode ?? SELLER_FULFILMENT_VET_MODES.counterparty);
+      authority.handoff.auditSource, this.#deps.vetMode ?? DEFAULT_SELLER_FULFILMENT_VET_MODE);
     if (vetModeViolation) throw new VetModeMismatchError(vetModeViolation);
     if (this.#authority) {
       if (!exact(this.#authority.binding, authority.binding) ||

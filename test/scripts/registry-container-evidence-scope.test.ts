@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { describe, expect, it } from "vitest";
 const root = resolve(import.meta.dirname, "../..");
@@ -14,6 +15,16 @@ describe("captured evidence scope", () => {
       expect(readme).not.toContain("28 lock entries");
     }
     if (!existsSync(join(root, "scripts/registry-container-audit-baseline.md"))) expect(readme).not.toContain("companion Markdown");
+  });
+  it("lists the digest of every file, and only the two filtered files differ from it", () => {
+    const readme = readFileSync(join(fixture, "README.md"), "utf8");
+    expect(readme).toMatch(/engine scan's\s+evaluated-package count/);
+    expect(readme).toMatch(/production-image scan, which reports itself incomplete/);
+    const recorded = new Map([...readme.matchAll(/^- `([^`]+)`: `([0-9a-f]{64})`$/gm)].map(([, name, digest]) => [name, digest]));
+    const files = readdirSync(fixture).filter(name => name !== "README.md").sort();
+    expect([...recorded.keys()].sort()).toEqual(files);
+    const changed = files.filter(name => createHash("sha256").update(readFileSync(join(fixture, name))).digest("hex") !== recorded.get(name));
+    expect(changed).toEqual(["generated-package-lock.json", "runtime-image-inventory.json"]);
   });
   it("keeps the narrow replay free of unused future-stage scaffolding", () => {
     const result = spawnSync(process.execPath, ["node_modules/typescript/bin/tsc", "--noEmit", "--noUnusedLocals", "--module", "NodeNext",

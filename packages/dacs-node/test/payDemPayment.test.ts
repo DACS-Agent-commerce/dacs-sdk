@@ -1945,8 +1945,8 @@ describe("native DEM buyer payment track", () => {
       return;
     }
     expect(walletReconcile).toHaveBeenCalledTimes(1);
-    // The policy names the wallet bare; the reconciled reservation keeps that spelling.
-    expect(walletReconcile.mock.calls[0]?.[0]).toMatchObject({ wallet: PAYER });
+    // The policy was given the bare wallet; the reconciled reservation names its canonical form.
+    expect(walletReconcile.mock.calls[0]?.[0]).toMatchObject({ wallet: PAYER_WALLET });
     expect(publishNotice).toHaveBeenCalledWith(expect.objectContaining({
       notice: expect.objectContaining({ settlement: {
         ok: true,

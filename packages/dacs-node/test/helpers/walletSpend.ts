@@ -1,4 +1,5 @@
 import {
+  canonicalWalletSpendWalletV1,
   createInMemoryWalletSpendStateStore,
   createWalletSpendAuthorityV1,
   type WalletSpendAuthorityV1,
@@ -11,7 +12,8 @@ import {
 /**
  * Test seam for payment-track tests whose subject is the outer coordinator,
  * not wallet policy arithmetic. Dedicated wallet-authority tests use the real
- * implementation and durable stores. `wallet` is the spelling the policy names.
+ * implementation and durable stores. As in the real authority, the policy names the
+ * canonical wallet; a test name that is no wallet stays as given.
  */
 export function createPermissiveTestWalletSpendAuthorityV1(
   wallet = "test-wallet",
@@ -19,7 +21,7 @@ export function createPermissiveTestWalletSpendAuthorityV1(
   const policy: Readonly<WalletSpendPolicyV1> = Object.freeze({
     policyVersion: "1",
     policyId: "test-only-permissive-wallet-authority",
-    wallet,
+    wallet: canonicalWalletSpendWalletV1(wallet) ?? wallet,
     chainId: "test-chain",
     maximumConcurrentEffects: 1,
     maximumRetainedReservations: 1,
