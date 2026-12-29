@@ -848,6 +848,31 @@ for (const count of [1, 400]) test('the complete lookup also closes a failed CRE
   assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
 });
 
+for (const [when, change] of [['after the first page', 1], ['before the second page', 2]]) {
+  test('a connection change ' + when + ' holds the failed CREATE even if the original connection returns', async t => {
+    const { w, seen } = persistentNamesakes(t, 1);
+    const { id, intent, lane } = await failedOrder(t, { w });
+    const held = await w.journal.get(lane);
+    seen.pages.length = 0;
+    seen.programs = Array.from({ length: 51 }, (_, n) => ({ storageAddress: 'stor-' + (n + 1).toString(16).padStart(40, '0'), programName: 'other' }));
+    // The world uses its original connection except for one context read between pages.
+    let checks = 0;
+    Object.defineProperty(w, 'connectionId', { get() {
+      return seen.pages.length === 1 && ++checks === change ? 'TEST-second-connection' : undefined;
+    } });
+    await w.recheck(id);
+    assert.ok(checks >= change);
+    assert.deepEqual(seen.pages, [0]);
+    assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
+    assert.deepEqual(await w.journal.get(lane), held);
+    assert.deepEqual(w.events(id, event), []);
+    await w.recheck(id);
+    assert.equal((await w.journal.get(intent)).stage, 'failed');
+    assert.equal(w.events(id, event).length, 1);
+    assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+  });
+}
+
 test('a lost GET cannot close a failed CREATE through an empty owner list', async t => {
   const { w, seen } = persistentNamesakes(t, 1);
   const { id, intent } = await failedOrder(t, { w });

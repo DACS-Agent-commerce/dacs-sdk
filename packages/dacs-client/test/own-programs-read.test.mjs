@@ -99,8 +99,14 @@ test('the byte budget counts the original JSON of every owner page', async t => 
   assert.deepEqual((await w.read({ owner: OWNER }, { maxBytes: size })).response, programs);
 });
 
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 test('a second order reads the name index during a 21-page scan on the real source lock', async t => {
-  const w = sourceReadWorld(t), programs = list(MOST), first = Promise.withResolvers(), requests = [];
+  const w = sourceReadWorld(t), programs = list(MOST), first = deferred(), requests = [];
   w.node.intercept = async row => {
     const { message, data } = row.body?.params[0] ?? {};
     if (message === 'searchStoragePrograms') {

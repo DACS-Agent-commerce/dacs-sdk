@@ -624,13 +624,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return answer.response;
   };
   // Failure recovery already holds the journal lock and connection fence. Do not reacquire them via observe.
-  const failedOwnerList = async (owner, excluded) => {
+  const failedOwnerList = connectionId => async (owner, excluded) => {
+    const checkConnection = async () => {
+      if(!connectionId || (await context()).connectionId !== connectionId) fail('indeterminate','the storage lookup connection changed');
+    };
     const result = await readOwnerPrograms(owner,SOURCE_READ_MAX_BYTES,async (data,remaining)=>{
       const body = { method:'nodeCall', params:[{ message:OWN_PROGRAMS_MESSAGE, data }] };
-      await context();
-      const answer = checkedRead(body,await fetchBoundedJson(pinned.endpoint,{ method:'POST', body, fetchImpl,
-        timeoutMs, maxBytes:remaining, expectedOrigin:new URL(pinned.endpoint).origin }));
-      return { answer, bytes:responseBytesOf(answer) };
+      await checkConnection();
+      try {
+        const answer = checkedRead(body,await fetchBoundedJson(pinned.endpoint,{ method:'POST', body, fetchImpl,
+          timeoutMs, maxBytes:remaining, expectedOrigin:new URL(pinned.endpoint).origin }));
+        return { answer, bytes:responseBytesOf(answer) };
+      } finally { await checkConnection(); }
     },[],excluded);
     return result.response;
   };
@@ -1800,7 +1805,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
         const binding=await binder.recover(r.networkBinding);
         const reads={pins:pinned,binding,context,node,readStatus,failedInBlock,verifiedInclusion,failedStorageWrite,kept};
-        if(order) return releaseFailedAgreement(order,{ ...reads,journal,row:r,latest,closeUnrun,fetchImpl,timeoutMs,failedOwnerList,recover:()=>binder.recover(r.networkBinding),
+        if(order) return releaseFailedAgreement(order,{ ...reads,journal,row:r,latest,closeUnrun,fetchImpl,timeoutMs,failedOwnerList:failedOwnerList(binding.connectionId),recover:()=>binder.recover(r.networkBinding),
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
