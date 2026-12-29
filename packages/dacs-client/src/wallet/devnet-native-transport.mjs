@@ -602,9 +602,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       || !known.every((address) => PROGRAM_ADDRESS.test(address))) fail('invalid_params','the programs of one native address are read, with at most 1000 known ones');
     return tracked(async()=>{
       try {
+        let first = true;
         return await readOwnerPrograms(owner,maxBytes,async (data,remaining)=>{
-          // The durable journal polls every 20 ms. Give a waiting order a turn outside both lock and fence.
-          if(data.offset) await new Promise(resolve=>setTimeout(resolve,25));
+          signal?.throwIfAborted();
+          // The durable journal polls every 20 ms. A restart or one-row overlap can also ask at zero.
+          if(!first) await new Promise(resolve=>setTimeout(resolve,25));
+          first = false;
           signal?.throwIfAborted();
           const answer = await read({ method:'nodeCall', params:[{ message:OWN_PROGRAMS_MESSAGE, data }] },remaining);
           return { answer, bytes:responseBytesOf(answer) };

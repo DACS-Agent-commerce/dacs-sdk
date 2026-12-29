@@ -21,7 +21,7 @@ const evidence = paymentEvidenceAddress(agreement.jobId, 'demos-native:DEM', 2);
 const { network, chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
 const expected = { network, chainIdentity, pinVersion, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
 
-function sellerReads(t, count, namesakes = 0) {
+function sellerReads(t, count, namesakes = 0, onPage) {
   const programs = Array.from({ length: count }, (_, n) => ({
     owner: seller.address, storageAddress: 'stor-' + n.toString(16).padStart(40, '0'), programName: 'other-' + n,
   }));
@@ -35,6 +35,7 @@ function sellerReads(t, count, namesakes = 0) {
     const { message, data } = JSON.parse(body).params[0];
     calls.push({ message, data });
     if (message === 'getBlockByNumber') return answer({ number: 0, status: 'confirmed', hash: chainIdentity, content: {} });
+    if (message === 'getStorageProgramsByOwner') await onPage?.(data);
     if (message === 'getStorageProgramsByOwner') return answer(programs.filter(r => r.owner === data.owner).slice(data.offset, data.offset + data.limit));
     assert.equal(message, 'searchStoragePrograms');
     const foreign = Array.from({ length: namesakes }, (_, n) => ({ storageAddress: 'stor-' + (2000 + n).toString(16).padStart(40, '0'), programName: data.query }));
@@ -47,6 +48,7 @@ function sellerReads(t, count, namesakes = 0) {
   t.after(() => transport.close());
   const identity = { binding: { profile: { chainIdentity }, localDigest: 'TEST-local' }, observeIdentity: async () => chainIdentity };
   const { sessionAdmission } = createNodeChainReaders({ claim: () => seller.claim, chain: () => ({ transport, ...identity, clock: { now } }) });
+  if (onPage) return sessionAdmission;
   const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: expected.endpoint, sourceCapability: transport, ...identity, now });
   return async logicalAddress => {
     calls.length = gets.length = 0;
@@ -99,5 +101,26 @@ for (const when of ['before', 'during', 'after approval']) {
     } else await assert.rejects(ask(), { code: 'connection_changed' });
     assert.equal(reads, when === 'before' ? 0 : 1);
     assert.equal(wallet.signatures, 0);
+  });
+}
+
+for (const surface of [true, false]) for (const timeout of [false, true]) {
+  test((surface ? 'surface' : 'direct marker') + ' stops owner pagination on ' + (timeout ? 'deadline' : 'caller abort'), async t => {
+    const controller = new AbortController(), reason = new Error('TEST stop marker'), offsets = [];
+    let release;
+    const pending = new Promise(resolve => { release = resolve; });
+    const admission = sellerReads(t, 51, 1, ({ offset }) => {
+      offsets.push(offset);
+      if (!timeout) controller.abort(reason);
+      return pending;
+    });
+    const options = { signal: controller.signal, timeoutMs: timeout ? 400 : 5000 };
+    const call = () => surface
+      ? admission.readRevocationSurfaces({ listingPin, jobId: agreement.jobId }, options)
+      : admission.readRevocationMarker({ kind: 'storage-program', locator: marker }, options);
+    await assert.rejects(asOneRequest(call), error => timeout ? /within 400 ms/.test(error.message) : error === reason);
+    release();
+    await new Promise(resolve => setTimeout(resolve, 150));
+    assert.deepEqual(offsets, [0]);
   });
 }
