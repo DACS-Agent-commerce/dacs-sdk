@@ -634,6 +634,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   const buyerPayment = row => row.signedTransaction?.content?.type === 'native' && row.signedTransaction.hash === row.hash
     && row.signedTransaction.content.data?.[1]?.nativeOperation === 'send' && (RESENDABLE_STAGES.has(row.stage) || closedEnd(row) !== null);
+  // This payment's saved never-executed proof, on the build that closed it. A later build or a repeated drop does not undo it.
+  const endedPayment = row => provenEnd(row,row.signedTransaction,pinned,row.signedTransaction.content.nonce) && row.failure.usedByFailure === undefined;
   // A local drop can start closing only after the signed window and a current search for these same bytes.
   async function closingDrop(hash, answer, row, options) {
     const last = lastRunBlock(row.signedTransaction.content.reference_block, row.storageWriteReferenceBlock);
@@ -1796,7 +1798,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
-        const status=await readStatus(hash,undefined,lostArtifact || (kept && buyerPayment(r)) ? r : undefined);
+        const status=await readStatus(hash,undefined,lostArtifact || (kept && buyerPayment(r) && !closedEnd(r)) ? r : undefined);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
@@ -2519,6 +2521,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Only a retained purchase can ask for locked readback. Passive and seller observations stay unchanged.
           if(purchase && retained && buyerPayment(issued) && envelope.response?.state==='dropped') {
             dropped=true;
+            if(endedPayment(issued)) return {state:'unknown'};
             return closingDrop(hash,envelope,issued,{signal}).then(ready=>({state:ready?'unknown':'pending'}));
           }
           return envelope.response;

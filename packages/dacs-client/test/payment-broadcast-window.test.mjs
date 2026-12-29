@@ -200,6 +200,98 @@ test('a permanently dropped payment waits through restart and every window block
   } finally { await relay.transport.close(); }
 });
 
+// The node keeps reporting the drop. `node.version` is its build now, and `node.failing` lists the reads it refuses.
+async function dropAcrossBuilds(world) {
+  reportDrop(world);
+  const { chain } = world, { reply } = chain, node = { version: undefined, failing: [], asked: [] };
+  const info = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  chain.reply = (message, data) => {
+    node.asked.push(message);
+    if (node.failing.includes(message)) return { result: 500, response: null, extra: null, require_reply: false };
+    if (message === 'getNetworkInfo' && node.version) return { ...info, response: { ...info.response, nodeVersion: { version: node.version } } };
+    return reply(message, data);
+  };
+  return node;
+}
+
+async function endedByDrop(t) {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
+  chain.later(11);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  chain.later(16);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.33'));
+  return { ...world, node };
+}
+
+for (const version of ['0.9.8', 'TEST-unknown']) {
+  test(`a payment ended by its proof is still cancelled when the node moves to build ${version} and repeats the drop`, async t => {
+    const { w, p, node, rows, cancel } = await endedByDrop(t), saved = await rows();
+    node.version = version;
+    await w.restart();
+    const { operation, verification } = await w.recheck(p);
+    assert.deepEqual([operation.status, verification.outcome], ['payment_uncertain', 'never_executed']);
+    assert.match(verification.nextStep, /cannot run/);
+    assert.deepEqual(await rows(), saved);
+    assert.equal((await cancel()).cancelled, true);
+    assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+    assert.equal(w.sends(), 0);
+    assert.equal(w.operation(await w.issue('TEST-next', { createNonce: 2 })).status, 'payment_handoff');
+  });
+}
+
+test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
+  const { w, p, node, rows, scope, cancel } = await endedByDrop(t), [lane, saved] = await rows();
+  const { failure, ...open } = lane;
+  await w.durable.put(scope.lane, { ...open, stage: 'broadcast-answered' });
+  node.version = '0.9.8';
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.deepEqual(await rows(), [lane, saved]);
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+});
+
+test('after a build change a repeated drop holds a payment whose proof is unfinished or not its own', async t => {
+  const open = await issued(t, 'broadcast-answered'), moved = await dropAcrossBuilds(open);
+  open.chain.later(11);
+  assert.equal((await open.w.recheck(open.p)).verification.outcome, 'awaiting_inclusion');
+  moved.version = '0.9.8';
+  open.chain.later(40);
+  assert.equal((await open.w.recheck(open.p)).verification.outcome, 'awaiting_inclusion');
+  assert.ok((await open.rows()).every(row => row.stage === 'broadcast-answered' && row.closing.block.number === 111));
+  await assert.rejects(open.cancel(), { code: 'invalid_state' });
+
+  const { w, p, node, rows, scope, intent, cancel } = await endedByDrop(t), [lane, saved] = await rows();
+  node.version = '0.9.8';
+  const { build, ...unnamed } = saved.closing;
+  for (const [outcome, change] of [['chain_unavailable', { failure: { ...saved.failure, blockNumber: saved.failure.blockNumber + 1 } }],
+    ['awaiting_inclusion', { failure: { ...saved.failure, nonceFence: saved.failure.nonceFence + 1 } }], ['chain_unavailable', { closing: unnamed }],
+    ['chain_unavailable', { closing: { build, block: null } }], ['chain_unavailable', { networkBinding: { ...saved.networkBinding, pinVersion: 'other' } }]]) {
+    const damaged = { ...saved, ...change };
+    await w.durable.put(intent, damaged);
+    await w.durable.put(scope.lane, damaged);
+    assert.equal((await w.recheck(p)).verification.outcome, outcome, JSON.stringify(change));
+    assert.equal((await cancel()).cancelled, false);
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.deepEqual(await rows(), [damaged, damaged]);
+  }
+  await w.durable.put(intent, saved);
+  await w.durable.put(scope.lane, lane);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.equal(w.sends() + open.w.sends(), 0);
+});
+
+test('reading back an ended payment asks for no head, build or body when the drop is repeated', async t => {
+  const { node, read, rows, request } = await endedByDrop(t), saved = await rows();
+  node.failing = ['getLastBlockNumber', 'getNetworkInfo', 'getTxByHash'];
+  node.asked.length = 0;
+  const { hash, disposition, resolved, neverExecuted, noResend } = await read();
+  assert.deepEqual([hash, disposition, resolved, neverExecuted, noResend], [request.hash, 'failed', true, true, true]);
+  assert.ok(node.asked.includes('getTransactionStatus'));
+  assert.deepEqual(node.failing.filter(message => node.asked.includes(message)), []);
+  assert.deepEqual(await rows(), saved);
+});
+
 test('a dropped payment later found in a window block settles the original handoff once', async t => {
   const world = await issued(t, 'broadcast-started'), { w, p, chain, request, rows } = world;
   reportDrop(world);
