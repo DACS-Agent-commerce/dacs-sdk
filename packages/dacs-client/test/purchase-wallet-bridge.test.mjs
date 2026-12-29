@@ -3803,6 +3803,60 @@ test('a keyless reader finishes an exact closed request after the second deliver
     [closedRow(requestHash), ['handoff-never-signed'], expected, NONE]);
 });
 
+// In client6-g4 the row could close before the purchase event or the final plan write.
+// The issued plan had no claim binding and the closed row retained no request ID.
+for (const saved of [false, true]) for (const keyless of [true, false]) {
+  test(`a ${keyless ? 'keyless reader' : 'sending session'} resumes g4 retirement interrupted ${saved ? 'after' : 'before'} the purchase outcome`, async t => {
+    const p = await endedWithRow(t, closedRow), { db, path, op } = p.purchase.share;
+    const issued = { ...p.before }, row = p.purchase.get(), { protocol } = row.state;
+    delete issued.agreementClaim;
+    assert.equal('pendingTakenRequestId' in issued, false);
+    await p.w.journal.put(planKey(issued), issued);
+    db.prepare("UPDATE agreement_delivery SET state = 'own-wallet' WHERE operation_id = ?").run(op.id);
+    const outcome = { stage: protocol.stage, logicalAddress: issued.logicalAddress, agreementHash: issued.hash, reason: 'handoff-never-signed' };
+    if (saved) p.purchase.ops.transition(op.id, row.status, row.status, {
+      state: { protocol: { ...protocol, walletAnchor: null, revision: protocol.revision + 1, progressGeneration: protocol.progressGeneration + 1 } },
+      event: 'protocol_wallet_anchor_not_issued', data: outcome,
+    });
+    assert.deepEqual(countsOf(p), NONE);
+    db.close();
+    await p.w.close();
+
+    const share = { ...openPurchase(t, path), op }, delivery = hostDelivery(share);
+    const world = await paidWalletWorld(t, {}, { path: p.w.path }, p.w.options.keystorePath);
+    const { journal } = world.w, sourceCapability = keyless ? await keylessSource(journal) : world.walletAgreement.sourceCapability;
+    if (keyless) t.after(() => sourceCapability.close());
+    let reads = 0;
+    const readAgreementDelivery = request => {
+      assert.equal(inTransaction(share.db), true);
+      reads++;
+      return delivery.read(request);
+    };
+    const purchase = purchaseService(t, { ...world.walletAgreement, sourceCapability, readAgreementDelivery,
+      bridgeFor: () => assert.fail('requested another wallet') }, p.input, { share });
+    const service = purchasesFor(purchase), plan = () => journal.get(planKey(issued)), closed = closedRow(p.requestHash);
+    const outcomes = () => share.ops.history(op.id).filter(e => e.type === 'protocol_wallet_anchor_not_issued').map(e => e.data);
+    assert.deepEqual(delivery.read(p.request).delivery, { state: 'own-wallet', requestHash: p.requestHash });
+    assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().state.protocol.walletAnchor],
+      [issued, closed, saved ? [outcome] : [], saved ? null : protocol.walletAnchor]);
+    const expected = retiredPlan(issued, KEY_NEVER_CALLED);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await service.retireUnsentAgreementPlan(p.request), retired);
+      assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().state.protocol.walletAnchor, countsOf(world)],
+        [expected, closed, [outcome], null, NONE]);
+    }
+    assert.equal(reads, 2);
+
+    const next = await endablePurchase(t, world, { jobId: SECOND_JOB, store: share, answer: approve => approve() });
+    assert.equal(next.input.writer, p.input.writer);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await next.submit();
+      assert.deepEqual([next.operation.requests.length, countsOf(next), (await next.plan()).stage], [1, ONE_SEND, 'verified']);
+    }
+    assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().status], [expected, closed, [outcome], 'cancelled']);
+  });
+}
+
 // The first save precedes the close. The final save follows both the close and the purchase event.
 async function interruptTakenRetirement(p, retry) {
   const { journal } = p.w, { put } = journal;
