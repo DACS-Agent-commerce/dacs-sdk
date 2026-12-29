@@ -64,6 +64,7 @@ function createNodeWorld({ includeOwnInList = true, ownPresent = true } = {}) {
     sends: 0,
     signatures: 0,
     nonceReads: 0,
+    ownerReads: 0,
   };
   const fetchImpl = async (url, options = {}) => {
     const body = options.body ? JSON.parse(options.body) : null;
@@ -89,6 +90,7 @@ function createNodeWorld({ includeOwnInList = true, ownPresent = true } = {}) {
         ? { number: 0, status: 'confirmed', hash: fixture.pins.chainIdentity, content: {} }
         : block;
     } else if (message === 'getStorageProgramsByOwner') {
+      state.ownerReads += 1;
       if (state.ownerRows) return Response.json({ result: 200, response: state.ownerRows.slice(data.offset, data.offset + data.limit) });
       return Response.json({ result: 404, response: 'Unknown method getStorageProgramsByOwner' });
     } else if (message === 'searchStoragePrograms') {
@@ -255,6 +257,8 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
     });
     assert.equal(rRecheck.status, 'present', `recheck receipt.nativeAddress: ${label}`);
 
+    for (const w of [wProj, wPublic, wRetained, wRecheck]) assert.equal(w.state.ownerReads, 0, label);
+
     // Without an own record: undecided, 0 signatures, 0 sends, planWrite saves nothing.
     const wNone = createNodeWorld({ includeOwnInList: false, ownPresent: false });
     populate(wNone);
@@ -265,11 +269,13 @@ test('known-address lookup returns present and absent-chain lookup stays undecid
       (error) => UNDECIDED_CODES.has(error?.code),
       `no own read: ${label}`,
     );
+    assert.equal(wNone.state.ownerReads, 1, label);
     await assert.rejects(
       adapter.planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' }),
       (error) => UNDECIDED_CODES.has(error?.code),
       `no own planWrite: ${label}`,
     );
+    assert.equal(wNone.state.ownerReads, 2, label);
     assert.equal(wNone.state.nonceReads, 0, `no nonce read when undecided: ${label}`);
     assert.equal((await journal.records()).length, 0, `no plan retained when undecided: ${label}`);
     assert.equal(wNone.state.signatures, 0, `0 signatures: ${label}`);
@@ -283,6 +289,7 @@ test('unknown-address lookup returns present past unreadable or oversized foreig
     addUnreadableForeign(w, mode);
     const result = await w.adapter({ signal: new AbortController().signal }).read(fixture.logical, { expectedWriter: WRITER });
     assert.equal(result.status, 'present', `unknown address with ${mode}`);
+    assert.equal(w.state.ownerReads, 0, mode);
   }
 
   const wMany = createNodeWorld();
@@ -292,6 +299,7 @@ test('unknown-address lookup returns present past unreadable or oversized foreig
     (error) => UNDECIDED_CODES.has(error?.code),
     'unknown address with 400 foreign rows stays undecided',
   );
+  assert.equal(wMany.state.ownerReads, 1);
 });
 
 test('foreign programs with readable other owner are skipped regardless of data, metadata, name or in-limit size, proving absence when no own record exists', async () => {
@@ -314,6 +322,8 @@ test('foreign programs with readable other owner are skipped regardless of data,
     });
     assert.equal(readResult.status, 'absent', `read absent: ${label}`);
 
+    assert.equal(w.state.ownerReads, 0, label);
+
     // retireDeniedHandoff also proves absence using the same owner-first rule.
     const handoffJournal = createInMemoryDemosSr2Journal([w.retainedRecord({
       stage: 'handoff-issued',
@@ -328,25 +338,26 @@ test('foreign programs with readable other owner are skipped regardless of data,
       provesUnsigned: async () => true,
     });
     assert.equal(retired.stage, DENIED_UNSIGNED, `retireDeniedHandoff: ${label}`);
+    assert.equal(w.state.ownerReads, 0, label);
   }
 });
 
 test('a CREATE is planned only when every listed program was read and none is the wallet\'s own; a denied hold also needs at most 32 listed', async () => {
   const ownElsewhere = (w, address) => { w.state.programs.set(address, () => ({ ...clone(w.ownNative), storageAddress: address })); };
   const answers500 = (w, address) => { w.state.programs.set(address, () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } })); };
-  // Label, whether the hold ends, whether the CREATE is planned, and the node's programs.
+  // Label, whether the hold ends, whether the CREATE is planned, the node's programs and any owner RPCs for planning.
   const cases = [
     ['32 others, all read', true, true, (w) => addManyForeign(w, 32)],
     ['33 others, all read', false, true, (w) => addManyForeign(w, 33)],
     ['399 others, all read', false, true, (w) => addManyForeign(w, 399)],
-    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400)],
-    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }],
-    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }],
+    ['400 others, the list cut off at its limit', false, false, (w) => addManyForeign(w, 400), 1],
+    ['one unread among 5', false, false, (w) => { addManyForeign(w, 5); answers500(w, addressOf(3)); }, 1],
+    ['one unread among 33', false, false, (w) => { addManyForeign(w, 33); answers500(w, addressOf(33)); }, 1],
     ['a row with another name that holds the own program', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; ownElsewhere(w, addressOf(8)); }],
     ['a row with another name that answers 500', false, false, (w) => { w.state.rows = [listRow(addressOf(8), 'another-name')]; answers500(w, addressOf(8)); }],
     ['the own program beside 32 others, all read', false, false, (w) => { addManyForeign(w, 32); w.state.rows.push(listRow(addressOf(88), w.op.programName)); ownElsewhere(w, addressOf(88)); }],
   ];
-  for (const [label, holdEnds, planned, populate] of cases) {
+  for (const [label, holdEnds, planned, populate, ownerReads = 0] of cases) {
     const held = createNodeWorld({ includeOwnInList: false, ownPresent: false });
     populate(held);
     const journal = createInMemoryDemosSr2Journal([held.retainedRecord({ stage: 'handoff-issued', authorizedTransaction: undefined, authorizationMessage: undefined })]);
@@ -355,6 +366,7 @@ test('a CREATE is planned only when every listed program was read and none is th
     else await assert.rejects(retire, { code: 'indeterminate', message: 'the name index does not prove the program absent' }, label);
     assert.equal((await journal.records())[0].stage, holdEnds ? DENIED_UNSIGNED : 'handoff-issued', `hold: ${label}`);
 
+    assert.equal(held.state.ownerReads, 0, label);
     if (label.startsWith('the own program')) continue;
     const free = createNodeWorld({ includeOwnInList: false, ownPresent: false }), plans = createInMemoryDemosSr2Journal();
     populate(free);
@@ -362,14 +374,16 @@ test('a CREATE is planned only when every listed program was read and none is th
     if (planned) assert.equal((await plan).stage, 'prepared', label);
     else await assert.rejects(plan, { code: 'indeterminate' }, label);
     assert.deepEqual([(await plans.records()).length, free.state.nonceReads, free.state.sends], planned ? [1, 1, 0] : [0, 0, 0], `CREATE: ${label}`);
+    assert.equal(free.state.ownerReads, ownerReads, label);
     if (planned) assert.equal(free.state.calls.filter((call) => call.kind === 'program').length, free.state.rows.length, `every listed program read: ${label}`);
   }
 });
 
 test('an own program found only by the list beside one that was not read is present, ends no denied hold and allows no CREATE, whether or not the other one is the wallet\'s own', async () => {
-  const unread = addressOf(7);
+  const unread = addressOf(7), worlds = [];
   const world = (other) => {
     const w = createNodeWorld();
+    worlds.push(w);
     w.state.rows.unshift(listRow(unread, w.op.programName));
     w.state.programs.set(unread, other === 'unread' ? () => new Response('{}', { status: 500, headers: { 'content-type': 'application/json' } }) : () => ({ ...clone(w.ownNative), storageAddress: unread }));
     return w;
@@ -395,6 +409,7 @@ test('an own program found only by the list beside one that was not read is pres
   await assert.rejects(world('own').adapter().read(fixture.logical, { expectedWriter: WRITER }), { code: 'indeterminate' });
   assert.equal(await hold(world('own')), 'handoff-issued');
   assert.deepEqual(await plan(world('own'), clone(fixture.artifact)), ['indeterminate', [], 0, 0]);
+  for (const w of worlds) assert.equal(w.state.ownerReads, 0);
 });
 
 test('malformed row, 51-row page and unreadable list return present with a known own record and undecided without one', async () => {
