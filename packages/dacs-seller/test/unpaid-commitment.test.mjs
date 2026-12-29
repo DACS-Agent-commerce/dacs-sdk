@@ -22,7 +22,7 @@ const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import(
 const { agreementTerms, deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
 const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
-const { seedSettlement } = await import('./helpers/settlement-contest.mjs');
+const { contestSettlement, seedSettlement } = await import('./helpers/settlement-contest.mjs');
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 
@@ -1228,6 +1228,7 @@ test('a new order commits, pays and takes delivery during an unanswered unpaid p
 for (const [answer, returnsPlace, verifies] of [
   ['completed at another price', true, true],
   ['completed at the same price', false, false],
+  ['completed with a contested settlement', false, false],
   ['pending', false, false],
   ['bound to another buyer', false, false],
   ['unverifiable', false, true],
@@ -1236,7 +1237,9 @@ for (const [answer, returnsPlace, verifies] of [
     const f = await shop(t), { r, db } = f, job = resumeJob(220), paidJob = resumeJob(221);
     await f.begin(job);
     const seller = r.world.signer.claim, profile = r.world.driver.wire.binding.profile;
-    const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+    const contested = answer === 'completed with a contested settlement';
+    const path = join(r.files.dataDirectory, 'seller', 'seller-state.sqlite');
+    const state = new Database(path, { readonly: true });
     t.after(() => state.close());
     const stored = state.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job);
     const unpaid = { ...JSON.parse(stored.value).payload.body.session, settlementBound: false };
@@ -1250,6 +1253,7 @@ for (const [answer, returnsPlace, verifies] of [
       nativeEvidenceWork: { txHash, payerPayingKey: buyer.claim, intake: { disposition: 'verified', fulfilment: 'claim',
         settlementId: answer === 'completed at the same price' ? undefined : 'demos:' + txHash, settlementIdentity: { txHash, blockNumber } } } };
     seedSettlement(r, paidJob, txHash, job);
+    if (contested) contestSettlement({ path, sign: r.world.signer.sign }, paidJob);
     const target = { jobId: paidJob, seller, path: paths.payments };
     db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, paidJob, wireOperationId(target));
     const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
@@ -1259,9 +1263,12 @@ for (const [answer, returnsPlace, verifies] of [
     const outcome = { status: 200, text: JSON.stringify({ status: 'delivered', jobId: paidJob }) };
     if (answer !== 'pending') completeWireEffect(journal, effect, outcome);
 
-    const claims = [], checked = [];
+    const lookups = [], claims = [], checked = [];
     const agent = {
-      settlementJob: id => id === 'demos:' + txHash ? paidJob : null,
+      settlementJob(id) {
+        lookups.push(id);
+        return !contested && id === 'demos:' + txHash ? paidJob : null;
+      },
       durableSessionOf: id => id === job ? unpaid : id === paidJob ? paid : null,
       holdsRecordedPayment: id => id === paidJob, retainsPaymentWork: id => id === paidJob,
       retainsPaymentClaim(id, claim) {
@@ -1277,9 +1284,13 @@ for (const [answer, returnsPlace, verifies] of [
     const watch = watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now: r.clock.now, held: () => true });
     f.reads();
     await f.mark(job);
+    const rows = () => ({ unpaid: jobRows(f, job), allocation: db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(job),
+      payments: db.prepare('SELECT * FROM kit_payment_transactions').all(), settlements: state.prepare('SELECT * FROM seller_settlements').all() });
+    const before = contested ? rows() : null;
     r.node.head += 16;
     await f.review(watch, job, { signal: t.signal, check: () => 30_000, read: work => work(), progress() {} });
-    assert.deepEqual(claims, [[paidJob, { txHash, payerPayingKey: buyer.claim }]]);
+    if (contested) assert.deepEqual(lookups, ['demos:' + txHash]);
+    assert.deepEqual(claims, contested ? [] : [[paidJob, { txHash, payerPayingKey: buyer.claim }]]);
     assert.deepEqual(checked, verifies ? [{ jobId: paidJob, path: paths.payments, outcome }] : []);
     assert.equal(watch.ended(job), returnsPlace);
     assert.equal(Boolean((await f.proof(job)).digest), returnsPlace);
@@ -1287,5 +1298,6 @@ for (const [answer, returnsPlace, verifies] of [
     await f.sweep();
     await f.refresh();
     assert.equal(f.places(), returnsPlace ? 0 : 1);
+    if (contested) assert.deepEqual(rows(), before);
   });
 }
