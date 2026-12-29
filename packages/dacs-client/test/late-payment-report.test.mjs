@@ -452,6 +452,13 @@ for (const [error, offset] of [['context_session_terminal', 1], ['context_job_cl
     b.advanceBoth(protocolOf(b, p).sessionDelegation.payload.expiresAt + offset - b.now());
     b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => refuse(answers[0])); return refuse(answers[1]); });
     await recheck(b, p);
+    // The seller's wait is real time. It can still be delivering when it answers, so ask again, at most 30 times.
+    for (let asks = 0, wait; protocolOf(b, p).stage !== 'delivered' && (wait = protocolOf(b, p).paymentProgress?.pause) !== undefined; asks += 1) {
+      assert.ok(asks < 30, `the seller still works after ${asks} asks, its last answer: ${b.relayed(PAYMENTS).at(-1).host.body}`);
+      await new Promise((resolve) => { setTimeout(resolve, 1000); });
+      b.advanceBoth(wait);
+      await recheck(b, p);
+    }
     assertReceiptHeld(b, p);
     assert.deepEqual(placeOf(b, p.jobId), { units: 'released', retired: 0, details: true });
     assert.deepEqual(paymentHeaders(b).slice(2, 5).map((headers) => headers['x-dacs-replay-only']), ['1', '1', undefined]);
