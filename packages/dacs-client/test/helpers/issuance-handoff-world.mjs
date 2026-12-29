@@ -1,6 +1,8 @@
 // Exercise the service writers against SQLite in memory. The CREATE and the
 // wallet records are the offline issuance fixture's, with no wallet file.
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { paymentPairWriter } from './payment-pair-writer.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
@@ -15,6 +17,7 @@ const { canonicalize, contentHash, sha256Hex } = await import('@kynesyslabs/dacs
 const { createProtocolPurchases, createCoordinateStore, readPurchaseIssuance } = await import('../../src/index.mjs');
 const { journalHolders, registerDurableJournal } = await import('../../src/wallet/journal-identity.mjs');
 const { paymentLane } = await import('../../src/wallet/payment-key-end.mjs');
+const { matchesPaymentPair, nativeWalletLaneKey } = await import('../../src/wallet/effect-history.mjs');
 
 const tables = ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates'];
 const snapshot = db => tables.map(name => db.prepare('SELECT * FROM ' + name).all());
@@ -33,6 +36,26 @@ export async function savedPurchase(t, { session = false, recheckCommitment = as
   const coords = () => coordinates.get(portal.operationId);
   const events = () => ops.history(portal.operationId);
   const key = () => paymentLane(source, coords().payload.content).key;
+  const locks = new Map(), held = new AsyncLocalStorage();
+  const owns = name => held.getStore()?.has(locks.get(name));
+  journal.withWalletLock = async (name, work) => {
+    if (locks.has(name)) throw Object.assign(new Error('held'), { code: 'journal-busy' });
+    const owner = {};
+    locks.set(name, owner);
+    try { return await held.run(new Set(held.getStore()).add(owner), work, owner); }
+    finally { locks.delete(name); }
+  };
+  journal.withOwnedOrAcquiredLane = (name, work) => owns(name) ? work(locks.get(name)) : journal.withWalletLock(name, work);
+  const writePair = paymentPairWriter(w.rows, nativeWalletLaneKey, undefined, { has: owns });
+  journal.putPaymentPair = async (lane, intent, row, expected) => {
+    try {
+      assert.ok(matchesPaymentPair(lane, intent, row));
+      assert.ok(!locks.has(intent) || owns(intent));
+      await writePair(lane, intent, row, expected);
+    } catch (cause) {
+      throw Object.assign(new Error('payment pair rejected', { cause }), { code: 'journal-fenced' });
+    }
+  };
   journalHolders.set(journal, { holder: journal, peers: [journal] });
   registerDurableJournal(journal, { maxKeyBytes: 4096, walletEntries: journal.entries });
   journal.put = async (name, row) => {
