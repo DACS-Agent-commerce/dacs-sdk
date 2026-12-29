@@ -845,7 +845,7 @@ store.transaction(db, () => {
 const diagnostic = purchases.status(host.accountId, host.operation.id, host.token);
 ```
 
-The synchronous `store.transaction` commits both writes or rolls both back on an error. Nested synchronous calls use savepoints. Keep transaction control, database configuration and schema changes outside callbacks; asynchronous callbacks and results refuse. Call diagnostics outside the transaction. This example records host bookkeeping and grants no purchase or settlement authority.
+The synchronous `store.transaction` commits both writes or rolls both back on an error. Nested synchronous calls use savepoints. Keep transaction control, database configuration and schema changes outside callbacks; asynchronous callbacks and results refuse. Nest only through `store.transaction`: a SAVEPOINT or ATTACH that a callback runs itself fails. The store closes the host's connection when a callback returns a promise or thenable, when SQLite ends the whole transaction inside a nested call, and when a rollback fails. Every later transaction on that connection refuses, so the host must open a new one. Call diagnostics outside the transaction. This example records host bookkeeping and grants no purchase or settlement authority.
 
 ### Shipped host adapters
 
@@ -996,11 +996,11 @@ The fields marked included are required when status is included; other statuses 
 
 ### Operations
 
-`ops` is synchronous, returns fresh hydrated operations, preserves original errors and uses the same database connection. Diagnostics use only `get`, `getByHandoff` and `history`. The additional `transition` method is used only by `watch.observe`; it must compare the saved status and atomically update state and append its event, refusing a stale status. The package ships one (see Shipped host adapters).
+`ops` is synchronous, returns fresh hydrated operations, preserves original errors and uses the same database connection. Diagnostics use only `get`, `getByHandoff` and `history`. The additional `transition` method is used only by `watch.observe`; it must compare the saved status and atomically update state and append its event, refusing a stale status. It merges the state it is given into the saved state by top-level field: a given field replaces the saved one whole, and every other field stays as saved. The package passes only the fields it changes, so a store that replaced the whole state would lose the others. The package ships one (see Shipped host adapters).
 
 ### Diagnostics
 
-The public diagnostics are `status`, `portalOperation`, `portalEvidence` and `verifyDeal`. They authenticate the operation's handoff capability on every call, project elapsed approval windows without saving a transition, and return historical state or non-authoritative observations. Readback uses only the saved transaction hash. It cannot authorize payment, settlement or delivery.
+The public diagnostics are `status`, `portalOperation`, `portalEvidence` and `verifyDeal`. They authenticate the operation's handoff capability on every call, project elapsed approval windows without saving a transition, and return historical state or non-authoritative observations. Readback uses only the saved transaction hash. It cannot authorize payment, settlement or delivery. Every field whose name contains the word signature is left out, in any letter case. That includes a Solana transaction ID, which the Standard names signature.
 
 ### Protocol
 
@@ -1012,7 +1012,7 @@ The writer list is exactly `watch.observe`: host bookkeeping that cannot establi
 
 ### Validation
 
-Run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK.
+In a checkout of the SDK repository, run `npm test --workspace @kynesyslabs/dacs-client` after building the SDK. The published package contains no tests.
 
 ## Completing a public purchase
 

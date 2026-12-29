@@ -224,6 +224,14 @@ test('both projections remove every field named as a signature', () => {
   }
 });
 
+test('both projections drop a Solana transaction ID, which the Standard names signature', () => {
+  const paymentEvidence = { txRef: { kind: 'solana', cluster: 'TEST-cluster', signature: 'TEST-transaction-id' } };
+  const operation = { id: 'TEST-op', state: { protocol: { paymentEvidence } } };
+  for (const projected of [projectDiagnostic(operation), projectDiagnosticOperation(operation)]) {
+    assert.deepEqual(projected.state.protocol.paymentEvidence, { txRef: { kind: 'solana', cluster: 'TEST-cluster' } });
+  }
+});
+
 for (const [name, leaf, levels] of [
   ['empty lists', [], 3], ['empty lists', [], 4], ['empty records', {}, 3], ['false', false, 3], ['true', true, 3],
   ['null', null, 3], ['numbers', -1.5e-300, 3], ['empty strings', '', 3], ['records with an overlong key', { [OVERLONG_KEY]: 1 }, 3],

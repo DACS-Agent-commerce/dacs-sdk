@@ -14,7 +14,8 @@ const OPERATION_STATE_FIELDS = ['preparedVerification', 'protocol'];
 const PROTOCOL_STATE_FIELDS = ['stage', 'revision', 'notSaved', 'listing', 'agreement', 'commitment', 'claim', 'paymentEvidence',
   'delivery', 'bundle', 'nativeEvidence', 'attempts', 'deliveryDeadline', 'storageGap', 'agreementContext'];
 // Signatures are matched by name, whatever record holds them; rootBinding is the DACS-1 session-key
-// presentation's root signature, the one Standard signature field not named as one.
+// presentation's root signature, the one Standard signature field not named as one. The rule also drops
+// a Solana transaction ID, which the Standard names `signature` (ChainTxRef in src/artifacts/types.ts).
 const SIGNATURE_KEY = /signature/i;
 const SIGNING_MATERIAL_KEYS = new Set(['payload', 'message', 'agreementMessage', 'anchorMessage', 'rootBinding', 'planned', 'buyerBundle', 'rawTransaction']);
 
