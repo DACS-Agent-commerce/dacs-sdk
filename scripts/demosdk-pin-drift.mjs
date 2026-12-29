@@ -1,6 +1,6 @@
 // Reports when the registry lists a newer @kynesyslabs/demosdk than the version
-// demosdk-compat.yml pins, within the published peer range. Run by the scheduled
-// demosdk-compat workflow only; pull-request CI never looks up the newest version.
+// demosdk-compat.yml pins, within the published peer range. Only the
+// scheduled demosdk-compat workflow makes this comparison.
 //
 // Usage: node scripts/demosdk-pin-drift.mjs <pinned-version> <range>
 // Exit codes: 0 the pin is the newest in range, 1 a newer release exists,

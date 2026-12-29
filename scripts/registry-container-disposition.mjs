@@ -1515,6 +1515,7 @@ const entryPath = (() => { try { return realpathSync(process.argv[1]); } catch {
 if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.url))) {
   const [mode] = process.argv.slice(2);
   if (mode === "--audit-policy") {
+    // Exit 0 means the report was written, not that the audit passed: read `passed` in the report.
     const [auditPath, lockPath, output] = process.argv.slice(3);
     if (!auditPath || !lockPath || !output) {
       throw new Error("usage: --audit-policy <npm-audit.json> <generated-package-lock.json> <output>");

@@ -396,3 +396,19 @@ it("stops before Node when role directory initialization fails", async () => {
   expect(existsSync(join(fixture.project, "bootstrap-doctor.json"))).toBe(false);
   expect(existsSync(join(fixture.project, "doctor.json"))).toBe(false);
 });
+
+it("names a missing required command before it creates anything", () => {
+  const work = scratch(), bin = join(work, "bin"), output = join(work, "output");
+  mkdirSync(bin);
+  const run = () => spawnSync("/bin/bash", ["--norc", "--noprofile", join(root, "scripts/verify-registry-container-consumer.sh"), "--output-dir", output],
+    { cwd: work, encoding: "utf8", env: { PATH: bin } });
+  const dirnamePath = spawnSync("/bin/bash", ["--norc", "--noprofile", "-c", "command -v dirname"], { encoding: "utf8" }).stdout.trim();
+  symlinkSync(dirnamePath, join(bin, "dirname"));
+  for (const missing of ["curl", "docker", "npm", "node"]) {
+    const result = run();
+    expect(result.stderr).toBe(`required command not found: ${missing}\n`);
+    expect(result.status).toBe(2);
+    expect(existsSync(output)).toBe(false);
+    symlinkSync("/bin/false", join(bin, missing));
+  }
+});
