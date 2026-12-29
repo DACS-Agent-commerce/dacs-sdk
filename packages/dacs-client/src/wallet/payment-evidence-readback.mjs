@@ -128,6 +128,8 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   async function verifyExecution(tx, signal, savedDomain = null, closing) {
     const connection = closing && (await owner.getContext()).connectionId;
     await observer.observe({ signal });
+    // The chain can be past the saved window by now, also after a restart, so the search must reach the head read here.
+    const opening = closing && await readHead(signal);
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
     if (closing) {
@@ -135,13 +137,15 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       if (!connection || connection !== (proofConnection ??= connection) || closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== closing.build) throw refuse(FATE_UNPROVEN);
       if (state?.state !== 'included') {
         const body = await fateReads(tx, closing.build).call('getTxByHash', { hash: tx.hash }, signal);
-        const head = Math.max(highestConfirmed, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+        const head = Math.max(opening, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
         const clear = closing.failed
           ? sameFailure(closing.failed, statusAnswer) && rpcEnvelope(body, 200, extra => extra === null || extra === '') && body.response?.blockNumber === state.blockNumber && failedMatches(body.response, tx)
           : (statusAnswer?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(statusAnswer, body, head))
             || sellerWriteDroppedThrough(statusAnswer, body, head);
         if (!clear) throw refuse(FATE_UNPROVEN);
-        return addressWrite(tx, signal, connection);
+        const atAddress = await addressWrite(tx, signal, connection);
+        if (closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== closing.build || (await owner.getContext()).connectionId !== connection) throw refuse(FATE_UNPROVEN);
+        return atAddress;
       }
     }
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);

@@ -388,6 +388,64 @@ for (const [ms, deadline] of [[3_000, READ], [2_000, 30_000]]) {
   });
 }
 
+// A finished proof survives a refused approval and a restart. By then the chain is past the end of the saved window.
+async function savedThenRestarted(t) {
+  const { s, db, hashes: [hash] } = await order(t, 1), end = s.chain.head;
+  s.approval.script.push('refuse');
+  await s.ask();
+  assert.deepEqual([marks(db).length, s.counts()], [1, counts(1)]);
+  await s.restart();
+  s.chain.later(23);
+  const held = async () => {
+    const asks = s.approval.prepared.length;
+    assert.equal(await s.ask(), HELD);
+    assert.equal(s.approval.prepared.length, asks);
+    assert.deepEqual([liveRow(db), s.counts()], [{ tx_hash: hash, nonce_free: 0 }, counts(1)]);
+  };
+  const replacedOnce = async () => {
+    assert.equal(await s.ask(), 'submitted');
+    assert.equal(await s.ask(), 'recorded');
+    assert.deepEqual(s.counts(), counts(2, 1));
+  };
+  return { s, hash, end, held, replacedOnce };
+}
+
+for (const state of ['dropped', 'unknown']) {
+  test(`a saved proof of a write reported ${state} waits after a restart until the search reaches the new head`, async t => {
+    const { s, hash, end, held, replacedOnce } = await savedThenRestarted(t);
+    let searched = end;
+    s.chain.reply = (message, data) => {
+      if (data?.hash !== hash) return;
+      if (message === 'getTransactionStatus' && state === 'dropped') return { result: 200, response: { state }, extra: null, require_reply: false };
+      if (message === 'getTxByHash') return { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: searched }, require_reply: false };
+    };
+    await held();
+    searched = s.chain.head - 1;
+    await held();
+    searched = s.chain.head;
+    await replacedOnce();
+  });
+}
+
+for (const change of ['connection', 'build']) {
+  test(`a saved proof stays held when the ${change} changes after its address read`, async t => {
+    const { s, held, replacedOnce } = await savedThenRestarted(t), { fetchImpl } = s.chain, { connection } = s.chain;
+    const info = await s.wallet.readNetworkInfo();
+    let read = false;
+    s.chain.fetchImpl = (...args) => { read = true; return fetchImpl(...args); };
+    s.chain.reply = message => {
+      if (!read || message !== 'getNetworkInfo') return;
+      if (change === 'connection') s.chain.connection = 'TEST-new-connection';
+      else return { result: 200, response: { ...info, nodeVersion: { version: '0.9.8' } }, extra: null, require_reply: false };
+    };
+    await held();
+    assert.equal(read, true);
+    s.chain.reply = () => undefined;
+    s.chain.connection = connection;
+    await replacedOnce();
+  });
+}
+
 // Serialized waits per claim, including five surrounding reads before, four after and four at the send.
 // The approval budget can still hold a fully proven order at 3 s.
 const delays = [400, 800, 1_000, 1_200, 1_400, 2_000, 3_000];
