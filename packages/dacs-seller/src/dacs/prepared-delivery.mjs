@@ -36,6 +36,10 @@ export const preparedDelivery = Object.freeze({
   run(jobId, ended, work) {
     return claims.run({ jobId, ended }, work);
   },
+  sessionEnded(jobId) {
+    const claim = claims.getStore();
+    return claim?.jobId === jobId && claim.ended() === true;
+  },
   // The initial review and the payment claim must agree on one signed predecessor.
   pin(jobId, hash) {
     const claim = claims.getStore();

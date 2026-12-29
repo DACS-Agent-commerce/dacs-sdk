@@ -16,3 +16,5 @@ export const PURCHASE_STATUS_HELP = {
   superseded: 'This purchase has ended. See supersededBy in the payment observation for the settled operation. Do not send this payment.',
   cancelled: 'This purchase was cancelled because no payment was sent or because its payment transaction can no longer execute.',
 };
+
+export const PURCHASE_TERMINAL_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);

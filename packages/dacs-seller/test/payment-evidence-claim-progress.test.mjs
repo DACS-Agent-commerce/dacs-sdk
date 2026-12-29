@@ -44,8 +44,8 @@ if (process.argv[2] === 'stop-at-proof') {
   throw new Error('proof save was not reached');
 }
 
-async function order(t, copies, ended = false, readMs = 400) {
-  const s = await evidenceSeller(t, { readTimeoutMs: READ }), calls = [];
+async function order(t, copies, ended = false, readMs = 400, readTimeoutMs = READ) {
+  const s = await evidenceSeller(t, { readTimeoutMs }), calls = [];
   const { handle, fetchImpl } = s.chain;
   s.chain.handle = body => { calls.push(body.params[0]); return handle(body); };
   s.chain.fetchImpl = (...args) => { calls.push({ message: 'program' }); return fetchImpl(...args); };
@@ -336,23 +336,53 @@ for (const after of [false, true]) for (const change of ['status', 'body', 'cont
   });
 }
 
+test('a normal evidence purchase still reads ten times, confirms once and signs and sends once', async t => {
+  const s = await evidenceSeller(t), calls = [], { handle, fetchImpl } = s.chain;
+  s.chain.handle = body => { calls.push(body.params[0].extra ?? body.params[0].message); return handle(body); };
+  s.chain.fetchImpl = (...args) => { calls.push('program'); return fetchImpl(...args); };
+  assert.equal(await s.ask(), 'submitted');
+  assert.equal(await s.ask(), 'recorded');
+  assert.equal(calls.length, 12);
+  assert.deepEqual(calls.slice(-2), ['confirmTx', 'broadcastTx']);
+  assert.deepEqual(s.counts(), counts(1, 1));
+});
+
+for (const [ms, deadline] of [[3_000, READ], [2_000, 30_000]]) {
+  test(`one dropped CREATE finishes over several claims at ${ms} ms per read within ${deadline} ms per wallet call`, async t => {
+    const { claim, s } = await order(t, 1, false, ms, deadline);
+    for (const blocks of [12, 12, 11, 8]) {
+      const { answer, measured } = await claim();
+      assert.equal(answer, HELD);
+      assert.deepEqual([measured[1], measured[5]], [blocks, 0]);
+      assert.ok((await s.wallet.reservation()).active.signed);
+      assert.deepEqual(s.counts(), counts(1));
+    }
+    const saved = await claim();
+    assert.equal(saved.answer, HELD);
+    assert.deepEqual([saved.measured[1], saved.measured[2], saved.measured[5]], [1, 1, 1]);
+    assert.deepEqual(s.counts(), counts(1));
+    assert.equal((await claim()).answer, 'submitted');
+    assert.deepEqual(s.counts(), counts(2, 1));
+  });
+}
+
 // Serialized waits per claim, including five surrounding reads before, four after and four at the send.
-// Columns are the seven delays below. Only 3 s can exhaust all three attempts without a send.
+// The approval budget can still hold a fully proven order at 3 s.
 const delays = [400, 800, 1_000, 1_200, 1_400, 2_000, 3_000];
 for (const [copies, ended, old, budgets] of [
-  [2, false, false, [[90], [90], [90], [103], [68, 53], [63, 53], [47, 47, 47]]],
+  [2, false, false, [[90], [90], [90], [103], [68, 53], [63, 53], [47, 47, 33, 23]]],
   [2, true,  false, [[47], [47], [47], [47], [47], [47], [47]]],
-  [3, false, false, [[101], [101], [101], [114], [74, 64], [69, 64], [53, 53, 53]]],
+  [3, false, false, [[101], [101], [101], [114], [74, 64], [69, 64], [53, 53, 39, 29]]],
   [3, true,  false, [[58], [58], [58], [58], [58], [58], [28, 28, 28]]],
-  [2, false, true, [[103], [103], [103], [116], [81, 53], [76, 53], [57, 57, 57]]],
-  [2, true,  true, [[73], [73], [73], [73], [48, 47], [48, 47], [42, 42, 42]]],
-  [3, false, true, [[127], [92, 64], [92, 64], [105, 64], [97, 42, 64], [83, 42, 64], [58, 58, 58]]],
-  [3, true,  true, [[97], [67, 58], [67, 58], [67, 58], [64, 41, 58], [55, 41, 58], [43, 43, 43]]],
+  [2, false, true, [[103], [103], [103], [116], [81, 53], [76, 53], [57, 53, 33, 23]]],
+  [2, true,  true, [[73], [73], [73], [73], [48, 47], [48, 47], [42, 34, 47]]],
+  [3, false, true, [[127], [92, 64], [92, 64], [105, 64], [97, 70], [83, 42, 64], [58, 60, 44, 34, 29]]],
+  [3, true,  true, [[97], [67, 58], [67, 58], [67, 58], [64, 64], [55, 41, 58], [43, 41, 38, 34, 28]]],
 ]) for (const [index, ms] of delays.entries()) {
   test(`${copies} copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, ${ms} ms per read`, async t => {
     const { s, db, hashes, calls, claim } = await order(t, copies, ended, ms);
     if (old) legacyMarks(db);
-    const expected = budgets[index], held = ms === 3_000 && (old || !ended || copies === 3);
+    const expected = budgets[index], held = ms === 3_000 && (!ended || copies === 3);
     for (const [turn, reads] of expected.entries()) {
       const before = marks(db), complete = !held && turn === expected.length - 1;
       const { answer, measured } = await claim();
@@ -360,7 +390,15 @@ for (const [copies, ended, old, budgets] of [
       assert.equal(answer, complete ? 'submitted' : HELD);
       assert.deepEqual(s.counts(), complete ? counts(copies + 1, 1) : counts(copies));
       assert.ok(measured[5] >= before.length);
-      if (held) assert.equal(measured[5], before.length);
+      if (held) {
+        const saved = copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
+          : old ? (ended ? [0, 2, 2, 3, 3] : [0, 1, 2, 3, 3]) : (ended ? [3, 3, 3] : [2, 2, 3, 3]);
+        assert.equal(measured[5], saved[turn]);
+        if (!ended) assert.deepEqual(liveRow(db), { tx_hash: hashes.at(-1), nonce_free: 0 });
+        if (copies === 2 && old && turn === 1) {
+          assert.deepEqual(marks(db).map(mark => mark.txHash), [hashes[0]], 'only the earlier window finished');
+        }
+      }
       if (before.length === copies) assert.deepEqual(measured.slice(1, 3), [Number(complete && !ended), 0]);
       if (!complete) continue;
       assert.equal(measured[5], copies);

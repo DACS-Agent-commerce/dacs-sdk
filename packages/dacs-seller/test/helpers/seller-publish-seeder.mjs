@@ -65,6 +65,7 @@ export async function seedPendingCreate(world, input) {
   assert.equal(node.nonce, row.signedTransaction.content.nonce - 1, 'the broadcast was not applied');
   assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
   await makeResendDue(session, hash);
+  await mirrorSeededTry(session, hash);
   return { hash, logicalAddress: input.logicalAddress };
 }
 

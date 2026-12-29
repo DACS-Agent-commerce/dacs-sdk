@@ -517,6 +517,19 @@ describe("confirmed window inputs", () => {
       }, path === "journal" ? { resume: () => undefined, save: async () => {} } : undefined);
     };
 
+    it(`normalizes a private copy of each ${path} block's transactions`, async () => {
+      for (const hash of [OTHER, HASH]) {
+        const entries = Object.freeze(["0X" + hash.toUpperCase()]);
+        const content = Object.freeze({ previousHash, ordered_transactions: entries });
+        const reply = envelope(200, { number: height, status: "confirmed", hash: hashOf(height), content });
+        if (hash === OTHER) await expect(readWindow(reply)).resolves.toEqual(NEVER);
+        else await expect(readWindow(reply)).rejects.toMatchObject({
+          code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining(`block ${height} lists ${HASH}`) },
+        });
+        expect(content.ordered_transactions).toBe(entries);
+      }
+    });
+
     for (const [name, content] of Object.entries({
       missing: {}, null: { previousHash: null }, malformed: { previousHash: "123" }, different: { previousHash: OTHER },
     })) {

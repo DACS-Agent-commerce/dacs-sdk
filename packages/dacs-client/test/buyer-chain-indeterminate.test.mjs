@@ -2,6 +2,7 @@
 // read-only adapter. The real opaque source capability is never invoked.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { registerHooks } from 'node:module';
 import { contentHash, DacsError } from '@kynesyslabs/dacs';
 import { createBuyerChainReadback } from '../src/dacs/buyer-chain-readback.mjs';
 import { DemosSr2Error } from '../src/dacs/demos-sr2-adapter.mjs';
@@ -33,7 +34,7 @@ const causeChain = (error) => { const chain = []; for (let at = error; at instan
 
 // A committed purchase whose chain answers come from an injected reader: `verdict` is the receipt answer and
 // `record` the native commitment the reader returns; `reads` and `receiptChecks` count the reader's calls.
-async function injectedCommitment(sourceCapability, { record } = {}) {
+async function injectedCommitment(sourceCapability, { record, factory = createBuyerChainReadback } = {}) {
   const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
   const sellerClaim = made.listing.signature.signer, logicalAddress = `dacs3:commit:${JOB}`;
   const projection = { hash: 'c'.repeat(64), content: { from: addressForClaim(sellerClaim), to: 'stor-commitment', data: ['storageProgram', { metadata: { logicalAddress, artifactKind: 'FinalityCommitmentRecord' } }] }, signature: { type: 'ed25519', data: '00' } };
@@ -42,10 +43,82 @@ async function injectedCommitment(sourceCapability, { record } = {}) {
   const receipt = { ...made.anchored.anchorReceipt, writer: sellerClaim, contentHash: contentHash(artifact), transactionRef: { kind: 'demos-storage-program', value: projection.hash } };
   const reader = { read: async () => { state.reads++; return { status: 'present', artifact, artifactKind: 'FinalityCommitmentRecord', receipt }; },
     verifyReceipt: async () => { state.receiptChecks++; return state.verdict; } };
-  const chain = createBuyerChainReadback({ sourceCapability, reader, now: () => state.now });
+  const chain = factory({ sourceCapability, reader, now: () => state.now });
   const read = (fresh = false) => chain.readCommitment({ agreement: made.agreement, listing: made.listing, seller: sellerClaim, signedProjection: projection, fresh });
   return { made, state, read };
 }
+
+function assertLocalHold(result) {
+  assert.equal(result.status, 'indeterminate', result.reason);
+  assert.equal(result.address, 'dacs3:commit:' + JOB);
+  assert.equal(result.authenticated, undefined);
+  assert.equal(result.anchored, undefined);
+  assert.ok(result.reason);
+}
+
+test('a bad local signature cannot reject a matching or contradictory seller commitment', async () => {
+  const node = await commitmentFixtureNode();
+  const other = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, price: '2' });
+  for (const record of [undefined, other.anchored.record]) {
+    const c = await injectedCommitment(node.sourceCapability, { record });
+    const { signatures } = c.made.agreement;
+    for (const [index, signature] of signatures.entries()) {
+      const original = signature.value;
+      signature.value = signatures[1 - index].value;
+      assertLocalHold(await c.read(true));
+      signature.value = original;
+    }
+    const valid = await c.read(true);
+    assert.deepEqual([valid.status, valid.authenticated], record ? ['rejected', true] : ['verified', undefined]);
+  }
+});
+
+test('an unrelated Listing invalidates cached evidence for the job even when the original Listing returns', async () => {
+  const node = await commitmentFixtureNode(), c = await injectedCommitment(node.sourceCapability);
+  const original = c.made.listing;
+  assert.equal((await c.read()).status, 'verified');
+  c.made.listing = (await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, listingId: 'other' })).listing;
+  assertLocalHold(await c.read(true));
+  c.made.listing = original;
+  const reads = c.state.reads;
+  assert.equal((await c.read()).status, 'verified');
+  assert.equal(c.state.reads, reads + 1);
+});
+
+// Substitute only this reader's verifier so the exact same bytes can become unverifiable on a cache hit.
+async function interruptibleReader() {
+  const target = new URL('../src/dacs/buyer-chain-readback.mjs?verifier-outage', import.meta.url).href;
+  const original = new URL('../src/dacs/purchase-protocol.mjs', import.meta.url).href;
+  const source = `
+    export * from '${original}';
+    import { commitmentVerifier as verify } from '${original}';
+    let unavailable = false;
+    export function outage(value) { unavailable = value; }
+    export function commitmentVerifier(input) {
+      if (unavailable && input.purpose === 'agreement') throw new Error('TEST verifier unavailable');
+      return verify(input);
+    }`;
+  const url = 'data:text/javascript,' + encodeURIComponent(source);
+  const hook = registerHooks({ resolve(specifier, context, next) {
+    if (context.parentURL === target && specifier === './purchase-protocol.mjs') return { url, shortCircuit: true };
+    return next(specifier, context);
+  } });
+  try { return { factory: (await import(target)).createBuyerChainReadback, outage: (await import(url)).outage }; }
+  finally { hook.deregister(); }
+}
+
+test('an unavailable Agreement verifier prevents cache reuse and erases the prior verification', async () => {
+  const node = await commitmentFixtureNode(), { factory, outage } = await interruptibleReader();
+  const c = await injectedCommitment(node.sourceCapability, { factory });
+  assert.equal((await c.read()).status, 'verified');
+  outage(true);
+  assertLocalHold(await c.read());
+  assertLocalHold(await c.read(true));
+  outage(false);
+  const reads = c.state.reads;
+  assert.equal((await c.read()).status, 'verified');
+  assert.equal(c.state.reads, reads + 1);
+});
 
 test('ordinary commitment, delivery and payment evidence reads retain verified evidence on a foreign fault and evict a receipt cache after failed reauthentication', async (t) => {
   await t.test('a foreign fault at the source leaves each read indeterminate with its cause', async () => {

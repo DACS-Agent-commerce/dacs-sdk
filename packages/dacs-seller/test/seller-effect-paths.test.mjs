@@ -1536,8 +1536,7 @@ test('a payment-evidence signature pass that waits for the effect fence past the
   assert.deepEqual({ signatures: signatures.length, asked: ledger.prepared.length, ...executeCounts(world.node) }, { signatures: 1, asked: 2, confirmTx: 1, broadcastTx: 1 });
 });
 
-test('a payment-evidence signature that finishes after the journal\'s deadline grants no send: the late signature is dropped, the journal keeps nothing, and its reservation and approval stay held, so the next authorized call asks for nothing, signs nothing and sends nothing', async (t) => {
-  // The adapter's drop of a late signature is the client's rule: that half is regression coverage.
+test('a payment-evidence signature that finishes after the journal\'s deadline grants no send: the journal keeps nothing, and its reservation and approval stay held, so the next authorized call asks for nothing, signs nothing and sends nothing', async (t) => {
   let hold = null;
   const signatures = await spyTransactionSignatures(t.mock, () => { const held = hold; hold = null; return held; });
   const world = await sellerWalletWorld(t), input = evidenceInput(world), ledger = world.approval;
@@ -1546,7 +1545,7 @@ test('a payment-evidence signature that finishes after the journal\'s deadline g
   hold = new Promise((resolve) => { finish = resolve; });
   assert.equal((await settled(evidenceAt(journal, input))).error?.code, 'wallet_sign_timeout', 'the first signature finishes after the deadline');
   assert.equal(await journal.readSignedProjection(input), null, 'the journal kept nothing');
-  // The key was asked and its bytes were never saved. The signer stays reserved until the chain proves the end of such a write.
+  // The expired call and the reconciliation each leave the approval and number held.
   const held = async (when) => {
     assert.ok(causeCodes((await settled(evidenceAt(journal, input))).error).includes('signer_lane_busy'), when);
     assert.deepEqual([ledger.prepared.length, releasesOf(ledger, 'TEST-ledger-1'), signatures.length], [1, 0, 1], when);
@@ -1556,7 +1555,51 @@ test('a payment-evidence signature that finishes after the journal\'s deadline g
   finish();
   await new Promise(setImmediate);
   await held('after the late signature');
+  assert.equal(await journal.readSignedProjection(input), null);
 });
+
+for (const observation of ['unsent', 'used number', 'pending', 'number changes at confirmation']) {
+  test(`late payment evidence on 0.9.8 keeps the same CREATE across restart with ${observation}`, async t => {
+    const wait = Promise.withResolvers();
+    let original;
+    const signatures = await spyTransactionSignatures(t.mock, ({ hash, content, signature }) => {
+      original = structuredClone({ hash, content, signature: { type: signature.type, data: signature.data } });
+      return wait.promise;
+    });
+    const world = await sellerWalletWorld(t), input = evidenceInput(world), { node, approval } = world;
+    assert.equal(node.version, '0.9.8');
+    const { journal } = journalOverPass(world, { readTimeoutMs: 300 });
+    await assert.rejects(evidenceAt(journal, input), { code: 'wallet_sign_timeout' });
+    assert.equal(signatures.length, 1);
+    wait.resolve();
+    await new Promise(setImmediate);
+    node.head += 1;
+    await assert.rejects(evidenceAt(journal, input), error => causeCodes(error).includes('signer_lane_busy'));
+    assert.equal(await journal.readSignedProjection(input), null);
+    assert.deepEqual(executeCounts(node), { confirmTx: 0, broadcastTx: 0 });
+    await world.restart();
+    const next = journalOverPass(world).journal;
+    await assert.rejects(evidenceAt(next, input, () => false));
+    assert.deepEqual(executeCounts(node), { confirmTx: 0, broadcastTx: 0 });
+    assert.equal(await next.readSignedProjection(input), null);
+    if (observation === 'used number') node.nonce = original.content.nonce;
+    if (observation === 'pending') replyTo(node, 'getTransactionStatus', () => jsonResponse({ result: 200, response: { state: 'pending' }, extra: null }));
+    if (observation === 'number changes at confirmation') replyTo(node, 'confirmTx', () => { node.nonce = original.content.nonce; });
+    if (observation === 'unsent') {
+      assert.deepEqual(await evidenceAt(next, input), { status: 'submitted', txHash: original.hash });
+      assert.deepEqual(node.broadcasts, [original]);
+      assert.deepEqual(executeCounts(node), { confirmTx: 1, broadcastTx: 1 });
+      assert.deepEqual(await evidenceAt(next, input), { status: 'applied', txHash: original.hash });
+      assert.deepEqual(node.broadcasts, [original]);
+    } else {
+      await assert.rejects(evidenceAt(next, input));
+      assert.deepEqual(executeCounts(node), { confirmTx: Number(observation === 'number changes at confirmation'), broadcastTx: 0 });
+      assert.equal(releasesOf(approval, 'TEST-ledger-1'), 0);
+    }
+    assert.deepEqual(await next.readSignedProjection(input), original);
+    assert.deepEqual([approval.prepared.length, signatures.length], [1, 1]);
+  });
+}
 
 test('a failed or lost commit between signCreate and the stored row sends nothing; a committed row is replayed only as the identical CREATE under fresh authorization', async (t) => {
   let path = null, reader = null;

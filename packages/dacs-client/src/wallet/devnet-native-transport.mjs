@@ -8,6 +8,7 @@ import { activeRig, committedRigInclusion, matchesRigDomain, rememberNetwork, se
 import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
+import { hasOnlyDataMembers } from '../util/ids.mjs';
 import { broadcastTaken, confirmationTransaction, hasKeys, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -24,7 +25,8 @@ import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-do
 import { closingVersion } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
-import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
+import { createRecoveryHistoryReady } from './effect-boundary.mjs';
+import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
 import { wasNotSent, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
@@ -80,6 +82,7 @@ export const DEVNET_AGREEMENT_SOURCE = 'devnet-agreement-transport/v1';
 const sha = (v) => createHash('sha256').update(v).digest('hex');
 const ADDRESS = /^0x[0-9a-f]{64}$/;
 const HASH = /^[0-9a-f]{64}$/;
+const ENDED_LEASE_LIMIT = 256;
 // The stages in which a lost artifact CREATE may be sent again, and the first and the longest gap between two tries. A gap only
 // spaces the sends: a passed one never proves that a write is dead.
 const RESENDABLE_STAGES = new Set(['broadcast-started', 'broadcast-answered', 'broadcast-accepted']);
@@ -179,8 +182,10 @@ const declaredPolicy = (policy, binding, isFixtureLabel, requirement) => Object.
 export const BOUNDARY_METHODS = ['holdFence', 'withOperation', 'signPass', 'dispatchPass', 'signAuthentication'];
 // The lease's expiry timer fires this long after the lease expires, so a timer that fires early still finds it expired.
 const LEASE_EXPIRY_MARGIN_MS = 1;
-// How long a bind waits to acquire the connection, and how often it checks that wait.
-const BIND_WAIT_MS = 5000;
+// The native-only server bind keeps its shorter queue. Wallet and Agreement
+// calls have one deadline across settlement and connection acquisition.
+const CONNECTION_WAIT_MS = 10_000;
+const SERVER_BIND_MS = 5000;
 const BIND_LOOK_MS = 250;
 // The only own keys of a wallet nonce lane's scope.
 const NONCE_LANE_SCOPE_KEYS = ['owner', 'network', 'chainIdentity'];
@@ -709,9 +714,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return tx;
   }
   // Read in commit order. A later signature for this publication keeps the earlier bytes on readback.
-  async function currentSellerCreate(tx) {
+  async function currentSellerCreate(tx, recovery) {
     if(!sellerArtifactCreate(tx.content)) return true;
     const records=await createEffectHistory({ journal }).readLane({ lane:lane(tx.content.from) });
+    if(recovery) {
+      // The artifact history used to take the fence must still be the whole operation.
+      const { signed, records:before }=recovery;
+      const current=records.filter(row => row.artifactHash===signed.artifactHash || row.operationId===signed.operationId);
+      if(JSON.stringify(current)!==JSON.stringify(before) || !createRecoveryHistoryReady(current,signed,pinned.pinVersion)) return false;
+    }
     let found=false;
     for(const record of records) {
       if(record.state!=='signed') continue;
@@ -778,6 +789,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
       if(!names(row) || !names(retained)) return unavailable('the lane and intent rows do not name the one retained transaction');
       refuseRetiredPin(row); refuseRetiredPin(retained);
+      if(sellerArtifactCreate(tx.content) && conflictingFirstSend(row,retained)) return unavailable('the lane and intent rows disagree on the first CREATE send time');
       if(!unanswered(row) || !unanswered(retained)) return { status:'earlier-possible',message:'a broadcast answer is retained' };
       // One row at broadcast-started and the other finished as withheld conflict: a reopen keeps rows at broadcast-started as they
       // are, so the withheld row would still say nothing was sent while the bytes are on the wire.
@@ -947,13 +959,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     clearTimeout(lease.expiryTimer);
     try { if (released && lease.transfer) await writeClaims(lease.address,(claims) => claims.filter((c) => c.leaseId !== lease.id)); }
     catch { /* fail closed: the claim stays */ }
-    finally { await lease.fence.release(); }
+    finally {
+      // Only the last user reaches here, even if a different call finishes after the broadcast.
+      const { fence } = lease;
+      await fence.release();
+      fence.notifyReleased?.();
+    }
   };
   // A wallet's explicit release, or the end of its broadcast, never frees the
   // fence under another running confirm or broadcast: the lease refuses new
   // work at once and stops when the last running call exits. Only close(),
   // after draining, stops it outright.
   const releaseLease = async (lease) => {
+    if (lease.returning) return;
     if (lease.busy > 0) { lease.releaseRequested = true; return; }
     await stopLease(lease,true);
   };
@@ -961,16 +979,78 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // call is running under it. Nothing can be confirmed or sent under an
   // expired lease (claimLease refuses it), and no journal or lane changes, so
   // a retained unknown outcome stays fenced for readback.
-  const releaseExpiredLeases = async () => { for (const l of [...leases.values()]) if (l.expiresAt <= now() && l.busy === 0) await stopLease(l); };
+  const releaseExpiredLeases = async () => { for (const l of [...leases.values()]) if (l.expiresAt <= now() && l.busy === 0 && !l.returning) await stopLease(l); };
   // The caller must call release() once its work under the lease settles; a further release() of the same call counts nothing.
-  const claimLease = async (address) => {
+  const claimLease = async (address, broadcast) => {
     const l = byAddress.get(address);
-    const current = () => l && leases.get(l.id) === l && l.expiresAt > now() && !l.releaseRequested;
+    const current = () => l && leases.get(l.id) === l && l.expiresAt > now() && !l.releaseRequested && !l.returning && !l.returnFailed;
+    if (current()) {
+      if (broadcast && l.id !== broadcast.leaseId) fail('native_confirmation_required','the exact signed native confirmation is required');
+      // Even a refused attempt on this lease is use. Mark it before yielding to the context read.
+      l.used = true;
+    } else fail('network_binding_required','the signature/broadcast connection fence is absent or changed');
     if (!current() || !sameContext(await context(),l.fence.context) || !current()) fail('network_binding_required','the signature/broadcast connection fence is absent or changed');
     l.busy++;
     let counted = 1;
     return { l, release: async () => { l.busy -= counted; counted = 0; if (l.busy === 0 && (l.releaseRequested || l.expiresAt <= now())) await stopLease(l,l.releaseRequested === true); } };
   };
+  // Only for replies to retries on this transport. Reading a receipt never touches a live lease.
+  const endedLeases = new Set();
+  // Ordinary release can acknowledge a miss or defer cleanup. Give-back needs
+  // a live match, no use (including failed calls), and readable durable evidence.
+  const heldLease = reason => ({ ended:false, reason });
+  async function giveBackLease(request) {
+    const unknown = heldLease('unknown-lease'), unreadable = heldLease('unreadable');
+    if (!hasOnlyDataMembers(request, ['address','leaseHash'])) return unknown;
+    const { address, leaseHash } = request;
+    if (typeof address !== 'string' || !ADDRESS.test(address) || typeof leaseHash !== 'string' || !HASH.test(leaseHash)) return unknown;
+    const receipt = address + ':' + leaseHash;
+    if (endedLeases.has(receipt)) return { ended:true };
+    const l = byAddress.get(address);
+    const liveMatch = () => l && leases.get(l.id) === l && byAddress.get(address) === l && l.expiresAt > now();
+    if (!liveMatch() || sha(l.id) !== leaseHash) return unknown;
+    const busy = () => l.busy || l.returning || l.releaseRequested;
+    if (l.releasing) return unreadable;
+    if (busy()) return heldLease('in-use');
+    const key = lane(address), claims = claimsKey(address), proven = {};
+    let committing = false;
+    try {
+      const result = await journal.withWalletLock(key, () => journal.withWalletLock(claims, async () => {
+        const records = await createEffectHistory({ journal }).readLane({ lane:key });
+        const row = await journal.get(key);
+        const list = await journal.get(claims);
+        const all = wholeList(list,'transferClaims','dacs-chatgpt-plugin/native-transfer-claims/v1','claims',isClaimRow);
+        const own = all.filter(c => c.leaseId === l.id);
+        if (!liveMatch()) return unknown;
+        if (l.releasing) return unreadable;
+        if (busy()) return heldLease('in-use');
+        if (l.confirmed || l.readyHash || records.some(r => r.operationId === l.operationId && r.state === 'signed')) return heldLease('signed');
+        if (l.used || own.some(c => c.confirmTxAt)) return heldLease('in-use');
+        if (records.some(r => !isText(r.operationId) || r.operationId === l.operationId)
+          || row === null || (row && sha(JSON.stringify(row))) !== l.laneAtGrant || unfinished(row)
+          || own.length !== (l.transfer ? 1 : 0)
+          || (l.transfer && (!samePayload(own[0],l.transfer) || Date.parse(own[0].expiresAt) !== l.expiresAt))) return unreadable;
+        // No await between the last check and excluding confirmations, releases and expiry.
+        committing = l.returning = true;
+        // If a write or unlock fails, a verified return can be retried, never a send.
+        l.returnFailed = true;
+        if (l.transfer) await retain(claims,{ ...list,claims:all.filter(c => c.leaseId !== l.id) });
+        return proven;
+      }));
+      if (result !== proven || !committing) return result?.ended === false ? result : unreadable;
+      l.releasing = true;
+      await l.fence.release();
+      clearTimeout(l.expiryTimer);
+      leases.delete(l.id);
+      byAddress.delete(address);
+      // Remember only proven returns after cleanup and release have both succeeded.
+      if (endedLeases.size >= ENDED_LEASE_LIMIT) endedLeases.delete(endedLeases.values().next().value);
+      endedLeases.add(receipt);
+      return { ended:true };
+    } catch (error) {
+      return !committing && ['journal-busy','journal-reentrant'].includes(error?.code) ? heldLease('lane-busy') : unreadable;
+    } finally { if (committing) l.returning = false; }
+  }
   // The SDK's RPC authentication: the sender's ed25519 signature over
   // sha256("ed25519:<address>:<timestamp>"). It proves control of the key, and
   // each set is accepted once while fresh (AUTH_WINDOW_MS above). Memory is per
@@ -1057,33 +1137,97 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   async function fenced(work, address, signal) {
     await releaseExpiredLeases();
     const f = await (signal ? fenceUnlessAborted(signal, address) : transportOwner.acquireConnectionFence({ address }));
+    return underFence(f, work);
+  }
+  async function underFence(f, work) {
     if (!f || typeof f.release !== 'function') fail('invalid_transport_owner','actual connection fence acquisition failed');
     try {
       if (!sameContext(await context(),f.context)) fail('connection_changed','the acquired connection differs from actual egress');
       return await work();
     } finally { await f.release(); }
   }
-  // The broadcasts that wait for their block, by wallet. None holds the connection, so other wallets go on; a new write of the same wallet
-  // waits for it here.
+  // A signal belongs to the calling host, never to wallet JSON or RPC authorization.
+  function waitSignal(request, options) {
+    if (options === undefined) return;
+    if (!['bind','signature'].includes(request?.phase)) fail('invalid_params','only connection waits take options');
+    if (hasOnlyDataMembers(options, [])) return;
+    if (!hasOnlyDataMembers(options, ['signal'])) fail('invalid_params','expected only a wait signal');
+    const { signal } = options;
+    if (signal === undefined) return;
+    try { Object.getOwnPropertyDescriptor(AbortSignal.prototype, 'aborted').get.call(signal); }
+    catch { fail('invalid_params','the wait signal must be an AbortSignal'); }
+    AbortSignal.prototype.throwIfAborted.call(signal);
+    return signal;
+  }
+  // An accepted broadcast frees the connection before its inclusion read.
+  // Remember which transaction a waiter saw even after the read finishes.
   const settling = new Map();
-  const settled = async (address) => { while (settling.has(address)) await settling.get(address); };
-  // Wait for this wallet's settlement first, then bound the queue for the connection, including reads without leases.
-  const bindWallet = async (address) => {
-    await settled(address);
-    const waiting = new AbortController(), started = monotonicNow();
-    const look = setInterval(() => {
-      if (monotonicNow() - started < BIND_WAIT_MS) return;
-      waiting.abort(Object.assign(new Error('the connection is busy; nothing was bound, ask again'), { code:'binding_busy' }));
-    }, BIND_LOOK_MS);
-    try { return await fenced(() => binder.bind(), address, waiting.signal); } finally { clearInterval(look); }
-  };
+  const unknownOutcome = () => fail('outcome_unknown','read back the earlier wallet transaction before another write');
+  async function connectionWait(address, phase, signal, wallet, acquire) {
+    const earlier = settling.get(address), reopen = reopening.getStore();
+    const local = !wallet && !agreement && !reopen && !signal;
+    const timeout = new AbortController(), started = monotonicNow();
+    const stop = AbortSignal.any([timeout.signal, closing.signal, ...(signal ? [signal] : [])]);
+    const expired = () => {
+      const code = reopen ? 'unavailable' : earlier || settling.has(address) ? 'outcome_unknown' : 'binding_busy';
+      timeout.abort(Object.assign(new Error('the wallet connection wait expired'), { code }));
+    };
+    const limit = local && phase === 'bind' && !earlier ? SERVER_BIND_MS : CONNECTION_WAIT_MS;
+    const checkTime = () => { if (monotonicNow() - started >= limit) expired(); };
+    const timer = setTimeout(expired, limit);
+    const look = setInterval(checkTime, BIND_LOOK_MS);
+    const wait = async () => {
+      stop.throwIfAborted();
+      if (earlier) {
+        await earlier.done;
+        stop.throwIfAborted();
+        if (phase === 'signature') unknownOutcome();
+      }
+      await releaseExpiredLeases();
+      stop.throwIfAborted();
+      return acquire(stop);
+    };
+    // Only the fence may arrive late. No binder, grant, claim or RPC runs
+    // under it, and losing the race always gives it back.
+    const discard = f => { void Promise.resolve().then(() => f.release()).catch(() => {}); };
+    try {
+      const fence = await settleOnAbort(wait(), stop, discard);
+      checkTime();
+      if (stop.aborted) { discard(fence); throw stop.reason; }
+      return { fence, prior:earlier ?? settling.get(address) };
+    } catch (error) {
+      if (!stop.aborted && error?.code === 'tp1_fence_timeout' && !local) {
+        expired();
+        throw timeout.signal.reason;
+      }
+      throw error;
+    } finally { clearInterval(look); clearTimeout(timer); }
+  }
+  async function bindWallet(address, signal, wallet) {
+    const { fence, prior } = await connectionWait(address,'bind',signal,wallet,() => transportOwner.acquireConnectionFence({ address }));
+    const binding = await underFence(fence, () => binder.bind());
+    let row;
+    try {
+      row = await journal.get(lane(address));
+      if (prior && JSON.stringify(row) !== JSON.stringify(await journal.get(intent(prior.hash)))) unknownOutcome();
+    } catch (error) { if (prior) unknownOutcome(); throw error; }
+    if (prior && (!unfinished(row) || row.hash !== prior.hash || row.signedTransaction?.hash !== prior.hash
+      || row.signedTransaction.content?.from !== address || row.nonce !== prior.nonce || row.signedTransaction.content.nonce !== prior.nonce
+      || !['broadcast-started','broadcast-accepted'].includes(row.stage))) unknownOutcome();
+    return { binding, pending:unfinished(row) ? { hash:row.hash,nonce:row.nonce,stage:row.stage } : null };
+  }
   // The signature lease's connection fence. With a boundary it is the boundary's hold on the
   // owner's fence: admission, stop, fee and binding are checked before the wait and again once
   // it is held, and the lease's confirmation passes run inside the hold. No fee is known yet, and the amount sent is
   // not a fee, so the hold checks no debit; the fees are checked at confirmation and at broadcast.
-  const acquireLeaseFence = async (address, operationId) => {
+  const acquireLeaseFence = async (address, operationId, signal) => {
     const hold = await boundary.holdFence({ operationId, lane:lane(address), kind:'native', paidWrite:true, debitOs:'0', pinVersion:pinned.pinVersion });
-    try { return { hold, context:await context(), release:() => hold.release() }; }
+    try {
+      signal?.throwIfAborted();
+      const current = await (signal ? settleOnAbort(context(),signal) : context());
+      const saved = Object.freeze(Object.fromEntries(CONTEXT.map(key => [key, current[key]])));
+      return { hold, context:saved, release:() => hold.release(), notifyReleased:null };
+    }
     catch (error) { await hold.release().catch(() => {}); throw error; }
   };
   async function retain(key, record, checkDelivery) {
@@ -1246,6 +1390,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // `storageWriteTries` of such a CREATE's row: how often its same bytes were tried again, and when a send or try last started. A
   // row without exactly these two integers has no mark, and its bytes are never sent again.
   const triesOf = ({ storageWriteTries:tries }) => tries && Object.keys(tries).length===2 && [tries.count,tries.lastAt].every((value) => Number.isSafeInteger(value) && value>=0) ? tries : null;
+  const conflictingFirstSend = ({ storageWriteTries:a }, { storageWriteTries:b }) => a?.count===0 && b?.count===0 && a.lastAt!==b.lastAt;
   // When the bytes of a row may go out again: the gap doubles with each try, up to a day. A last time in the future gives now, so
   // that a try can save the new time. Null when they may never go out again, as once they are closed, or the clock gives no valid timestamp.
   const nextTryAt = (row, at = now()) => {
@@ -1615,6 +1760,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
       if(!agreement && r.signedTransaction.content.type!=='native') fail('native_only','the native-only capability does not read or release Agreement CREATE');
       const lostArtifact=sellerArtifactCreate(r.signedTransaction.content);
+      // Disputed send times rule out a retry, but the chain can still settle this hash.
+      const conflictingTimes=lostArtifact && sameLane && kept && conflictingFirstSend(kept,latest);
+      const retryIntent=Boolean(kept) && !conflictingTimes;
       const commitment=lostArtifact && r.signedTransaction.content.data[1].metadata.artifactKind==='FinalityCommitmentRecord';
       if(r.failure?.supersededByHash!==undefined && r.signedTransaction.content.type==='storageProgram' && !retirement) {
         const signed=await unissuedWrite(address,hash);
@@ -1635,7 +1783,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const status=await readStatus(hash);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
-        const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,Boolean(kept)) },why.error);
+        const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
           latest.nonce!==r.nonce || JSON.stringify(latest.signedTransaction)!==JSON.stringify(r.signedTransaction));
@@ -1646,7 +1794,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           r.closing.block && r.failure.blockNumber===r.closing.block.number && r.failure.usedByFailure===undefined;
         const failedCreate=async(tx) => {
           if(ownRecord && !ended && laneConflict()) return pending(r);
-          const answer=await failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
+          const answer=await failedStorageWrite(hash,r,binding,status,tx,retryIntent);
           if(!ownRecord || answer.disposition!=='failed') return answer;
           if(ended) {
             if(!provenCreateEnd()) return pending(r);
@@ -1682,6 +1830,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const checked=await closeUnrun(address,{ ...r,failure:{} },latest,binding,{ why });
             return closedEnd(checked) ? finalEnd(checked) : pending(r);
           }
+          // Do not copy an unproven unsent mark onto an open lane with a different send time.
+          if (conflictingTimes && unsent && latest.stage!=='failed') return pending(r);
           if ((unsent || ended) && latest?.hash === hash && (latest.stage !== 'failed' || (ended && !closedEnd(latest)))) await retain(lane(address),r,retirement?.checkDelivery);
           if (ended) return finalEnd(r);
           const row=(status?.state === 'unknown' ? await closeUnrun(address,r,latest,binding,{ broadcast,retirement,why }) : null) ?? r;
@@ -1763,7 +1913,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(r.closing!==undefined || latest.closing!==undefined || (!own && !acceptedFirstSend(r))) return pending;
       if(record && (!r.networkBinding || canonicalize(r)!==canonicalize(latest) || (r.storageWriteResends!==undefined && r.storageWriteResends!==0)
         || !Number.isSafeInteger(r.storageWriteReferenceBlock) || r.storageWriteReferenceBlock<0)) return pending;
-      if(own && (r.storageWriteReopened || latest.storageWriteReopened || !await currentSellerCreate(tx))) return pending;
+      if(own && (r.storageWriteReopened || latest.storageWriteReopened || conflictingFirstSend(r,latest) || !await currentSellerCreate(tx))) return pending;
       // The intent row first: it decides, also after a crash between the two.
       const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
       // Payment evidence keeps the same count under a name of its own from its first try on; without it that try is due at once.
@@ -1838,6 +1988,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Dropped seller records repeat the index, number and window checks immediately before broadcast.
           binding=await storageRecoveryBinder.recover(r.networkBinding);
           if(!await absent() || (record && !await unchanged())) return answered('write_not_clearly_unknown');
+          // Recheck under the lane lock after the node reads, before counting or signing a try.
+          if(own && !await currentSellerCreate(tx,{ records,signed })) return pending;
           // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
           // process starts a try in it.
           const tryAt=now();
@@ -1898,31 +2050,31 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   }
   const implementation = {
     profile(publicOrigin) { return transportProfile({ pinned, publicOrigin, declaration, publications, agreement, settlement, delivery, demo }); },
-    async binding(request) {
+    async binding(request, signal, wallet = false) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
       if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.closingPair); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();
-      if (phase === 'bind') {
-        const binding=await bindWallet(address);
-        const r=await journal.get(lane(address));
-        return { binding,pending:unfinished(r) ? { hash:r.hash,nonce:r.nonce,stage:r.stage } : null };
-      }
+      if (phase === 'bind') return bindWallet(address,signal,wallet);
       if (phase === 'signature') {
         const reopen=reopening.getStore();
-        await settled(address);
-        await releaseExpiredLeases();
-        if (byAddress.has(address)) fail('wallet_fenced','a signature connection lease already exists');
-        const previous=await journal.get(lane(address));
-        await refuseUnfinished(previous,'the retained native transfer must be read back; it is never resent',reopen);
         const transfer=declaredTransfer(request.transfer);
-        if (await cancelledTransfer(address,transfer)) await refuseCancelled(address,transfer,'signature');
         // A seller job's pass names the job's own operation id; any other lease is its own operation.
-        const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId, fence=await acquireLeaseFence(address,operationId);
+        const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId;
+        const { fence, prior } = await connectionWait(address,phase,signal,wallet,async stop => {
+          if (byAddress.has(address)) fail('wallet_fenced','a signature connection lease already exists');
+          const previous=await journal.get(lane(address));
+          await refuseUnfinished(previous,'the retained native transfer must be read back; it is never resent',reopen);
+          const cancelled=await cancelledTransfer(address,transfer);
+          stop.throwIfAborted();
+          if (cancelled) return refuseCancelled(address,transfer,'signature');
+          return acquireLeaseFence(address,operationId,stop);
+        });
         let l;
         try {
+          if (prior) unknownOutcome();
           if (!fence || typeof fence.release !== 'function' || !sameContext(await context(),fence.context)) fail('invalid_transport_owner','actual signature connection fence is unavailable');
           const retained=await journal.get(lane(address));
           await refuseUnfinished(retained,'an issued native transfer appeared while acquiring the connection fence',reopen);
@@ -1937,7 +2089,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               const kept=await keepsUnsentNumber({journal,lane:lane(address)});
               if(kept) fail('signer_lane_busy',`an unsent transaction ${kept===true?'whose hash is unknown':kept} still holds the seller number`);
             }
-            const lease={ id:leaseId,operationId,address,fence,binding,expiresAt:now()+leaseMs,confirmed:null,readyHash:null,signStarted:monotonicNow(),busy:0,transfer:null };
+            const lease={ id:leaseId,operationId,address,fence,binding,laneAtGrant:latest && sha(JSON.stringify(latest)),expiresAt:now()+leaseMs,confirmed:null,readyHash:null,signStarted:monotonicNow(),busy:0,transfer:null };
             // Claimed durably before it is returned: a cancellation in any
             // process sees it (transferClaimed).
             if (transfer) await claimTransfer(lease,transfer);
@@ -1960,9 +2112,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         } catch(error) { if(!l) await fence?.release?.(); throw error; }
       }
       if (phase === 'broadcast') {
-        const { l, release }=await claimLease(address);
+        const { l, release }=await claimLease(address,request);
         try {
-          if(l.id !== request.leaseId || !HASH.test(request.hash ?? '') || l.confirmed?.hash !== request.hash) fail('native_confirmation_required','the exact signed native confirmation is required');
+          if(!HASH.test(request.hash ?? '') || l.confirmed?.hash !== request.hash) fail('native_confirmation_required','the exact signed native confirmation is required');
           // Told here, before the wallet broadcasts, the wallet knows nothing
           // was sent (the SDK reports any broadcastTx refusal as unknown). The
           // broadcast claim below still decides, under the lane lock.
@@ -2070,7 +2222,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const artifact={ ...operationOf(l,tx),artifactHash:sha(JSON.stringify(tx)) };
       const retained=await retainedConfirmation(artifact);
       if(JSON.stringify(call.data) !== JSON.stringify(retained?.confirmation)) fail('native_confirmation_required','the retained node confirmation, gas included, is required');
-      let accepted;
+      let accepted, dispatched;
       try {
         // A node fee view other than the signed fees is refused before any lane or dispatch record; the lease ends.
         if(!feeViewIsSigned(retained.gasOperation,tx.content.transaction_fee)) fail('fee_view_mismatch',TRANSFER_REFUSALS.fee_view_mismatch);
@@ -2153,10 +2305,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // the run before readback; the acknowledgement stays recorded and the bytes are never sent again.
             const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
             const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
+            dispatched=l.fence;
+            return dispatched.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
           });
         });
-        if (accepted?.result === 200) settling.set(l.address,new Promise((resolve) => { settle=() => { settling.delete(l.address); resolve(); }; }));
+        if (accepted?.result === 200) {
+          const done = new Promise(resolve => {
+            settle=() => { settling.delete(l.address); resolve(); };
+          });
+          settling.set(l.address,{ done, hash:tx.hash, nonce:tx.content.nonce });
+        }
+        if (Object.hasOwn(pass,'onConnectionReleased') && pass.onConnectionReleased && broadcastTaken(accepted,tx.hash)) {
+          const event=Object.freeze({ operationId:artifact.operationId, leaseId:l.id, address:l.address, hash:tx.hash, connection:dispatched.context });
+          dispatched.notifyReleased=() => notifyConnectionReleased(pass,event);
+        }
       } finally { l.broadcastEnded=l.releaseRequested=true; await release(); } // the lane journal holds whatever was sent
       // The connection is free from here on, or once the last other call under this lease ends: the wait for the block only reads, each
       // read is of the connection the write went out on, and the proof has a binder of its own, so it never meets another wallet's binding.
@@ -2165,7 +2327,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           for (let polls = Math.ceil(inclusionWaitMs / inclusionPollMs); !closed && polls > 0 && monotonicNow()<deadline; polls--) {
             let status;
             try {
-              if (!sameContext(await context(),l.fence.context)) break;
+              if (!sameContext(await context(),dispatched.context)) break;
               status = await readStatus(tx.hash);
             } catch { break; }
             if (verifiedInclusion(status)) {
@@ -2174,8 +2336,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 // Bind the proof to the connection it is read on: capture the
                 // context before the reads (still the one of the lease) and
                 // keep the proof only if that connection is current after them.
-                const observedContext=await context();
-                if(!sameContext(observedContext,l.fence.context)) fail('connection_changed','the fenced connection changed before the inclusion proof');
+                const observedContext=dispatched.context;
+                if(!sameContext(await context(),observedContext)) fail('connection_changed','the fenced connection changed before the inclusion proof');
                 const proofStarted=monotonicNow(),issued=await journal.get(intent(tx.hash));
                 const binding=await makeBinder().recover(issued.networkBinding);
                 const receipt=await inclusionReceipt(tx.content.from,tx.hash,issued,binding,status);
@@ -2199,10 +2361,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // broadcastTx do; broadcast and release need the lease's secret id, and
     // readback only reads. Server-side callers use binding() directly; only
     // they may pass the lane proofs failedNonceFence and consumedByHash.
-    async walletBinding(request, headers) {
+    async walletBinding(request, headers, options) {
+      const signal=waitSignal(request,options);
       if (request && typeof request === 'object' && ['failedNonceFence','consumedByHash'].some((k) => Object.hasOwn(request,k))) fail('invalid_params','server-only lane proofs are not accepted from a wallet relay');
       if (['bind','signature'].includes(request?.phase)) senderAuth(request.address, headers);
-      return implementation.binding(request);
+      return implementation.binding(request,signal,true);
     },
   };
   function tracked(work) {
@@ -2371,6 +2534,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return withTransaction({...result,sourceDisposition:'included'},body);
   }
   const capability = Object.freeze({
+    ...(agreement && !settlement ? { giveBackLease:request => trackedWrite(() => giveBackLease(request)).catch(() => heldLease('unreadable')) } : {}),
     ...(reopenGrants?{reopenWithheldBroadcast:(request)=>trackedWrite(()=>reopenWithheldBroadcast(request)),
       reopenEligibility:(scope)=>tracked(()=>{ network.assertSame(); return reopenEligibility(scope); })}:{}),
     ...(demo?{withWalletNonceLock:(scope,work)=>trackedWrite(()=>withWalletNonceLock(scope,work))}:{}),
@@ -2527,8 +2691,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }}:{}),
     onPurchaseStep(listener) { if(typeof listener!=='function')throw new TypeError('timeline listener required');stepListeners.add(listener);return()=>stepListeners.delete(listener); },
     profile:implementation.profile,
-    binding:(request)=>request?.phase==='release' ? tracked(()=>implementation.binding(request)) : request?.phase==='readback' ? tracked(()=>{ network.assertSame(); return implementation.binding(request); }) : trackedWrite(()=>implementation.binding(request)),
-    walletBinding:(request,headers)=>request?.phase==='release' ? tracked(()=>implementation.walletBinding(request,headers)) : request?.phase==='readback' ? tracked(()=>{ network.assertSame(); return implementation.walletBinding(request,headers); }) : trackedWrite(()=>implementation.walletBinding(request,headers)),
+    binding:(request,options)=>request?.phase==='release' ? tracked(()=>implementation.binding(request)) : request?.phase==='readback' ? tracked(()=>{ network.assertSame(); return implementation.binding(request); }) : trackedWrite(()=>implementation.binding(request,waitSignal(request,options))),
+    walletBinding:(request,headers,options)=>request?.phase==='release' ? tracked(()=>implementation.walletBinding(request,headers,options)) : request?.phase==='readback' ? tracked(()=>{ network.assertSame(); return implementation.walletBinding(request,headers,options); }) : trackedWrite(()=>implementation.walletBinding(request,headers,options)),
     rpc:(body,headers)=>body?.method==='nodeCall' ? tracked(()=>{ network.assertSame(); return implementation.rpc(body,headers); }) : trackedWrite(()=>implementation.rpc(body,headers)),
     reserveRpcAuth,
     async close() {

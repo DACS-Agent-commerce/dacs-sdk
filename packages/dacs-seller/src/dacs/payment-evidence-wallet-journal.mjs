@@ -158,6 +158,9 @@ const KEPT_UNSENT = 'payment-evidence approvals have ended because the seller ho
 const keptUnsent = (txHash, cause) => Object.assign(new Error(KEPT_UNSENT, { cause }), { code: CLOSING, txHash });
 // A round under the writer lock that needs a new signature the journal must first ask the approval for. It never leaves the journal.
 class ApprovalNeeded extends Error {}
+class ConfirmationHeld extends Error {
+  code = 'outcome_unknown';
+}
 // Each journal's own anchorEvidence and reconcilePaymentEvidence, mapped to it.
 const journals = new WeakMap();
 const resendChecks = new WeakMap();
@@ -290,7 +293,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       if (begun) db.exec('ROLLBACK');
       // Still own this handle's turn. Each conditional proof save commits
       // independently of the abandoned replacement and of the other windows.
-      if (progress?.length && (error instanceof ApprovalNeeded || error?.code === 'wallet_journal_conflict')) {
+      if (progress?.length && (error instanceof ApprovalNeeded || error instanceof ConfirmationHeld || error?.code === 'wallet_journal_conflict')) {
         network.assertWrite();
         try {
           for (const save of progress) save();
@@ -425,7 +428,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (state.value?.reason) return { alive: true, conflict: true, reason: state.value.reason };
     // An ended CREATE's nonce can be signed again only while it is not used.
     if (state.value?.state === NEVER_EXECUTED && !account.value) return { alive: true, conflict: true, reason: `the account nonce could not be read: ${account.cause}` };
-    if (state.value?.state === NEVER_EXECUTED) return { ...neverExecutedFate(signed, state.value, accountNonce), saveProof: state.value.saveProof, readMs: performance.now() - from };
+    if (state.value?.state === NEVER_EXECUTED) return { ...neverExecutedFate(signed, state.value, accountNonce),
+      saveProof: state.value.saveProof, readMs: performance.now() - from, scanned: !!state.value.proof };
     if (state.value?.state === 'unproven') return { alive: true, conflict: true, reason: 'the retained CREATE needs its own proof' };
     // A missing account or transaction observation cannot authorize another evidence send.
     if (!('value' in account) || !('value' in state)) {
@@ -471,8 +475,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // Runs `change({ signatureDomain, observedFate })` under the writer lock, after the node was read for it.
   async function lockedAfterObserving(input, change, signs = true) {
     network.assertWrite(); const signatureDomain = await readSignatureDomain(), observedFate = await observeFate(input, signs);
-    const progress = signs ? undefined : [];
-    return locked(() => change({ signatureDomain, observedFate, progress }), undefined, progress);
+    const progress = [];
+    return locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);
   }
   // The live kept CREATE after its fate is known; one that can no longer be
   // included is superseded (compare-and-swap on its live row) and none is live.
@@ -482,7 +486,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     // A write cleared as applied stays applied, whatever the chain answers now.
     const checked = !live ? null : clearedOutcome(live.txHash) === 'applied' ? { alive: true, applied: true }
       : hint?.txHash === live.txHash ? hint.checked : await fate(live);
-    const landed = await replacements.landedAfterAll(input.logicalAddress, live, checked, hint?.txHash === live?.txHash ? hint?.ended : undefined, observed.progress);
+    const landed = await replacements.landedAfterAll(input.logicalAddress, live, checked, hint?.txHash === live?.txHash ? hint?.ended : undefined, observed);
     if (landed) return { live: landed, highestNonce, applied: true };
     if (!live) return { live: null, highestNonce };
     // Only a CREATE that may still be sent must be signed under the domain the node selects now.
@@ -496,7 +500,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     }
     if (checked.waitReason) live.waitReason = checked.waitReason;
     if (checked.alive) return { live, highestNonce, applied: checked.applied, reason: checked.reason, pending: checked.pending };
-    replacements.supersede(input.logicalAddress, live.txHash, observed.progress ? { ...checked, saveProof: undefined } : checked);
+    replacements.supersede(input.logicalAddress, live.txHash, observed.preliminary ? { ...checked, saveProof: undefined } : checked);
     return { live: null, highestNonce: keptFor(input).highestNonce, superseded: { txHash: live.txHash, reason: checked.reason } };
   }
 
@@ -514,7 +518,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
       if (replacements.ended(input.logicalAddress).some(({ txHash }) => !confirmationDue(txHash))) {
-        throw Object.assign(new Error('the previous CREATE is waiting for its next confirmation'), { code: 'outcome_unknown' });
+        throw new ConfirmationHeld('the previous CREATE is waiting for its next confirmation');
       }
       const attempt = replacements.nextAttempt(input.logicalAddress);
       // Rolls this round back: the operator is asked with no lock held, and the next round decides again.
@@ -653,7 +657,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       permit();
       preparedDelivery.checkReplacement(input, replacements.live(input.logicalAddress), observed.observedFate);
       // Resume may commit a supersession directly, without asking for a signature.
-      if (resume) observed.progress = undefined;
+      if (resume) observed.preliminary = false;
       const found = await liveFor(input, observed);
       const scope = admittedScope(mode, input.jobId) ?? (resume && mode === 'direct' ? preparedDelivery.scope(input, journalId, markers, found) : null);
       const send = markers.sendDecision(input, found, scope, replacements.ended);

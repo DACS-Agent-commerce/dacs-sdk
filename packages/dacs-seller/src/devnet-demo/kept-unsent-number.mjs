@@ -35,7 +35,7 @@ function parseHistoryRecord(key, value, lane, prefix) {
 }
 
 // Mirrors keepsUnsentNumber over the already-read transport journal snapshot, preserving signed bytes and confirmation height.
-function findKeptUnsentEntries(sourceRows, lane, excludeHash) {
+function findKeptUnsentEntries(sourceRows, lane) {
   const byKey = new Map(sourceRows);
   const latest = byKey.get(lane), numbers = new Map();
   if (keepsNumber(latest)) {
@@ -79,7 +79,6 @@ function findKeptUnsentEntries(sourceRows, lane, excludeHash) {
     const height = heights.get(byHash.get(hash));
     if (Number.isSafeInteger(height) && (!Number.isSafeInteger(entry.confirmedHeight) || height > entry.confirmedHeight)) entry.confirmedHeight = height;
   }
-  if (excludeHash) numbers.delete(excludeHash);
   return { entries: [...numbers] };
 }
 
@@ -127,11 +126,14 @@ function holdMessage(hash, entry, row, head, proof) {
  * Checks kept unsent writes before asking the operator for a new CREATE, reads each retained transaction,
  * and returns a held answer naming the holding write and approximate block height while any proof remains open.
  */
-export async function reconcileUnsentNumber(anchor, { excludeHash } = {}) {
+export async function reconcileUnsentNumber(anchor, { supersedes } = {}) {
   const state = await anchor.snapshot(), lane = nativeWalletLaneKey(anchor.pins, anchor.owner);
-  const found = findKeptUnsentEntries(state.sourceRows, lane, excludeHash);
+  const found = findKeptUnsentEntries(state.sourceRows, lane);
   if (found.unreadable) return held('an unreadable dispatch record still holds the seller wallet number; the transaction hash is unknown; no approval was asked');
   for (const [hash, entry] of found.entries) {
+    // Both nonce checks reprove each saved release. An approval alone covers only the immediate predecessor.
+    if (hash === supersedes?.hash || (!supersedes?.approvalHash && Array.isArray(supersedes?.earlier)
+        && supersedes.earlier.includes(hash) && state.unused.has(hash))) continue;
     const content = entry.tx?.content;
     if (entry.tx?.hash !== hash || content?.from !== anchor.owner || content.nonce !== entry.nonce
         || !Number.isSafeInteger(content.reference_block) || content.reference_block < 0 || sha256Hex(JSON.stringify(content)) !== hash) {

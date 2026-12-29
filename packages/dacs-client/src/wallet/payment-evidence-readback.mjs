@@ -313,7 +313,8 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       signal.throwIfAborted();
       return proof;
     });
-    if (result.active) throw refuse(FATE_UNPROVEN, new Error('the evidence closing block is saved'));
+    if (result.active) throw refuse(FATE_UNPROVEN, new Error(result.active.signed
+      ? 'the unsent evidence is retained for a separately authorized call' : 'the evidence closing block is saved'));
   }
   return Object.freeze({ resolveKeyCall, verifyExecution, verifyNeverExecuted, addressWrite, closingStateFor });
 }

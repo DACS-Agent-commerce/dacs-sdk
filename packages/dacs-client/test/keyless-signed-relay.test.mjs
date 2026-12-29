@@ -22,7 +22,7 @@ const FEE_SUM_OS = '2300000000';
 const PAYEE = '0x' + '7'.repeat(64);
 const REFUSED = 'keyless_relay_write_refused';
 const OWNER_MEMBERS = ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'];
-const RELAY_MEMBERS = ['binding', 'close', 'rpc', 'walletBinding'];
+const RELAY_MEMBERS = ['binding', 'close', 'giveBackLease', 'rpc', 'walletBinding'];
 const JSON_TYPE = { 'content-type': 'application/json' };
 
 const sha = value => createHash('sha256').update(value).digest('hex');
@@ -651,6 +651,138 @@ test('a keyless relay keeps the signature lease and broadcast claim on the actua
   assert.ok(leased - acquiredBefore >= 1);
   await flow.release(lease.leaseId);
   await unsent('a pending lane of the same wallet', () => flow.lease(), 'outcome_unknown');
+});
+
+async function readyRelayBroadcast(rw, relay, wallet = rw.wallet) {
+  const flow = walletFlow(relay, wallet), tx = wallet.signed(wallet.transferContent(rw.nonce()));
+  const { leaseId } = await flow.lease(await declared(tx.content));
+  const confirmation = await flow.confirm(tx);
+  await flow.claim(leaseId, tx.hash);
+  return { flow, tx, leaseId, broadcast: onConnectionReleased => flow.broadcast(confirmation, { ...allow(), onConnectionReleased }) };
+}
+
+test('the relay reports the released broadcast fence before status, while the same wallet still waits and another takes the connection', async t => {
+  const rw = await relayWorld(t), { w, wallet } = rw;
+  const releasing = oneShotGate(), status = oneShotGate(), events = [];
+  const owner = { ...w.owner, async acquireConnectionFence(...args) {
+    const fence = await w.owner.acquireConnectionFence(...args);
+    return { context: fence.context, async release() { await releasing.pass(); await fence.release(); } };
+  } };
+  const relay = await rw.open({ owner }), first = await readyRelayBroadcast(rw, relay);
+  let countAtStatus;
+  w.node.intercept = async ({ body }) => {
+    if (body?.params[0].message === 'getTransactionStatus' && status.armed) {
+      countAtStatus = events.length;
+      await status.pass();
+    }
+  };
+  releasing.armed = status.armed = true;
+  const sending = first.broadcast(event => { events.push(event); throw new Error('TEST-observer'); });
+  try {
+    assert.equal(await Promise.race([releasing.reached, sending]), undefined);
+    assert.equal(events.length, 0, 'release is still in progress');
+    releasing.release();
+    assert.equal(await Promise.race([status.reached, sending]), undefined);
+    assert.equal(countAtStatus, 1);
+    assert.deepEqual(events, [{ operationId: first.leaseId, leaseId: first.leaseId, address: wallet.address,
+      hash: first.tx.hash, connection: w.owner.getContext() }]);
+    assert.ok(Object.isFrozen(events[0]) && Object.isFrozen(events[0].connection));
+    const again = relay.walletBinding({ phase: 'bind', address: wallet.address }, wallet.headers());
+    const second = await readyRelayBroadcast(rw, relay, buyerWallet());
+    assert.equal(await settles(again), false, 'the first address waits through the block read');
+    status.release();
+    assert.equal((await sending).writeProof.disposition, 'included');
+    await first.flow.release(first.leaseId);
+    const next = w.owner.acquireConnectionFence();
+    await flush();
+    assert.equal(await settles(next), false, 'late completion and release left the second lease in place');
+    assert.equal(events.length, 1);
+    const result = await second.broadcast(async event => { events.push(event); throw new Error('TEST-async-observer'); });
+    await (await next).release();
+    assert.equal(result.writeProof.disposition, 'included');
+    assert.deepEqual(events.map(event => event.leaseId), [first.leaseId, second.leaseId]);
+    assert.deepEqual((await again).pending, { hash: first.tx.hash, nonce: first.tx.content.nonce, stage: 'broadcast-accepted' });
+    assert.deepEqual(w.node.broadcasts.map(tx => tx.hash), [first.tx.hash, second.tx.hash]);
+  } finally { releasing.release(); status.release(); }
+});
+
+test('a stalled broadcast keeps the owner fence and a lost answer gives the relay no release signal', async t => {
+  const rw = await relayWorld(t), { w } = rw, relay = await rw.open(), first = await readyRelayBroadcast(rw, relay);
+  const node = oneShotGate(), events = [];
+  node.armed = true;
+  w.node.mode = 'drop';
+  w.node.intercept = async ({ body }) => { if (body?.params[0].extra === 'broadcastTx') await node.pass(); };
+  const sending = first.broadcast(event => events.push(event));
+  assert.equal(await Promise.race([node.reached, sending]), undefined);
+  const next = w.owner.acquireConnectionFence();
+  try {
+    await flush();
+    assert.equal(await settles(next), false);
+    assert.deepEqual(events, []);
+  } finally { node.release(); }
+  await assert.rejects(sending);
+  await (await next).release();
+  assert.deepEqual(events, []);
+  await assert.rejects(first.flow.lease(), isCode('outcome_unknown'));
+  assert.deepEqual(posts(w), [1, 1]);
+});
+
+test('a 200 response for another hash cannot notify the host even when the status loop runs', async t => {
+  const rw = await relayWorld(t), { w } = rw, relay = await rw.open(), first = await readyRelayBroadcast(rw, relay);
+  let notified = 0, reads = 0;
+  w.node.intercept = ({ body }) => {
+    const call = body?.params[0];
+    if (call?.extra === 'broadcastTx') return Response.json({ ...ok(null), extra: { hash: sha('other'), disposition: 'mempool' } });
+    if (call?.message === 'getTransactionStatus') { reads++; return Response.json({ result: 503 }); }
+  };
+  const answer = await first.broadcast(() => { notified++; });
+  assert.equal(answer.result, 200);
+  assert.equal(reads, 1);
+  assert.equal(notified, 0);
+  await assert.rejects(first.flow.lease(), isCode('outcome_unknown'));
+  assert.deepEqual(posts(w), [1, 1]);
+});
+
+for (const change of ['close', 'change generation']) {
+  test(`a relay can ${change} during the status read without a second release or a proof from a different context`, async t => {
+    const rw = await relayWorld(t), { w } = rw, original = w.owner.getContext(), context = { ...original };
+    const relay = await rw.open({ owner: { ...w.owner, getContext: () => context } }), first = await readyRelayBroadcast(rw, relay);
+    const status = oneShotGate(), events = [];
+    status.armed = true;
+    w.node.intercept = async ({ body }) => { if (body?.params[0].message === 'getTransactionStatus') await status.pass(); };
+    const sending = first.broadcast(event => events.push(event));
+    let closing;
+    try {
+      assert.equal(await Promise.race([status.reached, sending]), undefined);
+      if (change === 'close') {
+        rw.state.stop = () => true;
+        closing = relay.close();
+      } else context.connectionId = 'TEST-next-generation';
+    } finally { status.release(); }
+    const answer = await sending;
+    await closing;
+    assert.equal(answer.result, 200);
+    assert.equal(answer.writeProof, undefined);
+    assert.deepEqual(events.map(event => event.connection), [original]);
+    const reader = await rw.open();
+    assert.equal((await walletFlow(reader, rw.wallet).readback(first.tx.hash)).disposition, 'included');
+    assert.deepEqual(posts(w), [1, 1]);
+  });
+}
+
+test('the release observer is an optional data function and grants no authority to send', async t => {
+  const rw = await relayWorld(t), { w, wallet } = rw, relay = await rw.open(), flow = walletFlow(relay, wallet);
+  const tx = wallet.signed(wallet.transferContent(rw.nonce())), { leaseId } = await flow.lease();
+  let invoked = 0;
+  const onConnectionReleased = () => { invoked++; };
+  for (const options of [{ onConnectionReleased }, { ...allow(), onConnectionReleased: null }, { ...allow(), onConnectionReleased, extra: true },
+    { ...allow(), get onConnectionReleased() { invoked++; return onConnectionReleased; } }]) {
+    await assert.rejects(flow.confirm(tx, options), isTypeError('relay_authorization_invalid'));
+  }
+  await assert.rejects(flow.confirm(tx, { currentAuthorization: () => false, onConnectionReleased }), isCode('context_authorization_refused'));
+  await flow.release(leaseId);
+  assert.equal(invoked, 0);
+  assert.deepEqual(posts(w), [0, 0]);
 });
 
 test('a keyless relay refuses non-native execute and server proof overrides', async t => {

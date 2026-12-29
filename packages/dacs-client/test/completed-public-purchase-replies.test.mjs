@@ -7,6 +7,23 @@ import { signedGasAndFeesOs, storageFeeOs } from '../src/wallet/signed-write-fee
 
 const { driveCompletedPublicPurchase: drive, purchaseNext, protocolView } = await import('../src/index.mjs');
 
+test('a normal purchase reads the payment inputs once and sends each signed write once', async t => {
+  const w = await openWorld(t), paymentReads = [];
+  let absentLookups = 0;
+  w.node.intercept = ({ body }) => {
+    if (body?.method !== 'nodeCall') return;
+    const [{ message, data }] = body.params;
+    if (['getTransactionStatus', 'getTxByHash'].includes(message) && !w.node.applied.has(data.hash)) absentLookups++;
+    if (w.events.attempts && !w.counts().payments && ['getNetworkParameters', 'getLastBlockNumber'].includes(message)) paymentReads.push(message);
+  };
+  await drive(w.inputs);
+  assert.deepEqual(paymentReads, ['getNetworkParameters', 'getLastBlockNumber']);
+  assert.equal(absentLookups, 0);
+  assert.deepEqual(w.counts(), { payments: 1, writes: 8, attempts: 1, signatures: 5, permits: 2 });
+  assert.equal(w.node.arrivals.length, 8);
+  assert.equal(w.events.creates.filter(kind => kind === 'FinalityCommitmentRecord').length, 1);
+});
+
 test('a saved Agreement continues through delayed proposal, commitment and payment replies', async t => {
   const delayed = new Map(), release = Promise.withResolvers(), deadlines = new Map();
   const w = await openWorld(t, {

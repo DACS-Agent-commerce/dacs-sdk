@@ -1,15 +1,17 @@
 // Join invariants for paid approvals across blocks, keyless CREATE retirement,
 // retained native payment settlement, payment-evidence approvals without a
 // block height, and the public branch's hold and status rules.
-import { BOUND_PIN_VERSION, signPayment } from './helpers/native-payment-relay.mjs'; // first: installs purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { sha256Hex } from '@kynesyslabs/dacs';
+import { installPurchaseAdmissionHook } from './helpers/purchase-admission-hook.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 
+installPurchaseAdmissionHook();
+const { BOUND_PIN_VERSION, signPayment } = await import('./helpers/native-payment-relay.mjs');
 const standIns = installRetainedReadbackStandIns();
 const { agreementRequest, setPurchaseAdmission } = await import('./helpers/tp1-node-fixture.mjs');
 const { openPass } = await import('./helpers/effect-gate-world.mjs');

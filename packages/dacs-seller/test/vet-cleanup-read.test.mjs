@@ -3,7 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
-import { compositeVerificationAddress, finalityCommitmentAddress } from '@kynesyslabs/dacs';
+import { compositeVerificationAddress, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { maySignAddress } from '../src/dacs/vet-signed-history.mjs';
 import { JOB, NEXT_JOB, contextCleanupWorld, failNonceAfter, failNonceOnceApproved, nextBuyer, refuseBroadcast } from './helpers/context-cleanup-world.mjs';
 
 const { keepVetCleanupReads, keptVetCleanupReads, vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
@@ -13,6 +14,20 @@ const VET = 'CompositeVerificationRecord', KEPT = ['compensating', null, 'live']
 const OTHER_STATES = ['intent', 'admitted', 'running', 'settled', 'aborted'];
 const BUYER_REFUSAL = { code: 'buyer_access_closed', message: 'the seller job has no retained authorized buyer' };
 const ROW_REFUSAL = { code: 'context_admission_closed' };
+
+test('a signed Vet at a different address needs the digest of its stored bytes', () => {
+  const address = compositeVerificationAddress(JOB, nextBuyer.claim);
+  const encode = logicalAddress => Buffer.from(JSON.stringify({
+    content: { type: 'storageProgram', data: ['CREATE', { metadata: { logicalAddress } }] },
+  }));
+  const own = encode(address), other = encode(compositeVerificationAddress(NEXT_JOB, nextBuyer.claim));
+  const scope = { address, bytes: own.toString('base64'), artifactHash: sha256Hex(own), lane: 'wallet', intents: [] };
+  const check = artifactHash => maySignAddress('eb/wallet/' + artifactHash + '/p/signed', {
+    lane: 'wallet', passId: 'p', state: 'signed', bytes: other.toString('base64'), artifactHash,
+  }, scope);
+  assert.equal(check(scope.artifactHash), true);
+  assert.equal(check(sha256Hex(other)), false);
+});
 
 test('the reader answers only for the two addresses of a row in cleanup and this seller, and stores and sends nothing', async (t) => {
   const w = await contextCleanupWorld(t), refused = refuseBroadcast(w);

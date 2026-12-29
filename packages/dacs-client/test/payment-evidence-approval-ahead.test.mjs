@@ -8,10 +8,10 @@ import { adapterWorld, assertNothingSent, evidenceInput, recordOf, releasedIds, 
 import { recordingApproval } from './helpers/payment-evidence-approval-double.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
 import { installNoEgress } from './helpers/no-egress.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { signerReservationKey } from '../src/wallet/signer-reservation.mjs';
 
 // Loaded after the admission hook, so everything under test sees the admission double.
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 const { PAID_APPROVAL_MS } = await import('../src/wallet/paid-approval.mjs');
 
 const egress = installNoEgress();

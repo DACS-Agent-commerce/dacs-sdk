@@ -7,7 +7,7 @@
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { windowVersion } from '@kynesyslabs/dacs/substrate';
 import { createPaymentAdmissions } from './payment-create-admission.mjs';
-import { keptBytesAskWindow } from './payment-ask-turns.mjs';
+import { ASK_LEASE_MARGIN_MS, keptBytesAskWindow } from './payment-ask-turns.mjs';
 
 /** The state of a CREATE that the chain proves can never be executed. */
 export const NEVER_EXECUTED = 'never-executed';
@@ -129,6 +129,11 @@ export function createReplacements({ db, table, now, network, readState, readTim
     // Reserve time for the hash checks before signing, including the deadline of the last read.
     if (!beforeSigning && !checked?.alive && share.leftMs <= sharedMs / 2) unclear ??= candidates[0]?.txHash ?? null;
     if (!beforeSigning && checked?.readMs >= readTimeoutMs / 2) unclear ??= kept.txHash;
+    // A saved live proof takes five reads. Project their measured cost onto
+    // the 26 waits after approval plus five per earlier CREATE. A full scan
+    // includes work the signing round will not repeat.
+    if (!beforeSigning && checked?.neverExecuted && !checked.scanned && candidates.length && keptBytesAskWindow() &&
+        checked.readMs / 5 * (26 + 5 * candidates.length) >= ASK_LEASE_MARGIN_MS) unclear ??= kept.txHash;
     return { read, saves, landed: null, unclear };
   }
 
@@ -151,7 +156,7 @@ export function createReplacements({ db, table, now, network, readState, readTim
    * `readBack` answer made before the lock for the same live CREATE `kept`, or undefined; it is used only for the same ended CREATEs. Throws
    * `wallet_journal_conflict` when nothing may be signed: a `conflict` fate, or an ended CREATE without a clear answer while none is alive.
    */
-  async function landedAfterAll(logicalAddress, kept, checked, hint, progress) {
+  async function landedAfterAll(logicalAddress, kept, checked, hint, { progress, preliminary }) {
     const restored = deliverable && db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(restoredKey(logicalAddress));
     if (restored) {
       if (kept?.txHash !== restored.value) throw conflict(ROW_CHANGED);
@@ -168,12 +173,16 @@ export function createReplacements({ db, table, now, network, readState, readTim
       return null;
     }
     const candidates = ended(logicalAddress), { landed, unclear, saves } = hint?.read === hashesOf(candidates) ? hint : await readBack(candidates, kept, checked);
-    // A preliminary replacement rolls back before asking. Keep only the proof
-    // statements for that writer, including completed windows on a short read.
-    if (progress && landed === null && (!checked?.alive || checked.conflict || unclear !== null)) {
+    // Either writer can hit the confirmation wait after checking the windows.
+    // On rollback only the conditional proof statements may be replayed.
+    // A timed-out live read is alive but pending. prepareAnchor rejects it
+    // even if every earlier window finished and none was unclear.
+    const holding = landed === null && (!checked?.alive || checked.conflict || checked.pending || unclear !== null);
+    if (holding) {
       if (!checked?.alive && checked?.saveProof) progress.push(checked.saveProof);
       progress.push(...saves);
-    } else {
+    }
+    if (!preliminary || !holding) {
       for (const save of saves) save();
     }
     if (landed !== null) return restore(logicalAddress, landed);

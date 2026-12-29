@@ -9,7 +9,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, openWireEnvelope, verifyWireResponse } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
-import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY } from './seller-http.mjs';
+import { EXPLICIT_RESUME_REQUIRED, SELLER_REQUEST_POLICY, statusCause } from './seller-http.mjs';
 import { SELLER_ANSWER_CLASS } from './seller-response-class.mjs';
 import { verifySessionAnswer } from './session-answer-proof.mjs';
 
@@ -44,7 +44,11 @@ const WITHHELD_ANSWER_MEMBERS = ['error', 'message', 'cause'];
 // The one finish mode besides none: the attempt is suspended until the buyer's explicit resume.
 const isSuspendedMode = (mode) => sameNames(mode, ['answerClass', 'cause']) && mode.answerClass === SELLER_ANSWER_CLASS.SUSPENDED && mode.cause === EXPLICIT_RESUME_REQUIRED;
 
-const commandRefused = (details) => new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command', details);
+function commandRefused(details) {
+  const error = new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command', details);
+  if (Number.isInteger(details?.unsignedStatus) && statusCause(details.unsignedStatus) === 'status-5xx') error.causeCode = 'status-5xx';
+  return error;
+}
 const sameNames = (value, names) => isRecord(value) && Object.keys(value).length === names.length && names.every((name) => Object.hasOwn(value, name));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 // The hash a command's `bodyHash` names: the canonical JSON of the whole command without its top-level `bodyHash`.
@@ -161,7 +165,8 @@ function unsignedForm({ status, body }, expectedStatus, code) {
  * resumes: it is sent once, in the `x-dacs-explicit-resume-scope` header, as the unpadded base64url of its canonical JSON.
  * `replayOnly` makes a payment command a lookup, sent with `x-dacs-replay-only: 1`: it asks only for what the seller stored for that
  * request ID, so it may run after the session ended (`assertNotStopped(path, route, true)` is told so) and its bytes are also sent
- * when the ID has a stored answer. Only a verified replacement can update progress. An unsigned answer rejects with `details.unsignedStatus`; one in
+ * when the ID has a stored answer. Only a verified replacement can update progress. An unsigned answer rejects with
+ * `details.unsignedStatus` and, for HTTP 500–599, `causeCode` of `status-5xx`. One in
  * the seller's undecided form (503 `operation_uncertain`) sets `details.undecided` and marks a report's attempt. A lookup keeps its original attempt.
  * `late` makes a payment command the late report of a payment made before the session ended: its exact stored bytes are sent once more,
  * also when the ID has a stored answer, under the same stop check as a new command. The seller then answers under its session-answer

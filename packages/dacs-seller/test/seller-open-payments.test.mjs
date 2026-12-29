@@ -503,8 +503,40 @@ const MODULE_FAULTS = {
   'other text at each call': (report, n) => ({ ...report, content: { ...report.content, text: String(n).padStart(report.content.text.length, 'x') } }),
   'a failure at every second call': (report, n) => { if (n % 2 === 0) throw new Error('TEST module text'); return report; },
 };
-// Longer than an open order's report check waits before it starts, and the time one check stands for later requests.
-const AFTER_OPEN_CHECK_MS = 2_500, OPEN_CHECK_EVERY_MS = 5 * 60_000;
+// Longer than an open order's report check waits before it starts.
+const AFTER_OPEN_CHECK_MS = 2_500;
+
+// Reopen an evidenced payment from a seller that kept no first text.
+// No Deliverable was signed or sent before these legacy diagnostic checks.
+async function withoutFirstReport(w) {
+  const include = w.native.node.nextBlock();
+  await w.pay('legacy');
+  assertStillOpen(w, SENT);
+  include();
+  assertStillOpen(w, EVIDENCED);
+  await w.native.workWithout(w.s, 'reportDraft');
+  w.advance(PAST_LEASE_MS);
+}
+
+test('the sweep saves its first paid report before the buyer returns and never asks for new text', LONG, async (t) => {
+  const answers = [];
+  const w = await beforeDelivery(t, { capabilities: (built) => ({ ...built, deliverableProducer: (input) => {
+    const report = built.deliverableProducer(input);
+    if (input.settlementId === 'demos:' + '0'.repeat(64)) return report;
+    const value = MODULE_FAULTS['other text at each call'](report, answers.length + 1);
+    answers.push(canonicalize(value));
+    return value;
+  } }) });
+  assert.equal(await w.agent().openDeliveryProblem(w.s.jobId), null);
+  assert.equal(answers.length, 1);
+  assert.equal(w.agent().durableSessionOf(w.s.jobId).nativeEvidenceWork.reportDraft, answers[0]);
+  assertStillOpen(w, EVIDENCED);
+  await w.restart();
+  await assertReceipt(w, await w.pay('second'));
+  assertFinishedOnce(w);
+  assert.equal(w.agent().durableSessionOf(w.s.jobId).deliverySentReport.canonical, answers[0]);
+  assert.equal(answers.length, 1);
+});
 
 test('a paid delivery held by a report module that changes its answer between two calls tells the operator once for each state, and delivers once after the correction', LONG, async (t) => {
   let fault = null, calls = 0;
@@ -519,18 +551,22 @@ test('a paid delivery held by a report module that changes its answer between tw
     const report = built.deliverableProducer(input);
     return fault === null ? report : fault(report, ++calls);
   } }) });
+  // The check of a repeated commitment request asks the module once, which does not show that it answers the same text again. A restarted
+  // seller has no earlier check to wait for. It comes before any payment, whose own checks at a restart would ask the module too.
+  await w.restart();
+  const commitments = DACS_SELLER_HTTP_PATHS.commitments, before = calls;
+  const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) });
+  assert.equal(repeated.status, 200, repeated.text);
+  await until('the module is checked', () => calls > before);
+  await pause(AFTER_OPEN_CHECK_MS);
+  assert.equal(calls, before + 1, 'the module is checked once');
+  assert.deepEqual(details(), [], 'one answer does not show that the report varies');
+  await withoutFirstReport(w);
   for (const name of ['first', 'second']) await w.pay(name);
   assertStillOpen(w, BEFORE.Deliverable);
   assert.deepEqual(details(), ['report-varies'], 'the first held delivery tells the operator, and the second one adds nothing');
   assert.match(told[0], new RegExp(`open order deliverable check failed.*"jobId":"${w.s.jobId}"`));
 
-  // The check of a repeated commitment request asks the module once, which does not show that it answers the same text again.
-  w.advance(OPEN_CHECK_EVERY_MS);
-  const commitments = DACS_SELLER_HTTP_PATHS.commitments;
-  const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) }), asked = calls;
-  assert.equal(repeated.status, 200, repeated.text);
-  await pause(AFTER_OPEN_CHECK_MS);
-  assert.equal(calls, asked + 1, 'the module is checked once');
   await w.pay('third');
   assert.deepEqual(details(), ['report-varies']);
 
@@ -1394,6 +1430,7 @@ test('a non-JSON report at the binding check gives one report-invalid notice', L
     const report = built.deliverableProducer(input);
     return calls !== null && ++calls % 2 === 0 ? MODULE_FAULTS['a report that is no JSON'](report) : report;
   } }) });
+  await withoutFirstReport(w);
   for (const name of ['first', 'second']) {
     calls = 0;
     await w.pay(name);
@@ -1409,6 +1446,7 @@ test('a report that varies keeps one notice when the seller reopens the order', 
   let calls = 0;
   const w = await expiryWorld(t, { capabilities: (built) => ({ ...built, deliverableProducer: (input) =>
     MODULE_FAULTS['other text at each call'](built.deliverableProducer(input), ++calls) }) });
+  await withoutFirstReport(w);
   await w.pay('first');
   assertStillOpen(w, BEFORE.Deliverable);
   await w.restart();

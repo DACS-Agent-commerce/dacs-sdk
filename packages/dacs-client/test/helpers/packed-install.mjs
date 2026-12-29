@@ -70,6 +70,8 @@ export function copyWithAdmission(t, state) {
 // What the composition world needs besides the installed package.
 const COMPOSITION_FILES = ['test/helpers/public-composition-world.mjs', 'test/helpers/purchase-integrity-operations.mjs',
   'test/helpers/purchase-integrity-database.mjs', 'test/helpers/passive-native-world.mjs', 'test/helpers/network-info.mjs', 'test/helpers/read-only-boundary.mjs', 'test/fixtures/listings.mjs', 'test/fixtures/wallet.mjs',
+  'test/helpers/lease-relay.mjs', 'test/helpers/tp1-node-fixture.mjs', 'test/helpers/tp1-node-recorded-reads.json',
+  'test/helpers/purchase-admission-hook.mjs', 'test/helpers/purchase-admission-double.mjs', 'test/helpers/payment-evidence-approval-double.mjs',
   'test/helpers/signed-transfer.mjs', 'test/fixtures/tp1-authority-reader.mjs', 'test/helpers/discovery-connector-loader.mjs'];
 
 /** Copies the composition world's files, and any `extra` test files, into the empty `app`. The helpers reach the package as ../../src; here that is the installed copy. */
@@ -78,6 +80,11 @@ export function copyCompositionFiles(app, extra = []) {
     mkdirSync(dirname(join(app, path)), { recursive: true });
     cpSync(join(packageDir, path), join(app, path));
   }
+  // The installed app has no monorepo parent. Keep the node fixture's shared answer helper inside the app.
+  const answer = 'test/helpers/node-transaction-answer.mjs';
+  cpSync(join(sdkDir, answer), join(app, answer));
+  const fixture = join(app, 'test/helpers/tp1-node-fixture.mjs');
+  writeFileSync(fixture, readFileSync(fixture, 'utf8').replace('../../../../test/helpers/node-transaction-answer.mjs', './node-transaction-answer.mjs'));
   symlinkSync(join(app, 'node_modules/@kynesyslabs/dacs-client/src'), join(app, 'src'));
 }
 

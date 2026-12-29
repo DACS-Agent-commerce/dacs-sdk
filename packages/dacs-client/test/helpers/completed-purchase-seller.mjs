@@ -66,7 +66,10 @@ async function openAnchor({ source, reader, node, register, now, events, kept })
   }
   kept.copyRows = () => Object.fromEntries(['journal', 'sourceJournal'].map(name => [name, structuredClone([...anchors[name].rows])]));
   anchors.controls.reader = reader;
-  anchors.source.readRpc = async (_path, body) => ({ result: 200, response: body.params[0].message === 'getNetworkInfo' ? networkInfo() : node.accountNonce(seller.address), require_reply: false, extra: null });
+  anchors.source.readRpc = async (_path, body) => {
+    events.anchorReads = (events.anchorReads ?? 0) + 1;
+    return { result: 200, response: body.params[0].message === 'getNetworkInfo' ? networkInfo() : node.accountNonce(seller.address), require_reply: false, extra: null };
+  };
   anchors.source.binding = async ({ hash }) => ({ disposition: node.applied.has(hash) ? 'included' : 'absent' });
   anchors.source.observeBinding = async () => source.observeBinding();
   anchors.controls.request = async ({ transaction }) => {

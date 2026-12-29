@@ -52,3 +52,20 @@ test('a live CREATE needs no second signing round after a slow proof of its pred
   assert.equal(await check(true), old.txHash);
   assert.equal(reads, 3);
 });
+
+test('retrying an applied payment evidence CREATE reads back the same hash with one signature and one send', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'evidence-retry-'));
+  const node = walletChain(), input = evidenceInput(node.claim);
+  let signatures = 0, sends = 0;
+  const journal = createPaymentEvidenceWalletJournal({ path: join(dir, 'journal.sqlite'),
+    signCreate: asked => { signatures++; return node.signCreate(asked); },
+    broadcast: async ({ txHash }) => { sends++; node.land(txHash); },
+    readAccountNonce: async () => node.accountNonce(),
+    readTransactionState: async ({ txHash }) => node.readState(txHash),
+  });
+  t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
+  const first = await journal.anchorEvidence(input);
+  assert.equal(first.status, 'submitted');
+  assert.deepEqual(await journal.anchorEvidence(input), { status: 'applied', txHash: first.txHash });
+  assert.deepEqual({ signatures, sends }, { signatures: 1, sends: 1 });
+});

@@ -10,9 +10,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createDeliverableWalletJournal, createPaymentEvidenceWalletJournal } from '../src/index.mjs';
+import { verifyDemosSignature } from '../src/dacs/demos-claims.mjs';
 import { evidenceResendCheck, isPaymentEvidenceWalletJournalPair } from '../src/dacs/payment-evidence-wallet-journal.mjs';
 import { deliverableInput, evidenceInput, keepUncheckedCreate, newWalletChainState, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
-import { sdkRegeneratesSignedCreate, sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
+import { SDK_WALLET_ADDRESS, sdkRegeneratesSignedCreate, sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 
 const CRASH_CHILD = fileURLToPath(new URL('./helpers/payment-evidence-wallet-crash.mjs', import.meta.url));
 
@@ -33,7 +34,7 @@ function wallet(t, { file = false } = {}) {
   // The node's getNetworkInfo answer, which a test may change; the signature-domain fork starts inactive.
   const network = { answer: { forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } } } };
   // The hashes the chain proves can never be executed while their number is unused.
-  const over = new Set();
+  const over = new Set(), proofs = new Map();
   const input = (extra = {}) => evidenceInput(node.claim, extra);
   const open = (extra = {}) => createPaymentEvidenceWalletJournal({ path, readTimeoutMs: 200,
     signCreate: async (asked) => {
@@ -70,7 +71,8 @@ function wallet(t, { file = false } = {}) {
       if (typeof fault === 'function') fault();
       if (fault === 'throw') throw new Error('TEST state read failed');
       if (fault === 'malformed') return 'unknown';
-      if (over.has(hash)) return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false };
+      if (over.has(hash)) return { state: 'never-executed', numberUsedBy: null, sameLogicalAddress: false,
+        ...(proofs.has(hash) ? { proof: proofs.get(hash) } : {}) };
       return { state: node.transactionState(hash), checkedThroughBlock: node.accountNonce() };
     },
     readNetworkInfo: async () => {
@@ -80,7 +82,7 @@ function wallet(t, { file = false } = {}) {
       if (fault === 'hang') return new Promise(() => {});
       return network.answer;
     }, ...extra });
-  return { dir, path, chainFile, calls, faults, network, over, get chain() { return node.chain; }, other: () => node.other(), reload, open, input };
+  return { dir, path, chainFile, calls, faults, network, over, proofs, get chain() { return node.chain; }, other: () => node.other(), reload, open, input };
 }
 
 test('an address is signed once: the kept signed CREATE is broadcast again as the same bytes, also after the journal is reopened', async (t) => {
@@ -1572,6 +1574,74 @@ test('concurrent owner-checked handles reuse the CREATE prepared under the signi
  const [a,b]=await Promise.all([one,two]);assert.equal(a.txHash,b.txHash);assert.equal(signs+w.calls.sign,1);assert.equal(w.chain.applied.length,1);assert.equal(new Set(w.calls.broadcast).size,1);
 });
 
+function proveDuringWait(w, txHash) {
+  w.over.add(txHash);
+  w.proofs.set(txHash, { block: { number: 111, hash: 'ab'.repeat(32) }, build: '1.0.0-rc.33' });
+}
+
+function assertProgressOnly(w, txHash) {
+  const db = new DatabaseSync(w.path);
+  try {
+    const row = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get('never-executed:' + txHash);
+    assert.deepEqual(JSON.parse(row?.value ?? 'null')?.proof, w.proofs.get(txHash));
+    assert.deepEqual(db.prepare('SELECT tx_hash, superseded_at, nonce_free FROM evidence_creates').all(),
+      [{ tx_hash: txHash, superseded_at: null, nonce_free: 0 }]);
+    assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  } finally { db.close(); }
+}
+
+test('a proven evidence CREATE waits a full day and its hash must still check out', async t => {
+  let at = 1_800_000_000_000;
+  const w = wallet(t), now = () => at, journal = w.open({ now });
+  t.after(() => journal.close());
+  w.faults.broadcast.push('drop');
+  const { txHash } = await journal.anchorEvidence(w.input());
+  const db = new DatabaseSync(w.path);
+  try {
+    db.prepare('INSERT OR REPLACE INTO journal_meta (key,value) VALUES (?,?)').run(
+      'confirmation-wait:' + txHash, JSON.stringify({ count: 8, lastAt: now(), code: 'outcome_unknown' }));
+  } finally { db.close(); }
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+  proveDuringWait(w, txHash);
+  at += 86_399_999;
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown' });
+  assertProgressOnly(w, txHash);
+  at++;
+  assert.equal((await journal.reconcilePaymentEvidence(w.input())).status, 'unsigned');
+  w.over.delete(txHash);
+  await assert.rejects(journal.anchorEvidence(w.input()), /no clear answer/);
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  w.over.add(txHash);
+  w.network.answer = activeFork(7);
+  w.faults.sign.push({ nonce: 1, signedOver: CHAIN_BOUND('7') });
+  const replacement = await journal.anchorEvidence(w.input());
+  assert.notEqual(replacement.txHash, txHash);
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
+});
+
+async function checkReplacement(w, journal, txHash, finishWait) {
+  w.network.answer = activeFork(7);
+  w.faults.sign.push({ nonce: 1, signedOver: CHAIN_BOUND('7') });
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'wallet_journal_conflict', message: /earlier signature form/ });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  proveDuringWait(w, txHash);
+  await finishWait();
+  assertProgressOnly(w, txHash);
+  const result = await journal.anchorEvidence(w.input());
+  assert.equal(result.status, 'submitted');
+  assert.notEqual(result.txHash, txHash);
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
+  const sent = JSON.parse(w.calls.broadcast[1]);
+  assert.equal(sent.hash, result.txHash);
+  assert.equal(sent.content.nonce, 1);
+  assert.equal(verifyDemosSignature({
+    address: SDK_WALLET_ADDRESS, message: CHAIN_BOUND('7')(sent.hash), signature: sent.signature.data,
+  }), true);
+  assert.deepEqual(await journal.anchorEvidence(w.input()), { status: 'applied', txHash: result.txHash });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
+}
+
+// The reader can report never-executed without returning a reusable block proof.
 test('a saved confirmation wait covers lane recovery and replacement after reopen', async t => {
   const w = wallet(t);
   let at = 1_800_000_000_000;
@@ -1594,6 +1664,7 @@ test('a saved confirmation wait covers lane recovery and replacement after reope
   assert.equal(evidenceResendCheck(journal)(original), false);
   w.network.answer = activeFork(7);
   w.over.add(txHash);
+  assert.equal(w.proofs.has(txHash), false);
   at += 599_999;
   await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
@@ -1603,4 +1674,63 @@ test('a saved confirmation wait covers lane recovery and replacement after reope
   assert.notEqual(result.txHash, txHash);
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
   assert.equal(evidenceResendCheck(journal)(original), false);
+});
+
+test('after reopen proof progresses but the saved wait still covers lane recovery and replacement', async t => {
+  const w = wallet(t);
+  let at = 1_800_000_000_000;
+  const now = () => at, firstJournal = w.open({ now });
+  w.faults.broadcast.push('drop');
+  const { txHash } = await firstJournal.anchorEvidence(w.input());
+  const original = JSON.parse(w.calls.broadcast[0]), canSend = evidenceResendCheck(firstJournal);
+  assert.equal(canSend(original), false);
+  at += 599_999;
+  await assert.rejects(firstJournal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  at++;
+  assert.equal(canSend(original), true);
+  assert.equal(canSend({ ...original, signature: null }), false);
+  firstJournal.close();
+  const db = new DatabaseSync(w.path);
+  try {
+    db.prepare('INSERT OR REPLACE INTO journal_meta (key,value) VALUES (?,?)').run(
+      'confirmation-wait:' + txHash, JSON.stringify({ count: 0, lastAt: at, code: 'confirm_rejected' }));
+  } finally { db.close(); }
+  const journal = w.open({ now });
+  t.after(() => journal.close());
+  assert.equal(evidenceResendCheck(journal)(original), false);
+  at += 599_999;
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'confirm_rejected', message: /waiting for its next confirmation/ });
+  await checkReplacement(w, journal, txHash, async () => {
+    await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+    at++;
+  });
+  assert.equal(evidenceResendCheck(journal)(original), false);
+});
+
+test('a damaged confirmation wait holds the proven CREATE until the repaired interval ends', async t => {
+  let at = 1_800_000_000_000;
+  const w = wallet(t), journal = w.open({ now: () => at });
+  t.after(() => journal.close());
+  w.faults.broadcast.push('drop');
+  const { txHash } = await journal.anchorEvidence(w.input());
+  const db = new DatabaseSync(w.path);
+  try {
+    const damage = () => db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?')
+      .run('{', 'confirmation-wait:' + txHash);
+    assert.equal(damage().changes, 1);
+    await assert.rejects(journal.anchorEvidence(w.input()), { code: 'wallet_journal_conflict', message: /saved confirmation time cannot be read/ });
+    await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+    const repaired = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get('confirmation-wait:' + txHash);
+    // The failed live retry repaired the wait. Leave it unreadable at the proof step too.
+    assert.equal(damage().changes, 1);
+    await checkReplacement(w, journal, txHash, async () => {
+      await assert.rejects(journal.anchorEvidence(w.input()), { code: 'wallet_journal_conflict', message: /saved confirmation time cannot be read/ });
+      assertProgressOnly(w, txHash);
+      db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(repaired.value, 'confirmation-wait:' + txHash);
+      at += 599_999;
+      await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown' });
+      at++;
+    });
+  } finally { db.close(); }
 });

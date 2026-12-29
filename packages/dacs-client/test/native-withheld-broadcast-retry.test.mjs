@@ -155,6 +155,23 @@ test('the payment lookup refuses a withheld transfer whose later send stopped be
   await assert.rejects(lookup(w, tx), { code: 'payment_recovery_uncertain' });
 });
 
+test('a stale broadcast claim is refused when the clock steps back from the confirmed payment lease expiry', async t => {
+  const w = world(t, { bound: await bindFixture(), agreement: true });
+  const now = t.mock.fn(Date.now);
+  w.open({}, { now });
+  const previous = await w.lease();
+  await w.release(previous.leaseId);
+  const tx = w.signedTransfer(1), { nonce, to, amount } = tx.content;
+  const transfer = { nonce, to, amountOs: amount, payloadDigest: await nativePayloadDigest(tx.content) };
+  const lease = await w.signature(await w.bind(), w.address, transfer);
+  await w.confirm(tx);
+  now.mock.mockImplementation(() => lease.expiresAt - 1);
+  now.mock.mockImplementationOnce(() => lease.expiresAt);
+  await assert.rejects(w.prepareBroadcast(previous.leaseId, tx.hash), { code: 'network_binding_required' });
+  assert.equal((await w.prepareBroadcast(lease.leaseId, tx.hash)).leaseId, lease.leaseId);
+  assert.deepEqual(w.node.broadcasts, []);
+});
+
 test('after an acknowledged confirmation, a broadcast refused because its lease expired leaves the payment payable: the same bytes go out once through a new lease', async t => {
   const w = world(t, { bound: await bindFixture() });
   let skew = 0;

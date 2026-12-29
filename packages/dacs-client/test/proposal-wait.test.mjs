@@ -15,7 +15,7 @@ const { createPurchaseService, purchaseNext } = await import('../src/purchases.m
 const { createHostStop } = await import('../src/host-stop.mjs');
 const { protocolStageHelp, createSellerRequestRecords } = await import('../src/dacs/protocol-purchases.mjs');
 const { createSellerSessionCommandClient } = await import('../src/dacs/seller-session-command-client.mjs');
-const { commandFailures, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
+const { commandFailures, mayHaveReachedSeller, savedCommandBody } = await import('../src/dacs/delegated-commands.mjs');
 
 // Give this test's own factory a handle to the command adapters. Its store, command selection and answer handling run unchanged.
 async function proposalFactory() {
@@ -23,7 +23,7 @@ async function proposalFactory() {
   const hook = registerHooks({ load(url, context, next) {
     const loaded = next(url, context);
     if (url !== target) return loaded;
-    const source = Buffer.from(loaded.source).toString().replace('const purchases = {', 'const purchases = { proposalCommand, settleProposal, bundleCommand,');
+    const source = Buffer.from(loaded.source).toString().replace('const purchases = {', 'const purchases = { proposalCommand, settleProposal, bundleCommand, note,');
     return { ...loaded, source };
   } });
   try { return (await import(target)).createProtocolPurchases; }
@@ -35,6 +35,7 @@ const hash = 'a'.repeat(64), accountId = 'buyer', jobId = 'order';
 const payload = { jobId, agreementSignature: 'saved-proposal-signature' };
 const result = { disposition: 'complete', contribution: 'recorded-contribution' };
 const refusal = { error: 'peer_proposal_invalid', message: 'invalid proposal' };
+const signedUnavailable = { error: 'seller_unavailable', message: 'try later' };
 const invalid = { code: 'seller_command_answer_invalid' };
 const iso = (ms) => new Date(ms).toISOString();
 
@@ -88,6 +89,7 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
           if (reply === 'bound') signedAnswers.push(result);
           throw new Error('answer lost');
         }
+        if (Number.isInteger(reply)) return { status: reply, headers: {}, body: Buffer.from('{}') };
         assert.ok(['scope', 'undecided'].includes(reply), 'expected an unsigned reply');
         const scopeError = reply === 'scope';
         return { status: scopeError ? 403 : 503, headers: {},
@@ -95,12 +97,12 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
       } } });
     const client = { command(input) {
       const answer = answers[requests.length];
-      if (answer !== result && answer !== refusal) return sessionClient.command(input);
+      if (answer !== result && answer !== refusal && answer !== signedUnavailable) return sessionClient.command(input);
       const attempt = requestRecords.start(DACS_SELLER_SESSION_PATHS.commands, input.body);
       attempt.check();
       requests.push(attempt.text);
       signedAnswers.push(answer);
-      const status = answer === refusal ? 422 : 200;
+      const status = answer === signedUnavailable ? 503 : answer === refusal ? 422 : 200;
       const request = { ...input.expected.request, agreementHash: answer === refusal ? null : hash, nonce: requests.length };
       const bodyBytes = Buffer.from(JSON.stringify({ request, result: { answer } }));
       const headers = { [DACS_SELLER_HTTP_HEADER]: 'proof', 'x-dacs-derived-request': 'request' };
@@ -121,10 +123,59 @@ function purchase(t, answers, { approval = END, deadline = END, session = END, c
     }
   }
   return { requests, state, row, counts, restart: open, at: ms => { time = START + ms; }, handoff: () => { coordinates = { reportedTxHash: hash }; },
+    proposalAttempt() {
+      const adapter = pipe();
+      return { ask: () => protocol.proposalCommand(adapter, payload), failures: adapter.failures,
+        save: (error) => protocol.note(adapter.holder.get(), 'agreement', 'indeterminate', error.message, {},
+          { causeCode: adapter.failures.cause, dispatched: adapter.failures.dispatched }) };
+    },
+    events: () => ops.history(operationId),
     ask: () => protocol.proposalCommand(pipe(), payload), settle: () => protocol.settleProposal(pipe()),
     bundle: () => protocol.bundleCommand(pipe(), DACS_SELLER_HTTP_PATHS.bundleRequest, { jobId }),
     cancel: () => service.cancel({ accountId, operationId }), view: () => service.status(accountId, operationId) };
 }
+
+test('only unsigned 500 through 599 carry the command cause and leave the seller write unresolved', async (t) => {
+  for (const [status, cause] of [[499, undefined], [500, 'status-5xx'], [503, 'status-5xx'], [599, 'status-5xx'], [600, undefined]]) {
+    const w = purchase(t, [status]), attempt = w.proposalAttempt();
+    const error = await attempt.ask().then(() => assert.fail('accepted unsigned answer'), (error) => error);
+    assert.equal(error.code, invalid.code);
+    assert.deepEqual(error.details, { unsignedStatus: status });
+    assert.deepEqual([error.causeCode, attempt.failures.cause, attempt.failures.dispatched], [cause, cause, undefined]);
+    const [id] = Object.keys(w.state().delegatedCommandHandoffs);
+    assert.equal(mayHaveReachedSeller(w.state(), id), true);
+    assert.equal(w.state().delegatedCommandHandoffs[id].stage, 'pending');
+    w.counts(1, 1, 0);
+  }
+  const signed = purchase(t, [signedUnavailable]), attempt = signed.proposalAttempt();
+  await assert.rejects(attempt.ask(), { code: 'seller_unavailable', details: { status: 503 } });
+  assert.equal(attempt.failures.cause, undefined);
+  assert.equal(Object.values(signed.state().delegatedCommandHandoffs)[0].stage, 'answered');
+  signed.counts(1, 1, 1);
+});
+
+for (const lost of [false, true]) test('an unsigned undecided 503 keeps its cause on a ' + (lost ? 'lost save' : 'saved attempt'), async (t) => {
+  const w = purchase(t, ['undecided']), attempt = w.proposalAttempt();
+  const error = await attempt.ask().then(() => assert.fail('accepted undecided answer'), (error) => error);
+  assert.deepEqual(error.details, { unsignedStatus: 503, undecided: true });
+  const [id] = Object.keys(w.state().delegatedCommandHandoffs);
+  assert.equal(w.state().sellerRequests['session:' + id].undecided, true);
+  if (lost) {
+    assert.equal((await w.cancel()).cancelled, true);
+    assert.throws(() => attempt.save(error), { code: 'invalid_state' });
+    assert.equal(w.row().status, 'cancelled');
+    assert.deepEqual(w.state().attempts, []);
+  } else {
+    attempt.save(error);
+    assert.equal(w.row().status, 'agreement_pending');
+    assert.equal(w.state().attempts.at(-1).causeCode, 'status-5xx');
+  }
+  const [event] = w.events().filter(({ type }) => type === 'protocol_agreement');
+  assert.deepEqual([event.data.outcome, event.data.causeCode, event.data.dispatched, event.data.written],
+    ['indeterminate', 'status-5xx', undefined, undefined]);
+  assert.equal(w.state().delegatedCommandHandoffs[id].stage, 'pending');
+  w.counts(1, 1, 0);
+});
 
 function waiting(w, end) {
   const { next, protocol } = w.view();

@@ -87,9 +87,3 @@ export function unprovenCreate(row, pins = row?.networkBinding, signed = row?.si
   return row?.stage === 'failed' && agreement(signed)
     && row.failure?.withheld !== true && row.failure?.unsent !== true && !retired(row, pins, signed) && !provedCreateEnd(row, pins, signed);
 }
-
-// A different transaction cannot retire a CREATE, even with a storage absence
-// proof. The signed CREATE must be excluded over its own execution window.
-export async function proveOtherTransaction() {
-  return null;
-}

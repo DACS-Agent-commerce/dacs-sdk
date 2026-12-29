@@ -22,11 +22,17 @@ interface LinkedBlock extends Block {
   previousHash: string;
 }
 
+interface Tail {
+  blocks: LinkedBlock[];
+  interrupted: () => boolean;
+}
+
 interface Window {
   build: string;
   head: number;
   weight: number;
   byHash: Map<string, LinkedBlock>;
+  tails: Map<string, Tail>;
 }
 
 interface Chain extends StorageWriteFatePins {
@@ -52,21 +58,34 @@ function include(window: Window, block: LinkedBlock): void {
   window.byHash.set(block.hash, block);
 }
 
+function includeTail(window: Window, proof: string, tail: Tail): void {
+  const weight = tail.blocks.reduce((sum, block) => sum + Math.max(1_000, block.transactions.length), 0);
+  if (window.weight + weight > MAX_WEIGHT) return;
+  window.weight += weight;
+  window.tails.set(proof, tail);
+}
+
+// The wallet can still hit its deadline in the address and head reads after
+// the proof returns. Keep only the interruption flag, not the caller's signal.
+function watchDeadline(signal: AbortSignal): () => boolean {
+  let stopped = signal.aborted;
+  if (!stopped) signal.addEventListener("abort", () => { stopped = true; }, { once: true });
+  return () => stopped;
+}
+
 function keep(chain: Chain, window: Window): void {
   // Merge against the latest snapshot, including ranges another reader finished.
   const prior = chain.window;
   if (prior) {
-    const heights = new Map<number, LinkedBlock>();
-    for (const block of window.byHash.values()) heights.set(block.number, block);
-    for (const block of prior.byHash.values()) {
-      const match = heights.get(block.number) ?? window.byHash.get(block.hash);
-      if (prior.build !== window.build || (match && !sameBlock(match, block))) {
-        chains.delete(chain);
-        return;
-      }
-      include(window, block);
+    if (prior.build !== window.build) {
+      chains.delete(chain);
+      return;
     }
+    for (const block of prior.byHash.values()) include(window, block);
     window.head = Math.max(window.head, prior.head);
+    for (const [proof, tail] of prior.tails) {
+      if (!window.tails.has(proof) && tail.interrupted()) includeTail(window, proof, tail);
+    }
   }
   chain.window = window;
   chains.delete(chain);
@@ -92,6 +111,19 @@ function sameBlock(saved: LinkedBlock, block: Block): boolean {
   return saved.number === block.number && saved.hash === block.hash && saved.previousHash === block.previousHash &&
     saved.transactions.length === block.transactions.length &&
     saved.transactions.every((tx, i) => tx === block.transactions[i]);
+}
+
+// Two confirmed blocks at one height, or under one hash, must be identical.
+// Include margins whose caller has not been interrupted, or not yet.
+function contradicts(window: Window, blocks: readonly Block[]): boolean {
+  const heights = new Map<number, LinkedBlock>();
+  const hashes = new Map<unknown, LinkedBlock>();
+  for (const block of [...window.byHash.values(), ...[...window.tails.values()].flatMap((tail) => tail.blocks)]) {
+    heights.set(block.number, block);
+    hashes.set(block.hash, block);
+  }
+  return blocks.some((block) => [heights.get(block.number), hashes.get(block.hash)]
+    .some((match) => match && !sameBlock(match, block)));
 }
 
 /** Any chain labels supplied by the node must match the pinned chain. */
@@ -122,6 +154,10 @@ export function storageWriteFateBlocks(
   // must be reached by its exact hash from a freshly read child.
   const heights = new Map<number, LinkedBlock>();
   let current: Window | undefined;
+  let pendingTail: { proof: string; signal: AbortSignal; blocks: LinkedBlock[] } | undefined;
+  // Margin blocks stay out of byHash. Keep them here to compare with other readers.
+  const marginBlocks: Block[] = [];
+  let resumed = false;
 
   function start(connection: unknown): void {
     started = [...chains].find((chain) => chain.network === network && chain.chainIdentity === chainIdentity &&
@@ -194,7 +230,7 @@ export function storageWriteFateBlocks(
     if (!network || !chainIdentity || !onChain(info) || !started || started.connection !== connection) {
       mismatch("the network or connection changed during the proof");
     }
-    current ??= { build, head: 0, weight: 0, byHash };
+    current ??= { build, head: 0, weight: 0, byHash, tails: new Map() };
   }
 
   function atHead(head: number): void {
@@ -217,21 +253,42 @@ export function storageWriteFateBlocks(
       number, hash: block.hash, ...checked,
       previousHash: Object.hasOwn(block.content, "previousHash") ? block.content.previousHash ?? null : undefined,
     };
+    matchSaved(value);
+    return value;
+  }
+
+  function matchSaved(value: Block): void {
+    const { number } = value;
     const prior = heights.get(number);
     const exact = typeof value.hash === "string" && saved?.byHash.get(value.hash);
     if ((prior && !sameBlock(prior, value)) || (exact && exact.number !== number)) {
       mismatch(`the confirmed block at ${number} changed`);
     }
-    return value;
+    for (const tail of saved?.tails.values() ?? []) {
+      if (!tail.interrupted()) continue;
+      const match = tail.blocks.find((block) => block.number === number || block.hash === value.hash);
+      if (match && !sameBlock(match, value)) mismatch(`the confirmed block at ${number} changed`);
+    }
   }
 
-  async function scan(first: number, last: number, closing: StorageWriteClosingBlock, hash: string | null) {
+  async function scan(first: number, last: number, closing: StorageWriteClosingBlock, hash: string | null,
+    retry?: { proof: string; signal: AbortSignal }) {
     const listing: StorageWriteClosingBlock[] = [];
-    // The final margin is always read again, even if the head has advanced.
-    // Every older block has at least that many confirmed successors.
+    // Normally refresh the entire margin. Once the ordinary cache has no more
+    // progress to make, an interrupted signed proof can also keep its tail.
+    // Reconnect it through a fresh read of the last verified block.
     const oldestFresh = last - margin + 1;
+    const tail: LinkedBlock[] = [];
+    const prior = retry && saved?.tails.get(retry.proof);
+    const resume = !fresh && prior?.interrupted() ? prior.blocks : undefined;
+    const boundary = resume?.at(-1);
+    if (resume) resumed = true;
     let parent: Block | undefined;
     function visit(block: Block): void {
+      // On a retry the closing block itself can be a retained parent.
+      if (resume && block.number === closing.number && block.hash !== closing.hash) {
+        mismatch(`the saved closing block ${closing.number} cannot be verified on this chain`);
+      }
       if (parent) {
         if (typeof parent.hash !== "string" || !HEX64.test(parent.hash) || block.previousHash !== parent.hash) {
           mismatch(`block ${block.number} does not follow its predecessor`);
@@ -243,7 +300,16 @@ export function storageWriteFateBlocks(
             include(current, linked);
           }
         }
+        if (!fresh && retry && block.number === oldestFresh + tail.length && retainable(block) &&
+            !byHash.has(block.hash) && !tail.some((item) => item.hash === block.hash)) {
+          tail.push(block);
+          if (tail.length === 1 && byHash.size === oldestFresh - first &&
+              [...byHash.values()].every((item) => heights.has(item.number))) {
+            pendingTail = { ...retry, blocks: tail };
+          }
+        }
       }
+      if (block.number >= oldestFresh) marginBlocks.push(block);
       if (hash !== null && block.transactions.includes(hash)) {
         if (typeof block.hash !== "string" || !HEX64.test(block.hash)) mismatch(`block ${block.number} has no hash`);
         listing.push({ number: block.number, hash: block.hash });
@@ -251,16 +317,18 @@ export function storageWriteFateBlocks(
       parent = block;
     }
 
-    // Always read both ends of a retained run and the closing block. Walk
-    // backwards from each fresh answer, then check the whole run in order.
+    // The ordinary scan reads both ends of each run and the closing block.
+    // Both paths walk backwards by hash, then check the whole run in order.
     let next = first;
     function accept(child: Block): void {
       const gap: Block[] = [child];
       while (child.number > next) {
-        const previous = typeof child.previousHash === "string" && saved?.byHash.get(child.previousHash);
+        const previous = typeof child.previousHash === "string" &&
+          (resume?.find((block) => block.hash === child.previousHash) ?? saved?.byHash.get(child.previousHash));
         if (!previous || previous.number !== child.number - 1) {
           mismatch(`block ${child.number} does not follow its predecessor`);
         }
+        if (resume) matchSaved(previous);
         gap.push(previous);
         child = previous;
       }
@@ -270,7 +338,7 @@ export function storageWriteFateBlocks(
 
     // Consume each completed prefix in order, even when a later read in the
     // same batch runs out of time. Each call owns its reads and cancellation.
-    for (let number = first; number <= last;) {
+    for (let number = boundary?.number ?? first; number <= last;) {
       const batch = [];
       while (number <= last && batch.length < BLOCKS_AT_ONCE) {
         const n = number++;
@@ -293,12 +361,25 @@ export function storageWriteFateBlocks(
       discard();
       return;
     }
-    if (started.revision === revision && current && byHash.size) keep(started, current);
+    // Another reader may have finished since this call took its snapshot.
+    if (started.window && contradicts(started.window, [...byHash.values(), ...marginBlocks])) {
+      discard();
+      return;
+    }
+    if (started.revision === revision && current && byHash.size) {
+      if (pendingTail) {
+        const { proof, blocks, signal } = pendingTail;
+        includeTail(current, proof, { blocks, interrupted: watchDeadline(signal) });
+      }
+      keep(started, current);
+    }
   }
 
   function complete(): void {
     check();
     remember();
+    // A borrowed margin cannot support a proof once other blocks contradict it.
+    if (resumed) check();
   }
 
   return { start, identify, atHead, checkChain, scan, discard, forget, remember, complete, finish };

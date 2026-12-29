@@ -25,7 +25,9 @@ import { commitmentContradicted, commitmentRecordContradicts } from '../devnet-d
 // Listing, and reconcileSellerEvidenceLane reads the seller wallet journal
 // before a run); neither verifies anything for the buyer. Both move with the
 // seller kit (P6).
-import { isCanonicalJobId, canonicalize, commitFixedPriceAgreement, contentHash, DacsError, faultCategory, finalityCommitmentAddress, NotImplementedError, sha256Hex, UnsupportedCapabilityError } from '@kynesyslabs/dacs';
+import { ARTIFACT_SEPARATORS, isCanonicalJobId, canonicalize, commitFixedPriceAgreement, contentHash, DacsError, faultCategory, finalityCommitmentAddress,
+  isListing, isPayeeBoundAgreementDocument, NotImplementedError, sha256Hex, signedBytes, UnsupportedCapabilityError } from '@kynesyslabs/dacs';
+import { verifyComponent } from './listing-read-only.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2LookupCause, demosSr2TxRef, isDemosSr2Contradiction, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
 import { isNativeDeliveryEvidence } from './delivery-evidence.mjs';
 import { commitmentSession, commitmentVerifier, deliverableAddress, deliveryEvidenceAddress, listingPin, plainJson } from './purchase-protocol.mjs';
@@ -88,6 +90,20 @@ export function signedCreateBytes(projection) {
   if (!object(projection)) return undefined;
   const { hash, content, signature, ed25519_signature: dual } = projection;
   return plainJson({ hash, content, signature, ...(dual !== undefined && dual !== null && dual !== '' ? { ed25519_signature: dual } : {}) });
+}
+
+// The SDK can raise CounterpartyError for either local signature before it
+// considers the seller record. Authenticate our own inputs independently.
+function localAgreementVerified(agreement, listing, writer) {
+  try {
+    if (!isPayeeBoundAgreementDocument(agreement) || agreement.derivedFromPattern !== 'fixed-price' || !isListing(listing)) return false;
+    const pin = listingPin(listing);
+    if (canonicalize(agreement.listingRef) !== canonicalize(pin) || listing.signature.signer !== writer
+        || !verifyComponent({ signedBytes: signedBytes(ARTIFACT_SEPARATORS.Listing, pin.contentHash), signature: listing.signature })) return false;
+    const bytes = signedBytes(ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument, contentHash(agreement));
+    return agreement.signatures.every(({ party, algorithm, value }) =>
+      commitmentVerifier({ purpose: 'agreement', signer: party, algorithm, value, signedBytes: bytes }) === 'valid');
+  } catch { return false; }
 }
 
 // `reader` is injectable for an already constructed adapter exposing the same
@@ -153,15 +169,32 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
   // result is kept, keyed by every input including the exact projection bytes.
   async function readCommitment({ agreement: rawAgreement, listing: rawListing, seller, signedProjection: offered, fresh = false }) {
     if (!isCanonicalJobId(rawAgreement?.jobId)) return untrusted('canonical JID-1 jobId required');
-    const signedProjection = signedCreateBytes(offered);
-    const agreement = plainJson(rawAgreement), listing = plainJson(rawListing), session = commitmentSession(agreement), address = finalityCommitmentAddress(agreement.jobId);
-    const writer = writerFor(listing, seller);
-    if (!writer || session.orchestrator !== writer) return { ...untrusted('the commitment writer is not the verified Listing seller'), address };
-    const cacheKey = { purchaseId: agreement.jobId, locator: address, contentHash: contentHash(agreement),
-      scope: { agreement, listing: listingPin(listing), writer, binding: sourceCapability.transportBinding, projection: signedProjection ?? null, projectionBytes: sha256Hex(JSON.stringify(signedProjection ?? null)) } };
-    const cached = fresh ? null : immutable.get(cacheKey);
+    const jobId = rawAgreement.jobId, address = finalityCommitmentAddress(jobId);
+    // Damaged local bytes can change the cache key. Drop earlier scopes for this job too.
+    const localHold = () => {
+      immutable.deletePurchase(jobId);
+      return { ...held('indeterminate', 'the local Agreement signatures or Listing binding could not be verified'), address };
+    };
+    let agreement, listing, session, writer, signedProjection, cacheKey, cached;
+    try {
+      agreement = plainJson(rawAgreement);
+      listing = plainJson(rawListing);
+      session = commitmentSession(agreement);
+      writer = writerFor(listing, seller);
+      if (!writer || session.orchestrator !== writer || agreement.jobId !== jobId) return localHold();
+      signedProjection = signedCreateBytes(offered);
+      cacheKey = { purchaseId: jobId, locator: address, contentHash: contentHash(agreement),
+        scope: { agreement, listing: listingPin(listing), writer, binding: sourceCapability.transportBinding, projection: signedProjection ?? null, projectionBytes: sha256Hex(JSON.stringify(signedProjection ?? null)) } };
+      cached = fresh ? null : immutable.get(cacheKey);
+    } catch { return localHold(); }
+    const read = cached ? null : await authenticated({ logicalAddress: address, writer, artifactKind: 'FinalityCommitmentRecord', signedProjection });
+    // Keep an inconclusive source read's diagnostic, but never project a
+    // cached success or an authenticated contradiction over bad local evidence.
+    if (!localAgreementVerified(agreement, listing, writer)) {
+      const hold = localHold();
+      return read?.status === 'indeterminate' ? { ...read, address } : hold;
+    }
     if (cached) { await sourceCapability.observeBinding(); return cached; }
-    const read = await authenticated({ logicalAddress: address, writer, artifactKind: 'FinalityCommitmentRecord', signedProjection });
     if (read.status !== 'present') { immutable.delete(cacheKey); return { ...read, address }; }
     // A local clock fault is no seller contradiction: refuse it before the resume can classify it.
     const createdAt = now();
@@ -169,11 +202,11 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
     const refuse = () => { throw new Error('the buyer never signs or submits a commitment'); };
     // The anchored tuple the wire's continuation input takes (DC-CW15), returned with the verified result.
     const anchored = { record: read.artifact, nativeAddress: read.receipt.nativeAddress, anchorTxRef: demosSr2TxRef(read.receipt), anchorReceipt: read.receipt };
-    let receiptContradicted = false, receiptCause;
+    let resolved = false, receiptContradicted = false, receiptCause;
     try {
       const finalized = await commitFixedPriceAgreement({ agreement, verifiedListing: { disposition: 'verified', listing, pin: listingPin(listing) }, session, createdAt,
         commitmentSigner: { algorithm: 'ed25519', signer: session.orchestrator, sign: refuse } }, {
-        resolve: async () => ({ disposition: 'present', anchored }),
+        resolve: async () => { resolved = true; return { disposition: 'present', anchored }; },
         verifyAnchorReceipt: async (anchored) => {
           const { verdict, cause } = await checkReceipt({ receipt: anchored.anchorReceipt, logicalAddress: address, artifact: anchored.record, expectedWriter: writer,
             artifactKind: 'FinalityCommitmentRecord', receiptContentHash: contentHash(anchored.record), signedProjection });
@@ -190,6 +223,8 @@ export function createBuyerChainReadback({ sourceCapability, now = () => Date.no
       immutable.put(cacheKey, verified);
       return verified;
     } catch (error) {
+      // Until resolve, the SDK has only considered local inputs.
+      if (!resolved) return localHold();
       immutable.delete(cacheKey);
       const reason = `commitment resume: ${error?.name ?? 'error'}: ${error?.message ?? error}`;
       return { ...(commitmentContradicted(error, { receiptContradicted, recordContradicted: commitmentRecordContradicts(read.artifact, {agreement, listing, session}) })

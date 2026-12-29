@@ -6,6 +6,7 @@ import './helpers/payment-evidence-reopen-cases.mjs';
 import { adapterWorld, assertNothingSent, evidenceInput } from '../../dacs-client/test/helpers/payment-evidence-adapter-world.mjs';
 import { heldNativeEvidence } from '../src/dacs/payment-evidence-refusal.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from '../src/dacs/payment-evidence-retry.mjs';
+import { operatorClosingError } from '../src/devnet-demo/operator-approval.mjs';
 import { expiryWorld, ONE_OF_EACH, PAST_LEASE_MS } from './helpers/payment-expiry-world.mjs';
 
 test('transient stop, lease and node-read codes at the payment evidence step remain retryable', () => {
@@ -47,6 +48,38 @@ function approvalBeforeSigning(approve) {
     approveSendAhead: async () => hold,
   } };
 }
+
+test('a live buyer keeps the approval retry when the sweep reaches the job with a stale review', async t => {
+  let asks = 0, finished = false, approve = false;
+  const w = await expiryWorld(t, {
+    nativeOptions: approvalBeforeSigning(() => {
+      asks++;
+      if (!approve) throw operatorClosingError('approval_ask_expired');
+    }),
+    onAgent(agent) {
+      const recover = agent.reconcileTransport;
+      agent.reconcileTransport = async input => {
+        try { return await recover(input); }
+        finally { if (input.ownRun) finished = true; }
+      };
+    },
+  });
+  await w.pay('first');
+  w.advance(PAST_LEASE_MS);
+  assert.equal(await w.agent().openDeliveryProblem(w.s.jobId), 'the buyer can still request payment approval');
+  // Model a sweep whose first read preceded the unanswered request.
+  t.mock.method(w.agent(), 'openDeliveryProblem', async () => null, { times: 1 });
+  await w.sweep();
+  const end = Date.now() + 60_000;
+  while (!finished && Date.now() < end) await pause(50);
+  assert.equal(finished, true);
+  assert.deepEqual([asks, w.effects().evidenceSigned, w.effects().evidenceSent], [1, 0, 0]);
+  approve = true;
+  await w.pay('retry');
+  assert.equal(asks, 2);
+  assert.deepEqual(w.effects(), ONE_OF_EACH);
+  assert.equal(w.native.counts.resends, 0);
+});
 
 test('a paid order finishes once when the operator fee budget has room', async (t) => {
   const wallet = await adapterWorld(t), input = evidenceInput(wallet);

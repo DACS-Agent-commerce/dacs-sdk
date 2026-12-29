@@ -518,7 +518,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       authorizeJob(artifactKind,jobId);
       await qualify({phase:'publish'});
       // Reconcile any kept unsent number before asking the operator, then reconcile lane rows.
-      const held=await reconcileUnsentNumber(resumeParts,{excludeHash:supersedes?.hash});
+      const held=await reconcileUnsentNumber(resumeParts,{supersedes});
       if(held) return held;
       await reconcilePriorSourceLane(mayResendPrior);
       await reconcilePriorWalletLane(supersedes?.hash,mayResendPrior);

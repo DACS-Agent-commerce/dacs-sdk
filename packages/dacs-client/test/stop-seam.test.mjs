@@ -10,8 +10,8 @@ import { storedWorld, PATHS, bodyFor, errorCode } from './helpers/stored-request
 import { setPurchaseAdmission, T0, FIXTURE_RECEIPT_LIMITS } from './helpers/wire-client-fixture.mjs';
 import { spawnJournalChild } from './helpers/journal-child-process.mjs';
 import { controlledClock, settleUntil } from './helpers/effect-boundary-fixture.mjs';
-import { passiveNativeWorld, HASH as NATIVE_HASH, PAYER } from './helpers/passive-native-world.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
+const { passiveNativeWorld, HASH: NATIVE_HASH, PAYER } = await import('./helpers/passive-native-world.mjs');
 beforeEach(t => t.mock.method(Date, 'now', () => T0));
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { createProtocolPurchases, createPurchaseService: createAdmittedPurchaseService } = await import('../src/index.mjs');
