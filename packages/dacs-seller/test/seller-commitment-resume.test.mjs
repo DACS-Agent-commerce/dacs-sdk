@@ -615,6 +615,13 @@ test('in policy approval mode, a resume that read the approval line as held send
   };
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'approval_request_changed', before);
   assert.deepEqual([reads, endsOf(r, jobId), openApprovals(policyLedger(r))], [4, [...FREED, 'wallet-released'], []], 'the lines were read again after the new decision');
+  // The other write ended the approval line only. The first retry saves the end of these bytes and sends nothing.
+  r.clock.advance(resumeWorlds.PAST_LEASE_MS);
+  reportDropped(r.node, r.withheldTransaction(jobId).hash);
+  const effects = r.effects(), signatures = await r.signatures(jobId), first = await r.commit(jobId);
+  assert.deepEqual([first.status, first.body.error, r.effects()], [503, 'operation_uncertain', effects]);
+  assert.deepEqual(await r.signatures(jobId), signatures, 'and signs nothing');
+  r.clock.advance(resumeWorlds.PAST_LEASE_MS);
   await assertReplacement(r, jobId, 'dropped');
 });
 
