@@ -2,6 +2,7 @@ import { BOUND_PIN_VERSION, NOW, confirmPayment, openPaymentRelay, releasePaymen
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import './helpers/wire-client-fixture.mjs';
@@ -112,6 +113,13 @@ if (process.argv[2] === 'late') {
       process.disconnect();
     }
   });
+} else if (process.argv[2] === 'change-intent') {
+  const db = openDurableWalletJournal({ path: process.argv[3], mode: 'open' });
+  process.once('message', async ({ old, changed }) => {
+    try { await db.compareAndPut(intent(old.hash), old, changed); }
+    finally { db.close(); process.disconnect(); }
+  });
+  process.send('ready');
 } else registerCases();
 
 // The ordinary purchase stores and a reference chain shared across restarts.
@@ -313,7 +321,13 @@ async function interruptedPayment(t, mode = 'interrupted') {
   assert.equal(await read(), 'awaiting_inclusion');
   assert.deepEqual(await rows(), [old, old]);
   effects();
-  return { x, w, p, hash, tx, read, rows, effects, old, replacement };
+  const held = () => {
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.equal(w.coordinates.get(p.operationId).verifiedAt, null);
+    assert.ok(!w.history(p).some(e => ['cancelled', 'settled_verified'].includes(e.type)));
+    effects();
+  };
+  return { x, w, p, hash, tx, read, rows, effects, held, old, replacement };
 }
 
 function registerCases() {
@@ -543,6 +557,71 @@ function registerCases() {
         assert.deepEqual(await rows(), [replacement, replacement]);
         effects();
       }
+    });
+  }
+
+  test('replacing a closing block respects an intent changed by another process during the proof', async t => {
+    const { x, w, hash, read, rows, old, replacement, held, effects } = await interruptedPayment(t);
+    const changed = { ...old, networkBinding: { ...old.networkBinding, connectionId: 'TEST-other-connection' } };
+    const writer = fork(fileURLToPath(import.meta.url), ['change-intent', w.journalPath], { execArgv: [], timeout: 30_000 });
+    const exited = once(writer, 'exit');
+    t.after(async () => { if (writer.exitCode === null) writer.kill(); await exited; });
+    const [ready] = await once(writer, 'message', { signal: AbortSignal.timeout(30_000) });
+    assert.equal(ready, 'ready');
+    let written = false, checked = false;
+    x.hooks.node = async (message, data) => {
+      if (message === 'getTransactionHistory' && !written) {
+        writer.send({ old, changed });
+        assert.deepEqual(await exited, [0, null]);
+        written = true;
+      }
+      if (written && message === 'getTransactionStatus' && data.hash === hash) checked = true;
+    };
+    assert.equal(await read(), 'awaiting_inclusion');
+    assert.ok(checked, 'the proof continued after the other writer committed');
+    delete x.hooks.node;
+    assert.deepEqual(await rows(), [old, changed]);
+    held();
+    // Finish the other writer's update after the wallet releases the lane lock.
+    await w.durable.compareAndPut(x.lane, old, changed);
+    assert.equal(await read(), 'awaiting_inclusion');
+    assert.deepEqual(await rows(), [replacement, replacement]);
+    assert.equal(await read(), 'never_executed');
+    effects();
+  });
+
+  for (const status of ['pending', 'included']) {
+    test('replacing a closing block stops on ' + status + ' after the history read', async t => {
+      const { x, w, p, tx, hash, read, rows, old, replacement, held, effects } = await interruptedPayment(t);
+      let history = false, reported = false;
+      x.hooks.node = (message, data) => {
+        if (message === 'getTransactionHistory') history = true;
+        if (!history || message !== 'getTransactionStatus' || data.hash !== hash) return;
+        reported = true;
+        if (status === 'pending') return Response.json({ result: 200, response: { state: 'pending' }, require_reply: false, extra: null });
+        x.chain.record(tx, 'confirmed', replacement.closing.block.number);
+        x.chain.number = w.chainNonce = tx.content.nonce;
+      };
+      assert.equal(await read(), 'awaiting_inclusion');
+      assert.ok(reported);
+      delete x.hooks.node;
+      assert.deepEqual(await rows(), [old, old]);
+      held();
+      if (status === 'pending') {
+        assert.equal(await read(), 'awaiting_inclusion');
+        assert.deepEqual(await rows(), [replacement, replacement]);
+        assert.equal(await read(), 'never_executed');
+      } else {
+        assert.equal(await read(), 'verified');
+        await x.restart();
+        assert.equal((await w.service.protocolRecheck(p)).operation.status, 'settled_verified');
+        const { verification } = await w.service.settleRetainedPayment({ accountId: w.accountId, operationId: p.operationId });
+        assert.deepEqual([verification.outcome, verification.txHash], ['verified', hash]);
+        assert.equal(w.operation(p).status, 'settled_verified');
+        assert.deepEqual(w.history(p).filter(e => e.type === 'settled_verified').map(e => e.data.txHash), [hash]);
+        await assert.rejects(x.cancel(p), { code: 'invalid_state' });
+      }
+      effects();
     });
   }
 
