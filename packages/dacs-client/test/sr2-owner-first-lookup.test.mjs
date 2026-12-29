@@ -88,6 +88,9 @@ function createNodeWorld({ includeOwnInList = true, ownPresent = true } = {}) {
       value = data.blockNumber === 0
         ? { number: 0, status: 'confirmed', hash: fixture.pins.chainIdentity, content: {} }
         : block;
+    } else if (message === 'getStorageProgramsByOwner') {
+      if (state.ownerRows) return Response.json({ result: 200, response: state.ownerRows.slice(data.offset, data.offset + data.limit) });
+      return Response.json({ result: 404, response: 'Unknown method getStorageProgramsByOwner' });
     } else if (message === 'searchStoragePrograms') {
       if (state.searchOverride) {
         const reply = await state.searchOverride(data, options);
@@ -718,4 +721,19 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
   await w2.submit(second2);
   assert.equal(w2.row(second2).state.protocol.stage, 'agreement-anchored', 'wallet is free after restart');
   assert.deepEqual(await w2.reachGuard(second2), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+});
+
+test('after a failed namesake only the matching listed CREATE is authenticated, with no new nonce', async t => {
+  const w = createNodeWorld({ includeOwnInList: false });
+  t.after(() => w.source.close());
+  addUnreadableForeign(w, 'error-500');
+  w.state.ownerRows = [listRow(addressOf(2), 'other'), listRow(w.op.storageAddress, w.op.programName)];
+  const journal = createInMemoryDemosSr2Journal(), adapter = w.adapter({ journal });
+  const plan = () => adapter.planWrite({ logicalAddress: fixture.logical, artifact: clone(fixture.artifact), writer: WRITER, artifactKind: 'Agreement' });
+  assert.equal((await plan()).stage, 'verified');
+  assert.equal((await plan()).stage, 'verified');
+  assert.equal(w.state.calls.filter(call => call.message === 'searchStoragePrograms').length, 1);
+  assert.deepEqual(w.state.calls.filter(call => call.message === 'getStorageProgramsByOwner').map(call => call.data.offset), [0, 2]);
+  assert.deepEqual(w.state.calls.filter(call => call.kind === 'program').map(call => call.address), [addressOf(1), w.op.storageAddress]);
+  assert.deepEqual([w.state.nonceReads, w.state.signatures, w.state.sends], [0, 0, 0]);
 });

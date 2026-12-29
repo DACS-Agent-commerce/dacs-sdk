@@ -1,0 +1,79 @@
+// The seller looks for an unpublished marker and the first evidence of a paid order.
+// The same node can list the wallet by owner or search for an exact program name.
+import '../../dacs-client/test/helpers/transport-boundary.mjs';
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import { contentHash, encodeAddressSegment, logicalToStorageProgramName, paymentEvidenceAddress } from '@kynesyslabs/dacs';
+import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
+
+const { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../dacs-client/src/wallet/devnet-native-transport.mjs');
+const { readOnlyBoundary } = await import('../../dacs-client/test/helpers/read-only-boundary.mjs');
+const { memoryJournal } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
+const { NOW, protocolFixture, seller } = await import('./helpers/protocol-fixture.mjs');
+const { createNodeChainReaders } = await import('../src/devnet-demo/node-chain-readers.mjs');
+const { asOneRequest } = await import('../src/dacs/request-chain-check.mjs');
+const { createNativePaymentEvidenceConsumer } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+
+const { agreement, listing } = await protocolFixture();
+const listingPin = { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) };
+const marker = `dacs1-revoked:${encodeAddressSegment(seller.claim)}:${listingPin.listingId}:v${listingPin.version}`;
+const evidence = paymentEvidenceAddress(agreement.jobId, 'demos-native:DEM', 2);
+const { network, chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
+const expected = { network, chainIdentity, pinVersion, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
+
+function sellerReads(t, count, namesakes = 0) {
+  const programs = Array.from({ length: count }, (_, n) => ({
+    owner: seller.address, storageAddress: 'stor-' + n.toString(16).padStart(40, '0'), programName: 'other-' + n,
+  }));
+  const calls = [], gets = [], now = () => NOW;
+  const answer = response => Response.json({ result: 200, response, require_reply: false, extra: null });
+  const fetchImpl = async (url, { body }) => {
+    if (!body) {
+      gets.push(new URL(url).pathname.split('/').at(-1));
+      return Response.json({}, { status: 500 });
+    }
+    const { message, data } = JSON.parse(body).params[0];
+    calls.push({ message, data });
+    if (message === 'getBlockByNumber') return answer({ number: 0, status: 'confirmed', hash: chainIdentity, content: {} });
+    if (message === 'getStorageProgramsByOwner') return answer(programs.filter(r => r.owner === data.owner).slice(data.offset, data.offset + data.limit));
+    assert.equal(message, 'searchStoragePrograms');
+    const foreign = Array.from({ length: namesakes }, (_, n) => ({ storageAddress: 'stor-' + (2000 + n).toString(16).padStart(40, '0'), programName: data.query }));
+    return answer(programs.filter(row => row.programName === data.query).concat(foreign).slice(data.options.offset, data.options.offset + data.options.limit));
+  };
+  const context = { network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
+  const transport = createDevnetSettlementTransport({ expected, now, fetchImpl, journal: memoryJournal(), boundary: readOnlyBoundary,
+    transportOwner: { getContext: () => context, acquireConnectionFence: async () => ({ context, release() {} }) },
+    settlementPublication: { policy: DEVNET_SETTLEMENT_POLICY, artifactKind: 'SettlementEvidence', authority: 'TEST-settlement', phase: 'pay-dem', railId: 'demos-native:DEM', phaseIndex: 2 } });
+  t.after(() => transport.close());
+  const identity = { binding: { profile: { chainIdentity }, localDigest: 'TEST-local' }, observeIdentity: async () => chainIdentity };
+  const { sessionAdmission } = createNodeChainReaders({ claim: () => seller.claim, chain: () => ({ transport, ...identity, clock: { now } }) });
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: expected.endpoint, sourceCapability: transport, ...identity, now });
+  return async logicalAddress => {
+    calls.length = gets.length = 0;
+    if (logicalAddress === marker) {
+      const result = await asOneRequest(() => sessionAdmission.readRevocationSurfaces({ listingPin, jobId: agreement.jobId }));
+      assert.deepEqual(result, [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: 'name-index-miss' }]);
+    } else {
+      const result = await asOneRequest(() => consumer.readEvidence({ agreement, writer: seller.claim }));
+      assert.equal(result.disposition, 'indeterminate');
+      assert.equal(result.nativeObservation, 'name-index-miss');
+    }
+    const offsets = namesakes ? Array.from({ length: Math.ceil(count / 50) + 1 }, (_, i) => Math.min(count, 50 * i)) : [];
+    assert.deepEqual(calls.map(c => c.message), ['getBlockByNumber', 'searchStoragePrograms', ...offsets.map(() => 'getStorageProgramsByOwner')]);
+    assert.deepEqual(calls[1].data, { query: logicalToStorageProgramName(logicalAddress), options: { exactMatch: true, offset: 0, limit: 50 } });
+    assert.deepEqual(calls.slice(2).map(c => c.data), offsets.map(offset => ({ owner: seller.address, offset, limit: 50 })));
+    assert.deepEqual(gets, namesakes === 1 ? ['stor-' + (2000).toString(16).padStart(40, '0')] : []);
+  };
+}
+
+for (const count of [10, 1000]) test('clean revocation and evidence each keep the original two requests with ' + count + ' programs', async t => {
+  const read = sellerReads(t, count);
+  await read(marker);
+  await read(evidence);
+});
+
+for (const n of [1, 33]) test('revocation and evidence skip unrelated wallet programs with ' + n + ' namesakes', async t => {
+  const read = sellerReads(t, 101, n);
+  await read(marker);
+  await read(evidence);
+});
