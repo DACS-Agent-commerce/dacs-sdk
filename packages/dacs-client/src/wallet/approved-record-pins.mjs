@@ -14,7 +14,7 @@ export const NODE_WALLET_NETWORK = TP1_APPROVED_IDENTITY_RECORD.network;
 export const fail = (code, cause) => { throw new OperationError(code, code, undefined, cause === undefined ? undefined : { cause }); };
 
 export { withinAuthorityDeadline };
-export { hasOnlyDataMembers } from '../dacs/approval-answer.mjs';
+export { hasOnlyDataMembers } from './payload-helpers.mjs';
 
 // The construction checks (admission shape, untrusted options, Node floor) run before anything is built or imported.
 export const checkConstruction = admitPublicFactory(options => ({ options }), { purchase: true });
