@@ -14,11 +14,13 @@ const PROVES_OTHER = new Set(['demos-transfer-payee-mismatch', AMOUNT_MISMATCH, 
 const rejected = answer => answer?.status === 'rejected' && PROVES_OTHER.has(answer.reason);
 const path = paths.payments;
 
-// A late report has no wire nonce. Keep its own order held even if another order first named the hash.
+const MAX_OPEN_LATE_REPORTS_PER_ORDER = 8;
+// Count the other unresolved hashes so a repeat still fits at the limit. Each holds its own order even if another named it first.
 export function startLateReport(db, { jobId, txHash }, binding) {
   const saved = db.prepare(`INSERT INTO kit_late_payment_reports SELECT ?, ?, ?, NULL
-    WHERE NOT EXISTS (SELECT 1 FROM kit_late_payment_reports WHERE jobId = ? AND reason IS NULL AND tx <> ?)
-    ON CONFLICT(jobId, tx) DO UPDATE SET reason = NULL WHERE binding = excluded.binding`).run(jobId, txHash, binding, jobId, txHash);
+    WHERE (SELECT count(*) FROM kit_late_payment_reports WHERE jobId = ? AND reason IS NULL AND tx <> ?) < ?
+    ON CONFLICT(jobId, tx) DO UPDATE SET reason = NULL WHERE binding = excluded.binding`)
+    .run(jobId, txHash, binding, jobId, txHash, MAX_OPEN_LATE_REPORTS_PER_ORDER);
   return saved.changes === 1;
 }
 

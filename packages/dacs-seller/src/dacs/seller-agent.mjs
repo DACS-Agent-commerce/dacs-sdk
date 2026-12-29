@@ -868,7 +868,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const recoveryCall = (fn, before) => durable ? (input, { transport, admitResume } = {}) => durable.withJob(input?.transportIdentity?.jobId ?? input?.jobId, async (session) => {
     transport?.check();
     const jobId = input?.transportIdentity?.jobId ?? input?.jobId;
-    const early=before?await before(session,jobId):undefined;if(early!==undefined)return early;
+    const early = before ? await before(session, jobId, input) : undefined;
+    if (early !== undefined) return early;
     sessions.delete(jobId);
     await restore(session);
     if (!transport) return fn(input);
@@ -3204,7 +3205,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     latePaymentReports: () => [...sessions.values()].filter(session => session.latePaymentReport?.jobId === session.jobId
       && session.nativeEvidenceWork && (!session.deliveryReady || (drivesDeliveryEvidence(session) && !session.deliveryEvidenceWork?.receipt)))
       .map(session => structuredClone(session.latePaymentReport)),
-    submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment)),
+    submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment, (session, _, { startReport }) => {
+      // Take the hold under the job lock, before even the reads that restore the session.
+      if (nativeProfile && session?.commitment && session.agreementAnchor) startReport?.();
+    })),
     withPaymentResume,
     retainedPaymentCreate,
     paymentWithheldNeverInvoked,

@@ -625,7 +625,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
   const logLate = (error) => { const line = lateDiagnostic(DELEGATED_COMMANDS_PATH, 408, error); if (line) writeDiagnosticLine(JSON.stringify(line)); };
   // Starts the late payment work of `input` and resolves with its answer, or that it is in progress once PAYMENT_ANSWER_WAIT_MS has passed.
   // Both waits are real time. Work whose payment is not proven within its limit never claims anything, however late its chain read ends.
-  const runLatePayment = async (ctx, input) => {
+  const runLatePayment = async (ctx, input, startReport) => {
     const { agent } = ctx, { jobId } = input, run = { claim: canonicalize(input), givenUp: false }, timers = [];
     const after = (ms, act) => new Promise((resolve, reject) => { timers.push(setTimeout(() => { try { resolve(act()); } catch (error) { reject(error); } }, ms)); });
     const unproven = after(LATE_PAYMENT_READ_MAX_MS, () => { run.givenUp = true; refuse('late_payment_read_timeout', 408); });
@@ -638,7 +638,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         return !run.givenUp;
       };
       let answer;
-      try { answer = await agent.submitLatePayment({ ...input, claimable }); }
+      try { answer = await agent.submitLatePayment({ ...input, claimable, startReport }); }
       catch (error) {
         if (!run.givenUp && error instanceof LatePaymentRefusal) inStore(tx => {
           tx.assertLease(hostLease);
@@ -668,14 +668,15 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         || scope.expiresAt !== Math.min(sessions.state(jobId).expiresAt, delegation.payload.expiresAt)) scopeRefused();
       const input = { jobId, txHash: paymentTxHash(payload.txHash), payerPayingKey: payload.payerPayingKey, nativePaymentEvidence: payload.nativePaymentEvidence,
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
+      if (typeof payload.txHash !== 'string' || !/^[0-9a-f]{64}$/.test(input.txHash)) refuse('late_payment_unproven', 408);
       if (running !== undefined && (running.givenUp || running.claim !== canonicalize(input))) refuse('late_payment_busy', 408);
-      if (running === undefined) inStore((tx) => {
+      const startReport = () => inStore((tx) => {
         tx.assertLease(hostLease);
         const binding = wireOperationBinding({ ...gate.scope, profile: delegation.payload.profile });
         if (!startLateReport(tx.db, input, binding)) refuse('late_payment_busy', 408);
         tx.db.prepare('INSERT OR IGNORE INTO kit_payment_transactions VALUES (?, ?, ?)').run(input.txHash, jobId, wireOperationId({ jobId, seller: gate.scope.seller, path: route }));
       });
-      const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
+      const paid = running === undefined ? await runLatePayment(ctx, input, startReport) : PAYMENT_IN_PROGRESS;
       // Manual review grants no authority for a new signed answer under an expired capability.
       if (paid?.status === 'indeterminate' && paid.reason === 'demos-hash-only-signature') throw undecided;
       // The payment row's own afterEffect adds the job's signed CREATEs, as it does for an answer in time.

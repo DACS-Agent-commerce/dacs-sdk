@@ -2984,6 +2984,9 @@ The seller can finish missing payment evidence and delivery work.
 
 - The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
   with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order at a time.
+- A committed order can have up to eight unresolved late payment hashes. Each keeps the unpaid order open.
+  The buyer can correct a report with another hash while there is room, or repeat any unresolved hash even at the limit.
+  Use 64 hexadecimal digits, optionally prefixed with `0x`.
 - The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
   `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
 - A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and
