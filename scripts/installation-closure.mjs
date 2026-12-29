@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /** Hard ceilings for external archives and isolated npm subprocesses. Tests may use smaller limits. */
@@ -20,11 +20,18 @@ function boundedLimits(overrides = {}) {
   return limits;
 }
 
+/** The path of the executing npm's npm-cli.js, or of the npm on PATH. Yarn and pnpm set npm_execpath too, to a file of
+ * their own, so only a path that ends in npm-cli.js is taken from it. A stuck `npm root` is stopped at the deadline. */
+export function npmCliPath() {
+  const executing = process.env.npm_execpath;
+  if (executing && basename(executing) === "npm-cli.js") return executing;
+  return join(execFileSync("npm", ["root", "--global"], { encoding: "utf8", timeout: ARCHIVE_LIMITS.timeout,
+    maxBuffer: ARCHIVE_LIMITS.outputBytes, killSignal: "SIGKILL" }).trim(), "npm/bin/npm-cli.js");
+}
+
 /** Selects the executing npm (or npm on PATH), its Node binary and actual platform. */
 export function npmToolchain() {
-  const cli = process.env.npm_execpath ?? join(execFileSync("npm", ["root", "--global"],
-    { encoding: "utf8", timeout: ARCHIVE_LIMITS.timeout, maxBuffer: ARCHIVE_LIMITS.outputBytes }).trim(), "npm/bin/npm-cli.js");
-  return { node: process.execPath, cli: realpathSync(cli), platform: process.platform, arch: process.arch };
+  return { node: process.execPath, cli: realpathSync(npmCliPath()), platform: process.platform, arch: process.arch };
 }
 
 /** Runs a selected npm's Node subprocess with a deadline and output bound; retains failure causes. */

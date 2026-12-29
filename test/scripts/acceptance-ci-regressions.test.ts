@@ -67,7 +67,19 @@ describe("acceptance evidence entrypoints", () => {
       const result = spawnSync("bash", ["scripts/acceptance-ci.sh", "drift"], { cwd: root, encoding: "utf8",
         env: { ...process.env, GITHUB_EVENT_NAME: event, ENFORCE_AUDIT_DRIFT: String(enforced) } });
       expect(result.stdout).toContain("was not evaluated");
+      expect(result.stdout.startsWith(event === "pull_request" && !enforced ? "::warning " : "::error ")).toBe(true);
       expect(result.status).toBe(event === "pull_request" && !enforced ? 0 : 1);
+    }
+  });
+  it("reports a failed drift check as an error only where it is enforced", () => {
+    const root = checkout(); mkdirSync(join(root, "registry-container-artifacts"));
+    writeFileSync(join(root, "registry-container-artifacts/acceptance-summary.json"), "malformed");
+    for (const enforced of [false, true]) {
+      const result = spawnSync("bash", ["scripts/acceptance-ci.sh", "drift"], { cwd: root, encoding: "utf8",
+        env: { ...process.env, GITHUB_EVENT_NAME: "pull_request", ENFORCE_AUDIT_DRIFT: String(enforced) } });
+      expect(result.status).toBe(enforced ? 3 : 0);
+      expect(result.stdout).toContain("::warning title=Registry audit advisory drift::cannot read the acceptance summary");
+      expect(result.stdout.includes("::error title=Registry audit advisory drift::The enforced advisory-ID drift check failed (exit 3).")).toBe(enforced);
     }
   });
   it("keeps reporting and both upload actions independently always enabled", () => {

@@ -1,12 +1,11 @@
 #!/usr/bin/env node
-import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { lstatSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync, appendFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { collectAuditVersions } from "./check-npm-advisories.mjs";
-import { cachedArchive, packedFileSets } from "./installation-closure.mjs";
+import { ARCHIVE_LIMITS, cachedArchive, npmCliPath, packedFileSets } from "./installation-closure.mjs";
 import { referenceInstallation, installationDifferences, npmInstallContract } from "./reference-installation.mjs";
 import { RUNTIME_IMAGE_INVENTORY_SCHEMA } from "./runtime-image-inventory.mjs";
 import { atomicWriteJson, boundedEvidenceText, evidenceLines, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
@@ -108,9 +107,15 @@ function checkReachableSeverities(entries, own, dependents) {
   }
 }
 
+// The `npm audit --json` format of npm 7 and later, the only one read here.
+const AUDIT_REPORT_VERSION = 2;
+
 /** The advisory edges (`via` objects with name, url, severity and range) of an `npm audit --json` report. Throws
- * unless its counts, package references, explicit `isDirect` booleans and severities agree. */
+ * unless its version is 2 and its counts, package references, explicit `isDirect` booleans and severities agree. */
 export function auditAdvisories(audit) {
+  if (audit?.auditReportVersion !== AUDIT_REPORT_VERSION) {
+    throw new Error(`unsupported npm audit report version: ${JSON.stringify(audit?.auditReportVersion)}`);
+  }
   const counts = audit?.metadata?.vulnerabilities;
   validateAuditCounts(counts);
   if (!isPlainObject(audit.vulnerabilities)) throw new Error("npm audit vulnerability graph missing");
@@ -271,11 +276,7 @@ let npmRequire;
 /** Loads the module `name` of the executing npm. Acceptance pins npm, so dependency grammar and advisory ranges are
  * read exactly as it reads them. */
 export function npmModule(name) {
-  if (!npmRequire) {
-    const npmEntry = process.env.npm_execpath ?? join(execFileSync("npm", ["root", "--global"],
-      { encoding: "utf8" }).trim(), "npm/bin/npm-cli.js");
-    npmRequire = createRequire(npmEntry);
-  }
+  npmRequire ??= createRequire(npmCliPath());
   return npmRequire(name);
 }
 
@@ -358,6 +359,9 @@ const INSTALL_LIFECYCLE_SCRIPTS = ["preinstall", "install", "postinstall"];
 const MODULE_FILE_EXTENSIONS = [".js", ".json", ".node"];
 const MAX_LISTED_DIFFERENCES = 20;
 
+// npm and Node read a package.json as UTF-8 text and ignore a leading byte-order mark.
+const npmText = bytes => bytes.toString("utf8").replace(/^\uFEFF/, "");
+
 function parseJsonFile(text, path) {
   try { return JSON.parse(text); }
   catch (error) { throw new Error(`cannot parse ${path}: ${error.message}`, { cause: error }); }
@@ -370,7 +374,11 @@ function releaseCandidates(releaseSet, version) {
   const provenance = parseJsonFile(readFileSync(join(releaseSet, "release-provenance.json"), "utf8"), join(releaseSet, "release-provenance.json"));
   if (provenance?.version !== version) throw new Error(`release-provenance.json is not for version ${version}`);
   const candidates = CANDIDATE_NAMES.map(name => {
-    const bytes = readFileSync(join(releaseSet, `${name.slice(1).replace("/", "-")}-${version}.tgz`));
+    const tarball = join(releaseSet, `${name.slice(1).replace("/", "-")}-${version}.tgz`);
+    if (statSync(tarball).size > ARCHIVE_LIMITS.archiveBytes) {
+      throw new Error(`release tarball is larger than ${ARCHIVE_LIMITS.archiveBytes} bytes: ${tarball}`);
+    }
+    const bytes = readFileSync(tarball);
     const integrity = "sha512-" + createHash("sha512").update(bytes).digest("base64");
     const recorded = provenance.packages?.[name]?.integrity;
     if (recorded !== integrity) {
@@ -467,10 +475,13 @@ function installedCandidateModules(project, closure) {
       else if (item.name === "package.json") {
         const scope = { ...modules.get(directory), owner, generated: item.isSymbolicLink() };
         try {
-          const text = readFileSync(join(project, path), "utf8");
+          const text = npmText(readFileSync(join(project, path)));
           scope.manifest = JSON.parse(text);
           scope.unreadable = !isPlainObject(scope.manifest) || repeatsTopLevelKey(text);
-        } catch { scope.unreadable = true; }
+        } catch (error) {
+          scope.unreadable = true;
+          scope.readError = error.message;
+        }
         modules.set(directory, scope);
       }
     }
@@ -831,6 +842,8 @@ const npmErrorCode = text => {
 // candidate, by its location, lock entry or package.json, must be an
 // independently locked release archive at the candidate's own name. Nested
 // scopes, carried modules and file shadows have no such archive.
+// A package.json that can't be read or parsed is refused with its error; one that
+// repeats a top-level key may name a candidate to another reader, so it is refused as a copy.
 function authenticateCandidateInventory(closure, inventory, candidates, registry) {
   const errors = [...inventory.errors];
   for (const candidate of candidates) {
@@ -845,9 +858,13 @@ function authenticateCandidateInventory(closure, inventory, candidates, registry
     const identities = candidates.filter(candidate => names.some(name => namesCandidate(name, candidate.name)));
     if (!module.entry && (identities.length || module.unreadable)) {
       errors.push(module.generated ? `cannot authenticate an npm-generated package scope: ${location}`
+        : module.readError && !identities.length
+          ? `cannot read package.json carried in the archive of ${module.owner}: ${location}/package.json: ${module.readError}`
         : `cannot authenticate a candidate copy carried in the archive of ${module.owner}: ${location}`);
     } else {
-      if (module.unreadable) errors.push("cannot read an archive package scope: " + location);
+      if (module.unreadable) {
+        errors.push("cannot read an archive package scope: " + location + (module.readError ? ": " + module.readError : ""));
+      }
       for (const candidate of identities) {
         errors.push(...module.name === candidate.name
           ? releaseCopyErrors(location, closure.entries.get(location), candidate, registry)
@@ -882,8 +899,6 @@ function candidateIntegrityErrors({ manifestText, manifest, lock, registry, cand
 // release in `releaseSet`; otherwise it throws listing each difference.
 function writeDependencyPolicyReport({ projectPath, registry, report, releaseSet, version }) {
   const project = realpathSync(projectPath);
-  // npm reads both files as UTF-8 text and ignores a leading byte-order mark.
-  const npmText = bytes => bytes.toString("utf8").replace(/^\uFEFF/, "");
   const manifestBytes = readFileSync(join(project, "package.json"));
   const manifestText = npmText(manifestBytes);
   const manifest = parseJsonFile(manifestText, join(project, "package.json"));
@@ -1499,10 +1514,10 @@ function invalidateReport(output, inputs) {
   rmSync(output, { force: true });
 }
 
-function annotate(result) {
-  if (result.exitCode !== 0 && result.exitCode !== 4) {
-    process.stdout.write(`::error title=Registry/container acceptance ${result.failureClass} failure::${result.message}\n`);
-  }
+// Workflow commands end at a line break and decode %.
+const annotationText = message => message.replace(/[\r\n%]/g, " ");
+function annotateFailure({ failureClass, message }) {
+  process.stdout.write(`::error title=Registry/container acceptance ${failureClass} failure::${message}\n`);
 }
 
 // The modes that read an acceptance summary; a bare path classifies one.
@@ -1538,6 +1553,10 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     const [input, output] = process.argv.slice(3);
     if (!input || !output) throw new Error("usage: --policy-findings <evidence-directory> <output>");
     invalidateReport(output, [input, ...POLICY_SOURCES.map(name => join(input, name))]);
+    // A missing source is recorded as incomplete, so a missing directory would read as a run without any evidence.
+    if (!statSync(input, { throwIfNoEntry: false })?.isDirectory()) {
+      throw new Error(`--policy-findings: the evidence directory does not exist or is not a directory: ${input}`);
+    }
     const read = name => readEvidence(join(input, name));
     atomicWriteJson(output, extractPolicyFindings(read));
   } else if (mode === "--failure-summary") {
@@ -1552,14 +1571,22 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     const summary = failureSummary({ stage, exitCode: Number(exitCode), read });
     atomicWriteJson(join(stageDirectory, "acceptance-summary.json"), summary);
     const evidence = summary.failureEvidence.length ? `; ${summary.failureEvidence[0]}` : "";
-    annotate({ exitCode: summary.exitCode, failureClass: summary.failureClass,
-      message: `stopped at stage ${stage} with exit ${exitCode}${evidence}`.replace(/[\r\n%]/g, " ") });
+    // The exit status is the failed stage's own, so 4 is a failure here, not a disposition's warning.
+    annotateFailure({ failureClass: summary.failureClass,
+      message: annotationText(`stopped at stage ${stage} with exit ${exitCode}${evidence}`) });
   } else if (typeof mode === "string" && (SUMMARY_MODES.includes(mode) || !mode.startsWith("--"))) {
     const drift = mode === "--audit-drift";
     const record = mode === "--record";
     const summaryPath = drift || record ? process.argv[3] : mode;
     if (!summaryPath) throw new Error(`usage: ${mode} <acceptance-summary.json>`);
-    const summary = JSON.parse(readRequiredEvidence(summaryPath));
+    let summary;
+    try { summary = JSON.parse(readRequiredEvidence(summaryPath)); } catch (error) {
+      const message = annotationText(`cannot read the acceptance summary ${summaryPath}: ${error.message}`);
+      if (drift) process.stdout.write(`::warning title=Registry audit advisory drift::${message}\n`);
+      else annotateFailure({ failureClass: "functional", message });
+      process.stderr.write(`${message}\n`);
+      process.exit(3);
+    }
     // Unset means fail closed; only the pull_request acceptance job sets warn.
     const unlistedAdvisories = process.env.DACS_UNLISTED_ADVISORIES || "fail";
     const result = drift ? registryAuditDriftDisposition(summary)
@@ -1589,7 +1616,7 @@ if (entryPath !== null && entryPath === realpathSync(fileURLToPath(import.meta.u
     if (drift && result.evaluated === false) {
       process.stdout.write(`::warning title=Registry audit advisory drift::${result.message}\n`);
     }
-    if (!drift) annotate(result);
+    if (!drift && result.exitCode !== 0 && result.exitCode !== 4) annotateFailure(result);
     (result.exitCode === 0 ? process.stdout : process.stderr).write(`${result.message}\n`);
     process.exit(result.exitCode);
   } else {

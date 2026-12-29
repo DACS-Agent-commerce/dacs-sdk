@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
@@ -8,7 +8,7 @@ import { cacheArchive, npmCi, packTarball, serveArchives, sri, tarArchive, type 
 
 // Keep the closure executable as plain Node ESM.
 const closureModulePath = "../../scripts/installation-closure.mjs";
-const { ARCHIVE_LIMITS, cachedArchive, npmToolchain, packedFileSets, packedFiles, runNpmNode, verifyArchive } = await import(closureModulePath);
+const { ARCHIVE_LIMITS, cachedArchive, npmCliPath, npmToolchain, packedFileSets, packedFiles, runNpmNode, verifyArchive } = await import(closureModulePath);
 
 const scratch: string[] = [];
 afterEach(() => {
@@ -22,6 +22,32 @@ const temporaryDirectory = () => {
 const manifest = (name: string, version = "1.0.0", fields: Record<string, unknown> = {}) =>
   JSON.stringify({ name, version, ...fields });
 const text = (files: Map<string, Buffer>) => Object.fromEntries([...files].map(([path, bytes]) => [path, bytes.toString()]));
+
+describe("the selected npm", () => {
+  // `npm root --global` answers `root` from a stand-in on PATH.
+  const selected = (npmExecPath: string | undefined) => {
+    const root = temporaryDirectory(), saved = { PATH: process.env.PATH, npm_execpath: process.env.npm_execpath };
+    writeFileSync(join(root, "npm"), `#!/bin/sh\necho '${root}'\n`);
+    chmodSync(join(root, "npm"), 0o755);
+    try {
+      process.env.PATH = `${root}:${saved.PATH}`;
+      if (npmExecPath === undefined) delete process.env.npm_execpath;
+      else process.env.npm_execpath = npmExecPath;
+      return { cli: npmCliPath(), onPath: join(root, "npm/bin/npm-cli.js") };
+    } finally {
+      process.env.PATH = saved.PATH;
+      if (saved.npm_execpath === undefined) delete process.env.npm_execpath;
+      else process.env.npm_execpath = saved.npm_execpath;
+    }
+  };
+  it("is the executing npm", () => {
+    expect(selected("/opt/npm/bin/npm-cli.js").cli).toBe("/opt/npm/bin/npm-cli.js");
+  });
+  it.each([undefined, "", "/opt/yarn/bin/yarn.js", "/opt/pnpm/bin/pnpm.cjs"])("is the npm on PATH when npm_execpath is %j", npmExecPath => {
+    const { cli, onPath } = selected(npmExecPath);
+    expect(cli).toBe(onPath);
+  });
+});
 
 describe("packed archive files", () => {
   it("installs file entries below the first path component and skips directories and links, as npm does", () => {
