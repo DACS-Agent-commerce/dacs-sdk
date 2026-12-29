@@ -110,8 +110,9 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
     return reply;
   };
   const call = (message, data) => rpc(message, data, fetchImpl);
-  const node = async (message, data) => {
+  const node = async (message, data, observeHash) => {
     const reply = await call(message, data);
+    observeHash?.(reply?.response?.hash);
     if (!rpcEnvelope(reply, 200, (extra) => extra === null || extra === '')) throw unproven(`the node did not answer ${message}`);
     if (unpaid && message === 'getBlockByNumber') {
       const block = reply.response, hashes = block?.content?.ordered_transactions;
@@ -163,8 +164,8 @@ function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unp
     return qualified.commit;
   };
   // The public reader names its network by its own label; the chain is the one of `pins`.
-  const transactionAt = (nonce) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
-    .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal });
+  const transactionAt = (nonce, observeHash) => createDemosPublicChainReader({ rpcUrl: `${origin}/`, network: 'testnet', pinnedIdentity: pins.chainIdentity, timeoutMs: READ_LIMITS.timeoutMs, fetchImpl })
+    .findTransferAtNonce(address, nonce, { ...NUMBER_SEARCH, signal, observeHash });
   // A known commitment hash in any state keeps its reservation, including a failed execution.
   const fate = { call, connection, transactionAt, failedMatches: () => false, qualifiedBuild };
   // The proof's reads for a saved closing block: every build the proof reads must be the saved one. It refuses a build without a window itself.
@@ -238,10 +239,11 @@ async function endUnused({ line, progressJournal, locked, timeoutProgress, signe
 }
 
 // The proven content and block of the transaction that used the line's number; throws when any part of it is not shown.
-async function numberUsedBy({ reads, pins, address, nonce, knownHash }) {
-  const found = knownHash ? { status: 'found', hash: knownHash } : await reads.transactionAt(nonce);
+async function numberUsedBy({ reads, pins, address, nonce, knownHash, observeHash }) {
+  const found = knownHash ? { status: 'found', hash: knownHash } : await reads.transactionAt(nonce, observeHash);
   if (found?.status !== 'found' || !BLOCK_HASH.test(found.hash)) throw unproven('the wallet\'s history does not show which transaction used the number');
-  const { hash } = found, status = await reads.node('getTransactionStatus', { hash }), body = await reads.node('getTxByHash', { hash });
+  const { hash } = found, status = await reads.node('getTransactionStatus', { hash }, observeHash);
+  const body = await reads.node('getTxByHash', { hash }, observeHash);
   const content = signedContentOf(hash, body, pins);
   if (knownHash && nonce === undefined) nonce = content?.nonce;
   if (knownHash && decodeDemosCommittedInclusion(status)?.state !== 'committed') throw unproven('the result is not final');
@@ -274,8 +276,14 @@ async function endByHash({ line, progressJournal, locked, timeoutProgress, saved
 
 async function endUsed({ line, progressJournal, locked, timeoutProgress, saved, beside, reads, connection, pins, address, signal }) {
   const build = await reads.onKnownBuild(connection), { request } = line, { nonce } = request.content;
-  const found = await numberUsedBy({ reads, pins, address, nonce }).catch((error) => { if (saved === null) throw error; return null; });
+  // A failed read can leave the number unexplained, but cannot undo a sighting in this locked proof.
+  let seen = false;
+  const observeHash = locked && saved ? hash => {
+    if (typeof hash === 'string' && hash.replace(/^0x/i, '').toLowerCase() === saved.hash) seen = true;
+  } : undefined;
+  const found = await numberUsedBy({ reads, pins, address, nonce, observeHash }).catch((error) => { if (saved === null) throw error; return null; });
   const own = found !== null && (saved === null || found.hash === saved.hash) && signedContentDebitOs(found.content, request) !== null;
+  if (!own && seen) throw unproven('the lookup of the used number named the signed transaction');
   if (!own && saved !== null && beside !== null) throw unproven(beside);
   if (!own && saved !== null) return endByHash({ line, progressJournal, locked, timeoutProgress, saved, build, reads, connection, pins, address, signal });
   const { hash, content, blockNumber } = found;

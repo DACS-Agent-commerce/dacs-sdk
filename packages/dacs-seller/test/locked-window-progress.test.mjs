@@ -681,6 +681,69 @@ for (const [size, close] of [['short', 210], ['long', 600]]) for (const [read, a
   });
 }
 
+for (const [source, last] of [
+  ['history', 'ambiguous history'], ['history', 'status 404'], ['history', 'body 404'],
+  ['history', 'network failure'], ['history', 'block failure'], ['history', 'spent'],
+  ['status', 'body failure'], ['status', 'other write'], ['body', 'wrong hash'],
+]) test('a locked delivery sees its hash in the used-number ' + source + ' before ' + last, async t => {
+  const w = fixture(t, true), blockNumber = 105;
+  const sign = text => '0x' + seller.signBytes(Buffer.from(text)).toString('hex');
+  // Sign in the seller's member order so the node's answer can be rebuilt all the way to spent.
+  const { gcr_edits, reference_block, ...members } = w.tx.content;
+  const sorted = Object.fromEntries(Object.keys(members).sort().map(key => [key, members[key]]));
+  w.tx = signNode({ ...sorted, gcr_edits, reference_block }, sign);
+  const other = signNode(nativePaymentContent({ from: address, to: '0x' + '5'.repeat(64), amount: '1', nonce: 1, timestamp: T0 }), sign);
+  const found = source === 'history' ? w.tx : other;
+  const row = tx => nodeTransactionAnswer(tx, { blockNumber });
+  let reached, history = 0;
+  w.node.number = 1;
+  w.node.editBlock = block => {
+    if (block.number === 0) block.hash = pins.chainIdentity;
+    if (block.number !== blockNumber || reached) return;
+    reached = found === other ? 'other write' : 'spent';
+    block.content.ordered_transactions.push(found.hash);
+  };
+  w.answer = (message, data) => {
+    if (message === 'getTransactionHistory') {
+      if (history++) return [];
+      if (last === 'ambiguous history') { reached = last; return [row(w.tx), row(other)]; }
+      return [row(found)];
+    }
+    if (reached) return; // Any later reads omit the signed write.
+    if (message === 'getTransactionStatus' && data.hash === found.hash) {
+      if (last === 'status 404') { reached = last; return; }
+      return { state: 'included', blockNumber, ...(source === 'status' && { hash: w.tx.hash }) };
+    }
+    if (message === 'getTxByHash' && data.hash === found.hash) {
+      if (last === 'body 404') { reached = last; return; }
+      if (last === 'body failure') { reached = last; throw new Error(last); }
+      if (source === 'body') { reached = 'wrong hash'; return row(w.tx); }
+      return row(found);
+    }
+    if (message === 'getNetworkInfo') {
+      if (history && last === 'network failure') { reached = last; throw new Error(last); }
+      return { chainId: 1, nodeVersion: { version: '1.0.0-rc.33' },
+        forks: { osDenomination: { activated: true }, signatureDomain: { activated: false }, referenceBlockRoom10: { activated: true } } };
+    }
+    if (message === 'getBlockByNumber' && data.blockNumber === blockNumber && last === 'block failure') {
+      reached = last;
+      throw new Error(last);
+    }
+  };
+  const result = await w.run();
+  assert.equal(reached, last, JSON.stringify(result));
+  assert.equal(result.outcome, last === 'spent' ? 'spent' : undefined);
+  assert.equal(result.reason, last === 'spent' ? 'spent' : 'number-used');
+  assert.ok(!w.node.calls.includes('getLastBlockNumber'), 'the same proof cannot fall back to an absence scan');
+  if (['status 404', 'body failure', 'wrong hash'].includes(last)) {
+    // No confirmed block listed it. A separate proof must check the whole window.
+    w.store = restart(w.store);
+    w.connection = {};
+    assert.equal((await w.run()).outcome, 'released');
+    assert.deepEqual(w.blocks, heights(99, 226));
+  }
+});
+
 test('a listing in the block of the used number ends the approval proof of the other hash', async t => {
   const w = fixture(t, true), at = 150;
   const other = signNode(nativePaymentContent({ from: address, to: '0x' + '5'.repeat(64), amount: '1', nonce: 1, timestamp: T0 }),
