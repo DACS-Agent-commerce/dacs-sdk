@@ -45,6 +45,7 @@ const PASSIVE_METHODS = ['getPublicAccount', 'getWriteProfile', 'isLocked', 'loc
 const PAYMENT_EVIDENCE_APPROVAL_MEMBERS = ['prepare', 'open', 'reopen', 'confirm', 'settle'];
 const RPC_FAILED = 'node_wallet_rpc_failed';
 const RPC_INVALID = 'node_wallet_rpc_invalid';
+const STAGE_BEFORE_TAKE = 'before_take';
 const STAGE_NOT_DISPATCHED = 'not_dispatched';
 const STAGE_DISPATCHED_NO_ACK = 'dispatched_no_ack';
 const OS_AMOUNT = /^(?:0|[1-9][0-9]*)$/;
@@ -317,12 +318,14 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     passes.set(handle, Object.freeze({ fence, deadline, refreshAuthority, finalStop, synchronousChecks: Object.freeze(checks), feeCeilingOs, context, onRequestRefusal }));
     return handle;
   };
-  // The current pass's request-refusal callback, or null: outside a pass, for a pass without one, and for a pass that is not
-  // registered here or whose fence is no longer live (that request was already refused, and its answer is returned unchanged).
-  const currentPassRequestRefusal = () => {
-    const current = passes.get(scope.getStore());
-    return current && liveFence(current.fence) ? current.onRequestRefusal : null;
-  };
+  // The pass sees the same private cause as the session, including failures before provider dispatch.
+  async function reportRefusal(answer, earlyFailure) {
+    if (earlyFailure) recordCause(answer, new NodeRpcFailure(earlyFailure, STAGE_BEFORE_TAKE));
+    const cause = internalCauseOf(answer), current = passes.get(scope.getStore());
+    const onRefusal = current?.onRequestRefusal;
+    if (cause !== undefined && onRefusal && liveFence(current.fence)) await onRefusal(cause);
+    return answer;
+  }
   // Admission and journal waits can consume a live pass before either paid request is taken.
   const takeRefusal = () => {
     const current = passes.get(scope.getStore());
@@ -403,7 +406,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     } catch (error) { throw gateRefusal(error); }
     return trackNetworkWrite(network, rigSelection, () => inner());
   }
-  return { effectPass, runInEffectPass, pass, takeRefusal, currentPassRequestRefusal, admitLocal, admitWrite: network.assertWrite };
+  return { effectPass, runInEffectPass, pass, takeRefusal, reportRefusal, admitLocal, admitWrite: network.assertWrite };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -752,9 +755,7 @@ async function buildNodeComposition(options, seller, requirePass = false) {
       const send = async request => {
         network.assertSame();
         const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)), recordCause, requirePass ? gate.takeRefusal : undefined);
-        const cause = internalCauseOf(answer), onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
-        if (onRefusal !== null) await onRefusal(cause);
-        return answer;
+        return gate.reportRefusal(answer);
       };
       return { ...(paidApproval ? paidApproval.viewFor(selected, send) : requestLimit.viewFor(send, selected, walletAddress)), ...Object.fromEntries(PASSIVE_METHODS.map(name => [name, (...args) => session[name](...args)])) };
     }, { passive: PASSIVE_METHODS, purchase: true })({ admission });

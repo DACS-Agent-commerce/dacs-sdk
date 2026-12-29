@@ -155,3 +155,29 @@ for (const fault of ['missing once', 'missing twice', 'inactive']) {
     }
   });
 }
+
+test('a failed early read reports the original timeout privately before the take', async t => {
+  const w = await prepared(t), timeout = new Error('test private height timeout'), seen = [];
+  let attempts = 0;
+  w.node.intercept = row => {
+    if (messageOf(row) === 'getLastBlockNumber') { attempts++; throw timeout; }
+    return null;
+  };
+  const permit = await w.authorize();
+  assert.equal(attempts, 2);
+  const answer = await w.send(permit, async error => { await Promise.resolve(); seen.push(error); });
+  assert.deepEqual(answer, { success: false, data: null, error: {
+    code: 'paid_approval_not_taken',
+    message: 'A node read failed. The wallet did not take this request and the permit never reached the transaction key. Prepare a new approval.',
+  } });
+  assert.doesNotMatch(JSON.stringify(answer), /before_take|private height/);
+  const failure = w.session.internalCauseOf(answer);
+  assert.equal(failure.stage, 'before_take');
+  assert.equal(failure.code, 'node_wallet_rpc_failed');
+  const chain = [];
+  for (let error = failure; error; error = error.cause) chain.push(error);
+  assert.ok(chain.includes(timeout));
+  assert.deepEqual([seen.length, seen[0] === failure, w.takes, w.counts.inSign], [1, true, [], 0]);
+  assert.equal((await w.send(permit)).error.code, 'paid_approval_used');
+  assert.equal(attempts, 2);
+});

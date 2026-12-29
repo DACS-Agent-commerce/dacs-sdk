@@ -333,7 +333,10 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     try {
       // Without a pass boundary the reads can still run immediately before the take.
       const refused = gate ? record.earlyRefusal ?? gate.takeRefusal() : await preflight(record);
-      if (refused) return refusalEnvelope(refused, native);
+      if (refused) {
+        const answer = refusalEnvelope(refused, native);
+        return gate && refused.code === 'paid_approval_not_taken' ? await gate.reportRefusal(answer, refused) : answer;
+      }
       try { refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
       const content = JSON.parse(record.signedCanonical);
       if (content.type === 'storageProgram') {
