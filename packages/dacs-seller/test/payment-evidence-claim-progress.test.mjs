@@ -84,13 +84,13 @@ async function order(t, copies, ended = false, readMs = 400, readTimeoutMs = REA
     if (asked !== undefined) assert.ok(node.now - asked <= MARGIN);
     assert.equal(asked !== undefined, answer === 'submitted', 'only ask when the signing round fits');
     const count = key => calls.filter(({ message }) => message === key).length;
-    const reads = (node.now - start) / readMs;
+    const reads = (node.now - start) / node.readMs;
     assert.equal(reads, calls.length - count('approval') + (answer === 'submitted' ? 13 : 9));
     const measured = [reads, count('getBlockByNumber'), count('getTransactionHistory'), count('getTransactionStatus'), count('getTxByHash'), marks(db).length];
-    console.log('claim', copies, ended ? 'ended' : 'live', readMs, answer, measured.join('/'), Object.values(s.counts()).join('/'));
+    console.log('claim', copies, ended ? 'ended' : 'live', node.readMs, answer, measured.join('/'), Object.values(s.counts()).join('/'));
     return { answer, measured };
   }
-  return { s, db, hashes, calls, claim };
+  return { s, db, node, hashes, calls, claim };
 }
 
 for (const at of [1, 2, 3]) for (const when of ['before', 'after']) {
@@ -447,22 +447,23 @@ for (const change of ['connection', 'build']) {
 }
 
 // Serialized waits per claim, including five surrounding reads before, four after and four at the send.
-// The approval budget can still hold a fully proven order at 3 s.
+// Three copies hold at 2 s. At 3 s only two copies with the last one ended fit.
 const delays = [400, 800, 1_000, 1_200, 1_400, 2_000, 3_000];
 for (const [copies, ended, old, budgets] of [
-  [2, false, false, [[90], [90], [90], [103], [68, 53], [63, 53], [47, 47, 33, 23]]],
-  [2, true,  false, [[47], [47], [47], [47], [47], [47], [47]]],
-  [3, false, false, [[101], [101], [101], [114], [74, 64], [69, 64], [53, 53, 39, 29]]],
-  [3, true,  false, [[58], [58], [58], [58], [58], [58], [28, 28, 28]]],
-  [2, false, true, [[103], [103], [103], [116], [81, 53], [76, 53], [57, 53, 33, 23]]],
-  [2, true,  true, [[73], [73], [73], [73], [48, 47], [48, 47], [42, 34, 47]]],
-  [3, false, true, [[127], [92, 64], [92, 64], [105, 64], [97, 70], [83, 42, 64], [58, 60, 44, 34, 29]]],
-  [3, true,  true, [[97], [67, 58], [67, 58], [67, 58], [64, 64], [55, 41, 58], [43, 41, 38, 34, 28]]],
+  [2, false, false, [[98], [98], [98], [109], [70, 61], [65, 61], [49, 49, 37, 27]]],
+  [2, true,  false, [[55], [55], [55], [55], [55], [55], [55]]],
+  [3, false, false, [[113], [113], [113], [124], [78, 76], [73, 35, 35], [57, 57, 45, 35]]],
+  [3, true,  false, [[70], [70], [70], [70], [70], [34, 34, 34], [34, 34, 34]]],
+  [2, false, true, [[109], [109], [109], [120], [81, 61], [76, 61], [57, 53, 37, 27]]],
+  [2, true,  true, [[77], [77], [77], [77], [48, 55], [48, 55], [42, 34, 55]]],
+  [3, false, true, [[135], [94, 76], [94, 76], [105, 76], [97, 39, 76], [83, 44, 35, 35], [58, 60, 46, 36, 35]]],
+  [3, true,  true, [[103], [67, 70], [67, 70], [67, 70], [64, 74], [55, 45, 34, 34], [43, 41, 42, 38, 34]]],
 ]) for (const [index, ms] of delays.entries()) {
   test(`${copies} copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, ${ms} ms per read`, async t => {
     const { s, db, hashes, calls, claim } = await order(t, copies, ended, ms);
     if (old) legacyMarks(db);
-    const expected = budgets[index], held = ms === 3_000 && (!ended || copies === 3);
+    const approvals = s.approval.prepared.length;
+    const expected = budgets[index], held = (copies === 3 && ms >= 2_000) || (!ended && ms === 3_000);
     for (const [turn, reads] of expected.entries()) {
       const before = marks(db), complete = !held && turn === expected.length - 1;
       const { answer, measured } = await claim();
@@ -471,7 +472,8 @@ for (const [copies, ended, old, budgets] of [
       assert.deepEqual(s.counts(), complete ? counts(copies + 1, 1) : counts(copies));
       assert.ok(measured[5] >= before.length);
       if (held) {
-        const saved = copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
+        const saved = ms === 2_000 ? (old ? [2, 3, 3, 3] : [3, 3, 3])
+          : copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
           : old ? (ended ? [0, 2, 2, 3, 3] : [0, 1, 2, 3, 3]) : (ended ? [3, 3, 3] : [2, 2, 3, 3]);
         assert.equal(measured[5], saved[turn]);
         if (!ended) assert.deepEqual(liveRow(db), { tx_hash: hashes.at(-1), nonce_free: 0 });
@@ -494,6 +496,7 @@ for (const [copies, ended, old, budgets] of [
       assertReplacementReads(calls, hashes);
       assert.deepEqual(s.counts(), counts(copies + 1, 1));
     }
+    assert.equal(s.approval.prepared.length, approvals + 1);
   });
 }
 
@@ -502,10 +505,12 @@ for (const [ended, old] of [[false, false], [true, false], [false, true], [true,
   test(`3 copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, held at 2000 ms per read go on with one send at 1400 ms`, async t => {
     const { s, db, node, hashes, calls, claim } = await order(t, 3, ended, 2_000);
     if (old) legacyMarks(db);
+    const approvals = s.approval.prepared.length;
     for (let turn = 1; turn <= 4; turn++) {
       assert.equal((await claim()).answer, HELD);
       assert.deepEqual(s.counts(), counts(3));
     }
+    assert.equal(s.approval.prepared.length, approvals);
     node.readMs = 1_400;
     assert.equal((await claim()).answer, 'submitted');
     assert.equal(marks(db).length, 3);
@@ -513,6 +518,7 @@ for (const [ended, old] of [[false, false], [true, false], [false, true], [true,
     assert.deepEqual(s.counts(), counts(4, 1));
     assert.equal(await s.ask(), 'recorded');
     assert.deepEqual(s.counts(), counts(4, 1));
+    assert.equal(s.approval.prepared.length, approvals + 1);
   });
 }
 
