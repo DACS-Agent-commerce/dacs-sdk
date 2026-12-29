@@ -109,3 +109,128 @@ test('a refused first Vet keeps the order allocated while payment is recorded or
   assert.equal(reads.at(-1), null);
   checkHeld();
 });
+
+test('the 0.9.8 seller keeps the late evidence of a paid purchase without sending on the expired call', async t => {
+  // Fire the journal deadline while the actual transaction signature is still
+  // with the key. Stop the buyer before it can request another attempt.
+  let deadline, original;
+  const world = await createPaidWorld(t, { seams, async onSigned(tx) {
+    if (tx.content.data[1]?.metadata?.artifactKind !== 'SettlementEvidence') return;
+    original = structuredClone({ hash: tx.hash, content: tx.content, signature: { type: tx.signature.type, data: tx.signature.data } });
+    deadline();
+    world.options.latch.stop('deadline');
+    await new Promise(setImmediate);
+  } });
+  assert.equal(world.node.version, '0.9.8');
+  const schedule = globalThis.setTimeout;
+  t.mock.method(globalThis, 'setTimeout', (callback, ms, ...args) => {
+    const timer = schedule(callback, ms, ...args);
+    if (ms === 45_000) deadline = () => { clearTimeout(timer); callback(...args); };
+    return timer;
+  });
+  const { record } = await world.run();
+  assert.equal(record.success, false);
+  assert.ok(original);
+  await new Promise(setImmediate);
+  const { journal } = sessionOf(world).transport;
+  const entries = await journal.entries();
+  const active = entries.find(([key, row]) => key.startsWith('devnet/signer-reservation/') && row.signer === original.content.from)?.[1].active;
+  assert.equal(active?.keyCall?.answer?.txHash, original.hash, 'the seller saved the late answer against the live key call');
+  assert.deepEqual(JSON.parse(active.keyCall.answer.projectionText), original);
+  assert.equal(active.nonce, original.content.nonce);
+  assert.equal(active.signed, null);
+  const evidence = tx => tx.content.data[1]?.metadata?.artifactKind === 'SettlementEvidence';
+  assert.deepEqual(world.signedTransactions.filter(evidence).map(tx => tx.hash), [original.hash]);
+  assert.deepEqual(world.node.confirms.filter(evidence), []);
+  assert.deepEqual(world.node.broadcasts.filter(evidence), []);
+  assert.deepEqual(world.node.broadcasts.filter(tx => tx.content.type === 'native').map(tx => tx.hash), world.nativeSignatures);
+  assert.equal(world.nativeSignatures.length, 1);
+});
+
+test('one transfer settles only its own purchase and the seller retires the other same-price order after proof', async t => {
+  const { nodeTransactionAnswer } = await import('../helpers/node-transaction-answer.mjs');
+  const { jsonResponse, ok } = await import('../../packages/dacs-seller/test/helpers/seller-node-wallet-world.mjs');
+  const { agreementTerms } = await import('../../packages/dacs-seller/src/dacs/purchase-protocol.mjs');
+  const every = globalThis.setInterval;
+  let sweep;
+  t.mock.method(globalThis, 'setInterval', (work, ms, ...args) => {
+    if (ms === 60_000) sweep = work;
+    return every(work, ms, ...args);
+  });
+  const world = await createPaidWorld(t, { seams }), { node } = world;
+  const agent = await sellerAgentCalls().at(-1).result;
+  const { buyer, service, request, presentationSignature, sign } = await startOrder(world, 'TEST-leave-unpaid');
+  await service.agreementContextAccept(request);
+  const plan = await service.agreementPlan({ ...request, signature: presentationSignature });
+  const agreementSignature = await sign(plan.request.agreementMessage);
+  const anchor = plan.request.anchorMessage == null ? {} : { anchorSignature: await sign(plan.request.anchorMessage) };
+  let accepted = await service.agreementSubmit({ ...request, agreementSignature, ...anchor });
+  for (let i = 0; i < 3 && accepted.operation.status === 'agreement_pending'; i++) {
+    accepted = await service.protocolRecheck(request);
+  }
+  assert.equal(accepted.operation.status, 'awaiting_approval');
+  await buyer.close();
+
+  // A second purchase store lets the same wallet buy again without resuming
+  // the first operation. Both Agreement CREATEs and the one send are real.
+  world.options.stateDir = join(world.root, 'second-buyer');
+  world.manual.answer = shown => world.prepared.some(order => order.terms.protocol.jobId === shown.request.content.jobId);
+  const { record } = await world.run();
+  assert.equal(record.success, true, JSON.stringify(record.steps));
+  const [unpaid, paid] = world.prepared.map(op => op.terms.protocol.jobId);
+  assert.notEqual(unpaid, paid);
+  const terms = id => agreementTerms(agent.durableSessionOf(id).agreement);
+  assert.equal(terms(unpaid).buyer, terms(paid).buyer);
+  assert.equal(terms(unpaid).price.amountOs, terms(paid).price.amountOs);
+  const transfers = node.broadcasts.filter(tx => tx.content.type === 'native');
+  assert.equal(transfers.length, 1);
+  assert.equal(agent.settlementJob('demos:' + transfers[0].hash), paid);
+  const db = new Database(join(world.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
+  t.after(() => db.close());
+  const live = () => db.prepare("SELECT count(*) FROM kit_allocations WHERE jobId = ? AND state = 'live'").pluck().get(unpaid);
+  const retired = () => db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(unpaid) ?? 0;
+  assert.deepEqual([live(), retired()], [1, 0]);
+  const effects = () => [world.signatures.length, node.confirms.length, node.broadcasts.length];
+  const before = effects();
+
+  // The default history lists storage writes only. Serve this account's full
+  // confirmed history and empty blocks after the deadline on a windowed build.
+  const address = transfers[0].content.from;
+  const history = [...node.applied.values()].filter(tx => tx.content.from === address).reverse()
+    .map(tx => nodeTransactionAnswer(tx, { blockNumber: node.blockOf(tx) }));
+  assert.equal(history[0].hash, transfers[0].hash);
+  assert.equal(history.length, 3);
+  const prior = node.intercept;
+  const closedAt = Math.ceil(Math.max(terms(unpaid).deadline, Date.now() + 3_600_000) / 1000) * 1000;
+  world.wall.offsetMs += closedAt - Date.now();
+  Object.assign(node, { version: '1.0.0-rc.33', room10: true, head: 1100, reportedHeight: 1100 });
+  node.intercept = async row => {
+    const { message, data } = row.body?.params?.[0] ?? {};
+    if (message === 'getTransactionHistory' && data.address === address) {
+      return jsonResponse(ok(history.slice(data.start, data.start + data.limit)));
+    }
+    if (message === 'getBlockByNumber' && data.blockNumber >= 1100) {
+      const number = data.blockNumber;
+      return jsonResponse(ok({ number, status: 'confirmed', hash: node.blockHash(number), validation_data: { simulated: true },
+        content: { timestamp: Math.floor(closedAt / 1000), previousHash: node.blockHash(number - 1), ordered_transactions: [] } }));
+    }
+    return prior(row);
+  };
+  const proof = async () => {
+    const entries = await sessionOf(world).artifactJournal.entries();
+    return entries.find(([key, row]) => key.startsWith('demo/artifact/')
+      && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === unpaid)[1].unpaidClose;
+  };
+  await sweep();
+  assert.equal((await proof()).closingBlock.number, node.head);
+  assert.equal((await proof()).digest, undefined);
+  assert.deepEqual([live(), retired()], [1, 0], 'the closing block alone cannot return a place');
+  node.head += 16;
+  node.reportedHeight = node.head;
+  await sweep();
+  await sweep();
+  assert.match((await proof()).digest, /^[0-9a-f]{64}$/);
+  assert.deepEqual([live(), retired()], [0, 1], 'the other order owns this exact settlement');
+  assert.equal(agent.settlementJob('demos:' + transfers[0].hash), paid);
+  assert.deepEqual(effects(), before);
+});
