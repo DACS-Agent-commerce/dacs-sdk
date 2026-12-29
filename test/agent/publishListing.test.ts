@@ -1,4 +1,4 @@
-import { describe, expect, test } from "vitest";
+import { describe, expect, test, vi } from "vitest";
 
 import {
   publishListingCore,
@@ -26,6 +26,11 @@ import {
   rawPublicKey,
 } from "../../src/crypto/index.js";
 import { DacsError, SubstrateError } from "../../src/errors.js";
+import { demosAgentClaimRef } from "../../src/identity/demos.js";
+import {
+  createInMemoryDemosWriteJournal,
+  DemosAdapter,
+} from "../../src/substrate/index.js";
 
 // Generic resolver-backed Demos DID. The self-certifying `demos:agent`
 // profile is reserved for an exact 32-byte lowercase key.
@@ -823,6 +828,71 @@ describe("publishListingCore (§6.3.4 versioned + write-once — #29/#46)", () =
     expect(v2.ref).not.toBe(v1.ref);
     expect(deps.store.has(v1.ref)).toBe(true); // v1 immutable, still there
     expect(deps.store.has(v2.ref)).toBe(true);
+  });
+
+  test("a search name alone cannot supply the retry signature", async ({ onTestFinished }) => {
+    const draft = listing();
+    const publicKey = rawPublicKey(publicKeyFromSeed(Uint8Array.from(Buffer.alloc(32, 7))));
+    const seller = demosAgentClaimRef(publicKey);
+    const { identity } = draft.seller;
+    identity.presentedBy = seller;
+    identity.claims[0]!.ref = seller;
+    identity.presentation.signatures[0]!.ref = seller;
+    const owner = "0x" + Buffer.from(publicKey).toString("hex");
+    const storageAddress = "stor-listing-v1";
+    const programName = logicalToStorageProgramName(listingAddress(seller, draft.listingId, 1));
+    const data = await signComponentArtifact(draft, ARTIFACT_SEPARATORS.Listing, {
+      algorithm: "ed25519", signer: seller, sign,
+    });
+
+    const read = vi.fn(async () => ({ success: true, storageAddress, owner, data }));
+    const signStorage = vi.fn();
+    const broadcast = vi.fn();
+    vi.doMock("@kynesyslabs/demosdk/websdk", () => ({
+      Demos: class {
+        _doPost = vi.fn();
+        getAddress = () => owner;
+        storagePrograms = { read, sign: signStorage };
+        tx = { broadcast };
+      },
+    }));
+    onTestFinished(() => {
+      vi.doUnmock("@kynesyslabs/demosdk/websdk");
+      vi.unstubAllGlobals();
+      vi.restoreAllMocks();
+    });
+    vi.stubGlobal("fetch", vi.fn(async () => Response.json({
+      result: 200, response: [{ storageAddress, programName }],
+    })));
+    const adapter = new DemosAdapter({
+      rpc: "https://node.invalid",
+      chainIdentity: "test-chain",
+      writeJournal: createInMemoryDemosWriteJournal(),
+    });
+    vi.spyOn(adapter, "getChainIdentityDetails").mockResolvedValue({
+      chainId: null, genesisHash: "test-chain", genesisDataHash: null, source: "genesis-read",
+    });
+    await adapter.initialize();
+    Object.assign(adapter, { connected: true });
+    const deps = fakeDeps();
+    const signer = vi.spyOn(deps, "sign");
+    deps.scanOwnAnchorsByNamePrefix = async (prefix) => {
+      const history = await adapter.scanOwnAnchorsByNamePrefix(prefix);
+      expect(history).toMatchObject({
+        status: "ok", anchors: [{ address: storageAddress, programName, value: data }],
+      });
+      return history;
+    };
+    deps.writeArtifact = (_, value, options) =>
+      adapter.anchorWriteOnce(options.storageName, value, options.anchor);
+
+    await expect(publishListingCore(draft, deps)).rejects.toThrow(
+      /lookup was indeterminate .*read back a different program name/,
+    );
+    expect(read.mock.calls).toEqual([[storageAddress], [storageAddress]]);
+    expect(signer).toHaveBeenCalledTimes(1);
+    expect(signStorage).not.toHaveBeenCalled();
+    expect(broadcast).not.toHaveBeenCalled();
   });
 
   test("re-publishing IDENTICAL content at the same version is idempotent (no error)", async () => {
