@@ -26,6 +26,7 @@ import { createDacsWalletSpendEvmReaderV1 } from "../src/walletSpendEvmReader.js
 import {
   DACS_WALLET_SPEND_TESTNET_HOLD_EXPIRY_SECONDS,
   DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH,
+  DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT,
   DACS_WALLET_SPEND_TESTNET_RELEASE_FINALITY_BLOCKS,
   createDacsWalletSpendTestnetRecoveryV1,
 } from "../src/walletSpendTestnetRecovery.js";
@@ -159,13 +160,14 @@ async function closedUrl(): Promise<string> {
 }
 
 /**
- * A rule whose block-by-hash reads each wait `latencyMs` and are cut off once
- * the current attempt's client deadline has passed. `forged` maps a requested
- * hash to the hash the reader answers with instead.
+ * A rule whose block-by-hash reads each wait `latencyMs`, then check the
+ * fixture deadline before starting the RPC. Sequential attempts demonstrate
+ * interruption and retained progress, not a client leaving an in-flight walk.
+ * `forged` maps a requested hash to the hash the reader answers with instead.
  */
 function slowRule(
   stub: Readonly<{ url: string }>,
-  options: Readonly<{ latencyMs?: number; verifiedBlockLimit?: number }> = {},
+  options: Readonly<{ latencyMs?: number }> = {},
 ) {
   const inner = createDacsWalletSpendEvmReaderV1({
     rpcUrl: stub.url, policy: POLICY, authorizationSearchFromBlock: SEARCH_FLOOR,
@@ -175,7 +177,7 @@ function slowRule(
   let deadline = Number.POSITIVE_INFINITY;
   const readBlockByHash: typeof inner.readBlockByHash = async (hash) => {
     if (options.latencyMs !== undefined) await new Promise((resolve) => setTimeout(resolve, options.latencyMs));
-    if (Date.now() > deadline) throw new Error("client deadline exceeded");
+    if (Date.now() > deadline) throw new Error("wallet-spend-evm-rpc-deadline-exceeded");
     const block = await inner.readBlockByHash(hash);
     const replacement = forged.get(hash);
     return replacement === undefined ? block : { ...block, hash: replacement };
@@ -186,10 +188,9 @@ function slowRule(
     readState: async () => stateWithHold(RESERVATION, VALID_BEFORE),
     report: () => undefined,
     releaseFinalityBlocks: 1,
-    ...(options.verifiedBlockLimit === undefined ? {} : { verifiedBlockLimit: options.verifiedBlockLimit }),
   });
   const check = () => recovery.check(RESERVATION, settledClaim());
-  /** One retry as a remote client makes it: refused as unavailable once `windowMs` has passed. */
+  /** The fixture stops the reader itself after the allotted interval. */
   async function attempt(windowMs: number) {
     deadline = Date.now() + windowMs;
     try {
@@ -212,7 +213,247 @@ describe("testnet wallet-spend recovery ancestry reuse", () => {
   const paid = { accepted: true, reasonCode: "wallet-spend-chain-paid" };
   const unproven = { accepted: false, reasonCode: "wallet-spend-chain-ancestry-unproven" };
 
-  it("resumes a slow walk cut off by the client deadline without reading a proved block twice", async () => {
+  it("drops a saved timestamp that disagrees with the fresh final block before releasing a hold", async () => {
+    const state = chainState(chainBlocks({ time: timeWithFinalAt(VALID_BEFORE) }));
+    const final = blockAt(state, FINAL_NUMBER);
+    state.byHash.set(final.hash, { ...final, timestamp: VALID_BEFORE + 1 });
+    const recovery = rule(await chainStub(state));
+    const check = () => recovery.check(RESERVATION, notInvokedClaim);
+    const valid = { accepted: false, reasonCode: "wallet-spend-chain-authorization-still-valid" };
+    await expect(check()).resolves.toEqual({ accepted: false, reasonCode: "wallet-spend-chain-unavailable" });
+    state.byHash.set(final.hash, final);
+    await expect(check()).resolves.toEqual(valid);
+  });
+
+  it("rechecks a low final timestamp on retry at the same head", async () => {
+    const state = chainState(chainBlocks({ time: timeWithFinalAt(VALID_BEFORE + 1) }));
+    const final = blockAt(state, FINAL_NUMBER);
+    const low = { ...final, timestamp: VALID_BEFORE };
+    state.byHash.set(final.hash, low);
+    state.byNumber.set(final.number, low);
+    const recovery = rule(await chainStub(state));
+    const check = () => recovery.check(RESERVATION, notInvokedClaim);
+    await expect(check()).resolves.toEqual({
+      accepted: false, reasonCode: "wallet-spend-chain-authorization-still-valid",
+    });
+    state.byHash.set(final.hash, final);
+    state.byNumber.set(final.number, final);
+    await expect(check()).resolves.toEqual({ accepted: false, reasonCode: "wallet-spend-chain-unavailable" });
+    await expect(check()).resolves.toEqual({
+      accepted: true, reasonCode: "wallet-spend-chain-expired-unused",
+    });
+  });
+
+  it("rechecks a corrected link after following a fork at the expected height", async () => {
+    const time = timeWithFinalAt(VALID_BEFORE + 1);
+    const fork = chainBlocks({ fork: "b", split: PAYMENT_NUMBER - 3, time });
+    const state = chainState(chainBlocks({ time }), fork);
+    payment(state);
+    const child = blockAt(state, PAYMENT_NUMBER + 1);
+    state.byHash.set(child.hash, { ...child, parentHash: blockIn(fork, PAYMENT_NUMBER).hash });
+    const recovery = rule(await chainStub(state));
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(unproven);
+    state.byHash.set(child.hash, child);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it("drops a saved child when its parent has the wrong height so a corrected reply can settle", async () => {
+    const state = defaultChain();
+    payment(state);
+    const child = blockAt(state, LATEST_NUMBER - 1);
+    state.byHash.set(child.hash, { ...child, parentHash: blockAt(state, child.number - 2).hash });
+    const recovery = rule(await chainStub(state));
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(unproven);
+    state.byHash.set(child.hash, child);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it.each(["unused", "used"] as const)("rechecks a corrected child above final height after a %s fork verdict", async (nonce) => {
+    const time = timeWithFinalAt(VALID_BEFORE + 1);
+    const fork = chainBlocks({ fork: "b", split: PAYMENT_NUMBER - 3, time });
+    const state = chainState(chainBlocks({ time }), fork);
+    const forkFinal = blockIn(fork, FINAL_NUMBER);
+    const child = blockAt(state, FINAL_NUMBER + 1);
+    state.byHash.set(child.hash, { ...child, parentHash: forkFinal.hash });
+    payment(state, nonce === "used" ? { block: blockIn(fork, PAYMENT_NUMBER) } : {});
+    const stub = await chainStub(state, {
+      answer: (call) => nonce === "unused" && call.method === "eth_call" &&
+          (call.params[1] as { blockHash?: string }).blockHash === forkFinal.hash
+        ? { status: 200, body: { jsonrpc: "2.0", id: call.id, result: `0x${"0".repeat(64)}` } }
+        : undefined,
+    });
+    const recovery = rule(stub);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual({
+      accepted: false,
+      reasonCode: "wallet-spend-chain-unavailable",
+    });
+    state.byHash.set(child.hash, child);
+    state.logs.length = 0;
+    state.receipts.clear();
+    payment(state);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it.each([
+    ["missing expiry", "wallet-spend-chain-authorization-valid-before-missing"],
+    ["still valid", "wallet-spend-chain-unavailable"],
+    ["missing logs", "wallet-spend-chain-unavailable"],
+    ["failed receipt", "wallet-spend-chain-unavailable"],
+  ] as const)("drops the links above an unconfirmed final block on %s", async (path, reasonCode) => {
+    const time = timeWithFinalAt(VALID_BEFORE);
+    const fork = chainBlocks({ fork: "b", split: PAYMENT_NUMBER - 3, time });
+    const state = chainState(chainBlocks({ time }), fork);
+    const child = blockAt(state, FINAL_NUMBER + 1);
+    state.byHash.set(child.hash, { ...child, parentHash: blockIn(fork, FINAL_NUMBER).hash });
+    if (path === "missing logs") state.usedFrom.set(NONCE, PAYMENT_NUMBER);
+    if (path === "failed receipt") payment(state, { block: blockIn(fork, PAYMENT_NUMBER), status: "0x0" });
+    const recovery = rule(await chainStub(state));
+    const first = path === "missing expiry"
+      ? recovery.raw.check(RESERVATION, absentClaim, { generation: 1 })
+      : recovery.check(RESERVATION, path === "still valid" ? absentClaim : settledClaim());
+    await expect(first).resolves.toEqual({ accepted: false, reasonCode });
+    state.byHash.set(child.hash, child);
+    state.logs.length = 0;
+    state.receipts.clear();
+    payment(state);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it.each(["settled pending", "still valid"] as const)("reuses a confirmed walk across %s retries", async (path) => {
+    const state = chainState(chainBlocks({ time: timeWithFinalAt(VALID_BEFORE) }));
+    const stub = await chainStub(state);
+    const recovery = rule(stub);
+    const observation = path === "settled pending" ? settledClaim() : notInvokedClaim;
+    const expected = { accepted: false, reasonCode: path === "settled pending"
+      ? "wallet-spend-chain-pending" : "wallet-spend-chain-authorization-still-valid" };
+    await expect(recovery.check(RESERVATION, observation)).resolves.toEqual(expected);
+    await expect(recovery.check(RESERVATION, observation)).resolves.toEqual(expected);
+    expect(hashReads(stub)).toEqual(walkHashes(state, FINAL_NUMBER));
+  });
+
+  it("keeps the walk on a wrapped RPC deadline before the final block is confirmed", async () => {
+    const state = defaultChain();
+    payment(state);
+    const stub = await chainStub(state);
+    const inner = createDacsWalletSpendEvmReaderV1({
+      rpcUrl: stub.url, policy: POLICY, authorizationSearchFromBlock: SEARCH_FLOOR,
+    });
+    let interrupted = true;
+    const recovery = createDacsWalletSpendTestnetRecoveryV1({
+      policy: POLICY,
+      reader: { ...inner, readAuthorizationState: async (query) => {
+        if (interrupted) {
+          interrupted = false;
+          throw new Error("wallet-spend-testnet-authority-rpc-unavailable", {
+            cause: new Error("wallet-spend-evm-rpc-deadline-exceeded"),
+          });
+        }
+        return inner.readAuthorizationState(query);
+      } },
+      readState: async () => stateWithHold(RESERVATION, VALID_BEFORE),
+      report: () => undefined,
+      releaseFinalityBlocks: 1,
+    });
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual({
+      accepted: false, reasonCode: "wallet-spend-chain-unavailable",
+    });
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+    expect(hashReads(stub)).toEqual(walkHashes(state, PAYMENT_NUMBER));
+  });
+
+  it("checks the final block before reusing a fork child kept by an RPC deadline", async () => {
+    const time = timeWithFinalAt(VALID_BEFORE + 1);
+    const fork = chainBlocks({ fork: "b", split: PAYMENT_NUMBER - 3, time });
+    const state = chainState(chainBlocks({ time }), fork);
+    const forkFinal = blockIn(fork, FINAL_NUMBER);
+    const child = blockAt(state, FINAL_NUMBER + 1);
+    state.byHash.set(child.hash, { ...child, parentHash: forkFinal.hash });
+    payment(state);
+    const stub = await chainStub(state);
+    const inner = createDacsWalletSpendEvmReaderV1({
+      rpcUrl: stub.url, policy: POLICY, authorizationSearchFromBlock: SEARCH_FLOOR,
+    });
+    let interrupted = true;
+    const queried: string[] = [];
+    const recovery = createDacsWalletSpendTestnetRecoveryV1({
+      policy: POLICY,
+      reader: { ...inner, readAuthorizationState: async (query) => {
+        queried.push(query.blockHash);
+        if (interrupted) {
+          interrupted = false;
+          throw new Error("wallet-spend-evm-rpc-deadline-exceeded");
+        }
+        if (query.blockHash === forkFinal.hash) return false;
+        return inner.readAuthorizationState(query);
+      } },
+      readState: async () => stateWithHold(RESERVATION, VALID_BEFORE),
+      report: () => undefined,
+      releaseFinalityBlocks: 1,
+    });
+    const unavailable = { accepted: false, reasonCode: "wallet-spend-chain-unavailable" };
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(unavailable);
+    state.byHash.set(child.hash, child);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(unavailable);
+    expect(queried).toEqual([forkFinal.hash]);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it("confirms reused progress before the nonce query when another check times out during the latest read", async () => {
+    const time = timeWithFinalAt(VALID_BEFORE + 1);
+    const fork = chainBlocks({ fork: "b", split: PAYMENT_NUMBER - 3, time });
+    const state = chainState(chainBlocks({ time }), fork);
+    const forkFinal = blockIn(fork, FINAL_NUMBER);
+    const child = blockAt(state, FINAL_NUMBER + 1);
+    state.byHash.set(child.hash, { ...child, parentHash: forkFinal.hash });
+    payment(state);
+    const stub = await chainStub(state);
+    const inner = createDacsWalletSpendEvmReaderV1({
+      rpcUrl: stub.url, policy: POLICY, authorizationSearchFromBlock: SEARCH_FLOOR,
+    });
+    let releaseLatest: () => void = () => undefined;
+    const latestBarrier = new Promise<void>((resolve) => { releaseLatest = resolve; });
+    let latestReads = 0;
+    let interrupted = true;
+    const events: string[] = [];
+    const recovery = createDacsWalletSpendTestnetRecoveryV1({
+      policy: POLICY,
+      reader: {
+        ...inner,
+        readBlock: async (number) => {
+          if (number === "latest" && ++latestReads === 1) await latestBarrier;
+          if (number !== "latest") events.push(`confirm:${number}`);
+          return inner.readBlock(number);
+        },
+        readAuthorizationState: async (query) => {
+          events.push(`nonce:${query.blockHash}`);
+          if (interrupted) {
+            interrupted = false;
+            throw new Error("wallet-spend-evm-rpc-deadline-exceeded");
+          }
+          return inner.readAuthorizationState(query);
+        },
+      },
+      readState: async () => stateWithHold(RESERVATION, VALID_BEFORE),
+      report: () => undefined,
+      releaseFinalityBlocks: 1,
+    });
+    // B starts on an empty cache and waits for latest. A then leaves a fork walk behind.
+    const waitingB = recovery.check(RESERVATION, settledClaim());
+    const unavailable = { accepted: false, reasonCode: "wallet-spend-chain-unavailable" };
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(unavailable);
+    expect(events).toEqual([`nonce:${forkFinal.hash}`]);
+    state.byHash.set(child.hash, child);
+    const readsAfterA = hashReads(stub).length;
+    events.length = 0;
+    releaseLatest();
+    await expect(waitingB).resolves.toEqual(unavailable);
+    // B took A's cached child, refused its stale final block, and never queried the nonce.
+    expect(hashReads(stub)).toHaveLength(readsAfterA);
+    expect(events).toEqual([`confirm:${FINAL_NUMBER}`]);
+    await expect(recovery.check(RESERVATION, settledClaim())).resolves.toEqual(paid);
+  });
+
+  it("retains progress across sequential slow-reader interruptions without repeated by-hash reads", async () => {
     const state = chainState(chainBlocks({ low: LATEST_NUMBER - 400, time: timeWithFinalAt(1_800_000_000) }));
     const paidAt = FINAL_NUMBER - 200;
     payment(state, { block: blockAt(state, paidAt) });
@@ -245,9 +486,7 @@ describe("testnet wallet-spend recovery ancestry reuse", () => {
     slow.forged.clear();
     await expect(slow.check()).resolves.toEqual(paid);
     await expect(slow.check()).resolves.toEqual(paid);
-    expect(hashReads(stub)).toEqual([top, ...walk.slice(1)].length === walk.length
-      ? [top, parent, ...walk.slice(1)]
-      : walk);
+    expect(hashReads(stub)).toEqual([top, parent, ...walk]);
 
     const tip = blockAt(state, LATEST_NUMBER);
     const forgedTip: StubBlock = {
@@ -262,27 +501,6 @@ describe("testnet wallet-spend recovery ancestry reuse", () => {
     const before = hashReads(stub).length;
     await expect(slow.check()).resolves.toEqual(unproven);
     expect(hashReads(stub).slice(before)).toEqual([forgedTip.hash]);
-  });
-
-  it("keeps proved blocks first in, first out up to its limit", async () => {
-    const walk = LATEST_NUMBER - PAYMENT_NUMBER + 1;
-    for (const [limit, rereads] of [[walk, 0], [walk - 1, walk]] as const) {
-      const state = defaultChain();
-      payment(state);
-      const stub = await chainStub(state);
-      const slow = slowRule(stub, { verifiedBlockLimit: limit });
-      await expect(slow.check()).resolves.toEqual(paid);
-      const first = hashReads(stub).length;
-      expect(first).toBe(walk);
-      await expect(slow.check()).resolves.toEqual(paid);
-      expect(hashReads(stub).length - first).toBe(rereads);
-    }
-
-    const stub = await chainStub(defaultChain());
-    for (const verifiedBlockLimit of [-1, 1.5]) {
-      expect(() => slowRule(stub, { verifiedBlockLimit }))
-        .toThrow("wallet-spend-chain-verified-block-limit-invalid");
-    }
   });
 
   it("refreshes kept blocks if a block hash keeps the same height while its timestamp changes", async () => {
@@ -660,11 +878,13 @@ describe("testnet wallet-spend recovery rule", () => {
       .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-chain-paid" });
   });
 
-  it("accepts a payment at depth 4,096 that lies more than 4,096 blocks below the latest block", async () => {
+  it.each([0, 1])("accepts a depth-4096 payment and retries with %i blocks over the retention limit", async (extra) => {
     const deepest = withDepth(DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH);
-    const state = chainState(chainBlocks({ low: LATEST_NUMBER - 4_200, time: timeWithFinalAt(1_800_000_000) }));
-    const finalNumber = LATEST_NUMBER - DACS_WALLET_SPEND_TESTNET_MAXIMUM_ANCESTRY_DEPTH + 1;
-    payment(state, { block: blockAt(state, finalNumber - 10) });
+    const count = DACS_WALLET_SPEND_TESTNET_VERIFIED_BLOCK_LIMIT + extra;
+    const low = LATEST_NUMBER - count + 1;
+    const state = chainState(chainBlocks({ low, time: timeWithFinalAt(1_800_000_000) }));
+    payment(state, { block: blockAt(state, low) });
+    let reads = 0;
     const real = createDacsWalletSpendEvmReaderV1({
       rpcUrl: (await chainStub(state)).url, policy: POLICY, authorizationSearchFromBlock: SEARCH_FLOOR,
     });
@@ -673,8 +893,9 @@ describe("testnet wallet-spend recovery rule", () => {
       policy: POLICY,
       reader: {
         readBlock: (block) => real.readBlock(block),
-        // The walk's 4,100 parent links are read from memory; one HTTP read each takes too long here.
+        // Read the deep walk from memory to avoid thousands of HTTP requests.
         readBlockByHash: async (hash) => {
+          reads++;
           const block = state.byHash.get(hash);
           if (block === undefined) throw new Error(`no block ${hash}`);
           return block;
@@ -690,6 +911,10 @@ describe("testnet wallet-spend recovery rule", () => {
 
     await expect(recovery.check(deepest, settledClaim()))
       .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-chain-paid" });
+    expect(reads).toBe(count);
+    await expect(recovery.check(deepest, settledClaim()))
+      .resolves.toEqual({ accepted: true, reasonCode: "wallet-spend-chain-paid" });
+    expect(reads).toBe(extra === 0 ? count : 2 * count);
   });
 
   it("refuses a hold that declares a depth above 4,096 before any hold is taken", async () => {
