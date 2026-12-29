@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 import { openDatabase, transaction, isUniqueViolation } from './helpers/purchase-integrity-database.mjs';
 
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 const { createPurchaseService } = await import('../src/purchases.mjs');
 const { OFFLINE_AGREEMENT_MODE } = await import('../src/dacs/protocol-purchases.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');

@@ -5,7 +5,6 @@ import { register } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
-import { acceptingProposalResultGate } from './helpers/accepting-proposal-result-gate.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
 // The client's seller agent starts only where purchase actions are admitted and buyer access is wired. Both doubles come before any client source.
@@ -14,6 +13,7 @@ const openBuyerAccess = moduleOf('export const operatorBuyerAccessConfig = () =>
 register(moduleOf(`export const resolve = (specifier, context, next) => (specifier.endsWith('/seams/buyer-access-not-wired.mjs') ? { url: ${JSON.stringify(openBuyerAccess)}, shortCircuit: true } : next(specifier, context));`));
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
+const { acceptingProposalResultGate } = await import('./helpers/accepting-proposal-result-gate.mjs');
 const { verifyAgreementCreateAuthorization } = await import('../src/dacs/commit-on-signature.mjs');
 const { createSignatureDomainLatch } = await import('../src/dacs/transaction-signature-domain.mjs');
 const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');

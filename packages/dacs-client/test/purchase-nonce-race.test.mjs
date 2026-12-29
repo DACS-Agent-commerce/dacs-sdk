@@ -3,8 +3,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
-import { createOperationStore } from './helpers/purchase-integrity-operations.mjs';
 
+const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, transferContent, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { compositionWorld } = await import('./helpers/public-composition-world.mjs');
