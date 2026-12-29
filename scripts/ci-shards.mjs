@@ -279,6 +279,7 @@ export const WEIGHTS = {
     "paid-claim-after-stop.test.mjs": 161,
     "paid-claim-approval-wait.test.mjs": 235,
     "paid-delivery-after-stop.test.mjs": 61,
+    "paid-report.test.mjs": 0.5,
     "paid-resend-after-stop.test.mjs": 41,
     "paid-write-budget.test.mjs": 2.5,
     "party-vet-store.test.mjs": 1.3,

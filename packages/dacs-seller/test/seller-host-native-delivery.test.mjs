@@ -1499,17 +1499,97 @@ test('a Deliverable the producer does not bind to this job, Agreement and settle
   }
 });
 
-// The SDK submits the candidate it prepared; the seller sends it only if it is
-// still the exact report the producer answers for this job and settlement.
-// With a schema the SDK's schema verifier compares it too; without one, the
-// seller's check at submission is the only one.
-// A producer must answer the same text each time for one purchase. While it does not, the paid order stays
-// open and nothing is sent. Once it does, the bytes prepared at the first claim are delivered, with one CREATE.
+// Each cut uses the real seller, SDK and test wallet. Only the paid settlement
+// counts, since the proposal and commitment use a placeholder.
+for (const cut of ['ordinary', 'reconcile', 'schema', 'before signature', 'before broadcast', 'after broadcast', 'after completion']) {
+  test(`one paid report through a restart at ${cut}`, async (t) => {
+    const answers = [], schemaUrl = 'urn:TEST:paid-report';
+    let paying = false, unavailable = cut === 'schema';
+    const w = await world(t, { deliveryJournal: true, schemaUrl: cut !== 'reconcile',
+      ...(cut === 'schema' ? { deliverableExtension: { schemaUrl }, deliverySchemaVerifier: { schemaUrl, verify: () =>
+        paying && unavailable ? { disposition: 'indeterminate', reason: 'TEST schema unavailable' } : { disposition: 'valid' } } } : {}),
+      deliverableProducer: (input) => {
+        const number = cut === 'ordinary' ? 1 : answers.length + 1;
+        const value = report({ body: ['TEST report ' + String(number).padStart(8, '0')] })(input);
+        if (paying && input.settlementId !== 'demos:' + '0'.repeat(64)) answers.push(core.canonicalize(value));
+        return value;
+      } });
+    const p = await w.purchase(), tx = p.pay(), address = `dacs4:deliverable:${p.jobId}`;
+    paying = true;
+    if (cut === 'reconcile') w.faults.deliveryReconcile.push('throw');
+    if (cut === 'before signature') w.faults.deliverySignCreate.push('throw');
+    if (cut === 'before broadcast') w.faults.deliveryBroadcast.push('throw');
+    if (cut === 'after broadcast') w.faults.deliveryBroadcast.push('lost');
+    const first = await p.claim(tx);
+    if (cut === 'ordinary' || cut === 'after completion') assert.equal(first.delivery?.status, 'delivery-ready', shown(first));
+    else assert.notEqual(first.delivery?.status, 'delivery-ready', shown(first));
+    assert.equal(answers.length, 1);
+    const saved = await w.retainedSession(p.jobId);
+    if (cut === 'reconcile' || cut === 'schema') {
+      assert.equal(saved.nativeEvidenceWork.reportDraft, answers[0]);
+      assert.equal(saved.deliverySentReport, undefined);
+      assert.deepEqual(w.effects.deliverySignCreate, []);
+    } else assert.equal(saved.deliverySentReport.canonical, answers[0]);
+    unavailable = false;
+    w.restartWallet();
+    await w.restart();
+    if (cut === 'before broadcast') assert.equal((await p.claim(tx)).delivery?.status, 'held');
+    const done = await p.claim(tx);
+    assert.equal(done.delivery?.status, 'delivery-ready', shown(done));
+    assert.equal(done.delivery.contentHash, core.sha256Hex(answers[0]));
+    assert.equal(core.canonicalize(w.writtenAt(address)), answers[0]);
+    assert.equal((await p.claim(tx)).delivery.contentHash, done.delivery.contentHash);
+    assert.equal(answers.length, 1);
+    assert.equal(w.effects.deliverySigned.length, 1);
+    // The test wallet's first call at this cut throws before reaching the node.
+    assert.equal(w.effects.deliveryBroadcast.length, cut === 'before broadcast' ? 2 : 1);
+    assert.equal(new Set(w.effects.deliveryBroadcast).size, 1);
+    assert.equal(w.node.submissionsOf(w.effects.deliverySigned[0]), 1);
+    assert.equal(w.createsAt(address), 1);
+  });
+}
+
+test('a stop after permit consumption but before saving submission keeps the paid text', async (t) => {
+  let calls = 0;
+  const w = await world(t, { deliverableProducer: (input) => {
+    if (input.settlementId !== 'demos:' + '0'.repeat(64)) calls++;
+    return report({ body: [calls > 1 ? 'TEST second' : 'TEST first!'] })(input);
+  } });
+  const p = await w.purchase(), tx = p.pay(), address = `dacs4:deliverable:${p.jobId}`;
+  w.faults.beforeDeliverySubmit = async () => w.loseJobLock(p.jobId);
+  assert.equal((await p.claim(tx)).error, 'seller_unavailable');
+  assert.deepEqual(w.effects.deliverySubmit, []);
+  w.faults.beforeDeliverySubmit = null;
+  // Restore just the seller's preceding checkpoint. Leave the SDK's consumed
+  // permit and handoff intact, as on a stop between the two stores.
+  await w.editRetainedSession(p.jobId, (session) => {
+    session.nativeEvidenceWork.reportDraft = session.deliverySentReport.canonical;
+    delete session.deliverySentReport;
+    delete session.deliverySubmitted;
+    delete session.deliveryAdapter;
+  });
+  const done = await p.claim(tx);
+  assert.equal(done.delivery?.status, 'delivery-ready', shown(done));
+  assert.equal(calls, 1);
+  assert.deepEqual(w.writtenAt(address).body, ['TEST first!']);
+  assert.deepEqual(w.effects.deliverySubmit, [address]);
+  assert.equal(w.createsAt(address), 1);
+});
+
+// On a payment from an older seller the original text may already be lost.
+// Preserve both schema variants and the original hold and recovery checks.
 test('a producer that answers differently on every call holds the paid order, and once corrected the bytes it prepared are delivered once, also after a restart', async (t) => {
   for (const schemaUrl of [true, false]) for (const restart of [false, true]) {
     let answers = 0, corrected = false;
     const w = await world(t, { schemaUrl, deliverableProducer: (input) => report({ body: [`TEST report, answer ${corrected ? 'the same' : String(++answers).padStart(8, '0')}`] })(input) });
     const p = await w.purchase(), tx = p.pay(), deliverable = `dacs4:deliverable:${p.jobId}`, label = `schema ${schemaUrl}, restart ${restart}`;
+    w.faults.deliveryReconcile.push('throw');
+    assert.notEqual((await p.claim(tx)).delivery?.status, 'delivery-ready');
+    await w.editRetainedSession(p.jobId, (session) => {
+      assert.equal(typeof session.nativeEvidenceWork.reportDraft, 'string');
+      assert.equal(session.deliverySubmitted, undefined);
+      delete session.nativeEvidenceWork.reportDraft;
+    });
     for (const claim of ['first', 'second']) {
       const held = await p.claim(tx);
       assert.notEqual(held.delivery?.status, 'delivery-ready', `${label}, ${claim}: ${shown(held)}`);
