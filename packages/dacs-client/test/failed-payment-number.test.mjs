@@ -101,6 +101,21 @@ function afterTheForks(w, then) {
   Object.defineProperty(w, 'networkInfo', { configurable: true, get() { Object.defineProperty(w, 'networkInfo', { configurable: true, writable: true, value }); then(); return value; } });
 }
 
+test('cancel keeps a failed payment held if settlement or its domain check cannot read the coordinates', async t => {
+  const { w, p } = await failedPayment(t);
+  const rows = w.rows(), cause = new Error('TEST coordinates read failed');
+  // The initial cancel read succeeds. Fail the next read, then the domain check's read.
+  for (const index of [1, 2]) {
+    const read = t.mock.method(w.coordinates, 'get');
+    read.mock.mockImplementationOnce(() => { throw cause; }, index);
+    try {
+      await assert.rejects(cancel(w, p), error => error.code === 'purchase_store_failed' && error.cause === cause);
+    } finally { read.mock.restore(); }
+    assert.equal(w.rows(), rows);
+    assert.equal(w.sends(), 0);
+  }
+});
+
 test('a failed payment stays held across restart for another signed copy of the same purchase without its own end', async t => {
   const { w, p, number } = await failedPayment(t);
   const { signedTransaction } = await w.durable.get('devnet/native-transfer/' + w.failedHash);

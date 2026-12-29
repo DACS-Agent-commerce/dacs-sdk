@@ -537,6 +537,12 @@ test('a late report after a ready lookup respects the host stop before transmiss
 });
 
 const unsigned = details => new OperationError('seller_command_answer_invalid', 'TEST', details);
+test('a host error named like a connector error reaches the caller after a ready lookup', async () => {
+  const cause = Object.assign(new Error('TEST host refused the save'), { name: 'SellerHttpsConnectorError', causeCode: 'network' });
+  await assert.rejects(afterReadyLookup(() => { throw unsigned({ unsignedStatus: 503, undecided: true }); },
+    { remember: () => { throw cause; } }), error => error === cause);
+});
+
 test('a stale save of the late report pause reaches the caller after a ready lookup', async () => {
   const stale = new StaleProtocolCheck({});
   await assert.rejects(afterReadyLookup(() => { throw unsigned({ unsignedStatus: 503, undecided: true }); },
@@ -583,6 +589,7 @@ test('a late report with a verified delivery passes on an unsigned 408', async (
 test('a late report keeps local and invalid answer errors after a ready lookup', async () => {
   for (const error of [stillUndecided(), unsigned({ unsignedStatus: 503, withheldLookup: true }),
     unsigned(), new OperationError('approval_withdrawn', 'TEST'), new OperationError('stored_request_mismatch', 'TEST'),
+    Object.assign(new Error('TEST'), new SellerHttpsConnectorError('connect', 'network', 'TEST')),
     new OperationError('seller_session_retired', 'TEST'), new SellerHttpsConnectorError('response-body', 'oversized', 'TEST')]) {
     await assert.rejects(afterReadyLookup(() => { throw error; }), thrown => thrown === error);
   }

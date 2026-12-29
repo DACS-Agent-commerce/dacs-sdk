@@ -1,7 +1,7 @@
 // Purchase-store faults during cancel over a host that closes payments report purchase_store_failed
 // with the original cause, free nothing and leave status unchanged; payment doubts and host stops keep
 // their existing answers.
-import { BOUND_PIN_VERSION, signPayment } from './helpers/native-payment-relay.mjs';
+import { BOUND_PIN_VERSION, openPaymentRelay, sendPayment, signPayment } from './helpers/native-payment-relay.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { StatementSync } from 'node:sqlite';
@@ -15,6 +15,7 @@ const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transp
 const { DurableWalletJournalError } = await import('../src/wallet/durable-journal.mjs');
 const { OperationError } = await import('../src/client-errors.mjs');
 const { PURCHASE_STORE_FAILED_CODE, isPurchaseStoreFailure } = await import('../src/dacs/purchase-store-failure.mjs');
+const { readPaymentForCancel } = await import('../src/dacs/payment-failure-read.mjs');
 
 const HELD = 'This payment is still unresolved. The wallet remains held.';
 const LISTS = {
@@ -38,6 +39,25 @@ function isStoreFault(error, causePattern) {
     && /held/i.test(error.message)
     && (!causePattern || causePattern.test(String(error.cause?.message ?? error.cause)));
 }
+
+test('a normal buyer payment keeps its read, signature and send counts', async t => {
+  const w = await retainedLaneWorld(t, standIns, { pinVersion: BOUND_PIN_VERSION, ownRpc: false });
+  const signatures = t.mock.method(w.wallet, 'signHex');
+  const reads = ['get', 'all'].map(name => t.mock.method(StatementSync.prototype, name));
+  const p = await w.issue('TEST-store-normal'), request = await signPayment(w, p);
+  const relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+  try { await sendPayment(relay, request); } finally { await relay.transport.close(); }
+  w.node.set(p, { hash: request.hash, content: request.tx.content, signature: request.tx.signature });
+  w.chainNonce = p.expectedNonce;
+  assert.equal((await w.reportPortal(p, request.hash)).operation.status, 'settled_verified');
+  // Include all SQLite reads from approval through settlement, including the wallet journal.
+  assert.deepEqual(reads.map(read => read.mock.callCount()), [1793, 612]);
+  const { identityReads, sellerLookups, journalGets, entries } = w.counters;
+  assert.deepEqual({ identityReads, sellerLookups, journalGets, entries, node: w.native.calls.length },
+    { identityReads: 4, sellerLookups: 2, journalGets: 3, entries: 5, node: 11 });
+  assert.equal(signatures.mock.callCount(), 8);
+  assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[request.hash], [request.hash], 0]);
+});
 
 async function begun(t, { change, ...options } = {}) {
   const relay = { read: null, close: null }, asked = [];
@@ -510,6 +530,38 @@ test('cancellation keeps a reported failure held through store read faults and r
   assert.deepEqual([eventsOf(w, p, 'cancelled').length, w.sends()], [1, 0]);
   await assert.rejects(cancel(w, p), { code: 'invalid_state' });
   await w.handOff('TEST-next', { createNonce: w.chainNonce });
+});
+
+test('cancel marks the first purchase and coordinate read faults before asking the source', async t => {
+  const { w, p, asked } = await begun(t), rows = w.rows();
+  for (const store of [StatementSync.prototype, w.coordinates]) {
+    const cause = new Error('TEST first read');
+    const read = t.mock.method(store, 'get', () => { throw cause; });
+    try {
+      await assert.rejects(cancel(w, p), error => isStoreFault(error) && error.cause === cause);
+    } finally { read.mock.restore(); }
+    assert.equal(w.rows(), rows);
+    assert.equal(w.sends(), 0);
+    assert.deepEqual(asked, []);
+  }
+  await assert.rejects(w.service.cancel({ accountId: 'other', operationId: p.operationId }), { code: 'not_found' });
+});
+
+test('a failed payment needs both store reads before cancel can ask for proof', async () => {
+  const terms = { buyer: { wallet: 'buyer' }, seller: { payee: 'seller' }, price: { amountOs: '1' }, network: 'testnet' };
+  const operation = { id: 'TEST', status: 'payment_uncertain', terms };
+  const coords = { from: 'buyer', target: 'seller', amountOs: '1', network: 'testnet', expectedNonce: 1,
+    reportedTxHash: 'hash', payloadHash: 'payload', observation: { txHash: 'hash', txStatus: 'failed', txNonce: 1, slotConsumed: false } };
+  const cause = new OperationError('payment_recovery_uncertain', 'TEST store read');
+  const fail = () => { throw cause; };
+  const deps = { coordinates: { get: () => coords }, namedElsewhere: { get: () => undefined },
+    assertBoundDomain() {}, verifySettlement: () => ({ operation, verification: { outcome: 'execution_failed' } }),
+    protocol: { nativePaymentFailed: () => assert.fail('missing store read') } };
+  for (const store of ['coordinates', 'namedElsewhere']) {
+    await assert.rejects(readPaymentForCancel(operation, coords, { ...deps, [store]: { get: fail } }),
+      error => isStoreFault(error) && error.cause === cause);
+  }
+  await assert.rejects(readPaymentForCancel(operation, coords, { ...deps, protocol: { nativePaymentFailed: fail } }), error => error === cause);
 });
 
 test('a failing coordinates read in assertBoundDomain reports purchase_store_failed', async (t) => {
