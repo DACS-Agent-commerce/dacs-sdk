@@ -291,11 +291,13 @@ describe("code ownership", () => {
 });
 
 // The release suite is run either through its npm script or by `node --test` over the release test glob. Words may be
-// separated by any run of spaces, tabs or backslash-continued line breaks, and Node options may come before `--test`.
+// separated by any run of spaces, tabs or backslash-continued line breaks. npm options may come before or after `run` (or
+// `run-script`), and Node options before `--test`; an option may be followed by its value as a separate word.
 const GAP = String.raw`(?:[ \t]|\\\n)+`;
+const OPTIONS = String.raw`(?:-\S+${GAP}(?:[^-\s]\S*${GAP})?)*`;
 const RELEASE_SUITE = new RegExp(
-  String.raw`npm${GAP}run${GAP}release:(?:qualification:)?test(?![:\w-])` +
-    String.raw`|node${GAP}(?:-\S+${GAP})*--test\b(?:[^\n]|\\\n)*test\/scripts\/release-\*\.test\.mjs`,
+  String.raw`npm${GAP}${OPTIONS}run(?:-script)?${GAP}${OPTIONS}release:(?:qualification:)?test(?![:\w-])` +
+    String.raw`|node${GAP}${OPTIONS}--test\b(?:[^\n]|\\\n)*test\/scripts\/release-\*\.test\.mjs`,
   "u",
 );
 const CLEAN_TREE_AND_BUILDS = [
@@ -342,6 +344,26 @@ describe("every workflow", () => {
       "npm.yml": jobRunning("npm  run release:test"),
     });
     expect(callers.map((caller) => caller.name)).toEqual(["options.yml:check", "spaces.yml:check", "npm.yml:check"]);
+  });
+
+  it.each([
+    "npm run --silent release:test",
+    "npm --silent run release:test",
+    "npm --prefix . run release:test",
+    "npm run --prefix . release:test",
+    "npm run-script release:test",
+    "node --import tsx --test test/scripts/release-*.test.mjs",
+    "node --no-warnings --import tsx --test test/scripts/release-*.test.mjs",
+  ])("`%s` is a release-suite caller", (run) => {
+    expect(releaseSuiteCallers({ "form.yml": jobRunning(run) }).map((caller) => caller.name)).toEqual(["form.yml:check"]);
+  });
+
+  it.each([
+    "npm run --silent release:test:native",
+    "npm --prefix . run release:check",
+    "node --import tsx --test test/scripts/registry-*.test.mjs",
+  ])("`%s` is not a release-suite caller", (run) => {
+    expect(releaseSuiteCallers({ "form.yml": jobRunning(run) })).toEqual([]);
   });
 
   it("release:test:native and a single named release test file are not release-suite callers", () => {

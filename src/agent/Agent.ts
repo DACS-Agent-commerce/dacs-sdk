@@ -956,6 +956,10 @@ const UNREAD_AGENT_IDENTITY_KEYS = ["bundle", "verifyPresentation"] as const;
  */
 function refuseReplacedAgentConfig(config: AgentConfig): void {
   const identity = stableAgentData(config, "identity", "AgentConfig.identity");
+  // Refused before any key is read, so no proxy trap runs.
+  if (nodeTypes.isProxy(identity)) {
+    throw new DacsError("AgentConfig.identity must be stable data");
+  }
   if (identity !== null && typeof identity === "object") {
     for (const key of UNREAD_AGENT_IDENTITY_KEYS) {
       const label = `AgentConfig.identity.${key}`;

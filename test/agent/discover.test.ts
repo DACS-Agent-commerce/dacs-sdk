@@ -11,7 +11,7 @@ import {
 import { ARTIFACT_SEPARATORS } from "../../src/artifacts/registry.js";
 import { signComponentArtifact } from "../../src/artifacts/signatures.js";
 import type { ListingDraft } from "../../src/artifacts/types.js";
-import { contentHash } from "../../src/canonical/index.js";
+import { contentHash, stripSignature } from "../../src/canonical/index.js";
 import {
   ed25519Sign,
   ed25519Verify,
@@ -387,8 +387,7 @@ describe("discoverListings signature verification (#41)", () => {
   });
 
   test("MISSING signature is dropped", async () => {
-    const { signature: _drop, ...unsigned } = await normativeListing();
-    expect(await discoverOne(unsigned)).toEqual([]);
+    expect(await discoverOne(stripSignature(await normativeListing()))).toEqual([]);
   });
 
   test("MALFORMED signature is dropped, not thrown", async () => {
