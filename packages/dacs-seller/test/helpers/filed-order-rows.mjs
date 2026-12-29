@@ -13,6 +13,12 @@ export function orderRows(directory, jobs) {
   return [...artifacts, ...transport.filter(row => row.history ? keys.has(row.facts.operationId) : transfers.has(row.key))];
 }
 
+export function withoutBytes(saved) {
+  const row = { ...saved };
+  delete row.bytes;
+  return row;
+}
+
 export function checkFiledRows(directory, jobs, before, proofs = []) {
   const after = orderRows(directory, jobs);
   const expected = before.map(({ key, facts, history }) => {
@@ -20,5 +26,5 @@ export function checkFiledRows(directory, jobs, before, proofs = []) {
     if (facts.input?.artifactKind === 'FinalityCommitmentRecord' && proofs.length) facts = { ...facts, unpaidClose: proofs[index] };
     return { key, facts, history, archived: true };
   });
-  assert.deepEqual(after.map(({ bytes, ...row }) => row), expected);
+  assert.deepEqual(after.map(withoutBytes), expected);
 }

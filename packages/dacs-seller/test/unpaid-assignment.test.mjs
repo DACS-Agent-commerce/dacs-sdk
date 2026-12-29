@@ -8,6 +8,7 @@ import Database from 'better-sqlite3';
 import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { withoutBytes } from './helpers/filed-order-rows.mjs';
 import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
 import { buyer } from './helpers/protocol-fixture.mjs';
@@ -26,13 +27,18 @@ const response = value => jsonResponse(ok(value));
 // The buyer's account in full: an Agreement CREATE for each order, then the transfer.
 // The fields a later read of a finalized write may change: the receipt's observedAt, and inside its write proof
 // nativeRead.observedAt with the finalityProofHash over that read.
-const withoutObservationTime = ({ bytes, ...row }) => row.facts.receipt === undefined ? row : { ...row, facts: { ...row.facts,
-  receipt: JSON.parse(JSON.stringify(row.facts.receipt), function (key, value) {
-    if (key === 'observedAt') return undefined;
-    if (key !== 'value' || this.kind !== 'demos-bft-write-proof-v1') return value;
-    const { finalityProofHash, nativeRead: { observedAt, ...nativeRead }, ...proof } = JSON.parse(Buffer.from(value, 'base64url'));
-    return { ...proof, nativeRead };
-  }) } };
+function withoutObservationTime(saved) {
+  const row = withoutBytes(saved);
+  return row.facts.receipt === undefined ? row : { ...row, facts: { ...row.facts,
+    receipt: JSON.parse(JSON.stringify(row.facts.receipt), function (key, value) {
+      if (key === 'observedAt') return undefined;
+      if (key !== 'value' || this.kind !== 'demos-bft-write-proof-v1') return value;
+      const proof = JSON.parse(Buffer.from(value, 'base64url'));
+      delete proof.finalityProofHash;
+      delete proof.nativeRead.observedAt;
+      return proof;
+    }) } };
+}
 
 async function twoOrders(t, { priceDem, startHost } = {}) {
   const agreements = new Map(), wallet = [];

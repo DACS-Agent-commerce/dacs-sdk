@@ -503,7 +503,9 @@ test('a finished never-run proof or a second plan at the same address contradict
     await held(w);
     w.rows.set(key, row);
   }
-  const { transactionHash, authorizedTransaction, ...plan } = w.rows.get('sr2/adapter/' + w.planId);
+  const plan = { ...w.rows.get('sr2/adapter/' + w.planId) };
+  delete plan.transactionHash;
+  delete plan.authorizedTransaction;
   w.rows.set('sr2/adapter/' + planId, { ...plan, planId, stage: 'handoff-issued', logicalAddress: 'dacs3:agreement:other' });
   await held(w);
   w.rows.delete('sr2/adapter/' + planId);
