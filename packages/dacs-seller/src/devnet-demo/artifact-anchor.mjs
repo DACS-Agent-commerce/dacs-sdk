@@ -388,7 +388,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(retained.stage==='verified'&&retained.receipt&&record.demosEvidence?.finalityProofHash
       &&['demos-bft-write-proof-v1',DEMOS_SR2_FIXTURE_RECEIPT.evidenceKind].includes(receipt.evidence.kind)) {
       const saved=JSON.parse(Buffer.from(retained.receipt.evidence.value,'base64url').toString('utf8'));
-      if(saved.finalityProofHash!==record.demosEvidence.finalityProofHash) {
+      if(typeof saved.finalityProofHash==='string'&&saved.finalityProofHash!==record.demosEvidence.finalityProofHash) {
         if(!demosReceiptMatchesProjection(retained.receipt,receipt,saved.finalityProofHash,record.demosEvidence.finalityProof))
           fail('invalid','saved receipt differs from current authenticated evidence');
         receipt=retained.receipt;

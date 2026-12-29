@@ -55,7 +55,8 @@ export function demosFinalityProofMatches(
   fresh: string,
 ): boolean {
   if ("text" in saved ? saved.text === fresh : saved.hash === sha256Hex(fresh)) return true;
-  if (Buffer.byteLength(fresh) > 1024 * 1024) return false;
+  // Real proofs take a few kilobytes. The bound keeps 5,000 digests short enough for a reader's deadline.
+  if (Buffer.byteLength(fresh) > 128 * 1024) return false;
   const proof: unknown = JSON.parse(fresh);
   if (!isRecord(proof) || !isRecord(proof.signatures)) return false;
   const signatures = proof.signatures;
