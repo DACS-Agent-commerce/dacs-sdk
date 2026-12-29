@@ -3,9 +3,14 @@
 // A delivered purchase needs a successful admission and consistent records of its purchase steps.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { ABANDONED_PURCHASE_MS, createAbandonedPurchaseState } from '../src/dacs/abandoned-purchase.mjs';
-import { JOB } from './helpers/protocol-fixture.mjs';
+import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
+import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+import { JOB, buyer, seller } from './helpers/protocol-fixture.mjs';
 
 const ADMITTED_AT = 1_000_000;
 const AGREEMENT_DEADLINE = ADMITTED_AT + 2 * ABANDONED_PURCHASE_MS;
@@ -45,6 +50,32 @@ test('a paid order committed on signature can retire with no ordinary commitment
     }
   }
   assert.equal(read({ ...paid, states: { ...states, [commitments]: 'completed' } }), 'finalised');
+});
+
+test('a completed signature route returns the last purchase place only after payment completes', t => {
+  const dir = mkdtempSync(join(tmpdir(), 'signature-place-')), path = join(dir, 'transport.sqlite');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const states = { [proposals]: 'completed', [commitmentSignature]: 'completed', [payments]: 'pending' };
+  const { state } = reader({ states, row: { contextOutcome: 'success' }, retainsCommitmentWork: true, holdsPayment: true });
+  const now = () => ADMITTED_AT + ABANDONED_PURCHASE_MS;
+  const open = () => {
+    const store = createSellerTransportStore({ path, now, contextSessionState: state });
+    const { transaction, sessionState } = sellerStoreInternals(store);
+    const capacity = createPurchaseCapacity({ store, now, sessionState, commitOnSignature: true, maxRecords: 85 });
+    return { store, transaction, capacity };
+  };
+  let w = open();
+  t.after(() => w.store.close());
+  w.transaction(() => w.capacity.allocateWithin({ jobId: JOB, buyer: buyer.claim, seller: seller.claim,
+    listingPin: { listingId: 'test-listing', version: 1, contentHash: '1'.repeat(64) } }));
+  w.capacity.releaseTerminalAllocations();
+  assert.equal(w.capacity.fitsNewPurchase(), false);
+  w.store.close();
+  w = open();
+  states[payments] = 'completed';
+  w.capacity.releaseTerminalAllocations();
+  assert.equal(w.capacity.fitsNewPurchase(), true);
+  assert.equal(w.transaction(() => w.capacity.allocationWithin(JOB)).state, 'released');
 });
 
 test('the default reader waits for a successful admission, a retained order and a final payment step', () => {

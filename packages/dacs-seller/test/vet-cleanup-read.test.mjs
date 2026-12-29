@@ -2,13 +2,17 @@
 // a row in cleanup and for this seller's records, reads without signing or sending, and leaves every other read's refusal as it is.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { compositeVerificationAddress, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { maySignAddress } from '../src/dacs/vet-signed-history.mjs';
 import { JOB, NEXT_JOB, contextCleanupWorld, failNonceAfter, failNonceOnceApproved, nextBuyer, refuseBroadcast } from './helpers/context-cleanup-world.mjs';
+import { signedHistory, signedTransaction } from './helpers/signed-history.mjs';
 
 const { keepVetCleanupReads, keptVetCleanupReads, vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.mjs');
 const { isProvenUnsignedAbsence } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 
 const VET = 'CompositeVerificationRecord', KEPT = ['compensating', null, 'live'];
 const OTHER_STATES = ['intent', 'admitted', 'running', 'settled', 'aborted'];
@@ -27,6 +31,27 @@ test('a signed Vet at a different address needs the digest of its stored bytes',
   }, scope);
   assert.equal(check(scope.artifactHash), true);
   assert.equal(check(sha256Hex(other)), false);
+});
+
+test('Vet cleanup checks the saved bytes even when another job has a valid signature of its own', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'vet-history-')), path = join(dir, 'wallet.sqlite');
+  const signed = job => {
+    const logicalAddress = compositeVerificationAddress(job, nextBuyer.claim);
+    const tx = signedTransaction({ type: 'storageProgram', from: nextBuyer.address, nonce: 1,
+      data: ['CREATE', { metadata: { logicalAddress, artifactKind: VET } }] }, nextBuyer);
+    return signedHistory(tx, { lane: 'wallet', operationId: job, states: ['signed'] })[0];
+  };
+  const [key, own] = signed(JOB), [otherKey, other] = signed(NEXT_JOB);
+  const scope = { ...own, address: compositeVerificationAddress(JOB, nextBuyer.claim), intents: [] };
+  const writer = openDurableWalletJournal({ path, mode: 'create' });
+  try {
+    await writer.put(key, { ...own, bytes: other.bytes });
+    await writer.put(otherKey, other);
+  } finally { writer.close(); }
+  const journal = openDurableWalletJournal({ path, mode: 'open' });
+  t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
+  assert.equal(maySignAddress(otherKey, await journal.get(otherKey), scope), false);
+  assert.equal(maySignAddress(key, await journal.get(key), scope), true);
 });
 
 test('the reader answers only for the two addresses of a row in cleanup and this seller, and stores and sends nothing', async (t) => {
