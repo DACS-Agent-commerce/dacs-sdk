@@ -112,3 +112,41 @@ for (const [label, options, pages, gets] of [
   assert.equal(w.reads('getAddressNonce').length, 0);
   assert.equal(w.writes(), 0);
 });
+
+test('a removal before the next page cannot hide the unreadable program or save a plan', async t => {
+  const rows = [...Array.from({ length: 50 }, (_, n) => row(n)), { ...stranger, owner }];
+  const w = world(t, { list: ({ offset, limit }) => page((offset ? rows.slice(1) : rows).slice(offset, offset + limit)) });
+  for (let attempt = 1; attempt <= 2; attempt++) {
+    await assert.rejects(w.plan(), { code: 'indeterminate' });
+    assert.equal(w.reads('searchStoragePrograms').length, attempt);
+    assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), Array(attempt).fill([0, 49, 0, 49]).flat());
+    assert.equal(w.reads('getAddressNonce').length, 0);
+    w.restart();
+  }
+});
+
+for (const [label, pages, offsets] of [
+  ['a changed field at the boundary', [[row(1), row(2)], [{ ...row(2), programName: 'changed' }]], [0, 1]],
+  ['an early empty page', [[row(1), row(2)], []], [0, 1]],
+  ['a nonempty end', [[row(1), row(2)], [row(2)], [row(3)]], [0, 1, 2]],
+]) test('restart once after ' + label + ' and use only a complete second list', async t => {
+  for (const stable of [true, false]) {
+    const replies = [...pages, ...(stable ? [[row(4), row(5)], [row(5)], []] : pages)];
+    const w = world(t, { list: () => page(replies.shift()) });
+    if (stable) assert.equal((await w.plan()).stage, 'prepared');
+    else await assert.rejects(w.plan(), { code: 'indeterminate' });
+    assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), [...offsets, ...(stable ? [0, 1, 2] : offsets)]);
+    assert.equal(w.reads('getAddressNonce').length, Number(stable));
+  }
+});
+
+test('one thousand stable rows fit with overlap, the next row holds', async t => {
+  for (const count of [1000, 1001]) {
+    const w = world(t, { count });
+    if (count === 1000) assert.equal((await w.plan()).stage, 'prepared');
+    else await assert.rejects(w.plan());
+    const offsets = Array.from({ length: 21 }, (_, n) => n * 49);
+    if (count === 1000) offsets.push(999, 1000);
+    assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), offsets);
+  }
+});

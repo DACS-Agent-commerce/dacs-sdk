@@ -129,7 +129,9 @@ function inspectProgram(
 
 /** One wallet's programs, through the empty page. Short pages are not final.
  * A duplicate (including one across pages) can have displaced another program.
- * The byte budget counts the original JSON of all pages together.
+ * Check the last row again on each continuation. Only an overlap alone
+ * followed by an empty page proves the end of a nonempty list.
+ * One restart shares the byte budget with the first attempt.
  */
 export async function readOwnerPrograms(
   owner: string,
@@ -140,8 +142,14 @@ export async function readOwnerPrograms(
   excluded?: ReadonlySet<string>,
 ): Promise<Record<string, unknown>> {
   const programs = new Map<string, Record<string, unknown>>();
-  for (let page = 0; page <= 20 && maxBytes > 0; page += 1) {
-    const { answer, bytes } = await read({ owner, limit: DEFAULT_PAGE_SIZE, offset: programs.size }, maxBytes);
+  let last: Record<string, unknown> | undefined;
+  let end = false, restarted = false;
+  // Up to 1,000 programs in 21 overlapping pages, then the last row and the empty check.
+  let pages = 0;
+  while (pages < 23 && maxBytes > 0) {
+    pages += 1;
+    const offset = last && !end ? programs.size - 1 : programs.size;
+    const { answer, bytes } = await read({ owner, limit: DEFAULT_PAGE_SIZE, offset }, maxBytes);
     if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > maxBytes ||
         !isRecord(answer) || answer.result !== 200 || !Array.isArray(answer.response) ||
         answer.response.length > DEFAULT_PAGE_SIZE ||
@@ -150,19 +158,30 @@ export async function readOwnerPrograms(
         ("extra" in answer && answer.extra !== null && answer.extra !== "")) {
       throw new Error("invalid wallet program page");
     }
-    if (answer.response.length === 0) {
-      if (known.some((address) => !programs.has(address))) throw new Error("missing known program");
+    maxBytes -= bytes;
+    const rows = answer.response;
+    if ((end || !last) && !rows.length && known.every((address) => programs.has(address))) {
       return { ...answer, response: [...programs.values()] };
     }
-    for (const row of answer.response) {
+    if (end || !rows.length || (last && JSON.stringify(rows[0]) !== JSON.stringify(last))) {
+      if (restarted) break;
+      restarted = true;
+      programs.clear();
+      last = undefined;
+      end = false;
+      pages = 0;
+      continue;
+    }
+    end = Boolean(last && rows.length === 1);
+    for (const row of last ? rows.slice(1) : rows) {
       if (!isRecord(row) || typeof row.storageAddress !== "string" || !NATIVE_ADDRESS.test(row.storageAddress) ||
           typeof row.programName !== "string" || !row.programName || ("owner" in row && row.owner !== owner) ||
-          programs.has(row.storageAddress)) throw new Error("invalid or repeated wallet program");
+          programs.has(row.storageAddress) || programs.size >= 1000) throw new Error("invalid or repeated wallet program");
       // A failed address on an owner page already requires a hold. No further page can change that.
       if (excluded?.has(row.storageAddress)) throw new Error("unresolved wallet program");
       programs.set(row.storageAddress, row);
+      last = row;
     }
-    maxBytes -= bytes;
   }
   throw new Error("incomplete wallet program list");
 }
