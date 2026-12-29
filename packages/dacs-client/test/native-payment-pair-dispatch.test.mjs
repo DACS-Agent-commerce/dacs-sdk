@@ -90,8 +90,9 @@ async function attempt(t, fault, cut) {
     }
     if (cut.split) {
       const [lane, row] = [...records].find(([key]) => key.startsWith('devnet/native-wallet/'));
-      const { failure, ...started } = row;
-      put(lane, { ...started, stage: 'broadcast-started' });
+      const started = { ...row, stage: 'broadcast-started' };
+      delete started.failure;
+      put(lane, started);
     }
   }
   const rows = [...records].filter(([key]) => key.startsWith('devnet/native-')).map(([, row]) => row);
