@@ -92,16 +92,19 @@ test('the largest purchased report the producer admits reaches the wallet as one
 test('canonical decimal-string nonce reaches one reservation with the numeric successor',async()=>{
   const f=await anchorFixture();f.controls.nonce='0';assert.equal((await f.publish(f.open(),JOB)).status,'indeterminate');assert.equal(f.captured.length,1);assert.equal(f.captured[0].transaction.content.nonce,1);
 });
-test('accepted signed CREATE publishes, reopens, verifies receipts and preserves exact public bytes',async()=>{
+test('accepted signed CREATE publishes, reopens, verifies receipts and preserves exact public bytes',async t=>{
   const f=await anchorFixture(),anchor=f.open(),logicalAddress=finalityCommitmentAddress(JOB);let backend;
+  const reads=t.mock.method(f.source,'readRpc'),sign=t.mock.fn(signSdkCreate);
   f.source.binding=async()=>({disposition:'included'});f.source.observeBinding=async()=>f.source.transportBinding;
   f.controls.request=async request=>{
-    const signed=await signSdkCreate(request.transaction);
+    const signed=await sign(request.transaction);
     backend=readbackFixture({signedTransaction:signed,observedAt:1800000000000});for(const edit of backend.state.tx.content.gcr_edits)edit.txhash=signed.hash;Object.assign(f.controls.reader,backend.adapter);
     await f.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
     return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
   };
+  const send=t.mock.method(f.controls,'request');
   const result=await f.publish(anchor,JOB);assert.equal(result.status,'present');assert.equal(result.receipt.state,'included');assert.equal(result.receipt.substrate,'demos-sr2-simulated-fixture');assert.equal(f.captured.length,1);
+  assert.deepEqual([reads.mock.callCount(),sign.mock.callCount(),send.mock.callCount()],[2,1,1]);
   const input={logicalAddress,artifact:result.artifact,artifactKind:'FinalityCommitmentRecord',writer:f.seller};
   const reopened=f.open();assert.equal((await reopened.read({...input,fresh:true})).status,'present');
   assert.equal(await reopened.verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');

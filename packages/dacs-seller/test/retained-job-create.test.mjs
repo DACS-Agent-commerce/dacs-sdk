@@ -716,6 +716,37 @@ test('an unreadable dispatch record holds the seller wallet number in policy mod
   }
 });
 
+test('a resumed replacement skips only its own proven predecessors in the unsent number check', async () => {
+  const { reconcileUnsentNumber } = await import('../src/devnet-demo/kept-unsent-number.mjs');
+  const { publicationSnapshot } = await import('../src/devnet-demo/publication-snapshot.mjs');
+  const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');
+  const { sha256Hex } = await import('@kynesyslabs/dacs');
+  const pins = { network: 'testnet', chainIdentity: 'cd'.repeat(32) }, owner = `0x${'11'.repeat(32)}`;
+  const lane = nativeWalletLaneKey(pins, owner);
+  const content = { from: owner, nonce: 1, reference_block: 1, type: 'storageProgram', data: [null, { metadata: { artifactBinding: {} } }] };
+  const hash = sha256Hex(JSON.stringify(content)), signedTransaction = { content, hash };
+  // The lane still shows the hold, but the per-hash record can already have its own release proof.
+  const row = { stage: 'failed', hash, nonce: 1, signedTransaction, failure: { unsent: true } };
+  const ended = { ...row, storageWriteTries: { count: 1 }, failure: { blockNumber: 12, nonceFence: 0 },
+    closing: { build: '1.0.0-rc.33', block: { number: 12, hash: 'd'.repeat(64) } } };
+  const sourceRows = [[lane, row], [`devnet/native-transfer/${hash}`, ended]], reads = [];
+  const anchor = {
+    pins, owner,
+    snapshot: async () => publicationSnapshot(sourceRows, []),
+    observeSource: async id => { reads.push(id); return { disposition: 'pending' }; },
+  };
+  const other = 'b'.repeat(64), latest = 'c'.repeat(64);
+  const resume = (earlier, extra) => reconcileUnsentNumber(anchor, { supersedes: { hash: latest, earlier, ...extra } });
+  assert.equal(await resume([hash, other]), null);
+  assert.equal(await resume([other, hash]), null);
+  assert.deepEqual(reads, []);
+  assert.equal((await resume([other])).answer.noResend, true);
+  assert.equal((await resume([hash], { approvalHash: other })).answer.noResend, true);
+  sourceRows.pop();
+  assert.equal((await resume([hash])).answer.noResend, true);
+  assert.deepEqual(reads, [hash, hash, hash]);
+});
+
 test('the Listing hold follows the exact saved proof through a fresh read of the journal', async () => {
   const { reconcileUnsentNumber } = await import('../src/devnet-demo/kept-unsent-number.mjs');
   const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/effect-history');

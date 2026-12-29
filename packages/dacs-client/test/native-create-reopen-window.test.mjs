@@ -20,6 +20,17 @@ const { JOB_IDS, NOW } = await import('./helpers/native-create-world.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 hook.deregister();
 
+async function withholdBroadcast(c, tx) {
+  c.putFault = (_key, value) => {
+    if (value?.stage === 'broadcast-started') c.stopped = true;
+    return value?.stage === 'failed';
+  };
+  const lease = await c.world.lease();
+  await assert.rejects(c.world.confirm(tx).then(confirmation => c.world.broadcast(lease, confirmation, tx.hash)), { code: 'writes_stopped' });
+  c.stopped = false;
+  c.putFault = null;
+}
+
 for (const legacy of [true, false]) test(legacy
   ? 'a qualified legacy CREATE can reopen at its signed height'
   : 'an unknown deployment retains the CREATE height limit', async t => {
@@ -39,14 +50,7 @@ for (const legacy of [true, false]) test(legacy
   c.referenceBlock = 5;
   const made = await c.world.makeCreate(JOB_IDS[0], 1);
   const tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 5 }), wallet.signHex) };
-  c.putFault = (_key, value) => {
-    if (value?.stage === 'broadcast-started') c.stopped = true;
-    return value?.stage === 'failed';
-  };
-  const lease = await c.world.lease();
-  await assert.rejects(c.world.confirm(tx).then(confirmation => c.world.broadcast(lease, confirmation, tx.hash)), { code: 'writes_stopped' });
-  c.stopped = false;
-  c.putFault = null;
+  await withholdBroadcast(c, tx);
   c.elapsedMs = 86_400_000;
   if (!legacy) chain.head = 16;
   const [{ operationId }] = await c.records(tx);
@@ -61,14 +65,30 @@ const { releaseNetworkInfo } = await import('./helpers/network-info.mjs');
 const reply = (response, extra = null, result = 200) => ({ result, response, extra, require_reply: false });
 const gap = 600_000;
 
-async function droppedCommitment(t) {
+async function sendCommitment(t) {
   const c = await boundedCreateWorld(t, { networkInfoAnswer: releaseNetworkInfo });
   const { wallet } = c.world, made = await c.world.makeCreate(JOB_IDS[0], 1);
+  const reads = [], transaction = t.mock.method(wallet, 'signHex'), rpc = t.mock.method(wallet, 'signText');
+  c.nodeHook = message => { if (!['confirmTx', 'broadcastTx'].includes(message)) reads.push(message); };
   const tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex) };
   c.referenceBlock = 1;
   const lease = await c.world.lease();
   await c.world.broadcast(lease, await c.world.confirm(tx), tx.hash);
   assert.deepEqual(c.world.sent.broadcasts, [tx.hash]);
+  c.nodeHook = null;
+  return { c, tx, reads, transaction, rpc };
+}
+
+test('a normal seller commitment keeps the original read, signature and send counts', async t => {
+  const { c, reads, transaction, rpc } = await sendCommitment(t);
+  assert.deepEqual(reads, ['getBlockByNumber', 'getBlockByNumber', 'getBlockByNumber', 'getNetworkInfo', 'getBlockByNumber']);
+  assert.equal(transaction.mock.callCount(), 1);
+  assert.equal(rpc.mock.callCount(), 2);
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+});
+
+async function droppedCommitment(t) {
+  const { c, tx } = await sendCommitment(t);
   const node = { head: 1, number: 0, build: '1.0.0-rc.33', status: { state: 'dropped' }, found: null };
   c.answer = message => {
     if (message === 'getNetworkInfo') return reply({ ...releaseNetworkInfo(), nodeVersion: { version: node.build } });
@@ -122,3 +142,64 @@ for (const [change, mutate] of Object.entries({
     assert.deepEqual(c.world.sent.broadcasts, [tx.hash]);
   });
 }
+
+for (const fault of ['another artifact', 'a retired dispatch pin', 'a changed pin during lookup', 'unreadable history during lookup']) {
+  test('a dropped commitment spends no try or RPC signature with ' + fault, async t => {
+    const { c, tx } = await droppedCommitment(t);
+    const entries = await c.journal.entries(), [key, signed] = entries.find(([, row]) => row.state === 'signed');
+    const rows = async () => [await c.journal.get(c.world.laneKey), await c.journal.get('devnet/native-transfer/' + tx.hash)];
+    const before = await rows();
+    let signatures = 0, changed = false;
+    if (fault === 'another artifact') {
+      await c.history.append({ ...signed, artifactHash: 'a'.repeat(64), state: 'observed' });
+    } else if (fault === 'a retired dispatch pin') {
+      const [dispatch, started] = entries.find(([, row]) => row.state === 'dispatch-started');
+      await c.journal.put(dispatch, { ...started, pinVersion: 'TEST-retired' });
+    } else {
+      c.nodeHook = async message => {
+        if (message !== 'getTxByHash') return;
+        if (fault === 'a changed pin during lookup') await c.journal.put(key, { ...signed, pinVersion: 'TEST-retired' });
+        else await c.journal.put(key, { ...signed, state: 'TEST-unreadable' });
+        changed = true;
+      };
+    }
+    const result = await c.world.capability.recoverStorageWrite({
+      signedTransaction: tx, signRpc: async message => { signatures++; return c.world.wallet.signHex(message); },
+    });
+    if (fault.endsWith('during lookup')) assert.equal(changed, true);
+    assert.equal(result.reason, 'not_sent_again');
+    assert.deepEqual(await rows(), before);
+    assert.equal(signatures, 0);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  });
+}
+
+test('two zero counts with different send times keep a seller CREATE held across restart', async t => {
+  const grants = createReopenGrants();
+  const c = await boundedCreateWorld(t, { reopenGrants: { consume: grants.consume } });
+  const { laneKey: lane, wallet } = c.world, made = await c.world.makeCreate(JOB_IDS[0], 1);
+  const tx = { ...made, ...signedTransaction(signedCreateContent(made.content, { referenceBlock: 1 }), wallet.signHex) };
+  c.referenceBlock = 1;
+  await withholdBroadcast(c, tx);
+  const [{ operationId }] = await c.records(tx), scope = { operationId, lane, hash: tx.hash };
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+  const capability = grants.register(scope);
+  const row = await c.journal.get(lane);
+  assert.deepEqual(row.storageWriteTries, { count: 0, lastAt: NOW });
+  await c.journal.put(lane, { ...row, storageWriteTries: { count: 0, lastAt: NOW + 1 } });
+  const before = await c.journal.entries();
+  c.restart();
+  c.elapsedMs = gap + 1;
+  let signatures = 0;
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'unavailable');
+  await assert.rejects(c.world.capability.reopenWithheldBroadcast({
+    capability, signRpc: async () => { signatures++; },
+  }), { code: 'outcome_unknown', eligibility: 'unavailable' });
+  assert.equal((await c.world.recover(tx)).reason, 'not_sent_again');
+  const held = await c.world.readback(tx.hash);
+  assert.equal(held.disposition, 'pending');
+  assert.deepEqual(held.tries, { count: 0, nextAt: null });
+  assert.equal(signatures, 0);
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+  assert.deepEqual(await c.journal.entries(), before);
+});
