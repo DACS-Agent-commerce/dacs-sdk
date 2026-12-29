@@ -59,7 +59,7 @@ import { attachSource, paymentReceipts } from './dacs/purchase-completion.mjs';
 import { unconfirmedPayment } from './dacs/delivery-deadline-watch.mjs';
 import { assertRetainedProofUnchanged, purchaseCommitment, readRetainedNativeLaneProof, sellerCommitmentWitness } from './dacs/retained-native-lane-proof.mjs';
 import { PURCHASE_LIMITS } from './purchase-limits.mjs';
-import { PURCHASE_STATUS_HELP } from './purchase-status.mjs';
+import { PURCHASE_STATUS_HELP, PURCHASE_TERMINAL_STATUSES as TERMINAL } from './purchase-status.mjs';
 import { buyerFundingError } from './buyer-funding.mjs';
 import { assertPurchaseActionsAdmitted } from './dacs/action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, paymentFeeCeilingOs } from './public-admission.mjs';
@@ -137,7 +137,6 @@ const RECOVERED_SOURCE = 'retained-native-journal';
 const recoveryUncertain = (message) => new OperationError('payment_recovery_uncertain', `the wallet's payment cannot be recovered: ${message}; this step wrote and sent nothing, and the payment may have been sent: do not pay again`);
 const UNPROVEN_MISMATCH_REASON = 'another transfer used the approved nonce slot, which does not show that the approved payment can never land';
 const CANCELLABLE = new Set(['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff', 'payment_uncertain']);
-const TERMINAL = new Set(['settled_verified', 'payment_failed', 'payment_mismatch', 'expired', 'terms_changed', 'cancelled', 'superseded', 'agreement_rejected']);
 export const PURCHASE_TERMINAL_STATUSES = TERMINAL;
 export const isPurchaseInProgress = (status) => typeof status === 'string' && !TERMINAL.has(status);
 // Only these statuses have a user action in the portal; other statuses never
