@@ -1481,8 +1481,14 @@ for (const uncertain of [false, true]) {
   test(`late recovery rechecks a buyer's intervening ${uncertain ? 'uncertain' : 'saved'} delivery signature`, LONG, async t => {
     const first = stopSessionSave(s => s.nativeEvidenceWork?.anchorAttempts === 1);
     const second = stopSessionSave(s => s.deliveryReady !== undefined);
-    let interrupt = false;
-    const w = await expiryWorld(t, { capabilities(built) {
+    let interrupt = false, running = 0;
+    // The command can be answered while its work continues. Wait for that work before looking at what it saved.
+    const onAgent = (agent) => {
+      const { submitLatePayment } = agent;
+      agent.submitLatePayment = async (input) => { running++; try { return await submitLatePayment(input); } finally { running--; } };
+    };
+    const pay = async (name) => { await w.pay(name).catch(() => {}); await until('the late report ends', () => running === 0); };
+    const w = await expiryWorld(t, { onAgent, capabilities(built) {
       const protectedSaves = first.capabilities(second.capabilities(built));
       return { ...protectedSaves, signer: { ...protectedSaves.signer, sign(bytes) {
         const signature = built.signer.sign(bytes);
@@ -1494,14 +1500,14 @@ for (const uncertain of [false, true]) {
       } } };
     } });
     w.advance(SESSION_MS);
-    await w.pay('first').catch(() => {});
+    await pay('first');
     first.restore();
     const agent = w.agent(), { jobId } = w.s;
     const report = agent.durableSessionOf(jobId).latePaymentReport;
     assert.equal(report.jobId, jobId);
     assert.equal(await agent.openPaymentProblem(jobId), null);
     interrupt = uncertain;
-    await w.pay('buyer').catch(() => {});
+    await pay('buyer');
     if (!uncertain) second.restore();
     assert.ok(agent.durableSessionOf(jobId).deliveryEvidenceSigning.bytesHash);
     assertStillOpen(w, DELIVERED_ONLY, BOTH_SIGNED);
