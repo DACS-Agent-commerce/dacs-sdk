@@ -53,12 +53,21 @@ const { transportPath } = await import('../../../dacs-seller/test/helpers/delega
 const { INACTIVE_FORK_NETWORK_INFO } = await import('../../../dacs-seller/test/helpers/network-info.mjs');
 const { EXPLICIT_RESUME_SCOPE_HEADER } = await import('../../../dacs-seller/src/dacs/explicit-resume.mjs');
 const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/seller-delegated-commands.mjs');
+const { agreementRequestHash, sendRequest } = await import('../../src/dacs/agreement-create-delivery.mjs');
+const { DEVNET_AGREEMENT_KIND } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { bindRequestFeeCeiling } = await import('../../src/wallet/signed-write-fees.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
-// What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
-const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, request: { planId, nonce, nativeAddress }, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
-  scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash: sha256Hex(canonicalize(wanted.artifact)),
-    network: pins.network, chainIdentity: pins.chainIdentity } });
+// What a stand-in wallet tells the purchase's claim about the CREATE it is about to send, built like the wallet bridge's createIdentity: the
+// sendTransaction call with its bound fee limit, and the hash of its create request.
+const claimedCreate = (wanted, { network, chainIdentity }, { planId, nonce, nativeAddress, feeCeilingOs, content = { nonce, to: nativeAddress } }) => {
+  const envelopeHash = sha256Hex(canonicalize(wanted.artifact));
+  const request = sendRequest(network, wanted, DEVNET_AGREEMENT_KIND, { contentHash: wanted.receiptContentHash, envelopeHash,
+    unsignedTransaction: { content: { ...content, network, chainIdentity } } });
+  if (feeCeilingOs !== undefined) bindRequestFeeCeiling(request, feeCeilingOs);
+  return { planId, nonce, nativeAddress, feeCeilingOs, request, requestHash: agreementRequestHash(request.params[0]),
+    scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash, network, chainIdentity } };
+};
 
 const ACCOUNT_ID = 'TEST-buyer';
 const HANDOFF_SECRET = 'TEST-delegated-buyer-'.repeat(2);
@@ -178,7 +187,7 @@ function paidBuyer(t, { nativeOf, now, stored, seed, sends, chainReadTimeoutMs }
     const node = nodeOf(), signed = node.create(nativeOf().buyerKey, { logicalAddress: wanted.logicalAddress, artifact: wanted.artifact, artifactKind: 'Agreement' }, sourceBinding);
     const cost = signedGasAndFeesOs(signed.content.transaction_fee);
     if (limitOs !== undefined && (cost === null || cost > BigInt(limitOs))) throw new Error('TEST the Agreement CREATE costs more than its limit');
-    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs }));
+    claim?.(claimedCreate(wanted, source.pins, { planId: signed.hash, nonce: signed.content.nonce, nativeAddress: signed.content.to, feeCeilingOs: limitOs, content: signed.content }));
     node.apply(signed);
     await node.committed(signed.hash);
     await journal.put(`sr2/adapter/${signed.hash}`, { stage: 'verified', authorizationProfile: 'embedded-storage-anchor-create', logicalAddress: wanted.logicalAddress, writer: wanted.writer,
