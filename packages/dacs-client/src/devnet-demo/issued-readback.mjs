@@ -510,8 +510,10 @@ export async function findIssuedNativeTransfer({ sourceCapability, signedLane, o
     const laneEnded = intents.some((entry) => isProvenCopy(entry) && entry[1].hash === laneRow.hash
       && provenEnd(laneRow, laneRow.signedTransaction, pins, coordinates.expectedNonce)
       && agrees(entry[1]));
-    if (!laneEnded && !(hash === coordinates.reportedTxHash && intent.closing
-      && await confirmedOnly(sourceCapability, operation, coordinates, intent, snapshot))) throw fail('the payer lane names another transfer at or below this nonce');
+    if (!laneEnded && intent.closing && (hash === coordinates.reportedTxHash || (recoverWithheld && !coordinates.reportedTxHash))
+      && await confirmedOnly(sourceCapability, operation, coordinates, intent, snapshot))
+      return { status: 'issued', hash, signedTransaction: intent.signedTransaction, journalStage: 'confirm-acknowledged' };
+    if (!laneEnded) throw fail('the payer lane names another transfer at or below this nonce');
   }
   return { status: 'issued', hash, signedTransaction: intent.signedTransaction, journalStage: intent.stage };
 }

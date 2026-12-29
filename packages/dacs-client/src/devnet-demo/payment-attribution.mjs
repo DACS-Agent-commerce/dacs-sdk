@@ -86,6 +86,7 @@ export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash) 
   const { signedTransaction: tx, nonce, receipt: r } = lane, c = tx.content, terms = nativeTransferTerms(c);
   if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
     || c.type !== 'native' || c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs
+    || tx.signature?.type !== 'ed25519' || typeof tx.signature.data !== 'string' || !tx.signature.data
     || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
     || !isDeepStrictEqual(rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1], lane)) return false;
   if (lane.stage === 'failed') return !r && provenEnd(lane, tx, pins, nonce) && fullWindow(lane, tx);
@@ -120,7 +121,7 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     // A later handoff can occupy the lane while a cancelled payment is confirmed. Both intents must still agree.
     const [key, own] = rows.intents[0] ?? [];
     if (!intent && rows.intents.length === 1 && own.closing && own.closing.stage === undefined
-      && own.hash === coords.reportedTxHash && earlierPayment(rows.rows, laneRow, coords, pins, own.hash)) return;
+      && (!coords.reportedTxHash || own.hash === coords.reportedTxHash) && earlierPayment(rows.rows, laneRow, coords, pins, own.hash)) return;
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)

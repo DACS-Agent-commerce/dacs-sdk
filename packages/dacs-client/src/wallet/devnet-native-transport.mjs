@@ -1719,7 +1719,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const unsentRow=(r) => r.stage==='failed' && (withheldRow(r) || r.failure?.unsent===true);
   const supersededRow=(r) => r.stage==='failed' && r.failure?.supersededByHash!==undefined;
   // Save the closing mark first. A CREATE needs its signed window and a clear address. Record any missing evidence in why.error.
-  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,verify,retirement,why={} }={}) {
+  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,fresh=false,verify,retirement,why={} }={}) {
     let row=r,saved=null;
     const { content }=row.signedTransaction,native=content.type==='native',reproved=supersededRow(row) || (native && row.stage==='failed' && !unsentRow(row));
     // A row at `failed` frees its lane, so without its own proof it is saved there only when the lane already says so.
@@ -1772,7 +1772,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(proofRow.paired) await save({});
         else await retain(lane(address),row);
       }
-      await proveNeverExecuted({ sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
+      await proveNeverExecuted({ fresh,sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
         address,pins:pinned,reads:fateReads(failedBody,row.closing.build),signal:closing.signal });
       const other=native ? null : await writeAtAddress(() => readProgram(content.to),{ hash:row.hash,storageAddress:content.to });
       if(other?.sameLogicalAddress) throw unproven(`the storage address of the signed write ${row.hash} has the program of ${other.numberUsedBy ?? 'another write'}, so it stays held`);
@@ -1921,7 +1921,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(replacement && status?.state==='unknown' && !storageWrite && (ended || r.failure?.unsent===true)
             && r.failure.usedByFailure===undefined && replacement.number===r.closing?.block?.number && replacement.hash!==r.closing.block.hash) {
             const closing={ ...r.closing,block:{ number:replacement.number,hash:replacement.hash } };
-            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ why });
+            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ fresh:true,why });
             return pending(r);
           }
           if (ended) return finalEnd(r);
