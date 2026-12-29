@@ -125,7 +125,17 @@ export function nativeWorld(t, { bound, agreement = false } = {}) {
     journal: () => journal,
     /** The journal as the transport sees it with a write failing: pass it as `open(pins, { journal })`. `fails(key, value)` picks the write. */
     faultyJournal: fails => ({ get: key => journal.get(key), entries: () => journal.entries(), withWalletLock: (key, work) => journal.withWalletLock(key, work),
-      put: (key, value) => { if (fails(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); } }),
+      put: (key, value) => { if (fails(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); },
+      putPaymentPair: (lane, key, value, expected) => {
+        // The original start had one intent hook. Later saves expose both row faults before committing either.
+        if (fails(key, value)) throw new Error('TEST-journal-cut');
+        if (value.stage !== 'broadcast-started' && fails(lane, value)) {
+          // Model an old journal whose withheld intent survived a stop before the lane.
+          if (value.failure?.withheld) return journal.put(key, value).then(() => { throw new Error('TEST-journal-cut'); });
+          throw new Error('TEST-journal-cut');
+        }
+        return journal.putPaymentPair(lane, key, value, expected);
+      } }),
     journalEntries: async () => await journal.entries(),
     plant: (key, record) => journal.put(key, record),
     bind: async (who = address) => (await transport.binding({ phase: 'bind', address: who })).binding,

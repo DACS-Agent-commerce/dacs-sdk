@@ -1,7 +1,8 @@
 // EXPLICIT durable public wallet journal (node:sqlite). Opt-in only: nothing in
 // application configuration constructs it. It stores public signed intents,
 // approvals and receipts; it never holds a key, mnemonic, password or vault.
-// Interface: async get(key), put(key, value), entries(), withWalletLock(key, work),
+// Interface: async get(key), put(key, value), compareAndPut(key, expected, value),
+// putPaymentPair(lane, key, value, expected), entries(), withWalletLock(key, work),
 // appendUnderLock(laneKey, key, value), withOwnedOrAcquiredLane(laneKey, work, { owner }); usage(describe) is synchronous.
 // Also exports walletLane, walletLaneKey and createWalletLaneView for storage anchors.
 // withWalletLock and withOwnedOrAcquiredLane pass an opaque lane owner to work.
@@ -29,7 +30,7 @@ import { basename, dirname, isAbsolute, join } from 'node:path';
 import { archiveLists, createWriteBudget } from './journal-write-budget.mjs';
 import { inspectJournal } from './journal-inspection.mjs';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
-import { nativeWalletLaneKey } from './effect-history.mjs';
+import { matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { savingReopen } from './not-sent-refusal.mjs';
 import { journalHolders, registerDurableJournal } from './journal-identity.mjs';
 import { activeRig, networkStamp, rememberNetwork, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
@@ -247,14 +248,17 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
 
   const meta = () => readMeta(db, journalId, expectedStamp);
   const decode = (row) => decodeRow(journalId, row);
+  const readRecord = key => {
+    const row = db.prepare('SELECT key, value, digest, bytes FROM records WHERE key = ?').get(key);
+    return row && decode(row);
+  };
 
   async function get(key) {
     guard.assertSame();
     checkKey(key);
     return tx('BEGIN', () => {
       meta();
-      const row = db.prepare('SELECT key, value, digest, bytes FROM records WHERE key = ?').get(key);
-      return row ? decode(row) : undefined;
+      return readRecord(key);
     });
   }
 
@@ -348,19 +352,34 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return held.getStore()?.has(lane) ? checkKey(lane) : null;
   }
 
-  // Check each lock and charge each row against the current totals in one IMMEDIATE commit.
   const put = (key, value) => store(key, value);
   const compareAndPut = (key, expected, value) => store(key, value, { expected });
+
+  // An answer replaces only the two exact starts. A start compares the prior
+  // lane and intent, which can independently be absent, under the same lock.
+  async function putPaymentPair(lane, key, value, expected) {
+    if (expected === undefined && value?.closing === undefined && ['broadcast-accepted', 'broadcast-answered'].includes(value?.stage)) {
+      const started = { ...value, stage: 'broadcast-started' };
+      expected = JSON.stringify({ lane: started, intent: started });
+    }
+    if (!matchesPaymentPair(lane, key, value) || !held.getStore()?.has(lane) || typeof expected !== 'string') {
+      fail('journal-fenced', 'the payment needs its own locked lane and intent');
+    }
+    return store(key, value, { pairLane: checkKey(lane), expected });
+  }
+
+  // Check each lock and charge each row against the current totals in one IMMEDIATE commit.
   async function store(key, value, condition) {
     guard.assertWrite();
     checkKey(key);
     const { text, bytes } = checkedRecord(value);
-    const lane = broadcastLane(key, value);
+    const lane = condition?.pairLane ?? broadcastLane(key, value);
     const write = () => tx('BEGIN IMMEDIATE', () => {
       const state = writes.read();
-      if (condition) {
-        const row = db.prepare('SELECT key, value, digest, bytes FROM records WHERE key = ?').get(key);
-        if (!isDeepStrictEqual(row && decode(row), condition.expected)) fail('journal-fenced', 'the record changed before this write');
+      if (condition?.pairLane) {
+        if (JSON.stringify({ lane: readRecord(lane), intent: readRecord(key) }) !== condition.expected) fail('journal-fenced', 'the payment rows changed before commit');
+      } else if (condition && !isDeepStrictEqual(readRecord(key), condition.expected)) {
+        fail('journal-fenced', 'the record changed before this write');
       }
       for (const target of lane === null ? [key] : [lane, key]) {
         const mine = held.getStore()?.get(target);
@@ -520,7 +539,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return ['other-boot', 'no-identity', 'lease-unproven'].includes(found) ? 'unproven' : 'refused';
   }
 
-  const journal = { journalId, instance, path, get, put, compareAndPut, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
+  const journal = { journalId, instance, path, get, put, compareAndPut, putPaymentPair, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
   registerDurableJournal(journal, { maxKeyBytes, walletEntries });
   const holder = { instance, pid: process.pid, acquiredAt: new Date().toISOString(), file };
   const peers = OPEN_FILES.get(file) ?? new Set();

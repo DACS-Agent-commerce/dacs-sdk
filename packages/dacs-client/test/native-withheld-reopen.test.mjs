@@ -67,7 +67,7 @@ async function plant(w, tx, passId, state, extra = {}) {
   await w.history.append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash, passId, state, ...extra });
 }
 const plantRows = async (w, tx, stage = 'broadcast-started') => {
-  const row = { stage, hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx };
+  const row = { stage, hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx, networkBinding: await w.bind() };
   await w.plant(laneKey(w), row);
   await w.plant(intentKey(tx), row);
 };

@@ -30,9 +30,9 @@ async function cutSend(t, fails, sign = w => w.payment(1)) {
 
 test('one journal write commits both broadcast rows before the request', async t => {
   const w = await unsentWriteWorld(t), starts = [];
-  const journal = w.journal(), put = journal.put;
-  journal.put = async (key, value) => {
-    await put(key, value);
+  const journal = w.journal(), put = journal.putPaymentPair;
+  journal.putPaymentPair = async (lane, key, value, expected) => {
+    await put(lane, key, value, expected);
     if (value.stage === 'broadcast-started') starts.push(await w.rows());
   };
   const lease = await w.lease(), tx = await w.payment(1), confirmation = await w.confirm(tx);
@@ -311,9 +311,9 @@ for (const [name, change] of [
 
 test('the first send requires both rows to read back even when the journal stores only the intent', async t => {
   const w = await unsentWriteWorld(t);
-  const journal = w.faultyJournal(() => false), rows = new Map(), get = journal.get, put = journal.put;
+  const journal = w.faultyJournal(() => false), rows = new Map(), get = journal.get, put = journal.putPaymentPair;
   journal.get = key => rows.has(key) ? rows.get(key) : get(key);
-  journal.put = (key, value) => intentSave(key, value) ? rows.set(key, value) : put(key, value);
+  journal.putPaymentPair = (lane, key, value, expected) => intentSave(key, value) ? rows.set(key, value) : put(lane, key, value, expected);
   await w.restart({ journal });
   const lease = await w.lease(), tx = await w.payment(1), confirmation = await w.confirm(tx);
   await w.prepareBroadcast(lease.leaseId, tx.hash);
@@ -441,10 +441,10 @@ for (const [name, number] of [['its own number', 1], ['a number that changes', n
 for (const remains of ['intent', 'lane', 'unreadable']) {
   test(`an uncertain broadcast save keeps the pass unknown (${remains})`, async t => {
     const w = await unsentWriteWorld(t);
-    const journal = w.journal(), get = journal.get, put = journal.put;
+    const journal = w.journal(), get = journal.get, put = journal.putPaymentPair;
     let issued;
-    journal.put = async (key, value) => {
-      if (!intentSave(key, value)) return put(key, value);
+    journal.putPaymentPair = async (lane, key, value, expected) => {
+      if (!intentSave(key, value)) return put(lane, key, value, expected);
       issued = value;
       throw new Error('TEST-journal-cut');
     };

@@ -7,7 +7,7 @@ import { normalizeDemosAddress } from '../signatures.mjs';
 import { readKeystorePhrase } from './keystore-file.mjs';
 
 /** What the native transport and the effect history call on the journal. */
-export const JOURNAL_METHODS = Object.freeze(['get', 'put', 'entries', 'withWalletLock', 'appendUnderLock', 'withOwnedOrAcquiredLane']);
+export const JOURNAL_METHODS = Object.freeze(['get', 'put', 'putPaymentPair', 'entries', 'withWalletLock', 'appendUnderLock', 'withOwnedOrAcquiredLane']);
 // The entry's pass rule is fixed; an option naming it is refused, never read.
 const REFUSED_OPTIONS = ['key', 'passRequired', 'jobContextRequired', 'requirePass'];
 const KEYSTORE_OPTIONS = ['keystorePath', 'passphrase', 'expectedAddress'];

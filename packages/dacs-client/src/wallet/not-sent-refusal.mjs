@@ -32,12 +32,19 @@ export const savingReopen = (value) => reopening.has(value);
 
 // The journal commits the intent and lane together. Both reads must show this write absent.
 // A different finished write can still occupy the lane. An unreadable row keeps the pass uncertain.
-export async function saveBroadcastRows(journal, intent, lane, issued) {
+export async function saveBroadcastRows(journal, intent, lane, issued, expected) {
+  const saved = JSON.stringify(issued);
   try {
-    if (issued.storageWriteReopened === true) reopening.add(issued);
-    try { await journal.put(intent, issued); }
-    finally { reopening.delete(issued); }
+    if (issued.signedTransaction.content.type === 'native') {
+      await journal.putPaymentPair(lane, intent, issued, expected);
+    } else {
+      if (issued.storageWriteReopened === true) reopening.add(issued);
+      try { await journal.put(intent, issued); }
+      finally { reopening.delete(issued); }
+    }
   } catch (error) {
+    // Missing rows after an answer are never evidence that no request went out.
+    if (issued.stage !== 'broadcast-started' || issued.closing !== undefined) throw error;
     try {
       if (await journal.get(intent) === undefined) {
         const previous = await journal.get(lane);
@@ -48,7 +55,7 @@ export async function saveBroadcastRows(journal, intent, lane, issued) {
     throw error;
   }
   for (const key of [intent, lane]) {
-    if (JSON.stringify(await journal.get(key)) !== JSON.stringify(issued)) {
+    if (JSON.stringify(await journal.get(key)) !== saved) {
       throw new OperationError('journal_error', 'the wallet did not retain the issued transfer');
     }
   }

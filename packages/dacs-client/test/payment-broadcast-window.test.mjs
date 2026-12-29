@@ -80,9 +80,13 @@ async function recheckWorld(t, interrupt, readback = (source, req) => source.bin
   });
   const { address, hash } = request;
   const lane = nativeWalletLaneKey(w.native.source.pins, address), intent = `devnet/native-transfer/${hash}`;
-  const relay = openPaymentRelay({ ...w.durable, async put(key, value) {
-    if (stopped && key === lane && value.stage === 'failed') throw new Error('TEST-interrupted-lane-save');
-    await w.durable.put(key, value);
+  const relay = openPaymentRelay({ ...w.durable, async putPaymentPair(wallet, key, value, expected) {
+    // Reproduce a legacy journal stop after committing the withheld intent.
+    if (stopped && key === intent && value.stage === 'failed') {
+      await w.durable.put(key, value);
+      throw new Error('TEST-interrupted-lane-save');
+    }
+    await w.durable.putPaymentPair(wallet, key, value, expected);
   } }, { nonce: () => 1, stopped: () => stopped, onWrite(key, value) {
     if (interrupt && key === intent && value.stage === 'broadcast-started') stopped = true;
   } });
@@ -861,7 +865,7 @@ test('payment selection waits for a consistent wallet history across a restart',
   }
 });
 
-for (const [kind, stage, end] of [['an acknowledged', 'broadcast-started', 'dispatch-acknowledged'],
+for (const [kind, stage, end] of [['a withheld', 'broadcast-started', 'dispatch-withheld'], ['an acknowledged', 'broadcast-started', 'dispatch-acknowledged'],
   ['an answered', 'broadcast-answered', 'dispatch-acknowledged'], ['an unknown', 'broadcast-started', 'dispatch-unknown'], ['an open', 'broadcast-started', null],
 ]) test(`${kind} broadcast competes until its closing covers the signed and highest confirmed references`, async t => {
   for (const [references, last] of [[[5], 16], [[10, 5], 21], [[null, 5], null]]) {
@@ -891,6 +895,11 @@ for (const [kind, stage, end] of [['an acknowledged', 'broadcast-started', 'disp
     }
     if (last !== null) {
       await close(last);
+      if (end === 'dispatch-withheld') {
+        await assert.rejects(w.recheck(p), waitsForRecords(own, other));
+        assert.deepEqual([coordinates(w, p).reportedTxHash, w.sends()], [null, 0]);
+        continue;
+      }
       assert.equal((await w.recheck(p)).verification.outcome, 'verified');
       assert.deepEqual([w.operation(p).status, coordinates(w, p).reportedTxHash, w.sends()], ['settled_verified', own.hash, 0]);
     }
