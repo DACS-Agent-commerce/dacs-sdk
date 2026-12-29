@@ -262,3 +262,96 @@ it("times out with the hash after the full 120 seconds for inclusion", async () 
     expect(proxy).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); }
 });
+
+async function cleaningProxies() {
+  const journal = createInMemoryDemosWriteJournal();
+  const acquire = vi.spyOn(journal, "acquire");
+  const { adapter, proxy } = await timedProxies(0, { journal, inclusionMs: 1_000 });
+  let finish!: () => void;
+  const cleanup = new Promise<void>(resolve => { finish = resolve; });
+  const stopProxy = vi.fn(() => cleanup);
+  Object.assign(adapter.raw, { web2: { createDahr: async () => ({ startProxy: proxy, stopProxy }) } });
+  return { adapter, proxy, stopProxy, finish, journal, acquire };
+}
+
+it("returns the included answer after five seconds of cleanup but holds the lease and queue", async () => {
+  const { adapter, proxy, stopProxy, finish, journal, acquire } = await cleaningProxies();
+  try {
+    const settled = vi.fn();
+    const first = adapter.proxyFetch(request).then(settled);
+    const next = adapter.proxyFetch(request);
+    await vi.advanceTimersByTimeAsync(5_999);
+    expect(stopProxy).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ body: "ok", anchorTxRef: "tx-1" }));
+    await first;
+    const acquired = vi.fn();
+    const other = journal.acquire(key).then(async lease => {
+      acquired();
+      await lease.release();
+    });
+    await vi.advanceTimersByTimeAsync(120_000);
+    expect(acquired).not.toHaveBeenCalled();
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(proxy).toHaveBeenCalledOnce();
+    finish();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await other;
+    await expect(next).resolves.toMatchObject({ anchorTxRef: "tx-2" });
+    expect(proxy).toHaveBeenCalledTimes(2);
+    expect(stopProxy).toHaveBeenCalledTimes(2);
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(["pending", "rejected", "throws"])("keeps the original block read error when cleanup is %s", async mode => {
+  const { adapter, proxy, stopProxy, finish } = await cleaningProxies();
+  try {
+    const original = new Error("block read failed");
+    Object.assign(adapter.raw, { getBlockByNumber: async () => { throw original; } });
+    if (mode === "rejected") stopProxy.mockRejectedValueOnce(new Error("cleanup failed"));
+    if (mode === "throws") stopProxy.mockImplementationOnce(() => { throw new Error("cleanup failed"); });
+    const failed = vi.fn();
+    const first = adapter.proxyFetch(request).catch(failed);
+    await vi.advanceTimersByTimeAsync(6_000);
+    expect(failed.mock.calls[0]?.[0]).toBe(original);
+    expect(proxy).toHaveBeenCalledOnce();
+    expect(stopProxy).toHaveBeenCalledOnce();
+    finish();
+    await first;
+  } finally { vi.useRealTimers(); }
+});
+
+it("waits for normal proxy cleanup and returns as soon as it finishes", async () => {
+  const { adapter, stopProxy, finish } = await cleaningProxies();
+  try {
+    const settled = vi.fn();
+    const first = adapter.proxyFetch(request).then(settled);
+    await vi.advanceTimersByTimeAsync(1_100);
+    expect(stopProxy).toHaveBeenCalledOnce();
+    expect(settled).not.toHaveBeenCalled();
+    finish();
+    await first;
+    expect(settled).toHaveBeenCalledWith(expect.objectContaining({ anchorTxRef: "tx-1" }));
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("cancels the caller during cleanup but keeps the next proxy waiting", async () => {
+  const { adapter, proxy, stopProxy, finish } = await cleaningProxies();
+  try {
+    const controller = new AbortController();
+    const cancelled = expect(adapter.proxyFetch({ ...request, signal: controller.signal }))
+      .rejects.toMatchObject({ code: "cancelled" });
+    const next = adapter.proxyFetch(request);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(stopProxy).toHaveBeenCalledOnce();
+    controller.abort();
+    await cancelled;
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(proxy).toHaveBeenCalledOnce();
+    finish();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await expect(next).resolves.toMatchObject({ anchorTxRef: "tx-2" });
+  } finally { vi.useRealTimers(); }
+});
