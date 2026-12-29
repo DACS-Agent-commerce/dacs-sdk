@@ -86,6 +86,7 @@ import { listingPin } from './dacs/purchase-protocol.mjs';
 import { createResumeProofLedger } from './dacs/resume-proof-ledger.mjs';
 import { admissionRecordReader, admissionVetRowReader, createContextAdmissionTransaction } from './dacs/seller-admission-transaction.mjs';
 import { createOperatorAbort } from './dacs/operator-abort.mjs';
+import { reviewMissingDeliveries } from './dacs/payments-to-check.mjs';
 import { createSellerAgent, receiptFeeCeilingsConfig } from './dacs/seller-agent.mjs';
 import { createClosedBootstrapGate } from './dacs/closed-bootstrap-gate.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './dacs/seller-capacity-defaults.mjs';
@@ -571,6 +572,8 @@ export async function startSellerHost(options) {
     const reconciliation = await startup.step('reconciliation', createAccountingReconciler({ store, capacity, journal, inspectOperation: target => inspectWireOperation(journal, target) }).reconcileStartup());
     // The cause is otherwise only a row in the store, so the one start that refuses purchases for it says why.
     if (!reconciliation.ready) process.stderr.write(`seller-state: not accepting new purchases: ${reconciliation.code}: ${String(reconciliation.cause?.message ?? '').replace(/\s+/g, ' ').trim()}\n`);
+    await startup.step('delivery-review', reviewMissingDeliveries({ db: sellerStoreInternals(store).db, agent, stopped: () => startup.aborted() || isStopped(),
+      inspectPayment: jobId => inspectWireOperation(journal, { jobId, seller: sellerClaim, path: DACS_SELLER_HTTP_PATHS.payments }) }));
     // The host's one readiness: the admission transaction, the wire context and the context route all read `hostReady`. The providers
     // read `admission`, made just below; nothing asks before the routes are mounted. KILL and the process stop flag (`isStopped`) also
     // refuse effects `seller_stopped` at their own checks; an ordinary close only holds readiness.

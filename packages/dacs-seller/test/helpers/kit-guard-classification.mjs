@@ -44,7 +44,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/cli/public-tls.mjs': { effect: {}, pure: ['withAdmittedTlsConnection'] },
   'src/cli/held-write-report.mjs': { effect: {}, pure: ['keptCreatesIn', 'readHeldWrite'] },
   'src/cli/report-limits.mjs': { effect: {}, pure: ['filesystemCause', 'readBoundedDirectory', 'readBoundedFile'] },
-  'src/cli/status.mjs': { effect: {}, pure: ['runStatus'] },
+  'src/cli/status.mjs': { effect: {}, pure: ['paymentReviewLines', 'runStatus'] },
   // The retained Listing CREATE is sent only inside a pass of the guarded effect boundary, and the start's capability factory checks
   // the guard and builds the guarded port; the other pieces read or build values.
   'src/cli/seller-composition.mjs': { effect: { dispatchRetainedListingCreate: ['effectBoundary'], createSellerCapabilityFactory: ['createSellerCapabilityFactory', 'createSellerWalletSession'] },
@@ -130,7 +130,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-create-admission.mjs': { effect: {}, pure: ['createPaymentAdmissions'] },
   'src/dacs/payment-create-markers.mjs': { effect: {}, pure: ['admittedScope', 'assertMarkerBound', 'createPaymentCreateMarkers', 'unresolvedSend'] },
   // The operator's records of payments to check are private files; they sign and send nothing.
-  'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck'] },
+  'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck', 'reviewMissingDeliveries'] },
   'src/dacs/request-text.mjs': { effect: {  }, pure: ['checkRequestText', 'savedSessionBytes'] },
   // How a payment command is answered while its payment runs: it runs the Base route and the answer writer it is given.
   'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress'] },
@@ -562,7 +562,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       'withJob', ...prefixed('fencedStore', ['acquireLease', 'bindHash', 'bindSessionAuthorization', 'claimCheckpoint', 'create', 'list', 'load', 'renewLease', 'transition']),
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
-    pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
+    pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions', 'hasRestoredDelivery',
       'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'keepPaymentToCheck', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
       'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'settlementJob', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.

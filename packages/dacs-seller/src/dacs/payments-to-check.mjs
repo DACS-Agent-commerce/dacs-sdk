@@ -17,10 +17,10 @@ export const AMOUNT_UNREADABLE = 'demos-amount-unreadable';
 /**
  * The intake's reasons, and the late report's, for a transfer that can be money this seller has or will have to settle by hand: an
  * unreadable amount or signature form, an inclusion after the deadline or the session's end or before the commitment, another amount,
- * and another payer than the buyer (a second wallet).
+ * another payer than the buyer (a second wallet), or a delivery missing from the restored journal.
  */
 export const PAYMENT_REVIEW_CODES = new Set([AMOUNT_UNREADABLE, 'demos-hash-only-signature', 'payment-after-deadline', 'payment-before-finalized-commitment',
-  'payment-amount-mismatch', 'demos-transfer-party-or-identity-mismatch', 'late_payment_after_end']);
+  'payment-amount-mismatch', 'demos-transfer-party-or-identity-mismatch', 'late_payment_after_end', 'delivery-record-missing']);
 /** The most payments one order's record holds; one reported after that is not kept. */
 export const PAYMENTS_PER_ORDER = 8;
 
@@ -28,6 +28,24 @@ export const PAYMENTS_PER_ORDER = 8;
 const LAST_SEEN_STEP_MS = 3_600_000;
 const RECORD_MAX_BYTES = 4_096;
 const TX_HASH = /^[0-9a-f]{64}$/;
+
+// Under the host lock, before serving, the agent has already authenticated and restored the saved sessions.
+export async function reviewMissingDeliveries({ db, agent, inspectPayment, stopped }) {
+  let count = 0;
+  for (const { jobId, tx: txHash } of db.prepare('SELECT tx, jobId FROM kit_payment_transactions').iterate()) {
+    if (++count % 128 === 0) await new Promise(resolve => setImmediate(resolve));
+    if (stopped()) break;
+    let source = 'seller session';
+    try {
+      if (agent.hasRestoredDelivery(jobId)) continue;
+      source = 'wire-journal';
+      if (inspectPayment(jobId).state !== 'completed') continue;
+      source = 'payments-to-check';
+      if (await agent.keepPaymentToCheck({ jobId, txHash, code: 'delivery-record-missing' })) continue;
+    } catch (error) { source += ' ' + (error?.code ?? 'unreadable'); }
+    process.stderr.write(`seller-payments: could not check delivery ${JSON.stringify({ jobId, txHash, source })}\n`);
+  }
+}
 
 const recordName = (jobId) => `${createHash('sha256').update(jobId).digest('hex')}.json`;
 const hasFields = (value, names) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join() === names;
@@ -67,7 +85,9 @@ export async function recordPaymentToCheck({ directory, jobId, txHash, at, code 
   const name = recordName(jobId), path = join(directory, name);
   const payments = await readPayments(path, name);
   const kept = payments.find((payment) => payment.txHash === txHash);
-  if (kept ? at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return kept !== undefined;
+  const changed = kept && kept.code !== code && [kept.code, code].includes('delivery-record-missing');
+  if (kept ? !changed && at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return kept !== undefined;
+  if (changed && at - kept.lastSeenAt < LAST_SEEN_STEP_MS) at = kept.lastSeenAt;
   const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, code, lastSeenAt: at } : payment))
     : [...payments, { txHash, code, firstSeenAt: at, lastSeenAt: at }];
   await initHistory(directory);

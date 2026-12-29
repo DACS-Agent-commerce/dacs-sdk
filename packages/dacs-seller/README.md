@@ -681,6 +681,9 @@ host), then restarts; each start checks again. Only when the cause is an
 operating-system read error that names a file does the operator repair that file
 instead.
 
+If startup refuses with `seller_state_missing_database`, stop the seller, restore `seller/`,
+`transport/` and `wire-journal/` from one consistent copy and start again so the buyer can retry for the same delivery.
+
 Signed effect routes reserve through one reservation coordinator, which commits
 accounting before the wire journal publishes their attempt. A final answer
 completes the operation and returns its route slot; a later request is answered
@@ -2692,21 +2695,29 @@ The seller checks a signed Deliverable once more right before it is sent. A chec
 the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
 sending begins, only the chain decides, also after a restart.
 
-The seller also lists a reported transfer that it refuses for one of these reasons, because the money may have reached it:
+The seller also lists refused transfers that may have reached it and completed payments whose delivery record is missing.
 
-| Code | What the chain showed |
+| Code | What to check |
 | --- | --- |
 | `payment-amount-mismatch` | Another amount than the order's price, paid to this seller |
 | `payment-after-deadline` | Included after the Agreement deadline |
 | `payment-before-finalized-commitment` | Included before the order's commitment was final |
 | `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
 | `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
+| `delivery-record-missing` | The payment operation completed, but the saved order lacks its delivery. Stop the seller, restore `seller/`, `transport/` and `wire-journal/` from one consistent copy and start again. The buyer's retry then returns the one delivery. If another order claimed the hash first, this check has no entry for the second order under that hash. |
 
 If the buyer sent another amount to this seller after the commitment, the history check keeps the order
 open even when the transfer is listed. The only exception is a verified payment for another order.
-The other reasons in the table keep the order open until a person settles it.
+The other transfer refusals keep the order open until a person settles it.
 
-`dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
+`delivery-record-missing` is a startup warning only. Do not ask for another payment. Restoring the whole
+`seller/` directory from the good copy also restores its review list, removing the warning added after that copy.
+If the list was kept, starting again and replaying the completed answer leave the row in place. After checking
+the delivery, remove just that transfer from the order's file with the seller stopped, or remove the file if
+it was the only transfer. Leave any other entries intact.
+
+`dacs-seller status` lists these payments in its `payments-to-check` section, oldest first.
+`dacs-seller doctor` shows the same nonempty list without changing its verdict.
 
 ```text
 payments-to-check: ok
@@ -2723,6 +2734,8 @@ another amount can end only while its record lists that transfer and the history
   its first 8 transfers, and its rows then end with `order-limit-reached`.
 - The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
   the bound of a report, and `unreadable{<cause>}` for a directory or record it cannot read.
+  A bad record leaves the other readable rows visible. A startup check that cannot read an order or
+  record its warning names the order and hash on stderr and continues with the next payment.
 - The records are private files in `<dataDirectory>/seller/payments-to-check/`, one for each order. A
   record that cannot be saved or removed prints one line `seller-payments: <diagnostic>` to stderr with
   code `seller_payment_record_failed` and changes no answer. When the removal fails and the payment is
