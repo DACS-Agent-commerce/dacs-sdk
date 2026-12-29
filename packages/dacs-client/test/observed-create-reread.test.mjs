@@ -177,7 +177,7 @@ for (const missing of ['first', 'second']) test('filed CREATE keeps its original
   await second.capability.close();
 });
 
-for (const fault of ['disagree', 'missing transaction', 'failed read', 'changed connection']) {
+for (const fault of ['disagree', 'wrong height', 'missing transaction', 'failed read', 'changed connection']) {
   test('an observed CREATE needs two matching blocks on one connection: ' + fault, async t => {
     const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
     const path = join(directory, 'node2-transport.sqlite');
@@ -188,6 +188,7 @@ for (const fault of ['disagree', 'missing transaction', 'failed read', 'changed 
     const second = connect(), rows = async () => [await journal.get(key()), await journal.get(second.laneKey)];
     setHash(fresh, block => {
       if (fault === 'failed read') return { result: 500, response: null };
+      if (fault === 'wrong height') block.number = BLOCK + 1;
       if (fault === 'missing transaction') block.content.ordered_transactions = [first];
       if (fault === 'changed connection') {
         const original = second.owner.getContext;
