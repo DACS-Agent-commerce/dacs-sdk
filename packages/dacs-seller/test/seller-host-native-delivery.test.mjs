@@ -1576,6 +1576,32 @@ test('a stop after permit consumption but before saving submission keeps the pai
   assert.equal(w.createsAt(address), 1);
 });
 
+// A fresh paid order keeps its first valid answer, including when the
+// application would generate a different answer on every call.
+for (const schemaUrl of [true, false]) for (const restart of [false, true]) {
+  test(`a changing producer delivers only the first paid text once (schema=${schemaUrl}, restart=${restart})`, async (t) => {
+    const paid = [];
+    let calls = 0;
+    const w = await world(t, { schemaUrl, deliverableProducer: (input) => {
+      const value = report({ body: [`TEST report, answer ${String(++calls).padStart(8, '0')}`] })(input);
+      if (input.settlementId !== 'demos:' + '0'.repeat(64)) paid.push(core.canonicalize(value));
+      return value;
+    } });
+    const p = await w.purchase(), tx = p.pay(), address = `dacs4:deliverable:${p.jobId}`;
+    for (const claim of ['first', 'second', 'repeat']) {
+      if (restart && claim !== 'first') await w.restart();
+      const answer = await p.claim(tx);
+      assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
+      assert.equal(paid.length, 1, claim);
+      assert.equal(answer.delivery.contentHash, core.sha256Hex(paid[0]), claim);
+      assert.deepEqual(w.effects.deliverySubmit, [address], claim);
+      assert.equal(core.canonicalize(w.writtenAt(address)), paid[0], claim);
+      assert.equal(w.node.submissionsOf(w.signedCreate(address).hash), 1, claim);
+      assert.equal(w.createsAt(address), 1, claim);
+    }
+  });
+}
+
 // On a payment from an older seller the original text may already be lost.
 // Preserve both schema variants and the original hold and recovery checks.
 test('a producer that answers differently on every call holds the paid order, and once corrected the bytes it prepared are delivered once, also after a restart', async (t) => {
