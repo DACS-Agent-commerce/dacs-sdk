@@ -120,8 +120,9 @@ export interface StorageWriteClosingBlock {
 }
 
 export interface StorageWriteFateInput {
-  /** Only a seller's own storage write can use a drop with a searched, missing body in its signed window. */
+  /** Opt in only for the seller's own write or the buyer's retained payment with a complete dispatch history. */
   readonly sellerWrite?: boolean;
+  readonly buyerPayment?: boolean;
   /** Read every height again except an explicitly authorized timeout prefix. Compare with retained blocks. */
   readonly fresh?: boolean;
   /** A locked signed scan may resume only a previously timed-out fresh read. */
@@ -265,7 +266,7 @@ function searchedNotFound(transaction: unknown, throughBlock: number | undefined
     );
 }
 
-/** Paired replies for the same seller hash. A drop is a node-local observation, never a proof by itself. */
+/** Paired replies for the same hash. A drop is a node-local observation, never a proof by itself. */
 export function sellerWriteDroppedThrough(status: unknown, transaction: unknown, head: number): boolean {
   return rpcEnvelope(status, 200, (extra: unknown) => extra === null || extra === "") &&
     hasOwnMembers(status.response, ["state"]) && status.response.state === "dropped" &&
@@ -366,6 +367,7 @@ export function proveNeverExecuted(input: StorageWriteFateInput): Promise<Storag
 /** Journal recovery can retain checked blocks under its wallet lease. */
 export async function checkStorageWriteFate({
   sellerWrite,
+  buyerPayment,
   fresh,
   timeoutProgress,
   progressJournal,
@@ -446,6 +448,7 @@ export async function checkStorageWriteFate({
     }
     const status = await reply("getTransactionStatus", "state");
     if (completedWindow && head !== undefined) {
+      // A drop can pass the paired check below, but never saves a completed scan for a retry.
       const through = decodeDemosUnknownTransactionStatus(status)?.checkedThroughBlock;
       if (through == null || through < head) completedWindow = undefined;
     }
@@ -700,9 +703,10 @@ export async function checkStorageWriteFate({
     // starts at the anchor and repeats the whole close and both hash reads.
     completedWindow = retry;
     const own = await ownReplies(listing, end, head);
-    const absent = listing.length === 0 && absentThrough(own.status, own.body, head, false);
-    if (!absent) completedWindow = undefined;
-    const unknown = absent || (listing.length === 0 && sellerWrite === true && sellerWriteDroppedThrough(own.status, own.body, head));
+    const absent = ({ status, body }: typeof own, through: number) => absentThrough(status, body, through, false) ||
+      ((sellerWrite === true || buyerPayment === true) && sellerWriteDroppedThrough(status, body, through));
+    const unknown = listing.length === 0 && absent(own, head);
+    if (!unknown) completedWindow = undefined;
     signal.throwIfAborted();
     if (!unknown && (knownNode(atStart.version)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
       blocks.forget();
@@ -751,6 +755,15 @@ export async function checkStorageWriteFate({
         reply.response.some((row) => isRecord(row) && typeof row.hash === "string" &&
           historyHash(row.hash) === historyHash(hash) && (unknown || row.status !== BODY_FAILED))) {
       throw unproven(`the node contradicts itself: its history names ${hash}, but its status, body and blocks do not show that it ran`);
+    }
+    // The buyer still holds the lane. A pending or included payment during the history read defeats absence.
+    if (buyerPayment === true && unknown) {
+      const last = await answered("getLastBlockNumber", {});
+      if (!isNonNegativeBlockNumber(last) || last < headAfter || !absent(await ownReplies(listing, end, last), last)) {
+        throw unproven("the final payment status and body do not confirm absence");
+      }
+      const final = await readBoundedBuild(connection);
+      if (final.build !== atStart.build || final.version !== atStart.version) throw changed("the payment node build changed");
     }
     return NEVER_EXECUTED;
   }

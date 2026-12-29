@@ -10,6 +10,8 @@ import { fullWindow } from '../wallet/create-end.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
+const warning = record => record?.observation?.reason === 'transaction state is dropped'
+  ? 'The payment may have been sent. Do not pay again. Use verify_deal to check the original payment.' : waiting;
 const ended = 'The chain shows this payment cannot run. Use cancel_wallet_handoff before preparing a new purchase.';
 
 export function paymentWindow(context, { retainedRows, coordinates, ops, namedElsewhere, sameTransferElsewhere, move, atomic }) {
@@ -91,7 +93,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
   function decide(operation, result, proof, record) {
     const hash = result.txHash;
     const complete = proof?.snapshot && current(operation, hash) === proof.snapshot;
-    if (proof) result.nextStep = complete ? ended : proof.reason ? `${waiting} Transaction ${hash}: ${proof.reason}.` : waiting;
+    if (proof) result.nextStep = complete ? ended : proof.reason ? `${warning(result)} Transaction ${hash}: ${proof.reason}.` : warning(result);
     const next = complete ? move(operation, 'payment_uncertain', { txHash: hash, reason: ended }) : operation;
     record(result);
     return { operation: next, verification: { outcome: complete ? 'never_executed' : 'awaiting_inclusion', ...result } };
@@ -122,7 +124,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const record = coords.observation;
     if (record?.txHash === coords.reportedTxHash && record?.nextStep === ended && record.consumedByHash === undefined) return { next: ended };
     if (!record || ['pending', 'not-found', 'unavailable'].includes(record.observation?.status)) {
-      return payment ? { next: `${waiting} ${payment.message}`, unconfirmedPayment: payment } : { next: waiting };
+      return payment ? { next: `${warning(record)} ${payment.message}`, unconfirmedPayment: payment } : { next: warning(record) };
     }
     return null;
   }

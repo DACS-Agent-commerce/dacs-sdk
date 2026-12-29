@@ -149,6 +149,86 @@ test('recheck leaves a different lane or an uncertain dispatch history on hold',
   await held();
 });
 
+function reportDrop({ chain, request }) {
+  const blocks = new Set();
+  chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    if (message === 'getTransactionStatus' && data.hash === request.hash)
+      return { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false };
+  };
+  return blocks;
+}
+
+test('a permanently dropped payment waits through restart and every window block before the next signature', async t => {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, cancel, request } = world;
+  const blocks = reportDrop(world);
+  const held = async () => {
+    const { verification } = await w.recheck(p);
+    assert.equal(verification.outcome, 'awaiting_inclusion');
+    assert.match(verification.nextStep, /may have been sent.*do not pay again/i);
+    assert.ok((await rows()).every(row => row.stage === 'broadcast-answered'));
+    await staysLocal(world);
+  };
+  chain.later(10);
+  await held();
+  assert.ok((await rows()).every(row => row.closing === undefined));
+  chain.later(1);
+  await held();
+  for (const row of await rows()) {
+    assert.equal(row.closing.block.number, 111);
+    assert.equal(row.closing.build, '1.0.0-rc.33');
+  }
+  await w.restart();
+  chain.later(15);
+  await held();
+  blocks.clear();
+  chain.later(1);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height), `missing block ${height}`);
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.hash === request.hash));
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.equal(w.sends(), 0);
+  const next = await w.issue('TEST-next', { createNonce: 2 });
+  const signed = await signPayment(w, next, { change: { reference_block: chain.head } });
+  assert.notEqual(signed.hash, request.hash);
+  const relay = openPaymentRelay(w.durable, { nonce: () => 2 });
+  try {
+    const lease = await leasePayment(relay, signed);
+    await releasePayment(relay, signed, lease);
+    assert.deepEqual([relay.confirms, relay.broadcasts], [[], []]);
+  } finally { await relay.transport.close(); }
+});
+
+test('a dropped payment later found in a window block settles the original handoff once', async t => {
+  const world = await issued(t, 'broadcast-started'), { w, p, chain, request, rows } = world;
+  reportDrop(world);
+  chain.later(11);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.ok((await rows()).every(row => row.closing.block.number === 111));
+  chain.reply = () => undefined;
+  chain.record(request.tx, 'confirmed', 108);
+  chain.number = w.chainNonce = 2;
+  const { operation, verification } = await w.recheck(p);
+  assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', request.hash]);
+  assert.ok((await rows()).every(row => row.stage === 'observed'));
+  for (const type of ['payment_handoff', 'settled_verified']) assert.equal(w.history(p).filter(event => event.type === type).length, 1);
+  assert.equal(w.sends(), 0);
+});
+
+test('a drop for the reported handoff cannot clear another signature that may have been sent', async t => {
+  const world = await signedTwice(t, 'held'), { w, p, first, chain, outcome, cancel } = world;
+  reportDrop(world);
+  await w.recordPasses(first.tx, [['p9', 'signed'], ['p9', 'dispatch-started'], ['p9', 'dispatch-unknown']], { operationId: 'TEST-sent' });
+  for (const blocks of [11, 16, 40]) {
+    chain.later(blocks);
+    assert.equal(await outcome(), 'awaiting_inclusion');
+  }
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), { code: 'unresolved_payment' });
+  assert.equal(w.sends(), 0);
+});
+
 async function staysLocal({ w, scope, request }) {
   const grants = createReopenGrants();
   const relay = openPaymentRelay(w.durable, { nonce: () => 1, reopenGrants: { consume: grants.consume } });
