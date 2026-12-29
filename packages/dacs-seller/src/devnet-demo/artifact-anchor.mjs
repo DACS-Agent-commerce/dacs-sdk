@@ -21,8 +21,8 @@ import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { keepVetCleanupReads } from './vet-cleanup-read.mjs';
-import { canonicalize, contentHash, demosReceiptMatchesProjection, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
-import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_RECEIPT, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
+import { canonicalize, contentHash, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef, originalReceipt } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { createAnchorProjectionChecker, keptCreates, projectionShapeAdmitted, savedSignatureDomainEntries, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -383,17 +383,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
       return {status:verdict==='indeterminate'?'indeterminate':'rejected',reason:`native demo receipt is ${verdict}`,noResend:true};
     }
-    // A later signature must leave the verified journal receipt and its cache key unchanged.
-    let receipt=record.receipt;
-    if(retained.stage==='verified'&&retained.receipt&&record.demosEvidence?.finalityProofHash
-      &&['demos-bft-write-proof-v1',DEMOS_SR2_FIXTURE_RECEIPT.evidenceKind].includes(receipt.evidence.kind)) {
-      const saved=JSON.parse(Buffer.from(retained.receipt.evidence.value,'base64url').toString('utf8'));
-      if(typeof saved.finalityProofHash==='string'&&saved.finalityProofHash!==record.demosEvidence.finalityProofHash) {
-        if(!demosReceiptMatchesProjection(retained.receipt,receipt,saved.finalityProofHash,record.demosEvidence.finalityProof))
-          fail('invalid','saved receipt differs from current authenticated evidence');
-        receipt=retained.receipt;
-      }
-    }
+    const receipt=originalReceipt(retained,record);
+    if(!receipt) fail('invalid','saved receipt differs from current authenticated evidence');
     const complete={...retained,stage:'verified',hash,receipt:clone(receipt),signedProjection:projection};
     const key=keyFor(input.logicalAddress);
     try { await journal.put(key,complete); }
