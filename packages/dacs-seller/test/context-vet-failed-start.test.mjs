@@ -5,7 +5,7 @@ import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL } from './helpers/seller-node-wallet-world.mjs';
-import { installFactoryStandIns } from './helpers/cli-start-factory-stand-ins.mjs';
+import { installFactoryStandIns, sellerAgentCalls } from './helpers/cli-start-factory-stand-ins.mjs';
 
 installFactoryStandIns();
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
@@ -14,7 +14,7 @@ const { nativeWalletLaneKey } = await import('@kynesyslabs/dacs-client/wallet/ef
 
 // Pause before cleanup saves its proof. Change just the evidence
 // under test, then let the same host read it again before returning the place.
-async function failedStart(t, kind, pause = false) {
+async function failedStart(t, kind, pause = false, payment = null) {
   const nonce = kind === 'nonce';
   let keys = 0;
   const w = await purchaseWorld(t, {
@@ -24,6 +24,10 @@ async function failedStart(t, kind, pause = false) {
   w.manual.answer = () => { w.node.nonce++; return true; };
   let running = await w.start();
   const jobId = running.buyer.newJobId();
+  if (payment) {
+    const agent = await sellerAgentCalls().at(-1).result, original = agent.holdsRecordedPayment;
+    t.mock.method(agent, 'holdsRecordedPayment', id => id === jobId ? payment() : original(id));
+  }
   const store = work => {
     const db = new Database(join(w.dataDirectory, 'transport', 'transport.sqlite'));
     try { return work(db); } finally { db.close(); }
@@ -61,7 +65,7 @@ async function failedStart(t, kind, pause = false) {
     if (freed) assert.deepEqual([row.compensation.proof, row.cleanup.releasePending], ['no-effect', false]);
     return row.vetAddresses.seller;
   });
-  const address = check(pause ? 0 : 1);
+  const address = check(pause || payment ? 0 : 1);
   const journal = async (file, work) => {
     const handle = openDurableWalletJournal({ path: join(w.dataDirectory, file), mode: 'open' });
     try { return await work(handle); } finally { handle.close(); }
@@ -120,8 +124,40 @@ async function failedStart(t, kind, pause = false) {
     await journal(COMPOSITION_JOURNAL, handle => handle.withOwnedOrAcquiredLane(lane, () => handle.appendUnderLock(lane, key, record)));
     running = await w.start();
   };
-  return { lines, refusal, sign, end, replay, held, limit, addHistory };
+  return { lines, refusal, sign, end, replay, held, limit, addHistory, check, retry: () => running.abortJob(jobId) };
 }
+
+test('an ordinary purchase makes no failed-start payment read and signs and sends its five writes once', async t => {
+  const w = await purchaseWorld(t), running = await w.start(), { buyer } = running;
+  const agent = await sellerAgentCalls().at(-1).result;
+  const recorded = t.mock.method(agent, 'holdsRecordedPayment');
+  const { jobId } = await buyer.agree(buyer.newJobId());
+  assert.equal(recorded.mock.callCount(), 0);
+  assert.equal((await buyer.commit(jobId)).body.status, 'committed');
+  assert.equal((await buyer.pay(jobId)).body.status, 'payment-evidenced');
+  assert.deepEqual([w.signatures.length, w.node.confirms.length, w.node.broadcasts.length], [5, 5, 5]);
+});
+
+test('a first Vet fee refusal cannot end a failed start with a recorded payment', async t => {
+  let reads = 0;
+  const f = await failedStart(t, 'policy', false, () => { reads++; return true; });
+  assert.equal(reads, 1);
+  assert.deepEqual(await f.retry(), { code: 'compensating' });
+  assert.equal(reads, 2);
+  f.check(0);
+});
+
+test('a first Vet fee refusal waits for a definite payment answer on each cleanup pass', async t => {
+  let answer = () => { throw new Error('payment record unreadable'); };
+  const f = await failedStart(t, 'policy', false, () => answer());
+  answer = () => null;
+  assert.deepEqual(await f.retry(), { code: 'compensating' });
+  f.check(0);
+  answer = () => false;
+  assert.deepEqual(await f.retry(), { code: 'aborted' });
+  f.check(1);
+  await f.replay();
+});
 
 test('a final policy refusal frees the first Vet place once across restart and replay', async t => {
   const f = await failedStart(t, 'policy');

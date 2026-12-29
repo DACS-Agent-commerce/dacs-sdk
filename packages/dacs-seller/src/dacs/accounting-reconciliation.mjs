@@ -10,7 +10,7 @@ import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { storedCause } from './seller-admission-transaction.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
 
-const UNPAID_ROUTES = [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature];
+const UNPAID_ROUTES = [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature, PATHS.payments];
 const MISMATCH_CODE = 'kit_journal_accounting_mismatch';
 // A plan is built again when a row or allocation moved after it was read; the store has one writer, so a repeat is rare.
 const MAX_PLAN_ATTEMPTS = 3;
@@ -75,7 +75,7 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
         if (!jobId || (charge && charge.state !== 'refused') || !db.prepare(`SELECT 1 FROM kit_slot_retirements r JOIN kit_allocations a ON a.jobId = r.job
           JOIN kit_job_owners o ON o.job = r.job WHERE r.job = ? AND r.job_retired = 1 AND r.context_retired = 1
           AND o.closed = 1 AND a.state = 'released'
-          AND NOT EXISTS (SELECT 1 FROM kit_payment_transactions WHERE jobId = r.job)
+          AND (NOT EXISTS (SELECT 1 FROM kit_payment_transactions WHERE jobId = r.job) OR EXISTS (SELECT 1 FROM kit_unpaid_keys WHERE jobId = r.job))
           AND NOT EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND route = ? AND state <> 'refused')`).get(jobId, PATHS.payments)
           || !unpaidOperation(jobId, nonce.operationId)) throw error;
         if (!held.has(jobId)) process.stderr.write(`Seller order ${JSON.stringify(jobId)} held. Restore its saved request line and index from a verified backup and restart.\n`);

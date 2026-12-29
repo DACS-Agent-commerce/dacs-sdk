@@ -566,6 +566,7 @@ export function composeSellerApproval({mode,policy,manual}){
     return lists.flat();
   };
   const signing=mode==='policy'?policy:manual;
+  if(signing?.filingApprovals)approve.filingApprovals=signing.filingApprovals;
   if(typeof signing?.releaseUnsent==='function')approve.releaseUnsent=signing.releaseUnsent;
   if(mode==='policy'&&typeof policy?.reconcile==='function')approve.reconcile=policy.reconcile;
   return approve;
@@ -1321,6 +1322,7 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       .map(row=>({request:row.request,approvalHash:row.approvalHash,...(confirmed.has(row.approvalHash)||row.outcome==='spent'?{confirmed:true}:{}),
         ...(row.neverRuns?{neverRuns:true,...(Number.isSafeInteger(row.referenceBlock)?{referenceBlock:row.referenceBlock}:{})}:row.closingBlock?{closing:true}:{})}));
   };
+  approve.filingApprovals=()=>parsePolicyLedger(readFileSync(evidencePath,'utf8')).rows;
   Object.assign(approve,{authorizeRetained,authorizeRetainedWaived,openRetained,reopenRetained,confirmRetained,confirmManualRetained,settleById,approvedCreateRequests});
   // The anchor's reader proves inclusion of this request's retained CREATE. Uncertain reads keep its approval held.
   // A fresh ledger read and completion under one lock make repeated recovery idempotent; it never resends. It releases

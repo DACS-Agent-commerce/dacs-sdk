@@ -864,7 +864,9 @@ describe("verifySellerPaymentIntake", () => {
   it.each([
     ["hash", { txHash: "cc".repeat(32) }, "demos-transfer-party-or-identity-mismatch"],
     ["payer", { payer: "cc".repeat(32) }, "demos-transfer-party-or-identity-mismatch"],
-    ["payee", { payee: "cc".repeat(32) }, "demos-transfer-party-or-identity-mismatch"],
+    ["payee", { payee: "cc".repeat(32) }, "demos-transfer-payee-mismatch"],
+    ["payer and payee", { payer: "cc".repeat(32), payee: "cc".repeat(32) }, "demos-transfer-payee-mismatch"],
+    ["hash and payee", { txHash: "cc".repeat(32), payee: "cc".repeat(32) }, "demos-transfer-party-or-identity-mismatch"],
     ["amount", { amountOs: "NaN" }, "payment-amount-mismatch"],
     ["early inclusion", { includedAt: 0 }, "payment-before-finalized-commitment"],
     ["late inclusion", { includedAt: Number.MAX_SAFE_INTEGER }, "payment-after-deadline"],
@@ -1051,12 +1053,15 @@ describe("verifySellerPaymentIntake", () => {
   });
 
   it.each([
-    ["payer", "cc".repeat(32), "bb".repeat(32)], ["payee", "aa".repeat(32), "cc".repeat(32)], ["payer (no account address)", "nobody", "bb".repeat(32)],
-  ])("rejects a transfer with an unreadable amount and another %s than this order's", async (_account, payer, payee) => {
+    ["payer", "cc".repeat(32), "bb".repeat(32), "demos-transfer-party-or-identity-mismatch"],
+    ["payee", "aa".repeat(32), "cc".repeat(32), "demos-transfer-payee-mismatch"],
+    ["payer (no account address)", "nobody", "bb".repeat(32), "demos-transfer-party-or-identity-mismatch"],
+    ["payee (no account address)", "aa".repeat(32), "nobody", "demos-transfer-party-or-identity-mismatch"],
+  ])("rejects a transfer with an unreadable amount and another %s than this order's", async (_account, payer, payee, reason) => {
     const ctx = makeContext("pay-dem");
     ctx.demosObservation = { status: "unavailable", code: "amount-unreadable", payer, payee };
     await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toEqual({
-      disposition: "rejected", fulfilment: "none", reason: "demos-transfer-party-or-identity-mismatch",
+      disposition: "rejected", fulfilment: "none", reason,
     });
   });
 

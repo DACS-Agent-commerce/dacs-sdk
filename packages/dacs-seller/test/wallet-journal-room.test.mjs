@@ -17,6 +17,13 @@ const { openSignLineWorld, sellerFiles, openLines, signLines } = await import('.
 const { losingNode, passWindow, spendNumber } = await import('./helpers/lost-write-node.mjs');
 const { evidenceAt } = await import('./helpers/effect-path-controls.mjs');
 const { signInPass } = await import('../src/devnet-demo/wallet-signature-pass.mjs');
+const { buyer } = await import('./helpers/protocol-fixture.mjs');
+const { canonicalize, sha256Hex } = await import('@kynesyslabs/dacs');
+const { EXECUTION_WINDOW_BLOCKS } = await import('@kynesyslabs/dacs/substrate');
+const { commitmentSweep } = await import('../src/devnet-demo/commitment-sweep.mjs');
+const { fullWindowEnd, historyFor } = await import('../src/devnet-demo/journal-filing.mjs');
+const { signedHistoryReader } = await import('../src/devnet-demo/signed-judge.mjs');
+const { compactUnpaidDispatch } = await import('../src/devnet-demo/unpaid-dispatch.mjs');
 
 const JOURNAL_FULL = 'seller_wallet_journal_full';
 // One order with no delivery evidence: four writes of six rows, each with eighteen rows kept for it.
@@ -429,6 +436,145 @@ test('a lost Listing and a reopened commitment each need their own proof before 
   shop.returned(2, PATHS.commitments);
   for (const index of [2, 1]) assert.equal((await shop.deliver(index)).status, 'present');
   assert.deepEqual(shop.counts(), { signed: 11, sent: 11 });
+});
+
+// The seller has proved the order unpaid. Model that caller's saved mark and
+// returned slots here, after the wallet itself proved and replaced the lost CREATE.
+async function unpaidShop(t, lost) {
+  let at = T0;
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const shop = await roomShop(t, { node, deliveryEvidence: true, manualOperator: () => true,
+    options: { ...windowDeployment(t), clock: { now: () => at } } });
+  const { world } = shop, empty = journalRows(world.directory), idle = shop.report();
+  assert.equal(shop.accept(1), true);
+  const need = minus(setAside(shop.report()), setAside(idle));
+  assert.deepEqual(need.map(store => store.rows), [90, 5, 10]);
+  keepClosedBlocks(node);
+  for (const name of ['buyerVet', 'sellerVet', 'commitment']) {
+    const write = () => shop.write(1, name);
+    if (name === lost) {
+      const control = losingNode(world);
+      const first = await write();
+      assert.equal(first.status, 'indeterminate', JSON.stringify(first));
+      control.next = 'lands';
+      at += 600_000;
+      await passWindow(node, async () => {
+        const closing = await write();
+        assert.equal(closing.status, 'indeterminate', JSON.stringify(closing));
+      });
+    }
+    const answer = await write();
+    assert.equal(answer.status, 'present', JSON.stringify(answer));
+    if (name === 'sellerVet') for (const route of [PATHS.context, PATHS.proposals]) shop.returned(1, route);
+  }
+  shop.returned(1, PATHS.commitments);
+  const writes = lost ? 4 : 3;
+  assert.deepEqual(shop.counts(), { signed: writes, sent: writes });
+  const artifacts = world.session.artifactJournal;
+  const [key, row] = (await artifacts.entries()).find(([, value]) => value.input?.artifactKind === 'FinalityCommitmentRecord');
+  const proof = { scope: sha256Hex(jobId(1)), closingBlock: { number: 200, hash: node.blockHash(200), account: 1,
+    build: '1.0.0-rc.33 [[true,null],[null,null]]' }, head: 216, first: 1, last: 1 };
+  await artifacts.put(key, { ...row, unpaidClose: { ...proof, digest: sha256Hex(canonicalize(proof)) } });
+  shop.finish(1);
+  const measure = () => written(empty, journalRows(world.directory));
+  t.diagnostic('room ' + JSON.stringify({ lost, need, idle: idle.stores, before: measure(), active: shop.report().stores }));
+  return { shop, world, measure };
+}
+
+async function unpaidPass(world, current) {
+  const { transport, artifactJournal: artifacts } = world.session;
+  let result, failure;
+  const sweep = commitmentSweep(artifacts, async (key, row) => {
+    try {
+      result = await compactUnpaidDispatch({ transport, artifacts, key, row, seller: world.signer.claim,
+        buyer: buyer.claim, owner: row.signedProjection.content.from, current });
+    } catch (error) { failure = error; }
+  }, new Map());
+  await sweep(false);
+  if (failure) throw failure;
+  return result;
+}
+
+async function savedOrder(world) {
+  const { transport, artifactJournal } = world.session;
+  const source = transport.journal;
+  for (const journal of [source, artifactJournal]) assert.ok(journal.usage(() => null).rows.every(row => !row.archived));
+  return { entries: await source.entries(), artifacts: await artifactJournal.entries() };
+}
+
+for (const lost of [null, 'commitment', 'sellerVet']) {
+  test(`an unpaid order${lost ? ' with a replaced ' + lost : ''} keeps only the necessary passes, also after both journals reopen`, async t => {
+    const { shop, world, measure } = await unpaidShop(t, lost);
+    const before = await savedOrder(world), counts = shop.counts(), room = shop.report().stores;
+    const retained = lost ? 12 : 6;
+    assert.equal(room[0].rowsUsed, retained + 12);
+    const original = before.artifacts.find(([, row]) => row.supersedes);
+    assert.equal(!!original, !!lost);
+    const keep = ([key, record]) => !key.startsWith('eb/') || record.operationId === original?.[0];
+    for (const restart of [false, true]) {
+      if (restart) await shop.restart();
+      let checked = 0;
+      assert.equal(await unpaidPass(world, () => { checked++; return false; }), false);
+      assert.equal(checked, 1, 'stopped at the final check before commit');
+      assert.deepEqual(await savedOrder(world), before);
+      assert.deepEqual(shop.report().stores, room);
+    }
+    assert.equal(await unpaidPass(world, () => true), true);
+    const after = await savedOrder(world), reduced = shop.report().stores;
+    t.diagnostic('shortened ' + JSON.stringify({ lost, after: measure(), active: reduced }));
+    assert.equal(reduced[0].rowsUsed, retained);
+    assert.equal(reduced[0].rowsFree, room[0].rowsFree + 12);
+    assert.deepEqual(reduced.slice(1), room.slice(1));
+    assert.deepEqual(after.artifacts, before.artifacts);
+    assert.deepEqual(after.entries.filter(keep), before.entries.filter(keep));
+    for (const restart of [false, true]) {
+      if (restart) await shop.restart();
+      assert.equal(await unpaidPass(world, () => assert.fail('already shortened')), true);
+      const saved = await savedOrder(world);
+      assert.deepEqual(saved, after);
+      assert.deepEqual(shop.report().stores, reduced);
+      const readSigned = signedHistoryReader([...saved.entries, ...saved.artifacts]);
+      const history = id => saved.entries.filter(([key, row]) => key.startsWith('eb/') && row.operationId === id)
+        .map(([key, facts]) => ({ key, facts }));
+      for (const [key, row] of saved.artifacts.filter(([key]) => key.startsWith('demo/artifact/'))) {
+        const operation = row.supersedes ? 'demo/replacement/' + row.supersedes.hash : key;
+        const passes = history(operation);
+        assert.deepEqual(passes.map(({ facts }) => facts.state), ['signed', 'observed']);
+        assert.deepEqual(readSigned(passes[0].facts), row.signedProjection);
+        assert.equal(passes[1].facts.audit.hash, row.hash);
+        if (!row.supersedes) continue;
+        const old = new Map(saved.entries).get('devnet/native-transfer/' + row.supersedes.hash);
+        assert.equal(history(key).length, 6);
+        const reference = historyFor(history(key), readSigned, old.signedTransaction, key, old.networkBinding);
+        assert.equal(fullWindowEnd(old, reference), true);
+      }
+      assert.deepEqual(shop.counts(), counts);
+    }
+  });
+}
+
+test('a replaced CREATE without its full closing proof keeps all four histories across reopen', async t => {
+  const { shop, world } = await unpaidShop(t, 'commitment');
+  const { artifacts } = await savedOrder(world);
+  const prior = artifacts.find(([, row]) => row.supersedes)[1].supersedes;
+  const key = 'devnet/native-transfer/' + prior.hash;
+  const old = await world.session.transport.journal.get(key);
+  const number = old.signedTransaction.content.reference_block + EXECUTION_WINDOW_BLOCKS - 1;
+  for (const change of [
+    { closing: { block: old.closing.block } },
+    { closing: { ...old.closing, block: { ...old.closing.block, number } }, failure: { ...old.failure, blockNumber: number } },
+    { storageWriteReferenceBlock: old.closing.block.number },
+  ]) {
+    await world.session.transport.journal.put(key, { ...old, ...change });
+    const before = await savedOrder(world), room = shop.report().stores;
+    assert.equal(room[0].rowsUsed, 24);
+    for (const restart of [false, true]) {
+      if (restart) await shop.restart();
+      assert.equal(await unpaidPass(world, () => assert.fail('cannot commit without proof')), false);
+      assert.deepEqual(await savedOrder(world), before);
+      assert.deepEqual(shop.report().stores, room);
+    }
+  }
 });
 
 test('an order whose write keeps stopping takes no room of another paid order', async (t) => {

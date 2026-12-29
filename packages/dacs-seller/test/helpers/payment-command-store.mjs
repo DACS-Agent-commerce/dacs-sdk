@@ -36,6 +36,7 @@ const imports = {
   PAYMENT_IN_PROGRESS: { status: 'held', reason: 'payment_in_progress' },
   createRefusalDiagnostics: () => () => null, writeDiagnosticLine: undefined, boundedCall: (fn) => Promise.resolve(fn()),
   COSIGNATURE_ANSWER: undefined, isFinalPaymentAnswer: undefined, paymentTxHash: undefined, signSessionAnswer: undefined,
+  LatePaymentRefusal: class LatePaymentRefusal extends Error {},
 };
 const modules = new Map();
 function source(path) {
@@ -46,7 +47,7 @@ const commands = source('../../src/dacs/seller-delegated-command.mjs');
 const collaborators = new SyntheticModule(Object.keys(imports), function initialize() {
   for (const [name, value] of Object.entries(imports)) this.setExport(name, value);
 });
-const sources = new Set(['./seller-delegated-payment-rows.mjs', './seller-resume-rows.mjs', './final-command-refusal.mjs', './stored-payment-suspension.mjs', './commitment-replay.mjs']);
+const sources = new Set(['./seller-delegated-payment-rows.mjs', './seller-resume-rows.mjs', './final-command-refusal.mjs', './stored-payment-suspension.mjs', './commitment-replay.mjs', './refused-payment-reports.mjs']);
 const answers = source('../../src/dacs/delegated-answer.mjs');
 const link = (path) => sources.has(path) || path === './payment-suspension.mjs' ? source(`../../src/dacs/${path.slice(2)}`) : collaborators;
 await commands.link(link);

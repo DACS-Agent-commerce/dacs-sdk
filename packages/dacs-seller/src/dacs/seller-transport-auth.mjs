@@ -263,6 +263,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     CREATE INDEX IF NOT EXISTS kit_reservations_buyer_at ON kit_reservations(buyer, at);
     CREATE INDEX IF NOT EXISTS kit_reservations_job ON kit_reservations(jobId);
     CREATE TABLE IF NOT EXISTS kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT NOT NULL, operationId TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS kit_late_payment_reports (jobId TEXT NOT NULL, tx TEXT NOT NULL, binding TEXT NOT NULL, reason TEXT, PRIMARY KEY(jobId, tx));
+    DROP INDEX IF EXISTS kit_late_payment_open;
+    CREATE INDEX IF NOT EXISTS kit_pending_late_reports ON kit_late_payment_reports(jobId, tx) WHERE reason IS NULL;
     CREATE TABLE IF NOT EXISTS kit_terminal_closures (jobId TEXT PRIMARY KEY, state TEXT NOT NULL, observedAt INTEGER NOT NULL,
       source TEXT NOT NULL CHECK (source IN ('cleanup', 'effect-path', 'session-observer')));
     CREATE INDEX IF NOT EXISTS peer_effect_jobs_job ON peer_effect_jobs(job);`);
@@ -412,10 +415,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     }
   };
   const terminalForReclamation = jobId => sessionEnded(jobId) && !awaitsFinalCheck(jobId) && deliveredOrUnpaid(jobId);
-  // An unpaid order has no payment step and no recorded payment. A completed, open, ended or unreadable one is no such proof.
-  const neverPaid = (jobId, seller) => {
-    const payment = wireOperationView({ jobId, seller, path: PAYMENT });
-    return payment?.state === 'none' && payment.delivered !== true && holdsPayment(jobId) === false;
+  // An unpaid order has no payment step and no recorded payment. An ended step needs the watcher's saved rejections, which the
+  // retirement compares again. A completed, open or unreadable step is no such proof.
+  const neverPaid = ({ jobId, seller, reports }) => {
+    let payment;
+    try { payment = wireOperationView({ jobId, seller, path: PAYMENT }); } catch { /* Still read the seller record. */ }
+    return holdsPayment(jobId) === false
+      && (payment?.state === 'none' || (payment?.state === 'ended' && reports?.view?.state === 'ended'))
+      && payment.delivered !== true;
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {
@@ -597,7 +604,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   function retireUnpaidOrder(job, time) {
     return immediate(() => {
       let order, unpaid = false;
-      try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(job, order.seller); } catch { /* An unreadable order stays held. */ }
+      try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(order); } catch { /* An unreadable order stays held. */ }
       finalCheck = job;
       try { retireSlotsWithin(time, job, { capacity: true, jobs: [] }); } finally { finalCheck = null; }
       if (!reservationLedger.jobRetiredWithin(job)) return undefined;
@@ -763,13 +770,16 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     close: () => db.close(),
   };
   storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
-    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }));
+    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations,
+    // A failed start has no watcher proof, so only an absent payment can release it.
+    neverPaid: (jobId, seller) => neverPaid({ jobId, seller }), delegatedKeys }));
   return store;
 }
 
 /**
  * The one SQLite owner behind a store that `createSellerTransportStore` returned: `{ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits,
- * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }`, where `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
+ * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, neverPaid, delegatedKeys }`. `neverPaid(jobId, seller)` requires
+ * both an absent payment operation and no recorded payment. `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
  * limits the ledger enforces at issue. `sessionState({ jobId }, source)` is the one observation adapter: it answers a job's closure, else the
  * port's synchronous DACS-5 name or null, and keeps a terminal name (the closure and the capacity's release) with the work that saw it or,
  * when that work is refused, fails or rolls back, in a transaction of its own before the answer leaves. `terminalSession(jobId)` is the

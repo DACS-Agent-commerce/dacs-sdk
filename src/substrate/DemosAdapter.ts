@@ -119,6 +119,7 @@ const WRITE_ONCE_VISIBILITY_TIMEOUT_MS = 120_000;
 const WRITE_ONCE_VISIBILITY_POLL_MS = 500;
 const DAHR_INCLUSION_TIMEOUT_MS = 120_000;
 const DAHR_INCLUSION_POLL_MS = 500;
+const DAHR_CLEANUP_TIMEOUT_MS = 5_000;
 /** @internal Items requested per storage-program search page; also the most one page may hold. */
 export const STORAGE_SEARCH_PAGE_SIZE = 100;
 /** @internal Wire bytes allowed for one storage-program search reply, including its RPC envelope. */
@@ -657,8 +658,8 @@ export class DemosAdapter implements SubstrateAdapter {
     return this.#demosClient;
   }
 
-  private walletQueueKey(): string {
-    return `${normalizeRpcQueueKey(this.config.rpc)}\0${this.getAddress().toLowerCase()}`;
+  private walletQueueKey(owner = this.getAddress()): string {
+    return `${normalizeRpcQueueKey(this.config.rpc)}\0${owner.toLowerCase()}`;
   }
 
   private snapshot(
@@ -1133,6 +1134,31 @@ export class DemosAdapter implements SubstrateAdapter {
     };
     this.activeWriteRecord = next;
     await lease.put(next);
+  }
+
+  /** Read the lease again after the last wait before a signature or a proxy start. */
+  private async signingFence(ctx: AnchorContext, lease: DemosWriteJournalLease): Promise<void> {
+    try {
+      await this.waitFor(ctx, () => lease.assertCurrent(), "signing fence");
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      throw this.fail(ctx, "prepare-failed", "Nothing was signed: the Demos wallet lease is no longer current", error);
+    }
+  }
+
+  /** Call this in the same synchronous step as the signer, with no wait in between. */
+  private assertMaySign(
+    ctx: AnchorContext, lease: DemosWriteJournalLease, client: Demos, owner: string,
+  ): void {
+    if (ctx.signal?.aborted) throw this.fail(ctx, "cancelled", "cancelled before signing");
+    if (this.remaining(ctx) <= 0) throw this.fail(ctx, "timeout", "timed out before signing");
+    const { snapshot, key } = lease;
+    if (this.activeWriteLease !== lease || !this.connected || this.#requireDemos() !== client ||
+        !sameDemosWallet(client.getAddress(), owner) || !sameDemosWallet(key.wallet, owner) ||
+        snapshot.generation !== lease.generation || snapshot.wallet !== key.wallet ||
+        snapshot.chainIdentity !== key.chainIdentity) {
+      throw this.fail(ctx, "prepare-failed", "Nothing was signed: the Demos wallet or its lease changed");
+    }
   }
 
   private async withWriteLease<T>(
@@ -3493,14 +3519,14 @@ export class DemosAdapter implements SubstrateAdapter {
 
     let signed: Awaited<ReturnType<Demos["storagePrograms"]["sign"]>>;
     try {
-      signed = await this.waitFor(
-        ctx,
-        this.#requireDemos().storagePrograms.sign(
-          prepared.payload,
-          { nonce: prepared.nonce },
-        ),
-        "signing",
-      );
+      const lease = this.activeWriteLease!;
+      const client = this.#requireDemos();
+      const { owner } = this.activeWriteRecord!;
+      await this.signingFence(ctx, lease);
+      signed = await this.waitFor(ctx, () => {
+        this.assertMaySign(ctx, lease, client, owner);
+        return client.storagePrograms.sign(prepared.payload, { nonce: prepared.nonce });
+      }, "signing");
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
       throw this.fail(
@@ -4251,11 +4277,12 @@ export class DemosAdapter implements SubstrateAdapter {
       };
       // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      const signed = await this.waitFor(
-        ctx,
-        this.#requireDemos().storagePrograms.sign(payload, { nonce }),
-        "immutable signing",
-      );
+      const client = this.#requireDemos();
+      await this.signingFence(ctx, lease);
+      const signed = await this.waitFor(ctx, () => {
+        this.assertMaySign(ctx, lease, client, owner);
+        return client.storagePrograms.sign(payload, { nonce });
+      }, "immutable signing");
       const signedRecord = signed as unknown as {
         hash?: string;
         content?: { nonce?: unknown };
@@ -4688,12 +4715,15 @@ export class DemosAdapter implements SubstrateAdapter {
     }
   }
 
-  private async waitForAuthenticatedDahrInclusion(txRef: string): Promise<void> {
-    const ctx = this.newContext(
-      `dahr:${txRef}`,
-      DAHR_INCLUSION_TIMEOUT_MS,
-      DAHR_INCLUSION_POLL_MS,
-    );
+  private async waitForAuthenticatedDahrInclusion(txRef: string, turn: AnchorContext): Promise<void> {
+    // Keep the existing observation window for wallet safety even if the caller
+    // stops waiting. Share the receipt without extending the caller's deadline.
+    const ctx: AnchorContext = {
+      ...turn,
+      signal: undefined,
+      deadline: performance.now() + DAHR_INCLUSION_TIMEOUT_MS,
+    };
+    ctx.receipt.name = `dahr:${txRef}`;
     ctx.receipt.txRef = txRef;
     ctx.receipt.state = "accepted";
     ctx.receipt.completion = "accepted";
@@ -4752,17 +4782,32 @@ export class DemosAdapter implements SubstrateAdapter {
    * hash, and `anchorTxRef` identifies that on-chain commitment. This does not
    * claim a validator body-signature stronger than the current Demos binding.
    */
-  async proxyFetch(req: ProxyFetchRequest): Promise<ProxyFetchResult> {
+  async proxyFetch(req: ProxyFetchRequest & { signal?: AbortSignal }): Promise<ProxyFetchResult> {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    const key = this.walletQueueKey();
-    return queueWalletWrite(
-      key,
-      (turn) => turn,
-      () => this.withWriteLease<ProxyFetchResult>(async () => {
+    const { signal } = req;
+    const owner = this.getAddress();
+    const key = this.walletQueueKey(owner);
+    return queueWalletWrite(key, (turn) => turn, async () => {
+      const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+      let ctx: AnchorContext;
+      const cancelled = () => this.fail(ctx ?? context(), "cancelled", "anchor cancelled during DAHR proxy");
+      if (signal?.aborted) throw this.fail(context(), "cancelled", "proxy cancelled in wallet queue");
+      let interrupt!: (error: unknown) => void;
+      const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
+      const watch = <T>(work: Promise<T>, stage: string) =>
+        this.waitFor(ctx, work, stage).catch(error => { ctx.deadline = 0; interrupt(error); return work; });
+      const abort = () => interrupt(cancelled());
+      signal?.addEventListener("abort", abort, { once: true });
+      const write = this.withWriteLease<ProxyFetchResult>(async () => {
+        ctx = context();
+        if (signal?.aborted) throw cancelled();
+        const lease = this.activeWriteLease!;
+        const client = this.#requireDemos();
+        let cleanup: Promise<void> | undefined;
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (this.#requireDemos() as any).web2.createDahr();
+          const dahr = await watch<any>((client as any).web2.createDahr(), "DAHR setup");
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw
@@ -4770,16 +4815,20 @@ export class DemosAdapter implements SubstrateAdapter {
             // anchored request. Split it into the SDK's transient authorization
             // channel instead.
             const requestOptions = dahrRequestOptions(req.headers);
-            const response = await dahr.startProxy({
+            await this.signingFence(ctx, lease);
+            this.assertMaySign(ctx, lease, client, owner);
+            ctx.receipt.state = "broadcast-unknown";
+            ctx.deadline = performance.now() + DAHR_INCLUSION_TIMEOUT_MS;
+            const response = await watch<any>(dahr.startProxy({
               url: req.url,
               method: req.method ?? "GET",
               options: requestOptions,
-            });
+            }), "DAHR proxy");
             const txRef = typeof response?.txHash === "string" &&
                 response.txHash.length > 0
               ? response.txHash
               : undefined;
-            if (txRef) await this.waitForAuthenticatedDahrInclusion(txRef);
+            if (txRef) await this.waitForAuthenticatedDahrInclusion(txRef, ctx);
             return {
               body: String(response?.body ?? response?.data ?? ""),
               status: Number(response?.status ?? 0),
@@ -4788,24 +4837,32 @@ export class DemosAdapter implements SubstrateAdapter {
               fetchedAt: Number(response?.timestamp ?? Date.now()),
             };
           } finally {
-            if (typeof dahr?.stopProxy === "function") {
-              await dahr.stopProxy().catch(() => {});
-            }
+            try {
+              if (typeof dahr?.stopProxy === "function") {
+                const stopped = Promise.resolve(dahr.stopProxy()).catch(() => {});
+                cleanup = stopped;
+                await new Promise<void>(resolve => {
+                  const timer = setTimeout(resolve, DAHR_CLEANUP_TIMEOUT_MS);
+                  void stopped.then(() => { clearTimeout(timer); resolve(); });
+                });
+              }
+            } catch { /* A synchronous cleanup error cannot replace the work's outcome. */ }
           }
         })();
         return {
           result,
-          // DAHR is a wallet transaction. Retain both the in-process wallet
-          // lane and the durable cross-process lease until the canonical tx is
-          // included (or definitively fails), so the next write cannot sign the
-          // same account nonce against a stale node view.
-          safe: result.then(
-            () => undefined,
-            () => undefined,
-          ),
+          // The cleanup timer bounds only the caller. Both wallet locks wait for stopProxy.
+          safe: result.then(() => cleanup, () => cleanup),
         };
-      }),
-    );
+      });
+
+      // Only the underlying write and its cleanup can release the wallet lane.
+      return {
+        result: Promise.race([interrupted, write.then(({ result }) => result)])
+          .finally(() => signal?.removeEventListener("abort", abort)),
+        safe: write.then(({ safe }) => safe, () => undefined),
+      };
+    });
   }
 
   /**

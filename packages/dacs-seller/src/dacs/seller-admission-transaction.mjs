@@ -166,7 +166,7 @@ function contextOutcomeClass(row, outcome) {
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
 export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
-  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots } = sellerStoreInternals(store);
+  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots, neverPaid } = sellerStoreInternals(store);
   if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped].every((port) => typeof port === 'function')
     || !Number.isSafeInteger(deadlines?.policyMs) || deadlines.policyMs <= 0 || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
@@ -504,6 +504,9 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   }
   // A transition to a closed state, with the allocation's cleanup in the same transaction.
   function closeWithin(row, patch) {
+    // Every fence needs fresh payment evidence here, after the last await. A successful context keeps the order open.
+    if (row.state === 'compensating' && patch.contextOutcome !== 'success'
+      && !neverPaid(row.jobId, row.seller)) fail('context_compensation_undetermined', 503);
     const closed = update(row, patch);
     cleanAllocationWithin(closed);
     return closed;

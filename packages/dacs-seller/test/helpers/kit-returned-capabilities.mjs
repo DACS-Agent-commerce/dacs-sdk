@@ -124,6 +124,7 @@ import { fixtureListing } from '../fixtures/listings.mjs';
 import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purchase-source.mjs';
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
+import { signedHistoryReader } from '../../src/devnet-demo/signed-judge.mjs';
 import { createWalletJournalRoom } from '../../src/devnet-demo/wallet-journal-room.mjs';
 import { takeWindow } from '../../src/devnet-demo/locked-window.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
@@ -410,7 +411,8 @@ export function capabilityBuilders(t) {
       stopped: never('stopped'), qualify: never('qualify'), signRpc: never('signRpc'), claim: seller.claim, keyFor: never('keyFor'), projectionAuthentic: never('projectionAuthentic'), lane: 'TEST-lane' })],
     ['src/devnet-demo/locked-window.mjs#takeWindow', () => takeWindow({ get: async () => undefined, put: never('put'), compareAndPut: async () => {} },
       'approval', 'a'.repeat(64), { number: 1, hash: 'b'.repeat(64) }, 1, new AbortController().signal)],
-    ['src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom',() => createWalletJournalRoom({ transportJournal: { usage: never('usage') },
+    ['src/devnet-demo/signed-judge.mjs#signedHistoryReader', () => signedHistoryReader([])],
+    ['src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom', () => createWalletJournalRoom({ transportJournal: { usage: never('usage') },
       artifactJournal: { usage: never('usage') }, dataDirectory: '/never', artifactKinds: [] })],
     ['src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule', () => createWriteExclusionRule({ hash: 'a'.repeat(64), nonce: 1, readRpc: never('readRpc'), readAccountNonce: never('readAccountNonce') })],
     ['src/util/immutable-readbacks.mjs#createImmutableReadbacks', () => createImmutableReadbacks()],

@@ -112,6 +112,11 @@ function signedTransaction(record, domains) {
 /** The verified transaction content of a signed record in the wallet's journal rows. */
 export const signedContent = (record, rows = []) => signedTransaction(record, historyDomains(rows)).content;
 
+export function signedHistoryReader(rows) {
+  const domains = historyDomains(rows);
+  return record => signedTransaction(record, domains);
+}
+
 const namesOperation = ({ operationId }) => typeof operationId === 'string' && operationId !== '';
 
 // The signed transactions of `records` by their artifact hash. Throws `odd` for a gap in them.

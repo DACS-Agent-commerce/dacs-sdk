@@ -1407,6 +1407,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The seller's own artifact CREATE (its Listing, Vet record, commitment, delivery or delivery evidence), never payment evidence.
   const sellerArtifactCreate = (content) => Boolean(demo) && content?.type==='storageProgram'
     && content.data?.[1]?.metadata?.artifactBinding?.authority===demoDeclaration.authority && !isPaymentEvidence(content.data[1]);
+  const filingBlockHash = value => typeof value==='string' && HASH.test(value) ? value : null;
   // `storageWriteTries` of such a CREATE's row: how often its same bytes were tried again, and when a send or try last started. A
   // row without exactly these two integers has no mark, and its bytes are never sent again.
   const triesOf = ({ storageWriteTries:tries }) => tries && Object.keys(tries).length===2 && [tries.count,tries.lastAt].every((value) => Number.isSafeInteger(value) && value>=0) ? tries : null;
@@ -1536,7 +1537,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(native?.success!==true || native.owner!==address || native.storageAddress!==c.to || native.programName!==op.programName || !creationProvenance
         || canonicalize(native.data)!==canonicalize(op.data) || canonicalize(native.metadata)!==canonicalize(op.metadata)) fail('readback_unverified','the native Agreement CREATE/provenance differs from its original signed bytes');
     }
-    const receipt={ hash,nonce:r.nonce,blockNumber:status.blockNumber,blockHash:block.hash ?? null,
+    const blockHash=sellerArtifactCreate(r.signedTransaction.content) ? filingBlockHash(block.hash) : block.hash ?? null;
+    const receipt={ hash,nonce:r.nonce,blockNumber:status.blockNumber,blockHash,
       payer:r.signedTransaction.content.from,payee:r.signedTransaction.content.to,amount:r.signedTransaction.content.amount,
       network:pinned.network,chainIdentity:pinned.chainIdentity,attribution:'tuple-only',finality:'not-established',commitmentOnChain:false };
     return receipt;
@@ -1874,10 +1876,27 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
-        const observed={ ...r,stage:'observed',receipt,networkBinding:binding };
+        // An active CREATE can gain the block hash needed to resolve a lost dispatch answer. Keep filed bytes unchanged.
+        let observed={ ...r,stage:'observed',receipt,networkBinding:binding };
         // A confirmed execution of these exact bytes supersedes the earlier
         // unsent mark. Keeping it would block the next evidence claim forever.
         if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
+        if(lostArtifact && kept?.stage==='observed' && kept.receipt) {
+          const previous=filingBlockHash(kept.receipt.blockHash);
+          const changesHash=receipt.blockHash!=null && previous!==receipt.blockHash;
+          if(changesHash && previous!=null) {
+            const block=sameContext(binding,await context())
+              ? await node('getBlockByNumber',{blockNumber:receipt.blockNumber}).catch(()=>null) : null;
+            if(!includedInBlock(block,hash,receipt.blockNumber) || block.hash!==receipt.blockHash || !sameContext(binding,await context()))
+              fail('readback_unverified','the observed CREATE has a different block hash');
+          }
+          const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
+          if(canonicalize(observed)===canonicalize(comparable)) {
+            if(!changesHash)observed=kept;
+            else if(journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true))
+              return { disposition:'included',receipt,noResend:true };
+          }
+        }
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));

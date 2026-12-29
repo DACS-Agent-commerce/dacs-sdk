@@ -155,7 +155,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/revocation-absence-proof.mjs': { effect: {}, pure: ['verifyRevocationMarkerProof'] },
   'src/dacs/revocation-proof-encoding.mjs': { effect: {}, pure: ['nodeCanonicalJson', 'nodeJcs'] },
   'src/dacs/revocation-proof-storage.mjs': { effect: {}, pure: ['verifyRevocationStorage'] },
-  'src/dacs/seller-agent.mjs': { effect: { createSellerAgent: ['createSellerAgent'] }, pure: ['SellerAgentError', 'assertDeliverableChecked', 'buildReport', 'canonicalSignature', 'isFinalPaymentAnswer', 'isPendingPaymentAnswer', 'paymentTxHash', 'proposalTimeProblem', 'receiptFeeCeilingsConfig', 'transportOutcome'] },
+  'src/dacs/seller-agent.mjs': { effect: { createSellerAgent: ['createSellerAgent'] }, pure: ['LatePaymentRefusal', 'SellerAgentError', 'assertDeliverableChecked', 'buildReport', 'canonicalSignature', 'isFinalPaymentAnswer', 'isPendingPaymentAnswer', 'paymentTxHash', 'proposalTimeProblem', 'receiptFeeCeilingsConfig', 'transportOutcome'] },
   // Its returned entry calls the admission transaction's guarded compensate; see RETURNED_CLASSIFICATION.
   'src/dacs/operator-abort.mjs': { effect: {}, pure: ['createOperatorAbort'] },
   'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'admissionVetRowReader', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
@@ -188,6 +188,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The held places of orders that never began are judged from the stores alone.
   'src/dacs/unstarted-reservations.mjs': { effect: {}, pure: ['bindReconciledJournal', 'closedUnstartedContext', 'unstartedOnly'] },
   // The line of a closed unpaid order is written and read in the store alone.
+  'src/dacs/refused-payment-reports.mjs': { effect: {}, pure: ['paymentReports', 'recordLateRefusal', 'recordPaymentRefusal', 'requestNonceKey', 'startLateReport'] },
   'src/dacs/unpaid-order-line.mjs': { effect: {}, pure: ['closeUnpaidOrderWithin', 'lineCompleted', 'lineKeeps', 'lineRequests'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
   // The seller client's error classes and cause codes only describe a failure.
@@ -239,19 +240,21 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/deployment-record-verifier.mjs': { effect: {  }, pure: ['deploymentEvidenceProblem', 'verifyDeploymentRecord'] },
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
   'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['closedCommitmentProof', 'createNeverSignedProof'] },
-  'src/devnet-demo/signed-judge.mjs': { effect: {}, pure: ['isWalletMessage', 'judgeSigned', 'odd', 'signedContent'] },
+  // Filing delivered orders saves two lists of row digests in the transport journal; it signs, sends and deletes nothing.
+  'src/devnet-demo/journal-filing.mjs': { effect: {}, pure: ['commitMembership', 'completedGroups', 'deliveredOrder', 'fileDeliveredOrders', 'fullWindowEnd', 'historyFor'] },
+  'src/devnet-demo/signed-judge.mjs': { effect: {}, pure: ['isWalletMessage', 'judgeSigned', 'odd', 'signedContent', 'signedHistoryReader'] },
   // Closing an expired commitment reads the chain and the journals and saves the decision; it signs and sends nothing.
   // Only the sweep started by the guarded host supplies the checkpoint that saves the checked block in the journal.
   'src/devnet-demo/commitment-blocks.mjs': { effect: { checkCommitmentBlocks: ['startSellerHost'] }, pure: ['longWindow'] },
   'src/devnet-demo/commitment-close.mjs': { effect: {}, pure: ['expiredAgreement', 'markClosedCommitment', 'sweepCommitments', 'trackCommitments'] },
   'src/devnet-demo/commitment-sweep.mjs': { effect: {}, pure: ['commitmentSweep'] },
   'src/devnet-demo/commitment-window.mjs': { effect: {}, pure: ['bindCommitmentWindow', 'commitmentKey', 'commitmentWindow', 'guardCommitmentPasses'] },
-  'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['watchUnpaidCommitments'] },
+  'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['paymentAssignments', 'watchUnpaidCommitments'] },
   // A window claim only compares and replaces its own local journal row; it releases, signs and sends nothing.
   'src/devnet-demo/locked-window.mjs': { effect: {}, pure: ['takeWindow'] },
   // Filing a verified outcome only reads and replaces local journal rows.
   'src/devnet-demo/unpaid-dispatch.mjs': { effect: {}, pure: ['compactUnpaidDispatch', 'unpaidDispatchObserved'] },
-  'src/devnet-demo/unpaid-dispatch-store.mjs': { effect: {}, pure: ['saveObservedHistory'] },
+  'src/devnet-demo/unpaid-dispatch-store.mjs': { effect: {}, pure: ['isFiledRow', 'saveObservedHistory'] },
   'src/devnet-demo/unpaid-history.mjs': { effect: {}, pure: ['checkUnpaidHistory'] },
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'replaceFile', 'syncDirectory', 'syncFile'] },
@@ -276,7 +279,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/stop-request.mjs': { effect: {  }, pure: ['requestStop', 'stopRequested'] },
   // The wallet's asks link a request to its sign line and have the ledger save that the key was asked; they sign and send nothing.
   'src/devnet-demo/wallet-asks.mjs': { effect: {}, pure: ['announceWalletAsk', 'announcedOperation', 'linkSignLine', 'recordWalletAsk', 'signLineOfThisProcess'] },
-  // The wallet journals' room reads stored rows and free disk space and answers or refuses; it signs, sends and stores nothing.
+  // The wallet journals' room reads stored rows and free disk space and answers or refuses. Its report can file delivered orders; it signs and sends nothing.
   'src/devnet-demo/wallet-journal-room.mjs': { effect: {  }, pure: ['createWalletJournalRoom', 'freeDiskBytes', 'journalRowFacts', 'walletJournalReport'] },
   // The terminal prompt only shows an ask and reads its answer; the approver that asked records it, and signs nothing.
   'src/devnet-demo/terminal-approval-prompt.mjs': { effect: {  }, pure: ['askTerminalApproval', 'terminalApprovalAvailable'] },
@@ -381,7 +384,7 @@ const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancel
 const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
   'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
 const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'compareAndPut', 'entries', 'get', 'inspectLocks', 'put', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
-const JOURNAL_ROOM = ['bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
+const JOURNAL_ROOM = ['bindFiling', 'bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
 const EVIDENCE_JOURNAL_KEY = 'src/dacs/payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal';
 const EVIDENCE_CONSUMER_KEY = 'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer';
 const EVIDENCE_PASS_KEY = 'src/dacs/payment-evidence-pass.mjs#createPaymentEvidencePass';
@@ -485,11 +488,12 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-transport-auth.mjs#createSellerTransportStore': { role: [], effect: { 'challenges.issue': ['issue'], 'reservationAccounting.reserveAccounted': ['reserveAccounted'] },
     pure: ['bind', 'close', 'contextHoldState', 'jobSlotReleased', 'purchaseProfile', 'sessionTerminal', 'reservationAccounting.reservedRequest', ...prefixed('challenges', LEDGER_LOCAL)] },
   'src/dacs/seller-transport-auth.mjs#sellerStoreInternals': { role: [], effect: { 'challenges.issue': ['issue'], terminalSession: ['terminalSession'] },
-    pure: ['admissionCounts', 'bindTerminalCleanup', 'closeUnpaidOrder', 'flushTerminalObservations', 'keepPurchaseProfileWithin', 'reserveAdmissionWithin', 'retainedReservationCount', 'retireSlots', 'retireSlotsWithin', 'sessionState',
+    pure: ['admissionCounts', 'bindTerminalCleanup', 'closeUnpaidOrder', 'flushTerminalObservations', 'keepPurchaseProfileWithin', 'neverPaid', 'reserveAdmissionWithin', 'retainedReservationCount', 'retireSlots', 'retireSlotsWithin', 'sessionState',
       'transaction', ...prefixed('challenges', LEDGER_LOCAL)] },
   'src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity': { role: [], effect: { terminalSession: ['terminalSession'] },
     pure: ['allocateWithin', 'allocationWithin', 'allotment', 'capacityReport', 'classify', 'fitsNewPurchase', 'flushTerminalObservations', 'recordExhaustion', 'releaseAllWithin',
       'releaseTerminalAllocations', 'retainedAllocated', 'returnRouteSlotWithin'] },
+  'src/devnet-demo/signed-judge.mjs#signedHistoryReader': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom': { role: [], effect: {}, pure: JOURNAL_ROOM },
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
   'src/dacs/accounting-reconciliation.mjs#createAccountingReconciler': { role: [], effect: {}, pure: ['reconcileStartup'] },
@@ -559,8 +563,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
     pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
-      'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
-      'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'stageOf', 'transportAgreementOf',
+      'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'keepPaymentToCheck', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
+      'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'settlementJob', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.
       'withPaymentResume'] },
   // A fixture payment signs its evidence and anchors it through the agent's guarded signer and durable anchor; its reads only read back.
@@ -695,7 +699,7 @@ export const NO_CAPABILITY = Object.freeze({
 
 // Exports outside the constructor name rule that return a function or an object with function members, read from each
 // `export function`'s return in src/. Each has a row.
-export const ALSO_CONSTRUCTORS = Object.freeze(['evidenceConfirmation', 'resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
+export const ALSO_CONSTRUCTORS = Object.freeze(['evidenceConfirmation', 'resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor', 'signedHistoryReader',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
   'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',

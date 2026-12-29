@@ -243,7 +243,7 @@ test('retained exhaustion is recorded only after rollback', t => {
 
 test('context settlement and abort clean up their allocation across restart', async t => {
   async function atSP(t) {
-    const w = world(t, { maxRecords: 100 }); w.fill(32);
+    const w = world(t, { maxRecords: 100, store: { holdsPayment: () => false } }); w.fill(32);
     const p = w.prepare(); await w.admission.begin(p.input); const allocation = w.current(p.jobId);
     w.charge(p.jobId, PATHS.context, 1, allocation.allocationId);
     assert.deepEqual(figures(w.report()), { used: 33, allotted: 67, free: 0 });
@@ -292,7 +292,7 @@ test('context settlement and abort clean up their allocation across restart', as
     assert.equal(w.admissionRow(p.jobId).state, 'settled'); assert.equal(w.current(p.jobId).state, 'live');
   });
   await t.test('an admission refusal and an acceptance hook refusal leave no allocation', async t => {
-    const w = world(t, { maxRecords: 300 }), refused = w.prepare(0x11);
+    const w = world(t, { maxRecords: 300, store: { holdsPayment: () => false } }), refused = w.prepare(0x11);
     w.admission.addAcceptanceHook(() => { throw Object.assign(new Error('hook-full'), { code: 'peer_store_capacity', status: 503 }); });
     await assert.rejects(w.admission.begin(refused.input), { code: 'peer_store_capacity' });
     assert.equal(w.current(refused.jobId), null); await w.admission.sweep({ startup: false }); assert.deepEqual(figures(w.report()), { used: 0, allotted: 0, free: 300 });

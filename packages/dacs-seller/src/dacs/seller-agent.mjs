@@ -66,7 +66,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { canContinueCreate, continueJobCreate, continuingPayment } from '../devnet-demo/job-create-continuation.mjs';
-import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
+import { PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
@@ -82,6 +82,7 @@ export class SellerAgentError extends Error {
 }
 
 class OpenCommitmentError extends SellerAgentError {}
+export class LatePaymentRefusal extends SellerAgentError {}
 
 // What the native profile reads and writes instead of a fixture substrate.
 const fixtureDisabled = async () => { throw new SellerAgentError('fixture_substrate_disabled', 'the native seller profile has no fixture substrate', 503); };
@@ -867,7 +868,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const recoveryCall = (fn, before) => durable ? (input, { transport, admitResume } = {}) => durable.withJob(input?.transportIdentity?.jobId ?? input?.jobId, async (session) => {
     transport?.check();
     const jobId = input?.transportIdentity?.jobId ?? input?.jobId;
-    const early=before?await before(session,jobId):undefined;if(early!==undefined)return early;
+    const early = before ? await before(session, jobId, input) : undefined;
+    if (early !== undefined) return early;
     sessions.delete(jobId);
     await restore(session);
     if (!transport) return fn(input);
@@ -2794,7 +2796,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId, late) });
-      if (intake.disposition === 'indeterminate' && (intake.reason === hashOnly || intake.reason === AMOUNT_UNREADABLE)) {
+      if (intake.disposition !== 'verified' && PAYMENT_REVIEW_CODES.has(intake.reason)) {
         await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now(), code: intake.reason }));
       }
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
@@ -2901,7 +2903,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       work = started.work;
     }
     // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
-    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId }));
+    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.
@@ -3125,7 +3127,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return ownFinish.run({ ...open, lateReport: true }, submit);
     }) : await submit();
     if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
-    if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
+    if (!session.nativeEvidenceWork) {
+      // The buyer's money can still have reached this seller, so the operator sees the transfer although the report is not taken.
+      if (late.refused === 'late_payment_after_end') await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: paymentTxHash(payment.txHash), at: now(), code: late.refused }));
+      // Keep the intake answer for accounting only. The buyer still gets the same expired capability refusal.
+      const cause = late.refused === 'late_payment_other_order'
+        ? refusedPayment({ reason: 'settlement-identity-replay' }, payment.txHash, jobId) : answer;
+      throw new LatePaymentRefusal(late.refused ?? 'late_payment_unproven', 'the late payment report is not taken', 408, { cause });
+    }
     return answer;
   }
   // An entry of the ordinary payment route or of the seller's own recovery, run under the direct admission of its job.
@@ -3196,7 +3205,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     latePaymentReports: () => [...sessions.values()].filter(session => session.latePaymentReport?.jobId === session.jobId
       && session.nativeEvidenceWork && (!session.deliveryReady || (drivesDeliveryEvidence(session) && !session.deliveryEvidenceWork?.receipt)))
       .map(session => structuredClone(session.latePaymentReport)),
-    submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment)),
+    submitLatePayment: gated('submitLatePayment', recoveryCall(latePayment, (session, _, { startReport }) => {
+      // Take the hold under the job lock, before even the reads that restore the session.
+      if (nativeProfile && session?.commitment && session.agreementAnchor) startReport?.();
+    })),
     withPaymentResume,
     retainedPaymentCreate,
     paymentWithheldNeverInvoked,
@@ -3230,6 +3242,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const session = sessionView(durable.loadSession(jobId));
       return session && { ...session, settlementBound: durable.settlementBoundTo(jobId) };
     } : undefined,
+    // The durable owner of this exact settlement, absent while contested.
+    settlementJob: durable ? (settlementId) => durable.settlementJob(settlementId) : undefined,
     // Whether this seller retains payment work for exactly this claim (its
     // transaction and payer): the transport then never releases the claim's
     // effect as one that started nothing. Synchronous and read only. Throws
@@ -3266,6 +3280,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // Whether this seller recorded a payment for the job, finished or not. The host's restart cleanup leaves such a job's
     // session and allocation open until its payments operation has a completed answer. Synchronous and read only.
     holdsRecordedPayment: (jobId) => recordedPayment(jobId),
+    // Keeps a transfer on the operator's list of payments to check, under the job's lock. Resolves to whether the list names it, and
+    // throws when the list cannot be read or written: the host ends no order on a wrong amount that the operator cannot see.
+    keepPaymentToCheck: durable ? ({ jobId, txHash, code }) => durable.withJob(jobId, () => recordPaymentToCheck({ directory: join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY), jobId, txHash, at: now(), code })) : undefined,
     // The deadline, in milliseconds, of the Agreement this seller retains for the job (the committed Agreement, or the proposal's draft before
     // the commitment), or null when it retains none (a refused or never-made proposal leaves none). A retained Agreement with no deadline
     // answers undefined, so a caller can tell it from none. After the deadline a payment made late is refused. Synchronous and read only; nothing is verified.

@@ -3,6 +3,27 @@
 // comparable only on the same connection, and changes on a peer commit.
 import { statSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
+import { createHash } from 'node:crypto';
+
+// A seller batch binds both journal ids and both lists. A missing or unreadable half charges the whole batch.
+export function archiveLists(connection, journalId) {
+  const rows = connection.prepare("SELECT key, value FROM meta WHERE key GLOB 'archive/*'").all();
+  const batches = new Map(), valid = new Set();
+  for (const { key, value } of rows) {
+    const [, id, kind, batch, extra] = key.split('/');
+    if (kind !== 'batch' || !batch || extra !== undefined) continue;
+    if (!batches.has(batch)) batches.set(batch, []);
+    batches.get(batch).push([id, value]);
+  }
+  for (const [batch, pair] of batches) {
+    if (pair.length === 2 && pair[0][0] !== pair[1][0]
+        && createHash('sha256').update(JSON.stringify(pair.sort())).digest('hex') === batch) valid.add(batch);
+  }
+  return rows.filter(({ key }) => {
+    const [, id, kind, batch, extra] = key.split('/');
+    return id === journalId && extra === undefined && (kind === 'batch' ? valid.has(batch) : batch === undefined);
+  });
+}
 
 const version = (db) => db.prepare('PRAGMA data_version').get().data_version;
 const identity = (path) => {

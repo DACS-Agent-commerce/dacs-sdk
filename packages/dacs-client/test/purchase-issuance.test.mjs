@@ -434,6 +434,96 @@ for (const used of [true, false]) {
   });
 }
 
+// Replaces the CREATE's single signed record with the records of these passes, in commit order.
+function dispatched(w, passes) {
+  const [first, { bytes, ...base }] = [...w.rows].find(([key, row]) => key.startsWith('eb/') && row.state === 'signed');
+  const transaction = w.rows.get(w.intentKey).signedTransaction;
+  w.rows.delete(first);
+  for (const [passId, state, fields] of passes) {
+    const row = { ...base, passId, state, ...(state === 'signed' && { bytes }),
+      ...(state === 'confirm-acknowledged' && { confirmation: { result: 200, response: { data: { valid: true, transaction } } } }), ...fields };
+    w.rows.set(['eb', encodeURIComponent(row.lane), row.artifactHash, passId, state].join('/'), row);
+  }
+}
+const confirmed = [['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-acknowledged']];
+const started = [...confirmed, ['p2', 'signed'], ['p2', 'dispatch-started']];
+const sent = [...started, ['p2', 'dispatch-acknowledged']];
+
+test('an included CREATE stays readable after every ordinary end of its send', async t => {
+  for (const [name, passes] of Object.entries({
+    acknowledged: sent,
+    'answer lost': [...started, ['p2', 'dispatch-unknown']],
+    'stopped before its answer was saved': started,
+    'confirmation unknown, then repeated': [['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-unknown'],
+      ['p2', 'signed'], ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged'], ['p3', 'signed'], ['p3', 'dispatch-started']],
+    'withheld, then sent': [...started, ['p2', 'dispatch-withheld'], ['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-acknowledged']],
+    'held after signing, then sent': [['p1', 'signed'], ['p1', 'signed-held'], ['p2', 'signed'], ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged'],
+      ['p3', 'signed'], ['p3', 'dispatch-started'], ['p3', 'dispatch-acknowledged']],
+    'sent again by recovery': [...started, ['p2', 'dispatch-withheld'], ['p3', 'signed'], ['p3', 'recovery-confirm-started'],
+      ['p3', 'recovery-confirm-acknowledged'], ['p4', 'signed'], ['p4', 'recovery-dispatch-started'], ['p4', 'recovery-dispatch-acknowledged']],
+  })) await t.test(name, async t => {
+    const w = await issuanceWorld(t);
+    dispatched(w, passes);
+    await readable(w);
+  });
+});
+
+test('damaged or contradictory records of the CREATE hold both reads although the chain shows it included', async t => {
+  const answer = change => confirmed.map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? change : {}]);
+  const end = started.length - confirmed.length;
+  for (const [name, passes] of Object.entries({
+    'held after signing and never sent': [['p1', 'signed'], ['p1', 'signed-held']],
+    'confirmation withheld and never sent': [['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-withheld']],
+    'broadcast withheld and never sent': [...started, ['p2', 'dispatch-withheld']],
+    'refused confirmation': [...answer({ confirmation: { result: 200, response: { data: { valid: false } } } }), ...sent.slice(-end - 1)],
+    'confirmation of other bytes': [...answer({ confirmation: { result: 200, response: { data: { valid: true, transaction: {} } } } }), ...sent.slice(-end - 1)],
+    'confirmation without its answer': [...answer({ confirmation: undefined }), ...sent.slice(-end - 1)],
+    'answer of another operation': [...started, ['p2', 'dispatch-acknowledged', { operationId: 'other' }]],
+    'answer without a start': [...confirmed, ['p2', 'signed'], ['p2', 'dispatch-acknowledged']],
+    'start without its signed pass': [...confirmed, ['p2', 'dispatch-started']],
+    'unknown kind of record': [...sent, ['p2', 'dispatch-other']],
+    'records without an operation': sent.map(([pass, state]) => [pass, state, { operationId: '' }]),
+  })) await t.test(name, async t => {
+    const w = await issuanceWorld(t);
+    dispatched(w, passes);
+    await held(w);
+    assert.deepEqual(w.writes, []);
+  });
+});
+
+test('a finished never-run proof or a second plan at the same address contradicts the included CREATE', async t => {
+  const w = await issuanceWorld(t), planId = 'c'.repeat(64), { nonce } = w.proof.agreementCreate;
+  const block = { number: 20, hash: w.node.blockHash(20) };
+  for (const key of [w.intentKey, w.nativeKey]) {
+    const row = w.rows.get(key);
+    // An unfinished closing proves nothing, so the inclusion decides.
+    w.rows.set(key, { ...row, closing: { block: null }, failure: { unsent: true } });
+    await readable(w);
+    w.rows.set(key, { ...row, closing: { build: '1.0.0-rc.33', block }, failure: { blockNumber: block.number, nonceFence: nonce - 1 } });
+    await held(w);
+    w.rows.set(key, row);
+  }
+  const plan = { ...w.rows.get('sr2/adapter/' + w.planId) };
+  delete plan.transactionHash;
+  delete plan.authorizedTransaction;
+  w.rows.set('sr2/adapter/' + planId, { ...plan, planId, stage: 'handoff-issued', logicalAddress: 'dacs3:agreement:other' });
+  await held(w);
+  w.rows.delete('sr2/adapter/' + planId);
+  await readable(w);
+});
+
+test('a transport copy still in flight is reported as unresolved and Pay waits for its own readback', async t => {
+  const w = await issuanceWorld(t);
+  for (const key of [w.intentKey, w.nativeKey]) for (const stage of ['broadcast-started', 'broadcast-accepted', 'broadcast-answered']) {
+    w.rows.get(key).stage = stage;
+    assert.deepEqual((await w.protocol.readIssued(w.operation)).records.map(({ hash }) => hash), [w.proof.agreementCreate.txHash]);
+    await held(w);
+    w.rows.get(key).stage = 'observed';
+    assert.equal(await w.protocol.readIssued(w.operation), null);
+    await readable(w);
+  }
+});
+
 test('a real keyless purchase source requires the plugin relay reader even before handoff', async t => {
   const w = await issuanceWorld(t, { keyless: true });
   const without = { ...w.config.dacsProtocol };

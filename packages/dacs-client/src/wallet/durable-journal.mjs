@@ -26,7 +26,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
-import { createWriteBudget } from './journal-write-budget.mjs';
+import { archiveLists, createWriteBudget } from './journal-write-budget.mjs';
 import { inspectJournal } from './journal-inspection.mjs';
 import { classifyHolder, formatHolderInstance, HolderLeaseError, OS_IDENTITY, PROCESS_LEASE_ID, takeLease } from './holder-incarnation.mjs';
 import { nativeWalletLaneKey } from './effect-history.mjs';
@@ -111,13 +111,11 @@ function decodeRow(journalId, row) {
 }
 
 // A seller files the digests of both journals' finished rows in one commit in the transport journal.
-// A digest binds the journal, key and exact value. An overwrite counts again. Every integrity check,
-// key lookup, ordered scan and append conflict still uses all of records, including on version 1 readers.
+// A digest binds the journal, key and exact value. A filed row is never overwritten with another value. Every integrity check, key lookup, ordered scan and append conflict still uses all of records, including on version 1 readers.
 const transportFile = 'node2-transport.sqlite', artifactFile = 'seller-artifacts.sqlite';
 function archiveMembers(connection, journalId) {
-  const rows = connection.prepare("SELECT value FROM meta WHERE key GLOB ?").all(`archive/${journalId}/*`);
   const archived = new Set();
-  for (const { value } of rows) {
+  for (const { value } of archiveLists(connection, journalId)) {
     let digests;
     try { digests = JSON.parse(value); } catch { /* checked below */ }
     if (!Array.isArray(digests) || !digests.length) fail('journal-integrity', 'invalid journal archive');
@@ -318,6 +316,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     if (active && (n > maxRecords || size > maxTotalBytes)) {
       fail('journal-capacity', 'journal record capacity is exhausted; nothing was written');
     }
+    if (old && !counted && nextDigest !== old.digest) fail('journal-key-exists', 'the record belongs to a filed order and is never overwritten; nothing was written');
     if (old) db.prepare('UPDATE records SET value = ?, digest = ?, bytes = ? WHERE key = ?').run(text, nextDigest, bytes, key);
     else {
       db.prepare('INSERT INTO records (key, seq, value, digest, bytes) VALUES (?, ?, ?, ?, ?)').run(key, Number(m.next_seq), text, nextDigest, bytes);

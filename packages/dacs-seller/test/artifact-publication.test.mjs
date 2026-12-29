@@ -1,5 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { sha256Hex, contentHash, canonicalize, finalityCommitmentAddress, signComponentArtifact, FINALITY_COMMITMENT_SEPARATOR } from '@kynesyslabs/dacs';
 import { anchorFixture, signSdkCreate } from './helpers/anchor-isolated-fixture.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
@@ -254,4 +258,38 @@ for (const shape of ['list', 'depth', 'supported']) test(`publication checks pro
   const publish = () => f.open().publish({logicalAddress: 'dacs1:listing:fixture-report:1', artifact, artifactKind: 'Listing'});
   if (shape === 'supported') { await publish(); assert.equal(f.captured.length, 1); }
   else { await assert.rejects(publish(), {code: 'invalid'}); assert.equal(f.captured.length, 0); assert.equal(f.journal.rows.size, 0); }
+});
+
+test('a verified active Listing still has to save its fresh receipt after the byte limit drops', async t => {
+  const directory=mkdtempSync(join(tmpdir(),'dacs-listing-')),path=join(directory,'seller-artifacts.sqlite');
+  let journal=openDurableWalletJournal({path,mode:'create'});
+  t.after(()=>{journal.close();rmSync(directory,{recursive:true,force:true});});
+  const input={logicalAddress:'dacs1:listing:fixture-report:1',artifact:fixtureListing(seller),artifactKind:'Listing'};
+  const f=await anchorFixture({journal,artifactKinds:['Listing']});
+  const bind=world=>{
+    world.source.binding=async()=>({disposition:'included'});
+    world.source.observeBinding=async()=>world.source.transportBinding;
+  };
+  bind(f);
+  f.controls.request=async request=>{
+    const signed=await signSdkCreate(request.transaction);
+    const backend=readbackFixture({signedTransaction:signed,observedAt:1800000000000});
+    for(const edit of backend.state.tx.content.gcr_edits)edit.txhash=signed.hash;
+    Object.assign(f.controls.reader,backend.adapter);
+    await f.sourceJournal.put('TEST accepted',{stage:'observed',hash:signed.hash,signedTransaction:signed});
+    return {success:true,data:{hash:signed.hash,writeProof:{disposition:'included'}}};
+  };
+  assert.equal((await f.open().publish(input)).status,'present');
+  const saved=await journal.entries();
+  assert.equal(saved[0][1].stage,'verified');
+  journal.close();
+  journal=openDurableWalletJournal({path,mode:'open',maxValueBytes:64});
+  const next=await anchorFixture({journal,sourceJournal:f.sourceJournal,artifactKinds:['Listing']});
+  bind(next);
+  Object.assign(next.controls.reader,f.controls.reader);
+  const anchor=next.open();
+  await assert.rejects(anchor.read({...input,fresh:true}),{code:'journal-capacity'});
+  await assert.rejects(anchor.read(input),{code:'journal-capacity'});
+  assert.deepEqual(await journal.entries(),saved);
+  assert.equal(next.captured.length,0);
 });

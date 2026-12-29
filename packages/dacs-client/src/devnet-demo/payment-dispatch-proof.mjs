@@ -3,7 +3,9 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { decodeSignedTransaction } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory, nativeWalletLaneKey, operationMetadata } from '../wallet/effect-history.mjs';
-import { classifyDispatchHistory, closedEnd, completePaymentPasses, provenEnd, stoppedAtItsRows, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { classifyDispatchHistory, closedEnd, completePaymentPasses, highestConfirmation, provenEnd, referenceBlockOf, stoppedAtItsRows, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { lastRunBlock } from '../wallet/reference-block-window.mjs';
+import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '../wallet/storage-write-fate.mjs';
 
 function withheld(row) {
   if (row.closing === undefined) return withheldRow(row);
@@ -63,6 +65,21 @@ export async function interruptedWithhold({ rows, intents, laneRow, laneMatches 
   return { laneRow, intent };
 }
 
+// A saved window proof counts, whatever the last dispatch record is, only if the live proof
+// could have closed this hash at that block. A later pass may name a lower height.
+function coversWindow(row, laneRow, records, confirmed) {
+  for (const { state, confirmation } of records) {
+    if (state === 'confirm-acknowledged' && (!confirmed(confirmation) || referenceBlockOf(confirmation) === null)) return false;
+  }
+  const highest = highestConfirmation(records);
+  const saved = row.storageWriteReferenceBlock;
+  if (highest === null || saved !== laneRow.storageWriteReferenceBlock || (saved !== undefined && saved !== highest)) return false;
+  const last = lastRunBlock(row.signedTransaction.content.reference_block, highest);
+  const closing = row.closing.block.number;
+  return last !== null && closing >= last
+    && Number.isSafeInteger(closing + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+}
+
 export async function withheldPayments({ rows, intents, laneRow }, pins, address) {
   const proofs = new Map();
   const broadcastEnded = row => row.hash === laneRow?.hash && ['broadcast-started', 'broadcast-answered'].includes(row.closing?.stage)
@@ -80,7 +97,8 @@ export async function withheldPayments({ rows, intents, laneRow }, pins, address
     if (ended) {
       const confirmed = reply => reply?.result === 200 && reply.response?.data?.valid === true
         && JSON.stringify(reply.response.data.transaction) === text;
-      if (!completePaymentPasses(records, confirmed, row.closing.stage)) continue;
+      if (!coversWindow(row, laneRow, records, confirmed)
+        || !completePaymentPasses(records, confirmed, row.closing.stage)) continue;
     } else if (!stoppedAtItsRows(records) || classifyDispatchHistory(records).status !== 'never-transmitted') continue;
     const bytes = Buffer.from(text).toString('base64');
     if (records.every(record => record.state !== 'signed' || record.bytes === bytes)) proofs.set(row.hash, records);

@@ -11,6 +11,7 @@ import { COMPOSITION_JOURNAL, T0, fixtureClaim, jsonResponse, sellerPublications
 import { PAST_LEASE_MS, assertWithheld, resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 import { storeOver } from './helpers/suspension-world.mjs';
+import { fetchAsHost } from './helpers/listener-host.mjs';
 
 // This helper imports the host and its wallet statically. Link it only after
 // the windowed deployment and purchase admission hooks have been installed.
@@ -186,7 +187,12 @@ test('a stop before confirmation holds the signed Deliverable for a scoped resum
 
 for (const mode of ['late report', 'seller recovery']) {
   test(`an ordinary claim between a withheld stop and ${mode} still delivers the replacement once after the window`, limited, async (t) => {
-    let agent;
+    let agent, sweep;
+    const every = globalThis.setInterval;
+    t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+      if (ms === 60_000) sweep = callback;
+      return every(callback, ms, ...args);
+    });
     const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
     const r = await resumeHostWorld(t, { deployment: windowDeployment(t), startHost: host.startSellerHost });
     const jobId = resumeJob(mode === 'late report' ? 605 : 606), address = deliverableAddress(jobId);
@@ -216,6 +222,30 @@ for (const mode of ['late report', 'seller recovery']) {
     const before = r.effects();
     await ask();
     assert.deepEqual(r.effects(), before);
+    r.clock.advance(PAST_LEASE_MS);
+    const paid = await r.payment(jobId);
+    assert.equal(paid.status, 200);
+    const after = r.effects();
+    r.clock.advance(3_600_001);
+    // With spare room, readiness alone has no reason to retire an old order.
+    await sweep();
+    const ready = await fetchAsHost({ authority: new URL(r.world.listing.seller.publicEndpoint).host })(r.world.url + '/ready');
+    assert.equal(ready.status, 200, await ready.text());
+    const { readDurableWalletJournalUsage } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
+    const { rows } = readDurableWalletJournalUsage({
+      path: join(r.files.dataDirectory, COMPOSITION_JOURNAL), describe: (_, value) => value,
+    });
+    for (const tx of [signed, sent[0]]) {
+      const saved = rows.find(row => row.key === 'devnet/native-transfer/' + tx.hash);
+      assert.equal(saved.archived, true);
+      assert.deepEqual(saved.facts.signedTransaction, tx);
+      const history = rows.find(row => row.history && row.facts.state === 'signed'
+        && row.facts.lane.startsWith('devnet/native-wallet/') && JSON.parse(Buffer.from(row.facts.bytes, 'base64')).hash === tx.hash);
+      const records = rows.filter(row => row.history && row.facts.artifactHash === history.facts.artifactHash);
+      assert.ok(records.length && records.every(row => row.archived));
+    }
+    assert.deepEqual((await r.payment(jobId)).body, paid.body);
+    assert.deepEqual(r.effects(), after);
   });
 }
 

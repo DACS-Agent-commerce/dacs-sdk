@@ -2692,6 +2692,20 @@ The seller checks a signed Deliverable once more right before it is sent. A chec
 the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
 sending begins, only the chain decides, also after a restart.
 
+The seller also lists a reported transfer that it refuses for one of these reasons, because the money may have reached it:
+
+| Code | What the chain showed |
+| --- | --- |
+| `payment-amount-mismatch` | Another amount than the order's price, paid to this seller |
+| `payment-after-deadline` | Included after the Agreement deadline |
+| `payment-before-finalized-commitment` | Included before the order's commitment was final |
+| `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
+| `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
+
+If the buyer sent another amount to this seller after the commitment, the history check keeps the order
+open even when the transfer is listed. The only exception is a verified payment for another order.
+The other reasons in the table keep the order open until a person settles it.
+
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
 ```text
@@ -2701,9 +2715,10 @@ payments-to-check: ok
 
 A listed payment is not proof that this seller was paid. A person must look the transfer up on the
 chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
-records decide nothing: the seller accepts and refuses payments without reading them.
+seller accepts and refuses payments without reading the records. An unpaid order with a transfer of
+another amount can end only while its record lists that transfer and the history check passes.
 
-- An order's rows go away only when a payment of that order is verified.
+- Verifying a payment removes only that transfer from the order's review list. Other transfers stay listed.
 - Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
   its first 8 transfers, and its rows then end with `order-limit-reached`.
 - The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
@@ -2969,6 +2984,9 @@ The seller can finish missing payment evidence and delivery work.
 
 - The chain must show the payment within 8 seconds; after that the report starts nothing. A taken report is answered within 10 seconds,
   with its result or with `payment_in_progress` while the work goes on in the host. One report runs per order at a time.
+- A committed order can have up to eight unresolved late payment hashes. Each keeps the unpaid order open.
+  The buyer can correct a report with another hash while there is room, or repeat any unresolved hash even at the limit.
+  Use 64 hexadecimal digits, optionally prefixed with `0x`.
 - The answer is the canonical `{"request":{"bodyHash","jobId","requestId","route"},"result":{"answer"}}` with an
   `x-dacs-session-answer` proof and no other signature, because the session key signs nothing after its end.
 - A report that is not taken is refused 408 `seller_session_capability_expired`, unsigned and with the same bytes for every reason, and
@@ -2978,7 +2996,7 @@ The seller can finish missing payment evidence and delivery work.
 
 Two cases need operator review.
 
-- For `late_payment_after_end`, look up the transfer by the buyer's saved hash.
+- For `late_payment_after_end`, look up the transfer by its hash in `payments-to-check`.
   Check the order with the buyer before settling it. The agent's `submitPayment`
   does not apply the delegation expiry check.
 - For `late_payment_withheld`, check the retained order and its delivery.

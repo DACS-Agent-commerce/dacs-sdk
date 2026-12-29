@@ -163,6 +163,7 @@ export function createPublishTrace({ after = null } = {}) {
     approve.retained = inner.retained;
     approve.confirm = inner.confirm;
     if (typeof inner.approvedCreateRequests === 'function') approve.approvedCreateRequests = inner.approvedCreateRequests;
+    if (typeof inner.filingApprovals === 'function') approve.filingApprovals = inner.filingApprovals;
     if (typeof inner.releaseUnsent === 'function') approve.releaseUnsent = inner.releaseUnsent;
     if (typeof inner.reconcile === 'function') approve.reconcile = inner.reconcile;
     if (typeof inner.settle === 'function') {

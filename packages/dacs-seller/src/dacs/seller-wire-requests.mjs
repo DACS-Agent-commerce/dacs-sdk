@@ -17,6 +17,7 @@ import { readStopPredicate } from '../kill-switch.mjs';
 import { endWireAttempt } from './seller-http.mjs';
 import { plannedStateRecords } from './seller-planned-agreement.mjs';
 import { SELLER_EFFECT_ROUTES } from './seller-effect-routes.mjs';
+import { recordPaymentRefusal } from './refused-payment-reports.mjs';
 import { requestNonceKey } from './seller-reservation-accounting.mjs';
 import { SellerTransportError, sellerStoreInternals, validateBody } from './seller-transport-auth.mjs';
 
@@ -309,7 +310,7 @@ export function wireAuthenticator(wire, agent) {
     return kept;
   };
   const finish = (reservation, status, text, { noEffect = false, retry = false, decision } = {}) => {
-    const { receipt } = owned(reservation);
+    const { receipt, request } = owned(reservation);
     if (!Number.isSafeInteger(status) || status < 200 || status > 599) return refuse('peer_response_invalid');
     if (noEffect && retry) return refuse('peer_store_conflict');
     // A route's row decides its end (`decision`). Otherwise a final 200 answer is the outcome and returns its route slot. A proven
@@ -318,6 +319,10 @@ export function wireAuthenticator(wire, agent) {
     // keeps the attempt open. Lease expiry or a proven payment holder exit spends one of the journal's crash attempts.
     endWireAttempt(wire.completion, receipt, decision ?? (retry || noEffect ? { kind: 'no-effect' }
       : status === 200 ? { kind: 'outcome', outcome: { status, text }, cleanup: 'route' } : { kind: 'open' }));
+    if (request.path === DACS_SELLER_HTTP_PATHS.payments && noEffect && decision?.kind === 'no-effect' && status === 200) {
+      const txHash = paymentTxHash(admitted.get(request).checked.body.txHash);
+      recordPaymentRefusal(sellerStoreInternals(wire.store).db, request, receipt.effect.attempt, txHash, text);
+    }
   };
   const store = Object.freeze({
     reserve: async (request) => {

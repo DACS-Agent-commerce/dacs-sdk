@@ -7,7 +7,9 @@ import { join } from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { recordPaymentRefusal } from '../src/dacs/refused-payment-reports.mjs';
 import { createContextAdmissionTransaction } from '../src/dacs/seller-admission-transaction.mjs';
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
@@ -404,12 +406,64 @@ test('no way out of the close leaves its savepoint open', t => {
   }
 });
 
-test('the watcher rechecks the exact saved proof and order in the retirement transaction', async t => {
+
+test('ordinary payment admission and a fresh-nonce retry keep one transaction claim', async t => {
+  const { buyer, seller } = await import('./helpers/protocol-fixture.mjs');
+  const { db, store } = fixture(t, undefined, { jobs: [], contextSessionState: () => null });
+  const path = paths.payments, body = { payerPayingKey: buyer.claim, txHash: sha256Hex('ordinary payment') };
+  const request = { version: '1', kind: 'request', method: 'POST', path, bodyHash: sha256Hex(canonicalize(body)),
+    buyer: buyer.claim, seller: seller.claim, jobId, listingPin, agreementHash: sha256Hex('order'), expiresAt: now() + 30000, profile: FIXTURE_PROFILE };
+  const operationId = wireOperationId(request);
+  let reservations = 0;
+  const checked = { body, reserve: async () => ++reservations === 1 ? { state: 'new', operationId, attempt: 0, leaseUntil: now() + 1000 }
+    : { state: 'completed', outcome: { status: 200, text: '{"status":"delivered"}' } } };
+  const reserve = n => store.reservationAccounting.reserveAccounted({ payload: { ...request, nonce: Buffer.alloc(24, n).toString('base64url') },
+    checked, paymentTx: body.txHash, route: path, operationId, keepProfile: request.profile });
+  assert.equal((await reserve(1)).state, 'new');
+  await assert.rejects(reserve(1), { code: 'peer_request_replayed' });
+  assert.equal((await reserve(2)).state, 'completed');
+  assert.equal(reservations, 2);
+  assert.deepEqual(db.prepare('SELECT * FROM kit_payment_transactions').all(), [{ tx: body.txHash, jobId, operationId }]);
+  assert.equal(db.prepare('SELECT count(*) FROM peer_jobs').pluck().get(), 1);
+});
+
+function refusedReport(db, source, { buyer, seller, agreementHash, profile, binding }) {
+  const path = paths.payments, txHash = sha256Hex('other transfer');
+  const wireBody = canonicalize({ txHash, payerPayingKey: buyer });
+  const nonce = 'AAECAwQFBgcICQoLDA0ODxAREhMUFRYX';
+  const payload = { version: '1', kind: 'request', method: 'POST', path, bodyHash: sha256Hex(wireBody),
+    jobId, buyer, seller, listingPin, agreementHash, nonce, expiresAt: 30001, profile };
+  const operationId = wireOperationId(payload), requestHash = wireRequestHash(payload);
+  const paymentKey = sha256Hex(canonicalize({ buyer, seller, profile, nonce }));
+  const payment = { state: 'ended', binding, requestHash, attempt: 0, superseded: 0 };
+  db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(canonicalize(profile), jobId);
+  db.prepare("INSERT INTO kit_reservations VALUES (?, ?, ?, ?, ?, NULL, 'general', ?, 1, 'new', NULL, 2)")
+    .run(paymentKey, buyer, jobId, operationId, path, requestHash);
+  db.prepare('INSERT INTO kit_payment_attempts VALUES (?, ?, 0, 10000, ?)').run(paymentKey, binding, 'test');
+  db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, jobId, operationId);
+  const requestId = 'report', bodyHash = sha256Hex('command');
+  const request = { requestId, route: path, jobId, buyer, seller, agreementHash, bodyHash, wireBodyHash: payload.bodyHash, nonce };
+  const refusal = { status: 'rejected', reason: 'payment-amount-mismatch' };
+  if (source === 'direct') {
+    recordPaymentRefusal(db, payload, 0, txHash, JSON.stringify(refusal));
+    return { payment, payload, txHash };
+  }
+  db.exec('CREATE TABLE delegated_command_requests (jobId, route, state, status, text, envelope, wireBody, peerHeader, derivedHeader, requestId, bodyHash, wireBodyHash, nonce, pointer, resumedBy)');
+  db.prepare("INSERT INTO delegated_command_requests VALUES (?, ?, 'completed', 200, ?, ?, ?, 'signed', 'derived', ?, ?, ?, ?, NULL, NULL)")
+    .run(jobId, path, canonicalize({ request, result: { answer: refusal } }), canonicalize({ payload }), wireBody, requestId, bodyHash, payload.bodyHash, nonce);
+  return { payment, payload, txHash };
+}
+
+test('the watcher rechecks the exact saved proof and order in the retirement transaction', t => watchOrder(t));
+test('a saved delegated rejection allows the full unpaid review and retains its nonce', t => watchOrder(t, 'delegated'));
+test('an ended direct payment report requires its saved rejection and the unpaid proof', t => watchOrder(t, 'direct'));
+
+async function watchOrder(t, source) {
   const { scriptedChain, WINDOW_BUILD } = await import('./helpers/asked-line-world.mjs');
   const { buyer: payer, seller: shop } = await import('./helpers/protocol-fixture.mjs');
   const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
   const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
-  const buyer = payer.claim, seller = shop.claim, profile = {}, deadline = 100_000;
+  const buyer = payer.claim, seller = shop.claim, profile = source ? FIXTURE_PROFILE : {}, deadline = 100_000;
   const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: shop.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
   const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'TEST-commitment';
@@ -422,13 +476,21 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
     durableSessionOf: () => ({ jobId, stage: 'committed', settlementBound: false, agreement, agreementHash, agreementAnchor,
       buyerBundle: { presentedBy: buyer }, commitment }),
     retainsPaymentWork: () => false, holdsRecordedPayment: () => false,
+    keepPaymentToCheck: async payment => { listed.push(payment); return keep(); },
   };
+  let keep = () => true;
+  const listed = [];
   const binding = wireOperationBinding({ profile, buyer, agreementHash });
   const answer = { state: 'completed', binding, outcome: { status: 200, text: JSON.stringify({ status: 'committed', address: logicalAddress }) } };
-  const inspectOperation = ({ path }) => routes.includes(path) ? answer : { state: 'none' };
+  let report;
+  const inspectOperation = ({ path }) => path === paths.payments && report ? report.payment : routes.includes(path) ? answer : { state: 'none' };
   let watch;
   const view = target => ({ ...inspectOperation(target), closed: target.path === paths.commitments && watch?.ended(target.jobId) === true });
-  const { db, store, retire, state, everything } = fixture(t, view, { purchase: { buyer, seller, agreementHash } });
+  const { db, store, retire, state, everything } = fixture(t, view, { purchase: { buyer, seller, agreementHash },
+    ...(source ? { retainsUnfinishedWork: () => false } : {}) });
+  if (source) report = refusedReport(db, source, { buyer, seller, agreementHash, profile, binding });
+  const held = source ? [false, 1, 4, 0, 0] : HELD;
+  const returned = source ? [true, 0, 0, 1, 4] : RETURNED;
   const admissionRecord = () => ({ jobId, seller, buyer, state: 'settled', admittedAt: 1, contextOutcome: 'success' });
   const open = () => watchUnpaidCommitments({ agent, db, admissionRecord, inspectOperation, profile, seller, now, held: () => true });
   const node = scriptedChain({ number: 2, head: 200 });
@@ -465,8 +527,23 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
   const turn = { signal: t.signal, check() {}, read: work => work(), progress() {} };
   const check = () => watch.check({ key, row: structuredClone(row), artifacts, chain: node.proof, pins }, turn);
   retire();
-  assert.deepEqual(state(), HELD);
+  assert.deepEqual(state(), held);
   watch = open();
+  if (report) {
+    const original = report.payment;
+    for (const change of [{ state: 'pending' }, { state: 'completed' }, { state: 'none' }, { binding: sha256Hex('other') },
+      { requestHash: sha256Hex('other') }, { superseded: 1 }, { attempt: 1 }]) {
+      report.payment = { ...original, ...change };
+      await check();
+      assert.equal(attempts.length, 0);
+    }
+    report.payment = original;
+    db.exec('SAVEPOINT missing_result');
+    db.exec(source === 'delegated' ? "UPDATE delegated_command_requests SET state = 'pending'" : "DELETE FROM kit_reservation_results WHERE result LIKE '%payment-refused%'");
+    await check();
+    assert.equal(attempts.length, 0);
+    db.exec('ROLLBACK TO missing_result; RELEASE missing_result');
+  }
   // The reader holds on a failed write. Check the error at the lock boundary.
   await check();
   await assert.rejects(attempts.shift(), /TEST stop before save/);
@@ -489,12 +566,23 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
   node.head += 16;
   const proof = { scope, closingBlock, head: node.head, first: 1, last: 2 };
   row.unpaidClose = { ...proof, digest: digest(proof) };
+  if (report) {
+    // The seller has this money: a full, unwritable or missing review list keeps the order although its unpaid proof is complete.
+    for (const unlisted of [() => false, () => undefined, () => { throw new Error('TEST the list cannot be written'); }]) {
+      keep = unlisted;
+      await check();
+      assert.deepEqual([watch.ended(jobId), watch.lineFor(jobId)], [false, undefined]);
+    }
+    keep = () => true;
+    listed.length = 0;
+  }
   await check();
+  assert.deepEqual(listed, report ? [{ jobId, txHash: report.txHash, code: 'payment-amount-mismatch' }] : []);
   assert.equal(watch.ended(jobId), true);
   assert.equal(watch.ended(otherJob), false);
   assert.equal(watch.lineFor(jobId).proven(), false);
   retire();
-  assert.deepEqual(state(), HELD);
+  assert.deepEqual(state(), held);
   sellerStoreInternals(store).closeUnpaidOrder(watch.lineFor);
   const before = everything(), saved = structuredClone(row), reads = node.reads.length;
   for (const change of [
@@ -508,12 +596,38 @@ test('the watcher rechecks the exact saved proof and order in the retirement tra
     assert.deepEqual(everything(), before);
     row = structuredClone(saved);
   }
+  if (report) {
+    db.exec("CREATE TEMP TRIGGER change_attempt AFTER UPDATE ON kit_allocations BEGIN UPDATE kit_payment_attempts SET attempt = 1; END");
+    retire();
+    assert.deepEqual(everything(), before);
+    db.exec('DROP TRIGGER change_attempt');
+    // A report whose row or claim is saved after the watcher's check is read under the lock that ends the order.
+    for (const added of [`INSERT INTO kit_payment_transactions VALUES ('${sha256Hex('late transfer')}', '${jobId}', '${wireOperationId(report.payload)}')`,
+      `INSERT INTO kit_reservations SELECT '${sha256Hex('late report')}', buyer, jobId, operationId, route, allocationId, class, requestHash, at, state, code, rev FROM kit_reservations WHERE route = '${paths.payments}'`]) {
+      db.exec(`CREATE TEMP TRIGGER new_report AFTER UPDATE ON kit_allocations BEGIN ${added}; END`);
+      retire();
+      assert.deepEqual(everything(), before);
+      db.exec('DROP TRIGGER new_report');
+    }
+    // The proof is complete, then the saved answer says that the payment came late: the order stays held.
+    db.exec('SAVEPOINT late_answer');
+    db.exec(source === 'delegated' ? "UPDATE delegated_command_requests SET text = replace(text, 'payment-amount-mismatch', 'payment-after-deadline')"
+      : "UPDATE kit_reservation_results SET result = replace(result, 'payment-amount-mismatch', 'payment-after-deadline')");
+    assert.equal(watch.ended(jobId), false);
+    db.exec('ROLLBACK TO late_answer; RELEASE late_answer');
+  }
   db.exec("CREATE TEMP TRIGGER change_order AFTER UPDATE ON kit_allocations BEGIN UPDATE kit_reservations SET rev = rev + 1; END");
   retire();
   assert.deepEqual(everything(), before);
   db.exec('DROP TRIGGER change_order');
   retire();
-  assert.deepEqual(state(), RETURNED);
+  assert.deepEqual(state(), returned);
   assert.equal(db.prepare('SELECT proof FROM kit_unpaid_order_lines').pluck().get(), digest(proof));
   assert.equal(node.reads.length, reads);
-});
+  if (report) {
+    assert.equal(store.reservationAccounting.reservedRequest(report.payload), true);
+    assert.equal(lineCompleted(db, jobId, wireOperationId(report.payload)), false);
+    assert.equal(db.prepare('SELECT count(*) FROM kit_payment_transactions').pluck().get(), 1);
+    assert.deepEqual(db.prepare('SELECT jobId, tx, reason FROM kit_unpaid_reports').all(), [{ jobId, tx: report.txHash, reason: 'payment-amount-mismatch' }]);
+  }
+}

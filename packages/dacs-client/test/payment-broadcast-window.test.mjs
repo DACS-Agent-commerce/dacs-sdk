@@ -861,6 +861,42 @@ test('payment selection waits for a consistent wallet history across a restart',
   }
 });
 
+for (const [kind, stage, end] of [['an acknowledged', 'broadcast-started', 'dispatch-acknowledged'],
+  ['an answered', 'broadcast-answered', 'dispatch-acknowledged'], ['an unknown', 'broadcast-started', 'dispatch-unknown'], ['an open', 'broadcast-started', null],
+]) test(`${kind} broadcast competes until its closing covers the signed and highest confirmed references`, async t => {
+  for (const [references, last] of [[[5], 16], [[10, 5], 21], [[null, 5], null]]) {
+    const { w, p, own, other } = await paymentPair(t);
+    const transaction = other.signedTransaction;
+    const passes = references.flatMap((reference, index) => {
+      const id = 'p' + (index + 1);
+      const data = { valid: true, transaction };
+      if (reference !== null) data.reference_block = reference;
+      return [[id, 'signed'], [id, 'confirm-started'], [id, 'confirm-acknowledged', { result: 200, response: { data } }]];
+    });
+    const dispatch = 'p' + (references.length + 1);
+    await w.recordPasses(transaction, [...passes, [dispatch, 'signed'], [dispatch, 'dispatch-started'], ...(end ? [[dispatch, end]] : [])]);
+    const close = async number => {
+      const closing = { stage, build: '1.0.0-rc.33', block: { number, hash: 'e'.repeat(64) } };
+      const row = { ...other, closing, failure: { blockNumber: number, nonceFence: other.nonce - 1 } };
+      await w.durable.put(intentKey(other), row);
+      await w.durable.put(paymentLane(w), row);
+    };
+    for (const number of last === null ? [100] : [4, last - 1]) {
+      await close(number);
+      const saved = await w.durable.entries();
+      await assert.rejects(w.recheck(p), waitsForRecords(own, other));
+      assert.deepEqual([w.operation(p).status, coordinates(w, p).reportedTxHash, coordinates(w, p).verifiedAt, w.sends()],
+        ['payment_handoff', null, null, 0]);
+      assert.deepEqual(await w.durable.entries(), saved);
+    }
+    if (last !== null) {
+      await close(last);
+      assert.equal((await w.recheck(p)).verification.outcome, 'verified');
+      assert.deepEqual([w.operation(p).status, coordinates(w, p).reportedTxHash, w.sends()], ['settled_verified', own.hash, 0]);
+    }
+  }
+});
+
 test('a completed closing and its withheld dispatch passes confirm the remaining payment', async t => {
   const { w, p, own, other } = await paymentPair(t);
   const block = { number: 100, hash: 'e'.repeat(64) };

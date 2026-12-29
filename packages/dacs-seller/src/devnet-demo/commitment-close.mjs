@@ -292,9 +292,10 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     // The signed bytes and the complete window must still agree under both publication locks.
     // A restart between saves repeats this check before completing the remaining rows.
     const finish = async (sent, change) => {
+      const archive = [kept.transfer, kept.current].some(value => value?.hash === tx.hash && isSupersededRow(value));
       // The locked read already consumed the old window. Keep only the identity and the new close.
       const fresh = await proof(sent, async (closingBlock, needed) => {
-        if (needed === undefined) invalid();
+        if (needed === undefined || archive) invalid();
         const { hash, nonce } = row.commitmentClose;
         await save({ hash, nonce, sent, closingBlock, head: closingBlock.number, needed, reason: 'waiting for confirmed blocks' }, true);
         turn.progress();
@@ -306,7 +307,6 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       requireOwnership();
       turn.check();
       if (change) {
-        const archive = [kept.transfer, kept.current].some(value => value?.hash === tx.hash && isSupersededRow(value));
         const completed = kept.neverRuns && !archive ? { resolved: true, neverRuns: true } : {};
         await save({ ...change, ...completed, proven: fresh.proven, head: fresh.head, needed: fresh.needed });
         turn.progress();

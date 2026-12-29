@@ -1,8 +1,9 @@
-// A verified payment at the same price could also fit this Agreement.
+// Every excluded transfer needs the other order's verified settlement, whatever the price.
 async function paidElsewhere(unpaid, used) {
   const payment = unpaid.paymentFor?.(used);
   if (!payment || payment.jobId === unpaid.jobId || payment.txHash !== used.hash
-    || payment.amountOs === unpaid.amountOs || payment.answer.state !== 'completed' || payment.answer.outcome.status !== 200) return false;
+    || payment.answer.state !== 'completed' || payment.answer.outcome.status !== 200) return false;
+  if (payment.settlementId !== 'demos:' + used.hash) return false;
   await payment.verify();
   return true;
 }

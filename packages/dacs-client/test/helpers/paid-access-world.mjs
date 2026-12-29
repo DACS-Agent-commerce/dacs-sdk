@@ -188,10 +188,10 @@ async function filesAtRest(directory) {
 /** Everything a refused report must leave as it was: the seller's files and databases while nobody reads its receipts, what it signed and sent, and the chain. */
 export const traceOf = async (b, p) => ({ files: await filesAtRest(b.host.native.dataDirectory), effects: effectsOf(b, p),
   signed: [b.host.counts.delegatedSignatures, b.host.counts.responseSignatures, b.host.counts.evidenceSignatures], runs: b.host.counts.baseCalls.submitDelegatedPayment });
-/** Asserts that `after` differs from `before` in nothing, and names what changed. */
-export function assertNoTrace(before, after, label) {
+/** Asserts that `after` differs from `before` in no file but exactly those of `changed`, and in nothing signed, sent or done. */
+export function assertNoTrace(before, after, label, changed = []) {
   const names = new Set([...Object.keys(before.files), ...Object.keys(after.files)]);
-  assert.deepEqual([...names].filter((name) => before.files[name] !== after.files[name]), [], `${label}: the seller's files`);
+  assert.deepEqual([...names].filter((name) => before.files[name] !== after.files[name]).sort(), [...changed].sort(), `${label}: the seller's files`);
   assert.deepEqual([after.effects, after.signed, after.runs], [before.effects, before.signed, before.runs], label);
 }
 /** What the buyer reads, word for word, of a payment whose block came at or after the end of the approval. */

@@ -78,7 +78,7 @@ test('a new order without room is refused before anything is stored or signed, t
   assert.equal((await r.commit(B)).body.status, 'committed');
 });
 
-test('retiring slots leaves the signed rows charged and the next order needs room beside them after restart', async (t) => {
+test('only unretired orders use room and every filed row stays readable across restart', async (t) => {
   const r = await hostWithRoom(t, ORDER_ROWS);
   assert.equal((await r.pay(A)).body.delivery.status, 'delivered');
   const { dataDirectory } = r.files;
@@ -94,16 +94,21 @@ test('retiring slots leaves the signed rows charged and the next order needs roo
   assert.deepEqual([signed.length, await r.ready()], [ORDER_ROWS_USED, NO_ROOM]);
   assert.equal(slotsRetired(), false);
   assert.deepEqual(r.historyRows(), { used: ORDER_ROWS_USED, kept: 0 });
+  const { orderRows, checkFiledRows } = await import('./helpers/filed-order-rows.mjs');
+  const saved = orderRows(dataDirectory, [A]);
+  assert.equal(saved.filter(row => row.history).length, ORDER_ROWS_USED);
+  assert.equal(saved.filter(row => !row.history).length, 10);
+  assert.ok(saved.every(row => !row.archived));
   r.clock.advance(2 * HOUR);
-  // Retirement returns the slots, but the history is still stored and counts toward the limit.
-  assert.deepEqual(await r.ready(), NO_ROOM);
+  assert.deepEqual(await r.ready(), READY);
   assert.equal(slotsRetired(), true);
-  const retained = [{ used: ORDER_ROWS_USED, kept: 0 }, signed];
+  assert.deepEqual(r.historyRows(), { used: 0, kept: 0 });
+  checkFiledRows(dataDirectory, [A], saved);
   for (const extra of [0, ORDER_ROWS_USED - 1, ORDER_ROWS_USED]) {
-    setJournalLimits({ maxRecords: ORDER_ROWS + extra });
-    await r.restart();
-    assert.deepEqual([r.historyRows(), journalRows(dataDirectory).history], retained);
-    assert.deepEqual(await r.ready(), extra === ORDER_ROWS_USED ? READY : NO_ROOM);
+    await r.reopen(ORDER_ROWS + extra);
+    assert.deepEqual([r.historyRows(), journalRows(dataDirectory).history], [{ used: 0, kept: 0 }, signed]);
+    checkFiledRows(dataDirectory, [A], saved);
+    assert.deepEqual(await r.ready(), READY);
   }
   // B's Agreement starts two hours after A's. Its commitment block must also
   // reflect that time for the Listing's deadline to cover the new Agreement.
@@ -111,6 +116,14 @@ test('retiring slots leaves the signed rows charged and the next order needs roo
   const next = await r.commit(B);
   assert.equal(next.body.status, 'committed', JSON.stringify(next.body));
   assert.equal(r.broadcasts(B).length, 1);
+  copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+  // An open commitment consumes its own history and reserves the two remaining writes.
+  for (const extra of [0, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT - 1, COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT]) {
+    await r.reopen(ORDER_ROWS + extra);
+    assert.deepEqual(r.historyRows(), { used: COMMITTED_ROWS_USED, kept: COMMITTED_ROWS_KEPT });
+    assert.deepEqual(await r.ready(), extra === COMMITTED_ROWS_USED + COMMITTED_ROWS_KEPT ? READY : NO_ROOM);
+    checkFiledRows(dataDirectory, [A], saved);
+  }
 });
 
 test('of two new orders at the same moment with room for one, one is accepted', async (t) => {

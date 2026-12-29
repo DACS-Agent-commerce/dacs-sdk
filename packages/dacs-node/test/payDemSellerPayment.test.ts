@@ -503,10 +503,10 @@ describe("native DEM seller payment track", () => {
   });
 
   it.each([
-    { field: "payer", change: { payer: "dd".repeat(32) }, state: "operator-action" },
-    { field: "payee", change: { payee: "dd".repeat(32) }, state: "operator-action" },
-    { field: "block", change: { blockNumber: 89 }, state: "indeterminate" },
-  ])("leaves the transfer available after a $field mismatch", async ({ change, state }) => {
+    { field: "payer", change: { payer: "dd".repeat(32) }, state: "operator-action", code: "pay-dem-demos-transfer-party-or-identity-mismatch" },
+    { field: "payee", change: { payee: "dd".repeat(32) }, state: "operator-action", code: "pay-dem-demos-transfer-payee-mismatch" },
+    { field: "block", change: { blockNumber: 89 }, state: "indeterminate", code: "pay-dem-receipt-claim-invalid" },
+  ])("leaves the transfer available after a $field mismatch", async ({ change, state, code }) => {
     const root = mkdtempSync(join(tmpdir(), "dacs-pay-dem-parties-"));
     roots.push(root);
     const database = await open(join(root, "seller.sqlite"));
@@ -515,8 +515,7 @@ describe("native DEM seller payment track", () => {
     const store = { ...receipts, claim };
     const transfer = await fixture(store).intakeDeps.observeDemosTransfer();
     expect(await submit(database, otherJob, store, { ...transfer, ...change }))
-      .toMatchObject({ state, reasonCode: state === "operator-action"
-        ? "pay-dem-demos-transfer-party-or-identity-mismatch" : "pay-dem-receipt-claim-invalid" });
+      .toMatchObject({ state, reasonCode: code });
     expect(claim).not.toHaveBeenCalled();
     expect(await submit(database, JOB_ID, store))
       .toMatchObject({ state: "final", outcome: "success" });

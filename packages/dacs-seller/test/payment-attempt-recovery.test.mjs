@@ -44,6 +44,10 @@ async function retain(directory, cut, { request = payload, claim = body, at = st
   const lock = await acquireSellerStateLock(directory);
   const store = prior ?? transport(directory, () => at, request);
   const { db } = sellerStoreInternals(store);
+  if (cut === 'foreign') {
+    const other = '01M5YKPJG0248H248H248H248J';
+    db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(claim.txHash, other, wireOperationId({ ...request, jobId: other }));
+  }
   if (cut === 'owner') db.exec(`CREATE TRIGGER pause_result AFTER INSERT ON kit_payment_attempts
     BEGIN SELECT RAISE(ABORT, 'pause result'); END`);
   const key = requestNonceKey(request), requestHash = wireRequestHash(request), leaseUntil = at + duration;
@@ -83,7 +87,7 @@ async function order(t, cut, capacityUnits) {
   if (cut === 'short lease') child(directory, 'buyer', JSON.stringify({ duration: 10_000 }));
   else child(directory, 'retain', cut);
   if (cut === 'prepared') child(directory, 'prepare');
-  if (cut === 'committed') child(directory, 'commit');
+  if (cut === 'committed' || cut === 'foreign') child(directory, 'commit');
   const lock = await acquireSellerStateLock(directory);
   t.after(() => lock.release());
   let elapsed = 5000;
@@ -224,6 +228,22 @@ else if (process.argv[2] === 'observe') {
   await assert.rejects(acquireSellerStateLock(process.argv[3]), { code: 'seller_state_locked', reason: 'held' });
 } else {
   paymentChargeCases({ order, child, paymentState, payload, body, charge });
+
+  test('after restart the seller continues a paid order once when another job first reported its hash', async t => {
+    const w = await order(t, 'foreign'), before = paymentState(w);
+    assert.notEqual(before.transactions[0].jobId, jobId);
+    assert.equal(before.reservations.at(-1).state, 'reserving');
+    w.agent.deliver = effect => completeWireEffect(w.wire.journal, effect, { status: 200, text: '{"delivery":"delivered"}' });
+    await w.sweep(5000);
+    w.restart();
+    await w.sweep(5001);
+    const after = paymentState(w);
+    assert.equal(after.view.state, 'completed');
+    assert.deepEqual(w.calls, [[5000, 'recover', 1, leaseMs]]);
+    assert.deepEqual(after.transactions, before.transactions);
+    assert.equal(after.reservations.length, before.reservations.length);
+    assert.equal(after.capacity.used, before.capacity.used);
+  });
   for (const proof of [false, true]) test(`unpaid order accounting with ${proof ? 'a payment transaction' : 'an unconfirmed proof'}`, t => {
     const db = new Database(':memory:');
     t.after(() => db.close());
