@@ -81,12 +81,13 @@ async function checkPreparedDelivery(plan, claim, pins, hash, keyCallRow, signed
 // its claim first; from then on `recordWith` names that claim's request and the host states that can still free it. Once the host has
 // retired the request, only the session's proof of exclusive delivery and an uncalled key can release it.
 export function preparedRetirement(claim, { source, requestHash, keyCallRow, signedInJournal, laneRecord }) {
-  let hash, retired, uncalled;
+  let hash, retired, uncalled, prepared;
   const check = (plan) => checkPreparedDelivery(plan, claim, source.pins, requestHash, keyCallRow, signedInJournal);
   return {
     async walletRecord(address, plan) {
       if (plan.stage === 'prepared' && (claim !== undefined || Object.hasOwn(plan, 'closing'))) {
         uncalled = await check(plan);
+        prepared = plan;
         hash = claim.requestHash;
         retired = Object.hasOwn(plan, 'closing');
       }
@@ -94,8 +95,8 @@ export function preparedRetirement(claim, { source, requestHash, keyCallRow, sig
     },
     uncalled: () => uncalled,
     proveEnd: (plan, persist) => provePreparedEnd(plan, { requestHash: hash, persist, recheck: () => check(plan) }),
-    recordWith: (recordNotIssued) => (plan, refused, confirmed, called) => recordNotIssued(hash ?? (plan && requestHash(plan)), refused, confirmed, called,
-      hash !== undefined && (retired || confirmed ? ['retired'] : ['issued', 'retired'])),
+    recordWith: (recordNotIssued) => (plan, refused, confirmed, called, checked) => recordNotIssued(hash ?? (plan && requestHash(plan)), refused, confirmed, called,
+      hash !== undefined && (retired || confirmed ? ['retired'] : ['issued', 'retired']), plan ?? prepared, checked),
   };
 }
 

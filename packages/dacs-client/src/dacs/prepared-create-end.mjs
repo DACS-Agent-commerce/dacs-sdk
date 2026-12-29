@@ -5,7 +5,7 @@ const awaiting = new WeakSet();
 /** Whether `error` says only that the proof is not complete. The hold stays, and the next submission asks for the proof again. */
 export const awaitsProof = (error) => awaiting.has(error);
 
-function hold(missing, cause) {
+export function hold(missing, cause) {
   const error = new OperationError('agreement_delivery_unproven', `The wallet stays held: the host retired this request, but ${missing}`, undefined, { cause });
   awaiting.add(error);
   throw error;

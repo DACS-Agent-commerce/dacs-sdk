@@ -291,10 +291,16 @@ async function readBackSource(source, address, hash, kind) {
 
 // Keep the evidence private to this read. The passive protocol answer contains only the hash and nonce.
 const claimedCreates = new WeakMap();
+const closedByHost = plan => plan?.stage === 'denied-unsigned' && plan.retirement?.reason === 'host-closed-unused';
 
 async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, keepHash, signal) {
   const expected = snapshot(intent, fail), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const saved = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
+  // Verify a late inclusion like a prepared host claim. Only the reader's private copy changes.
+  if (closedByHost(saved) && claim.hostDelivery) {
+    saved.stage = 'prepared';
+    delete saved.authorizationProfile;
+  }
   const held = saved?.stage === 'prepared' && claim.hostDelivery, plan = held ? preparedRequest(saved, claim, sourceCapability.pins, request => planRequestHash(network, request)) : saved;
   if (!plan || (!held && !['handoff-issued', 'authorization-issued', 'verified'].includes(plan.stage)) || plan.nonce !== claim.nonce || plan.nativeAddress !== claim.nativeAddress
     || planRequestHash(network, plan) !== claim.requestHash) return null;
@@ -375,6 +381,8 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
       || (plan.stage === 'verified' && (plan.transactionHash !== hash || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(signedProjection)))) fail('journal-error', 'the claimed CREATE changed during readback');
     const lane = await journal.get(key);
     check();
+    // A closed purchase can record its receipt without taking the lane back from a later purchase.
+    if (plan.stage === 'prepared' && plan.retirement?.reason === 'host-closed-unused') return receipt;
     if (lane != null && Object.hasOwn(lane, 'lane') && lane.lane !== expectedLane) fail('journal-error', 'the wallet lane differs from the included CREATE');
     const other = lane && lane.hash !== hash && /^[0-9a-f]{64}$/.test(lane.hash) && Number.isSafeInteger(lane.nonce) && lane.nonce >= 0;
     if (other && plan.stage === 'verified' && lane.nonce > plan.nonce) return receipt;
@@ -718,7 +726,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
     const input = snapshot(raw, fail);
     await retryUnproven();
     const plan = await adapter.retainedPlan(planId, input);
-    if (plan?.stage === 'prepared' && claim?.hostDelivery) {
+    if (claim?.hostDelivery && (plan?.stage === 'prepared' || (plan?.stage === 'denied-unsigned' && closedByHost(await adapterJournal.get(planId))))) {
       const config = { rpcUrl, network, journal, sourceCapability }, found = await readClaimedAgreementCreate(config, input, claim, { now });
       if (!found) return result('indeterminate', { code: 'agreement_delivery_unproven' });
       const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check });
