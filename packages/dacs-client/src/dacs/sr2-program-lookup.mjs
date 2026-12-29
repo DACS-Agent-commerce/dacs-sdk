@@ -66,12 +66,12 @@ export function createSr2ProgramLookup({ signal, chainBinding, retained, nodeCal
       if (signal?.aborted) lookupFailure('source-read-timeout', 'SR-2 observation passed its deadline', error);
       throw error;
     }
-    if (outcome.status === 'present') return outcome.program;
+    if (outcome.status === 'present') return { program: outcome.program, lookup };
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
       // `planWrite` plans a CREATE on this answer, so every listed address needs settled ownership.
       if (!outcome.complete) reject('indeterminate', NOT_PROVEN_ABSENT);
-      return null;
+      return { lookup };
     }
     if (outcome.status === 'multiple-owned') reject('indeterminate', 'multiple programs belong to this logical address and writer');
     if (outcome.status === 'invalid') {
@@ -90,7 +90,7 @@ export function createSr2ProgramLookup({ signal, chainBinding, retained, nodeCal
 
   // The one page of the name index for the retained `plan`, with every program it names read. The index names no owner. A page that
   // lists the plan's own address counts as no page, so it never proves the program absent.
-  async function searchIndex(plan) {
+  async function searchIndex(plan, lookup) {
     return resolveOwnedStorageProgram({
       logicalAddress: plan.logicalAddress,
       programName: plan.programName,
@@ -100,17 +100,17 @@ export function createSr2ProgramLookup({ signal, chainBinding, retained, nodeCal
       pageSize: 50,
       maxPages: 1,
       readListPage: async (offset, limit) => {
-        const rows = await listPage(plan.programName, offset, limit);
+        const rows = await listPage(plan.programName, offset, limit, lookup);
         const listsPlan = Array.isArray(rows) && rows.some((row) => row?.storageAddress === plan.nativeAddress);
         return listsPlan ? null : rows;
       },
-      readProgram,
+      readProgram: address => readProgram(address, lookup),
     });
   }
 
   // Passes only when every listed program was read, at most 32 are listed and none is this owner's or at the plan's address.
-  async function assertNoneListed(plan) {
-    const lookup = await searchIndex(plan);
+  async function assertNoneListed(plan, binding) {
+    const lookup = await searchIndex(plan, binding);
     if (lookup.status === 'absent' && lookup.complete && lookup.others <= MAX_OTHERS_TO_END_HOLD) return;
     const sourceError = demosSr2LookupCause(lookup.cause);
     // A failed source read stays marked as one, with the error it threw.

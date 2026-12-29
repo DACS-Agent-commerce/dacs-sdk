@@ -371,11 +371,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
-    const native = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
+    const { program: native, lookup } = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
       known = authenticateListed(own);
       await known.catch(() => {});
     });
-    if (!native) return { status: 'absent', evidenceMode: mode };
+    if (!native) return { status: 'absent', evidenceMode: mode, connectionId: lookup.connectionId };
     return known ?? authenticateListed(native);
   }
 
@@ -392,7 +392,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (proof.chainIdentity !== expectedIdentity || (projected && signedProjection?.hash !== txHash)) reject('invalid', 'receipt binds another chain or projection');
     const receiptAddr = typeof receipt.nativeAddress === 'string' && NATIVE_ADDRESS.test(receipt.nativeAddress) ? receipt.nativeAddress : undefined;
     const projectedTo = typeof signedProjection?.content?.to === 'string' && NATIVE_ADDRESS.test(signedProjection.content.to) ? signedProjection.content.to : undefined;
-    const native = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
+    const { program: native } = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
     if (!native) return { status: 'absent', evidenceMode: mode };
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
@@ -421,7 +421,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       const [holder] = await holders(requested.writer);
       if (holder) reject('wallet-fenced', `another unresolved wallet handoff owns the nonce lane; ${holder.authorizedTransaction ? `its transaction is ${holder.authorizedTransaction.hash}` : 'the hash of its transaction is unknown'}`);
-      const current = await nodeCall('getAddressNonce', { address: requested.owner });
+      const current = await nodeCall('getAddressNonce', { address: requested.owner }, { connectionId: existing.connectionId });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
       const nativeAddress = deriveStorageAddress(requested.owner, requested.programName, nonce, '');
@@ -737,9 +737,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       const row = await keyCallRow?.read(current);
       if ((requireRow && row !== 'never-called') || ['called', 'unknown'].includes(row)) reject('authorization-required', 'the key may have been called for this handoff');
-      await chainIdentity();
-      await assertNoneListed(current);
-      const nonce = await nodeCall('getAddressNonce', { address: current.owner });
+      const lookup = { connectionId: (await chainBinding()).connectionId };
+      await assertNoneListed(current, lookup);
+      const nonce = await nodeCall('getAddressNonce', { address: current.owner }, lookup);
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       // Closed only after the node's answers. A used nonce or a present program is a sign that the CREATE was sent, and where there was no row,
       // a closed one would then free this plan after the purchase ended.

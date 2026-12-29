@@ -13,7 +13,7 @@ const row = n => ({ storageAddress: 'stor-' + n.toString(16).padStart(40, '0'), 
 const stranger = { ...row(100), programName, owner: '0x' + '33'.repeat(32) };
 const page = response => Response.json({ result: 200, response });
 
-function world(t, { count = 0, index = [stranger], get, list, search } = {}) {
+function world(t, { count = 0, index = [stranger], get, list, search, release } = {}) {
   const calls = [], gets = [], journal = createInMemoryDemosSr2Journal();
   const programs = Array.from({ length: count }, (_, n) => row(n + 1000));
   const context = { network: pins.network, endpoint: pins.endpoint, transportAuthority: pins.transportAuthority, connectionId: 'TEST-connection' };
@@ -22,7 +22,7 @@ function world(t, { count = 0, index = [stranger], get, list, search } = {}) {
   const source = createDevnetAgreementTransport({
     boundary: readOnlyBoundary, expected: pins, now,
     journal: { get: async () => null, entries: async () => [], put: async () => { writes++; }, withWalletLock: (_key, fn) => fn() },
-    transportOwner: { getContext: () => context, acquireConnectionFence: () => ({ context, release() {} }) },
+    transportOwner: { getContext: () => context, acquireConnectionFence: () => ({ context, release() { release?.(calls.at(-1)?.message, context); } }) },
     fetchImpl: async (url, options) => {
       if (!options.body) {
         const address = new URL(url).pathname.split('/').at(-1);
@@ -150,3 +150,20 @@ test('one thousand stable rows fit with overlap, the next row holds', async t =>
     assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), offsets);
   }
 });
+
+for (const after of ['searchStoragePrograms', 'getStorageProgramsByOwner']) {
+  test('a reconnect on release after ' + after + ' requires another lookup before planning', async t => {
+    const w = world(t, {
+      index: after === 'searchStoragePrograms' ? [] : [stranger],
+      release(message, context) { if (message === after) context.connectionId = 'TEST-reconnected'; },
+    });
+    await assert.rejects(w.plan(), { code: 'indeterminate' });
+    assert.equal(w.reads('getAddressNonce').length, 0);
+    w.restart();
+    assert.equal((await w.plan()).stage, 'prepared');
+    assert.equal(w.reads('searchStoragePrograms').length, 2);
+    assert.equal(w.reads('getStorageProgramsByOwner').length, after === 'searchStoragePrograms' ? 0 : 2);
+    assert.equal(w.reads('getAddressNonce').length, 1);
+    assert.equal(w.writes(), 0);
+  });
+}

@@ -8,7 +8,7 @@ import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 
 const { createDevnetSettlementTransport, DEVNET_SETTLEMENT_POLICY } = await import('../../dacs-client/src/wallet/devnet-native-transport.mjs');
 const { readOnlyBoundary } = await import('../../dacs-client/test/helpers/read-only-boundary.mjs');
-const { memoryJournal } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
+const { memoryJournal, evidenceAdapter, evidenceChain, evidenceOf } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
 const { NOW, protocolFixture, seller } = await import('./helpers/protocol-fixture.mjs');
 const { createNodeChainReaders } = await import('../src/devnet-demo/node-chain-readers.mjs');
 const { asOneRequest } = await import('../src/dacs/request-chain-check.mjs');
@@ -57,6 +57,7 @@ function sellerReads(t, count, namesakes = 0) {
       const result = await asOneRequest(() => consumer.readEvidence({ agreement, writer: seller.claim }));
       assert.equal(result.disposition, 'indeterminate');
       assert.equal(result.nativeObservation, 'name-index-miss');
+      assert.equal(result.connectionId, context.connectionId);
     }
     const offsets = namesakes ? Array.from({ length: Math.ceil(count / 50) + 1 }, (_, i) => Math.min(count, 50 * i)) : [];
     assert.deepEqual(calls.map(c => c.message), ['getBlockByNumber', 'searchStoragePrograms', ...offsets.map(() => 'getStorageProgramsByOwner')]);
@@ -77,3 +78,26 @@ for (const n of [1, 33]) test('revocation and evidence skip unrelated wallet pro
   await read(marker);
   await read(evidence);
 });
+
+for (const when of ['before', 'during', 'after approval']) {
+  test('a seller reconnect ' + when + ' cannot use the old name miss for a new number', async () => {
+    const chain = evidenceChain(), connectionId = chain.connection, input = evidenceOf('reconnect');
+    let reads = 0;
+    const wallet = evidenceAdapter({ chain, handle: async body => {
+      if (body.params?.[0]?.message === 'getAddressNonce') {
+        reads++;
+        if (when === 'during') chain.connection = 'TEST-new';
+      }
+      return chain.handle(body);
+    } });
+    if (when === 'before') chain.connection = 'TEST-new';
+    const ask = () => wallet.adapter.approveAhead(input, { connectionId });
+    if (when === 'after approval') {
+      const { approval } = await ask();
+      chain.connection = 'TEST-new';
+      await assert.rejects(wallet.adapter.signCreate(input, { approval }), { code: 'connection_changed' });
+    } else await assert.rejects(ask(), { code: 'connection_changed' });
+    assert.equal(reads, when === 'before' ? 0 : 1);
+    assert.equal(wallet.signatures, 0);
+  });
+}
