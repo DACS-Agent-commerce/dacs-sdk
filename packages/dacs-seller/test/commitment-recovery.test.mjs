@@ -319,7 +319,7 @@ test('read-only commitment recovery with proven unsigned absence holds and never
  f.config.signer.sign=()=>{signs++;throw new Error('TEST read-only signer called');};
  const request=commitmentRequest(agent,core.contentHash(f.controls.agreement.artifact)),body={jobId:JOB},rawBody=Buffer.from(JSON.stringify(body));
  const answer=await agent.reconcileTransport({request,body,rawBody,readOnly:true});
- assert.equal(answer.disposition,'indeterminate');
+ assert.equal(answer.disposition,'indeterminate');assert.equal(answer.reason,'commitment_failed');
  assert.equal(f.local.writes.length,0);assert.equal(publishes,0);assert.equal(signs,0);
 });
 

@@ -1608,21 +1608,38 @@ for (const restart of [false, true]) test(`settlement credit contested while the
 });
 
 // Past that check the settlement is held until the submission returns: a claim
-// on another job waits and is then refused; one CREATE was made.
-test('a claim on another job made after the signing check is refused only once the submission has returned', async (t) => {
+// on another job waits and is then refused; normal return makes one CREATE, a throw makes none.
+for (const throws of [false, true]) test(`a claim on another job made after the signing check is refused only once the submission has ${throws ? 'thrown' : 'returned'}`, async (t) => {
   const w = await world(t), a = await w.purchase(), b = await w.purchase(), tx = a.pay();
   let contested = null, during = null;
   w.faults.afterSigningCheck = async () => {
-    // Sent without `claim`'s wait for an open attempt, which would end job A's lease here.
-    contested = b.client().submitPayment({ jobId: b.jobId, txHash: tx, payerPayingKey: w.buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
-    // Ungated, B's claim is answered well within this window.
-    during = await Promise.race([contested.then(() => 'answered'), new Promise((resolve) => setTimeout(() => resolve('waiting'), 3000))]);
+    // The gate a claim waits on is the promise it reads from the agent's map of settlements being submitted.
+    const read = Map.prototype.get;
+    const waiting = new Promise((resolve) => {
+      Map.prototype.get = function get(key) {
+        const value = read.call(this, key);
+        if (value instanceof Promise && typeof key === 'string' && key.includes(tx)) {
+          return { then(onFulfilled, onRejected) {
+            resolve('waiting');
+            return value.then(onFulfilled, onRejected);
+          } };
+        }
+        return value;
+      };
+    });
+    try {
+      // Sent without `claim`'s wait for an open attempt, which would end job A's lease here.
+      contested = b.client().submitPayment({ jobId: b.jobId, txHash: tx, payerPayingKey: w.buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE });
+      during = await Promise.race([contested.then(() => 'answered'), waiting]);
+    } finally { Map.prototype.get = read; }
+    if (throws) throw new Error('TEST delivery submission failed after its signing check');
   };
   const answer = await a.claim(tx);
   assert.equal(during, 'waiting', 'the other job\'s claim waits while this one is past its signing check');
   assert.deepEqual(await contested, refusedForAnotherOrder(a.jobId));
-  assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
-  assert.equal(w.createsAt(`dacs4:deliverable:${a.jobId}`), 1);
+  if (throws) assert.notEqual(answer.delivery?.status, 'delivery-ready', shown(answer));
+  else assert.equal(answer.delivery?.status, 'delivery-ready', shown(answer));
+  assert.equal(w.createsAt(`dacs4:deliverable:${a.jobId}`), throws ? 0 : 1);
   assert.equal(w.createsAt(`dacs4:deliverable:${b.jobId}`), 0);
 });
 
@@ -3782,7 +3799,7 @@ for (const hung of ['retained read', 'receipt verification']) test(`a delivery e
   else w.faults.verifyReceipt = ({ artifactKind, logicalAddress }, options) => (artifactKind === 'SettlementEvidence' && logicalAddress === address ? never(options) : undefined);
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const pending = w.refreshPayment(p, tx);
-  await reached;
+  assert.equal(await Promise.race([reached.then(() => 'asked'), pending.then(() => 'answered')]), 'asked', 'the refresh must reach the reader that never answers');
   t.mock.timers.tick(10_000);
   const held = await pending;
   t.mock.timers.reset();

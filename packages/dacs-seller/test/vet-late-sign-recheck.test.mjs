@@ -18,8 +18,8 @@ async function runWith(f,open){
 // A publisher that answers as the packaged anchor and wallet do: `authorize` before the intent, then an approval wait in which
 // the purchase closes, then `authorizeSigning` (when given) right before the CREATE. The CREATE is requested only
 // if the hook answers literally true; a throw or any other answer withdraws the write, which publish answers as
-// indeterminate with the wallet's not-authorized reason.
-function closeDuringApproval(f,{matches,close}){
+// indeterminate with the wallet's not-authorized reason. `throws` makes it reject instead, with an error whose code is not-authorized.
+function closeDuringApproval(f,{matches,close,throws=false}){
  const publish=f.anchor.publish,seen={asked:0,withdrawn:0};
  f.anchor.publish=async request=>{
   if(!matches(request))return publish(request);
@@ -28,7 +28,7 @@ function closeDuringApproval(f,{matches,close}){
   close();
   let allowed=true;
   if(request.authorizeSigning){try{allowed=request.authorizeSigning();}catch(error){allowed=error;}}
-  if(allowed!==true){seen.withdrawn++;return {status:'indeterminate',reason:'not-authorized: the write was withdrawn after its approval; nothing was signed or sent',noResend:true};}
+  if(allowed!==true){seen.withdrawn++;if(throws)throw Object.assign(new Error('the write was withdrawn after its approval; nothing was signed'),{code:'not-authorized'});return {status:'indeterminate',reason:'not-authorized: the write was withdrawn after its approval; nothing was signed or sent',noResend:true};}
   return publish(request);
  };
  return seen;
@@ -60,3 +60,17 @@ test('a purchase that closes while the wallet waits for approval requests no cou
  assert.equal(f.local.writes.length,1,'only the buyer composite record was written, not the counterparty record');
  assert.equal(outcome?.message,SELLER_WRITE_UNKNOWN);assert.deepEqual(seen,{asked:1,withdrawn:1});
 });
+
+for(const [name,matches,writes,message] of [
+ ['composite',request=>request.verifier===undefined,0,'buyer Vet record write failed (not-pending: the purchase is no longer pending; no new write was started)'],
+ ['counterparty',request=>request.verifier!==undefined,1,'the write was withdrawn after its approval; nothing was signed'],
+]){
+ test(`a publisher that throws not-authorized for the withdrawn ${name} Vet record requests no CREATE and the run fails`,async t=>{
+  const f=productionFixture();t.after(()=>f.base.close());
+  let open=true;
+  const seen=closeDuringApproval(f,{matches,close:()=>{open=false;},throws:true});
+  const outcome=await runWith(f,()=>open).then(value=>({value}),error=>({error}));
+  assert.equal(f.local.writes.length,writes);assert.deepEqual(seen,{asked:1,withdrawn:1});
+  assert.equal(outcome.error?.message,message);
+ });
+}
