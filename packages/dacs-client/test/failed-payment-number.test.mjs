@@ -487,8 +487,16 @@ test('a failed payment whose own row names the transaction that used its number 
 
 test('a failed row withheld before broadcast needs a proof even when the node lists a failed body', async (t) => {
   const { w } = await failedPayment(t), key = `devnet/native-transfer/${w.failedHash}`;
-  await w.durable.put(key, { ...await w.durable.get(key), stage: 'failed', failure: { withheld: true } });
-  const result = await w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: w.failedHash });
+  const lane = nativeWalletLaneKey(w.native.source.pins, w.wallet.address);
+  const row = { ...await w.durable.get(key), stage: 'failed', failure: { withheld: true } };
+  const read = () => w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: w.failedHash });
+  await w.durable.put(key, row);
+  let result = await read();
+  assert.deepEqual([result.disposition, result.resolved], ['pending', undefined], 'the wallet lane still says that the payment was sent');
+  assert.deepEqual(await w.durable.get(key), row);
+  // A refusal before the send finishes both rows alike.
+  await w.durable.put(lane, row);
+  result = await read();
   assert.deepEqual([result.disposition, result.resolved], ['failed', false]);
 });
 
