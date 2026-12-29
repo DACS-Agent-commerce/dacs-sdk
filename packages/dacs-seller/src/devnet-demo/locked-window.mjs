@@ -36,7 +36,7 @@ export async function takeWindow(journal, role, hash, close, reference, deadline
     },
     isTimeout(error) {
       // A refusal or caller cancellation racing the deadline is not a timeout.
-      const cause = error?.kind === 'unavailable' && error.status === undefined ? error.cause : error;
+      const cause = error?.kind === 'unavailable' && (error.status === undefined || error.status === 200) ? error.cause : error;
       return (deadline.aborted && cause === deadline.reason) ||
         (turnDeadline?.aborted && cause === turnDeadline.reason);
     },

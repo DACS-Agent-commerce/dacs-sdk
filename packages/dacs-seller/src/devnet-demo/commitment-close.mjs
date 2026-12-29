@@ -280,7 +280,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     // A restart between saves repeats this check before completing the remaining rows.
     const finish = async (sent, change) => {
       const fresh = await proof(sent, invalid, undefined, journal);
-      if (change && (turn.turnDeadline.aborted || fresh.timedOut)) return schedule(false);
+      if (turn.turnDeadline.aborted || fresh.timedOut) return schedule(false);
       turn.check();
       if (!fresh.proven || row.commitmentClose.nonce !== tx.content.nonce
         || !isDeepStrictEqual(kept, await retained(key, row)) || !(await currentOrder())) return;

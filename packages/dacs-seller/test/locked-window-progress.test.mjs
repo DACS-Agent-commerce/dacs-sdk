@@ -66,6 +66,7 @@ function fixture(t, delivery) {
         expire();
         options.signal.throwIfAborted();
       }
+      if (message === 'getTxByHash' && world.body) return world.body(options.signal, expire);
       const own = world.answer?.(message, data);
       if (own !== undefined) return json(ok(own));
       return base.fetchImpl(url, options);
@@ -104,6 +105,32 @@ function fixture(t, delivery) {
     return [...world.store.keys()][0];
   };
   return world;
+}
+
+for (const fault of ['deadline', 'refusal', 'other interruption']) {
+  test('delivery reads HTTP headers before a body ' + fault, async t => {
+    const w = fixture(t, true);
+    let interrupted = false;
+    w.body = (signal, expire) => new Response(new ReadableStream({
+      start(controller) { controller.enqueue(new TextEncoder().encode('{"result":')); },
+      pull(controller) {
+        interrupted = true;
+        expire();
+        controller.error(fault === 'deadline' ? signal.reason : new DOMException('interrupted', 'AbortError'));
+      },
+      cancel() { interrupted = true; expire(); },
+    }), { status: fault === 'refusal' ? 503 : 200, headers: { 'content-type': 'application/json' } });
+    assert.equal((await w.run()).outcome, undefined);
+    assert.equal(interrupted, true);
+    assert.deepEqual(w.blocks, heights(99, 226));
+    if (fault === 'deadline') assert.equal([...w.store.values()][0].prefix.last.number, 209);
+    else assert.equal(w.store.size, 0);
+    w.store = restart(w.store);
+    w.connection = {};
+    delete w.body;
+    assert.equal((await w.run()).outcome, 'released');
+    assert.deepEqual(w.blocks, heights(fault === 'deadline' ? 209 : 99, 226));
+  });
 }
 
 for (const delivery of [false, true]) {
@@ -586,11 +613,16 @@ test('a late unlocked hash reply cannot write over a later locked listing', asyn
 });
 
 // A turn that read the whole window has no time left for `late`, a read after the scan. A turn with a saved stretch has.
-function lateDeadline(t, late) {
-  const expire = turnClock(t), s = shop(0, true), { node } = s;
+function lateDeadline(t, late, s = shop(0, true)) {
+  const expire = turnClock(t), { node } = s;
   const turn = async (sweep, at = late, least = 100) => {
     let programs = 0;
     node.blocks = [];
+    node.onIdentity = ({ signal }) => {
+      if (at !== 'identity' || !programs || node.blocks.length <= least) return;
+      expire();
+      signal.throwIfAborted();
+    };
     node.onRead = async (_, options) => {
       const message = options.body ? JSON.parse(options.body).params[0].message : 'program ' + ++programs;
       if (message !== at || !programs || node.blocks.length <= least) return;
@@ -611,7 +643,40 @@ function lateDeadline(t, late) {
   return { s, node, turn, saved, start };
 }
 
-const LATE_READS = ['program 1', 'searchStoragePrograms', 'getTransactionStatus', 'getTxByHash', 'getAddressNonce', 'getLastBlockNumber', 'getNetworkInfo'];
+test('a caller cancelling a locked proof after the blocks saves no prefix', async t => {
+  const { s, node, saved, start } = lateDeadline(t);
+  await start();
+  const stop = new AbortController();
+  node.onRead = (locked, options) => {
+    if (locked && options.body && JSON.parse(options.body).params[0].message === 'getTxByHash') {
+      stop.abort(new DOMException('caller stopped', 'TimeoutError'));
+      options.signal.throwIfAborted();
+    }
+  };
+  await s.open()(false, stop.signal);
+  assert.ok(stop.signal.aborted);
+  assert.equal(saved().consumed, true);
+  assert.equal(saved().prefix, undefined);
+  assert.equal(s.released(), false);
+});
+
+test('a stop after recording the proof does not reset every later timeout', async t => {
+  const { s, start, turn, saved } = lateDeadline(t, 'program 1', shop(5, true));
+  await start();
+  await turn(s.open(), 'none');
+  const close = () => s.artifacts.get(s.first.key).commitmentClose;
+  assert.ok(s.stopped() && close().proven && close().lockNext.fresh);
+  assert.equal(s.released(), false);
+  assert.deepEqual(await turn(s.open()), [210, 211, ...heights(89, 227)]);
+  assert.equal(saved().prefix.last.number, 209);
+  assert.equal(close().lockNext.fresh, false);
+  assert.equal(s.released(), false);
+  assert.deepEqual(await turn(s.open()), [210, 211, ...heights(209, 227)]);
+  assert.equal(s.released(), true);
+  assert.equal(s.saved.filter(name => name === 'approval').length, 1);
+});
+
+const LATE_READS = ['program 1', 'searchStoragePrograms', 'getTransactionStatus', 'getTxByHash', 'getAddressNonce', 'getLastBlockNumber', 'getNetworkInfo', 'identity'];
 for (const reopen of [false, true]) for (const late of LATE_READS) {
   test(`a deadline in ${late} after the scan keeps the finished stretch, restart=${reopen}`, async t => {
     const { s, turn, saved, start } = lateDeadline(t, late);

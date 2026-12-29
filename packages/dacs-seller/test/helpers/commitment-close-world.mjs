@@ -111,7 +111,7 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { node.onAuthenticate?.(); assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
-    return (startup = false) => sweepCommitments(artifactJournal, undefined, startup);
+    return (startup = false, stop) => sweepCommitments(artifactJournal, undefined, startup, stop);
   }
   const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
   async function completeNext(artifactKind = kind) {
@@ -179,7 +179,7 @@ export function confirmedLine() {
 export function closeSource(pins, tx, node, checkClose, isLocked) {
   const { hash } = tx;
   return {
-    observeIdentity: async () => pins.chainIdentity,
+    observeIdentity: async options => { node.onIdentity?.(options); return pins.chainIdentity; },
     fetchImpl: async (url, options) => {
       checkClose();
       const locked = isLocked();
