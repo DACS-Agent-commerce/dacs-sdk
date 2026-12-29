@@ -2702,7 +2702,9 @@ The seller also lists a reported transfer that it refuses for one of these reaso
 | `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
 | `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
 
-Of these, only a transfer of another amount lets the unpaid order end later. The others keep the order open until a person settles it.
+If the buyer sent another amount to this seller after the commitment, the history check keeps the order
+open even when the transfer is listed. The only exception is a verified payment for another order.
+The other reasons in the table keep the order open until a person settles it.
 
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
@@ -2713,8 +2715,8 @@ payments-to-check: ok
 
 A listed payment is not proof that this seller was paid. A person must look the transfer up on the
 chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
-seller accepts and refuses payments without reading the records. They decide one thing: an unpaid order
-with a transfer of another amount ends only while its record lists that transfer.
+seller accepts and refuses payments without reading the records. An unpaid order with a transfer of
+another amount can end only while its record lists that transfer and the history check passes.
 
 - An order's rows go away only when a payment of that order is verified.
 - Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps

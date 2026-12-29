@@ -127,8 +127,10 @@ and that the rows have stopped counting. A payment, open write or unfinished att
 So does a payment report, unless its saved rejection proves that the transfer cannot pay this order: a confirmed block shows
 another payee (`demos-transfer-payee-mismatch`) or another amount (`payment-amount-mismatch`), or the payment belongs to another
 order (`payment_belongs_to_another_order`). Every other reason, a missing or unreadable answer and a report without a rejection
-hold the order. A transfer of another amount must first be in the operator's payments to check. The transaction reads the
-reports and their rejections again, so a report that came after the proof holds the order.
+hold the order. A transfer of another amount must first be in the operator's payments to check. Even then, if the buyer
+sent it to this seller after the commitment, the history check keeps the order open unless the transfer is a verified
+payment for another order. The transaction reads the reports and their rejections again,
+so a report that came after the proof holds the order.
 During the history check, a transfer at the same price can count toward another order only with its exact settlement
 ID and a revalidated completed payment answer for that order. Before ending a fenced start for any reason, the
 closing transaction checks both the payment operation and the seller's payment record. The order keeps its place
