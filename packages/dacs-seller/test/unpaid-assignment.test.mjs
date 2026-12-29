@@ -156,7 +156,7 @@ async function twoOrders(t, { priceDem, startHost } = {}) {
 
 // Use the host's agent and transport database. Stand in for the expired capability gate,
 // the delegated lease and the response signer, as in late-payment-command.
-async function lateOrders(t, options) {
+async function lateOrders(t) {
   const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
   const { createDelegatedCommand } = await import('../src/dacs/seller-delegated-command.mjs');
   const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
@@ -166,7 +166,7 @@ async function lateOrders(t, options) {
     wire = handler.wire;
     return handler;
   } });
-  const f = await twoOrders(t, { ...options, startHost: host.startSellerHost });
+  const f = await twoOrders(t, { startHost: host.startSellerHost });
   const { r, paid: jobId, txHash, db, markTime: expiresAt } = f;
   const remove = f.reads(true);
   await f.mark();
@@ -201,21 +201,23 @@ async function lateOrders(t, options) {
   return { ...f, report };
 }
 
-test('a first report after expiry delivers once and frees the other unpaid place after restart', async t => {
-  const f = await lateOrders(t), { r, paid, other } = f;
-  const answer = await f.report();
-  assert.equal(answer.delivery?.status, 'delivered', JSON.stringify(answer));
-  assert.equal(answer.settlementId, 'demos:' + f.txHash);
-  assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
-  await r.restart();
-  f.reads(true);
-  const effects = r.effects(), approvals = r.approvals();
-  await f.afterHour();
-  assert.match((await f.proof(other)).digest ?? 'held', /^[0-9a-f]{64}$/);
-  assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
-  assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
-  assert.deepEqual([r.effects(), r.approvals()], [effects, approvals]);
-});
+for (const restart of [true, false]) {
+  test(`a first report after expiry delivers once and frees the other unpaid place ${restart ? 'after restart' : 'while running'}`, async t => {
+    const f = await lateOrders(t), { r, paid, other } = f;
+    const answer = await f.report();
+    assert.equal(answer.delivery?.status, 'delivered', JSON.stringify(answer));
+    assert.equal(answer.settlementId, 'demos:' + f.txHash);
+    assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
+    if (restart) await r.restart();
+    f.reads(true);
+    const effects = r.effects(), approvals = r.approvals();
+    await f.afterHour();
+    assert.match((await f.proof(other)).digest ?? 'held', /^[0-9a-f]{64}$/);
+    assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
+    assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
+    assert.deepEqual([r.effects(), r.approvals()], [effects, approvals]);
+  });
+}
 
 test('one payment for two orders at the same price delivers once and returns the unpaid place after its own proof', async t => {
   const f = await twoOrders(t), { r, paid, other } = f;
@@ -360,6 +362,12 @@ test('a late amount mismatch holds until the exact transfer pays the second orde
     assert.ok(saved.length > 0 && saved.every(row => !row.archived));
     assert.notDeepEqual(saved, earlier);
     assert.deepEqual(saved.map(withoutObservationTime), earlier.map(withoutObservationTime));
+    assert.ok(saved.every(({ facts: { receipt } }, i) => {
+      const before = earlier[i].facts.receipt;
+      if (before?.observedAt === undefined) return true;
+      const observed = row => JSON.parse(Buffer.from(row.evidence.value, 'base64url')).nativeRead.observedAt;
+      return receipt.observedAt >= before.observedAt && (before.evidence?.kind !== 'demos-bft-write-proof-v1' || observed(receipt) >= observed(before));
+    }), 'a reread cannot move the observation back');
     assert.ok((await f.proof(other)).digest);
     assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
     r.clock.advance(HOUR);

@@ -152,6 +152,82 @@ for (const [label, content, number] of [
   });
 }
 
+test('a late payment excludes a transfer only with its bound final delivery and fresh readback', async t => {
+  const { default: Database } = await import('better-sqlite3');
+  const { contentHash } = await import('@kynesyslabs/dacs');
+  const { DACS_SELLER_HTTP_PATHS: paths, wireOperationBinding, wireOperationId } = await import('@kynesyslabs/dacs/wire');
+  const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { startLateReport } = await import('../src/dacs/refused-payment-reports.mjs');
+  const { paymentAssignments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT, operationId TEXT);
+    CREATE TABLE kit_late_payment_reports (jobId TEXT, tx TEXT, binding TEXT, reason TEXT, PRIMARY KEY(jobId, tx));`);
+  const jobId = 'B', buyer = 'buyer', seller = 'seller', profile = {}, txHash = 'a'.repeat(64), settlementId = 'demos:' + txHash;
+  const target = { jobId, seller, path: paths.payments };
+  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+    terms: { payoutBindings: [{ payeeAddress: seller }], price: { amount: '1', currency: 'DEM' } } };
+  const agreementHash = contentHash(agreement), binding = wireOperationBinding({ profile, buyer, agreementHash });
+  const latePaymentReport = { jobId, txHash, payerPayingKey: buyer, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE, includedBefore: 100 };
+  const intake = { disposition: 'verified', fulfilment: 'claim', settlementId, evidenceHash: hash,
+    settlementIdentity: { txHash, blockNumber: 201, includedAt: 99 } };
+  const paid = { jobId, agreement, agreementHash, settlementBound: true, stage: 'delivered', latePaymentReport,
+    nativeEvidenceWork: { txHash, payerPayingKey: buyer, address: 'evidence', nativeReceipt: {}, intake },
+    deliveryReady: { anchorReceipt: {} }, deliveryEvidenceWork: { receipt: {} } };
+  db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, jobId, wireOperationId(target));
+  const run = async ({ session = paid, state = 'none', price = '1000000000', enabled = true, unreadable = false, proven = false } = {}) => {
+    const { input, saved } = history(), read = input.read, assignments = new Map(), checked = [];
+    const agent = {
+      settlementJob: id => id === settlementId ? jobId : null,
+      durableSessionOf: job => job === jobId ? structuredClone(session) : null,
+      retainsPaymentClaim: (job, claim) => job === jobId && claim.txHash === txHash && claim.payerPayingKey === buyer,
+      async revalidateCompletedAnswer({ jobId, path, outcome }) {
+        checked.push({ jobId, path, answer: JSON.parse(outcome.text) });
+        if (unreadable) throw new Error('TEST source unavailable');
+      },
+    };
+    const { paymentFor } = paymentAssignments({ agent, db, seller, profile, deliveryEvidenceEnabled: enabled,
+      inspectOperation: () => ({ state }) });
+    input.read = nonce => nonce === 2 ? { hash: txHash, content: transfer(seller), blockNumber: 201, blockHash: hash } : read(nonce);
+    Object.assign(input.unpaid, { jobId: 'A', amountOs: price, paymentFor: used => paymentFor(used, buyer, assignments) });
+    if (unreadable) await assert.rejects(checkUnpaidHistory(input), /TEST source unavailable/);
+    else if (proven) assert.equal((await checkUnpaidHistory(input)).proven, true);
+    else assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+    if (!proven) assert.deepEqual(saved, []);
+    assert.deepEqual([...assignments.keys()], proven ? [txHash] : []);
+    assert.equal(checked.length, proven || unreadable ? 1 : 0);
+    if (checked.length) {
+      const [{ jobId: job, path, answer }] = checked;
+      assert.deepEqual([job, path, answer.status, answer.settlementId, answer.evidenceAddress, answer.evidenceHash, answer.delivery.status],
+        [jobId, paths.payments, 'payment-evidenced', settlementId, 'evidence', hash, session.stage]);
+    }
+  };
+
+  await t.test('a claim alone', () => run({ session: { jobId, agreement, agreementHash } }));
+  await t.test('delivery without a late report in the store', () => run());
+  assert.ok(startLateReport(db, latePaymentReport, binding));
+  for (const [label, change] of [
+    ['claim before payment work', { nativeEvidenceWork: undefined }],
+    ['no authenticated late report', { latePaymentReport: undefined }],
+    ['another reported transfer', { latePaymentReport: { ...latePaymentReport, txHash: hash } }],
+    ['inclusion at expiry', { latePaymentReport: { ...latePaymentReport, includedBefore: 99 } }],
+    ['delivery held', { deliveryReady: undefined }],
+    ['delivery evidence held', { deliveryEvidenceWork: {} }],
+    ['work still running', { stage: 'native-payment-evidence-held' }],
+    ['indeterminate credit', { settlementCredit: 'indeterminate' }],
+    ['another intake block', { nativeEvidenceWork: { ...paid.nativeEvidenceWork,
+      intake: { ...intake, settlementIdentity: { ...intake.settlementIdentity, blockNumber: 202 } } } }],
+  ]) await t.test(label, () => run({ session: { ...paid, ...change } }));
+  await t.test('pending wire attempt', () => run({ state: 'pending' }));
+  await t.test('readback unavailable', () => run({ unreadable: true }));
+  const ready = { ...paid, stage: 'delivery-ready', deliveryEvidenceWork: undefined };
+  await t.test('evidence publication still required', () => run({ session: ready }));
+  await t.test('delivery ready is final when publication is disabled', () => run({ session: ready, enabled: false, proven: true }));
+  for (const price of ['1000000000', '2000000000']) await t.test('final delivery with unpaid amount ' + price, () => run({ price, proven: true }));
+  db.prepare('UPDATE kit_late_payment_reports SET binding = ?').run(wireOperationBinding({ profile, buyer: 'other', agreementHash }));
+  await t.test('late report bound to a different buyer', () => run());
+});
+
 test('only an exact verified completed payment of another price and order passes a seller transfer', async () => {
   const { input, saved } = history();
   const tx = 'a'.repeat(64), read = input.read;
