@@ -6,6 +6,7 @@ import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
 import { AMOUNT_MISMATCH, paymentReports } from '../dacs/refused-payment-reports.mjs';
+import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { closedCommitmentProof, NO_UNPAID_VERSION, OTHER_BUILD } from './never-signed-line.mjs';
@@ -36,16 +37,30 @@ function complete(proof, scope) {
     && proof.digest === hashOf({ scope, closingBlock, head, first, last, ...assignmentFields(proof.assignments) });
 }
 
-export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now, held, inspectOperation = target => inspectWireOperation(journal, target) }) {
-  const proven = new Map(), compacted = new Set(), missing = new Set(), timedOut = new Set();
-  const withoutVersion = new Set(), otherBuild = new Set();
-  const attempted = new Set();
+export function paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled = true }) {
   const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
   function assignmentsKept(assignments) {
     for (const [hash, { settledJob, ...claim }] of assignments) {
       if (!isDeepStrictEqual(claimOf(hash), claim) || agent.settlementJob('demos:' + hash) !== (settledJob ?? claim.jobId)) return false;
     }
     return true;
+  }
+
+  // A late command has no wire attempt. Project only the final result needed by the
+  // ordinary readback, from the authenticated report and the delivery saved with it.
+  function lateAnswer(session, txHash, buyer) {
+    const { jobId, latePaymentReport: report, nativeEvidenceWork: work, stage } = session;
+    if (report?.jobId !== jobId || report.txHash !== txHash || report.payerPayingKey !== buyer
+      || report.nativePaymentEvidence !== NATIVE_PAYMENT_EVIDENCE || !work?.nativeReceipt || !session.deliveryReady?.anchorReceipt) return null;
+    const { settlementIdentity: { includedAt }, settlementId, evidenceHash } = work.intake;
+    if (!count(includedAt) || !count(report.includedBefore) || includedAt >= report.includedBefore) return null;
+    if (deliveryEvidenceEnabled || session.deliveryEvidenceWork) {
+      if (stage !== 'delivered' || !session.deliveryEvidenceWork?.receipt) return null;
+    } else if (stage !== 'delivery-ready') return null;
+    const row = db.prepare('SELECT binding FROM kit_late_payment_reports WHERE jobId = ? AND tx = ? AND reason IS NULL').get(jobId, txHash);
+    if (!row) return null;
+    const text = JSON.stringify({ status: 'payment-evidenced', settlementId, evidenceAddress: work.address, evidenceHash, delivery: { status: stage } });
+    return { state: 'completed', binding: row.binding, outcome: { status: 200, text } };
   }
 
   // The first reporter can be a different order. Check its claim, then follow the settlement to the paying order.
@@ -58,12 +73,13 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     if (session?.jobId !== jobId || session.settlementBound !== true || session.settlementCredit === 'indeterminate'
       || !agent.retainsPaymentClaim(jobId, { txHash, payerPayingKey: buyer })) return null;
     const terms = agreementTerms(session.agreement), work = session.nativeEvidenceWork ?? session.paymentWork;
-    const answer = inspectOperation(target);
     if (terms.seller !== seller || terms.buyer !== buyer || terms.jobId !== jobId || terms.price.currency !== 'DEM'
       || work?.intake?.disposition !== 'verified' || !['claim', 'already-claimed'].includes(work.intake.fulfilment)
       || work.intake.settlementIdentity?.txHash?.toLowerCase() !== txHash || work.intake.settlementIdentity.blockNumber !== blockNumber
-      || contentHash(session.agreement) !== session.agreementHash
-      || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
+      || contentHash(session.agreement) !== session.agreementHash) return null;
+    const wire = inspectOperation(target);
+    const answer = wire.state === 'none' ? lateAnswer(session, txHash, buyer) : wire;
+    if (answer?.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
     return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer, settlementId: work.intake.settlementId,
       verify: async () => {
         await agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome });
@@ -71,6 +87,14 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       } };
   }
 
+  return { paymentFor, assignmentsKept };
+}
+
+export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now, held, deliveryEvidenceEnabled, inspectOperation = target => inspectWireOperation(journal, target) }) {
+  const proven = new Map(), compacted = new Set(), missing = new Set(), timedOut = new Set();
+  const withoutVersion = new Set(), otherBuild = new Set();
+  const attempted = new Set();
+  const { paymentFor, assignmentsKept } = paymentAssignments({ agent, db, seller, profile, inspectOperation, deliveryEvidenceEnabled });
   function order(jobId) {
     if (held() !== true) return null;
     const admission = admissionRecord(jobId);
