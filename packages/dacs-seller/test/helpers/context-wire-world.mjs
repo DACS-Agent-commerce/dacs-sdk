@@ -36,7 +36,10 @@ export function presentationFor(presenter, nonce, at) {
 // `admissionStopped` is the stop check of the world's admission transaction (never stopped by default); the route's own is `state.stop`.
 export async function contextWireWorld(t, { requireDelegation = false, storeOptions = {}, resume = null, sellerRoles = null, expectedSizeBytes = 1024, admissionStopped = () => false } = {}) {
   // `expectedSizeBytes: null` makes a Listing without a size.
-  const w = await challengeWorld(t, { requireDelegation, store: storeOptions, resume, sellerRoles, expectedSizeBytes: expectedSizeBytes ?? undefined });
+  // This context-only seller has no recorded payment. Its wire journal still decides whether a payment was attempted.
+  const store = { holdsPayment: () => false, wireOperationView: target => target.path === DACS_SELLER_HTTP_PATHS.payments
+    ? inspectWireOperation(journal, target) : null, ...storeOptions };
+  const w = await challengeWorld(t, { requireDelegation, store, resume, sellerRoles, expectedSizeBytes: expectedSizeBytes ?? undefined });
   const { state, calls, agent, buyer, seller, other } = w;
   const now = () => state.time;
   state.mono = 0;

@@ -485,7 +485,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-transport-auth.mjs#createSellerTransportStore': { role: [], effect: { 'challenges.issue': ['issue'], 'reservationAccounting.reserveAccounted': ['reserveAccounted'] },
     pure: ['bind', 'close', 'contextHoldState', 'jobSlotReleased', 'purchaseProfile', 'sessionTerminal', 'reservationAccounting.reservedRequest', ...prefixed('challenges', LEDGER_LOCAL)] },
   'src/dacs/seller-transport-auth.mjs#sellerStoreInternals': { role: [], effect: { 'challenges.issue': ['issue'], terminalSession: ['terminalSession'] },
-    pure: ['admissionCounts', 'bindTerminalCleanup', 'closeUnpaidOrder', 'flushTerminalObservations', 'keepPurchaseProfileWithin', 'reserveAdmissionWithin', 'retainedReservationCount', 'retireSlots', 'retireSlotsWithin', 'sessionState',
+    pure: ['admissionCounts', 'bindTerminalCleanup', 'closeUnpaidOrder', 'flushTerminalObservations', 'keepPurchaseProfileWithin', 'neverPaid', 'reserveAdmissionWithin', 'retainedReservationCount', 'retireSlots', 'retireSlotsWithin', 'sessionState',
       'transaction', ...prefixed('challenges', LEDGER_LOCAL)] },
   'src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity': { role: [], effect: { terminalSession: ['terminalSession'] },
     pure: ['allocateWithin', 'allocationWithin', 'allotment', 'capacityReport', 'classify', 'fitsNewPurchase', 'flushTerminalObservations', 'recordExhaustion', 'releaseAllWithin',

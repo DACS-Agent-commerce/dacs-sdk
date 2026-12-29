@@ -93,7 +93,7 @@ function world(t, config = {}) {
     // No order here gets past its proposal, so the records its seller would keep show no commitment and no payment.
     // The host's journal says the same of the four purchase steps: none has stored an answer.
     store = createSellerTransportStore({ path, generation: `test-generation-${++control.generation}`, now: () => control.clock, ready: () => control.ready,
-      retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true,
+      retainsCommitmentWork: () => false, holdsPayment: options.holdsPayment ?? (() => false), retainsOrder: () => true,
       maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
@@ -963,6 +963,74 @@ test('P09b-T16 trigger (c) after a clean null end with no Vet intent aborts as n
   const aborted = w.row(p.input.jobId);
   assert.equal(aborted.state, 'aborted'); assert.equal(aborted.compensation.proof, 'no-effect'); assert.deepEqual(aborted.compensation.evidence, w.evidenceOf(aborted, 'no-intent'));
   assert.equal(w.holds.size, 0); assert.equal(w.calls.effective, 1);
+});
+
+test('a successful purchase context makes no payment or cleanup evidence reads', async t => {
+  let wireReads = 0, sellerReads = 0;
+  const w = world(t, {
+    wireOperationView(target) {
+      if (target.path === DACS_SELLER_HTTP_PATHS.payments) wireReads++;
+      return noPurchaseSteps(target);
+    },
+    holdsPayment() { sellerReads++; return false; },
+  });
+  const p = w.prepare(), step = await running(w, p);
+  await step.complete(presented(p.input.jobId));
+  assert.equal(w.row(p.input.jobId).contextOutcome, 'success');
+  assert.deepEqual([wireReads, sellerReads, w.calls.evidence.length, w.calls.wire, w.calls.complete.length], [0, 0, 0, 1, 1]);
+});
+
+test('unsigned Vet proof alone cannot end a failed start when the seller recorded payment or cannot tell', async t => {
+  let answer = true;
+  const reads = [];
+  const w = world(t, { holdsPayment(jobId) {
+    reads.push(jobId);
+    if (answer instanceof Error) throw answer;
+    return answer;
+  } });
+  const p = w.prepare(), { jobId } = p.input;
+  await running(w, p);
+  w.control.evidence = row => w.evidenceOf(row, 'proven-unsigned');
+  await w.admission.compensate(jobId, 'a');
+  const check = () => {
+    const row = w.row(jobId);
+    assert.deepEqual([row.state, row.compensation.proof, w.calls.release, w.holds.size], ['compensating', 'no-effect', 0, 1]);
+    assert.equal(w.db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(jobId).state, 'live');
+  };
+  check();
+  await restart(w);
+  check();
+  for (const unknown of [null, new Error('unreadable')]) {
+    answer = unknown;
+    await w.admission.compensate(jobId, 'd');
+    check();
+  }
+  assert.deepEqual(reads, Array(5).fill(jobId));
+});
+
+test('failed-start cleanup checks the payment operation after Vet evidence, including on restart', async t => {
+  let payment = { state: 'none' };
+  const w = world(t, { wireOperationView: target => target.path === DACS_SELLER_HTTP_PATHS.payments ? payment : noPurchaseSteps(target) });
+  const p = w.prepare(), { jobId } = p.input;
+  await running(w, p);
+  w.control.evidence = row => {
+    payment = { state: 'completed' };
+    return w.evidenceOf(row, 'proven-unsigned');
+  };
+  await w.admission.compensate(jobId, 'a');
+  const held = () => {
+    assert.equal(w.row(jobId).state, 'compensating');
+    assert.equal(w.calls.release, 0);
+    assert.equal(w.holds.size, 1);
+  };
+  held();
+  w.control.evidence = null;
+  w.reopen();
+  for (const view of [null, { state: 'pending' }, { state: 'none', delivered: true }]) {
+    payment = view;
+    await w.admission.sweep({ startup: true });
+    held();
+  }
 });
 
 test('P09b-T17 absence on chain is not proof: a dispatched signed CREATE keeps the row compensating; no intent aborts it; a live lease keeps it', async t => {

@@ -179,6 +179,30 @@ test('only an exact verified completed payment of another price and order passes
   assert.equal(verified, 1);
 });
 
+test('the verified settlement for this exact transfer rules out a second order at the same price', async () => {
+  const { input, saved } = history();
+  const tx = 'a'.repeat(64), read = input.read;
+  input.read = nonce => nonce === 2 ? { hash: tx, content: transfer('seller'), blockNumber: 201, blockHash: hash } : read(nonce);
+  const settlementId = 'demos:' + tx;
+  const outcome = { status: 200, text: JSON.stringify({ status: 'payment-evidenced', settlementId, delivery: { status: 'delivered' } }) };
+  let verified = 0;
+  const paid = { jobId: 'B', amountOs: '1', txHash: tx, settlementId, answer: { state: 'completed', outcome },
+    verify: async () => { verified++; } };
+  Object.assign(input.unpaid, { jobId: 'A', amountOs: '1', paymentFor: () => paid });
+  for (const change of [{ settlementId: 'demos:' + hash }, { jobId: 'A' }, { txHash: hash }, { answer: { state: 'pending' } }]) {
+    input.unpaid.paymentFor = () => ({ ...paid, ...change });
+    assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+  }
+  assert.equal(verified, 0);
+  input.unpaid.paymentFor = () => ({ ...paid, verify: async () => { throw new Error('source unavailable'); } });
+  await assert.rejects(checkUnpaidHistory(input), /source unavailable/);
+  assert.deepEqual(saved, []);
+  input.unpaid.paymentFor = () => paid;
+  assert.equal((await checkUnpaidHistory(input)).proven, true);
+  assert.equal(verified, 1);
+  assert.ok(saved.length);
+});
+
 test('storage writes and one-argument sends to other recipients pass the final observations', async () => {
   const { input } = history();
   input.read = async nonce => ({
