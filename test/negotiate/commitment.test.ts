@@ -720,6 +720,41 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
       ),
     ).rejects.toThrow(/malformed or not a finality commitment/);
     expect(submits).toBe(0);
+
+    const first = await commitFixedPriceAgreement(
+      commitmentInput(fixture),
+      provider(),
+      verifySignature,
+    );
+    const { signature, ...unsigned } = finalityRecord(first);
+    const otherJob = await signComponentArtifact(
+      { ...unsigned, jobId: "01J8ME0SXKQ4T9V2RC5HJ6WX7F" },
+      FINALITY_COMMITMENT_SEPARATOR,
+      {
+        algorithm: "ed25519",
+        signer: ORCHESTRATOR,
+        sign: (bytes) =>
+          ed25519Sign(bytes, privateKeyFromSeed(ORCHESTRATOR_SEED)),
+      },
+    );
+    for (const [present, message] of [
+      [{ ...unsigned, signature, agreementHash: "not-a-hash" }, /malformed or not a finality commitment/],
+      [otherJob, /binds different .*session content/],
+    ] as const) {
+      await expect(
+        commitFixedPriceAgreement(
+          commitmentInput(fixture),
+          provider({
+            present: anchored(present as never),
+            onSubmit: () => {
+              submits += 1;
+            },
+          }),
+          verifySignature,
+        ),
+      ).rejects.toThrow(message);
+      expect(submits).toBe(0);
+    }
   });
 
   test("rejects non-final, indeterminate, or mismatched receipt bindings", async () => {

@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { createServer } from "node:net";
 import { join, resolve } from "node:path";
 import ts from "typescript";
+import { shellQuote } from "./helpers/workflow.js";
 import { liveProjectTemplates } from "../../packages/create-dacs-agent/src/liveTemplates.js";
 import { dirname } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
@@ -278,7 +279,7 @@ require("node:module").syncBuiltinESMExports();
   const bin = join(project, "bin"); mkdirSync(bin);
   writeFileSync(join(bin, "node"), `#!/bin/sh
 printf 'started\n' >> "$DACS_NODE_START_LOG"
-exec '${process.execPath.replaceAll("'", "'\\''")}' "$@"
+exec ${shellQuote(process.execPath)} "$@"
 `, { mode: 0o700 });
   const checks = source().split("stage=image-checks\n")[1]?.split("stage=evidence-collect\n")[0]; expect(checks).toBeTruthy();
   // Default ports are irrelevant to these filesystem tests; ephemeral ports

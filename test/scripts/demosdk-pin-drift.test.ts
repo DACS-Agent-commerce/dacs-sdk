@@ -151,8 +151,13 @@ describe("pinned demosdk step", () => {
 
   it("installs the pinned version without running install scripts", () => {
     const { calls } = runPinnedStep(registryReplying([PINNED]));
-    const install = calls.find((call) => call.startsWith("install"));
-    expect(install).toContain("--ignore-scripts");
+    const installs = calls.map((call) => call.split(" ")).filter(([command]) => command === "install");
+    expect(installs.length).toBeGreaterThan(0);
+    for (const words of installs) {
+      // Only the bare flag, once: `=false`, a separate `false` or `--no-ignore-scripts` would turn scripts back on.
+      expect(words.filter((word) => word.includes("ignore-scripts"))).toEqual(["--ignore-scripts"]);
+      expect(words[words.indexOf("--ignore-scripts") + 1]).not.toBe("false");
+    }
   });
 
   it("runs the client loading suite by its own file name after the pinned install", () => {
