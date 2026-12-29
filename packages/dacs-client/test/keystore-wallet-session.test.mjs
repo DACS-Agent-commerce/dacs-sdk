@@ -12,12 +12,12 @@ const { finalizedWorld } = await import('./helpers/finalized-node-world.mjs');
 const { causeChain } = await import('./helpers/node-wallet-signing-spy.mjs');
 const { confirmThroughFacade, sha, signedTransaction, signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
 const { addressOfFixture, buildCountingSigns, inPlainPass, keystoreDir, keystoreOf, keystoreWorld, knownFixtureAddress, N_TEST, PASSPHRASE, PHRASE, scryptKey } = await import('./helpers/keystore-world.mjs');
-const { createKeystoreWalletOpener, JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
+const { createKeystoreWalletOpener, KEYSTORE_JOURNAL_METHODS } = await import('../src/wallet/keystore-wallet-opener.mjs');
 const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
 
 const OTHER_ADDRESS = '0x' + 'ab'.repeat(32);
 
-const fakeJournal = () => Object.fromEntries(JOURNAL_METHODS.map(name => [name, async () => undefined]));
+const fakeJournal = () => Object.fromEntries(KEYSTORE_JOURNAL_METHODS.map(name => [name, async () => undefined]));
 
 /** Valid opener options over `keystorePath` with a synchronous stop and a fake journal; nothing in them opens anything. */
 const openerOptions = (keystorePath, extra = {}) => ({ keystorePath, passphrase: PASSPHRASE, expectedAddress: knownFixtureAddress() ?? OTHER_ADDRESS,

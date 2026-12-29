@@ -7,6 +7,7 @@ import { checkPaymentEvents, held, noCopies, openOutcome } from './payment-proof
 import { HOST_STOP_CODES } from '../host-stop.mjs';
 import { paymentSignTooShortMessage } from './approval-hold.mjs';
 import { nativeTransferTerms } from './devnet-native-transport.mjs';
+import { requirePaymentPair } from './not-sent-refusal.mjs';
 import { createJournals, registeredJournal } from './journal-identity.mjs';
 import { uncalledRequest } from './key-calls.mjs';
 import { paymentLane, REFUSED } from './payment-key-end.mjs';
@@ -35,6 +36,7 @@ async function save(journal, key, row) {
 export async function armPayment(source, store, operation, coords) {
   const { journal } = source;
   if (!registeredJournal(journal) || !registeredJournal(store) || createJournals(store, journal).stores.length !== 1) return {};
+  requirePaymentPair(journal);
   const { payload, payloadHash, expectedNonce, from, target, amountOs } = coords;
   const terms = nativeTransferTerms(payload.content), where = paymentLane(source, payload.content);
   const own = binding(operation, payload);
@@ -158,6 +160,8 @@ function holdError(error) {
 export async function duringPayment(source, purchases, request, send, recordCause) {
   const payload = request?.params?.[0];
   if (request?.method !== 'sendTransaction' || payload?.content?.type !== 'native') return send();
+  try { requirePaymentPair(source.journal); }
+  catch (error) { return { success: false, data: null, error: { code: error.code, message: error.message } }; }
   let attempt, requestHash;
   try {
     requestHash = requestHashOf(payload);
@@ -191,6 +195,7 @@ export async function duringPayment(source, purchases, request, send, recordCaus
 
 // Both direct and scoped wallet calls check the same row. The last synchronous admission still runs at the key.
 export async function paymentKeyCall(source, content, check, start, observed) {
+  requirePaymentPair(source.journal);
   const { journal } = source, { attempt, payload, requestHash } = active.getStore() ?? {}, where = paymentLane(source, content);
   // Changed content has another lane. Its own check names the reason, and the key stays unused either way.
   if (!where || (attempt && attempt.key !== where.key)) { check(); held(); }

@@ -82,6 +82,7 @@ async function attempt(t, fault) {
 test('a view without a pair writer receives no signed confirmation or broadcast', async t => {
   const w = await attempt(t, 'unsupported');
   assert.equal(w.error?.code, 'journal_error');
+  assert.deepEqual(w.view.entries(), [], 'the signature lease did not save a transfer claim');
   assert.deepEqual(w.confirms, []);
   assert.deepEqual(w.broadcasts, []);
   assert.deepEqual(w.rows, []);
@@ -146,7 +147,7 @@ for (const fault of ['after-refusal', 'pair-cut']) {
     const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
     const queried = new Set(), blocks = new Set();
     let known = false;
-    const relay = openPaymentRelay(view, { async readNode(message, data) {
+    async function readNode(message, data) {
       if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
       if (message === 'getNetworkInfo' && !known) return;
       if (message === 'getTransactionStatus' || message === 'getTxByHash') queried.add(data.hash);
@@ -154,7 +155,8 @@ for (const fault of ['after-refusal', 'pair-cut']) {
       const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
       if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
       return Response.json(answer);
-    } });
+    }
+    const relay = openPaymentRelay(view, { readNode });
     t.after(() => relay.transport.close());
     const read = () => relay.transport.binding({ phase: 'readback', address, hash });
     const pending = async () => {
@@ -166,6 +168,11 @@ for (const fault of ['after-refusal', 'pair-cut']) {
     const writes = calls.length;
     chain.later(EXECUTION_WINDOW_BLOCKS - 1);
     known = true;
+    const { get, put, entries, withWalletLock } = view;
+    const old = openPaymentRelay({ get, put, entries, withWalletLock }, { readNode });
+    t.after(() => old.transport.close());
+    const recover = () => old.transport.binding({ phase: 'readback', address, hash });
+    assert.equal((await recover()).disposition, 'pending');
     await pending();
     assert.deepEqual(pair(), start);
     chain.later(1);
@@ -173,6 +180,10 @@ for (const fault of ['after-refusal', 'pair-cut']) {
     await pending();
     assert.deepEqual(pair(), start);
     known = true;
+    await assert.rejects(recover(), { code: 'journal_error' });
+    await assert.rejects(old.transport.nativeNonceConsumer(address, start.signedTransaction), { code: 'journal_error' });
+    assert.deepEqual(pair(), start);
+    assert.deepEqual([old.confirms, old.broadcasts], [[], []]);
     await pending();
     assert.equal(pair().closing?.block?.number, chain.head);
     chain.later(EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS - 1);

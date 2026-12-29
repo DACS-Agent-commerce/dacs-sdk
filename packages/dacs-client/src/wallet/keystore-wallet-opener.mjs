@@ -6,8 +6,9 @@ import { assertPurchaseRuntime, POSITIVE_OS_AMOUNT } from '../public-admission.m
 import { normalizeDemosAddress } from '../signatures.mjs';
 import { readKeystorePhrase } from './keystore-file.mjs';
 
-/** What the native transport and the effect history call on the journal. */
-export const JOURNAL_METHODS = Object.freeze(['get', 'put', 'putPaymentPair', 'entries', 'withWalletLock', 'appendUnderLock', 'withOwnedOrAcquiredLane']);
+/** Shared by the readers and the effect history. Check the keystore sender before opening its key. */
+export const JOURNAL_METHODS = Object.freeze(['get', 'put', 'entries', 'withWalletLock', 'appendUnderLock', 'withOwnedOrAcquiredLane']);
+export const KEYSTORE_JOURNAL_METHODS = Object.freeze([...JOURNAL_METHODS, 'putPaymentPair']);
 // The entry's pass rule is fixed; an option naming it is refused, never read.
 const REFUSED_OPTIONS = ['key', 'passRequired', 'jobContextRequired', 'requirePass'];
 const KEYSTORE_OPTIONS = ['keystorePath', 'passphrase', 'expectedAddress'];
@@ -25,7 +26,7 @@ function checkOptions(options) {
   if (typeof stopped !== 'function') throw new TypeError('stopped must be a function');
   if (typeof approve !== 'function') throw new TypeError('approve must be a function');
   if (typeof feeCeilingOs !== 'string' || !POSITIVE_OS_AMOUNT.test(feeCeilingOs)) throw new TypeError('feeCeilingOs must be a positive decimal OS amount');
-  if (!JOURNAL_METHODS.every(name => typeof journal?.[name] === 'function')) throw new TypeError(`the journal needs ${JOURNAL_METHODS.join(', ')}`);
+  if (!KEYSTORE_JOURNAL_METHODS.every(name => typeof journal?.[name] === 'function')) throw new TypeError(`the journal needs ${KEYSTORE_JOURNAL_METHODS.join(', ')}`);
   return expected;
 }
 

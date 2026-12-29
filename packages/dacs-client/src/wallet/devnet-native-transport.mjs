@@ -28,7 +28,7 @@ import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, mat
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
-import { wasNotSent, saveBroadcastRows } from './not-sent-refusal.mjs';
+import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { FATE_UNPROVEN, includedInBlock, noteHeld, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
 import { storageFailureAnswer } from './storage-failure-answer.mjs';
@@ -1644,7 +1644,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(latest?.hash===hash)await retain(lane(address),failed);
     return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,...(end.usedByFailure?end:{neverExecuted:true}),...(user===undefined?{}:{consumedByHash:user})};
   }
-  const interruptsReadback = error => isPurchaseStoreFailure(error) || isHostStopRefusal(error) || error?.code === 'profile_not_admitted';
+  const interruptsReadback = error => isPurchaseStoreFailure(error) || isHostStopRefusal(error) || error?.code === 'profile_not_admitted' || error?.code === 'journal_error';
   // The signed write `hash` of `address` when the lane's whole dispatch history shows no possible send of it, or passes `unsentBy`; else null.
   // The native-only capability knows payments alone. The lane is one chain's, so bytes signed under an earlier pin version count too.
   async function unissuedWrite(address,hash,unsentBy=(records) => isSignedHeldSendHistory(records,0) || classifyDispatchHistory(records).status==='never-transmitted' || stoppedAtItsRows(records)) {
@@ -1943,6 +1943,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const held=kind === LISTING_SIGNED_HELD ? await requireHeldListingUnsent(named,HELD_SEND_RECORDS.start,message) : null;
     const scope=held ? Object.freeze({ ...named,heldPass:held.heldPass }) : named;
     const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;
+    if(tx.content.type==='native') requirePaymentPair(journal);
     const authenticate=async () => {
       const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
       return { identity,timestamp,signature:await signRpc(sha(`${identity}:${timestamp}`)) };
@@ -2135,6 +2136,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if (phase === 'signature') {
         const reopen=reopening.getStore();
         const transfer=declaredTransfer(request.transfer);
+        if(transfer || !agreement) requirePaymentPair(journal);
         // A seller job's pass names the job's own operation id; any other lease is its own operation.
         const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId;
         const { fence, prior } = await connectionWait(address,phase,signal,wallet,async stop => {
@@ -2216,7 +2218,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       try {
       await verifyTransactionSignature(tx);
       const create=tx.content.type === 'storageProgram';
-      if(!create && typeof journal.putPaymentPair!=='function') fail('journal_error','native payment dispatch requires an atomic journal pair write');
+      if(!create) requirePaymentPair(journal);
       if(call.extra === 'confirmTx') {
         l.confirmed=null;l.readyHash=null;l.confirmedAgain=false;
         // Read before the issued intent, so uncertain bytes refuse with this code even when an intent exists too.

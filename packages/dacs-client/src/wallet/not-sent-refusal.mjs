@@ -30,12 +30,17 @@ export const wasNotSent = (error) => notSentRefusal(error) !== undefined;
 const reopening = new WeakSet();
 export const savingReopen = (value) => reopening.has(value);
 
+export function requirePaymentPair(journal) {
+  if (typeof journal.putPaymentPair !== 'function') throw new OperationError('journal_error', 'native payment dispatch requires an atomic journal pair write');
+}
+
 // The journal commits the intent and lane together. Both reads must show this write absent.
 // A different finished write can still occupy the lane. An unreadable row keeps the pass uncertain.
 export async function saveBroadcastRows(journal, intent, lane, issued, expected) {
   const saved = JSON.stringify(issued);
   try {
     if (issued.signedTransaction.content.type === 'native') {
+      requirePaymentPair(journal);
       await journal.putPaymentPair(lane, intent, issued, expected);
     } else {
       if (issued.storageWriteReopened === true) reopening.add(issued);
