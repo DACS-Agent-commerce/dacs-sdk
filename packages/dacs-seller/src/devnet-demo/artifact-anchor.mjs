@@ -306,7 +306,8 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         const retained=await journal.get(keyFor(address));
         if(!retained||canonicalize(retained.transaction.content.data)!==canonicalize(projection.content.data)) fail('indeterminate','the retained wallet CREATE has no matching artifact intent');
         if(retained.hash&&retained.hash!==value.hash) fail('indeterminate','the retained artifact intent names another signed CREATE');
-        if(!retained.signedTransaction) await journal.put(keyFor(address),{...retained,hash:value.hash,signedTransaction:projection});
+        // A verified row, which can be filed, already keeps the same bytes as its projection.
+        if(!retained.signedTransaction&&!(retained.stage==='verified'&&canonicalize(retained.signedProjection)===canonicalize(projection))) await journal.put(keyFor(address),{...retained,hash:value.hash,signedTransaction:projection});
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
       const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend:await mayResend(projection)});
@@ -383,7 +384,9 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       return {status:verdict==='indeterminate'?'indeterminate':'rejected',reason:`native demo receipt is ${verdict}`,noResend:true};
     }
     const complete={...retained,stage:'verified',hash,receipt:clone(record.receipt),signedProjection:projection};
-    await journal.put(keyFor(input.logicalAddress),complete);
+    // Another read of a verified CREATE changes only its receipt's read time. A filed row keeps the receipt it was filed with.
+    try { await journal.put(keyFor(input.logicalAddress),complete); }
+    catch(error) { if(retained.stage!=='verified'||!['journal-key-exists','journal-capacity'].includes(error?.code)) throw error; }
     const result={status:'present',artifact:clone(record.artifact),receipt:clone(record.receipt),signedProjection:projection,demosEvidence:clone(record.demosEvidence),
       ref:{anchor:{kind:'storage-program',locator:input.logicalAddress},contentHash:input.receiptContentHash,signer:claim},txRef:demosSr2TxRef(record.receipt),noResend:true};
     if(cachedKinds.has(input.artifactKind))immutable.put(cacheScope(input,projection,record.receipt),result);

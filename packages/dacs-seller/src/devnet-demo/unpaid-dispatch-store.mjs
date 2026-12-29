@@ -61,6 +61,10 @@ function replacePasses(db, source, { rows, key, value }, limit) {
     .run(key, text, bytes, digest, last, JSON.stringify(answer)).changes === 1);
 }
 
+// Whether a list of filed orders names this row's stored version. A list counts alone: its other half can be damaged.
+export const isFiledRow = (db, schema, key) => db.prepare(`SELECT 1 FROM ${schema}.records r JOIN main.meta m
+  ON m.key GLOB 'archive/*' AND instr(m.value, r.digest) > 0 WHERE r.key = ? LIMIT 1`).get(key) !== undefined;
+
 export function saveObservedHistory({ source, lane, artifacts, key, current }, select) {
   const db = new DatabaseSync(existing(source.path));
   try {
@@ -73,6 +77,8 @@ export function saveObservedHistory({ source, lane, artifacts, key, current }, s
     if (!writes.length) return false;
     const changes = writes.map(write => observedPasses(transport.entries, lane, write));
     if (changes.includes(null)) return false;
+    // A filed order keeps every row. The lists are read in this same writer transaction.
+    if (writes.some(({ key }) => isFiledRow(db, 'artifacts', key)) || changes.some(({ rows }) => rows.some(([name]) => isFiledRow(db, 'main', name)))) return false;
     for (const change of changes) replacePasses(db, source, change, transport.maxValueBytes);
     db.exec(`UPDATE meta SET value = CAST((SELECT count(*) FROM records) AS TEXT) WHERE key = 'records';
       UPDATE meta SET value = CAST((SELECT sum(bytes) FROM records) AS TEXT) WHERE key = 'total_bytes'`);

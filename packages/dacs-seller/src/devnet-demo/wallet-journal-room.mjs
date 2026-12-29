@@ -8,6 +8,7 @@ import { statfsSync } from 'node:fs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../operations.mjs';
 import { recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
+import { fileDeliveredOrders } from './journal-filing.mjs';
 
 const STORES = Object.freeze(['history', 'native', 'artifact']);
 const HISTORY = 0, NATIVE = 1, ARTIFACT = 2;
@@ -68,10 +69,11 @@ export function journalRowFacts(key, value) {
 
 // The stored rows as amounts: the limits, everything used, what the rows overwritten in place still keep, and each publication's own use.
 function storedAmounts({ transport, artifacts }) {
-  const rows = [...transport.rows.map((row) => ({ ...row, store: row.history ? HISTORY : NATIVE })), ...artifacts.rows.map((row) => ({ ...row, store: ARTIFACT }))]
+  const active = row => row.archived !== true;
+  const rows = [...transport.rows.filter(active).map((row) => ({ ...row, store: row.history ? HISTORY : NATIVE })), ...artifacts.rows.filter(active).map((row) => ({ ...row, store: ARTIFACT }))]
     .map((row) => ({ ...row, amount: inStore(row.store, 1, row.bytes) }));
   const byName = new Map(), writes = [];
-  for (const { key, facts } of artifacts.rows.filter((row) => row.key.startsWith(ARTIFACT_KEY))) {
+  for (const { key, facts } of artifacts.rows.filter((row) => active(row) && row.key.startsWith(ARTIFACT_KEY))) {
     const write = { key, ...facts, used: NONE };
     writes.push(write);
     for (const name of [key, ...facts.hashes.flatMap((hash) => [NATIVE_TRANSFER_KEY + hash, recoveryKeyOf(hash), replacementIdOf(hash)])]) byName.set(name, write);
@@ -155,11 +157,18 @@ const noRoom = (why) => new OperationError('seller_wallet_journal_full', `the wa
  * A write of an open order needs only free rows for itself, because its room is kept, until a pass could take it past that room; from
  * then on, and for any other write, everything the others keep stays theirs.
  */
-export function createWalletJournalRoom({ transportJournal, artifactJournal, dataDirectory, artifactKinds }) {
+export function createWalletJournalRoom({ transportJournal, artifactJournal, dataDirectory, artifactKinds, filingApprovals }) {
   const running = new Map();
   let openOrders = () => [], fitted = true;
   const usage = () => ({ transport: transportJournal.usage(journalRowFacts), artifacts: artifactJournal.usage(journalRowFacts) });
-  const report = () => walletJournalReport({ ...usage(), openOrders: openOrders(), artifactKinds, freeDisk: freeDiskBytes(dataDirectory), running });
+  let filing;
+  const report = () => {
+    if (filing && filingApprovals && !running.size && !filing.db.inTransaction) {
+      const unfiled = new Set(artifactJournal.usage(journalRowFacts).rows.filter((row) => !row.archived && row.key.startsWith(ARTIFACT_KEY)).map((row) => row.facts.jobId));
+      fileDeliveredOrders({ ...filing, unfiled, filingApprovals, transportJournal, artifactJournal, artifactKinds });
+    }
+    return walletJournalReport({ ...usage(), openOrders: openOrders(), artifactKinds, freeDisk: freeDiskBytes(dataDirectory), running });
+  };
 
   // The use the write `key` may reach in one pass; throws when that does not fit.
   function reachOf(key, publication) {
@@ -196,6 +205,7 @@ export function createWalletJournalRoom({ transportJournal, artifactJournal, dat
 
   return Object.freeze({
     bindOpenOrders(read) { openOrders = read; },
+    bindFiling(source) { filing = source; },
     report,
     fitsNewOrder,
     checkPublication({ operationId, artifactKind, jobId }) { reachOf(operationId, { artifactKind, jobId }); },

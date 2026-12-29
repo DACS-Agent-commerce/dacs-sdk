@@ -593,6 +593,7 @@ export async function startSellerHost(options) {
       ? watchUnpaidCommitments({ agent, admissionRecord, db: sellerStoreInternals(store).db, journal, seller: sellerClaim,
         profile: binding.profile, now, held: lock.held }) : null;
     if (unpaid) sellerStoreInternals(store).closeUnpaidOrder(unpaid.lineFor);
+    if (productionPort && reconciliation.ready) session.journalRoom?.bindFiling?.({ db: sellerStoreInternals(store).db, seller: sellerClaim, held: lock.held, agent, wireOperationView });
     abandonedPurchaseState = createAbandonedPurchaseState({ admissionRecord: admission.admissionRecord, now, agreementDeadline: agent.retainedAgreementDeadline,
       operationState: ({ jobId, path }) => {
         const operation = wireOperationView({ jobId, seller: sellerClaim, path });

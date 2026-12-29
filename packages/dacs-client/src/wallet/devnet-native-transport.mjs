@@ -1874,10 +1874,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
-        const observed={ ...r,stage:'observed',receipt,networkBinding:binding };
+        // Only the connection of an observed seller CREATE can differ on a later read. Its row stays as saved, because it can be filed.
+        const read={ ...r,stage:'observed',receipt,networkBinding:binding };
         // A confirmed execution of these exact bytes supersedes the earlier
         // unsent mark. Keeping it would block the next evidence claim forever.
-        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
+        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete read.failure;
+        const observed=lostArtifact && kept?.stage==='observed' && canonicalize({ ...read,networkBinding:kept.networkBinding })===canonicalize(kept) ? kept : read;
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));
