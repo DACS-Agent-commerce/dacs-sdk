@@ -407,8 +407,8 @@ test('paired packed artifacts with dacs-node supply the schema needed by every b
         transition: forbidden, record: forbidden };
       const service = createPurchaseService({ db, coordinates, config: {}, chain, ops, store, admission,
         settlementAuthority: chain, purposes: { APPROVE_PURCHASE: 'purchase-approval' }, feeCeilingOs: '50000000000' });
-      db.prepare('UPDATE operations SET handoff_token_hash=?, handoff_expires_at=? WHERE id=?')
-        .run((await import('node:crypto')).createHash('sha256').update('dacs-handoff-hash:TEST-token').digest('hex'), '2099-01-01T00:00:00.000Z', 'first');
+      db.prepare('UPDATE operations SET handoff_token_hash=?, created_at=?, handoff_expires_at=? WHERE id=?')
+        .run((await import('node:crypto')).createHash('sha256').update('dacs-handoff-hash:TEST-token').digest('hex'), '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', 'first');
       await assert.rejects(service.verifyDeal({ accountId: 'buyer', operationId: 'first' }), { code: 'not_found' });
       assert.throws(() => service.status('buyer', 'first'), { code: 'not_found' });
       assert.equal(secondaryReads, 0);
