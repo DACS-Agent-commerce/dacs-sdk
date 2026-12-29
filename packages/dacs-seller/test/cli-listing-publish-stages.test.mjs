@@ -488,7 +488,7 @@ test('with the guard admitted and a publication branch selected, the real dispat
   assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'no key, wallet journal, effect history or approval ledger was opened');
   const unqualified = Object.assign(new OperationError('deployment_unqualified', 'TEST the node build drifted', 'node_build_drift'), { cause: new Error('TEST drift') });
   const run = (input) => runListingPublish({ ...input, readPackagedListingEvidence: async () => { throw unqualified; } });
-  const refused = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory], { commands: { 'listing publish': { run, effect: true } } });
+  const refused = await dispatch(['listing', 'publish', '--data-dir', w.dataDirectory], { commands: { 'listing publish': { run } } });
   assert.deepEqual(JSON.parse(refused.stderr), { code: 'deployment_unqualified', detail: 'node_build_drift' });
   assert.deepEqual(directorySnapshot(w.dataDirectory), before, 'the refused deployment opened nothing');
 });

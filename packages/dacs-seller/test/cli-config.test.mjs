@@ -50,6 +50,14 @@ test('seller.json refuses unknown keys at every level and names the key path', a
   }
 });
 
+test('seller.json with any format string but its own is refused at format', async () => {
+  const { parseSellerConfig } = await load();
+  assert.doesNotThrow(() => parseSellerConfig(bytes(config())));
+  for (const format of ['dacs-seller-config/v2', 'DACS-SELLER-CONFIG/V1', '', null, 1]) {
+    assert.throws(() => parseSellerConfig(bytes(set(config(), 'format', format))), fieldError('format'), String(format));
+  }
+});
+
 test('seller.json refuses relative paths and a keyPath other than <dataDirectory>/seller-key.json', async () => {
   const { parseSellerConfig } = await load();
   for (const [field, value] of [['dataDirectory', 'TEST-relative'], ['dataDirectory', '/TEST/../TEST-seller'],

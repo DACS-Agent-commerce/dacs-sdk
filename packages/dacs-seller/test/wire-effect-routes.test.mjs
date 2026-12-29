@@ -84,6 +84,20 @@ test('capture refuses an effect its accounting row does not match', async t => {
   assert.deepEqual(w.state(), before);
 });
 
+test('capture refuses an accounting row whose capacity class it does not recognise, or a purchase row without an allocation', async t => {
+  const w = await completionWorld(t), issued = await w.issue();
+  const setRow = (column, value) => assert.equal(w.f.db.prepare(`UPDATE kit_reservations SET ${column} = ? WHERE key = ?`).run(value, issued.key).changes, 1);
+  const stored = w.f.db.prepare('SELECT class, allocationId FROM kit_reservations WHERE key = ?').get(issued.key);
+  for (const [column, value] of [['class', 'TEST-other'], ['allocationId', null]]) {
+    setRow(column, value);
+    const before = w.state();
+    assert.throws(() => w.port.capture(issued), refusal('wire_input_invalid', 500), column);
+    assert.deepEqual(w.state(), before, column);
+    setRow(column, stored[column]);
+  }
+  assert.equal(w.port.capture(issued).capacityClass.class, 'purchase-stage');
+});
+
 test('capture gives a completed answer no receipt', async t => {
   const w = await completionWorld(t), first = await w.capture();
   endWireAttempt(w.port, first.reservation, ROUTE_END);

@@ -134,7 +134,7 @@ async function mainRerun(t, w) {
   const stdout = sink(), stderr = sink();
   const run = (input) => runListingPublish({ ...input, authorize: again.authorize, ...again.evidence(), readPackagedListingEvidence: null, fetchImpl: again.node.fetch,
     historyScanner: again.historyScanner });
-  const status = await main(['listing', 'publish', '--data-dir', w.dataDirectory], { stdout, stderr, identity: fixtureIdentity, commands: { 'listing publish': { run, effect: true } } });
+  const status = await main(['listing', 'publish', '--data-dir', w.dataDirectory], { stdout, stderr, identity: fixtureIdentity, commands: { 'listing publish': { run } } });
   return { w: again, status, stderr: stderr.text };
 }
 

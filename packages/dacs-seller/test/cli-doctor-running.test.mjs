@@ -618,7 +618,7 @@ test('doctor --running is passed once to the runner; duplicate --running, init -
   const dataDirectory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-doctor-cli-')));
   t.after(() => rmSync(dataDirectory, { recursive: true, force: true }));
   const inputs = [];
-  const commands = { doctor: { run: async (input) => { inputs.push(input); return 0; }, effect: false }, init: { run: async () => assert.fail('init never runs'), effect: false } };
+  const commands = { doctor: { run: async (input) => { inputs.push(input); return 0; } }, init: { run: async () => assert.fail('init never runs') } };
   const dispatch = async (argv) => {
     const stdout = sink(), stderr = sink();
     return { status: await main(argv, { stdout, stderr, commands }), stderr: stderr.text };
