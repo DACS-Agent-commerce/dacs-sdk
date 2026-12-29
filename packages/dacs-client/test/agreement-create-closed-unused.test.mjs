@@ -47,9 +47,13 @@ async function fetched(t, { stop = 'handoff', end = 'close' } = {}) {
   save.run(JSON.stringify(delivery), id);
   const key = walletLaneKey(keyCallLane({ ...w.source.pins, address: plan.owner, nativeAddress: plan.nativeAddress }));
   const held = async (label, error) => {
-    const before = await w.planOf(id);
+    const before = await w.planOf(id), purchase = w.row(id), call = await w.journal.get(key);
+    const requests = w.wallet.requests, broadcasts = w.node.broadcasts;
     await assert.rejects(w.retire(id), error, label);
     assert.deepEqual(await w.planOf(id), before, label);
+    assert.deepEqual(w.row(id), purchase, label);
+    assert.deepEqual(await w.journal.get(key), call, label);
+    assert.deepEqual([w.wallet.requests, w.node.broadcasts], [requests, broadcasts], label);
     assert.deepEqual(w.events(id, RELEASE), [], label);
     assert.equal(await holdsLane(before, plan.writer, w.journal, w.source), true, label);
   };
@@ -124,6 +128,10 @@ test('each field of the claim and delivery must agree and the answer must be exa
   await change('missing mark', (_, d) => { delete d.mark; });
   await change('missing signer', (_, d) => { delete d.signer; });
   await change('signed result', (_, d) => { d.signer = { signedTransaction: signed(), closingBlock: { number: 7, hash: 'a'.repeat(64) } }; });
+  host.change = () => null;
+  await held('missing record', wrong);
+  host.change = () => { throw new Error('TEST delivery unreadable'); };
+  await held('unreadable record', wrong);
   host.change = answer => Promise.resolve(answer);
   await held('Promise', wrong);
   host.change = answer => { const { state, requestHash } = answer.delivery; return { ...answer, delivery: { state, requestHash } }; };
@@ -142,7 +150,13 @@ test('the signed dispatch history alone contradicts the host', async t => {
   await held('history', { code: 'agreement_signed_record_present' });
 });
 
-for (const where of ['wallet', 'native intent', 'authorization', 'payload', 'transaction hash']) {
+for (const [where, code] of [
+  ['wallet', 'agreement_signed_record_present'],
+  ['native intent', 'agreement_signed_record_present'],
+  ['authorization', 'agreement_handoff_issued'],
+  ['payload', 'agreement_delivery_unproven'],
+  ['transaction hash', 'agreement_signed_record_present'],
+]) {
   test('a signed copy in the ' + where + ' keeps the plan held', async t => {
     const { w, plan, signed, held } = await fetched(t), tx = signed();
     const record = { hash: tx.hash, nonce: plan.nonce, signedTransaction: tx, stage: 'broadcast-started' };
@@ -152,7 +166,7 @@ for (const where of ['wallet', 'native intent', 'authorization', 'payload', 'tra
       const field = where === 'payload' ? { payload: tx } : where === 'authorization' ? { authorizedTransaction: tx } : { transactionHash: tx.hash };
       await w.journal.put('sr2/adapter/' + plan.planId, { ...plan, ...field });
     }
-    await held(where);
+    await held(where, { code });
   });
 }
 
@@ -161,7 +175,7 @@ for (const stage of ['key-called', 'unknown']) {
     const { w, key, claim, held } = await fetched(t);
     const row = { stage, requestHash: claim.requestHash, requestId: 'local', hash: 'd'.repeat(64), nonce: claim.nonce, referenceBlock: 5 };
     await w.journal.put(key, row);
-    await held(stage);
+    await held(stage, { code: stage === 'key-called' ? 'agreement_handoff_issued' : 'agreement_handoff_unproven' });
     assert.deepEqual(await w.journal.get(key), row);
   });
 }
