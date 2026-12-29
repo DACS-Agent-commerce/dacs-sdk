@@ -514,7 +514,7 @@ export const completedContextOutcome = (journal, seller) => {
 };
 
 // Read-only views of the seller's durable context records for the steps after the route.
-// admission(jobId) is the job's admission row ({ jobId, buyer, seller, listingPin, contextScopeHash, state }) or null.
+// admission(jobId) is the job's admission row ({ jobId, buyer, seller, listingPin, contextScopeHash, state, contextOutcome }) or null.
 // contextOutcome(jobId) is the context operation's completed wire outcome ({ status, text }) or null.
 // acceptedPresentation(nonce) is the ledger's accepted record ({ buyerBundleText, firstAdmission }) of that nonce, or null; only retainedBody uses it.
 // All must answer synchronously. A reader that throws makes exactRequest false, completedScope and retainedBody null; a malformed job id throws peer_job_invalid.
@@ -559,7 +559,10 @@ export function createSellerContextRecords({ listing, admission, contextOutcome,
     // It says which scope was admitted and answered, not that anything it names is still valid at its source.
     completedScope({ jobId, buyer }) {
       requireJobId(jobId);
-      const row = acceptedRow(jobId, buyer), outcome = row ? readOrNull(contextOutcome, jobId) : null;
+      const row = acceptedRow(jobId, buyer);
+      // A settled row carries the class its admission transaction gave the stored answer; only `success` has a scope to return.
+      if (row?.state === 'settled' && row.contextOutcome !== 'success') return null;
+      const outcome = row ? readOrNull(contextOutcome, jobId) : null;
       const scope = outcome?.status === 200 ? presentedScope(outcome.text) : null;
       return keys(scope, SELLER_CONTEXT_SCOPE_KEYS) && scope.jobId === jobId && scope.buyer === row.buyer && sellerContextScopeHash(scope) === row.contextScopeHash ? deepFreeze(scope) : null;
     },

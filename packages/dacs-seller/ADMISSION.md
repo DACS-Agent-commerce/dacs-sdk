@@ -155,8 +155,8 @@ to the admitted body's txHash; other routes cannot carry paymentTx. Violations r
 charging.
 
 Retained accounting rows count against maxRecords; issued challenges count against maxChallenges and context records against maxContextRecords. An accounting row stops
-counting after its request retention window unless it is still reserving or is the first non-refused row for its job
-and route while the job is not retired; once the job has been retired (it has ended, all its work is finished and its
+counting after its request retention window unless it is still reserving or, while the job is not retired, it is neither
+refused nor preceded by a settled row (state `new`, `recover` or `completed`) of its job and route with a lower nonce key; once the job has been retired (it has ended, all its work is finished and its
 retention windows have passed) every expired row except a reserving one stops counting. Reservation and hold records remain durable when they stop counting, except the reservation rows of a proven unpaid order, which its line replaces.
 
 Nonce retention covers the full minute, with at most 120 new rows per buyer per minute. Cached-effect retries and
@@ -215,7 +215,9 @@ capability, context creation is refused.
 The explicit `tp1-g3-orchestrator` provider and native-anchor composition signs
 both records with the seller wallet, seller first. It uses the signed Listing's
 seller identity verbatim, makes no counterparty calls, and gives no seller session freshness.
-Both records require verified, established `finalized` receipts on every answer.
+Both records require verified, established `finalized` receipts on every answer
+with disposition `present`. A seller record that does not pass answers `party_vet_non_pass`
+after that one record; no buyer record is written.
 Checkpoints reuse retained signatures; unknown signing outcomes stay held.
 The seller writes and signs both Vet records as orchestrator (known testnet gap G3); the buyer-written Vet arrives in N1.
 

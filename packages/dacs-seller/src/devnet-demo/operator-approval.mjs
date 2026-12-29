@@ -699,7 +699,7 @@ const stoppedClosingError=()=>operatorClosingError('stopped');
  * what they left unsigned is released; when a release fails it rejects with the first failure after trying the
  * rest, and a later stop() retries what is still held. What a request holds is forgotten only once the ledger shows
  * it ended, so a release whose append failed can be repeated. A manual answer for a held attempt is recorded only
- * while that attempt is open and unsigned in its ledger, for the same bytes; otherwise it is false and writes
+ * while that attempt is open, unsigned and not yet answered in its ledger, for the same bytes; otherwise it is false and writes
  * nothing. Purchase resolver and policy input errors reject with nothing decided or written; an unreadable ledger is
  * waited for until stop().
  * approvedCreateRequests({seller, address, sourceBinding}) reads recorded manual approvals without an expiry line and policy sign lines,
@@ -1105,8 +1105,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
       appendApprovalLedgerLine(evidencePath,{format:EVIDENCE_FORMAT,approvalHash,requestBytes,method:copy.method,address:copy.address??null,totalOs:declared.toString(),decision:accepted?'approved':'rejected',...(attemptId?{attemptId}:{}),...(waiverId?{waiverId}:{}),recordedAt});
       return accepted;
     };
-    // A held attempt's answer is recorded only while this ledger still has that attempt open and unsigned for
-    // these bytes; an attempt that has ended (or another ledger's) gets no line and no approval. An
+    // A held attempt's answer is recorded only while this ledger still has that attempt open, unsigned and
+    // not yet answered for these bytes; an attempt that has ended (or another ledger's) gets no line and no approval. An
     // answer that names a waiverId likewise needs that refusal still unanswered for these bytes. Every answer,
     // including one with no attempt or waiver, is appended under the ledger's writer lock.
     // In every branch an answer is recorded and frozen only for the bytes the operator approved: a request changed

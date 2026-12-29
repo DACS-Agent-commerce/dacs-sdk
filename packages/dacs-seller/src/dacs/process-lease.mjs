@@ -51,8 +51,9 @@ function namespaceIdentity() {
     return Object.freeze({ ns, boot, start, pids: nspid?.length === 1 && nspid[0] === String(process.pid) ? 'proc' : null });
   } catch { /* no /proc: as on macOS and the BSDs */ }
   try {
-    // Whole seconds only, so that microsecond jitter in the reading does not
-    // change the identity. The value is not fixed for the life of the boot: on
+    // Whole seconds only, so that microsecond jitter in the reading rarely changes
+    // the identity: two readings can still fall on either side of a second. The
+    // value is not fixed for the life of the boot: on
     // FreeBSD and macOS a wall-clock step moves kern.boottime by the same amount.
     // After a step, a holder recorded before it names another boot, and the
     // caller refuses ('other-boot') instead of treating it as exited. That fails

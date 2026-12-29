@@ -23,7 +23,7 @@ const execFileSync = childProcess.execFileSync;
 childProcess.execFileSync = function sysctl(file, args, ...rest) {
   if (file === 'sysctl' && args?.[0] === '-n' && args[1] === 'kern.boottime') {
     if (process.env.TEST_SELLER_STATE_SYSCTL === 'absent') throw Object.assign(new Error('TEST sysctl: unknown oid'), { status: 1 });
-    // The microseconds vary per answer here, as a small adjustment would: the boot id uses whole seconds.
+    // This fixture varies microseconds within one second; it does not model a whole-second boundary or clock step.
     return `{ sec = ${btime}, usec = ${Math.floor(Math.random() * 1e6)} } ${new Date(Number(btime) * 1000).toUTCString()}\n`;
   }
   return execFileSync.call(this, file, args, ...rest);

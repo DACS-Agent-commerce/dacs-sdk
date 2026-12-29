@@ -123,6 +123,7 @@ import { createHostPhases } from './host-phases.mjs';
 import { watchStartupAbort } from './host-startup-abort.mjs';
 import { wireJournalState } from './journal-directory-state.mjs';
 import { assertKitOperationAdmitted, kitOperationAdmitted } from './kit-operation-guard.mjs';
+import { codedError } from './dacs/coded-error.mjs';
 import { createPublicRoutes } from './public-routes.mjs';
 import { createHostReadiness } from './readiness.mjs';
 import { boundedArtifactReads } from './bounded-artifact-reads.mjs';
@@ -207,8 +208,7 @@ function sweepDelegatedKeysAtStartup(sessions, isStopped) {
 // The early commitment setting: false when absent, else exactly true or false; any other value is refused with `commit_on_signature_invalid`.
 const admitCommitOnSignature = (value) => { try { return commitOnSignatureConfig(value); } catch (cause) { throw Object.assign(new TypeError(cause.message, { cause }), { code: 'commit_on_signature_invalid' }); } };
 
-const journalAccountingMismatch = (detail, cause) => Object.assign(
-  new Error(`kit_journal_accounting_mismatch: ${detail}`, cause === undefined ? undefined : { cause }), { code: 'kit_journal_accounting_mismatch' });
+const journalAccountingMismatch = (detail, cause) => codedError('kit_journal_accounting_mismatch', detail, { cause });
 
 // Until startup reconciles the journal with the store, a fresh kit store must not meet a journal
 // that already holds reservations. Stops at the first such entry; nothing is deleted. A journal that

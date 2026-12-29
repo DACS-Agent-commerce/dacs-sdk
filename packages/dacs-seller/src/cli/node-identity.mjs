@@ -36,7 +36,12 @@ export async function deriveWalletIdentity(mnemonic) {
   if (!validateMnemonic(mnemonic)) throw Object.assign(new Error('wallet_mnemonic_invalid'), { code: 'wallet_mnemonic_invalid' });
   const Demos = await demosClass();
   const wallet = new Demos();
-  await wallet.connectWallet(mnemonic, ED25519);
-  const address = String(wallet.getAddress()).toLowerCase();
-  return { address, claim: claimForAddress(address), privateKey: Uint8Array.from(wallet.keypair.privateKey) };
+  try {
+    await wallet.connectWallet(mnemonic, ED25519);
+    const address = String(wallet.getAddress()).toLowerCase();
+    return { address, claim: claimForAddress(address), privateKey: Uint8Array.from(wallet.keypair.privateKey) };
+  } finally {
+    // demosdk keeps each instance's keys in a process-wide map until it is disconnected.
+    wallet.disconnect();
+  }
 }

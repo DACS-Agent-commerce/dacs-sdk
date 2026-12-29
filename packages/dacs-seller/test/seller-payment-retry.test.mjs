@@ -151,7 +151,7 @@ test('a waiting proposal keeps its HTTP retry slot until the durable responder c
 });
 
 // An expired session delegation on a wire effect route refuses before reading back
-// what the journal already holds (docs/SELLER-SESSION-DELEGATION.md). Running
+// what the journal already holds. Running
 // a payment claim again can sign and send (a new evidence CREATE): never then.
 const THROW = Symbol('throw');
 // `publication` models an agent whose delivery-evidence publication is switched
