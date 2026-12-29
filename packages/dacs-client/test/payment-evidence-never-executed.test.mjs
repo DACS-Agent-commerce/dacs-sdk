@@ -143,6 +143,36 @@ for (const variant of ['body present', 'stale search', 'extra status field', 'ex
   });
 }
 
+for (const [title, at, rule] of [
+  ['the body read reaches a node of the same build', 'getTxByHash', 'new'],
+  ['the body read reaches a node without a last block', 'getTxByHash', 'old'],
+  ['the closing block read reaches a node of the same build', 'getBlockByNumber', 'new'],
+  ['the closing block read reaches a node without a last block', 'getBlockByNumber', 'old'],
+]) {
+  test(`a drop marks nothing when the connection changes and ${title}`, async () => {
+    const { chain, wallet, kept, state, counts } = await signedOnce({ before: dropped });
+    const drop = droppedStatus(kept.txHash), before = await wallet.reservation();
+    chain.head = CLOSE_AT;
+    chain.reply = (message, data) => {
+      if (message === at && chain.connection !== 'TEST-next') Object.assign(chain, { connection: 'TEST-next', rule });
+      return drop(message, data);
+    };
+    assert.deepEqual(await state(), PENDING);
+    assert.equal(chain.connection, 'TEST-next');
+    assert.deepEqual([await wallet.reservation(), counts()], [before, { signatures: 1, sends: 1 }]);
+    if (rule === 'old') {
+      assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted', 'the same bytes can still be tried again');
+      assert.deepEqual(chain.broadcasts.map(tx => JSON.stringify(tx)), [kept.signedTransaction, kept.signedTransaction]);
+      assert.equal(wallet.signatures, 1);
+      return;
+    }
+    assert.deepEqual(await state(), PENDING);
+    assert.equal((await wallet.reservation()).active.signed.closed.block.number, CLOSE_AT, 'one connection for the whole reading closes the bytes');
+    chain.head = OVER;
+    assert.deepEqual([await state(), counts()], [NEVER, { signatures: 1, sends: 1 }]);
+  });
+}
+
 for (const change of ['pending', 'body present', 'listed hash']) {
   test(`a drop cannot end a closed write when the window proof finds ${change}`, async () => {
     const { chain, wallet, kept, state, counts } = await signedOnce({ before: dropped });

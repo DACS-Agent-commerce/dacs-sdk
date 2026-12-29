@@ -53,7 +53,8 @@ function sameFailure(saved, current) {
  * - `closingStateFor(held, tx, readback, signal)`: `{held, closing}` for the reservation `held` of `tx`, or null for an ended one.
  *   A used number can stop resends before the last execution block. Only after the window can the adapter save that block.
  *   When `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
- *   last confirmed block and saves it and its build with the mark. A head below a block already shown as confirmed is refused, and nothing is saved for it.
+ *   last confirmed block and saves it and its build with the mark. For bytes reported dropped it reads that block first, and marks nothing
+ *   unless every answer came from one connection and build. A head below a block already shown as confirmed is refused, and nothing is saved for it.
  */
 export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations, isBeingSent }) {
   // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
@@ -260,7 +261,9 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   }
   // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
   async function withClosingBlock(marked, tx, signal, headBefore) {
-    const { block, build } = await readClosingBlock(signal, headBefore, tx);
+    return saveClosingBlock(marked, await readClosingBlock(signal, headBefore, tx));
+  }
+  async function saveClosingBlock(marked, { block, build }) {
     const recorded = await reservations.recordClosingBlock(marked, block, build);
     return { held: recorded, closing: recorded.active.signed.closed };
   }
@@ -284,7 +287,7 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     const dropped = readbackCode === READBACK_UNVERIFIED && droppedHash === tx.hash;
     const canCheck = dropped || readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
     if (held.active.operation === 'native' || !canCheck || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
-    const head = await readHead(signal);
+    const { connectionId } = await owner.getContext(), head = await readHead(signal);
     if (dropped) {
       // Leave in-window resend and unbounded builds alone. Both lookups must still agree before stopping sends.
       if (head < closableAt) throw refuse(FATE_UNPROVEN);
@@ -292,8 +295,12 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       const { call } = fateReads(tx, build);
       const status = await call('getTransactionStatus', { hash: tx.hash }, signal);
       const body = await call('getTxByHash', { hash: tx.hash }, signal);
-      if (!sellerWriteDroppedThrough(status, body, head) || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN);
-      return withClosingBlock(await reservations.closeSigned(held), tx, signal, head);
+      if (!sellerWriteDroppedThrough(status, body, head)) throw refuse(FATE_UNPROVEN);
+      // Another node can still take these bytes again, so sends stop only once one connection and build gave every answer. A send
+      // under a later reference block meanwhile changes the reservation, and the mark is refused.
+      const observed = await readClosingBlock(signal, head);
+      if (observed.build !== build || !connectionId || (await owner.getContext()).connectionId !== connectionId || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN);
+      return saveClosingBlock(await reservations.closeSigned(held), observed);
     }
     if (head < closableAt) {
       // A used number stops further sends. Only the write's own window can end the reservation.
