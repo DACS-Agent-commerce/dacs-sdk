@@ -3119,7 +3119,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // A buyer may have advanced the delivery since the pass inspected it. Only
     // this check runs with the restored session under the job lock.
     const answer = recoverOnly ? await deliverySweep.run(session, jobSlotReleased, async () => {
-      const open = await readOpenDelivery(session, work, true);
+      const open = await readOpenDelivery(session, work, preparedDelivery.sessionEnded(jobId), true);
       if (open.problem) return { status: 'held', reason: open.problem };
       if (!claimable()) refuseLate('late_payment_read_timeout');
       return ownFinish.run(open, submit);
