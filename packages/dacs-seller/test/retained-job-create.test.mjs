@@ -380,6 +380,35 @@ test('a passive read holds a job whose retained hash conflicts with its signed h
   assert.deepEqual(seller.sent(), []);
 });
 
+for (const windowed of [false, true]) {
+  const version = windowed ? '1.0.0-rc.33' : '0.9.8';
+  test(`an included Deliverable with only its signature saved lets the next order use the next number on ${version}`, limited, async t => {
+    const files = sellerFiles(t);
+    await killedSeller(t, files, 'saved', 'delivery');
+    const { history, native } = journalRows(files.directory);
+    assert.deepEqual(history.map(({ value }) => value.state), ['signed']);
+    assert.deepEqual(native, []);
+    const first = JSON.parse(Buffer.from(history[0].value.bytes, 'base64'));
+
+    // Older journals can lack both transport rows even though the node included these bytes.
+    const signatures = await spyTransactionSignatures(t.mock);
+    const seller = await (windowed ? openSeller : openSignLineWorld)(t, files, { open: true });
+    const { node } = seller;
+    assert.equal(node.version, version);
+    node.applied.set(first.hash, first);
+    node.nonce = first.content.nonce;
+    const next = await writeKind(seller, 'delivery', JOBS[1]);
+    assert.equal(next.status, 'present', next.reason);
+    const saved = journalRows(files.directory).native.find(({ key }) => key === 'devnet/native-transfer/' + first.hash);
+    assert.equal(saved.value.stage, 'observed');
+    assert.equal(saved.value.receipt.hash, first.hash);
+    assert.deepEqual(signatures, [first.content.nonce + 1]);
+    assert.deepEqual(node.confirms.map(tx => tx.content.nonce), signatures);
+    assert.deepEqual(node.broadcasts.map(tx => tx.hash), [node.confirms[0].hash]);
+    assert.notEqual(node.broadcasts[0].hash, first.hash);
+  });
+}
+
 test('a Deliverable whose send started without a saved row stays pending and is not signed, confirmed or sent again', limited, async (t) => {
   const files = sellerFiles(t), signatures = await spyTransactionSignatures(t.mock);
   await killedSeller(t, files, 'started', 'delivery');
