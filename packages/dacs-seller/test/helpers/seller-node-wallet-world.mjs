@@ -92,21 +92,19 @@ export const blockAfterPayments = (tx) => (WRITTEN_AFTER_PAYMENT.has(tx.content.
  */
 export function replayNode(stateFile) {
   const saved = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : null;
-  const node = scriptedNode(), blocks = new Map(saved?.blocks), timed = new Map(saved?.timed);
-  // A world's block rule assigns new writes only. Startup can read old ones before the world installs its rule.
-  const assigned = choose => tx => blocks.get(tx.hash) ?? choose(tx);
-  let blockOf = assigned(node.blockOf);
+  // Blocks of the last process, read until this start installs its own rule. A later block stays with its write under any rule.
+  const node = scriptedNode(), kept = new Map(saved?.blocks), timed = new Map(saved?.timed);
+  const laterOf = tx => [...timed].find(([, { hash }]) => hash === tx.hash)?.[0];
+  const ownBlock = node.blockOf;
+  let blockOf = tx => laterOf(tx) ?? kept.get(tx.hash) ?? ownBlock(tx);
   Object.defineProperty(node, 'blockOf', {
     get: () => blockOf,
-    set: choose => { blockOf = assigned(choose); },
+    set: choose => { blockOf = tx => laterOf(tx) ?? choose(tx); },
   });
   node.applied = new class extends Map {
     set(hash, tx) {
-      if (!blocks.has(hash)) {
-        const later = node.laterBlock?.(blocks.size);
-        if (later) timed.set(later.number, { hash, seconds: later.seconds });
-        blocks.set(hash, later?.number ?? node.blockOf(tx));
-      }
+      const later = this.has(hash) ? null : node.laterBlock?.(this.size);
+      if (later) timed.set(later.number, { hash, seconds: later.seconds });
       return super.set(hash, tx);
     }
   }();
@@ -117,7 +115,7 @@ export function replayNode(stateFile) {
     for (const tx of saved.applied) node.applied.set(tx.hash, tx);
   }
   node.save = () => { if (stateFile) writeFileSync(stateFile, JSON.stringify({ nonce: node.nonce, head: node.head, room10: node.room10,
-    applied: [...node.applied.values()], blocks: [...blocks], timed: [...timed], confirms: node.confirms, broadcasts: node.broadcasts })); };
+    applied: [...node.applied.values()], blocks: [...node.applied.values()].map(tx => [tx.hash, node.blockOf(tx)]), timed: [...timed], confirms: node.confirms, broadcasts: node.broadcasts })); };
   // The scripted node calls intercept in the same step as fetch, so the signal recorded here is that request's.
   const fetch = node.fetch;
   let signal;
