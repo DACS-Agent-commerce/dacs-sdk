@@ -4,21 +4,56 @@ import { isDeepStrictEqual as same } from 'node:util';
 import { canonicalize, compositeVerificationAddress, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { receiptBlockNumber } from './artifact-projection-check.mjs';
+import { restampedOnly } from './artifact-publication-input.mjs';
 import { commitmentKey } from './commitment-window.mjs';
-import { signedContent } from './signed-judge.mjs';
+import { fullWindowEnd, historyFor } from './journal-filing.mjs';
+import { MAX_LISTING_CREATES, recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
+import { signedContent, signedHistoryReader } from './signed-judge.mjs';
 
 const VET = 'CompositeVerificationRecord', COMMITMENT = 'FinalityCommitmentRecord';
 const height = n => Number.isSafeInteger(n) && n >= 0;
 
+// Walk the signed operations in order. Each earlier CREATE keeps all its passes,
+// including any later confirmation that extends the window its proof must cover.
+function replacementOperation(key, { input, supersedes: prior, hash }, { transfers, entries, owner, network, chainIdentity }) {
+  if (!Array.isArray(prior?.earlier) || prior.approvalHash !== undefined || prior.earlier.length + 2 > MAX_LISTING_CREATES) return null;
+  const seen = new Set([hash]), readSigned = signedHistoryReader(entries);
+  const history = id => entries.filter(([name, value]) => name.startsWith('eb/') && value.operationId === id)
+    .map(([key, facts]) => ({ key, facts }));
+  let operation = key;
+  for (const id of [...prior.earlier, prior.hash]) {
+    const saved = transfers.get('devnet/native-transfer/' + id);
+    if (seen.has(id) || !saved || saved.hash !== id) return null;
+    seen.add(id);
+    const { signedTransaction: tx, networkBinding: pins } = saved, { content } = tx;
+    const create = content.data[1], { metadata } = create;
+    if (content.from !== owner || content.network !== network || content.chainIdentity !== chainIdentity
+      || pins.network !== network || pins.chainIdentity !== chainIdentity || commitmentKey(content) !== key
+      || metadata.artifactKind !== input.artifactKind || metadata.artifactBinding.jobId !== input.artifact.jobId
+      || (!same(create.data, input.artifact) && !restampedOnly({ ...input, artifact: create.data }, input))
+      || (id === prior.hash && (content.nonce !== prior.transaction.content.nonce || !same(content.data, prior.transaction.content.data)))) return null;
+    let reference = historyFor(history(operation), readSigned, tx, operation, pins);
+    const recovery = recoveryKeyOf(id), retries = history(recovery), issued = entries.find(([name]) => name === recovery)?.[1];
+    if (retries.length || issued) {
+      if (!['issued', 'intent'].includes(issued?.stage) || issued.projectionHash !== sha256Hex(canonicalize(tx))) return null;
+      if (retries.length) reference = Math.max(reference, historyFor(retries, readSigned, tx, recovery, pins));
+    }
+    if (!fullWindowEnd(saved, reference)) return null;
+    operation = replacementIdOf(id);
+  }
+  return operation;
+}
+
 // Match the signed operation to both inclusion records. A replacement has its own operation and history.
-function observedWrite(key, row, { jobId, seller, owner, network, chainIdentity, lane, transfers, entries }) {
+function observedWrite(key, row, context) {
+  const { jobId, seller, owner, network, chainIdentity, lane, transfers, entries } = context;
   const { input, signedProjection: tx, hash, receipt } = row;
   const { logicalAddress, artifactKind, artifact } = input;
   const { content } = tx, { nonce, reference_block: referenceBlock } = content;
   const create = content.data[1], { metadata } = create, binding = metadata.artifactBinding;
   const latest = transfers.get(lane);
   const transfer = transfers.get('devnet/native-transfer/' + hash), blockNumber = receiptBlockNumber(receipt);
-  if (row.stage !== 'verified' || row.supersedes || row.expiredCommitment || row.commitmentClose?.proven
+  if (row.stage !== 'verified' || row.expiredCommitment || row.commitmentClose?.proven
     || input.writer !== seller || artifact.jobId !== jobId || row.inputHash !== sha256Hex(canonicalize(input))
     || content.type !== 'storageProgram' || content.network !== network || content.chainIdentity !== chainIdentity || content.from !== owner
     || !height(nonce) || nonce === 0 || !height(referenceBlock) || commitmentKey(content) !== key || hash !== tx.hash
@@ -33,9 +68,11 @@ function observedWrite(key, row, { jobId, seller, owner, network, chainIdentity,
     || transfer.receipt.payer !== owner || transfer.receipt.payee !== content.to
     || transfer.receipt.network !== network || transfer.receipt.chainIdentity !== chainIdentity) return null;
 
-  const first = entries.find(([name, value]) => name.startsWith('eb/') && value.operationId === key)?.[1];
+  const operationId = row.supersedes === undefined ? key : replacementOperation(key, row, context);
+  if (!operationId) return null;
+  const first = entries.find(([name, value]) => name.startsWith('eb/') && value.operationId === operationId)?.[1];
   if (first?.state !== 'signed' || !same(signedContent(first, entries), content)) return null;
-  return { key, tx: transfer.signedTransaction, blockNumber };
+  return { key, operationId, tx: transfer.signedTransaction, blockNumber };
 }
 
 export function unpaidDispatchObserved(transport, row, owner) {

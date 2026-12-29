@@ -77,7 +77,7 @@ export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds
 
 // Each signed pass belongs to these exact bytes and each started step has its answer. Only a dispatch may stay open, which then needs
 // the block of its own hash. Returns the highest reference block the transaction was confirmed with.
-function historyFor(records, readSigned, tx, operation, pins) {
+export function historyFor(records, readSigned, tx, operation, pins) {
   const lane = nativeWalletLaneKey(pins, tx.content.from), signed = new Map(), started = new Set();
   let reference = tx.content.reference_block;
   check(height(reference));
@@ -104,7 +104,7 @@ function historyFor(records, readSigned, tx, operation, pins) {
 }
 
 // A replaced CREATE is filed only with its own proof: a known build and a closing block after its last possible block.
-function fullWindowEnd(row, reference) {
+export function fullWindowEnd(row, reference) {
   const { storageWriteReferenceBlock: confirmed = 0 } = row;
   return isReleasedRow(row) && !row.receipt && row.failure.unsent === undefined && height(reference) && height(confirmed)
     && row.closing.block.number >= Math.max(reference, confirmed) + EXECUTION_WINDOW_BLOCKS;

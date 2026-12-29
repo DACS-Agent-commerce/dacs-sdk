@@ -21,13 +21,13 @@ function snapshot(db, schema, journal, heldKey) {
 }
 
 // Only complete confirmation and dispatch pairs for these exact bytes may be folded.
-function observedPasses(entries, lane, { key, tx, blockNumber }) {
+function observedPasses(entries, lane, { key, operationId = key, tx, blockNumber }) {
   const { hash, content: { nonce, reference_block: referenceBlock } } = tx;
   const bytes = Buffer.from(JSON.stringify(tx)), artifactHash = createHash('sha256').update(bytes).digest('hex');
-  const rows = entries.filter(([name, value]) => name.startsWith('eb/') && (value.operationId === key || value.artifactHash === artifactHash));
+  const rows = entries.filter(([name, value]) => name.startsWith('eb/') && (value.operationId === operationId || value.artifactHash === artifactHash));
   if (rows.length < 6 || rows.length % 6 !== 0) return null;
   const prefix = 'eb/' + encodeURIComponent(lane) + '/' + artifactHash + '/';
-  const operation = { operationId: key, lane, kind: 'create', paidWrite: true, debitOs: '0', pinVersion: rows[0][1].pinVersion, artifactHash };
+  const operation = { operationId, lane, kind: 'create', paidWrite: true, debitOs: '0', pinVersion: rows[0][1].pinVersion, artifactHash };
   if (typeof operation.pinVersion !== 'string' || !operation.pinVersion) return null;
   const encoded = bytes.toString('base64');
   for (const [i, [name, value]] of rows.entries()) {

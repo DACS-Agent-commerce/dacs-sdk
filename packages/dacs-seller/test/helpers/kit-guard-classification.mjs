@@ -241,7 +241,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/doctor-node.mjs': { effect: {}, pure: ['openDoctorNode', 'readSellerBalance'] },
   'src/devnet-demo/never-signed-line.mjs': { effect: {}, pure: ['closedCommitmentProof', 'createNeverSignedProof'] },
   // Filing delivered orders saves two lists of row digests in the transport journal; it signs, sends and deletes nothing.
-  'src/devnet-demo/journal-filing.mjs': { effect: {}, pure: ['commitMembership', 'completedGroups', 'deliveredOrder', 'fileDeliveredOrders'] },
+  'src/devnet-demo/journal-filing.mjs': { effect: {}, pure: ['commitMembership', 'completedGroups', 'deliveredOrder', 'fileDeliveredOrders', 'fullWindowEnd', 'historyFor'] },
   'src/devnet-demo/signed-judge.mjs': { effect: {}, pure: ['isWalletMessage', 'judgeSigned', 'odd', 'signedContent', 'signedHistoryReader'] },
   // Closing an expired commitment reads the chain and the journals and saves the decision; it signs and sends nothing.
   // Only the sweep started by the guarded host supplies the checkpoint that saves the checked block in the journal.
