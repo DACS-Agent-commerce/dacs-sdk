@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { DatabaseSync } from 'node:sqlite';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
+import { canonicalize } from '@kynesyslabs/dacs';
+import { ownWalletDelivery } from '../src/dacs/own-wallet-delivery.mjs';
+import { closeUncalledCreate } from '../src/dacs/uncalled-create.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/transaction-signature-domain.mjs';
 import { buildNativeTransferPayload, payloadHash } from '../src/dacs/wallet-transactions.mjs';
 import { EmbeddedWalletError } from '../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
+import { withOpenCreate } from '../src/wallet/key-calls.mjs';
 import { createPaidApproval } from '../src/wallet/paid-approval.mjs';
 import { armPayment, duringPayment, paymentKeyCall } from '../src/wallet/payment-key.mjs';
 import { bindPaymentProof } from '../src/wallet/payment-proof.mjs';
@@ -62,6 +68,7 @@ async function prepare(w, kind, number = 1) {
     if (entered) {
       (w.takes.length === before ? run.early : run.later).push(message);
       if (message === run.fail && run.failures-- > 0) throw new Error('test read');
+      if (w.takes.length > before && message === run.lateFailure) throw new Error('test fresh read');
     }
     return { result: 200, response: answers[message] };
   };
@@ -78,14 +85,22 @@ async function prepare(w, kind, number = 1) {
     EmbeddedWalletError, clock: { now: () => 1000 }, feeCeilingOs, projectPaidWrite: async () => ({ callback, signedContent: content }) });
   const signing = approval.paidSigning;
   const provider = async () => {
+    if (run.stop) throw new Error('stop after take');
     approval.approvalCheck(callback, info);
-    const head = await signing.readHead();
+    const resume = AsyncLocalStorage.snapshot();
+    run.saveCall = () => resume(() => signing.saveKeyCall(content));
+    const head = await signing.readHead().catch(async error => {
+      await run.onFailedRead?.();
+      return error;
+    });
+    if (head instanceof Error) return { success: false, data: null, error: { code: 'sdk_error' } };
     const check = () => signing.checkContent(content, {}, head);
     const start = () => {
       check();
       signing.keyCallStarts();
       approval.keyCallStarts(content);
       w.effects.push('signature');
+      if (run.refuseKey) throw new Error('key refused');
     };
     if (native) await paymentKeyCall(source, content, check, start);
     else {
@@ -96,11 +111,17 @@ async function prepare(w, kind, number = 1) {
     w.effects.push('confirm', 'send');
     return { success: true };
   };
-  const view = approval.viewFor(store, copy => duringPayment(source, purchases, copy, () => store.withWalletLock(lane, provider)));
+  const view = approval.viewFor(store, copy => duringPayment(source, purchases, copy, () => store.withWalletLock(lane, async () => {
+    try { return await provider(); } catch (error) {
+      if (run.stop) throw error;
+      await signing.abandon(content);
+      return { success: false, data: null, error: { code: 'sdk_error' } };
+    }
+  })));
   const preview = await view.preparePaidWrite(request, { feeCeilingOs });
   const paidApproval = await view.authorizePaidWrite(preview.prepared, preview.content);
   entered = true;
-  return Object.assign(run, { send: () => view.request(request, { paidApproval }) });
+  return Object.assign(run, { content, purchases, send: () => view.request(request, { paidApproval }) });
 }
 
 for (const kind of ['CREATE', 'payment']) for (const message of reads) {
@@ -132,3 +153,145 @@ for (const kind of ['CREATE', 'payment']) for (const message of reads) {
     assert.deepEqual(w.effects, ['signature', 'confirm', 'send']);
   });
 }
+
+for (const kind of ['CREATE', 'payment']) {
+  test(kind + ' closes only its own failed fresh head read and a new request can use the wallet', async t => {
+    const w = wallet(t), run = await prepare(w, kind);
+    run.lateFailure = 'getLastBlockNumber';
+    const answer = await run.send();
+    assert.equal(answer.success, false);
+    assert.deepEqual(w.effects, []);
+    const [{ key, row }] = w.takes;
+    w.reopen();
+    const closed = await w.journal.get(key);
+    assert.equal(closed.stage, 'key-closed');
+    assert.equal(closed.requestHash, row.requestHash);
+    if (kind === 'payment') {
+      assert.equal(closed.code, 'payment_refused_before_signature');
+      assert.equal(answer.error.code, closed.code);
+    } else assert.equal(closed.reason, 'key-never-called');
+    const next = await prepare(w, kind, 2);
+    assert.deepEqual(await next.send(), { success: true });
+    assert.notEqual(w.takes[1].row.requestId, row.requestId);
+    assert.notEqual(w.takes[1].row.requestHash, row.requestHash);
+    assert.deepEqual(await w.journal.get(key), closed);
+    assert.deepEqual(w.effects, ['signature', 'confirm', 'send']);
+  });
+
+  for (const fault of ['close', 'stop', 'call save', 'key refusal']) {
+    test(kind + ' remains held after ' + fault + ' across a restart', async t => {
+      const w = wallet(t), run = await prepare(w, kind);
+      let attempted = 0;
+      if (fault === 'close') {
+        run.lateFailure = 'getLastBlockNumber';
+        w.journal.compareAndPut = async () => { attempted++; throw new Error('test close failure'); };
+      }
+      if (fault === 'call save') {
+        const { put } = w.journal;
+        w.journal.put = async (key, row) => {
+          if (row.stage === 'key-called') { attempted++; throw new Error('test call save failure'); }
+          return put(key, row);
+        };
+      }
+      run.refuseKey = fault === 'key refusal';
+      run.stop = fault === 'stop';
+      if (run.stop) await assert.rejects(run.send(), /stop after take/);
+      else assert.equal((await run.send()).success, false);
+      if (['close', 'call save'].includes(fault)) assert.equal(attempted, 1);
+      const [{ key, value }] = w.takes;
+      w.reopen();
+      const saved = await w.journal.get(key);
+      if (run.refuseKey) assert.equal(saved.stage, 'key-called');
+      else assert.deepEqual(saved, value);
+      // A fresh approval of this exact request cannot replace either kind of hold.
+      if (kind === 'CREATE') assert.equal((await (await prepare(w, kind)).send()).error.code, 'paid_approval_used');
+      else {
+        const { payload } = w.coords.get('purchase-1');
+        const answer = await duringPayment({ journal: w.journal, pins }, run.purchases, { method: 'sendTransaction', params: [payload] }, () => assert.fail('payment reopened'));
+        assert.equal(answer.error.code, 'paid_approval_used');
+      }
+      assert.deepEqual(await w.journal.get(key), saved);
+      assert.deepEqual(w.effects, run.refuseKey ? ['signature'] : []);
+    });
+  }
+}
+
+test('the fresh domain can still fail after the take, before the provider', async t => {
+  const w = wallet(t), run = await prepare(w, 'CREATE');
+  run.lateFailure = 'getNetworkInfo';
+  assert.equal((await run.send()).success, false);
+  assert.deepEqual(run.later, ['getNetworkInfo']);
+  assert.deepEqual(w.effects, []);
+  const [{ key, row }] = w.takes;
+  assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' });
+});
+
+for (const change of ['requestId', 'nonce', 'requestHash', 'extra', 'stage', 'lock']) {
+  test('the closing transaction refuses a changed ' + change, async t => {
+    const w = wallet(t), run = await prepare(w, 'CREATE'), { journal } = w;
+    const { compareAndPut } = journal;
+    let expected, refused;
+    journal.compareAndPut = async (key, row, end, locks) => {
+      expected = row;
+      if (change === 'lock') {
+        const db = new DatabaseSync(journal.path);
+        try { db.prepare('DELETE FROM locks WHERE key = ?').run(walletLaneKey(lane)); } finally { db.close(); }
+      } else {
+        const other = openDurableWalletJournal({ path: journal.path, mode: 'open' });
+        expected = { ...row, [change]: change === 'nonce' ? 2 : change === 'stage' ? 'key-called' : 'different' };
+        try { await other.put(key, expected); } finally { other.close(); }
+      }
+      try { await compareAndPut(key, row, end, locks); } catch (error) { refused = error.code; throw error; }
+    };
+    run.lateFailure = 'getLastBlockNumber';
+    assert.equal((await run.send()).success, false);
+    assert.equal(refused, 'journal-fenced');
+    assert.deepEqual(await journal.get(w.takes[0].key), expected);
+    assert.deepEqual(w.effects, []);
+  });
+}
+
+for (const first of ['close', 'key save']) test('concurrent fresh read failure and key admission, ' + first + ' first', async t => {
+  const w = wallet(t), run = await prepare(w, 'CREATE'), { journal } = w;
+  const { compareAndPut } = journal;
+  let competing, closed = 0;
+  run.lateFailure = 'getLastBlockNumber';
+  if (first === 'key save') run.onFailedRead = () => { competing = run.saveCall(); };
+  journal.compareAndPut = async (...args) => {
+    closed++;
+    competing = assert.rejects(run.saveCall(), { code: 'paid_approval_used' });
+    return compareAndPut(...args);
+  };
+  assert.equal((await run.send()).success, false);
+  assert.ok(competing);
+  await competing;
+  const saved = await journal.get(w.takes[0].key);
+  assert.deepEqual([closed, saved.stage], first === 'close' ? [1, 'key-closed'] : [0, 'key-called']);
+  if (first === 'close') {
+    await assert.rejects(withOpenCreate(journal, pins, { content: run.content }, () => w.effects.push('signature')), { code: 'paid_approval_used' });
+  }
+  assert.deepEqual(w.effects, []);
+});
+
+test('the closed request still needs exclusive delivery and both history checks without a signing source', async t => {
+  const w = wallet(t), run = await prepare(w, 'CREATE');
+  run.lateFailure = 'getLastBlockNumber';
+  await run.send();
+  w.reopen();
+  const { journal } = w, [{ key, row: { requestHash } }] = w.takes, closed = await journal.get(key);
+  const plan = { owner: from, nativeAddress: run.content.to, nonce: 1 };
+  const sourceCapability = { journal, pins, readRpc: () => assert.fail('no history to verify') };
+  const checks = [];
+  const retire = state => journal.withWalletLock(walletLaneKey(lane), () => closeUncalledCreate({
+    plan, journal, sourceCapability, requestHash, expected: canonicalize(closed), write: () => assert.fail('already closed'),
+    record(_plan, refused, confirmed, matches) {
+      checks.push([state, refused, confirmed]);
+      return ownWalletDelivery(({ operationId }) => ({ operationId, complete: true, delivery: { state, requestHash } }),
+        { accountId: 'buyer', id: 'purchase' }, requestHash) && matches();
+    },
+  }));
+  await assert.rejects(retire('issued'), { code: 'agreement_handoff_issued' });
+  await retire('own-wallet');
+  assert.deepEqual(checks, [['issued', true, false], ['own-wallet', true, false], ['own-wallet', true, true]]);
+  assert.deepEqual(await journal.get(key), closed);
+});

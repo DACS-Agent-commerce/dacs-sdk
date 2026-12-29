@@ -20,7 +20,7 @@ export { agreementRequestHash } from './agreement-create-delivery.mjs';
 import { agreementRequestHash, planRequestHash, sendRequest, hostSignedCreate, preparedRequest, preparedRetirement, signedCreateChargeMatches, verificationPlan } from './agreement-create-delivery.mjs';
 import { retireSignedCreate } from '../wallet/signed-create-retirement.mjs';
 import { endedWrite } from '../wallet/create-end.mjs';
-import { closeKeyCall, createNonceRefusal, retireKeyCall } from '../wallet/key-calls.mjs';
+import { closedCreate, closeKeyCall, createNonceRefusal, retireKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { DemosSr2Error, createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
@@ -161,10 +161,11 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
       const row = saved ?? await journal.get(rowKey(plan)) ?? null;
       if (!saved) seen.set(plan, canonicalize(row));
       if (retryUnfetched && plan.stage === 'handoff-issued' && (ownClosed || row !== null)
-        && canonicalize(row) !== canonicalize(closedRow(plan))) throw new DemosSr2Error('agreement_handoff_issued', 'The saved purchase outcome needs its exact closed request.');
+        && !closedCreate(row, requestHash(plan))) throw new DemosSr2Error('agreement_handoff_issued', 'The saved purchase outcome needs its exact closed request.');
       if (row === null) return 'none';
       if (!Object.hasOwn(KEY_CALL_ROWS, row.stage) || typeof row.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(row.requestHash)) return 'unknown';
       const fields = [...KEY_CALL_ROWS[row.stage]];
+      if (row.stage === 'key-closed' && row.reason === 'key-never-called') fields.push('reason');
       if (row.stage === 'key-called') {
         // An earlier release did not save every member. The signed bytes that the row's hash names then supply it.
         for (const name of signed ? SIGNED_MEMBERS : []) if (!Object.hasOwn(row, name)) fields.splice(fields.indexOf(name), 1);
@@ -233,7 +234,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
       return retireCall(plan, call, callRequest(plan, checkDelivery));
     },
     // The row of a request the key was not called for, and never will be.
-    async isClosed(plan) { return canonicalize(await journal.get(rowKey(plan)) ?? null) === canonicalize(closedRow(plan)); },
+    async isClosed(plan) { return closedCreate(await journal.get(rowKey(plan)), requestHash(plan)); },
     beforeHandoff: (plan, record) => closeCreateRow({ ...closure(plan), before: record }),
     close: (plan, before) => closeCreateRow({ ...closure(plan), closed: closedRow(plan), before }),
   };

@@ -3,9 +3,9 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { agreementRequestHash } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { saveEarlierEnds } from './earlier-agreements.mjs';
-import { createJournals } from './journal-identity.mjs';
+import { createJournals, registeredJournal } from './journal-identity.mjs';
 import { createNonceRefusal, nonceLock, withOpenCreate } from './key-calls.mjs';
-import { keyCallLane, walletLane } from './wallet-lane.mjs';
+import { keyCallLane, walletLane, walletLaneKey } from './wallet-lane.mjs';
 
 // Both wallet views take the request under the wallet lock and replace only that exact row under the number locks.
 export function createKeyRows(transport, refuse, canonicalOrNull) {
@@ -52,7 +52,22 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     if (!own) throw refuse('paid_approval_used');
   }
   const leave = record => { admitted.delete(record.row?.requestId); };
+  // Only the live permit holds this take. Fence the wallet and number locks in the same transaction as the exact replacement.
+  async function closeUnread(record, view, content) {
+    const { rowStore, row } = record;
+    if (!registeredJournal(rowStore) || keyCallLane.store(view) !== rowStore) throw refuse('paid_approval_used');
+    const key = name => view === rowStore ? name : walletLaneKey(name);
+    const lane = walletLane({ ...transport.pins, address: content.from }), number = nonceLock(transport.pins, content);
+    await view.withWalletLock(lane, () => record.journals.withLock(number, async () => {
+      if (record.keyCallBegun) return;
+      const closed = { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' };
+      await rowStore.compareAndPut(key(rowLane(content)), row, closed, [key(lane), number]);
+      if (canonicalOrNull(await view.get(rowLane(content))) !== canonicalize(closed)) throw new OperationError('journal_error');
+    }));
+  }
   async function saveKeyCall(record, journal, content) {
+    if (record.state === 'closed' || record.keyCallBegun) throw refuse('paid_approval_used');
+    record.keyCallBegun = true;
     const lane = rowLane(content), { row } = record;
     // Entry can precede another provider's key call. The direct and scoped wallet locks
     // have different names, so serialize the final check and write across both views.
@@ -60,11 +75,11 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     await record.journals.withLock(lock, async () => {
       if (canonicalOrNull(await journal.get(lane)) !== canonicalOrNull(row)) throw refuse('paid_approval_used');
       await checkNonce(record, content, row);
-      record.keyCallBegun = true;
       const contentJson = JSON.stringify(content);
       const hash = createHash('sha256').update(contentJson).digest('hex');
-      record.savedCall = { ...row, stage: 'key-called', contentJson, hash, referenceBlock: content.reference_block };
-      await saveRow(journal, lane, record.savedCall);
+      const called = { ...row, stage: 'key-called', contentJson, hash, referenceBlock: content.reference_block };
+      await saveRow(journal, lane, called);
+      record.savedCall = called;
     });
   }
   function withKeyCall(record, content, start) {
@@ -74,10 +89,10 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
   async function abandon(record, journal, content) {
     await record.rowStore.withWalletLock(nonceLock(transport.pins, content), async () => {
       const lane = rowLane(content), saved = await journal.get(lane);
-      if (saved && (canonicalOrNull(saved) === canonicalOrNull(record.savedCall) || canonicalOrNull(saved) === canonicalOrNull(record.row))) {
+      if (saved && canonicalOrNull(saved) === canonicalOrNull(record.savedCall)) {
         await saveRow(journal, lane, { stage: 'key-closed', requestHash: record.row.requestHash });
       }
     }).catch(() => {});
   }
-  return { takeRow, admit, leave, saveKeyCall, withKeyCall, abandon };
+  return { takeRow, admit, leave, saveKeyCall, withKeyCall, abandon, closeUnread };
 }

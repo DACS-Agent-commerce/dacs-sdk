@@ -9,7 +9,7 @@ import { paymentSignTooShortMessage } from './approval-hold.mjs';
 import { nativeTransferTerms } from './devnet-native-transport.mjs';
 import { requirePaymentPair } from './not-sent-refusal.mjs';
 import { createJournals, registeredJournal } from './journal-identity.mjs';
-import { uncalledRequest } from './key-calls.mjs';
+import { signingReadFailed, uncalledRequest } from './key-calls.mjs';
 import { paymentLane, REFUSED } from './payment-key-end.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 
@@ -100,7 +100,7 @@ async function finish(source, purchases, payload, attempt, causeCode) {
   const { journal } = source, { key, own, taken } = attempt;
   return withLocks(journal, attempt, async () => {
     const row = await journal.get(key);
-    if (!same(row, taken) || !uncalledRequest(row.call, own.requestHash, own.nonce)
+    if (attempt.keyCallBegun || !same(row, taken) || !uncalledRequest(row.call, own.requestHash, own.nonce)
       || !await noCopies(source, payload, own.operationId) || !same(await owner(source, purchases, payload), own)
       || !same(await journal.get(key), taken)) return null;
     checkPaymentEvents(journal, own);
@@ -109,7 +109,10 @@ async function finish(source, purchases, payload, attempt, causeCode) {
       return null;
     }
     const final = closed(own, causeCode);
-    await save(journal, key, final);
+    if (signingReadFailed()) {
+      await journal.compareAndPut(key, taken, final, [attempt.lane, key]);
+      if (!same(await journal.get(key), final)) held();
+    } else await save(journal, key, final);
     checkPaymentEvents(journal, own);
     return refusal(final);
   });
@@ -178,7 +181,7 @@ export async function duringPayment(source, purchases, request, send, recordCaus
   if (answer?.success !== false) return answer;
   // Keep the session envelope's identity for its private cause. A frozen provider answer needs a copy.
   if (Object.isFrozen(answer)) answer = { ...answer };
-  const code = answer.error?.code;
+  const code = signingReadFailed() && !causes.has(answer.error?.code) ? 'upstream_unavailable' : answer.error?.code;
   if (/nothing was (signed|sent)/i.test(answer.error?.message)) {
     const message = code === 'payment_time_too_short' ? paymentSignTooShortMessage() + ' ' + openOutcome : openOutcome;
     answer.error = { ...answer.error, message };
@@ -217,13 +220,14 @@ export async function paymentKeyCall(source, content, check, start, observed) {
       }
       return start();
     }
-    if (!same(row, attempt.taken) || !uncalledRequest(row.call, attempt.own.requestHash, content.nonce)) held();
+    if (attempt.keyCallBegun || !same(row, attempt.taken) || !uncalledRequest(row.call, attempt.own.requestHash, content.nonce)) held();
     if (observed) observed.paymentKey = attempt.own;
     check();
     // The checked content is the one the key signs. Its hash and reference block let the shared proof end a call that left no signed record.
     const { reference_block: referenceBlock } = content, contentJson = JSON.stringify(content);
     const bytes = Number.isSafeInteger(referenceBlock) && referenceBlock >= 0
       ? { requestId: row.call.requestId, hash: sha256Hex(contentJson), referenceBlock, contentJson } : {};
+    attempt.keyCallBegun = true;
     await save(journal, where.key, { ...attempt.own, stage: 'key-called', ...bytes });
     return start();
   });

@@ -21,7 +21,7 @@ import { registerWalletBinding, tieWalletBinding } from './journal-identity.mjs'
 import { createDevnetAgreementTransport, createDevnetDeliveryTransport, createDevnetDemoTransport } from './devnet-native-transport.mjs';
 import { createHeldTransportFacade } from './held-transport-facade.mjs';
 import { duringPayment, paymentKeyCall } from './payment-key.mjs';
-import { directKeyCall, withOpenCreate } from './key-calls.mjs';
+import { directKeyCall, noteSigningReadFailure, withOpenCreate } from './key-calls.mjs';
 import { markNotSent } from './not-sent-refusal.mjs';
 import { finalizeEffectBoundary } from './shared-wallet-effect-boundary.mjs';
 import { createReopenGrants } from './withheld-reopen-grants.mjs';
@@ -510,7 +510,15 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
           stamped.signature = (await this.signMessage(authHash, { raw: true })).data;
         }
         const sent = read ? { method: 'nodeCall', params: [{ message: read.message, data: read.data }] } : request;
-        const data = await attempts.run(attempt, () => transport.rpc(sent, stamped));
+        const message = sent.method === 'nodeCall' && sent.params?.[0]?.message;
+        let data;
+        try { data = await attempts.run(attempt, () => transport.rpc(sent, stamped)); }
+        finally {
+          const value = data?.result === 200 ? data.response : null;
+          if ((message === 'getNetworkInfo' && value?.forks?.osDenomination?.activated !== true)
+            || (message === 'getNetworkParameters' && (typeof value?.networkFee !== 'number' || typeof value?.rpcFee !== 'number'))
+            || (['getAddressNonce', 'getLastBlockNumber'].includes(message) && (!Number.isSafeInteger(value) || value < 0))) noteSigningReadFailure();
+        }
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.
         if (request.method === 'nodeCall' && request.params?.[0]?.message === 'getLastBlockNumber' && data?.result !== 200) fail(RPC_INVALID);
         return (domains.after(this, request, data), { data });

@@ -6,7 +6,7 @@ import { ownWalletCall } from '../dacs/own-wallet-delivery.mjs';
 import { normalizeDemosAddress } from '../dacs/read-only-address.mjs';
 import { activeRig } from '../util/network-selection.mjs';
 import { provedCreateEnd } from '../wallet/create-end.mjs';
-import { uncalledRequest } from '../wallet/key-calls.mjs';
+import { closedCreate, uncalledRequest } from '../wallet/key-calls.mjs';
 import { confirmationTransaction } from '../wallet/payload-helpers.mjs';
 import { SDK_GAS_OS, signedFeeOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
 import { keyCallLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
@@ -76,7 +76,7 @@ export function readableCall(key, row, pins, signed, claim, intents, calls) {
   const own = nativeAddress === to;
   if (other && (own || normalizeDemosAddress(address) !== address || normalizeDemosAddress(from) === address)) return false;
   if (own !== (row.requestHash === claim.requestHash)) return false;
-  if (row.stage === 'key-closed') return !own && Object.keys(row).length === 2;
+  if (row.stage === 'key-closed') return !own && closedCreate(row);
   if (other && row.stage === 'request-taken') return Number.isSafeInteger(row.nonce) && row.nonce > 0 && uncalledRequest(row, row.requestHash, row.nonce);
   if (row.stage !== 'key-called' || !row.requestId || typeof row.hash !== 'string' || !TRANSFER_HASH.test(row.hash)
     || !ownWalletCall(row, ['stage', 'requestHash', 'requestId', 'hash', 'nonce', 'referenceBlock'], !other, !other)) return false;

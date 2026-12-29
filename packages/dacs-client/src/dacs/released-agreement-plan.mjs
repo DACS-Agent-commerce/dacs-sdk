@@ -2,6 +2,7 @@
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { planRequestHash } from './agreement-create-delivery.mjs';
 import { matchesRequest, unsignedRequest } from './agreement-delivery-mark.mjs';
+import { closedCreate } from '../wallet/key-calls.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
 import { addressForClaim } from './read-only-address.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from './wallet-transactions.mjs';
@@ -39,7 +40,7 @@ export async function releasedAgreementPlan(plan, journal, source) {
         || payload.content.chainIdentity !== pins.chainIdentity)) return false;
     if (Object.hasOwn(plan, 'closing') && plan.closing?.requestHash !== expected) return false;
     const call = await savedCreateCall(plan, journal, source);
-    return call?.store === journal && !call.direct && canonicalize(call.row) === canonicalize({ stage: 'key-closed', requestHash: expected });
+    return call?.store === journal && !call.direct && closedCreate(call.row, expected);
   }
   return false;
 }

@@ -13,7 +13,7 @@ import { POSITIVE_OS_AMOUNT } from '../public-admission.mjs';
 import { rememberNetwork } from '../util/network-selection.mjs';
 import { createKeyRows } from './create-key-row.mjs';
 import { DEVNET_AGREEMENT_KIND } from './devnet-native-transport.mjs';
-import { duringPaidRequest, recordKeyCalls } from './key-calls.mjs';
+import { duringPaidRequest, noteSigningReadFailure, recordKeyCalls } from './key-calls.mjs';
 import { openOutcome } from './payment-proof.mjs';
 import { referenceBlockWindow } from './reference-block-window.mjs';
 import { requestFeeCeilingOf, signedGasAndFeesOs } from './signed-write-fees.mjs';
@@ -296,7 +296,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     refuseExpired(record);
     return record;
   }
-  const { takeRow, saveKeyCall, withKeyCall, abandon } = createKeyRows(transport, refusePaid, canonicalOrNull);
+  const { takeRow, saveKeyCall, withKeyCall, abandon, closeUnread } = createKeyRows(transport, refusePaid, canonicalOrNull);
   async function enter(viewToken, anchorJournal, send, request, options) {
     if (request?.method !== 'sendTransaction') return send(request);
     let record, native;
@@ -319,10 +319,18 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       let current;
       // A domain that cannot be read cannot be the approved one. Nothing was signed yet, which the row of a CREATE already says.
-      try { current = await readActiveSignatureDomain(transport); } catch (error) { return refusalEnvelope(error.code === OS_DENOMINATION_REQUIRED ? error : refusePaid('paid_approval_mismatch', error), native); }
+      try { current = await readActiveSignatureDomain(transport); } catch (error) {
+        record.readFailed = true;
+        return refusalEnvelope(error.code === OS_DENOMINATION_REQUIRED ? error : refusePaid('paid_approval_mismatch', error), native);
+      }
       if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
       return await requestScope.run(record, () => duringPaidRequest(record, () => send(JSON.parse(record.requestCanonical))));
-    } finally { record.state = 'closed'; }
+    } finally {
+      record.state = 'closed';
+      if (record.row && record.readFailed && !record.keyCallBegun) {
+        try { await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)); } catch { return refusalEnvelope(refusePaid('paid_approval_used')); }
+      }
+    }
   }
   const approval = {
     viewFor(anchorJournal, send) {
@@ -356,7 +364,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     refuseForm: cause => refusePaid('paid_approval_mismatch', cause),
   };
   const paidSigning = Object.freeze({
-    readHead: () => readSigningHead(transport),
+    readHead: () => readSigningHead(transport).catch(error => { noteSigningReadFailure(); throw error; }),
     checkContent(content, debit, head, signed) {
       network.assertWrite();
       assertCanonicalOsSignedContent(content, { errorFactory: (message, cause) => new EmbeddedWalletError(OS_DENOMINATION_REQUIRED, message, cause === undefined ? {} : { cause }) });
@@ -397,7 +405,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     // Closes this request's own row after a refusal between its write and the key. The permit closes first, so it never reaches the key; a failed write holds.
     async abandon(content) {
       const record = requestScope.getStore();
-      if (record?.state !== 'consumed' || !record.keyCallBegun) return;
+      if (record?.state !== 'consumed' || !record.savedCall) return;
       record.state = 'closed';
       await abandon(record, journal, content);
     },
