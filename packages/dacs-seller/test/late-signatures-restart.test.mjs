@@ -1,5 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 
 // Each of the three CREATEs is in its own block. The seller keeps its
@@ -22,9 +24,16 @@ for (const [index, target] of ['payment evidence', 'Deliverable', 'delivery evid
     const saved = structuredClone(effects());
     const [create] = saved.sources[index];
     const { blockNumber } = w.node.inclusion(create);
-    const receiptBytes = () => JSON.stringify(w.retain().journals[0].find(([, row]) => row.hash === create)?.[1].receipt);
+    // The payment evidence receipt is in the seller's order record. The other two are in the artifact journal.
+    const orderReceipt = () => {
+      const db = new Database(join(w.dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+      try { return JSON.parse(db.prepare('SELECT value FROM seller_jobs WHERE job = ?').pluck().get(p.jobId)).payload.body.session.nativeEvidenceWork.nativeReceipt; }
+      finally { db.close(); }
+    };
+    const receiptBytes = () => JSON.stringify(index === 0 ? orderReceipt() : w.retain().journals[0].find(([, row]) => row.hash === create)?.[1].receipt);
     const savedReceipt = receiptBytes(), savedAnswer = p.storedPaymentAnswer();
     assert.ok(savedReceipt && savedAnswer);
+    if (index === 0) assert.equal(JSON.parse(savedReceipt).transactionRef.value, create);
     const before = structuredClone(w.node.retain().blocks[blockNumber]);
     assert.deepEqual(before.validation_data.signatures, { a: 'one', b: 'two' });
     await w.restart();

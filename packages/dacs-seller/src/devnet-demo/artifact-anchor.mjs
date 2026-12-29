@@ -383,7 +383,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
       return {status:verdict==='indeterminate'?'indeterminate':'rejected',reason:`native demo receipt is ${verdict}`,noResend:true};
     }
-    const receipt=originalReceipt(retained,record) ?? fail('invalid','saved receipt differs from current authenticated evidence');
+    const receipt=originalReceipt(retained,record);
     const complete={...retained,stage:'verified',hash,receipt:clone(receipt),signedProjection:projection};
     const key=keyFor(input.logicalAddress);
     try { await journal.put(key,complete); }

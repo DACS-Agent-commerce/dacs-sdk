@@ -151,13 +151,13 @@ export function createInMemoryDemosSr2Journal(initial = []) {
   };
 }
 
-/** The receipt a verified row keeps: its own while the block only gained signatures, the fresh one otherwise. Null when they differ. */
+/** The receipt a verified row keeps: its own while the block only gained signatures, the fresh one otherwise. */
 export function originalReceipt(retained, { receipt, demosEvidence }) {
   const kinds = ['demos-bft-write-proof-v1', DEMOS_SR2_FIXTURE_RECEIPT.evidenceKind];
   if (retained.stage !== 'verified' || !retained.receipt || !demosEvidence?.finalityProofHash || !kinds.includes(receipt.evidence.kind)) return receipt;
   const { finalityProofHash } = JSON.parse(Buffer.from(retained.receipt.evidence.value, 'base64url').toString('utf8'));
   if (typeof finalityProofHash !== 'string' || finalityProofHash === demosEvidence.finalityProofHash) return receipt;
-  return demosReceiptMatchesProjection(retained.receipt, receipt, finalityProofHash, demosEvidence.finalityProof) ? retained.receipt : null;
+  return demosReceiptMatchesProjection(retained.receipt, receipt, finalityProofHash, demosEvidence.finalityProof) ? retained.receipt : receipt;
 }
 
 /** Transaction reference for an authenticated receipt: its native address and CREATE hash. */
