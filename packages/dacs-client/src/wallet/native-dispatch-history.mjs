@@ -25,6 +25,32 @@ export function validClosing(closing) {
     && typeof block.hash === 'string' && /^[0-9a-f]{64}$/.test(block.hash));
 }
 
+// closeUnrun writes the intent first. Only the next write of that same close may finish the lane.
+export function interruptedClose(lane, intent, pins, nonce) {
+  const { stage, networkBinding: older } = lane, { closing, networkBinding: current } = intent;
+  if (!['broadcast-started', 'broadcast-answered', 'broadcast-accepted'].includes(stage) || lane.failure !== undefined
+    || !closing || closing.stage !== stage || !validClosing(closing) || intent.nonce !== nonce
+    || JSON.stringify(lane.signedTransaction) !== JSON.stringify(intent.signedTransaction)) return false;
+  const failed = intent.stage === 'failed';
+  if (failed) {
+    if (!provenEnd(intent, lane.signedTransaction, pins, nonce) || !isDeepStrictEqual(lane.closing, closing)
+      || !isDeepStrictEqual(intent.failure, { blockNumber: closing.block.number, nonceFence: nonce - 1 })) return false;
+  } else if (closing.block === null ? lane.closing !== undefined : !isDeepStrictEqual(lane.closing, { block: null, stage })) return false;
+  // The mark and final save refresh the same binding on the current connection.
+  if (failed || closing.block === null) {
+    const { connectionId, observedAt, expiresAt } = current;
+    if (typeof older?.connectionId !== 'string' || !older.connectionId || !connectionId
+      || !Number.isSafeInteger(older.observedAt) || !Number.isSafeInteger(older.expiresAt) || older.observedAt > observedAt
+      || older.expiresAt - older.observedAt !== expiresAt - observedAt
+      || !isDeepStrictEqual({ ...older, connectionId, observedAt, expiresAt }, current)) return false;
+  } else if (!isDeepStrictEqual(older, current)) return false;
+  // The first mark can add the confirmation height before the lane save. The close rechecks the dispatch history.
+  const { storageWriteReferenceBlock } = intent;
+  const firstHeight = closing.block === null && !Object.hasOwn(lane, 'storageWriteReferenceBlock')
+    && Number.isSafeInteger(storageWriteReferenceBlock) && storageWriteReferenceBlock >= 0 ? { storageWriteReferenceBlock } : {};
+  return isDeepStrictEqual({ ...lane, ...firstHeight, networkBinding: current, closing, ...(failed ? { stage: 'failed', failure: intent.failure } : {}) }, intent);
+}
+
 /**
  * How a closed record ended for good: `{ neverExecuted: true }` when the chain showed that these signed bytes can never run, or null while that
  * is not proven. The end names the closing block its proof started from, or the block the write failed in (`usedByFailure`); a closing mark beside

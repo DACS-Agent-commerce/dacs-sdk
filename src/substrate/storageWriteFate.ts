@@ -27,15 +27,22 @@
 // block. With `hash` null it holds for every transaction signed for that number.
 import { DacsError } from "../errors.js";
 import {
+  absenceGap,
+  absentThrough,
   decodeDemosUnknownTransactionStatus,
-  readableDemosFailure,
   isNonNegativeBlockNumber,
+  readableDemosFailure,
+  rpcEnvelope,
+  sellerWriteDroppedThrough,
+  storageWriteAccountNonce,
 } from "../internal/demosTransactionStatus.js";
 import { isRecord } from "../internal/isRecord.js";
 import { blockProgress, type BlockProgressJournal, type writeProgress } from "./demosWriteProgress.js";
 import { knownNode } from "./knownNodes.js";
 import { timeoutWindow, type TimeoutProgress } from "./storageWriteTimeout.js";
 import { storageWriteFateBlocks } from "./storageWriteFateBlocks.js";
+
+export { rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce } from "../internal/demosTransactionStatus.js";
 
 export interface ReferenceBlockWindowRule {
   readonly build: string;
@@ -168,9 +175,6 @@ const NEVER_EXECUTED: StorageWriteFateProof = Object.freeze({ numberUsedBy: null
 const unproven = (detail: string, cause?: unknown): StorageWriteFateError =>
   new StorageWriteFateError(detail, cause);
 
-const hasOwnMembers = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
-  isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-
 const normalizeAccountAddress = (value: unknown): string | null => {
   if (typeof value !== "string") return null;
   const hex = value.trim().replace(/^0x/i, "").toLowerCase();
@@ -199,94 +203,6 @@ const reportsForkAt = (forks: Record<string, unknown>, name: string, blockNumber
     isNonNegativeBlockNumber(fork.activationHeight) &&
     blockNumber >= fork.activationHeight;
 };
-
-/** Strictly matches the 4-field Demos JSON-RPC reply envelope `{ result, response, require_reply: false, extra }`. */
-export function rpcEnvelope(
-  answer: unknown,
-  result: number,
-  extra: ((value: unknown) => boolean) | string | number | boolean | null | undefined | Record<string, unknown>,
-): answer is { result: number; response: unknown; require_reply: false; extra: unknown } {
-  return hasOwnMembers(answer, ["result", "response", "require_reply", "extra"]) &&
-    answer.result === result &&
-    answer.require_reply === false &&
-    (typeof extra === "function"
-      ? (extra as (value: unknown) => boolean)(answer.extra)
-      : answer.extra === extra);
-}
-
-/** Parses an account nonce as a non-negative safe integer from a number or canonical base-10 string; null otherwise. */
-export function storageWriteAccountNonce(value: unknown): number | null {
-  if (isNonNegativeBlockNumber(value)) return value;
-  if (typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value)) {
-    const parsed = Number(value);
-    return Number.isSafeInteger(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-/**
- * Whether `status` (`getTransactionStatus`) and `transaction` (`getTxByHash`) prove the write is absent through at
- * least `throughBlock`. Accepts the legacy 400 `'error'` body and the 404 `not_found` body with `checkedThroughBlock >= throughBlock`.
- */
-export function storageWriteAbsentThrough(
-  status: unknown,
-  transaction: unknown,
-  throughBlock?: number,
-): boolean {
-  return absentThrough(status, transaction, throughBlock, true);
-}
-
-// Between closing and this proof another build may have executed the write beyond the
-// scanned window. Both indexes must cover the opening head for a window proof.
-function absentThrough(status: unknown, transaction: unknown, throughBlock: number | undefined, allowHeightless: boolean): boolean {
-  const unknown = decodeDemosUnknownTransactionStatus(status);
-  if (unknown === null || (!allowHeightless && unknown.checkedThroughBlock === null)) return false;
-  if (
-    unknown.checkedThroughBlock !== null &&
-    !(isNonNegativeBlockNumber(throughBlock) && unknown.checkedThroughBlock >= throughBlock)
-  ) {
-    return false;
-  }
-  const legacyNotFound = rpcEnvelope(transaction, 400, null) && transaction.response === "error";
-  return (allowHeightless && legacyNotFound) || searchedNotFound(transaction, throughBlock);
-}
-
-function searchedNotFound(transaction: unknown, throughBlock: number | undefined): boolean {
-  return isRecord(transaction) &&
-    transaction.response === null &&
-    rpcEnvelope(
-      transaction,
-      404,
-      (extra: unknown) =>
-        hasOwnMembers(extra, ["reason", "checkedThroughBlock"]) &&
-        extra.reason === "not_found" &&
-        isNonNegativeBlockNumber(extra.checkedThroughBlock) &&
-        isNonNegativeBlockNumber(throughBlock) &&
-        extra.checkedThroughBlock >= throughBlock,
-    );
-}
-
-/** Paired replies for the same hash. A drop is a node-local observation, never a proof by itself. */
-export function sellerWriteDroppedThrough(status: unknown, transaction: unknown, head: number): boolean {
-  return rpcEnvelope(status, 200, (extra: unknown) => extra === null || extra === "") &&
-    hasOwnMembers(status.response, ["state"]) && status.response.state === "dropped" &&
-    searchedNotFound(transaction, head);
-}
-
-// What the two replies about a write lack to show its absence through block `head`, for the reason of a held write.
-function absenceGap(status: unknown, transaction: unknown, head: number): string {
-  const unknown = decodeDemosUnknownTransactionStatus(status);
-  const extra = isRecord(transaction) && transaction.result === 404 && isRecord(transaction.extra) ? transaction.extra : null;
-  const gap = (name: string, notFound: boolean, searched: unknown): string | null => {
-    if (!notFound) return `its ${name} is not a clear not-found answer`;
-    if (!isNonNegativeBlockNumber(searched)) return `its ${name} names no searched block`;
-    return searched < head ? `its ${name} was searched only through block ${searched}, behind block ${head}` : null;
-  };
-  return [
-    gap("status", unknown !== null, unknown?.checkedThroughBlock),
-    gap("transaction", extra?.reason === "not_found", extra?.checkedThroughBlock),
-  ].filter((part) => part !== null).join(", and ") || "its transaction answer has an unknown form";
-}
 
 /** Whether the confirmed block `blockNumber` lists `hash`. */
 export function includedInBlock(block: unknown, hash: string, blockNumber: number): boolean {
