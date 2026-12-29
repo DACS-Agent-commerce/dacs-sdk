@@ -274,10 +274,10 @@ test('a held seller evidence read keeps the verified payment without a second tr
 test('reversing journal and broadcast order fails the crash cut assertion', async (t) => {
   const cuts = [];
   const w = await walletWorld(t, { journalWrap: journal => {
-    const put = journal.put;
-    journal.put = async (key, record) => {
-      await put(key, record);
-      // The intent write commits the lane in the same transaction. Stop before returning to the sender.
+    const putPaymentPair = journal.putPaymentPair;
+    journal.putPaymentPair = async (lane, key, record, expected) => {
+      await putPaymentPair(lane, key, record, expected);
+      // Stop after both rows commit and before returning to the sender.
       if (key === 'devnet/native-transfer/' + record.hash && record.stage === 'broadcast-started' && w.node.broadcasts.length === 0) {
         cuts.push({ record, intent: await journal.get(key), lane: await w.lane() });
         throw new Error('TEST-journal-row-before-any-broadcast');
