@@ -6,19 +6,23 @@ import { NOW, openPaymentRelay, sendPayment, signPayment } from './helpers/nativ
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '../src/wallet/storage-write-fate.mjs';
 import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
+import { readIssuedRows } from '../src/devnet-demo/payment-attribution.mjs';
+import { completePaymentPasses } from '../src/wallet/native-dispatch-history.mjs';
 import { withheldPayments } from '../src/devnet-demo/payment-dispatch-proof.mjs';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { sender } from './helpers/signed-transfer.mjs';
 import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 
-async function attempt(t, fault) {
+async function attempt(t, fault, cut) {
   const from = sender.address, target = '0x' + '7'.repeat(64), amountOs = '1000000000';
   const payload = buildNativeTransferPayload({ from, to: target, amountOs, nonce: 1, timestamp: NOW, encoding: 'os-string' });
   const coordinates = new Map([['TEST-payment', { from, target, amountOs, expectedNonce: 1, payload }]]);
   const interrupted = fault === 'after-refusal' || fault === 'pair-cut';
-  let request = await signPayment({ coordinates, wallet: sender }, { operationId: 'TEST-payment' },
-    interrupted ? { change: { reference_block: 100 } } : undefined);
+  let signs = 0;
+  const wallet = { ...sender, signHex(message) { signs++; return sender.signHex(message); } };
+  let request = await signPayment({ coordinates, wallet }, { operationId: 'TEST-payment' },
+    interrupted || cut ? { change: { reference_block: 100 } } : undefined);
   const records = new Map(), locks = new Set(), calls = [];
   let stopped = false;
   const put = (key, row) => records.set(key, structuredClone(row));
@@ -69,12 +73,24 @@ async function attempt(t, fault) {
   });
   t.after(() => relay.transport.close());
   const error = await sendPayment(relay, request).then(() => null, cause => cause);
+  // Restore the prefix that would have survived the old separate writes.
+  if (cut) {
+    assert.equal(error?.code, fault === 'stop' ? 'writes_stopped' : undefined);
+    const [key, end] = [...records].find(([, row]) => row.state === (fault === 'stop' ? 'dispatch-withheld' : 'dispatch-acknowledged'));
+    records.delete(key);
+    if (cut.unknown) put(key.replace('dispatch-acknowledged', 'dispatch-unknown'), { ...end, state: 'dispatch-unknown' });
+    if (cut.split) {
+      const [lane, row] = [...records].find(([key]) => key.startsWith('devnet/native-wallet/'));
+      const { failure, ...started } = row;
+      put(lane, { ...started, stage: 'broadcast-started' });
+    }
+  }
   const rows = [...records].filter(([key]) => key.startsWith('devnet/native-')).map(([, row]) => row);
-  return { ...relay, hash: request.hash, rows, calls, error, last: history().at(-1), view,
+  return { ...relay, hash: request.hash, rows, calls, error, last: history().at(-1), view, request, coordinates, signs: () => signs,
     async nextPayment(head) {
       const next = buildNativeTransferPayload({ from, to: target, amountOs, nonce: 1, timestamp: NOW + 1, encoding: 'os-string' });
       coordinates.set('TEST-next', { from, target, amountOs, expectedNonce: 1, payload: next });
-      request = await signPayment({ coordinates, wallet: sender }, { operationId: 'TEST-next' }, { change: { reference_block: head } });
+      request = await signPayment({ coordinates, wallet }, { operationId: 'TEST-next' }, { change: { reference_block: head } });
       return request;
     } };
 }
@@ -287,5 +303,112 @@ for (const [defect, damage] of [
     assert.deepEqual([relay.confirms, relay.broadcasts], [[], [hash]]);
     assert.equal(view.get(key).stage, 'broadcast-accepted');
     assert.deepEqual(view.get(lane), view.get(key));
+  });
+}
+
+const cuts = [
+  { fault: 'accepted', split: true }, { fault: 'unaccepted', split: true, unknown: true },
+  { fault: 'accepted', unknown: true }, { fault: 'unaccepted' },
+  { fault: 'stop', split: true },
+];
+for (const cut of cuts) for (const outcome of ['full window', 'missing block', 'unknown build', 'different binding', 'late inclusion']) {
+  const name = [cut.split ? 'split' : 'pair', cut.fault, cut.unknown ? 'unknown' : 'open'].join(' ');
+  test('restart before acknowledgement, ' + outcome + ', ' + name, async t => {
+    const first = await attempt(t, cut.fault, cut);
+    const { hash, view, request, coordinates } = first, { address } = request;
+    const signs = first.signs();
+    await first.transport.close();
+    assert.equal(first.last, cut.unknown ? 'dispatch-unknown' : 'dispatch-started');
+    const lane = view.entries().find(([key]) => key.startsWith('devnet/native-wallet/'))[0];
+    const intent = 'devnet/native-transfer/' + hash;
+    const saved = view.get(intent), pins = saved.networkBinding;
+    assert.equal(saved.stage, { stop: 'failed', accepted: 'broadcast-accepted', unaccepted: 'broadcast-answered' }[cut.fault]);
+    assert.equal(view.get(lane).stage, cut.split ? 'broadcast-started' : saved.stage);
+    const records = await createEffectHistory({ journal: view }).readLane({ lane });
+    if (cut.fault !== 'stop') assert.equal(completePaymentPasses(records, () => true, saved.stage), false);
+
+    if (outcome === 'different binding') {
+      const row = view.get(lane);
+      row.networkBinding.connectionId = 'TEST-other';
+      await view.withWalletLock(lane, () => view.put(lane, row));
+    }
+    const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+    const blocks = new Set(), queried = new Set();
+    const relay = openPaymentRelay(view, { async readNode(message, data) {
+      if (message === 'getBlockByNumber' && !data.blockNumber) return;
+      if (message === 'getNetworkInfo' && outcome === 'unknown build') return;
+      if (message === 'getTransactionStatus' || message === 'getTxByHash') queried.add(data.hash);
+      if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+      const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+      if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
+      if (outcome === 'missing block' && message === 'getBlockByNumber' && data.blockNumber === 105) answer.response = null;
+      return Response.json(answer);
+    } });
+    t.after(() => relay.transport.close());
+    const source = { pins, journal: view, binding: relay.transport.binding };
+    const read = () => source.binding({ phase: 'readback', address, hash });
+    const unchanged = () => {
+      assert.deepEqual([first.signs() - signs, relay.confirms, relay.broadcasts], [0, [], []]);
+      assert.deepEqual(first.broadcasts, cut.fault === 'stop' ? [] : [hash]);
+    };
+    const held = async () => {
+      assert.equal((await read()).disposition, 'pending');
+      assert.equal(view.get(lane).hash, hash);
+      assert.notEqual(view.get(lane).stage, 'failed');
+      const { binding } = await source.binding({ phase: 'bind', address });
+      await assert.rejects(source.binding({ phase: 'signature', address, binding }), { code: 'outcome_unknown' });
+      unchanged();
+    };
+    chain.later(EXECUTION_WINDOW_BLOCKS - 1);
+    if (cut.fault === 'stop' && outcome !== 'different binding') {
+      const rows = await readIssuedRows(source, { id: 'TEST-payment' }, coordinates.get('TEST-payment'));
+      await rows.forHandoff(true);
+      assert.deepEqual([...queried], [hash]);
+    }
+    await held();
+    assert.equal(view.get(lane).closing, undefined);
+    chain.later(1);
+    await held();
+    if (outcome === 'unknown build' || outcome === 'different binding') {
+      chain.later(100);
+      await held();
+      assert.equal(view.get(lane).closing, undefined);
+      assert.equal(view.get(intent).closing, undefined);
+      return;
+    }
+    assert.equal(view.get(lane).closing?.block?.number, 111);
+    chain.later(EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+    blocks.clear();
+    if (outcome === 'missing block') {
+      await held();
+      assert.ok(blocks.has(105));
+      assert.equal(view.get(intent).failure, undefined);
+      return;
+    }
+    if (outcome === 'late inclusion') {
+      chain.record(request.tx, 'confirmed', 108);
+      chain.number = 1;
+      const result = await read();
+      assert.equal(result.disposition, 'included');
+      assert.equal(result.receipt.hash, hash);
+      assert.equal(view.get(intent).stage, 'observed');
+      assert.deepEqual(view.get(lane), view.get(intent));
+      unchanged();
+      return;
+    }
+    assert.deepEqual(await read(), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: true, neverExecuted: true });
+    assert.deepEqual([...queried], [hash]);
+    for (let height = 100; height <= chain.head; height++) assert.ok(blocks.has(height), 'missing block ' + height);
+    const end = view.get(intent);
+    assert.deepEqual(view.get(lane), end);
+    assert.equal(end.stage, 'failed');
+    assert.deepEqual(end.failure, { blockNumber: 111, nonceFence: 0 });
+    unchanged();
+    const next = await first.nextPayment(chain.head);
+    assert.notEqual(next.hash, hash);
+    assert.equal((await sendPayment(relay, next)).result, 200);
+    assert.deepEqual([relay.confirms, relay.broadcasts], [[next.hash], [next.hash]]);
+    assert.equal(view.get(lane).hash, next.hash);
+    assert.deepEqual(view.get(intent), end);
   });
 }

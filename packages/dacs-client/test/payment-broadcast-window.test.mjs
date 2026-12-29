@@ -1080,3 +1080,49 @@ for (const cut of ['mark', 'block', 'failure']) {
     assert.equal(w.operation(following).status, 'payment_handoff');
   });
 }
+
+for (const [intentStage, laneStage] of [
+  ['broadcast-accepted', 'broadcast-started'],
+  ['broadcast-answered', 'broadcast-answered'],
+  ['failed', 'broadcast-started'],
+]) {
+  for (const included of [false, true]) {
+    test(`buyer restarts with ${intentStage}/${laneStage} before acknowledgement and proves ${included ? 'inclusion' : 'absence'}`, async t => {
+      const wallet = createEphemeralWallet();
+      let signs = 0;
+      const { w, p, chain, request } = await preparePayment(t, {
+        buyerWallet: { ...wallet, signHex(message) { signs++; return wallet.signHex(message); } },
+      });
+      const { hash, tx } = request, lane = paymentLane(w), intent = intentKey(request);
+      const row = { hash, stage: laneStage, nonce: p.expectedNonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, { ...row, stage: intentStage, ...(intentStage === 'failed' ? { failure: { withheld: true } } : {}) });
+      const confirmation = { result: 200, response: { data: { valid: true, transaction: tx, reference_block: 100 } } };
+      await w.recordPasses(tx, sending.map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
+      const before = signs;
+      await w.restart();
+      readReferenceChain(w, chain);
+      chain.later(11);
+      assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+      assert.equal(coordinates(w, p).reportedTxHash, hash);
+      assert.equal(coordinates(w, p).amountOs, w.price.amountOs);
+      assert.equal(w.coordinates.unresolvedForSender(wallet.address, '', ['broadcast_reported']).length, 1);
+      assert.equal((await w.durable.get(lane)).closing.block.number, 111);
+      await w.restart();
+      chain.later(16);
+      if (included) {
+        chain.record(tx, 'confirmed', 108);
+        chain.number = w.chainNonce = p.expectedNonce;
+        const { operation, verification } = await w.recheck(p);
+        assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', hash]);
+      } else {
+        assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+        assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: p.operationId })).cancelled, true);
+      }
+      assert.equal((await w.durable.get(intent)).stage, included ? 'observed' : 'failed');
+      assert.deepEqual(await w.durable.get(intent), await w.durable.get(lane));
+      assert.deepEqual([signs - before, w.sends()], [0, 0]);
+      if (!included) assert.notEqual((await w.issue('TEST-next', { createNonce: 2 })).operationId, p.operationId);
+    });
+  }
+}
