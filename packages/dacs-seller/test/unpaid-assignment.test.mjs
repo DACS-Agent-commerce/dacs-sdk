@@ -5,8 +5,8 @@ import assert from 'node:assert/strict';
 import { join } from 'node:path';
 import { copyFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
-import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
@@ -153,6 +153,69 @@ async function twoOrders(t, { priceDem, startHost } = {}) {
     },
   };
 }
+
+// Use the host's agent and transport database. Stand in for the expired capability gate,
+// the delegated lease and the response signer, as in late-payment-command.
+async function lateOrders(t, options) {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { createDelegatedCommand } = await import('../src/dacs/seller-delegated-command.mjs');
+  const { SellerTransportError } = await import('../src/dacs/seller-transport-auth.mjs');
+  let agent, wire;
+  const host = await seamedSellerHost(t, { handlerOptions(current, handler) {
+    agent = current;
+    wire = handler.wire;
+    return handler;
+  } });
+  const f = await twoOrders(t, { ...options, startHost: host.startSellerHost });
+  const { r, paid: jobId, txHash, db, markTime: expiresAt } = f;
+  const remove = f.reads(true);
+  await f.mark();
+  remove();
+  r.clock.advance(1);
+  const route = paths.payments, seller = r.world.signer.claim, endpoint = 'https://seller.invalid';
+  const parties = { jobId, buyer: buyer.claim, seller, listingPin: agent.listingPin, expiresAt };
+  const scope = { ...parties, route, contextScopeHash: 'ab'.repeat(32), agreementHash: r.world.driver.state(jobId).agreementHash };
+  const payload = { jobId, txHash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE };
+  const delegation = { payload: { ...parties, version: '1', kind: 'TEST', sessionPublicKey: 'TEST',
+    notBefore: 0, profile: wire.binding.profile }, signature: 'TEST' };
+  const body = { capability: 'TEST-expired', requestId: 'TEST-late', scope, delegation, body: { route, jobId, payload } };
+  body.bodyHash = sha256Hex(canonicalize(body));
+  const { command } = createDelegatedCommand({
+    handle: { transaction: work => db.transaction(() => work({ db, assertLease() {} }))() },
+    sessions: { state: () => ({ expiresAt }) }, listing: { seller: { publicEndpoint: endpoint } }, now: r.clock.now,
+    capabilities: {
+      requireDelegatedCapability() { throw new SellerTransportError('seller_session_capability_expired', 408); },
+      requirePaymentReadback: () => ({ jobId, scope: { ...scope, endpoint } }),
+    },
+    endpointProof: { current() {}, signEnvelope() {} }, rows: {},
+  });
+  const report = async () => {
+    const remove = f.reads(false);
+    const answer = await command({ body, rawBody: Buffer.from(canonicalize(body)), explicitResumeScope: null, agent,
+      wire: { signer: wire.signer, readSigner: async () => ({ sign: async () => Buffer.alloc(64, 1) }) } });
+    remove();
+    assert.equal(answer.status, 200);
+    assert.deepEqual(inspectWireOperation(wire.journal, { jobId, seller, path: route }), { state: 'none' });
+    return JSON.parse(answer.text).result.answer;
+  };
+  return { ...f, report };
+}
+
+test('a first report after expiry delivers once and frees the other unpaid place after restart', async t => {
+  const f = await lateOrders(t), { r, paid, other } = f;
+  const answer = await f.report();
+  assert.equal(answer.delivery?.status, 'delivered', JSON.stringify(answer));
+  assert.equal(answer.settlementId, 'demos:' + f.txHash);
+  assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
+  await r.restart();
+  f.reads(true);
+  const effects = r.effects(), approvals = r.approvals();
+  await f.afterHour();
+  assert.match((await f.proof(other)).digest ?? 'held', /^[0-9a-f]{64}$/);
+  assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
+  assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
+  assert.deepEqual([r.effects(), r.approvals()], [effects, approvals]);
+});
 
 test('one payment for two orders at the same price delivers once and returns the unpaid place after its own proof', async t => {
   const f = await twoOrders(t), { r, paid, other } = f;
