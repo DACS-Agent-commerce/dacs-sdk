@@ -27,7 +27,7 @@ import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAga
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
 import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { FATE_UNPROVEN, includedInBlock, noteHeld, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
@@ -1686,7 +1686,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const last=records.at(-1)?.state;
       refused=last==='dispatch-withheld';
       paired=refused || splitAnswer(r,latest) || last==='dispatch-started' || (r.stage!=='broadcast-started' && last==='dispatch-unknown');
-      if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) return false;
+      if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) {
+        if(last!=='dispatch-started' || latest.stage!==r.stage || !interruptedClose(latest,r,pinned,r.nonce)
+          || (r.storageWriteReferenceBlock ?? null)!==highestConfirmation(records)) return false;
+      }
       return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),r.stage,{ forWindowProof:true });
     });
     return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? { ...signed,refused,paired } : null;
@@ -1765,7 +1768,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           await save({ ...ref,closing:{ ...mark(block),build } });
         return saved;
       }
-      if(broadcast && !latest.closing?.block) await retain(lane(address),row);
+      if(broadcast && !latest.closing?.block) {
+        if(proofRow.paired) await save({});
+        else await retain(lane(address),row);
+      }
       await proveNeverExecuted({ sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
         address,pins:pinned,reads:fateReads(failedBody,row.closing.build),signal:closing.signal });
       const other=native ? null : await writeAtAddress(() => readProgram(content.to),{ hash:row.hash,storageAddress:content.to });
