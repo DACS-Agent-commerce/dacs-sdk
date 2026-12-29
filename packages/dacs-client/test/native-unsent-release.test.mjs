@@ -13,6 +13,7 @@ import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
 import { evidenceAdapter, evidenceChain, evidenceOf, pins } from './helpers/evidence-write-chain.mjs';
 import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectHistory } from '../src/wallet/effect-history.mjs';
+import { keepsUnsentNumber } from '../src/wallet/native-dispatch-history.mjs';
 
 const RELEASED = tx => ({ disposition: 'failed', hash: tx.hash, nonce: tx.content.nonce, noResend: true, resolved: true, neverExecuted: true });
 const CODE = expected => error => error.code === expected;
@@ -188,3 +189,24 @@ test('after exit at the first row write, another order takes the number only on 
   assert.equal((await wallet.adapter.broadcast(evidence)).status, 'accepted');
   assert.deepEqual(chain.programs(next.logicalAddress), [evidence.txHash]);
 });
+
+for (const alreadyIncluded of [false, true]) {
+  test(`evidence waits for the payment's own inclusion when the block arrives ${alreadyIncluded ? 'before' : 'after'} the closing mark`, async t => {
+    const { w, tx } = await confirmedOnly(t);
+    const [{ lane }] = await w.records(tx);
+    const held = () => keepsUnsentNumber({ journal: w.journal(), lane });
+    if (alreadyIncluded) w.chain.makeBlock([tx]);
+    w.chain.later(11);
+    assert.equal((await w.read(tx)).disposition, 'pending');
+    assert.equal(await held(), tx.hash);
+    await w.restart();
+    assert.equal(await held(), tx.hash);
+    if (!alreadyIncluded) w.chain.makeBlock([tx]);
+    const read = await w.read(tx);
+    assert.deepEqual([read.disposition, read.receipt.hash], ['included', tx.hash]);
+    assert.equal(await held(), false);
+    await w.restart();
+    assert.equal(await held(), false);
+    assert.deepEqual([w.chain.confirms.length, w.chain.broadcasts], [1, []]);
+  });
+}

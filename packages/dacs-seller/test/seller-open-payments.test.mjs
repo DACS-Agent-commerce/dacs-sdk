@@ -1476,3 +1476,44 @@ test('the first Deliverable requires an unsigned proof before any delivery work'
   assert.deepEqual(await readUnsignedStep({ ...input, readUnasked }), { step: 'deliverable' });
   assert.equal(reads, 1);
 });
+
+for (const uncertain of [false, true]) {
+  test(`late recovery rechecks a buyer's intervening ${uncertain ? 'uncertain' : 'saved'} delivery signature`, LONG, async t => {
+    const first = stopSessionSave(s => s.nativeEvidenceWork?.anchorAttempts === 1);
+    const second = stopSessionSave(s => s.deliveryReady !== undefined);
+    let interrupt = false;
+    const w = await expiryWorld(t, { capabilities(built) {
+      const protectedSaves = first.capabilities(second.capabilities(built));
+      return { ...protectedSaves, signer: { ...protectedSaves.signer, sign(bytes) {
+        const signature = built.signer.sign(bytes);
+        if (interrupt && Buffer.from(bytes).toString().startsWith(ARTIFACT_SEPARATORS.SettlementEvidence)) {
+          interrupt = false;
+          throw new Error('TEST lost signature answer');
+        }
+        return signature;
+      } } };
+    } });
+    w.advance(SESSION_MS);
+    await w.pay('first').catch(() => {});
+    first.restore();
+    const agent = w.agent(), { jobId } = w.s;
+    const report = agent.durableSessionOf(jobId).latePaymentReport;
+    assert.equal(report.jobId, jobId);
+    assert.equal(await agent.openPaymentProblem(jobId), null);
+    interrupt = uncertain;
+    await w.pay('buyer').catch(() => {});
+    if (!uncertain) second.restore();
+    assert.ok(agent.durableSessionOf(jobId).deliveryEvidenceSigning.bytesHash);
+    assertStillOpen(w, DELIVERED_ONLY, BOTH_SIGNED);
+    w.advance(PAST_LEASE_MS);
+    const answer = await agent.submitLatePayment({ ...report, recoverOnly: true, claimable: () => true });
+    if (uncertain) {
+      assert.equal(answer.status, 'held');
+      assert.match(answer.reason, /delivery evidence may have been signed/);
+      assertStillOpen(w, DELIVERED_ONLY, BOTH_SIGNED);
+    } else {
+      assert.equal(answer.delivery.status, 'delivered');
+      assertFinishedOnce(w);
+    }
+  });
+}

@@ -183,17 +183,17 @@ test('busy confirmation reads and reservations wait for the journal', async t =>
   await j.ask().reserve();
 });
 
-test('a later unknown outcome keeps the interval and replaces the refusal reason', async t => {
+test('a later unknown outcome keeps the interval and the earlier refusal until an answer', async t => {
   const j = journals(t);
   await j.ask().finish(refusal);
   j.move(gap);
   const retry = j.ask();
   await retry.reserve();
   await assert.rejects(retry.run(async () => { throw { code: 'outcome_unknown' }; }), { code: 'outcome_unknown' });
-  assert.equal(j.read().code, null);
+  assert.deepEqual(j.read(), { count: 0, lastAt: 123 + gap, code: refusal.code });
   const next = j.ask(j.other);
   j.move(gap - 1);
-  await assert.rejects(next.reserve(), { code: 'outcome_unknown', message: /next confirmation$/ });
+  await assert.rejects(next.reserve(), { code: refusal.code, message: /next confirmation after the node refused it$/ });
   j.move(1);
   await next.reserve();
   await next.run(async () => {});

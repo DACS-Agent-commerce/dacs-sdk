@@ -368,3 +368,32 @@ test('two retained transactions are read in turn and each needs its own saved pr
  assert.deepEqual(w.captured.map(r=>r.transaction.content.nonce),[3]);
  assert.deepEqual(w.resends,[]);
 });
+
+test('without an artifact row both the same and another address reach the retained CREATE resend checks', async () => {
+  const recoveries = [];
+  for (const job of jobs) {
+    const w = await world({ sourceCopy: true, refused: true, lands: false });
+    await w.publish(w.open(), jobs[0]);
+    const [key] = [...w.journal.rows].find(([, row]) => row.input?.artifact.jobId === jobs[0]);
+    w.journal.rows.delete(key);
+    w.advance();
+    // A signature already visible for this address stops preparation before
+    // the lane check. Exercise the later lookup with a newly visible source row.
+    if (job === jobs[0]) assert.deepEqual(await w.publish(w.open(), job),
+      { status: 'indeterminate', reason: 'signed CREATE retained without an intent', noResend: true });
+    const sourceKey = 'source/' + jobs[0], row = await w.sourceJournal.get(sourceKey);
+    w.sourceJournal.rows.delete(sourceKey);
+    w.journal.rows.delete('demo/wallet/lane');
+    let attempts = 0;
+    w.controls.qualify = async ({ phase }) => {
+      if (phase === 'publish') await w.sourceJournal.put(sourceKey, row);
+      if (phase === 'recovery') attempts++;
+      return 'TEST-connection-generation';
+    };
+    await assert.rejects(w.publish(w.open(), job), { code: 'indeterminate', message: /requires readback \(pending\)/ });
+    recoveries.push(attempts);
+    assert.deepEqual(w.resends, [], 'without a retained approval the recovery cannot send');
+    assert.equal(w.captured.length, 1, 'no second wallet request');
+  }
+  assert.deepEqual(recoveries, [1, 1], 'same address, then another address');
+});

@@ -88,3 +88,45 @@ test('a confirmation saved during approval applies before the send', async t => 
   await assert.rejects(w.ask(), { code: 'confirm_rejected' });
   assert.deepEqual([sends, releases], [0, 1]);
 });
+
+for (const refusal of ['confirm_rejected', 'outcome_unknown']) {
+  test(`due retries keep ${refusal} across other errors and a restart until answered`, async t => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), 'confirmation-')));
+    const path = join(dir, 'journal.sqlite'), node = walletChain(), flags = [];
+    let at = 1000, failure = refusal, hash;
+    const approve = async () => ({ approval: { release: async () => {} } });
+    const reopen = () => createPaymentEvidenceWalletJournal({
+      path, now: () => at, approveAhead: approve, approveSendAhead: approve,
+      signCreate: input => node.signCreate(input),
+      readAccountNonce: async () => ({ nonce: node.accountNonce(), blockHeight: 100 }),
+      readTransactionState: async ({ txHash }) => node.readState(txHash, 100),
+      async broadcast({ txHash }, { afterRefusal }) {
+        hash ??= txHash;
+        assert.equal(txHash, hash);
+        flags.push(afterRefusal);
+        if (failure) throw Object.assign(new Error('TEST retry'), {
+          code: failure, cause: { confirmationRefused: failure === refusal },
+        });
+        return { status: 'accepted', txHash };
+      },
+    });
+    let wallet = reopen();
+    const db = new DatabaseSync(path, { readonly: true });
+    t.after(() => { db.close(); wallet.close(); rmSync(dir, { recursive: true, force: true }); });
+    const ask = () => wallet.ensureEvidence({ ...evidenceInput(node.claim), expectedJournalId: wallet.journalId,
+      authorize: () => true, recheck: async () => {} });
+    for (failure of [refusal, 'approval_required', 'upstream_unavailable', 'node_reply_invalid']) {
+      await assert.rejects(ask(), { code: failure });
+      assert.deepEqual(confirmationWait(db, hash), { count: 0, lastAt: at, code: refusal });
+      at += 599_999;
+      await assert.rejects(ask(), { code: refusal });
+      at++;
+    }
+    wallet.close();
+    wallet = reopen();
+    failure = null;
+    assert.deepEqual(await ask(), { status: 'submitted', txHash: hash });
+    assert.deepEqual(flags, [undefined, true, true, true, true]);
+    assert.deepEqual(confirmationWait(db, hash), { count: 0, lastAt: at, code: null });
+  });
+}

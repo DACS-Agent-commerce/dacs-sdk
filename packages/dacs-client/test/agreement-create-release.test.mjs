@@ -1737,3 +1737,27 @@ for (const key of ['taken', 'lost']) test(`an ended purchase checks its retained
   }
   assert.deepEqual(await w.retire(id), { retired: true });
 });
+
+test('a signed own-wallet call with an interrupted stop needs its full window after restart', async t => {
+  let requestHash;
+  const stopped = await signedStop(t, 'wallet', ({ operationId }) => ({
+    operationId, complete: true, delivery: { state: 'own-wallet', requestHash },
+  }));
+  const { w, id, key, wallet, hash, plan, record } = stopped;
+  const row = await w.journal.get(key);
+  requestHash = row.requestHash;
+  await w.journal.put(key, { ...row, closing: {} });
+  w.reopen();
+  await passOwnWindow(stopped);
+  const missing = record.signedTransaction.content.reference_block + 5;
+  w.node.readSpend = ({ message, data }) => message === 'getBlockByNumber' && data.blockNumber === missing ? {} : undefined;
+  await assert.rejects(w.retire(id), heldCreate);
+  assert.deepEqual(await w.planOf(id), plan);
+  assert.equal((await w.journal.get(wallet)).hash, hash);
+  w.node.readSpend = undefined;
+  w.reopen();
+  assert.deepEqual(await w.retire(id), { retired: true });
+  const ended = await w.planOf(id);
+  assert.deepEqual([ended.stage, ended.retirement.proof.hash, await w.journal.get(wallet)], ['never-included', hash, null]);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 0]);
+});
