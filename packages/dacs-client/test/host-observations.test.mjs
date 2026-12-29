@@ -513,6 +513,13 @@ test('public readback does not bypass a missing-capability refusal', async t => 
   await assert.rejects(w.verify(), error => error === cause);
 });
 
+test('an operation id with an unpaired surrogate is refused before the host store is asked', t => {
+  const w = diagnosticWorld(t, INCLUDED), asked = [];
+  w.ops.get = (...args) => { asked.push(args); return w.op; };
+  assert.throws(() => w.purchases.status(w.op.accountId, `${w.op.id}\ud800`), { code: 'not_found' });
+  assert.deepEqual(asked, []);
+});
+
 test('account lookup refuses an operation with another id', async t => {
   const w = diagnosticWorld(t, INCLUDED, { publicApi: true });
   w.ops.get = () => ({ ...w.op, id: 'TEST-other-operation' });
