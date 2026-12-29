@@ -31,7 +31,7 @@ import { listTests } from "./ci-test-names.mjs";
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export const NODE_LEGS = ["22", "24"];
-export const SHARDS = { seller: 13, client: 8, unit: 2, "kit-client": 4 };
+export const SHARDS = { seller: 14, client: 8, unit: 2, "kit-client": 4 };
 export const DEFAULT_WEIGHT = 30;
 // unit: most root Vitest files take well under a second, so a file with no weight counts as the mean of those that do.
 export const DEFAULT_WEIGHTS = { unit: 0.2 };
@@ -77,6 +77,7 @@ export const WEIGHTS = {
     "approval-hour-wallet.test.mjs": 4,
     "approval-hour.test.mjs": 6,
     "approval-ledger.test.mjs": 0.5,
+    "approval-progress.test.mjs": 3.3,
     "approval-regressions.test.mjs": 1.7,
     "approval-retained.test.mjs": 2.6,
     "approval-stop.test.mjs": 0.9,
@@ -138,9 +139,12 @@ export const WEIGHTS = {
     "commitment-close-host.test.mjs": 72,
     "commitment-close-window.test.mjs": 4,
     "commitment-close.test.mjs": 11,
+    "confirmation-clock-repair.test.mjs": 2.8,
     "confirmation-reservation.test.mjs": 1,
     "confirmation-wait.test.mjs": 1,
     "commitment-publication.test.mjs": 3,
+    "create-end-progress.test.mjs": 3.4,
+    "locked-window-progress.test.mjs": 13.2,
     "unsigned-commitment-end.test.mjs": 2,
     "commitment-receipt-budget.test.mjs": 3.8,
     "commitment-recovery.test.mjs": 50.7,
