@@ -171,13 +171,14 @@ function interruptedClose(lane, intent, pins, nonce) {
  * OperationError(payment_recovery_uncertain), with the real cause, for an unreadable journal, no unique match among issued hashes, a
  * malformed or other-pin row, a lane row with no intent row or that disagrees with it, and every doubt of that decision.
  */
-// Only the reported payment's end reader can request one source readback before the strict comparison.
-export async function findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events, resumeClosing }) {
+// A recheck can resume the withheld lane save before attaching a hash. Only
+// the reported payment's end reader can resume a closing save.
+export async function findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events, resumeClosing, recoverWithheld }) {
   const fail = uncertainty(operation), { pins } = sourceCapability;
   // A read of an already reported hash for its end cannot select a payment for settlement.
   const { laneRow, intents, laneMatches, match } = coordinates.reportedTxHash && events === undefined
     ? await readTransferRows({ sourceCapability, coordinates, fail })
-    : await (await readIssuedRows(sourceCapability, operation, coordinates, events)).verify();
+    : await (await readIssuedRows(sourceCapability, operation, coordinates, events)).forHandoff(recoverWithheld);
   if (match) return match.issued;
   if ([...intents.map(([, value]) => value), ...(laneMatches ? [laneRow] : [])].some((value) => !samePins(value.networkBinding, pins))) {
     throw fail('a row of this transfer was issued under another network or pin version; it is read back only');

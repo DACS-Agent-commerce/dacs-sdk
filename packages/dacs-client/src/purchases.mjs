@@ -2072,7 +2072,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function recoverFromRecords(operation, coords) {
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
-    const found = await protocol.readIssuedPaymentForHandoff(operation);
+    const found = await protocol.readIssuedPaymentForHandoff(operation, { recoverWithheld: !saved });
     if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };

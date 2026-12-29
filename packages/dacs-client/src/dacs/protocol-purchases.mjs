@@ -3484,10 +3484,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // The transfer the wallet issued for a payment handoff, read from the source's journal and, for one that was only signed, the
     // node (findIssuedNativeTransfer): what the recovery step of protocolRecheck attaches. Refuses dacs_protocol_unavailable
     // without a native payment and source, and payment_recovery_uncertain for evidence it cannot trust.
-    readIssuedPaymentForHandoff:async(operation)=>{
+    readIssuedPaymentForHandoff:async(operation, { recoverWithheld = false } = {})=>{
       if(!nativePayment||!sourceCapability)throw unavailable(operation);
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
-      return askSource(findIssuedNativeTransfer,operation);
+      return askSource(findIssuedNativeTransfer, operation, { recoverWithheld });
     },
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,
