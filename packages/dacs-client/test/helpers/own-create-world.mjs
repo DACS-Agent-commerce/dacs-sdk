@@ -216,12 +216,22 @@ export async function ownCreateWorld(t, standIns) {
   async function pay(p, mode = 'stop') {
     const { target: to, amountOs, expectedNonce: nonce, payload } = w.coordinates.get(p.operationId);
     const transfer = { nonce, to, amountOs, payloadDigest: await nativePayloadDigest(payload.content) };
+    // Drop just the last append. The boundary records unknown after a lost acknowledgement,
+    // or leaves the start open if it cannot record the missing reply either.
+    const lost = mode === 'interrupted' ? 'dispatch-unknown' : mode === 'lost acknowledgement' ? 'dispatch-acknowledged' : null;
+    const db = w.durable;
+    const journal = lost ? { ...db, async appendUnderLock(lane, key, record) {
+      if (record.state === lost) throw new Error('TEST interrupted before ' + lost);
+      await db.appendUnderLock(lane, key, record);
+    } } : db;
+    const noReply = mode === 'interrupted' || mode === 'unknown';
     let stopped = false;
     const relay = open({
       stopped: () => stopped,
       onWrite(key, row) { if (mode === 'withheld' && key.startsWith('devnet/native-transfer/') && row.stage === 'broadcast-started') stopped = true; },
-      ...(mode === 'answered' && { broadcastReply: () => Response.json({ result: 200, response: null, require_reply: false, extra: null }) }),
-    }), { transport } = relay;
+      ...(noReply && { broadcastReply() { throw new Error('TEST no reply'); } }),
+      ...((mode === 'answered' || mode === 'lost acknowledgement') && { broadcastReply: () => Response.json({ result: 200, response: null, require_reply: false, extra: null }) }),
+    }, journal), { transport } = relay;
     const { binding } = await transport.binding({ phase: 'bind', address });
     const { leaseId } = await transport.binding({ phase: 'signature', address, binding, transfer });
     try {
@@ -232,6 +242,8 @@ export async function ownCreateWorld(t, standIns) {
         await transport.binding({ phase: 'broadcast', address, leaseId, hash: request.hash });
         const pending = broadcast(relay, request, confirmation);
         if (mode === 'withheld') await assert.rejects(pending, { code: 'writes_stopped' });
+        else if (noReply) await assert.rejects(pending, /request failed/);
+        else if (mode === 'lost acknowledgement') await assert.rejects(pending, { code: 'eb_ack_not_persisted' });
         else assert.equal((await pending).result, 200);
       }
       return request;
@@ -310,5 +322,6 @@ export async function ownCreateWorld(t, standIns) {
     assert.equal(w.operation(p).status, 'cancelled');
     assert.deepEqual(w.history(p).filter(e => e.type === 'cancelled').map(e => e.data.txHash), [hash]);
   }
-  return { w, chain, address, order, pay, late, restart, lane, read, cancel, hooks, effects, full, end, stopped, paid };
+  return { w, chain, address, order, pay, late, restart, lane, read, cancel, hooks, effects, full, end, stopped, paid,
+    signatureCount: () => messages.length };
 }

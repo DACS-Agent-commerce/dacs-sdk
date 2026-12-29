@@ -18,6 +18,7 @@ import { createDevnetAgreementTransport, cancelledPaymentsKey } from '../src/wal
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
+const { ownCreateWorld } = await import('./helpers/own-create-world.mjs');
 const { createNodeTransportOwner } = await import('../src/wallet/node-wallet-session.mjs');
 const { armPayment, duringPayment, paymentKeyCall } = await import('../src/wallet/payment-key.mjs');
 const { bindPaymentProof } = await import('../src/wallet/payment-proof.mjs');
@@ -271,6 +272,50 @@ async function heldWithoutProof(x, row) {
   assert.equal(await x.w.durable.get(x.refused), undefined);
 }
 
+async function interruptedPayment(t, mode = 'interrupted') {
+  const x = await ownCreateWorld(t, standIns), { w, chain, lane } = x;
+  const payment = await x.stopped(mode), { p, hash, tx } = payment;
+  const signatures = x.signatureCount();
+  const effects = () => {
+    x.effects([hash, true]);
+    assert.equal(x.signatureCount(), signatures);
+  };
+  const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent(hash))]);
+  const read = () => x.read(p);
+  const stage = mode === 'lost acknowledgement' ? 'broadcast-answered' : 'broadcast-started';
+  await x.restart();
+  const history = await createEffectHistory({ journal: w.durable }).readLane({ lane });
+  const records = history.filter(r => r.artifactHash === history.at(-1).artifactHash);
+  const states = ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started'];
+  if (mode !== 'interrupted') states.push('dispatch-unknown');
+  assert.deepEqual(records.map(r => r.state), states);
+  assert.deepEqual(records[2].confirmation.response.data.transaction, tx);
+  const [start, copy] = await rows();
+  assert.equal(start.stage, stage);
+  assert.deepEqual(start.signedTransaction, tx);
+  assert.deepEqual(copy, start);
+  effects();
+
+  await x.full(payment);
+  const [old, ended] = await rows();
+  const height = tx.content.reference_block + 11;
+  assert.equal(old.stage, 'failed');
+  assert.equal(old.closing.stage, stage);
+  assert.deepEqual(old.closing.block, { number: height, hash: chain.blockHash(height) });
+  assert.deepEqual(ended, old);
+  chain.reorg(height - 1);
+  chain.later(17);
+  const block = { number: height, hash: chain.blockHash(height) };
+  assert.notEqual(block.hash, old.closing.block.hash);
+  const replacement = { ...old, closing: { ...old.closing, block } };
+  // The retained scan first encounters a different block at the same height.
+  // It discards that window without granting an end on either branch.
+  assert.equal(await read(), 'awaiting_inclusion');
+  assert.deepEqual(await rows(), [old, old]);
+  effects();
+  return { x, w, p, hash, tx, read, rows, effects, old, replacement };
+}
+
 function registerCases() {
   for (const how of ['included', 'closed on its own proof']) {
     test('a previous transfer ' + how + ' keeps its lane while the next confirmation ends', async t => {
@@ -468,6 +513,36 @@ function registerCases() {
       assert.equal(x.w.history(row.p).filter(e => e.type === 'settled_verified').length, 1);
       assert.equal(x.w.history(row.p).some(e => e.type === 'cancelled'), false);
       x.effects([row.hash]);
+    });
+  }
+
+  for (const [mode, dispatch, stage] of [
+    ['interrupted', 'dispatch-started', 'broadcast-started'],
+    ['unknown', 'dispatch-unknown', 'broadcast-started'],
+    ['lost acknowledgement', 'dispatch-unknown', 'broadcast-answered'],
+  ]) {
+    test('replacing a closing block after ' + dispatch + ' at ' + stage + ' keeps both payment rows', async t => {
+      const { x, tx, hash, read, rows, replacement, effects } = await interruptedPayment(t, mode);
+      const blocks = new Set();
+      let history = false, checked = false;
+      x.hooks.node = (message, data) => {
+        if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+        if (message === 'getTransactionHistory') history = true;
+        if (history && message === 'getTransactionStatus' && data.hash === hash) checked = true;
+      };
+      assert.equal(await read(), 'awaiting_inclusion');
+      for (let h = tx.content.reference_block; h <= x.chain.head; h++) assert.ok(blocks.has(h), 'reproof missed ' + h);
+      assert.ok(checked, 'payment status checked after history');
+      delete x.hooks.node;
+      assert.deepEqual(await rows(), [replacement, replacement]);
+      effects();
+      for (const reopen of [false, true]) {
+        if (reopen) await x.restart();
+        assert.deepEqual(await rows(), [replacement, replacement]);
+        assert.equal(await read(), 'never_executed');
+        assert.deepEqual(await rows(), [replacement, replacement]);
+        effects();
+      }
     });
   }
 
