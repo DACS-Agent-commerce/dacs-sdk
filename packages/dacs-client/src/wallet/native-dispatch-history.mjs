@@ -125,7 +125,6 @@ export function stoppedAtItsRows(records) {
 // dispatch identifies the split for readback only, never a proven refusal.
 export function interruptedWithholdHistory(records, pinVersion) {
   return ['dispatch-started', 'dispatch-withheld'].includes(records?.at(-1)?.state)
-    && records.filter(record => record.state === 'dispatch-started').length === 1
     && pinVersion && records.every(record => record.pinVersion === pinVersion) && stoppedAtItsRows(records);
 }
 

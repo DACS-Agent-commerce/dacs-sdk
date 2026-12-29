@@ -1850,13 +1850,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const matches=sameLane && latest.failure===undefined && latest.closing===undefined && buyerPayment(latest)
             && canonicalize(r)===canonicalize({ ...latest,stage:'failed',failure:{ withheld:true } })
             && JSON.stringify(r.signedTransaction)===JSON.stringify(latest.signedTransaction);
-          let open=false;
+          let singleRefusal=false;
           const signed=matches && await unissuedWrite(address,hash,records=>{
-            open=records.at(-1)?.state==='dispatch-started';
+            singleRefusal=records.at(-1)?.state==='dispatch-withheld' && records.filter(record=>record.state==='dispatch-started').length===1;
             return interruptedWithholdHistory(records,pinned.pinVersion);
           });
           inclusionOnly=JSON.stringify(signed?.signedTransaction)!==JSON.stringify(r.signedTransaction);
-          if(!inclusionOnly && open) {
+          // Only a single durable refusal can repair the failed lane before the window proof.
+          if(!inclusionOnly && !singleRefusal) {
             await paymentJournalCall(() => saveBroadcastRows(journal,intent(hash),lane(address),latest,JSON.stringify({ lane:latest,intent:r })));
             r=latest;
           }
