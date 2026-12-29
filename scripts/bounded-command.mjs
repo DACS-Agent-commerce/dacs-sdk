@@ -13,6 +13,9 @@ const COMMAND_KILL_GRACE_MS = 250;
 // command group first, including SIGHUP from a disconnected session.
 const TERMINATION_SIGNALS = { SIGHUP: 129, SIGINT: 130, SIGQUIT: 131, SIGTERM: 143 };
 
+const validBudget = (seconds, attempts) => Number.isInteger(seconds) && seconds > 0 && seconds <= COMMAND_MAX_TIMEOUT_SECONDS &&
+  Number.isInteger(attempts) && attempts >= 1 && attempts <= COMMAND_MAX_ATTEMPTS;
+
 /** Runs attempts within one total deadline, kills the process group on timeout or
  * termination, and returns its exit code. Injectable process/timer/signal operations
  * support deterministic stalled-command and cancellation tests. */
@@ -23,7 +26,7 @@ export function runBoundedCommand(command, args, { seconds = COMMAND_TIMEOUT_SEC
   kill = (pid, signal) => { try { process.kill(-pid, signal); } catch (error) { if (error.code !== "ESRCH") throw error; } },
   // A synchronous write: a closed stderr (EPIPE) must not raise a stream error.
   diagnostic = message => { try { writeSync(2, message + "\n"); } catch { /* stderr is gone */ } } } = {}) {
-  if (!Number.isInteger(seconds) || seconds <= 0 || seconds > COMMAND_MAX_TIMEOUT_SECONDS || !Number.isInteger(attempts) || attempts < 1 || attempts > COMMAND_MAX_ATTEMPTS) {
+  if (!validBudget(seconds, attempts)) {
     throw new Error("invalid command deadline or retry budget");
   }
   return new Promise((resolve, reject) => {
@@ -100,6 +103,10 @@ export function runBoundedCommand(command, args, { seconds = COMMAND_TIMEOUT_SEC
 
 if (process.argv[1] && existsSync(process.argv[1]) && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const [seconds, attempts, command, ...args] = process.argv.slice(2);
-  if (!command) throw new Error("usage: bounded-command.mjs <total-seconds> <attempts> <command> [args...]");
-  process.exitCode = await runBoundedCommand(command, args, { seconds: Number(seconds), attempts: Number(attempts) });
+  if (!command || !validBudget(Number(seconds), Number(attempts))) {
+    console.error("usage: bounded-command.mjs <total-seconds> <attempts> <command> [args...]");
+    process.exitCode = 2;
+  } else {
+    process.exitCode = await runBoundedCommand(command, args, { seconds: Number(seconds), attempts: Number(attempts) });
+  }
 }

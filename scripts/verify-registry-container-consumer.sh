@@ -36,7 +36,7 @@ esac
 # exit classifies it as network, policy or functional from that stage's evidence.
 stage=preflight
 for command in curl docker npm node; do
-  command -v "$command" >/dev/null
+  command -v "$command" >/dev/null || { echo "required command not found: $command" >&2; exit 2; }
 done
 source "$repo_root/scripts/bounded-http.sh"
 

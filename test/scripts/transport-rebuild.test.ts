@@ -240,6 +240,23 @@ it.each(["bounded-command.mjs", "bounded-build.mjs"])("executes %s through a sym
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+it.each([
+  ["no arguments", []],
+  ["no command", ["5", "1"]],
+  ["a deadline that is not a number", ["soon", "1", "touch"]],
+  ["a zero deadline", ["0", "1", "touch"]],
+  ["an attempt count over the limit", ["5", "4", "touch"]],
+])("bounded-command prints only its usage and runs nothing with %s", (_label, args) => {
+  const root = mkdtempSync(join(tmpdir(), "dacs-cli-usage-"));
+  try {
+    const marker = join(root, "marker");
+    const result = spawnSync(process.execPath, ["scripts/bounded-command.mjs", ...args, ...(args.length === 3 ? [marker] : [])], { encoding: "utf8" });
+    expect(result.stderr).toBe("usage: bounded-command.mjs <total-seconds> <attempts> <command> [args...]\n");
+    expect(result.status).toBe(2);
+    expect(existsSync(marker)).toBe(false);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 it.each(["admitted", "bodyless", "error", "abort", "close", "limit"])("clears the socket timer on %s with one terminal result", async kind => {
   const pending = Object.assign(new EventEmitter(), { path: "/fixture", setHeader: () => {}, destroy: () => {} });
   const transport = { request: () => pending }; const cancelled: number[] = [];
