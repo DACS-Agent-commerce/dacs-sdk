@@ -249,7 +249,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/commitment-close.mjs': { effect: {}, pure: ['expiredAgreement', 'markClosedCommitment', 'sweepCommitments', 'trackCommitments'] },
   'src/devnet-demo/commitment-sweep.mjs': { effect: {}, pure: ['commitmentSweep'] },
   'src/devnet-demo/commitment-window.mjs': { effect: {}, pure: ['bindCommitmentWindow', 'commitmentKey', 'commitmentWindow', 'guardCommitmentPasses'] },
-  'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['watchUnpaidCommitments'] },
+  'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['paymentAssignments', 'watchUnpaidCommitments'] },
   // A window claim only compares and replaces its own local journal row; it releases, signs and sends nothing.
   'src/devnet-demo/locked-window.mjs': { effect: {}, pure: ['takeWindow'] },
   // Filing a verified outcome only reads and replaces local journal rows.
