@@ -191,12 +191,17 @@ async function lateOrders(t) {
   });
   const report = async () => {
     const remove = f.reads(false);
-    const answer = await command({ body, rawBody: Buffer.from(canonicalize(body)), explicitResumeScope: null, agent,
+    let work;
+    const watched = { ...agent, submitLatePayment: (...input) => (work = agent.submitLatePayment(...input)) };
+    const answer = await command({ body, rawBody: Buffer.from(canonicalize(body)), explicitResumeScope: null, agent: watched,
       wire: { signer: wire.signer, readSigner: async () => ({ sign: async () => Buffer.alloc(64, 1) }) } });
-    remove();
     assert.equal(answer.status, 200);
+    // The command can answer "in progress" while its work continues. The result is then what that work ends with.
+    let result = JSON.parse(answer.text).result.answer;
+    if (result.reason === 'payment_in_progress') result = await work;
+    remove();
     assert.deepEqual(inspectWireOperation(wire.journal, { jobId, seller, path: route }), { state: 'none' });
-    return JSON.parse(answer.text).result.answer;
+    return result;
   };
   return { ...f, report };
 }
