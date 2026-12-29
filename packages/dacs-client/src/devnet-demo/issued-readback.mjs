@@ -421,8 +421,6 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot)
   if (laneRow !== undefined || intents.length !== (intent ? 1 : 0) || !pins.pinVersion
       || !operation.state.protocol.nativePaymentLaneIssued || payerWriteUnread(rows, from, expectedNonce)
       || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
-  const claims = rows.find(([key]) => key === 'devnet/transfer-claims/' + walletLane({ ...pins, address: from }))?.[1];
-  if (claims !== undefined && !isDeepStrictEqual(claims, { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [] })) return null;
   const artifacts = await paymentArtifacts(rows, pins, from);
   if (!artifacts) return null;
   const matches = [...artifacts.values()].filter(({ transaction }) => transaction.content.nonce === expectedNonce);
@@ -440,7 +438,13 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot)
       || intent.hash !== hash || intent.nonce !== expectedNonce || !samePins(intent.networkBinding, pins)
       || JSON.stringify(intent.signedTransaction) !== JSON.stringify(tx) || intent.storageWriteReferenceBlock !== reference
       || intent.closing?.stage !== undefined)) return null;
-  await assertUnclaimed({ sourceCapability: source, coordinates: coords, fail });
+  const key = 'devnet/transfer-claims/' + walletLane({ ...pins, address: from });
+  const claims = rows.find(([id]) => id === key)?.[1];
+  if (claims !== undefined && !isDeepStrictEqual(claims, { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [] })) {
+    // A restore can bring back the lease too. Only an included payment may
+    // be picked up with that claim, and only for settlement.
+    if (reportedTxHash || (await observeTransferReadOnly({ sourceCapability: source, hash })).status !== 'included') return null;
+  } else await assertUnclaimed({ sourceCapability: source, coordinates: coords, fail });
   return tx;
 }
 
