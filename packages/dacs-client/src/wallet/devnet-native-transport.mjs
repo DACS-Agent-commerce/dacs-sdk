@@ -1673,19 +1673,23 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const { tx }=found;
     return tx.content.type==='native' || (agreement && tx.content.type==='storageProgram') ? { hash,nonce:tx.content.nonce,signedTransaction:tx,storageWriteReferenceBlock:highestConfirmation(history) } : null;
   }
-  // Only a matching complete history supplies the broadcast payment's confirmation height.
+  // Older writers could save the answer on the intent before updating the lane.
+  const splitAnswer=(r,latest) => latest?.stage==='broadcast-started' && ['broadcast-accepted','broadcast-answered'].includes(r.stage);
+  // Only a matching history supplies the broadcast payment's confirmation height.
   async function broadcastPayment(r,latest) {
     const tx=r.signedTransaction, hash=r.hash;
-    if(latest?.hash!==hash || latest.stage!==r.stage || latest.nonce!==r.nonce || tx.content.nonce!==r.nonce || tx.signature?.type!=='ed25519' || !tx.signature.data
+    if(latest?.hash!==hash || (latest.stage!==r.stage && !splitAnswer(r,latest)) || latest.nonce!==r.nonce || tx.content.nonce!==r.nonce || tx.signature?.type!=='ed25519' || !tx.signature.data
       || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || latest.networkBinding?.chainIdentity!==pinned.chainIdentity
       || latest.networkBinding?.network!==pinned.network || latest.networkBinding.pinVersion!==r.networkBinding.pinVersion || (latest.closing?.block && canonicalize(latest.closing)!==canonicalize(r.closing))) return false;
-    let refused=false;
+    let refused=false,paired=false;
     const signed=await unissuedWrite(tx.content.from,hash,records=>{
-      refused=records.at(-1)?.state==='dispatch-withheld';
-      if(refused && JSON.stringify(latest)!==JSON.stringify(r)) return false;
+      const last=records.at(-1)?.state;
+      refused=last==='dispatch-withheld';
+      paired=refused || splitAnswer(r,latest) || (r.stage!=='broadcast-started' && ['dispatch-started','dispatch-unknown'].includes(last));
+      if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) return false;
       return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),r.stage,{ forWindowProof:true });
     });
-    return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? { ...signed,refused } : null;
+    return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? { ...signed,refused,paired } : null;
   }
   const finalEnd=(r,proof=closedEnd(r)) => ({ disposition:'failed',hash:r.hash,nonce:r.nonce,noResend:true,resolved:proof!==null,...proof });
   // A verified closing block. Only bytes proven never sent may close at the end of their own execution window.
@@ -1729,11 +1733,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const save=async(more) => {
         const before=row;
         row={ ...row,...more };
-        if(broadcast && proofRow.refused) {
-          // A stop after the refusal left two starts. Keep both closing marks
-          // and the proven end paired, comparing both prior rows each time.
+        if(broadcast && proofRow.paired) {
+          // Compare the interrupted pair first, then both copies of each closing mark.
           if(retirement?.checkDelivery) await retirement.checkDelivery();
-          await paymentJournalCall(() => saveBroadcastRows(journal,intent(row.hash),lane(address),row,JSON.stringify({ lane:before,intent:before })));
+          await paymentJournalCall(() => saveBroadcastRows(journal,intent(row.hash),lane(address),row,JSON.stringify({ lane:saved ?? latest,intent:before })));
         } else {
           await retain(intent(row.hash),row,retirement?.checkDelivery);
           if(latest?.hash===row.hash && !(verify && row.stage==='failed') && !opens()) await retain(lane(address),row,retirement?.checkDelivery);
@@ -1870,7 +1873,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const stopped=r.stage==='broadcast-started' && !r.closing?.stage && (!kept || r.closing!==undefined) && await unissuedWrite(address,hash,stoppedAtItsRows);
           const broadcast=!storageWrite && !stopped && RESENDABLE_STAGES.has(r.stage);
           if(broadcast) {
-            if(!kept || latest?.stage!==r.stage || latest.hash!==hash || (r.closing?.stage && r.closing.stage!==r.stage)) return pending(r);
+            if(!kept || latest?.hash!==hash || (latest.stage!==r.stage && !splitAnswer(r,latest)) || (r.closing?.stage && r.closing.stage!==r.stage)) return pending(r);
           } else if(!storageWrite && !ended && !reprove && latest?.hash===hash && latest.stage==='broadcast-accepted') return pending(r);
           else if(!(unsent || ended || ownRecord || stopped || reprove)) return pending(r);
           if (ended && lostArtifact && status?.state!=='unknown') return pending(r);

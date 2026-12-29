@@ -184,6 +184,7 @@ export function isSignedHeldSendHistory(records, count) {
 // Only the final dispatch can have reached the node: with the row at broadcast-started its end may be missing, unknown or acknowledged.
 // An earlier dispatch needs dispatch-withheld. A final refusal can supply the
 // history for a full window proof, but never establishes an end on its own.
+// Only that proof can also use an answer saved before its acknowledgement.
 export function completePaymentPasses(records, accepts, stage, { forWindowProof = false } = {}) {
   if (!Array.isArray(records) || records.length === 0) return false;
   const meta = canonicalize(operationMetadata(records[0]));
@@ -206,7 +207,9 @@ export function completePaymentPasses(records, accepts, stage, { forWindowProof 
         ended = stage === 'broadcast-started'
           ? (!end || end.state === 'dispatch-unknown' || end.state === 'dispatch-acknowledged'
             || (forWindowProof && end.state === 'dispatch-withheld'))
-          : end?.state === 'dispatch-acknowledged';
+          : end?.state === 'dispatch-acknowledged'
+            || (forWindowProof && ['broadcast-accepted', 'broadcast-answered'].includes(stage)
+              && (!end || end.state === 'dispatch-unknown'));
         if (!ended) return false;
       } else if (end?.state !== 'dispatch-withheld') return false;
     } else return false;
