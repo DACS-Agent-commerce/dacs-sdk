@@ -124,6 +124,28 @@ test('a commit request may repeat the co-signed Agreement before the first commi
   check(next);
 });
 
+test('a later signature between reading the buyer CREATE and checking its receipt refuses one commit request', async (t) => {
+  const f = await cosigned(t, 1), { adapter, block, projection } = f.chain;
+  const request = { jobId: JOB, signedProjection: projection };
+  Object.assign(block.validation_data, { round: 2, signatures: { a: 'one', b: 'two' } });
+  const read = adapter.read;
+  let first, saved;
+  t.mock.method(adapter, 'read', async (...args) => {
+    const record = await read(...args);
+    first = record.receipt;
+    saved = JSON.stringify(first);
+    block.validation_data.signatures.c = 'three';
+    return record;
+  }, { times: 1 });
+  await assert.rejects(f.agent.commit(request), { code: 'agreement_anchor_invalid', status: 422 });
+  assert.equal(first.writer, buyer.claim);
+  assert.equal(first.blockRef.id, block.hash);
+  assert.equal(f.local.writes.length, 0);
+  assert.equal((await f.agent.commit(request)).status, 'committed');
+  assert.equal(f.local.writes.length, 1);
+  assert.equal(JSON.stringify(first), saved);
+});
+
 test('an Agreement on the chain with too many marks that the seller did not co-sign is refused before any commitment', async (t) => {
   const f = await cosigned(t, 30), over = { ...f.agreement, terms: { ...f.agreement.terms, deliverable: { schemaUrl: marks(31) } } };
   const read = f.controls.read;
