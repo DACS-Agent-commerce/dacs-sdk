@@ -564,7 +564,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
     pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
       'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'keepPaymentToCheck', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
-      'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'stageOf', 'transportAgreementOf',
+      'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'settlementJob', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.
       'withPaymentResume'] },
   // A fixture payment signs its evidence and anchors it through the agent's guarded signer and durable anchor; its reads only read back.
