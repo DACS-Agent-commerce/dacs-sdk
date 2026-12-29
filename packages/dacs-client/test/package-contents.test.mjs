@@ -407,8 +407,8 @@ test('paired packed artifacts with dacs-node supply the schema needed by every b
         transition: forbidden, record: forbidden };
       const service = createPurchaseService({ db, coordinates, config: {}, chain, ops, store, admission,
         settlementAuthority: chain, purposes: { APPROVE_PURCHASE: 'purchase-approval' }, feeCeilingOs: '50000000000' });
-      db.prepare('UPDATE operations SET handoff_token_hash=?, created_at=?, handoff_expires_at=? WHERE id=?')
-        .run((await import('node:crypto')).createHash('sha256').update('dacs-handoff-hash:TEST-token').digest('hex'), '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', 'first');
+      db.prepare('UPDATE operations SET handoff_token_hash=?, terms=?, created_at=?, handoff_expires_at=? WHERE id=?')
+        .run((await import('node:crypto')).createHash('sha256').update('dacs-handoff-hash:TEST-token').digest('hex'), JSON.stringify(saved.terms), '2026-01-01T00:00:00.000Z', '2099-01-01T00:00:00.000Z', 'first');
       await assert.rejects(service.verifyDeal({ accountId: 'buyer', operationId: 'first' }), { code: 'not_found' });
       assert.throws(() => service.status('buyer', 'first'), { code: 'not_found' });
       assert.equal(secondaryReads, 0);
@@ -428,11 +428,13 @@ test('paired packed artifacts with dacs-node supply the schema needed by every b
       assert.throws(() => service.portalEvidence('first', 'TEST-wrong-token'), { code: 'not_found' });
       for (const status of ['awaiting_approval', 'approved', 'payment_handoff', 'settled_verified']) {
         saved.status = status;
+        db.prepare('UPDATE operations SET status=? WHERE id=?').run(status, 'first');
         assert.equal(service.status('buyer', 'first', 'TEST-token').approvalUrl, null);
         assert.match(service.status('buyer', 'first', 'TEST-token').next, /historical.*held/);
         assert.equal(service.portalEvidence('first', 'TEST-token').actionable, false);
       }
       saved.status = 'broadcast_reported';
+      db.prepare('UPDATE operations SET status=? WHERE id=?').run(saved.status, 'first');
       for (const method of ['cancel', 'reportWalletResult', 'protocolRecheck']) {
         await assert.rejects(service[method]({ accountId: 'buyer', operationId: 'first' }), { code: 'profile_not_admitted' });
       }
