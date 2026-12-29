@@ -1483,6 +1483,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (seen.status !== 'included') return null;
     signal.throwIfAborted();
     const body = observedTransaction(observation);
+    // Corroborate a retained transfer before reporting its hash, just as at settlement.
+    if (body && !allowUnretained && !isDeepStrictEqual(await chain.getTransaction(hash, { signal }), body)) return null;
     return slotBodyAgrees(body, seen, { hash, wallet, nonce }) && same(body.content.to, seen.payee) && slotBodyAmountAgrees(body.content, seen.amountOs) ? seen : null;
   }
 

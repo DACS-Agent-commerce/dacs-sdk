@@ -175,6 +175,80 @@ test('a repeated settling changes nothing', async (t) => {
   }
 });
 
+test('a retained payment waits for a second confirmed body before reporting its hash', async t => {
+  const { w, p, request } = await leftBeforeStop(t);
+  await w.restart();
+  w.chain.getTransaction = async () => null;
+  await settlesNothing(w, p, 'missing body');
+  w.chain.getTransaction = async () => { throw new Error('TEST-unavailable'); };
+  await settlesNothing(w, p, 'unreadable body');
+  assert.deepEqual([coordsOf(w, p).reportedTxHash, reportsOf(w, p), w.sends()], [null, [], 0]);
+  await w.restart();
+  await settlesAs(w, p, request.hash);
+  assert.deepEqual(reportsOf(w, p), [{ txHash: request.hash, source: RECOVERED }]);
+  assert.equal(w.sends(), 0);
+});
+
+test('a reported payment keeps its hash and nonce until both reads agree after restart', async t => {
+  const { w, p, request } = await leftBeforeStop(t);
+  seedRecovered(w, p, request.hash, { verified: false, status: 'broadcast_reported' });
+  const consumed = () => w.db.prepare('SELECT count(*) AS n FROM wallet_nonce_consumptions WHERE operation_id = ?').get(p.operationId).n;
+  const held = async why => {
+    await settlesNothing(w, p, why);
+    const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId });
+    assert.equal(verification.outcome, 'transaction_unconfirmed', why);
+    assert.deepEqual([operation.status, coordsOf(w, p).reportedTxHash, consumed(), w.sends()], ['broadcast_reported', request.hash, 0, 0]);
+  };
+  const read = w.chain.getTransaction;
+  w.chain.getTransaction = async (...args) => {
+    const body = await read(...args);
+    return { ...body, content: { ...body.content, nonce: p.expectedNonce + 1 } };
+  };
+  await held('same hash and block, different nonce');
+  w.chain.getTransaction = async () => null;
+  await held('missing second body');
+  w.chain.getTransaction = read;
+  for (const name of ['observeRetainedTransfer', 'observePurchaseTransfer']) {
+    const observe = w.chain[name];
+    w.chain[name] = async (...args) => ({ ...await observe(...args), execution: undefined });
+  }
+  await held('missing execution');
+  await w.restart();
+  const first = await settlesAs(w, p, request.hash);
+  assert.equal((await settlesAs(w, p, request.hash)).verifiedAt, first.verifiedAt);
+  assert.deepEqual([reportsOf(w, p).length, consumed(), w.sends()], [1, 1, 0]);
+});
+
+test('a confirmed body cannot substitute for execution on the observation itself', async t => {
+  const { observedTransaction, withTransaction } = await import('../src/dacs/transfer-record.mjs');
+  const { w, p, request } = await leftBeforeStop(t);
+  seedRecovered(w, p, request.hash, { verified: false, status: 'broadcast_reported' });
+  // Check the second read with valid execution, then supply a confirmed body with inherited execution.
+  const read = w.chain.getTransaction;
+  w.chain.getTransaction = async () => null;
+  await settlesNothing(w, p, 'execution without a corroborating body');
+  w.chain.getTransaction = read;
+  const checked = new Set();
+  for (const name of ['observeRetainedTransfer', 'observePurchaseTransfer']) {
+    const observe = w.chain[name];
+    w.chain[name] = async (...args) => {
+      const answer = await observe(...args), body = observedTransaction(answer);
+      // The attachment helper can see an inherited value. The purchase needs an own data field.
+      const { execution, ...fields } = answer;
+      const older = Object.assign(Object.create({ execution }), fields);
+      withTransaction(older, body);
+      if (body && observedTransaction(older) === body) checked.add(name);
+      return older;
+    };
+  }
+  await settlesNothing(w, p, 'no execution field on the observation');
+  const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId });
+  assert.equal(checked.size, 2);
+  assert.equal(verification.outcome, 'invalid_observation');
+  assert.deepEqual([operation.status, coordsOf(w, p).reportedTxHash, w.sends()], ['broadcast_reported', request.hash, 0]);
+  assert.equal(w.db.prepare('SELECT count(*) AS n FROM wallet_nonce_consumptions WHERE operation_id = ?').get(p.operationId).n, 0);
+});
+
 test('a lane row without its intent row is released by settling', async (t) => {
   const { w, p } = await issued(t), request = await signPayment(w, p);
   await w.recordPasses(request.tx, SENDING);
