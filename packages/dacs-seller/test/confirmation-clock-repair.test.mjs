@@ -49,9 +49,15 @@ for (const [label, tries, count] of [
     await assert.rejects(ask(), held);
     assert.deepEqual(confirmationWait(db, txHash), expected);
     assert.deepEqual([Object.keys(node.chain.signed), node.chain.sent], [[txHash], [txHash]]);
+    // Reopening just before the gap expires must not start another wait.
+    wallet.close();
+    wallet = open();
+    await assert.rejects(ask(), held);
+    assert.deepEqual(confirmationWait(db, txHash), expected);
     at++;
     const next = await ask();
     assert.notEqual(next.txHash, txHash);
+    assert.deepEqual(Object.keys(node.chain.signed), [txHash, next.txHash]);
     assert.deepEqual(node.chain.sent, [txHash, next.txHash]);
   });
 }

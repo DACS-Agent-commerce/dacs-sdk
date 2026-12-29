@@ -118,8 +118,13 @@ for (const refusal of ['confirm_rejected', 'outcome_unknown']) {
     for (failure of [refusal, 'approval_required', 'upstream_unavailable', 'node_reply_invalid']) {
       await assert.rejects(ask(), { code: failure });
       assert.deepEqual(confirmationWait(db, hash), { count: 0, lastAt: at, code: refusal });
+      wallet.close();
+      wallet = reopen();
+      const attempts = flags.length;
       at += 599_999;
       await assert.rejects(ask(), { code: refusal });
+      assert.equal(flags.length, attempts);
+      assert.deepEqual(Object.keys(node.chain.signed), [hash]);
       at++;
     }
     wallet.close();

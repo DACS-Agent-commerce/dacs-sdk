@@ -1517,6 +1517,13 @@ for (const uncertain of [false, true]) {
       assert.equal(answer.status, 'held');
       assert.match(answer.reason, /delivery evidence may have been signed/);
       assertStillOpen(w, DELIVERED_ONLY, BOTH_SIGNED);
+      const signing = structuredClone(agent.durableSessionOf(jobId).deliveryEvidenceSigning);
+      w.advance(PAST_LEASE_MS);
+      const retry = await agent.submitLatePayment({ ...report, recoverOnly: true, claimable: () => true });
+      assert.equal(retry.status, 'held');
+      assert.deepEqual(agent.durableSessionOf(jobId).deliveryEvidenceSigning, signing);
+      assertStillOpen(w, DELIVERED_ONLY, BOTH_SIGNED);
+      assert.equal(w.native.counts.resends, 0);
     } else {
       assert.equal(answer.delivery.status, 'delivered');
       assertFinishedOnce(w);
