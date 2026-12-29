@@ -374,6 +374,7 @@ async function askedLineEnd({ line, progressJournal, locked, artifactJournal, si
  * - `wallet-asked`: the key may have signed, or the history shows that a signature of the line's operation was sent;
  * - `signature-recorded`: the key was not asked for this line, and the history holds a signature under its operation or at its wallet
  *   number;
+ * - `journal-busy`: a publication lock is busy, so the line stays open for another check;
  * - `history-unreadable`: the history could not be read whole, or holds a record that cannot be judged.
  * It resolves an object `{ reason, says }` instead of that reason alone where it has a text for the operator, `says`. For a line whose key
  * was asked and whose signature was at most given to a node to confirm, this proof applies until its artifact journal records a
@@ -448,7 +449,7 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
         try {
           return await journal.withOwnedOrAcquiredLane(lane, () => artifactJournal.withOwnedOrAcquiredLane(key,
             () => prove(line, ledgerPath, ledgerRows, key)));
-        } catch { return 'history-unreadable'; }
+        } catch (error) { return error?.code === 'journal-busy' ? 'journal-busy' : 'history-unreadable'; }
       }
       if (heldKey !== key) return 'history-unreadable';
     }

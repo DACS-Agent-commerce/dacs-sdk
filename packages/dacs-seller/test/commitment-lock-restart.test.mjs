@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { shop } from './helpers/commitment-close-world.mjs';
+import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
+import { address, confirmedLine, pins, shop } from './helpers/commitment-close-world.mjs';
 
 function deadline(t) {
   const { setTimeout } = globalThis;
@@ -160,4 +161,21 @@ test('handing a timed-out preflight to the locks preserves an existing delay', a
   now += 60_000;
   await sweep();
   assert.equal(s.held().state, 'free');
+});
+
+for (const lock of ['wallet', 'artifact']) test('a busy ' + lock + ' lock leaves the approval open with the journal reason', async () => {
+  const { journal, line } = confirmedLine();
+  const path = import.meta.filename, stateLock = { held: () => true, path };
+  let code = 'journal-busy', writes = 0;
+  const acquire = name => async (_, work) => {
+    if (name === lock) throw Object.assign(new Error('lock unavailable'), { code });
+    return work();
+  };
+  journal.withOwnedOrAcquiredLane = acquire('wallet');
+  const artifactJournal = { get: async () => undefined, put: async () => { writes++; }, withOwnedOrAcquiredLane: acquire('artifact') };
+  const prove = createNeverSignedProof({ journal, artifactJournal, address, pins, stateLock, chain: {} });
+  assert.equal(await prove(line, path, []), 'journal-busy');
+  code = 'journal-integrity';
+  assert.equal(await prove(line, path, []), 'history-unreadable');
+  assert.equal(writes, 0);
 });
