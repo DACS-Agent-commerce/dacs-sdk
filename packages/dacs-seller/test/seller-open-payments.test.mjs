@@ -552,19 +552,20 @@ test('a paid delivery held by a report module that changes its answer between tw
     return fault === null ? report : fault(report, ++calls);
   } }) });
   await withoutFirstReport(w);
-  for (const name of ['first', 'second']) await w.pay(name);
-  assertStillOpen(w, BEFORE.Deliverable);
-  assert.deepEqual(details(), ['report-varies'], 'the first held delivery tells the operator, and the second one adds nothing');
-  assert.match(told[0], new RegExp(`open order deliverable check failed.*"jobId":"${w.s.jobId}"`));
-
-  // The check of a repeated commitment request asks the module once, which does not show that it answers the same text again.
-  // The wait for the legacy payment's lease already passed the time one check stands for. A second wait would end the session.
+  // That wait also ended the interval between two checks. The check of a repeated commitment request asks the module once, which does
+  // not show that it answers the same text again. It comes before the payments, because each of them starts a new interval.
   assert.ok(PAST_LEASE_MS >= OPEN_CHECK_EVERY_MS);
   const commitments = DACS_SELLER_HTTP_PATHS.commitments;
   const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) }), asked = calls;
   assert.equal(repeated.status, 200, repeated.text);
   await pause(AFTER_OPEN_CHECK_MS);
   assert.equal(calls, asked + 1, 'the module is checked once');
+  assert.deepEqual(details(), [], 'one answer does not show that the report varies');
+  for (const name of ['first', 'second']) await w.pay(name);
+  assertStillOpen(w, BEFORE.Deliverable);
+  assert.deepEqual(details(), ['report-varies'], 'the first held delivery tells the operator, and the second one adds nothing');
+  assert.match(told[0], new RegExp(`open order deliverable check failed.*"jobId":"${w.s.jobId}"`));
+
   await w.pay('third');
   assert.deepEqual(details(), ['report-varies']);
 
