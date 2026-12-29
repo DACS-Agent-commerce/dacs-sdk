@@ -56,6 +56,7 @@ import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.m
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
 import { nativeDemDeliveryConfig, hasGuardedNativeDemDelivery, submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt, isDeadRefusedCreate, isProvenUnsignedAbsence, mayPublishAgain, PASSIVE_RETAINED_READ } from './native-dem-delivery-consumer.mjs';
 import { preparedDelivery } from './prepared-delivery.mjs';
+import { paidReport, rejectDraft } from './paid-report.mjs';
 import { deliverableJournalFor } from './deliverable-wallet-journal.mjs';
 import { readDelegatedPaymentCreate, readPaymentCreateAdmission, withDelegatedPaymentCreate, withDirectPaymentCreate } from './seller-payment-resume.mjs';
 import { runWithAskLimit } from '../devnet-demo/create-operation.mjs';
@@ -625,12 +626,13 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     catch(error) { if(error.code!=='settlement_collision')throw error;copy.settlementCredit='indeterminate';copy.stage='settlement-indeterminate'; }
     return copy;
   };
-  // The Deliverable is the exact canonical report the seller submitted: once
-  // it is retained (session.deliverySentReport, kept before the CREATE is
-  // asked) every readback and verification uses those bytes, never what the
-  // producer answers now.
-  const deliveryReport=(session,settlementId)=>{
-    if(session.deliverySentReport?.settlementId===settlementId)return JSON.parse(session.deliverySentReport.canonical);
+  // A proposal check has no payment work. A paid report is kept even before the
+  // first reconciliation, then moves to the submission record with its binding.
+  const deliveryReport = (session, settlementId) => {
+    if (session.deliverySentReport?.settlementId === settlementId) return JSON.parse(session.deliverySentReport.canonical);
+    return paidReport(session, settlementId, () => produceReport(session, settlementId), reportProblem, persist);
+  };
+  const produceReport = (session, settlementId) => {
     const report=deliverableProducer ? deliverableProducer({agreement:structuredClone(session.agreement),listing:structuredClone(listing),settlementId}) : buildReport({agreement:session.agreement,listing,settlementId});
     if (report && typeof report.then === 'function') {
       Promise.resolve(report).catch(() => {});
@@ -683,17 +685,17 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     tellOnce(jobId, `report:${detail}:`, `seller-deliverable: ${guidance}: ${JSON.stringify(sellerDiagnostic('deliverable_unavailable', context))}`);
   };
   const producerProblem = (cause) => (cause?.code === 'deliverable_producer_async' ? 'producer-async'
-    : ['deliverable_producer_invalid', 'deliverable_report_invalid', 'canonical.combining_mark_limit'].includes(cause?.code) ? 'report-invalid' : 'producer-failed');
+    : ['deliverable_producer_invalid', 'deliverable_report_invalid'].includes(cause?.code) || (typeof cause?.code === 'string' && cause.code.startsWith('canonical.')) ? 'report-invalid' : 'producer-failed');
   const reportProblemDetail = (problem) => (problem.includes('nests deeper') ? 'report-invalid' : 'size-mismatch');
   const schemaProblem = (verdict) => (isExplicitSchemaInvalid(verdict) ? 'schema-invalid' : 'schema-unavailable');
   // Runs the native deliverable producer once for the exact Agreement, reusing
-  // deliveryReport, reportProblem and verifyReportSchema, and discards the report.
+  // deliveryReport, reportProblem and verifyReportSchema. Only a paid session saves a draft.
   // Before a first signature or commitment (`committed: false`), logs bounded owner
   // diagnostics and throws deliverable_unavailable with no module text for the buyer.
-  // For an already-committed or possibly-committed order (`committed: true`), never
-  // throws or changes state; logs the operator diagnostic once per failure state.
+  // For a committed order, log each problem once. Only the paid sweep
+  // supplies a locked session and can keep or reject a draft here.
   // `checkText` enforces the combining-mark limit only at proposal time.
-  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false, checkText = !committed, settlementId = PLACEHOLDER_SETTLEMENT_ID }) {
+  async function verifyDeliverableBeforeSigning({ jobId, agreement, committed = false, checkText = !committed, settlementId = PLACEHOLDER_SETTLEMENT_ID, paidSession, consumed = false }) {
     noteDeliverableChecked(jobId);
     const declaredBytes = listing.offering.deliverable.expectedSizeBytes;
     const fail = (detail, { measuredBytes, cause } = {}) => {
@@ -708,7 +710,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     };
     let report;
     try {
-      report = deliveryReport({ jobId, agreement }, settlementId);
+      report = deliveryReport(paidSession ?? { jobId, agreement }, settlementId);
       if (checkText) assertNewText(report);
     } catch (cause) { return fail(producerProblem(cause), { cause }); }
     let measuredBytes, problem;
@@ -721,6 +723,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (problem !== null) return fail(reportProblemDetail(problem), { measuredBytes });
     if (schemaUrl !== undefined) {
       const verdict = await verifyReportSchema(report, { unrefTimer: committed });
+      if (!consumed && isExplicitSchemaInvalid(verdict)) rejectDraft(paidSession, persist);
       if (verdict?.disposition !== 'valid') return fail(schemaProblem(verdict), { measuredBytes, cause: verdict?.cause });
     }
     return true;
@@ -728,12 +731,12 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   const scheduleCommittedDeliverableDiagnostic = (jobId, agreement) => {
     if (!nativeProfile || !deliverableProducer || !agreement || now() - (deliverableCheckedAt.get(jobId) ?? -Infinity) < OPEN_REPORT_CHECK_EVERY_MS) return;
     // A retained report is delivered as it is; what the module answers now no longer matters for this job.
-    const reportSent = () => Boolean(sessions.get(jobId)?.deliverySentReport);
-    if (reportSent()) return;
+    const hasReport = () => Boolean(sessions.get(jobId)?.deliverySentReport || sessions.get(jobId)?.nativeEvidenceWork?.reportDraft);
+    if (hasReport()) return;
     const snapshot = structuredClone(agreement);
     noteDeliverableChecked(jobId);
     setTimeout(() => {
-      if (!closed && !reportSent()) verifyDeliverableBeforeSigning({ jobId, agreement: snapshot, committed: true }).catch(() => {});
+      if (!closed && !hasReport()) verifyDeliverableBeforeSigning({ jobId, agreement: snapshot, committed: true }).catch(() => {});
     }, OPEN_REPORT_CHECK_DELAY_MS).unref();
   };
   const nativeDeliverySubstrate=nativeArtifactAnchor
@@ -1931,6 +1934,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // fit one CREATE. A report prepared in this run or already retained as sent must be exactly those bytes:
   // the producer is never asked again here.
   function candidateMatches(value, session, settlementId, preparedCanonical) {
+    const draft = session.nativeEvidenceWork?.reportDraft;
+    if (typeof draft === 'string' && canonicalize(value) !== draft) return false;
     if (preparedCanonical !== null) return canonicalize(value) === preparedCanonical;
     if (session.deliverySentReport?.settlementId === settlementId) return canonicalize(value) === session.deliverySentReport.canonical;
     return value?.jobId === session.jobId && value.agreementHash === contentHash(session.agreement) && value.settlementId === settlementId && reportProblem(value) === null;
@@ -1953,9 +1958,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       payloadHash:sha256Hex(canonicalize(report)) };
   }
 
-  // The report of one paid delivery and the binding to it, as its steps ask for them. Until a report is sent the module makes it again for
-  // each. The delivery capability refuses a binding to other text, and the delivery is held. So whichever of the two calls gets no
-  // usable report, or other text than the report made right before, tells the operator.
+  // Every binding checks the retained text. On older work without that text the
+  // original comparison still holds a delivery whose producer answers differently.
   function deliveryReports(session, work) {
     const tellOperator = (...found) => { if (nativeProfile && deliverableProducer) tellOpenReportProblem(session.jobId, ...found); };
     const asked = (make) => { try { return make(); } catch (cause) { tellOperator(producerProblem(cause)); throw cause; } };
@@ -2158,6 +2162,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         if (schemaUrl !== undefined) {
           const verdict = await deps.verifyDeliverySchema({ schemaUrl, cleartextPayload: report });
           if (verdict?.disposition !== 'valid') {
+            if (isExplicitSchemaInvalid(verdict)) rejectDraft(session, persist);
             tellOperator(schemaProblem(verdict), measuredBytes);
             return { status: 'indeterminate', reason: verdict?.reason || 'report schema validation is not valid' };
           }
@@ -2180,6 +2185,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         // A candidate this run did not prepare was retained when the permit was consumed; it is bound as it is, without asking the producer.
         const binding=preparedCanonical===null?nativeDeliveryBinding(session, report, input.fulfilmentId):deliveryBinding(input.fulfilmentId, report);
         session.deliverySentReport={settlementId:work.intake.settlementId,canonical:canonicalize(report)};
+        delete work.reportDraft;
         session.deliverySubmitted=[...new Set([...(session.deliverySubmitted??[]),input.fulfilmentId])];
         session.deliveryAdapter={fulfilmentId:input.fulfilmentId,artifactHash:input.artifactHash,deliveryBinding:binding,substrate:'source-native-delivery'};
         persist(session);
@@ -2557,7 +2563,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (!work) return 'no payment work is retained';
     return (await deliverySweep.run(session, jobSlotReleased, () => readOpenDelivery(session, work, afterSession))).problem ?? null;
   }
-  async function readOpenDelivery(session, work, afterSession = false) {
+  async function readOpenDelivery(session, work, afterSession = false, locked = false) {
     if (!nativeDelivery || !deliveryContext || !deliveryEvidenceEnabled) return { problem: 'this seller finishes no delivery evidence' };
     const { jobId } = session, address = deliveryEvidenceAddress(jobId);
     const paid = await readNativeEvidenceWork(session, work, { jobId, txHash: work.txHash, payerPayingKey: work.payerPayingKey });
@@ -2588,9 +2594,17 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         const consumedHere = permit.status === 'already-consumed' && paid.disposition === 'present' &&
           permit.claim?.jobId === jobId && permit.claim.settlementId === work.intake.settlementId;
         if (permit.status !== 'available' && !consumedHere) return { problem: 'the delivery permit is not available' };
-        if (paid.disposition === 'present' &&
-            !await verifyDeliverableBeforeSigning({ jobId, agreement: session.agreement, committed: true, settlementId: work.intake.settlementId })) {
-          return { problem: 'the report is not ready for delivery' };
+        if (paid.disposition === 'present') {
+          const check = (row) => verifyDeliverableBeforeSigning({ jobId, agreement: row.agreement, committed: true,
+            settlementId: work.intake.settlementId, paidSession: row, consumed: consumedHere });
+          // The sweep's initial read has no job lock. Take it only for the report
+          // check and refuse a changed snapshot of the purchase we just read.
+          const valid = locked || work.reportDraft === undefined ? await check(session) : await durable.withJob(jobId, (current) => {
+            if (!current || sessionFingerprint(current) !== sessionFingerprint(session)) return false;
+            sessions.set(jobId, current);
+            return check(current);
+          });
+          if (!valid) return { problem: 'the report is not ready for delivery' };
         }
       }
       if (work.deliveryEvidenceRecord !== 1 || session.deliveryReady || session.deliveryEvidenceSigning || session.deliveryEvidenceWork ||
@@ -2663,7 +2677,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   async function finishPaidDelivery(session, work) {
     const { jobId } = session, { txHash, payerPayingKey } = work;
     // The locked review can see a different approval wait from the initial review.
-    const open = await readOpenDelivery(session, work, preparedDelivery.sessionEnded(jobId));
+    const open = await readOpenDelivery(session, work, preparedDelivery.sessionEnded(jobId), true);
     if (open.problem) return nativeEvidenceResponse(work, { status: 'held', reason: open.problem });
     if (open.needsEvidence) return ownFinish.run(open, () => submitNativePaymentEvidence({
       session, jobId, txHash, payerPayingKey, requestedEvidence: NATIVE_PAYMENT_EVIDENCE,
@@ -2804,6 +2818,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         listingPin: pin, intake: JSON.parse(JSON.stringify(intake)), evidence, address: paymentEvidenceAddress(jobId, terms.rail, terms.paymentPhaseIndex),
         walletJournal:walletJournal.journalId,journalVersion:1, anchorAttempts:0, anchorOutcome:'not-sent',
         evidenceSignRecord:1, // From here on `evidenceSigning` keeps that the wallet was asked to sign this evidence's CREATE.
+        reportDraft: null,
         deliveryEvidenceRecord:1 }; // From here on the session keeps each delivery evidence signature (signDeliveryEvidence).
       session.stage = 'native-payment-evidence-held'; persist(session);
       return { work };
