@@ -634,17 +634,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   const buyerPayment = row => row.signedTransaction?.content?.type === 'native' && row.signedTransaction.hash === row.hash
     && row.signedTransaction.content.data?.[1]?.nativeOperation === 'send' && (RESENDABLE_STAGES.has(row.stage) || closedEnd(row) !== null);
-  // This payment's saved never-executed proof, on the build that closed it. A later build or a repeated drop does not undo it.
-  const endedPayment = row => provenEnd(row,row.signedTransaction,pinned,row.signedTransaction.content.nonce) && row.failure.usedByFailure === undefined;
+  const endedPayment = row => buyerPayment(row) && provenEnd(row,row.signedTransaction,pinned,row.signedTransaction.content.nonce) && row.failure.usedByFailure === undefined;
   // A local drop can start closing only after the signed window and a current search for these same bytes.
   async function closingDrop(hash, answer, row, options) {
     const last = lastRunBlock(row.signedTransaction.content.reference_block, row.storageWriteReferenceBlock);
     if (last === null) return false;
     const head = await node('getLastBlockNumber',{},options);
     if (!Number.isSafeInteger(head) || head < last) return false;
-    const info = await node('getNetworkInfo',{},options);
-    if (!['room-1','room-10'].includes(referenceBlockWindow(info).rule)) return false;
-    if (row.closing?.block && row.closing.build !== closingVersion(info)) return false;
+    // A saved payment proof already names the closing build. The current hash search must still agree.
+    if (!endedPayment(row)) {
+      const info = await node('getNetworkInfo',{},options);
+      if (!['room-1','room-10'].includes(referenceBlockWindow(info).rule)) return false;
+      if (row.closing?.block && row.closing.build !== closingVersion(info)) return false;
+    }
     const body = await raw({ method:'nodeCall', params:[{ message:'getTxByHash', data:{ hash } }] },{},options);
     return sellerWriteDroppedThrough(answer,body,head);
   }
@@ -2521,7 +2523,6 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Only a retained purchase can ask for locked readback. Passive and seller observations stay unchanged.
           if(purchase && retained && buyerPayment(issued) && envelope.response?.state==='dropped') {
             dropped=true;
-            if(endedPayment(issued)) return {state:'unknown'};
             return closingDrop(hash,envelope,issued,{signal}).then(ready=>({state:ready?'unknown':'pending'}));
           }
           return envelope.response;

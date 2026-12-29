@@ -240,6 +240,41 @@ for (const version of ['0.9.8', 'TEST-unknown']) {
   });
 }
 
+test('a repeated drop after proof cannot cancel against a conflicting answer for the payment hash', async t => {
+  const { w, p, request, chain, rows, cancel } = await endedByDrop(t), saved = await rows();
+  const { reply } = chain, lookups = [];
+  let body = { result: 200, response: nodeTransactionAnswer(request.tx, { blockNumber: 108 }), extra: null, require_reply: false };
+  let drop;
+  chain.reply = (message, data) => {
+    if (message === 'getTxByHash') {
+      lookups.push(data.hash);
+      return body;
+    }
+    if (message === 'getTransactionStatus' && data.hash === request.hash && drop) return drop;
+    return reply(message, data);
+  };
+  const held = async () => {
+    assert.equal((await cancel()).cancelled, false);
+    assert.deepEqual(lookups.splice(0), [request.hash]);
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.deepEqual(await rows(), saved);
+  };
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.deepEqual(lookups.splice(0), [request.hash]);
+  await held();
+  body = { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: chain.head }, require_reply: false };
+  chain.later(1);
+  await held();
+  body = undefined;
+  drop = { result: 200, response: { state: 'dropped', blockNumber: 108 }, extra: null, require_reply: false };
+  await held();
+  drop = undefined;
+  assert.equal((await cancel()).cancelled, true);
+  assert.deepEqual(lookups, [request.hash]);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.equal(w.sends(), 0);
+});
+
 test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
   const { w, p, node, rows, scope, cancel } = await endedByDrop(t), [lane, saved] = await rows();
   const { failure, ...open } = lane;
