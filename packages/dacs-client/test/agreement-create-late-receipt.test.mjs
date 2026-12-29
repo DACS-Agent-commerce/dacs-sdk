@@ -224,3 +224,41 @@ for (const path of ['recheck', 'settle']) {
     await guard(w, next);
   });
 }
+
+for (const early of ['claimed', 'unreadable', 'changed']) for (const legacy of [false, true]) {
+  test((legacy ? 'saved' : 'new') + ' ' + early + ' host refusal permits one check per submission', async t => {
+    const { w, id, claim, host, mark } = await issued(t, 'expired'), next = w.purchase(), before = approval(w, id);
+    const code = early === 'claimed' ? 'agreement_handoff_issued' : 'agreement_delivery_unproven';
+    const data = { planId: claim.planId, code };
+    if (legacy) w.ops.transition(id, 'expired', 'expired', { event: REFUSED, data });
+    const once = early === 'changed' ? 2 : 1;
+    host.answer = record => {
+      if (early === 'claimed') return { ...record, delivery: { state: early, requestHash: claim.requestHash } };
+      if (early === 'unreadable') throw new Error('TEST host unavailable');
+      if (host.reads % 2 === 0) record.delivery.mark.deliveryId += '-different';
+      return record;
+    };
+    for (let attempt = 1; attempt <= 2; attempt++) {
+      w.reopen();
+      await w.submit(next);
+      assert.equal(host.reads, attempt * once);
+      assert.deepEqual(w.events(id, REFUSED), legacy ? [data] : []);
+      assert.deepEqual(w.events(id, RELEASE), []);
+      assert.equal((await w.planOf(id)).stage, 'handoff-issued');
+      assert.deepEqual(w.events(next, CLAIM), []);
+      assert.equal(w.node.broadcasts, 0);
+    }
+    w.reopen();
+    host.answer = record => record;
+    await w.submit(next);
+    w.reopen();
+    assert.equal(host.reads, once * 2 + 2);
+    assert.deepEqual(w.events(id, REFUSED), legacy ? [data] : []);
+    assert.deepEqual(w.events(id, RELEASE).map(e => e.hostDeliveryId), [mark.deliveryId]);
+    assert.deepEqual((await w.planOf(id)).retirement.mark, mark);
+    assert.deepEqual([w.row(id).status, approval(w, id)], ['expired', before]);
+    assert.equal(w.events(next, CLAIM).length, 1);
+    assert.equal(w.node.broadcasts, 1);
+    await guard(w, next);
+  });
+}

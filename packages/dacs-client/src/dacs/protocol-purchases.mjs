@@ -46,7 +46,7 @@ import { registerIssuanceReader, readForPayment } from './purchase-issuance.mjs'
 import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue, endedCreateHelp, failedCreateHelp } from './agreement-create-claim.mjs';
-import { missingDelivery } from './prepared-create-end.mjs';
+import { missingDelivery, pendingDelivery } from './prepared-create-end.mjs';
 import { createDemosSr2WalletBridge, createPathOf, pendingClosedPlan, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
@@ -2620,9 +2620,9 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       if (mark) return mark;
     }
     if (!confirmed && closed) return true;
-    if (matches && delivery.state === 'claimed') throw new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host');
+    if (matches && delivery.state === 'claimed') throw pendingDelivery(new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host'));
     if (confirmed || !matches || !(prepared || ['issued']).includes(delivery.state) || delivery.requestHash !== requestHash) {
-      throw new OperationError('agreement_delivery_unproven', prepared ? missingDelivery(matches || delivery === null ? delivery : undefined, requestHash) : 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause });
+      throw pendingDelivery(new OperationError('agreement_delivery_unproven', prepared ? missingDelivery(matches || delivery === null ? delivery : undefined, requestHash) : 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause }));
     }
   }
 
@@ -2640,7 +2640,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       }
       const answer = called ? Boolean(readAgreementDelivery) && ownWalletDelivery(readAgreementDelivery, latest, requestHash) : requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed, refused, prepared, plan);
       if (checked && (!answer?.deliveryId || canonicalize(answer) !== canonicalize(checked))) {
-        throw new OperationError('agreement_delivery_unproven', 'The host changed its answer during the storage read.');
+        throw pendingDelivery(new OperationError('agreement_delivery_unproven', 'The host changed its answer during the storage read.'));
       }
       if (typeof called === 'function' && (!answer || !called())) return false;
       if (requestHash !== undefined && answer === false) return false;

@@ -8,7 +8,7 @@ import { claimForAddress } from '../signatures.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { createPathOf, DemosSr2BridgeError } from './demos-sr2-wallet-bridge.mjs';
-import { awaitsProof } from './prepared-create-end.mjs';
+import { awaitsDelivery, awaitsProof } from './prepared-create-end.mjs';
 import { agreementTerms, fixedPriceAgreementLogicalAddress, plainJson } from './purchase-protocol.mjs';
 
 // The event that records a purchase's one claim on its Agreement CREATE.
@@ -145,8 +145,10 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   });
 
   // One state refusal on a purchase with changed terms allows the evidence checks to run once.
-  const mayRetire = (row, plan) => {
-    const refusals = ops.history(row.id).filter(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId);
+  // Earlier versions recorded temporary delivery answers. The per-submission set still limits each plan to one attempt.
+  const mayRetire = (row, plan, savingCode) => {
+    const refusals = ops.history(row.id).filter(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId
+      && (!needsDelivery(row) || data.code === savingCode || !['agreement_handoff_issued', 'agreement_delivery_unproven'].includes(data.code)));
     return !refusals.length || (row.status === 'terms_changed' && refusals.length === 1 && refusals[0].data.code === 'invalid_state');
   };
 
@@ -166,10 +168,12 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
       await retire(row, currentId, async work => {
         if (stopped() || !mayCheck(latest(row))) return;
         try { await work(); } catch (error) {
+          // Leave the plan in place for the wallet fence, without caching a temporary host answer.
+          if (awaitsDelivery(error)) return;
           if (!recordedRefusal(error)) throw error;
           transaction(db, () => {
             const current = latest(row);
-            if (mayRetire(current, plan)) saveStep(current, {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code });
+            if (mayRetire(current, plan, error.code)) saveStep(current, {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code });
           });
         }
       });
