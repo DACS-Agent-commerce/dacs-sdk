@@ -136,6 +136,35 @@ for (const [killAt, hasRows] of [['confirm-started', false], ['dispatch-started'
   });
 }
 
+test('a late link after restart reads the recorded payment and only matching recovery proof settles it', async t => {
+  const week = 7 * 86400000;
+  const { w, p, request } = await leftBeforeStop(t, { handoffTtlMs: week, nonceSlotProof: 'account' });
+  seedRecovered(w, p, request.hash, { status: 'broadcast_reported', verified: false });
+  w.clock += 3 * week;
+  await w.restart();
+  const blocked = () => {
+    assert.equal(w.service.portalOperation(p.operationId, p.token).status, 'broadcast_reported');
+    assert.equal(w.service.portalEvidence(p.operationId, p.token).reportedTxHash, request.hash);
+    assert.equal(w.coordinates.unresolvedForSender(w.wallet.address, '', ['broadcast_reported']).length, 1);
+    assert.equal(Boolean(coordsOf(w, p).verifiedAt), false);
+  };
+  w.node.set(p, { hash: request.hash, mode: 'not-found' });
+  await settlesNothing(w, p, 'no transaction read back despite the used account number');
+  blocked();
+  w.node.set(p, nodeTransactionAnswer(signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex)));
+  await settlesNothing(w, p, 'another transaction at that number');
+  blocked();
+  includes(w, p, request);
+  await readsVerified(w, p, request.hash, 'passive proof');
+  blocked();
+  const first = await settlesAs(w, p, request.hash);
+  assert.equal((await settlesAs(w, p, request.hash)).verifiedAt, first.verifiedAt);
+  assert.equal(w.history(p).filter(event => event.type === 'settled_verified').length, 1);
+  assert.equal(w.service.portalOperation(p.operationId, p.token).status, 'settled_verified');
+  await assert.rejects(w.service.prepareHandoff({ operationId: p.operationId, token: p.token }), code('not_found'));
+  assert.throws(() => w.service.portalOperation(p.operationId, 'TEST-wrong-token'), code('not_found'));
+});
+
 test('a repeated settling changes nothing', async (t) => {
   const { w, p, request } = await leftBeforeStop(t);
   const first = await settlesAs(w, p, request.hash), before = await saved(w);

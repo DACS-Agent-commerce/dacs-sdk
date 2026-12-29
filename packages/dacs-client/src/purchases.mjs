@@ -36,7 +36,7 @@ import { readPaymentForCancel } from './dacs/payment-failure-read.mjs';
 import { createPaidOrderCheck } from './dacs/open-paid-orders.mjs';
 import { isPurchaseStoreFailure, storeCall, storeTransaction } from './dacs/purchase-store-failure.mjs';
 import { duringPaymentClose } from './dacs/payment-close-journal.mjs';
-import { createPortalCapability } from './portal-capability.mjs';
+import { createPortalCapability, pendingDeliveryStage } from './portal-capability.mjs';
 import { OS_DENOMINATION_REQUIRED } from './dacs/os-denomination.mjs';
 import { canonicalize, contentHash } from './dacs/listing.mjs';
 import { isLocalPurchaseAccount } from './host/local-account.mjs';
@@ -591,11 +591,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
     // Public account labels do not authenticate a reader. Reuse the stored,
     // operation-scoped capability before consulting account-scoped host data.
-    if (diagnostic() && handoffPurchase(operationId, token).accountId !== accountId) {
+    const access = diagnostic() ? handoffPurchase(operationId, token, 'readback') : null;
+    const admitted = access?.operation;
+    if (admitted && admitted.accountId !== accountId) {
       throw new OperationError('not_found', 'purchase not found for this account');
     }
     const found = get(accountId, operationId);
-    if (!found || found.kind !== 'purchase' || found.accountId !== accountId || found.id !== operationId) {
+    if (!found || found.kind !== 'purchase' || found.accountId !== accountId || found.id !== operationId
+      || (admitted && (found.status !== admitted.status || found.terms?.buyer?.wallet !== admitted.terms.buyer.wallet))
+      || (access?.elapsed && admitted.status === 'settled_verified' && pendingDeliveryStage(found) !== pendingDeliveryStage(admitted))) {
       throw new OperationError('not_found', 'purchase not found for this account');
     }
     return found;
@@ -684,18 +688,19 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // ---- portal (browser) side; every call carries the handoff token ----
 
-  function authorizedPortalPurchase(operationId, token) {
-    const found = handoffPurchase(operationId, token);
+  function authorizedPortalPurchase(operationId, token, scope) {
+    const access = handoffPurchase(operationId, token, scope);
+    const found = access.operation;
     protocol?.assertBuyerAccess?.(found.terms.buyer.wallet, found);
-    return found;
+    return access;
   }
 
   // Entry for the portal's approval and payment actions, which save expiry.
   // The public diagnostic service projects it without saving, and so does a call while the host is stopped.
-  function portalOperation(operationId, token) {
-    const found = authorizedPortalPurchase(operationId, token);
+  function portalOperation(operationId, token, scope) {
+    const { operation: found, elapsed } = authorizedPortalPurchase(operationId, token, scope);
     if (diagnostic()) return projectDiagnosticOperation(projectExpiry(found));
-    return stopRefusal() ? projectExpiry(found) : expireIfNeeded(found);
+    return elapsed || stopRefusal() ? projectExpiry(found) : expireIfNeeded(found);
   }
 
   // The host stop's refusal while it answers stopped (a failed or invalid check counts as stopped), otherwise undefined.
@@ -708,7 +713,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // listing verification made at prepare time and any chain observation of
   // the payment. Never inferred from the configured network or RPC URL.
   function portalEvidence(operationId, token) {
-    const operation = projectExpiry(authorizedPortalPurchase(operationId, token));
+    const { operation: found, elapsed } = authorizedPortalPurchase(operationId, token, 'readback');
+    const operation = projectExpiry(found);
     const coords = coordinates.get(operation.id);
     const listingMode = operation.state?.preparedVerification?.evidence?.chainMode ?? null;
     const directoryMode = operation.state?.preparedVerification?.evidence?.directoryMode ?? null;
@@ -739,7 +745,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           }
         : null,
       ...guidanceFor(operation, coords),
-      actionable: !diagnostic() && linkable(operation),
+      actionable: !elapsed && !diagnostic() && linkable(operation),
       ...(operation.terms.protocol ? { protocol: protocolFor(operation, coords) } : {}),
     };
     return diagnostic() ? projectDiagnostic(evidence) : evidence;
@@ -804,6 +810,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   async function approve({ operationId, token, challengeId, signature }) {
     assertPurchaseOpen();
+    // Refuse an expired link before opening the SQLite write lease. Reauthenticate inside it.
+    handoffPurchase(operationId, token);
     const result = transaction(db, () => {
       const operation = portalOperation(operationId, token);
       assertAgreementPaymentHeld(operation);
@@ -923,6 +931,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (final.outcome !== 'same') return refuseListing(final);
     let issued = false, coords;
     try { coords = transaction(db, () => {
+      authorizedPortalPurchase(operationId, token);
       // A concurrent handoff may have saved first; its coordinates win.
       const existing = coordinates.get(operation.id);
       if (existing) return existing;
@@ -960,13 +969,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (!usesNativeAgreementPayment(operation) || operation.status !== 'payment_handoff' || !coordinates.get(operation.id)
       || !approval || approval.terms_hash !== operation.termsHash || approval.signer_address !== operation.terms.buyer.wallet) throw new OperationError('native_payment_lane_held', 'a normal approved, one-time native handoff is required; CREATE authority is not payment authority');
     await assertBoundDomain(operation); await protocolGate(operation, 'wallet-native-lane-read');
+    authorizedPortalPurchase(operationId, token);
     return { record: await protocol.readNativePaymentLane(operation, key) };
   }
   // Passive readback of a native purchase's wallet lane after its one-time guard was issued, also while held or stopped:
   // the handoff token, the retained proof, the configured chain against the declared binding and the live chain identity
   // are checked before reading the wallet records. The stored proof and history are checked again afterwards.
   async function nativePaymentLaneRead({ operationId, token, key }) {
-    const found = authorizedPortalPurchase(operationId, token);
+    const { operation: found } = authorizedPortalPurchase(operationId, token);
     if (!protocol?.available) throw protocolUnavailable(found);
     const read = () => readRetainedNativeLaneProof({ approvalFor: (id) => approvalFor.get(id), ops, coordinates, assertBuyerAccess: protocol.assertBuyerAccess,
       accountId: found.accountId, id: found.id });
@@ -981,8 +991,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
   async function reportWalletResult({ operationId, token, txHash, walletError, walletErrorCode }) {
     if (diagnostic()) assertPurchaseActionsAdmitted();
-    let operation = portalOperation(operationId, token);
+    const access = authorizedPortalPurchase(operationId, token, 'report');
+    let operation = access.elapsed || stopRefusal() ? projectExpiry(access.operation) : expireIfNeeded(access.operation);
     assertAgreementPaymentHeld(operation);
+    const report = async source => {
+      const current = authorizedPortalPurchase(operationId, token, 'report');
+      const elapsed = access.elapsed || current.elapsed;
+      const result = await attachHashAndVerify(current.operation, txHash, source, { attachOnly: elapsed });
+      if (!result) throw new OperationError('hash_conflict', 'a different transaction already occupies this purchase');
+      if (elapsed) return result;
+      if (continuesProtocol(result.operation)) authorizedPortalPurchase(operationId, token);
+      return continueProtocol(result);
+    };
     if (walletError) {
       // The wallet's error code (portal.js) is the page's word: recorded, and
       // never trusted alone.
@@ -1000,6 +1020,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         // it, also once its nonce has been used (refusedHandoff).
         if (operation.status === 'payment_handoff' && !txHash) {
           const refused = await protocol.nativePaymentRefused(operation, coordinates.get(operation.id));
+          operation = portalOperation(operationId, token, 'report');
           if (refused) {
             ops.record(operation.id, 'handoff_refused', { reason: 'payment_terms_cancelled', gate: refused.refusal?.gate ?? null });
             return { operation, verification: null };
@@ -1008,14 +1029,14 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           // That frees nothing: cancel decides again under the payer's lane lock, and the source then refuses the transfer for
           // good. A purchase that moved on during the lookup, as when its hash arrived, is answered as it is now.
           const neverLeft = await noPaymentIssued(operation);
-          operation = ops.get(operation.accountId, operation.id);
+          operation = portalOperation(operationId, token, 'report');
           if (neverLeft && operation.status === 'payment_handoff') {
             ops.record(operation.id, 'handoff_not_issued', { ...(code ? { code } : {}) });
             return { operation, verification: { outcome: 'no_transaction_reported' } };
           }
         }
         if (operation.status === 'payment_handoff') operation = move(operation, 'payment_uncertain', { reason: 'one-time native wallet delivery returned an error; readback only' });
-        if (txHash) return continueProtocol(await attachHashAndVerify(operation, txHash, 'portal-wallet-error'));
+        if (txHash) return report('portal-wallet-error');
       }
       return { operation, verification: null };
     }
@@ -1024,7 +1045,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       if (txHash) ops.record(operation.id, 'wallet_hash_unreadable', { hashNamed: true });
       throw error;
     }
-    return continueProtocol(await attachHashAndVerify(operation, txHash, 'portal'));
+    return report('portal');
   }
 
   // After a verified transfer observation, a DACS purchase drives its seller
@@ -1082,10 +1103,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
-  // Finds the purchase a service action's request names, authenticated as that action authenticates it: the handoff token
-  // for the portal actions, the account for cancel. prepare and any other action name no stored purchase.
+  // Only a live link can resume seller work, so only a live link can record a suspension.
+  // Cancel authenticates by account. Other actions name no stored purchase.
   function requestedPurchase(action, request) {
-    if (TOKEN_ACTIONS.has(action)) return handoffPurchase(request?.operationId, request?.token);
+    if (TOKEN_ACTIONS.has(action)) return handoffPurchase(request?.operationId, request?.token).operation;
     if (action === 'cancel') return ownedPurchase(request?.accountId, request?.operationId);
     return undefined;
   }
@@ -1363,7 +1384,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function diagnosticReadback(operation, rawHash, signal) {
     operation = projectExpiry(operation);
     const hash = coordinates.get(operation.id)?.reportedTxHash;
-    if (rawHash != null && canonicalHash(rawHash) !== hash) throw new OperationError('invalid_state', 'diagnostic readback only accepts the recorded transaction hash');
+    if (rawHash != null && canonicalHash(rawHash) !== hash) {
+      throw new OperationError('invalid_state', 'diagnostic readback only accepts the recorded transaction hash',
+        hash == null ? { reason: 'no_recorded_payment_hash' } : undefined);
+    }
     let observation = null;
     if (hash) {
       try {
@@ -1924,8 +1948,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   // ---- DACS protocol steps in the portal (handoff token + bound wallet) ----
-  function protocolOperation(operationId, token) {
-    const operation = portalOperation(operationId, token);
+  function protocolOperation(operationId, token, scope) {
+    const operation = portalOperation(operationId, token, scope);
     if (!operation.terms.protocol) throw new OperationError('invalid_state', 'this purchase is not a DACS protocol purchase');
     if (!protocol?.available) throw new OperationError('dacs_protocol_unavailable', 'DACS protocol purchases are not configured on this server');
     return operation;
@@ -1934,7 +1958,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function agreementIdentity({ operationId, token, address }) {
     assertPurchaseOpen();
     const operation = await admitProtocolStart(operationId, token);
-    if (operation.status === 'agreement_pending' && operation.state.protocol.planned) await assertBoundDomain(operation);
+    if (operation.status === 'agreement_pending' && operation.state.protocol.planned) {
+      await assertBoundDomain(operation);
+      authorizedPortalPurchase(operationId, token);
+    }
     return protocol.identityRequest(operation, address);
   }
 
@@ -2000,7 +2027,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   async function agreementSubmit({ operationId, token, agreementSignature, anchorSignature }) {
     assertPurchaseOpen();
     const operation = protocolOperation(operationId, token);
-    if (operation.status === 'agreement_pending') await assertBoundDomain(operation);
+    if (operation.status === 'agreement_pending') {
+      await assertBoundDomain(operation);
+      authorizedPortalPurchase(operationId, token);
+    }
     return { operation: await protocol.submitAgreement(operation, { agreementSignature, anchorSignature }) };
   }
 
@@ -2018,33 +2048,47 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return { operation: await protocol.countersign(operation, { bundleSignature, anchorSignature }) };
   }
 
-  async function protocolRecheck({ operationId, token, resumeSuspensionId }) {
+  function recheckScope(request) {
+    return request?.resume === undefined && request?.resumeSuspensionId === undefined ? 'readback' : 'live';
+  }
+
+  async function protocolRecheck({ operationId, token, resume, resumeSuspensionId }) {
     if (diagnostic()) assertPurchaseActionsAdmitted();
-    const found = handoffPurchase(operationId, token);
+    const scope = recheckScope({ resume, resumeSuspensionId });
+    const { operation: found, elapsed } = handoffPurchase(operationId, token, scope);
     try{protocol?.assertBuyerAccess?.(found.terms.buyer.wallet,found);}
     catch(error){
-      if(error.code==='buyer_access_closed'&&!error.details?.buyerAccessMissing&&found.terms.protocol&&await protocol?.readIssued?.(found))return {operation:found,verification:{outcome:'readback_only'}};
+      if(!elapsed&&error.code==='buyer_access_closed'&&!error.details?.buyerAccessMissing&&found.terms.protocol&&await protocol?.readIssued?.(found))return {operation:found,verification:{outcome:'readback_only'}};
       throw error;
     }
-    const operation = protocolOperation(operationId, token);
+    const current = () => protocolOperation(operationId, token, elapsed ? scope : 'live');
+    const operation = current();
     if (operation.status === 'agreement_rejected' && protocol.retryRejectedAgreement) {
       await protocol.retryRejectedAgreement(operation);
+      authorizedPortalPurchase(operationId, token);
       return continueProtocol({ operation: ops.get(operation.accountId, operation.id), verification: null }, resumeSuspensionId);
     }
-    return continueProtocol(await recoverPayment(operation) ?? { operation, verification: null }, resumeSuspensionId);
+    let result;
+    try { result = await recoverPayment(operation, current) ?? { operation, verification: null }; }
+    catch (error) {
+      // Check the link again in the recorder in case it expired during recovery.
+      if (!elapsed && ((error?.code === 'profile_not_admitted' && !purchaseActionsAdmitted()) || isHostStopRefusal(error))) {
+        suspendOnStopRefusal('protocolRecheck', { operationId, token }, error);
+      }
+      throw error;
+    }
+    if (elapsed) return result;
+    if (continuesProtocol(result.operation)) authorizedPortalPurchase(operationId, token);
+    return continueProtocol(result, resumeSuspensionId);
   }
 
   // A native protocol purchase whose payment is handed off, uncertain or reported and not yet verified: the payment the
   // buyer's own records prove is attached and verified, so a recheck completes a send whose answer was lost. It reads the
   // wallet's journal and the chain only; it never signs, sends or approves. Returns null when there is nothing to recover.
-  // A host stop or admission refusal inside it suspends the purchase, as the continuation does, and is rethrown.
-  async function recoverPayment(operation) {
+  async function recoverPayment(operation, current) {
     const coords = coordinates.get(operation.id);
     if (!usesNativeAgreementPayment(operation) || !RECOVERABLE.has(operation.status) || !coords || coords.verifiedAt) return null;
-    try { return await recoverFromRecords(operation, coords); } catch (error) {
-      if ((error?.code === 'profile_not_admitted' && !purchaseActionsAdmitted()) || isHostStopRefusal(error)) suspendPurchase(ops.get(operation.accountId, operation.id), error);
-      throw error;
-    }
+    return recoverFromRecords(operation, coords, current);
   }
 
   // A handoff identifies the unsigned payload. When its coordinates remain, require the stored bytes and hash to
@@ -2085,10 +2129,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // A saved pointer with a stored source event is verified as it is. Otherwise the wallet's journal decides: with no saved
   // pointer its issued transfer is attached only where no pointer is recorded (a pointer saved meanwhile wins and is the one
   // verified); a hash the readback already rejected, or a transfer another purchase saved too, is never attached.
-  async function recoverFromRecords(operation, coords) {
+  async function recoverFromRecords(operation, coords, current) {
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
     const found = await protocol.readIssuedPaymentForHandoff(operation, { recoverWithheld: !saved });
+    operation = current();
     if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
@@ -2353,7 +2398,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   const service = {
-    prepare, acknowledgePaidOrders, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedAgreement, settleRetainedPayment, cancel, retireUnsentAgreementPlan, portalOperation, portalEvidence,
+    prepare, acknowledgePaidOrders, status, issueApprovalChallenge, approve, prepareHandoff, nativePaymentLane, nativePaymentLaneRead, reportWalletResult, verifyDeal, verifyDealPassive, settleRetainedAgreement, settleRetainedPayment, cancel, retireUnsentAgreementPlan,
+    portalOperation: (id, token) => portalOperation(id, token, 'readback'), portalEvidence,
     agreementBeginRequest, agreementBeginAccept, agreementIdentity, agreementDelegation, agreementIdentityAccept, agreementContextAccept, agreementPlan,
     planRunning, agreementSubmit, completionRequest, completionCountersign, protocolRecheck,
   };
@@ -2368,7 +2414,7 @@ const TOKEN_ACTIONS = new Set(['acknowledgePaidOrders', 'issueApprovalChallenge'
 // Each service's recorder for host stop refusals of its actions. Module-private.
 const stopRefusalRecorders = new WeakMap();
 
-/** recordStopRefusal(service, action, args, refusal) records the suspension of the protocol purchase `args[0]` names, whether or not work is queued, when the host stop refused that call of the `service` action `action`, before or while it ran. The request must authenticate as that action authenticates it. Returns undefined; it never throws for an unknown object, action or request. */
+/** recordStopRefusal(service, action, args, refusal) records the suspension of the protocol purchase `args[0]` names, whether or not work is queued, when the host stop refused that call of the `service` action `action`, before or while it ran. Portal actions require a live link to record a suspension. Returns undefined; it never throws for an unknown object, action or request. */
 export function recordStopRefusal(service, action, args, refusal) {
   stopRefusalRecorders.get(service)?.(action, args[0], refusal);
 }
