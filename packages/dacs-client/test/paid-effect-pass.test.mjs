@@ -134,3 +134,24 @@ for (const fault of ['missing domain', 'missing chain id', 'changed domain']) {
     if (!changed) assert.equal(row.reason, 'key-never-called');
   });
 }
+
+for (const fault of ['missing once', 'missing twice', 'inactive']) {
+  test('early denomination fork ' + fault, async t => {
+    const w = await prepared(t);
+    let infos = 0;
+    w.node.intercept = row => {
+      if (messageOf(row) !== 'getNetworkInfo' || ++infos === 1) return null;
+      if (fault === 'inactive') return Response.json(networkInfo(w.node, { osDenomination: { activated: false } }));
+      return fault === 'missing twice' || infos === 2 ? Response.json(ok({})) : null;
+    };
+    const permit = await w.authorize();
+    assert.equal(infos, fault === 'inactive' ? 2 : 3);
+    const answer = await w.send(permit);
+    if (fault === 'missing once') {
+      assert.deepEqual([answer.success, w.takes.length, w.counts.inSign], [true, 1, 1]);
+    } else {
+      assert.equal(answer.error.code, fault === 'inactive' ? 'os_denomination_required' : 'paid_approval_not_taken');
+      assert.deepEqual([w.takes, w.counts.inSign], [[], 0]);
+    }
+  });
+}

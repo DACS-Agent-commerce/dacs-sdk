@@ -86,10 +86,13 @@ async function nodeValue(transport, message, data, accept) {
 }
 
 // The node's network information and the signature form it reports in force. A refusal without a cause: the node answered, and does not report the denomination fork active.
-async function readActiveSignatureDomain(transport) {
+async function readActiveSignatureDomain(transport, { early = false } = {}) {
   const info = await requireOsDenominationActive(async () => {
     const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
-    if (answer?.result !== 200) fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
+    // Only an explicit false is definitive during the retryable check.
+    if (answer?.result !== 200 || (early && typeof answer.response?.forks?.osDenomination?.activated !== 'boolean')) {
+      fail(OS_DENOMINATION_REQUIRED, 'the pinned node did not report the OS denomination fork as active; nothing was prepared');
+    }
     return answer.response;
   }, { errorFactory: (message, cause) => new OperationError(OS_DENOMINATION_REQUIRED, message, undefined, cause === undefined ? undefined : { cause }) });
   try {
@@ -128,7 +131,7 @@ async function beforeTake(transport, record) {
       return work();
     }
   };
-  const current = await read(() => readActiveSignatureDomain(transport));
+  const current = await read(() => readActiveSignatureDomain(transport, { early: true }));
   if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return false;
   await read(() => readNonce(transport, record.address));
   await read(() => readFees(transport));
