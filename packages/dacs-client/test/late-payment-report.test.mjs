@@ -1,7 +1,10 @@
 // What a real seller host does with a payment report that arrives after the session ended: it takes the payment only when the chain shows
-// that it was made for this order before the approval's end, and otherwise answers one refusal and changes nothing.
+// that it was made for this order before the approval's end, and otherwise answers one refusal and changes nothing but
+// the saved claim of a report it began to check and the operator's list of payments to check.
 import '../../dacs-seller/test/helpers/kit-guard-fixture.mjs';
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
@@ -28,16 +31,21 @@ function transferFrom(b, p, payer) {
   assert.equal(b.native.node.receive(JSON.stringify(transfer)), true, 'the node took the transfer');
   return transfer.hash;
 }
-// Asserts that each case, `[label, report, during]`, gets the one refusal and leaves everything as it was.
+const CLAIMS = 'transport/transport.sqlite:kit_payment_transactions', claimsIn = ({ files }) => JSON.parse(files[CLAIMS]).map(({ tx, jobId }) => `${tx} ${jobId}`);
+// Asserts that each case, `[label, report, added, during]`, gets the one refusal and leaves everything as it was, except exactly what `added`
+// names: `claimed`, one saved claim of the report's transaction for this order, and `listed`, its entry with that code in the payments to check.
 async function assertRefused(b, p, cases) {
-  for (const [label, report, during = (act) => act()] of cases) {
-    const before = await traceOf(b, p), answer = await during(() => ask(b, report));
+  const list = `seller/payments-to-check/${createHash('sha256').update(p.jobId).digest('hex')}.json`;
+  for (const [label, report, { claimed = false, listed = null } = {}, during = (act) => act()] of cases) {
+    const before = await traceOf(b, p), answer = await during(() => ask(b, report)), after = await traceOf(b, p), { txHash } = payloadOf(report);
     assert.deepEqual(answer, REFUSED, label);
-    assertNoTrace(before, await traceOf(b, p), label);
+    assertNoTrace(before, after, label, [...(claimed ? [CLAIMS] : []), ...(listed ? [list] : [])]);
+    assert.deepEqual(claimsIn(after).filter((claim) => !claimsIn(before).includes(claim)), claimed ? [`${txHash} ${p.jobId}`] : [], `${label}: the claim`);
+    if (listed) assert.equal(JSON.parse(readFileSync(join(b.host.native.dataDirectory, list), 'utf8')).payments.find((payment) => payment.txHash === txHash)?.code, listed, label);
   }
 }
 
-test('every late report the seller does not take gets the same refusal and leaves no trace, and the order\'s own is then delivered once', async (t) => {
+test('every late report the seller does not take gets the same refusal and leaves no trace but its claim and the operator\'s list, and the order\'s own is then delivered once', async (t) => {
   const block = { native: null }, stampedAt = (kind, now) => (kind === 'native' && block.native !== null ? block.native : now);
   const { b, p, txHash, minute } = await paidReportLost(t, { approved: 8, paid: 9, world: { paidHost: { stampedAt } } }), own = savedReport(b), { script } = b.native.node;
   minute(31);
@@ -50,13 +58,13 @@ test('every late report the seller does not take gets the same refusal and leave
   const timeless = transferLike(b, p);
   block.native = null;
   await assertRefused(b, p, [
-    ['a payment of another buyer', withPayment(own, { txHash: foreign })],
-    ['a payment of another amount', withPayment(own, { txHash: larger })],
-    ['a payment to another seller', withPayment(own, { txHash: elsewhere })],
-    ['a payment in a block without a time', withPayment(own, { txHash: timeless })],
-    ['a payment the chain does not know', withPayment(own, { txHash: 'ab'.repeat(32) })],
-    ['a payment that failed on the chain', own, reads((_hash, record) => record && { ...record, status: 'failed' })],
-    ['a node that does not answer', own, reads(() => { throw new Error('TEST the node cannot be reached'); })],
+    ['a payment of another buyer', withPayment(own, { txHash: foreign }), { claimed: true, listed: 'demos-transfer-party-or-identity-mismatch' }],
+    ['a payment of another amount', withPayment(own, { txHash: larger }), { claimed: true, listed: 'payment-amount-mismatch' }],
+    ['a payment to another seller', withPayment(own, { txHash: elsewhere }), { claimed: true }],
+    ['a payment in a block without a time', withPayment(own, { txHash: timeless }), { claimed: true }],
+    ['a payment the chain does not know', withPayment(own, { txHash: 'ab'.repeat(32) }), { claimed: true }],
+    ['a payment that failed on the chain', own, { claimed: true }, reads((_hash, record) => record && { ...record, status: 'failed' })],
+    ['a node that does not answer', own, {}, reads(() => { throw new Error('TEST the node cannot be reached'); })],
     ['another payer', withPayment(own, { payerPayingKey: b.native.sellerKey.claim })],
     ['another job in the payment', withPayment(own, { jobId: '01J8N4YV7YVYQ4DB7M8T4C0099' })],
     ['a delegation with a later end', altered(own, ({ delegation }) => { delegation.payload.expiresAt += 60 * MINUTE; })],
@@ -83,8 +91,8 @@ for (const [host, session] of [['the approval\'s end', {}], ['24 hours', { sessi
   const after = transferLike(b, p);
   w.minute(31);
   await assertRefused(b, p, [
-    ['at the end', withPayment(own, { txHash: atEnd })],
-    ['one second after the end', withPayment(own, { txHash: after })],
+    ['at the end', withPayment(own, { txHash: atEnd }), { claimed: true, listed: 'late_payment_after_end' }],
+    ['one second after the end', withPayment(own, { txHash: after }), { claimed: true, listed: 'late_payment_after_end' }],
     ['after the end, with another end in the request', withPayment(own, { txHash: after, includedBefore: end + 60 * MINUTE })],
   ]);
   assertLateDelivery(await askToEnd(b, withPayment(own, { includedBefore: 0 })), 'the request\'s own end is not read');
