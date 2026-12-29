@@ -188,6 +188,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The held places of orders that never began are judged from the stores alone.
   'src/dacs/unstarted-reservations.mjs': { effect: {}, pure: ['bindReconciledJournal', 'closedUnstartedContext', 'unstartedOnly'] },
   // The line of a closed unpaid order is written and read in the store alone.
+  'src/dacs/refused-payment-reports.mjs': { effect: {}, pure: ['paymentReports', 'recordPaymentRefusal', 'requestNonceKey'] },
   'src/dacs/unpaid-order-line.mjs': { effect: {}, pure: ['closeUnpaidOrderWithin', 'lineCompleted', 'lineKeeps', 'lineRequests'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
   // The seller client's error classes and cause codes only describe a failure.
@@ -559,7 +560,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
       ...prefixed('receiptStore', ['claim', 'consumePermit', 'inspectPermit'])] },
   'src/dacs/seller-agent.mjs#createSellerAgent': { role: [], effect: Object.fromEntries(AGENT_EFFECTS.map((name) => [name, ['effectBoundary', 'signOnce', 'anchor']])),
     pure: ['admitSessionPresentation', 'assertAuthenticatedPayment', 'assertSettlementCredit', 'close', 'confirmBuyerCopy', 'continuationEvidenceOf', 'deliveryStateOf', 'durableSessionOf', 'durableSessions',
-      'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
+      'finalityCommitmentAddress', 'firstDiagnostic', 'holdsRecordedPayment', 'keepPaymentToCheck', 'latePaymentReports', 'openDeliveryProblem', 'openPaymentProblem', 'paymentWithheldNeverInvoked', 'readCommitment', 'reconcile', 'releaseStaleLocks', 'retainedAgreementDeadline', 'retainsCommitmentWork', 'retainsPaymentClaim', 'retainsPaymentWork',
       'resumeHint', 'retainedPaymentCreate', 'retainsProposalWork', 'retainsUnfinishedWork', 'revalidateCompletedAnswer', 'stageOf', 'transportAgreementOf',
       // It only runs the work it is given, inside the payment's delegated admission; that work reaches the agent's guarded entries.
       'withPaymentResume'] },

@@ -193,6 +193,59 @@ test('a record left beside a saved checkpoint, as a stop before its removal leav
   assert.equal(w.evidenceCreates(p), 1);
 });
 
+test('a transfer that can be this seller\'s money is rejected and stays on the review list, and one to someone else is not listed', async t => {
+  const { DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  const { testWallet } = await import('./helpers/protocol-fixture.mjs');
+  const { nativePaymentContent, signedTransaction } = await import('../../../test/helpers/node-transaction-answer.mjs');
+  const w = await nativePaymentWorld(t), expected = [];
+  const stranger = testWallet(23), from = w.buyerKey.address;
+  const transfer = (p, change) => w.node.pay({ from, to: p.payout.payeeAddress, amountOs: p.amountOs, ...change });
+  const secondWallet = p => {
+    const signed = signedTransaction(nativePaymentContent({ from: stranger.address, to: p.payout.payeeAddress, amount: p.amountOs, nonce: 1, timestamp: w.clock() }),
+      message => `0x${stranger.signBytes(Buffer.from(message)).toString('hex')}`);
+    w.node.apply(signed);
+    return signed.hash;
+  };
+  const rejected = async (p, txHash, reason, listed = true) => {
+    const answer = await p.send(txHash);
+    assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'rejected', reason], answer.text);
+    if (listed) expected.push([p.jobId, txHash, reason]);
+    const kept = recordsIn(directoryOf(w)).flatMap(({ record }) => record.payments.map(({ txHash: hash, code }) => [record.jobId, hash, code]));
+    assert.deepEqual(kept.sort(), [...expected].sort());
+  };
+  const early = await w.purchase({ commit: false }), earlyTransfer = transfer(early);
+  w.advance(5_000);
+  assert.equal((await early.commit()).body.status, 'committed');
+  await rejected(early, earlyTransfer, 'payment-before-finalized-commitment');
+  const p = await w.purchase();
+  await rejected(p, transfer(p, { to: stranger.address }), 'demos-transfer-payee-mismatch', false);
+  await rejected(p, transfer(p, { amountOs: String(BigInt(p.amountOs) + 1n) }), 'payment-amount-mismatch');
+  await rejected(p, secondWallet(p), 'demos-transfer-party-or-identity-mismatch');
+  w.advance(DELEGATION_MS + 60_000);
+  await rejected(p, transfer(p), 'payment-after-deadline');
+  assert.deepEqual(settlementRows(w), []);
+});
+
+test('a late report of a transfer included after the session\'s end is refused and stays on the review list', async t => {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+  const { T0, DELEGATION_MS } = await import('./helpers/native-payment-wire-fixture.mjs');
+  let agent;
+  const host = await seamedSellerHost(t, { handlerOptions: (current, options) => { agent = current; return options; } });
+  const w = await nativePaymentWorld(t, { startHost: host.startSellerHost }), p = await w.purchase();
+  w.advance(DELEGATION_MS + 5_000);
+  const txHash = p.pay();
+  await assert.rejects(agent.submitLatePayment({ jobId: p.jobId, payerPayingKey: w.buyerKey.claim, txHash, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+    includedBefore: T0 + DELEGATION_MS, claimable: () => true }), { code: 'late_payment_after_end' });
+  assert.deepEqual(recordsIn(directoryOf(w)).map(({ record }) => [record.jobId, record.payments.map((entry) => [entry.txHash, entry.code])]),
+    [[p.jobId, [[txHash, 'late_payment_after_end']]]]);
+  nothingDone(w, p);
+  // The unpaid check asks for the entry itself, and learns when a full list does not name a transfer.
+  for (let index = 1; index < PAYMENTS_PER_ORDER; index++) assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(index), code: 'payment-amount-mismatch' }), true);
+  assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(1), code: 'payment-amount-mismatch' }), true);
+  assert.equal(await agent.keepPaymentToCheck({ jobId: p.jobId, txHash: hashAt(99), code: 'payment-amount-mismatch' }), false);
+});
+
 test('a hash-only payment included at activation stays on the review list across a restart', async t => {
   const w = await nativePaymentWorld(t), p = await w.purchase(), txHash = p.pay();
   const activationHeight = w.node.inclusion(txHash).blockNumber;

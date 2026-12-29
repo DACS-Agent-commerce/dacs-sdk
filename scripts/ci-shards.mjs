@@ -323,6 +323,7 @@ export const WEIGHTS = {
     "readme-imports.test.mjs": 0.9,
     "refused-create-retry.test.mjs": 1,
     "refused-deliverable-republish.test.mjs": 0.9,
+    "refused-payment-reports.test.mjs": 0.6,
     "payment-attempt-recovery.test.mjs": 88,
     "request-chain-check.test.mjs": 13,
     "request-validation.test.mjs": 1.3,

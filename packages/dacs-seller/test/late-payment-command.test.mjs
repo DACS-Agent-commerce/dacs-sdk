@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
+import { completeWireEffect, DACS_SELLER_HTTP_PATHS, inspectWireOperation, openWireRequestJournal, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { reserveEffectRequest } from '../../../dist/wire/envelope.js';
 import { journalStore } from '../../../dist/wire/journal.js';
 import { createDelegatedCommand } from '../src/dacs/seller-delegated-command.mjs';
@@ -39,14 +39,19 @@ function reportOf(jobId, change = () => {}) {
  * calls, the jobs whose units were released, the parties entered and left, and the operator's log. `ask(body, more)` runs one command
  * and resolves with `{ answer }` or `{ refused }`. The options replace a stand-in each.
  */
-function lateHost(t, { run, gateRefusal = error('seller_session_capability_expired', 408), readback, trackWork, releaseUnits, retainsPaymentClaim = () => false } = {}) {
+function lateHost(t, { run, gateRefusal = error('seller_session_capability_expired', 408), readback, trackWork, releaseUnits, saveClaim, retainsPaymentClaim = () => false } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const seen = { runs: [], released: [], entered: 0, left: 0, log: [] };
+  const seen = { runs: [], released: [], entered: 0, left: 0, log: [], claims: [] };
+  // The late path writes one thing, the transaction claim. Any other statement fails.
+  const tx = { assertLease() {}, db: { prepare(sql) {
+    if (sql !== 'INSERT OR IGNORE INTO kit_payment_transactions VALUES (?, ?, ?)') throw new Error('TEST a late report reads and writes no command row');
+    return { run: (...claim) => { seen.claims.push(claim); } };
+  } } };
   t.mock.method(fs, 'write', (_fd, line, done) => { seen.log.push(line); done(null); });
   const agent = { submitLatePayment: (input) => { seen.runs.push(input); return run(input); }, assertSettlementCredit: () => {}, retainsPaymentClaim };
   const wire = { signer: { claim: SELLER }, bootstrap: { enter: () => { seen.entered++; return { end: () => { seen.left++; } }; } },
     readSigner: async () => ({ sign: async () => Buffer.alloc(64, 1) }) };
-  const { command } = createDelegatedCommand({ handle: { registerSchema() {}, transaction: () => { throw new Error('TEST a late report reads and writes no command row'); } },
+  const { command } = createDelegatedCommand({ handle: { registerSchema() {}, transaction: saveClaim ?? (work => work(tx)) },
     hostLease: {}, sessions: { state: () => ({ status: 'live', expiresAt: END }) }, sessionStore: { delegatedDigest: () => HASH },
     capabilities: { requireDelegatedCapability: () => { throw gateRefusal; },
       requirePaymentReadback: readback ?? (({ capability }) => { const jobId = capability.replace('TEST-capability-', ''), { scope } = reportOf(jobId); return { jobId, scope: { ...scope, endpoint: ENDPOINT } }; }) },
@@ -79,6 +84,26 @@ test('a late report hands the agent four members of the payment and the end the 
   const { signature, ...signed } = JSON.parse(answer.sessionAnswer);
   assert.deepEqual([typeof signature, signed.path, signed.requestHash, signed.bodyHash, signed.status], ['string', '/dacs/v1/sessions/commands', sha256Hex(canonicalize(body)), sha256Hex(answer.text), 200]);
   assert.deepEqual([w.seen.released, w.seen.entered, w.seen.left], [['one'], 1, 1], 'units given back; the job\'s parties entered for the signature only');
+});
+
+test('a late report claims its transaction for the order before the chain is read, also when it is refused, and is not run without that claim', async (t) => {
+  const claimOf = (jobId, txHash) => [txHash, jobId, wireOperationId({ jobId, seller: SELLER, path: PAYMENTS })];
+  let before;
+  const w = lateHost(t, { run: async () => { before = [...w.seen.claims]; throw error('late_payment_read_timeout', 408); } });
+  assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
+  assert.deepEqual([before, w.seen.claims], [[claimOf('one', HASH)], [claimOf('one', HASH)]]);
+  t.mock.timers.reset();
+  const runs = heldRuns(), busy = lateHost(t, { run: runs.run }), first = busy.ask(reportOf('one'));
+  await settle();
+  const other = 'cd'.repeat(32);
+  assert.equal((await now(busy.ask(reportOf('one', (command) => { command.body.payload.txHash = `0x${other.toUpperCase()}`; })))).refused, busy.gateRefusal);
+  assert.deepEqual(busy.seen.claims, [claimOf('one', HASH), claimOf('one', other)], 'a second transfer reported meanwhile is seen too');
+  await runs.finish('one');
+  await first;
+  t.mock.timers.reset();
+  const failing = lateHost(t, { run: async () => DELIVERED, saveClaim: () => { throw new Error('TEST the store cannot be written'); } });
+  assert.equal((await failing.ask(reportOf('one'))).refused, failing.gateRefusal);
+  assert.deepEqual(failing.seen.runs, []);
 });
 
 test('late reports of many orders run at once, one for each order', async (t) => {
