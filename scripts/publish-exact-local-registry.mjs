@@ -221,7 +221,9 @@ class LocalRegistryAgent extends Agent {
       queueMicrotask(() => { request.destroy(); request.emit("error", this.refusal); });
       return;
     }
-    request.setHeader("accept-encoding", "identity");
+    // Headers already written (Expect: 100-continue) cannot change; an encoded
+    // reply is still refused when it arrives.
+    if (!request.headersSent) request.setHeader("accept-encoding", "identity");
     request.once("response", response => {
       const refuse = message => {
         this.refusal ??= new Error(message);

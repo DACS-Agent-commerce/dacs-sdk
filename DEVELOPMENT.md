@@ -67,7 +67,9 @@ src/
   errors.ts          DacsError and its fault categories
   index.ts           public entry point (subpaths: see "exports" in package.json)
 packages/
-  dacs-node/         Node.js host contracts and adapters (SQLite, Postgres)
+  dacs-node/         Node.js host contracts, stores (SQLite, Postgres, filesystem),
+                     the HTTP envelope transport, commerce and agreement runtimes,
+                     Demos and EVM adapters, and fixed-price flows
   dacs-client/       buyer purchase services (not yet published)
   dacs-seller/       self-hosted seller kit with test authorities (not yet published)
   create-dacs-agent/ project generator

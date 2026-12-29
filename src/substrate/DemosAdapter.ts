@@ -3276,7 +3276,7 @@ export class DemosAdapter implements SubstrateAdapter {
   ): Promise<void> {
     // A copied receipt may say `included` based only on the secondary status
     // endpoint. That is progress evidence, not proof that execution succeeded:
-    // getTxByHash can still be pending or can later report failure. Always
+    // getTxByHash can still return no row or can later report failure. Always
     // re-establish canonical terminal state before releasing the wallet lane.
     const terminal = canonicalConfirmed
       ? "included"

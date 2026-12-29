@@ -232,10 +232,10 @@ describe("dacs doctor node build check", () => {
 
   it("skips without a /version request when the RPC URL carries user information", async () => {
     for (const rpc of [
-      "https://user:pass@node.example/",
-      "https://user:pass@node.example",
+      "https://rpc-user:rpc-word@node.example/",
+      "https://rpc-user:rpc-word@node.example",
       "https://token-only@node.example",
-      "https://:password-only@node.example",
+      "https://:word-only@node.example",
     ]) {
       const fetchImpl = stubFetch(async () => jsonReply(recordedVersionReply.body));
 
@@ -246,7 +246,10 @@ describe("dacs doctor node build check", () => {
       expect(check.summary).toBe(UNKNOWN_SUMMARY);
       expect(check.detail).toContain("credentials");
       expect(fetchImpl.mock.calls.filter(([url]) => String(url).endsWith("/version")), rpc).toHaveLength(0);
-      expect(JSON.stringify(report)).not.toContain("pass@");
+      const { username, password } = new URL(rpc);
+      for (const secret of [username, password].filter((part) => part !== "")) {
+        expect(JSON.stringify(report), rpc).not.toContain(secret);
+      }
     }
   });
 

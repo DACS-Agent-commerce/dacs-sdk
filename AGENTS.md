@@ -13,7 +13,7 @@ DACS here means Demos Agent Commerce Standards. It is not related to other softw
 | Path | What it is for |
 | --- | --- |
 | `src/` | The core TypeScript SDK, package name `@kynesyslabs/dacs`. Subpath exports declared in `package.json` "exports": `canonical`, `crypto`, `artifacts`, `identity`, `discovery`, `negotiate`, `rails`, `seller`, `commerce`, `registry`, `cli`, `substrate`, `wire`. Everything else, including `createAgent` (`src/agent/Agent.ts`), comes from the package root. `src/bin/dacs.ts` is the `dacs` command. |
-| `packages/dacs-node/` | `@kynesyslabs/dacs-node`: Node.js host contracts and adapters (filesystem, SQLite, HTTP envelope). |
+| `packages/dacs-node/` | `@kynesyslabs/dacs-node`: Node.js host contracts, stores (SQLite, Postgres, filesystem), the HTTP envelope transport, commerce and agreement runtimes, Demos and EVM adapters, and fixed-price flows. |
 | `packages/create-dacs-agent/` | `create-dacs-agent`: project generator for the quickstart. |
 | `packages/dacs-seller/` | `@kynesyslabs/dacs-seller`: self-hosted seller kit (plain ESM JavaScript, loopback). |
 | `packages/dacs-client/` | `@kynesyslabs/dacs-client`: buyer purchase services and read-only diagnostics (plain ESM JavaScript). |

@@ -135,6 +135,17 @@ describe("Agent wallet-authority boundary", () => {
     await expect(pending).resolves.toBeDefined();
   });
 
+  it("refuses a proxy identity before connecting, without running its traps", async () => {
+    const connect = vi.spyOn(Demos.prototype, "connect")
+      .mockResolvedValue(undefined as never);
+    const trap = vi.fn(() => undefined);
+    const identity = new Proxy({ agentId: PRIMARY }, { get: trap, getOwnPropertyDescriptor: trap });
+    await expect(createAgent({ demosRpc: "https://rpc.example", identity }))
+      .rejects.toThrow("AgentConfig.identity must be stable data");
+    expect(trap).not.toHaveBeenCalled();
+    expect(connect).not.toHaveBeenCalled();
+  });
+
   it("refuses the replaced resolveAttestationAnchorWriter key before connecting", async () => {
     const connect = vi.spyOn(Demos.prototype, "connect")
       .mockResolvedValue(undefined as never);
