@@ -32,8 +32,9 @@ import {
   isNonNegativeBlockNumber,
 } from "../internal/demosTransactionStatus.js";
 import { isRecord } from "../internal/isRecord.js";
-import type { writeProgress } from "./demosWriteProgress.js";
+import { blockProgress, type BlockProgressJournal, type writeProgress } from "./demosWriteProgress.js";
 import { knownNode } from "./knownNodes.js";
+import { timeoutWindow, type TimeoutProgress } from "./storageWriteTimeout.js";
 import { storageWriteFateBlocks } from "./storageWriteFateBlocks.js";
 
 export interface ReferenceBlockWindowRule {
@@ -119,8 +120,12 @@ export interface StorageWriteClosingBlock {
 }
 
 export interface StorageWriteFateInput {
-  /** Read every height again while comparing the replies with retained blocks. */
+  /** Read every height again except an explicitly authorized timeout prefix. Compare with retained blocks. */
   readonly fresh?: boolean;
+  /** A locked signed scan may resume only a previously timed-out fresh read. */
+  readonly timeoutProgress?: TimeoutProgress;
+  /** Trusted local scratch space for a signed window. Ignored for fresh reads. */
+  readonly progressJournal?: BlockProgressJournal;
   /** The transaction hash of the signed write, or null when its signed bytes are not known. */
   readonly hash: string | null;
   readonly nonce: number;
@@ -349,6 +354,8 @@ export function proveNeverExecuted(input: StorageWriteFateInput): Promise<Storag
 /** Journal recovery can retain checked blocks under its wallet lease. */
 export async function checkStorageWriteFate({
   fresh,
+  timeoutProgress,
+  progressJournal,
   hash,
   nonce,
   signedReference,
@@ -400,7 +407,8 @@ export async function checkStorageWriteFate({
     return number;
   }
 
-  async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number) {
+  let completedWindow: ReturnType<typeof timeoutWindow> | undefined;
+  async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number, head?: number) {
     // Check each reply as it arrives, even if the next read is interrupted.
     async function reply(message: string, field: "state" | "status") {
       const answer = await read(() => reads.call(message, { hash }, signal));
@@ -414,6 +422,10 @@ export async function checkStorageWriteFate({
       return answer;
     }
     const status = await reply("getTransactionStatus", "state");
+    if (completedWindow && head !== undefined) {
+      const through = decodeDemosUnknownTransactionStatus(status)?.checkedThroughBlock;
+      if (through == null || through < head) completedWindow = undefined;
+    }
     return { status, body: await reply("getTxByHash", "status") };
   }
 
@@ -509,12 +521,25 @@ export async function checkStorageWriteFate({
     return { build: [build, ...states].join(":"), version, forks };
   }
 
+  let cache: Awaited<ReturnType<typeof blockProgress>> | undefined;
+
   // Resume only a bound prefix. A listed write keeps its block hash as well as its height.
   async function readEveryBlock(
     first: number, last: number, closing: StorageWriteClosingBlock, scan?: { build: string; head: number },
   ): Promise<StorageWriteClosingBlock[]> {
     const BLOCKS_AT_ONCE = 20;
     const saved = scan && progress?.resume(first, closing.number, scan.build, scan.head);
+    async function mismatch(detail: string): Promise<never> {
+      // Only the seller's per-hash scratch row is replaceable. Even if the
+      // reset succeeds, this attempt must stop before asking for a verdict.
+      const error = changed(detail);
+      if (cache) {
+        signal.throwIfAborted();
+        try { await cache.reset(); }
+        catch (cause) { throw unproven(detail, cause); }
+      }
+      throw error;
+    }
     const listing: StorageWriteClosingBlock[] = [];
     if (saved && saved.listed !== null && saved.listed < saved.number) {
       if (!("listedHash" in saved) || typeof saved.listedHash !== "string" || !HEX64.test(saved.listedHash)) {
@@ -522,10 +547,21 @@ export async function checkStorageWriteFate({
       }
       listing.push({ number: saved.listed, hash: saved.listedHash });
     }
-    let parent: Record<string, unknown> | null = null;
-    // Read the boundary again so the first new block follows the saved chain.
-    for (let start = saved?.number ?? first; start <= last; start += BLOCKS_AT_ONCE) {
-      const numbers = Array.from({ length: Math.min(BLOCKS_AT_ONCE, last - start + 1) }, (_, index) => start + index);
+    let parentHash: string | undefined;
+    const from = saved?.number ?? first;
+    const finalWindow = from === closing.number - 1;
+    // The first 20 links require 21 reads including the starting block. Split them for a serial seller
+    // reader with room for only 20. The wallet lease keeps its original checkpoint spacing of 20 blocks.
+    const firstBatch = cache ? BLOCKS_AT_ONCE / 2 + 1 : 1;
+    for (let start = from; start <= last;) {
+      // Split at closing so a serial reader can save its predecessor even
+      // when the remaining window does not fit in this attempt.
+      const through = cache && !finalWindow && start <= closing.number ? closing.number : last;
+      let count = BLOCKS_AT_ONCE;
+      if (!finalWindow && start - from < BLOCKS_AT_ONCE) {
+        count = start === from ? firstBatch : BLOCKS_AT_ONCE + 1 - firstBatch;
+      }
+      const numbers = Array.from({ length: Math.min(count, through - start + 1) }, (_, index) => start + index);
       const batch = await Promise.all(numbers.map((blockNumber) => answered("getBlockByNumber", { blockNumber })));
       for (const [index, block] of batch.entries()) {
         const blockNumber = numbers[index]!;
@@ -542,34 +578,29 @@ export async function checkStorageWriteFate({
         const listed = hash !== null && transactions.includes(hash);
         if (saved && blockNumber === saved.number && (block.hash !== saved.hash ||
             listed !== (saved.listed === blockNumber))) {
-          throw unproven(`the saved block ${blockNumber} cannot be verified on this chain`);
+          return mismatch(`the saved block ${blockNumber} cannot be verified on this chain`);
         }
         if (blockNumber === closing.number && block.hash !== closing.hash) {
-          throw unproven(`the saved closing block ${blockNumber} cannot be verified on this chain`);
+          return mismatch(`the saved closing block ${blockNumber} cannot be verified on this chain`);
         }
-        if (
-          parent !== null &&
-          (!Object.hasOwn(block.content, "previousHash") || typeof parent.hash !== "string" ||
-            !HEX64.test(parent.hash) || block.content.previousHash !== parent.hash)
-        ) {
-          throw unproven(`block ${blockNumber} does not follow its predecessor`);
+        if (parentHash !== undefined &&
+            (!Object.hasOwn(block.content, "previousHash") || block.content.previousHash !== parentHash)) {
+          return mismatch(`block ${blockNumber} does not follow its predecessor`);
         }
-        if (listed) {
-          if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
-          listing.push({ number: blockNumber, hash: block.hash });
+        if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
+        if (scan && progress && parentHash !== undefined && index === batch.length - 1 && blockNumber <= closing.number) {
+          const number = blockNumber - 1;
+          if (listing.length > 1) throw unproven(`the block range through ${number} cannot be verified`);
+          // A listing in the child belongs to the next range.
+          signal.throwIfAborted();
+          const prior = listing[0];
+          await progress.save({ ...scan, number, hash: parentHash, listed: prior?.number ?? null,
+            ...(prior ? { listedHash: prior.hash } : {}) });
         }
-        parent = block;
+        if (listed) listing.push({ number: blockNumber, hash: block.hash });
+        parentHash = block.hash;
       }
-      const number = numbers[numbers.length - 1]!;
-      if (scan && progress && number < closing.number) {
-        if (listing.length > 1 || typeof parent?.hash !== "string" || !HEX64.test(parent.hash)) {
-          throw unproven(`the block range through ${number} cannot be verified`);
-        }
-        signal.throwIfAborted();
-        const listed = listing[0];
-        await progress.save({ ...scan, number, hash: parent.hash, listed: listed?.number ?? null,
-          ...(listed ? { listedHash: listed.hash } : {}) });
-      }
+      start += batch.length;
     }
     return listing;
   }
@@ -626,14 +657,31 @@ export async function checkStorageWriteFate({
       throw unproven(`the closing block ${closing.number} is below block ${lastRun}, the last one that can execute the write`);
     }
     const { end, head } = await reachedEnd(closing);
+    if (!progress && !fresh && progressJournal) {
+      const scope = JSON.stringify([pins.network, pins.chainIdentity, address, hash, signedReference, referenceBlock,
+        closing.number, closing.hash, blocks.build]);
+      cache = await blockProgress(progressJournal, "dacs/block-progress/v1/" + hash, scope);
+      progress = cache;
+      signal.throwIfAborted();
+    }
+    const retry = fresh && timeoutProgress && !progress
+      ? timeoutWindow(timeoutProgress, JSON.stringify(["locked-v1", pins.network, pins.chainIdentity, address, hash,
+        signedReference, referenceBlock, blocks.build, atStart.build, timeoutProgress.close.number,
+        timeoutProgress.close.hash, closing.number, closing.hash]), signedReference, closing.number, head,
+        SAFETY_MARGIN_BLOCKS, detail => { throw changed(detail); })
+      : undefined;
     const listing = progress
       ? await readEveryBlock(signedReference, end, closing, { build: atStart.build, head })
       : await blocks.scan(signedReference, end, closing, hash, {
         proof: JSON.stringify([address, nonce, hash, signedReference, referenceBlock, closing.number, closing.hash]), signal,
-      });
-    const own = await ownReplies(listing, end);
-    signal.throwIfAborted();
+      }, retry);
+    // If only the final reads run out of time, the next locked call still
+    // starts at the anchor and repeats the whole close and both hash reads.
+    completedWindow = retry;
+    const own = await ownReplies(listing, end, head);
     const unknown = listing.length === 0 && absentThrough(own.status, own.body, head, false);
+    if (!unknown) completedWindow = undefined;
+    signal.throwIfAborted();
     if (!unknown && (knownNode(atStart.version)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
       blocks.forget();
       throw unproven(listing.length === 0
@@ -742,9 +790,11 @@ export async function checkStorageWriteFate({
     }
     signal.throwIfAborted();
     blocks.complete();
+    if (completedWindow) timeoutProgress?.completed?.(completedWindow);
     return proof;
   } catch (error) {
     blocks.remember();
+    await completedWindow?.interrupted([error]);
     throw error;
   } finally {
     blocks.finish();

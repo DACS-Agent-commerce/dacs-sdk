@@ -1,4 +1,5 @@
 import { isRecord } from "../internal/isRecord.js";
+import type { timeoutWindow } from "./storageWriteTimeout.js";
 import type { StorageWriteClosingBlock, StorageWriteFatePins } from "./storageWriteFate.js";
 
 const HEX64 = /^[0-9a-f]{64}$/;
@@ -271,9 +272,13 @@ export function storageWriteFateBlocks(
     }
   }
 
-  async function scan(first: number, last: number, closing: StorageWriteClosingBlock, hash: string | null,
-    retry?: { proof: string; signal: AbortSignal }) {
+  async function scan(
+    from: number, last: number, closing: StorageWriteClosingBlock, hash: string | null,
+    retry?: { proof: string; signal: AbortSignal }, timeout?: ReturnType<typeof timeoutWindow>,
+  ) {
+    const first = timeout?.first ?? from;
     const listing: StorageWriteClosingBlock[] = [];
+    if (timeout?.earlier) listing.push(timeout.earlier);
     // Normally refresh the entire margin. Once the ordinary cache has no more
     // progress to make, an interrupted signed proof can also keep its tail.
     // Reconnect it through a fresh read of the last verified block.
@@ -310,7 +315,9 @@ export function storageWriteFateBlocks(
         }
       }
       if (block.number >= oldestFresh) marginBlocks.push(block);
-      if (hash !== null && block.transactions.includes(hash)) {
+      const present = hash !== null && block.transactions.includes(hash);
+      timeout?.visit(block.number, block.hash, present);
+      if (present) {
         if (typeof block.hash !== "string" || !HEX64.test(block.hash)) mismatch(`block ${block.number} has no hash`);
         listing.push({ number: block.number, hash: block.hash });
       }
@@ -346,12 +353,30 @@ export function storageWriteFateBlocks(
             heights.has(n - 1) && heights.has(n) && heights.has(n + 1)) continue;
         batch.push(readBlock(n, closing).then((block) => ({ block }), (error: unknown) => ({ error })));
       }
+      // Even if an earlier read failed, another answer in this batch can
+      // disprove absence. Persist it as a veto, without granting any progress.
+      if (timeout && hash) {
+        for (const result of await Promise.all(batch)) {
+          if ("block" in result && result.block.transactions.includes(hash)) {
+            await timeout.remember(result.block.number, result.block.hash);
+          }
+        }
+      }
       for (const pending of batch) {
         const result = await pending;
-        if ("error" in result) throw result.error;
+        if ("error" in result) {
+          // A concurrent refusal must win over the deadline. Never checkpoint
+          // after a failed validation or a contradictory response.
+          if (timeout) {
+            const errors = (await Promise.all(batch)).flatMap(item => "error" in item ? [item.error] : []);
+            await timeout.interrupted(errors);
+          }
+          throw result.error;
+        }
         accept(result.block);
       }
     }
+    timeout?.checkListings(listing);
     return listing;
   }
 
@@ -382,5 +407,5 @@ export function storageWriteFateBlocks(
     if (resumed) check();
   }
 
-  return { start, identify, atHead, checkChain, scan, discard, forget, remember, complete, finish };
+  return { start, identify, get build() { return current?.build; }, atHead, checkChain, scan, discard, forget, remember, complete, finish };
 }
