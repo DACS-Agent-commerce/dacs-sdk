@@ -581,7 +581,7 @@ async function slowClaims(t, { live = true, used = 0, legacy = false }) {
   assert.deepEqual(s.counts(), THREE_SIGNED);
   if (legacy) {
     // All three rows ended. With today's saved proofs the short hash checks
-    // fit even at 2 s per read. An older journal has to prove each window again.
+    // fit at 1.4 s per read. An older journal has to prove each window again.
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(join(s.directory, 'evidence.sqlite'));
     try {
@@ -667,7 +667,7 @@ test('with three saved proofs a held claim can deliver at 1.4 s per read', async
   node.readMs = SLOWER_READ_MS;
   const next = await claim();
   assert.ok(next.ms <= LEASE_MS);
-  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 43_400, DELIVERED]);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 51_800, DELIVERED]);
 });
 
 test('a claim asks for approval once its remaining time covers the signing checks', async (t) => {
@@ -677,9 +677,13 @@ test('a claim asks for approval once its remaining time covers the signing check
   assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
   assert.ok(ms <= LEASE_MS, `${ms} ms`);
   node.readMs = HELD_READ_MS;
+  const held = await claim();
+  assert.ok(held.ms <= LEASE_MS);
+  assert.deepEqual([held.answer, held.afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
+  node.readMs = SLOWER_READ_MS;
   const next = await claim();
   assert.ok(next.ms <= LEASE_MS);
-  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 62_000, DELIVERED]);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 51_800, DELIVERED]);
   node.readMs = SLOW_READ_MS;
   assert.equal((await claim()).answer, 'recorded');
   assert.deepEqual(s.counts(), DELIVERED);
