@@ -261,6 +261,43 @@ test('the wallet approval binds the request projection, storage plan and signed 
   }
 });
 
+async function twoBuyers(t) {
+  const a = await issuanceWorld(t);
+  const b = await issuanceWorld(t, { shared: a, jobId: '01M5YKPJG0248H248H248H248J' });
+  return { a, b };
+}
+
+test('each buyer reads an order with another buyer on the same journal', async t => {
+  const { a, b } = await twoBuyers(t);
+  await readable(a);
+  await readable(b);
+  const { requestHash, requestId, nonce } = a.rows.get(a.callKey);
+  for (const row of [{ stage: 'request-taken', requestHash, requestId, nonce }, { stage: 'key-closed', requestHash }]) {
+    a.rows.set(a.callKey, row);
+    await held(a);
+    await readable(b);
+  }
+});
+
+test('a malformed scoped call from another buyer holds both reads', async t => {
+  const { a, b } = await twoBuyers(t), called = a.rows.get(a.callKey);
+  const closed = { stage: 'key-closed', requestHash: called.requestHash };
+  for (const row of [{ ...called, requestId: '' }, { ...called, contentJson: '{}' }, { ...called, nonce: called.nonce + 1 },
+    { ...called, requestHash: b.rows.get(b.callKey).requestHash }, { ...closed, requestHash: 'invalid' }, { ...closed, hash: called.hash },
+    { stage: 'request-taken', nonce: called.nonce, requestHash: called.requestHash }]) {
+    a.rows.set(a.callKey, row);
+    await held(b);
+  }
+  a.rows.delete(a.callKey);
+  for (const address of ['invalid', b.operation.terms.buyer.wallet.toUpperCase()]) {
+    const key = a.callKey.replace(a.operation.terms.buyer.wallet, address);
+    a.rows.set(key, closed);
+    await held(b);
+    a.rows.delete(key);
+  }
+  await readable(b);
+});
+
 test('the scoped key call must match this CREATE exactly and other requests must have ended', async t => {
   const w = await issuanceWorld(t, { restored: true, called: true });
   await readable(w);

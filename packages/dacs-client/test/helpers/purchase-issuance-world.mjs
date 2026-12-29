@@ -20,7 +20,6 @@ import { createKeylessPurchaseSource } from '../../src/wallet/keyless-purchase-s
 import { approvedPins } from '../../src/wallet/approved-record-pins.mjs';
 import { storageFeeOs } from '../../src/wallet/signed-write-fees.mjs';
 
-const jobId = '01M5YKPJG0248H248H248H248H';
 const rail = 'demos-native:DEM', feeCeilingOs = '50000000000', price = { amount: '1', amountOs: '1000000000' };
 const { binding, currentLocal } = await bindFixture();
 const admission = { binding, currentLocal };
@@ -57,15 +56,15 @@ function walletApproval(request) {
     debit: { storageFeeOs: String(fee), gasOs: '1000000000', networkFeeOs: '1000000000', rpcFeeOs: '0', additionalFeeOs: '0', totalOs: String(fee + 2000000000n) } };
 }
 
-export async function issuanceWorld(t, { keyless = false, restored = false, called = !restored } = {}) {
+export async function issuanceWorld(t, { keyless = false, restored = false, called = !restored, shared, jobId = '01M5YKPJG0248H248H248H248H' } = {}) {
   const buyer = createEphemeralWallet(), seller = createEphemeralWallet(), node = scriptedNode(buyer);
   const wallet = buyer.address, accountId = 'local:' + wallet, operationId = randomUUID();
   const expected = keyless ? approvedPins(binding) : { network: 'testnet', chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
   const { network, endpoint: rpcUrl, chainIdentity } = expected;
   const context = keyless ? { network, ...currentLocal() } : { network, endpoint: rpcUrl, transportAuthority: expected.transportAuthority, connectionId: randomUUID() };
   node.chainIdentity = chainIdentity;
-  const rows = new Map(), writes = [], world = { rows, writes, node, coords: null, relay: 'unsigned' };
-  const journal = { get: async key => structuredClone(rows.get(key)), entries: async () => { world.onRead?.(); return structuredClone([...rows]); },
+  const rows = shared?.rows ?? new Map(), writes = shared?.writes ?? [], world = { rows, writes, node, coords: null, relay: 'unsigned' };
+  const journal = shared?.journal ?? { get: async key => structuredClone(rows.get(key)), entries: async () => { world.onRead?.(); return structuredClone([...rows]); },
     put: async key => { writes.push(key); throw Error('unexpected write'); }, withWalletLock: async (key, fn) => fn() };
   journal.appendUnderLock = journal.put;
   journal.withOwnedOrAcquiredLane = journal.withWalletLock;
@@ -160,5 +159,5 @@ export async function issuanceWorld(t, { keyless = false, restored = false, call
     rows.set(key, old);
     return { ...keys, key, old };
   }
-  return Object.assign(world, { read, pay, proof, gate, protocol, config, nativeKey, intentKey, walletKey: walletLaneKey(lane), planId, callKey, earlier });
+  return Object.assign(world, { journal, read, pay, proof, gate, protocol, config, nativeKey, intentKey, walletKey: walletLaneKey(lane), planId, callKey, earlier });
 }

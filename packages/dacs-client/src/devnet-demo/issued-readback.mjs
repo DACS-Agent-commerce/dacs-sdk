@@ -23,6 +23,8 @@ import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { agreementRequestHash } from '../dacs/agreement-create-delivery.mjs';
 import { isWalletLaneKey, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { ownWalletCall } from '../dacs/own-wallet-delivery.mjs';
+import { normalizeDemosAddress } from '../dacs/read-only-address.mjs';
+import { uncalledRequest } from '../wallet/key-calls.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/', PAYMENT_KEY_PREFIX = 'devnet/payment-key/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -66,19 +68,22 @@ async function earlierEnd(source, row, nonce) {
 }
 
 // A destination has its own key-call row, separate from the signed wallet lane.
-// Match this purchase's call to its signed bytes. Any other call needs its own end.
+// Match this purchase's call to its signed bytes. Other calls by this wallet need their own end.
 function readableCall(key, row, pins, signed, claim, intents, calls) {
-  const { from: address, to } = signed.content;
-  const nativeAddress = JSON.parse(key.slice(key.indexOf('[')))[3];
+  const { from, to } = signed.content;
+  const [, , address, nativeAddress] = JSON.parse(key.slice(key.indexOf('[')));
+  const other = address !== from;
   const lane = keyCallLane({ ...pins, address, nativeAddress });
   if ((key !== lane && key !== walletLaneKey(lane)) || typeof nativeAddress !== 'string' || !/^stor-[0-9a-f]{40}$/.test(nativeAddress)
     || calls.has(lane) || typeof row.requestHash !== 'string' || !TRANSFER_HASH.test(row.requestHash)) return false;
   calls.add(lane);
   const own = nativeAddress === to;
+  if (other && (own || normalizeDemosAddress(address) !== address || normalizeDemosAddress(from) === address)) return false;
   if (own !== (row.requestHash === claim.requestHash)) return false;
   if (row.stage === 'key-closed') return !own && Object.keys(row).length === 2;
+  if (other && row.stage === 'request-taken') return Number.isSafeInteger(row.nonce) && row.nonce > 0 && uncalledRequest(row, row.requestHash, row.nonce);
   if (row.stage !== 'key-called' || !row.requestId || typeof row.hash !== 'string' || !TRANSFER_HASH.test(row.hash)
-    || !ownWalletCall(row, ['stage', 'requestHash', 'requestId', 'hash', 'nonce', 'referenceBlock'], true, true)) return false;
+    || !ownWalletCall(row, ['stage', 'requestHash', 'requestId', 'hash', 'nonce', 'referenceBlock'], !other, !other)) return false;
   const intent = intents.get(INTENT_PREFIX + row.hash);
   const tx = own ? signed : intent?.signedTransaction;
   const content = tx ? tx.content : JSON.parse(row.contentJson);
@@ -88,6 +93,8 @@ function readableCall(key, row, pins, signed, claim, intents, calls) {
     || (Object.hasOwn(row, 'contentJson') && row.contentJson !== JSON.stringify(content))
     || (Object.hasOwn(row, 'nonce') && row.nonce !== content.nonce)
     || (Object.hasOwn(row, 'referenceBlock') && row.referenceBlock !== content.reference_block)) return false;
+  if (other) return Number.isSafeInteger(row.nonce) && row.nonce > 0 && Number.isSafeInteger(row.referenceBlock) && row.referenceBlock >= 0
+    && content.data?.[1]?.operation === 'CREATE_STORAGE_PROGRAM' && (!Object.hasOwn(row, 'closing') || provedCreateEnd(row));
   if (own) return !Object.hasOwn(row, 'closing');
   if (!intent) return provedCreateEnd(row);
   if (intent.stage === 'failed') {
@@ -162,7 +169,8 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
     }
     for (const key of required) if (!entries.get(key) || !isDeepStrictEqual(await journal.get(key), entries.get(key))) return null;
     for (const [key, row] of rows) {
-      if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))) {
+      if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))
+        || (isWalletLaneKey(key) && ['request-taken', 'key-called', 'key-closed'].includes(row?.stage))) {
         if (!isDeepStrictEqual(row, await journal.get(key)) || !readableCall(key, row, pins, signed, claim, intents, calls)) return null;
         continue;
       }
