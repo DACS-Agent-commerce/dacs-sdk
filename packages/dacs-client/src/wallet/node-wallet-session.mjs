@@ -520,7 +520,10 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
         try { data = await attempts.run(attempt, () => transport.rpc(sent, stamped)); }
         finally {
           const value = data?.result === 200 ? data.response : null;
-          if ((message === 'getNetworkInfo' && value?.forks?.osDenomination?.activated !== true)
+          // Check readability only. A different valid domain can fail the latch or approval without a failed read.
+          const active = value?.forks?.signatureDomain?.activated;
+          if ((message === 'getNetworkInfo' && (value?.forks?.osDenomination?.activated !== true || typeof active !== 'boolean'
+              || (active && (!Number.isSafeInteger(value.chainId) || value.chainId < 0))))
             || (message === 'getNetworkParameters' && (typeof value?.networkFee !== 'number' || typeof value?.rpcFee !== 'number'))
             || (['getAddressNonce', 'getLastBlockNumber'].includes(message) && (!Number.isSafeInteger(value) || value < 0))) noteSigningReadFailure();
         }

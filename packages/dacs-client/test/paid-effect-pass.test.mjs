@@ -1,7 +1,7 @@
 // The keystore's real pass, a scripted node and a clock advanced only by the test.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { agreementRequest, T0 } from './helpers/tp1-node-fixture.mjs';
+import { agreementRequest, networkInfo, ok, T0 } from './helpers/tp1-node-fixture.mjs';
 import { buildCountingSigns, keystoreDir, keystoreWorld } from './helpers/keystore-world.mjs';
 
 const { BARE_HASH_DOMAIN } = await import('../src/dacs/transaction-signature-domain.mjs');
@@ -113,3 +113,24 @@ test('the early reads still spend the original approval time', async t => {
   await assert.rejects(w.authorize(), { code: 'paid_approval_expired' });
   assert.deepEqual([w.takes, w.counts.inSign], [[], 0]);
 });
+
+for (const fault of ['missing domain', 'missing chain id', 'changed domain']) {
+  test('CREATE provider read after the take with ' + fault, async t => {
+    const w = await prepared(t), permit = await w.authorize();
+    let infos = 0;
+    w.node.intercept = row => {
+      if (messageOf(row) !== 'getNetworkInfo' || ++infos !== 2) return null;
+      const info = networkInfo(w.node, { signatureDomain: { activated: true } }).response;
+      if (fault === 'missing domain') delete info.forks.signatureDomain;
+      if (fault === 'missing chain id') delete info.chainId;
+      if (fault === 'changed domain') info.chainId = 7;
+      return Response.json(ok(info));
+    };
+    const answer = await w.send(permit), changed = fault === 'changed domain';
+    assert.equal(answer.error.code, changed ? 'paid_approval_mismatch' : 'upstream_unavailable');
+    assert.deepEqual([w.takes.length, w.counts.inSign, w.node.broadcasts.length], [1, 0, 0]);
+    const row = await w.journal.get(w.takes[0]);
+    assert.equal(row.stage, changed ? 'request-taken' : 'key-closed');
+    if (!changed) assert.equal(row.reason, 'key-never-called');
+  });
+}
