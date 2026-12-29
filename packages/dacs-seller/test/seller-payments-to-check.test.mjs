@@ -116,7 +116,7 @@ function numericPayment(w, p, amount) {
 }
 
 for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
-  test(`a payment whose send gives a number that names the price in ${unit} settles nothing and is recorded until the same transfer reads with a readable amount`, async (t) => {
+  test(`a payment whose send gives a number that names the price in ${unit} settles nothing and stays on the review list after a different payment settles`, async (t) => {
     const w = await nativePaymentWorld(t, { priceDem: '2' }), p = await w.purchase(), txHash = numericPayment(w, p, amount);
     isUnknown(await p.send(txHash, { lapse: false }));
     nothingDone(w, p);
@@ -132,7 +132,46 @@ for (const [unit, amount] of [['DEM', 2], ['OS', 2_000_000_000]]) {
     assert.deepEqual([settled.status, settled.body.status], [200, 'payment-evidenced'], settled.text);
     assert.deepEqual(settlementRows(w), [{ job: p.jobId }]);
     assert.equal(w.evidenceCreates(p), 1);
-    assert.deepEqual(recordsIn(directoryOf(w)), [], 'the verified payment removed the record');
+    assert.deepEqual(recordsIn(directoryOf(w)), [kept], 'a different verified payment leaves the first transfer for review');
+  });
+}
+
+for (const [title, two] of [
+  ['an unreadable transfer leaves the review list when the same transfer is verified', false],
+  ['verifying one of two transfers keeps the other on the review list with its code and times across a restart', true],
+]) {
+  test(title, async (t) => {
+    // The send is signed. Make only the first observation unreadable so the retry verifies the original transfer.
+    let unreadable = true;
+    const w = await nativePaymentWorld(t, { afterPaymentObservation({ observation }) {
+      if (!unreadable) return;
+      for (const key of Object.keys(observation)) if (key !== 'payer' && key !== 'payee') delete observation[key];
+      Object.assign(observation, { status: 'unavailable', code: 'amount-unreadable', reason: 'TEST unreadable amount' });
+    } });
+    const p = await w.purchase(), txHash = p.pay();
+    const records = () => recordsIn(directoryOf(w)).map(({ record }) => record);
+    isUnknown(await p.send(txHash, { lapse: false }));
+    unreadable = false;
+    const first = { txHash, code: CODE, firstSeenAt: w.clock(), lastSeenAt: w.clock() };
+    const kept = [];
+    if (two) {
+      const other = w.node.pay({ from: w.buyerKey.address, to: p.payout.payeeAddress, amountOs: String(BigInt(p.amountOs) + 1n) });
+      const answer = await p.send(other);
+      const code = 'payment-amount-mismatch';
+      assert.deepEqual([answer.status, answer.body.status, answer.body.reason], [200, 'rejected', code], answer.text);
+      kept.push({ txHash: other, code, firstSeenAt: w.clock(), lastSeenAt: w.clock() });
+    }
+    nothingDone(w, p);
+    assert.deepEqual(records(), [{ jobId: p.jobId, payments: [first, ...kept] }]);
+
+    const settled = await p.send(txHash);
+    assert.deepEqual([settled.status, settled.body.status], [200, 'payment-evidenced'], settled.text);
+    assert.deepEqual(settlementRows(w), [{ job: p.jobId }]);
+    assert.equal(w.evidenceCreates(p), 1);
+    const remaining = two ? [{ jobId: p.jobId, payments: kept }] : [];
+    assert.deepEqual(records(), remaining);
+    await w.restart();
+    assert.deepEqual(records(), remaining);
   });
 }
 
