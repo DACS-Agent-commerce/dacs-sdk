@@ -247,6 +247,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/commitment-sweep.mjs': { effect: {}, pure: ['commitmentSweep'] },
   'src/devnet-demo/commitment-window.mjs': { effect: {}, pure: ['bindCommitmentWindow', 'commitmentKey', 'commitmentWindow', 'guardCommitmentPasses'] },
   'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['watchUnpaidCommitments'] },
+  // A window claim only compares and replaces its own local journal row; it releases, signs and sends nothing.
+  'src/devnet-demo/locked-window.mjs': { effect: {}, pure: ['takeWindow'] },
   // Filing a verified outcome only reads and replaces local journal rows.
   'src/devnet-demo/unpaid-dispatch.mjs': { effect: {}, pure: ['compactUnpaidDispatch', 'unpaidDispatchObserved'] },
   'src/devnet-demo/unpaid-dispatch-store.mjs': { effect: {}, pure: ['saveObservedHistory'] },
@@ -375,7 +377,7 @@ const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
 const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock', 'binding'];
 const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
   'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
-const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'entries', 'get', 'inspectLocks', 'put', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
+const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'compareAndPut', 'entries', 'get', 'inspectLocks', 'put', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
 const JOURNAL_ROOM = ['bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
 const EVIDENCE_JOURNAL_KEY = 'src/dacs/payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal';
 const EVIDENCE_CONSUMER_KEY = 'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer';
@@ -589,6 +591,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
     pure: ['hasIntent', 'readNetworkInfo', 'reconcileApprovals', 'retainedSignedCreate', 'unsignedProof', 'verifyReceipt', 'withheldCreates'] },
   'src/devnet-demo/artifact-projection-check.mjs#createAnchorProjectionChecker': { role: [], effect: {},
     pure: ['domainFromRow', 'projectionAuthentic', 'readCurrentDomain', 'readNetworkInfo', 'rememberKeptDomains', 'rememberSavedDomain', 'sameDomain', 'savedDomainOf', 'verifyReceiptProjection'] },
+  'src/devnet-demo/locked-window.mjs#takeWindow': { role: [], effect: {}, pure: ['completed', 'interrupted', 'isTimeout', 'remember', 'save'] },
   'src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery': { role: [], effect: { resendIfEligible: ['artifactAnchor.resend'] }, pure: ['readBack', 'waitsFor'] },
   'src/devnet-demo/buyer-access.mjs#createOperatorBuyerAccess': { role: [], effect: {}, pure: ['allowsWallet', 'assertRelayWallet', 'assertSellerJob', 'assertSellerWallet', 'assertWallet', 'jobAccess', 'sellerNotice'] },
   'src/devnet-demo/deliverable.mjs#createDevnetPurchasedReportProducer': { role: [], effect: {}, pure: ['()'] },

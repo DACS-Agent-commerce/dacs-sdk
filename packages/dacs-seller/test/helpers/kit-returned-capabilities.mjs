@@ -124,6 +124,7 @@ import { sellerRecordsPurchaseResolver } from '../../src/devnet-demo/seller-purc
 import { testOnlyNodeKey, trustedNodeFor } from './enrollment-signing.mjs';
 import { storageWriteRpcSigner } from '../../src/devnet-demo/storage-write-recovery.mjs';
 import { createWalletJournalRoom } from '../../src/devnet-demo/wallet-journal-room.mjs';
+import { takeWindow } from '../../src/devnet-demo/locked-window.mjs';
 import { createWriteExclusionRule } from '../../src/devnet-demo/write-exclusion.mjs';
 import { createAnchorProjectionChecker } from '../../src/devnet-demo/artifact-projection-check.mjs';
 import { createRetainedCreateRecovery } from '../../src/devnet-demo/retained-create-recovery.mjs';
@@ -405,7 +406,9 @@ export function capabilityBuilders(t) {
     ['src/devnet-demo/storage-write-recovery.mjs#storageWriteRpcSigner', () => storageWriteRpcSigner(signer, seller.claim)],
     ['src/devnet-demo/retained-create-recovery.mjs#createRetainedCreateRecovery', () => createRetainedCreateRecovery({ journal: never('journal'), sourceCapability: {}, runCreate: never('runCreate'),
       stopped: never('stopped'), qualify: never('qualify'), signRpc: never('signRpc'), claim: seller.claim, keyFor: never('keyFor'), projectionAuthentic: never('projectionAuthentic'), lane: 'TEST-lane' })],
-    ['src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom', () => createWalletJournalRoom({ transportJournal: { usage: never('usage') },
+    ['src/devnet-demo/locked-window.mjs#takeWindow', () => takeWindow({ get: async () => undefined, put: never('put'), compareAndPut: async () => {} },
+      'approval', 'a'.repeat(64), { number: 1, hash: 'b'.repeat(64) }, 1, new AbortController().signal)],
+    ['src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom',() => createWalletJournalRoom({ transportJournal: { usage: never('usage') },
       artifactJournal: { usage: never('usage') }, dataDirectory: '/never', artifactKinds: [] })],
     ['src/devnet-demo/write-exclusion.mjs#createWriteExclusionRule', () => createWriteExclusionRule({ hash: 'a'.repeat(64), nonce: 1, readRpc: never('readRpc'), readAccountNonce: never('readAccountNonce') })],
     ['src/util/immutable-readbacks.mjs#createImmutableReadbacks', () => createImmutableReadbacks()],
