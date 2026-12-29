@@ -136,3 +136,91 @@ test('retained settlement of an interrupted release can restart at each wallet w
   w.reopen();
   await verified(world, before, counts);
 });
+
+async function saveCopy(w, tx) {
+  await w.journal.put('devnet/native-transfer/' + tx.hash, {
+    hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx, stage: 'broadcast-started',
+  });
+}
+
+async function lateWithNext(t) {
+  const world = await issued(t), { w, id, tx } = world;
+  const before = approval(w, id);
+  await w.retire(id);
+  w.reopen();
+  w.node.take(tx);
+  const next = w.purchase();
+  await w.submit(next);
+  const later = await w.planOf(next), key = lane(w, later), record = await w.journal.get(key);
+  assert.equal(later.stage, 'verified');
+  return { ...world, next, before, counts: activity(w), async unchanged() {
+    assert.deepEqual(await w.planOf(next), later);
+    assert.deepEqual(await w.journal.get(key), record);
+  } };
+}
+
+for (const when of ['before', 'after']) {
+  test('a signed copy ' + when + ' the late receipt does not strand a later payment guard', async t => {
+    const world = await lateWithNext(t), { w, id, tx, next, before, counts } = world;
+    if (when === 'before') {
+      await saveCopy(w, tx);
+      w.reopen();
+      w.node.listed = false;
+      await w.recheck(id);
+      const denied = await w.planOf(id);
+      assert.equal(denied.stage, 'denied-unsigned');
+      assert.equal(await holdsLane(denied, denied.writer, w.journal, w.source), true);
+      assert.deepEqual(w.events(id, READ), []);
+      w.node.listed = true;
+    }
+    await w.recheck(id);
+    w.reopen();
+    if (when === 'after') await saveCopy(w, tx);
+    await w.recheck(id);
+    w.reopen();
+    await verified(world, before, counts);
+    const saved = await w.planOf(id);
+    assert.deepEqual(saved.anchorReceipt, w.row(id).state.protocol.walletAnchorReceipt);
+    assert.equal(saved.retirement, undefined);
+    await world.unchanged();
+    await guard(w, next);
+  });
+}
+
+for (const path of ['recheck', 'settle']) {
+  test(path + ' repairs a late receipt after stops at both stores', async t => {
+    const world = await lateWithNext(t), { w, id, tx, next, before, counts } = world;
+    await saveCopy(w, tx);
+    const read = () => path === 'recheck' ? w.recheck(id) : w.service.settleRetainedAgreement({ accountId: w.accountId, operationId: id });
+    w.db.exec(`CREATE TRIGGER stop_receipt BEFORE UPDATE ON operations
+      WHEN NEW.id = '${id}' AND json_extract(NEW.state, '$.protocol.walletAnchorReceipt') IS NOT NULL
+      BEGIN SELECT RAISE(ABORT, 'TEST-stop-before-receipt'); END`);
+    await read().catch(error => assert.match(error.message, /TEST-stop-before-receipt/));
+    w.reopen();
+    assert.deepEqual(w.events(id, READ), []);
+    assert.equal((await w.planOf(id)).stage, 'denied-unsigned');
+    w.db.exec('DROP TRIGGER stop_receipt');
+    let stopped = false, committed;
+    w.onPut = (_, row) => {
+      if (row.stage === 'verified') {
+        committed = w.row(id).state.protocol.walletAnchorReceipt?.transactionRef.value;
+        stopped = true;
+        throw new Error('TEST stop before verified');
+      }
+    };
+    await read().catch(error => assert.match(error.message, /TEST stop before verified/));
+    w.onPut = undefined;
+    w.reopen();
+    assert.equal(stopped, true);
+    assert.equal(committed, tx.hash);
+    assert.equal(w.row(id).state.protocol.walletAnchorReceipt.transactionRef.value, tx.hash);
+    const denied = await w.planOf(id);
+    assert.equal(denied.stage, 'denied-unsigned');
+    assert.equal(await holdsLane(denied, denied.writer, w.journal, w.source), true);
+    await read();
+    w.reopen();
+    await verified(world, before, counts);
+    await world.unchanged();
+    await guard(w, next);
+  });
+}

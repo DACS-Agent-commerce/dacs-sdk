@@ -293,6 +293,10 @@ async function readBackSource(source, address, hash, kind) {
 const claimedCreates = new WeakMap();
 const closedByHost = plan => plan?.stage === 'denied-unsigned' && plan.retirement?.reason === 'host-closed-unused';
 
+export async function pendingClosedPlan({ journal }, claim) {
+  return Boolean(claim?.hostDeliveryId && closedByHost(await journal.get('sr2/adapter/' + claim.planId)));
+}
+
 async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, keepHash, signal) {
   const expected = snapshot(intent, fail), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const saved = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
@@ -371,8 +375,8 @@ async function restoredRecord(network, source, plan, signedTransaction, signal) 
   return { lane, stage: 'broadcast-started', hash, nonce: plan.nonce, approved, signedTransaction, signatureDomain };
 }
 
-/** Finish a proven Agreement under its wallet lock using only the signed bytes in dispatch history. */
-export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check }) {
+/** Finish the authenticated CREATE under the wallet lock, rechecking the retained plan and signed bytes. */
+export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check, saveClosed }) {
   const { network, journal, rpcUrl, sourceCapability } = config;
   const { plan, signedProjection, receipt } = claimedCreates.get(found);
   const { lane: laneFor, adapterJournal, exactPut } = planLane(config);
@@ -382,10 +386,10 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
     if (!retained || plan.planId !== claim.planId || canonicalize(retained.plan) !== canonicalize(plan)
       || JSON.stringify(retained.signedProjection) !== JSON.stringify(signedProjection)
       || (plan.stage === 'verified' && (plan.transactionHash !== hash || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(signedProjection)))) fail('journal-error', 'the claimed CREATE changed during readback');
-    const lane = await journal.get(key);
+    // Authenticate a released plan independently of any later wallet lane. Never write that lane back.
+    const released = plan.stage === 'prepared' && plan.retirement?.reason === 'host-closed-unused';
+    const lane = released ? null : await journal.get(key);
     check();
-    // A closed purchase can record its receipt without taking the lane back from a later purchase.
-    if (plan.stage === 'prepared' && plan.retirement?.reason === 'host-closed-unused') return receipt;
     if (lane != null && Object.hasOwn(lane, 'lane') && lane.lane !== expectedLane) fail('journal-error', 'the wallet lane differs from the included CREATE');
     const other = lane && lane.hash !== hash && /^[0-9a-f]{64}$/.test(lane.hash) && Number.isSafeInteger(lane.nonce) && lane.nonce >= 0;
     if (other && plan.stage === 'verified' && lane.nonce > plan.nonce) return receipt;
@@ -400,6 +404,20 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
     await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
     const adopted = staged.get(plan.planId);
     const anchorReceipt = await adapter.write({ ...intent, transactionHash: hash });
+    if (released) {
+      if (!claim.hostDeliveryId || claim.hostDeliveryId !== plan.retirement.mark?.deliveryId) fail('journal-error', 'the saved host release differs');
+      check();
+      const kept = saveClosed(anchorReceipt);
+      if (kept?.transactionRef?.value !== hash) fail('journal-error', 'the purchase did not retain the included CREATE');
+      if (canonicalize(kept) !== canonicalize(anchorReceipt)) {
+        if (await adapter.verifyReceipt({ ...intent, expectedWriter: plan.writer, receipt: kept }) !== 'valid') fail('journal-error', 'the saved CREATE receipt differs');
+        check();
+      }
+      const verified = staged.get(plan.planId);
+      delete verified.retirement;
+      await adapterJournal.put({ ...verified, anchorReceipt: kept });
+      return kept;
+    }
     const accepted = record.stage === 'broadcast-accepted' && !Object.hasOwn(record, 'lane')
       ? { ...record, lane: expectedLane }
       : { ...record, lane: expectedLane, stage: 'broadcast-accepted', anchorReceipt, observation: 'native-read-visible' };
@@ -725,7 +743,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   // Reads a claimed CREATE back from its retained plan alone: it never plans, asks the wallet or sends. A plan that is missing,
   // changed or not issued is indeterminate. `neverSigned` is the wallet's own proof: its row for this request is closed and no signed copy exists.
   // A prepared host request can be visible before the journal records its handoff.
-  async function observe(planId, raw, claim, check) {
+  async function observe(planId, raw, claim, check, saveClosed) {
     const input = snapshot(raw, fail);
     await retryUnproven();
     const plan = await adapter.retainedPlan(planId, input);
@@ -733,7 +751,7 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
       || (plan?.stage === 'denied-unsigned' && closedByHost(await adapterJournal.get(planId))))) {
       const config = { rpcUrl, network, journal, sourceCapability }, found = await readClaimedAgreementCreate(config, input, claim, { now });
       if (!found) return result('indeterminate', { code: 'agreement_delivery_unproven' });
-      const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check });
+      const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check, saveClosed });
       return result(visible, { plan: { ...plan, stage: 'verified', transactionHash: found.txHash }, artifact: input.artifact,
         receipt, signedProjection: claimedCreates.get(found).signedProjection });
     }

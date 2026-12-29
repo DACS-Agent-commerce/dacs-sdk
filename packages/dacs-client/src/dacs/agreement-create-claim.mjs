@@ -27,7 +27,8 @@ const recordedRefusal = (error) => error instanceof OperationError && !awaitsPro
  * read back or proven unsent.
  */
 export const createReadbackDue = ({ status, state }, withdrawn = false) => (withdrawn || status !== 'agreement_pending') && state?.protocol?.walletAnchorClaimed === true
-  && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorReceipt && !state.protocol.walletAnchorFailure;
+  && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorFailure
+  && (!state.protocol.walletAnchorReceipt || (status !== 'agreement_pending' && state.protocol.walletAnchorDelivery === true));
 
 // A saved receipt and a cleared intent each have their own next step. A missing
 // field alone says nothing about whether the wallet signed the request.
@@ -186,9 +187,12 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
       }
     };
   }
+  // Commit the ended purchase first. The wallet can then replace its unused proof without losing the receipt on a stop.
+  const saveClosed = (operation, check) => receipt => saveReceipt(operation, { status: 'native-read-visible', receipt }, { check }).state.protocol.walletAnchorReceipt;
   async function observe(path, operation) {
     if (!path) return { status: 'indeterminate', code: 'this wallet bridge cannot read the claimed CREATE back' };
-    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, readbackClaimOf(operation), progressCheck(operation));
+    const check = progressCheck(operation);
+    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, readbackClaimOf(operation), check, saveClosed(operation, check));
   }
 
   // Read a prepared host claim before resuming the exchange. This call ends at
@@ -221,7 +225,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   // An inconclusive read changes nothing and can be repeated without a wallet or seller request.
   async function readBackClosed(operation, withdrawn = false) {
     let result;
-    try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return operation; }
+    try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return latest(operation); }
     // A stop can close the key request before the rejected purchase can retire
     // its handoff. On ordinary recheck, run the full proof under its Agreement lock.
     if (operation.status === 'agreement_rejected' && result.neverSigned === true
@@ -261,5 +265,5 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
     });
   }
 
-  return { claimOf, soleClaimOf, hostClaimOf, readbackClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt };
+  return { claimOf, soleClaimOf, hostClaimOf, readbackClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt, saveClosed };
 }

@@ -1,7 +1,7 @@
 import { canonicalize, decodeDemosAnchorReceiptProof, demosSignedTransactionProofHash, sha256Hex } from '@kynesyslabs/dacs';
 import { agreementTerms, plainJson } from './purchase-protocol.mjs';
 import { assertRetainedProofUnchanged } from './retained-native-lane-proof.mjs';
-import { settleClaimedAgreementCreate } from './demos-sr2-wallet-bridge.mjs';
+import { pendingClosedPlan, settleClaimedAgreementCreate } from './demos-sr2-wallet-bridge.mjs';
 import { walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { paymentWindow } from './retained-payment-end.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -80,7 +80,8 @@ async function settleSaved(context, { operation, owner, signal, unavailable, ass
 export async function settleAgreement(protocol, request, passiveAnchorRead) {
   const context = contexts.get(protocol);
   const { operation, read, readRows, owner, signal, unavailable, assertPurchaseOpen } = request;
-  if (receiptOf(operation)) return settleSaved(context, request);
+  const repair = context && operation.state.protocol?.walletAnchorReceipt && await pendingClosedPlan(context.walletConfig, context.createClaim.readbackClaimOf(operation));
+  if (receiptOf(operation) && !repair) return settleSaved(context, request);
   if (!context || !['agreement_pending', 'expired', 'cancelled', 'agreement_rejected', 'terms_changed'].includes(operation.status)) return unavailable;
   const { walletConfig, nativePayment, withAgreementLock, createClaim, note, now } = context;
   const snapshot = () => ({ snapshot: canonicalize([readRows().snapshot, createClaim.readbackClaimOf(owner()), createClaim.isWithdrawn(operation)]) });
@@ -97,12 +98,12 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
   const work = () => withAgreementLock(operation.id, async () => {
     assertPurchaseOpen();
     const latest = owner();
-    if (receiptOf(latest)?.transactionRef?.value === txHash) return verified(latest);
+    if (!repair && receiptOf(latest)?.transactionRef?.value === txHash) return verified(latest);
     check();
     const intent = latest.state.protocol.walletAnchor, claim = createClaim.readbackClaimOf(latest);
     let receipt, signedProjection;
     try {
-      receipt = await settleClaimedAgreementCreate(walletConfig, intent, claim, { found: answer.found, signal, now, check });
+      receipt = await settleClaimedAgreementCreate(walletConfig, intent, claim, { found: answer.found, signal, now, check, saveClosed: createClaim.saveClosed(latest, check) });
       if (latest.status === 'agreement_pending' && latest.terms.protocol.sellerAgreementProjection === SELLER_SR2_PUBLIC_PROJECTION) {
         const proof = decodeDemosAnchorReceiptProof(receipt);
         const records = (await walletConfig.journal.entries()).filter(([key, r]) => key.startsWith('sr2/adapter/')
@@ -115,6 +116,7 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
           || demosSignedTransactionProofHash(signedProjection) !== proof.signedTransactionHash) throw new Error('the public signed CREATE differs from the native receipt');
       }
     } catch {
+      if (!repair && receiptOf(owner())?.transactionRef?.value === txHash) return { ...unavailable, operation: owner() };
       check();
       return unavailable;
     }

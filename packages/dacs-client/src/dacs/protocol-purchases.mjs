@@ -47,7 +47,7 @@ import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue, endedCreateHelp, failedCreateHelp } from './agreement-create-claim.mjs';
 import { missingDelivery } from './prepared-create-end.mjs';
-import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { createDemosSr2WalletBridge, createPathOf, pendingClosedPlan, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -2692,7 +2692,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // The rejection is final. A retry can still finish its unsigned handoff proof.
   async function retryRejectedAgreement(operation) {
-    if (operation.status !== 'agreement_rejected' || !walletAvailable || !createReadbackDue(operation)) return;
+    if (operation.status !== 'agreement_rejected' || !walletAvailable || !createReadbackDue(operation) || operation.state.protocol.walletAnchorReceipt) return;
     assertPurchaseOpen();
     const claim = createClaim.soleClaimOf(operation);
     if (!claim || !(await preparedAgreementPlans(walletConfig, buyerClaim(operation))).some(plan =>
@@ -2763,7 +2763,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function readBackOnly(operation) {
     const withdrawn = operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchorClaimed === true
       && db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(operation.id).withdrawn_at !== null;
-    if (createReadbackDue(operation, withdrawn)) return createClaim.readBackClosed(operation, withdrawn);
+    if (createReadbackDue(operation, withdrawn)) {
+      if (operation.state.protocol.walletAnchorReceipt && !await pendingClosedPlan(walletConfig, createClaim.readbackClaimOf(operation))) return operation;
+      return createClaim.readBackClosed(operation, withdrawn);
+    }
     return withdrawn ? operation : createClaim.readBackPrepared(operation, intentFits, note);
   }
 
