@@ -26,10 +26,10 @@ function assertApprovalHold(approval) {
  * Builds the payment-evidence pass over `runCreate` (an issued createSellerCreatePass runCreate) and `adapter` (the client's
  * payment-evidence adapter). Returns a frozen `{ approveAhead, signCreate, approveSendAhead, broadcast, readAccountNonce,
  * readTransactionState }`:
- * - `approveAhead(input, { signal, authorize })` and `approveSendAhead(retained, { signal, authorize })` ask the adapter's
+ * - `approveAhead(input, { signal, authorize, connectionId })` and `approveSendAhead(retained, { signal, authorize })` ask the adapter's
  *   approval outside every pass and resolve its answer (`{ approval }`, or `{ answer }` for bytes it already holds); in a payment
  *   claim the first waits for the order's turn (payment-ask-turns.mjs), the second does not;
- * - `signCreate(input, { signal, approval, authorize, attempt })` resolves `{ signedTransaction, txHash, nonce }` (`attempt` counts the
+ * - `signCreate(input, { signal, approval, authorize, attempt, connectionId })` resolves `{ signedTransaction, txHash, nonce }` (`attempt` counts the
  *   signatures of the record, 1 for the first) and `broadcast(retained, { signal, approval, authorize, jobId })` the adapter's send answer. Each runs the adapter's call once,
  *   in one runCreate pass on the job's lane, with `approval` (the hold) as the pass's approval and `authorize` as its
  *   current-authorization check, which the pass runs again right before the signature or each request;
@@ -56,12 +56,12 @@ export function createPaymentEvidencePass({ runCreate, adapter }) {
       assertAuthorization(authorize);
       return askInTurn(() => askedAhead(signal, authorize, () => adapter.approveAhead(input, { signal, connectionId })));
     },
-    async signCreate(input, { signal, approval, authorize, attempt = 1 } = {}) {
+    async signCreate(input, { signal, approval, authorize, attempt = 1, connectionId } = {}) {
       assertKitOperationAdmitted('paymentEvidence.signCreate');
       assertAuthorization(authorize);
       assertApprovalHold(approval);
       const { operationId, ...suspension } = signOperation(input.logicalAddress, attempt), op = { ...passFor(operationId, `job-${input.jobId}`, authorize, approval), ...suspension };
-      return runCreate(op, () => { signal.throwIfAborted(); return adapter.signCreate(input, { signal, approval }); });
+      return runCreate(op, () => { signal.throwIfAborted(); return adapter.signCreate(input, { signal, approval, connectionId }); });
     },
     async approveSendAhead(retained, { signal, authorize } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveSendAhead');
