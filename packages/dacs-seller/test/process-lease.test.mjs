@@ -8,6 +8,7 @@ import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, symlink, writeFile
 import { syncBuiltinESMExports } from 'node:module';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import Database from 'better-sqlite3';
 import { leaseHolderState, leaseState, PROCESS_LEASE_ID, PROCESS_NAMESPACE, ProcessLeaseError, takeLease } from '../src/dacs/process-lease.mjs';
 import { acquireSellerStateLock, SELLER_STATE_LOCK_FILE, SELLER_STATE_LOCK_REFUSALS } from '../src/devnet-demo/seller-state-lock.mjs';
 
@@ -207,6 +208,18 @@ test('a holder recorded in another PID namespace on this boot is exited when its
   assert.equal(leaseHolderState(dir, sharedPid, { self }), 'exited');
   assert.equal(leaseHolderState(dir, { ...dead, namespace: { ...dead.namespace, ns: elsewhere.ns } }, { self }), 'exited');
   assert.equal(leaseHolderState(dir, { ...live, pid: process.pid, namespace: { ...live.namespace, ns: elsewhere.ns } }, { self }), 'live');
+});
+
+test('a starter still entering the takeover section does not stop another from taking over', async t => {
+  const dir = await directory(t);
+  await deadHolder(t, dir);
+  // Another starter, stopped after the shared lock every SQLite transaction begins with.
+  const other = new Database(join(dir, 'holders', 'takeover.sqlite'));
+  t.after(() => other.close());
+  other.exec('PRAGMA journal_mode=MEMORY; BEGIN; SELECT 1 FROM sqlite_schema');
+  const lock = await acquireSellerStateLock(dir);
+  assert.equal(lock.held(), true);
+  lock.release();
 });
 
 test('leases that cannot be checked are never free', async t => {
