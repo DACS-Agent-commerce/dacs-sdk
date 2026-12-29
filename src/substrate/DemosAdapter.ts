@@ -4788,12 +4788,24 @@ export class DemosAdapter implements SubstrateAdapter {
     const { signal } = req;
     const owner = this.getAddress();
     const key = this.walletQueueKey(owner);
-    const start = (ctx: AnchorContext) =>
-      this.withWriteLease<ProxyFetchResult>(async () => {
+    return queueWalletWrite(key, (turn) => turn, async () => {
+      const context = () => this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+      let ctx: AnchorContext;
+      const cancelled = () => this.fail(ctx ?? context(), "cancelled", "anchor cancelled during DAHR proxy");
+      if (signal?.aborted) throw this.fail(context(), "cancelled", "proxy cancelled in wallet queue");
+      let interrupt!: (error: unknown) => void;
+      const interrupted = new Promise<never>((_, reject) => { interrupt = reject; });
+      const watch = <T>(work: Promise<T>, stage: string) =>
+        this.waitFor(ctx, work, stage).catch(error => { ctx.deadline = 0; interrupt(error); return work; });
+      const abort = () => interrupt(cancelled());
+      signal?.addEventListener("abort", abort, { once: true });
+      const write = this.withWriteLease<ProxyFetchResult>(async () => {
+        ctx = context();
+        if (signal?.aborted) throw cancelled();
         const lease = this.activeWriteLease!;
         const client = this.#requireDemos();
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (client as any).web2.createDahr();
+          const dahr = await watch<any>((client as any).web2.createDahr(), "DAHR setup");
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw
@@ -4804,11 +4816,12 @@ export class DemosAdapter implements SubstrateAdapter {
             await this.signingFence(ctx, lease);
             this.assertMaySign(ctx, lease, client, owner);
             ctx.receipt.state = "broadcast-unknown";
-            const response = await dahr.startProxy({
+            ctx.deadline = performance.now() + DAHR_INCLUSION_TIMEOUT_MS;
+            const response = await watch<any>(dahr.startProxy({
               url: req.url,
               method: req.method ?? "GET",
               options: requestOptions,
-            });
+            }), "DAHR proxy");
             const txRef = typeof response?.txHash === "string" &&
                 response.txHash.length > 0
               ? response.txHash
@@ -4840,14 +4853,10 @@ export class DemosAdapter implements SubstrateAdapter {
         };
       });
 
-    return queueWalletWrite(key, (turn) => turn, async () => {
-      const ctx = this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
-      if (ctx.signal?.aborted) throw this.fail(ctx, "cancelled", "proxy cancelled in wallet queue");
-      const write = start(ctx);
-      // One caller deadline covers lease acquisition, setup, signing and inclusion.
       // Only the underlying write and its cleanup can release the wallet lane.
       return {
-        result: this.waitFor(ctx, () => write.then(({ result }) => result), "DAHR proxy"),
+        result: Promise.race([interrupted, write.then(({ result }) => result)])
+          .finally(() => signal?.removeEventListener("abort", abort)),
         safe: write.then(({ safe }) => safe, () => undefined),
       };
     });

@@ -48,10 +48,15 @@ it.each(["wallet", "lease"] as const)("does not start a proxy when the %s change
 const request = { url: "https://service.invalid" };
 const delay = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
 
-async function timedProxies(firstSetupMs = 0) {
-  const { adapter, proxy, wallet } = await setup(createInMemoryDemosWriteJournal());
+async function timedProxies(firstSetupMs = 0, {
+  journal = createInMemoryDemosWriteJournal(), firstSendMs = 0, inclusionMs = 65_000,
+} = {}) {
+  const { adapter, proxy, wallet } = await setup(journal);
   let block = 0;
-  proxy.mockImplementation(async () => ({ body: "ok", txHash: "tx-" + ++block }));
+  proxy.mockImplementation(async () => {
+    if (!block && firstSendMs) await delay(firstSendMs);
+    return { body: "ok", status: 200, responseHash: "digest", txHash: "tx-" + ++block };
+  });
   Object.assign(adapter.raw, {
     web2: { createDahr: async () => {
       if (!block && firstSetupMs) await delay(firstSetupMs);
@@ -59,7 +64,7 @@ async function timedProxies(firstSetupMs = 0) {
     } },
     nodeCall: async () => ({ state: "included", blockNumber: block }),
     getTxByHash: async (hash: string) => {
-      await delay(65_000);
+      await delay(inclusionMs);
       return { hash, status: "confirmed", blockNumber: block };
     },
     getBlockByNumber: async (number: number) => ({
@@ -88,10 +93,62 @@ it("gives the third proxy its own turn after two 65-second inclusions", async ()
   } finally { vi.useRealTimers(); }
 });
 
+it("starts the proxy clock after another holder releases the wallet lease", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const held = await journal.acquire(key);
+  const { adapter, proxy } = await timedProxies(0, { journal });
+  try {
+    const done = expect(adapter.proxyFetch(request)).resolves.toMatchObject({ body: "ok", anchorTxRef: "tx-1" });
+    await vi.advanceTimersByTimeAsync(125_000);
+    expect(proxy).not.toHaveBeenCalled();
+    await held.release();
+    await vi.advanceTimersByTimeAsync(65_000);
+    await done;
+    expect(proxy).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("cancels the caller while waiting for the lease and never starts its proxy", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const held = await journal.acquire(key);
+  const { adapter, proxy } = await timedProxies(0, { journal });
+  try {
+    const controller = new AbortController();
+    const cancelled = expect(adapter.proxyFetch({ ...request, signal: controller.signal }))
+      .rejects.toMatchObject({ code: "cancelled" });
+    await vi.advanceTimersByTimeAsync(1);
+    controller.abort();
+    await cancelled;
+    await held.release();
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
 it("times out during setup and never signs when setup eventually finishes", async () => {
   const { adapter, proxy } = await timedProxies(120_001);
   try {
     const expired = expect(adapter.proxyFetch(request)).rejects.toMatchObject({ code: "timeout" });
+    await vi.advanceTimersByTimeAsync(120_000);
+    await expired;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).not.toHaveBeenCalled();
+  } finally { vi.useRealTimers(); }
+});
+
+it("includes the signing fence in the setup deadline", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const { adapter, proxy } = await timedProxies(60_000, {
+    journal: { acquire: async input => {
+      const lease = await journal.acquire(input);
+      vi.spyOn(lease, "assertCurrent").mockImplementationOnce(() => delay(60_001));
+      return lease;
+    } },
+  });
+  try {
+    const expired = expect(adapter.proxyFetch(request)).rejects.toMatchObject({
+      code: "timeout", receipt: { state: "not-broadcast", timings: { elapsedMs: 120_000 } },
+    });
     await vi.advanceTimersByTimeAsync(120_000);
     await expired;
     await vi.advanceTimersByTimeAsync(1);
@@ -115,20 +172,93 @@ it.each(["cancelled", "wallet changed"])("never signs a queued proxy if %s", asy
   } finally { vi.useRealTimers(); }
 });
 
-it("charges setup and inclusion to one deadline but holds the wallet through inclusion", async () => {
+it("returns the included answer after 60 seconds of setup and 65 seconds of inclusion", async () => {
   const { adapter, proxy } = await timedProxies(60_000);
   try {
-    const expired = expect(adapter.proxyFetch(request)).rejects.toMatchObject({
-      code: "timeout", receipt: { txRef: "tx-1" },
-    });
+    const settled = vi.fn();
+    const first = adapter.proxyFetch(request);
+    void first.then(settled, settled);
     const next = adapter.proxyFetch(request);
     await vi.advanceTimersByTimeAsync(120_000);
-    await expired;
+    expect(settled).not.toHaveBeenCalled();
     await vi.advanceTimersByTimeAsync(4_999);
+    expect(proxy).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(1);
+    await expect(first).resolves.toMatchObject({
+      body: "ok", status: 200, responseHash: "digest", anchorTxRef: "tx-1",
+    });
+    expect(proxy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(65_000);
+    await expect(next).resolves.toMatchObject({ anchorTxRef: "tx-2" });
+  } finally { vi.useRealTimers(); }
+});
+
+it("gives the send its own time after the signing fence", async () => {
+  const { adapter, proxy } = await timedProxies(60_000, { firstSendMs: 65_000 });
+  try {
+    const done = expect(adapter.proxyFetch(request)).resolves.toMatchObject({ body: "ok", anchorTxRef: "tx-1" });
+    await vi.advanceTimersByTimeAsync(190_000);
+    await done;
+    expect(proxy).toHaveBeenCalledOnce();
+  } finally { vi.useRealTimers(); }
+});
+
+it("bounds the wait for a hash but holds the lease and queue through late inclusion", async () => {
+  const journal = createInMemoryDemosWriteJournal();
+  const acquire = vi.spyOn(journal, "acquire");
+  const { adapter, proxy } = await timedProxies(60_000, { journal, firstSendMs: 120_001 });
+  try {
+    const expired = expect(adapter.proxyFetch(request)).rejects.toMatchObject({
+      code: "timeout", receipt: { state: "broadcast-unknown", timings: { elapsedMs: 180_000 } },
+    });
+    const next = adapter.proxyFetch(request);
+    await vi.advanceTimersByTimeAsync(180_000);
+    await expired;
+    const acquired = vi.fn();
+    const other = journal.acquire(key).then(async lease => {
+      acquired();
+      await lease.release();
+    });
+    await vi.advanceTimersByTimeAsync(65_000);
+    expect(proxy).toHaveBeenCalledOnce();
+    expect(acquire).toHaveBeenCalledTimes(2);
+    expect(acquired).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    await other;
+    expect(proxy).toHaveBeenCalledTimes(2);
+    await vi.advanceTimersByTimeAsync(65_000);
+    await expect(next).resolves.toMatchObject({ anchorTxRef: "tx-2" });
+  } finally { vi.useRealTimers(); }
+});
+
+it("cancels the caller after the hash but keeps the wallet until inclusion", async () => {
+  const { adapter, proxy } = await timedProxies();
+  try {
+    const controller = new AbortController();
+    const cancelled = expect(adapter.proxyFetch({ ...request, signal: controller.signal }))
+      .rejects.toMatchObject({ code: "cancelled", receipt: { txRef: "tx-1" } });
+    const next = adapter.proxyFetch(request);
+    await vi.advanceTimersByTimeAsync(1);
+    controller.abort();
+    await cancelled;
+    await vi.advanceTimersByTimeAsync(64_998);
     expect(proxy).toHaveBeenCalledOnce();
     await vi.advanceTimersByTimeAsync(1);
     expect(proxy).toHaveBeenCalledTimes(2);
     await vi.advanceTimersByTimeAsync(65_000);
-    await next;
+    await expect(next).resolves.toMatchObject({ anchorTxRef: "tx-2" });
+  } finally { vi.useRealTimers(); }
+});
+
+it("times out with the hash after the full 120 seconds for inclusion", async () => {
+  const { adapter, proxy } = await timedProxies(60_000, { inclusionMs: 120_001 });
+  try {
+    const expired = expect(adapter.proxyFetch(request)).rejects.toMatchObject({
+      code: "timeout", receipt: { txRef: "tx-1", timings: { elapsedMs: 180_000 } },
+    });
+    await vi.advanceTimersByTimeAsync(180_000);
+    await expired;
+    await vi.advanceTimersByTimeAsync(1);
+    expect(proxy).toHaveBeenCalledOnce();
   } finally { vi.useRealTimers(); }
 });
