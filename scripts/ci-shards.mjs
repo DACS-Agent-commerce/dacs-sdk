@@ -388,6 +388,7 @@ export const WEIGHTS = {
     "seller-lifecycle-gates.test.mjs": 44.3,
     "seller-listing-resume.test.mjs": 60,
     "seller-lost-writes.test.mjs": 116,
+    "seller-name-reads.test.mjs": 7.5,
     "seller-paid-continuation.test.mjs": 168,
     "seller-open-payments.test.mjs": 1026,
     "seller-payment-evidence-authority.test.mjs": 36.7,
