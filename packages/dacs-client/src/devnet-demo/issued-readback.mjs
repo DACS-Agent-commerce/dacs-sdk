@@ -419,14 +419,15 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot,
   const fail = uncertainty(operation);
   const { rows, laneRow, intents } = snapshot ?? await readTransferRows({ sourceCapability: source, coordinates: coords, fail });
   if (intents.length !== (intent ? 1 : 0) || !pins.pinVersion
-      || !operation.state.protocol.nativePaymentLaneIssued || payerWriteUnread(rows, from, expectedNonce)
+      || !operation.state.protocol.nativePaymentLaneIssued
       || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
   const artifacts = await paymentArtifacts(rows, pins, from);
   if (!artifacts) return null;
   const matches = [...artifacts.values()].filter(({ transaction }) => transaction.content.nonce === expectedNonce);
   if (matches.length !== 1) return null;
   const [{ records, transaction: tx }] = matches, { hash, content } = tx;
-  if (laneRow !== undefined && !earlierPayment(rows, laneRow, coords, pins, hash)) return null;
+  if (laneRow !== undefined && !earlierPayment(rows, laneRow, coords, pins, hash, operation)) return null;
+  if (payerWriteUnread(rows, from, expectedNonce, laneRow)) return null;
   if (!isDeepStrictEqual(records.map(r => r.state), ['signed', 'confirm-started', 'confirm-acknowledged'])
       || records.some(r => r.pinVersion !== pins.pinVersion || r.kind !== 'native' || r.paidWrite !== true)
       || (reportedTxHash && reportedTxHash !== hash) || sha256Hex(JSON.stringify(content)) !== hash
@@ -646,13 +647,14 @@ export function purchaseShowsPayment({ reportedTxHash, observation, nonceFence }
 
 // An observed payment at this number can accompany a failed payment with its own saved end.
 // Other reservations still wait for all writes at or above their number.
-export function payerWriteUnread(rows, payer, expectedNonce) {
+export function payerWriteUnread(rows, payer, expectedNonce, earlier) {
   const ended = rows.find(([key, row]) => key === INTENT_PREFIX + row?.hash && row?.signedTransaction?.content?.from === payer
     && row.signedTransaction.content.type === 'native' && row.signedTransaction.hash === row.hash && row.nonce === expectedNonce
     && row.networkBinding && provedFailure(row) && closedEnd(row))?.[1];
   return rows.some(([key, row]) => {
     const content = row?.signedTransaction?.content;
     if (!key.startsWith('devnet/native-') || content?.from !== payer) return false;
+    if (earlier && (row === earlier || key === INTENT_PREFIX + earlier.hash)) return false;
     if (row.stage === 'failed') return unprovenCreate(row);
     if (row.stage !== 'observed') return true;
     return !(Number(content.nonce) < expectedNonce || (ended && content.type === 'native' && content.nonce === expectedNonce
@@ -774,13 +776,14 @@ export async function readFailedPaymentEnd(source, address, coords, why) {
 
 // Called by cancelNativeTransfer under the payer's lane lock after readback proves the reported transfer ended.
 // A named transaction is checked before the lock. The journal must still name it when we decide.
-export async function unissuedAfterPaymentEnd(sourceCapability, operation, coordinates, { usedByFailure, neverExecuted, consumedByHash, provenConsumer }) {
+export async function unissuedAfterPaymentEnd(sourceCapability, operation, coordinates, { usedByFailure, neverExecuted, consumedByHash, provenConsumer, single }) {
   const { from, expectedNonce, reportedTxHash } = coordinates;
   if (from !== operation.terms.buyer.wallet || (usedByFailure !== true && neverExecuted !== true)) return false;
   const fail = uncertainty(operation), { pins } = sourceCapability;
   try {
     const { rows, intents, laneRow } = await readTransferRows({ sourceCapability, coordinates, fail });
-    if (payerWriteUnread(rows, from, expectedNonce)) return false;
+    if (single && laneRow && !earlierPayment(rows, laneRow, coordinates, pins, reportedTxHash, operation)) return false;
+    if (payerWriteUnread(rows, from, expectedNonce, single && laneRow)) return false;
     const own = intents.find(([key]) => key === INTENT_PREFIX + reportedTxHash)?.[1];
     if (consumedByHash !== undefined && (typeof consumedByHash !== 'string' || !TRANSFER_HASH.test(consumedByHash)
         || consumedByHash === reportedTxHash || provenConsumer !== consumedByHash)) return false;

@@ -1,6 +1,6 @@
 // Journal rows for the buyer's one saved payment. Only passive reads take part in selecting a transfer.
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosAnchorReceiptProof, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
 import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
@@ -8,7 +8,7 @@ import { attachSource } from '../dacs/purchase-completion.mjs';
 import { isRecord } from '../dacs/chain.mjs';
 import { purchaseCommitment, sellerCommitmentWitness } from '../dacs/retained-native-lane-proof.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
-import { fullWindow } from '../wallet/create-end.mjs';
+import { claimForAddress } from '../signatures.mjs';
 import { provenEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { interruptedWithhold, withheldPayments } from './payment-dispatch-proof.mjs';
@@ -81,18 +81,22 @@ const sameBytes = (a, b) => a.nonce === b.nonce && isRecord(a.networkBinding) &&
   && isDeepStrictEqual(a.closing, b.closing) && isDeepStrictEqual(a.failure, b.failure)
   && JSON.stringify(a.signedTransaction) === JSON.stringify(b.signedTransaction);
 
-// A confirmation without a dispatch leaves the previous transfer in the lane.
-export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash) {
-  const { signedTransaction: tx, nonce, receipt: r } = lane, c = tx.content, terms = nativeTransferTerms(c);
+// The verified Agreement CREATE bounds the previous lane. It proves no other write ended.
+export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash, operation) {
+  const { signedTransaction: tx, nonce } = lane, c = tx.content;
+  const { anchorReceipt: receipt, signedProjection: create, hash: agreementHash } = operation.state.protocol.agreement ?? {};
+  let proof;
+  try { proof = decodeDemosAnchorReceiptProof(receipt); } catch { return false; }
+  const number = create?.content?.nonce, saved = rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1];
   if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
-    || c.type !== 'native' || c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs
+    || (c.from_ed25519_address !== undefined && c.from_ed25519_address !== from)
     || tx.signature?.type !== 'ed25519' || typeof tx.signature.data !== 'string' || !tx.signature.data
     || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
-    || !isDeepStrictEqual(rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1], lane)) return false;
-  if (lane.stage === 'failed') return !r && provenEnd(lane, tx, pins, nonce) && fullWindow(lane, tx);
-  return lane.stage === 'observed' && r?.hash === tx.hash && r.nonce === nonce && r.payer === from && r.payee === c.to
-    && r.amount === c.amount && r.network === pins.network && r.chainIdentity === pins.chainIdentity
-    && nonnegative(r.blockNumber) && hashText(r.blockHash);
+    || !isDeepStrictEqual(saved, lane) || JSON.stringify(saved) !== JSON.stringify(lane)) return false;
+  return proof.operation === 'create' && proof.chainIdentity === pins.chainIdentity && receipt.writer === claimForAddress(from)
+    && receipt.contentHash === agreementHash && Number.isSafeInteger(number) && number < expectedNonce && receipt.nonce === String(number)
+    && create.content.from === from && create.hash === receipt.transactionRef.value && sha256Hex(JSON.stringify(create.content)) === create.hash
+    && (nonce < number || (nonce === number && tx.hash === create.hash));
 }
 
 function relevantLane({ intents, laneMatches, laneRow }, coords) {
@@ -121,7 +125,7 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     // A later handoff can occupy the lane while a cancelled payment is confirmed. Both intents must still agree.
     const [key, own] = rows.intents[0] ?? [];
     if (!intent && rows.intents.length === 1 && own.closing && own.closing.stage === undefined
-      && (!coords.reportedTxHash || own.hash === coords.reportedTxHash) && earlierPayment(rows.rows, laneRow, coords, pins, own.hash)) return;
+      && (!coords.reportedTxHash || own.hash === coords.reportedTxHash) && earlierPayment(rows.rows, laneRow, coords, pins, own.hash, operation)) return;
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)

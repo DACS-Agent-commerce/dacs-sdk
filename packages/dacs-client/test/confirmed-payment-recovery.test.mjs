@@ -300,24 +300,29 @@ function registerCases() {
     x.effects([old.hash, row.hash], [old.hash]);
   });
 
-  for (const [why, change] of [
-    ['open', r => { r.stage = 'broadcast-started'; delete r.receipt; }],
+  for (const [why, change, earlier] of [
+    ['open', r => { r.stage = 'broadcast-started'; delete r.receipt; }, true],
     ['unreadable', r => { delete r.signedTransaction; }],
     ['same number', r => { r.nonce = r.signedTransaction.content.nonce = 4; }],
     ['higher number', r => { r.nonce = r.signedTransaction.content.nonce = 5; }],
     ['other network', r => { r.networkBinding.network = 'elsewhere'; }],
     ['other chain', r => { r.networkBinding.chainIdentity = OTHER; }],
     ['other pins', r => { r.networkBinding.pinVersion += '-retired'; }],
-    ['missing receipt', r => { delete r.receipt; }],
-    ['stage without proof', r => { r.stage = 'failed'; delete r.receipt; }],
-  ]) test('a previous lane stays held when ' + why, async t => {
+    ['missing receipt', r => { delete r.receipt; }, true],
+    ['stage without proof', r => { r.stage = 'failed'; delete r.receipt; }, true],
+  ]) test((earlier ? 'a previous lane is unchanged and the payment ends when ' : 'a previous lane stays held when ') + why, async t => {
     const x = await world(t), old = await previous(x, 'included');
     const row = await x.stopped('refused', false, 3, old.p);
     const bad = await x.w.durable.get(x.lane);
     change(bad);
     await x.w.durable.put(x.lane, bad);
     await x.w.durable.put(intent(old.hash), bad);
-    await heldWithoutProof(x, row);
+    if (earlier) {
+      await x.full(row);
+      await x.end(row);
+      assert.deepEqual(await x.w.durable.get(x.lane), bad);
+      assert.deepEqual(await x.w.durable.get(intent(old.hash)), bad);
+    } else await heldWithoutProof(x, row);
     x.effects([old.hash, row.hash], [old.hash]);
   });
 

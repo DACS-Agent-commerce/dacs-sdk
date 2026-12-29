@@ -153,7 +153,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
       const unissued = async () => {
         const checked = await closingBlock(source, operation, coords);
         return checked?.intent === closing.intent && checked.single === closing.single
-          && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true }) && unchanged();
+          && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true, single: closing.single }) && unchanged();
       };
       return source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload, unissued, expiredClaim: closing.expiredClaim });
     });

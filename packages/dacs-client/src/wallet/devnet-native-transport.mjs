@@ -1676,7 +1676,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // Older writers could save the answer on the intent before updating the lane.
   const splitAnswer=(r,latest) => latest?.stage==='broadcast-started' && ['broadcast-accepted','broadcast-answered'].includes(r.stage);
   // Only a matching history supplies the broadcast payment's confirmation height.
-  async function broadcastPayment(r,latest) {
+  async function broadcastPayment(r,latest,stage=r.stage) {
     const tx=r.signedTransaction, hash=r.hash;
     if(latest?.hash!==hash || (latest.stage!==r.stage && !splitAnswer(r,latest)) || latest.nonce!==r.nonce || tx.content.nonce!==r.nonce || tx.signature?.type!=='ed25519' || !tx.signature.data
       || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || latest.networkBinding?.chainIdentity!==pinned.chainIdentity
@@ -1685,12 +1685,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const signed=await unissuedWrite(tx.content.from,hash,records=>{
       const last=records.at(-1)?.state;
       refused=last==='dispatch-withheld';
-      paired=refused || splitAnswer(r,latest) || last==='dispatch-started' || (r.stage!=='broadcast-started' && last==='dispatch-unknown');
+      paired=refused || splitAnswer(r,latest) || last==='dispatch-started' || (stage!=='broadcast-started' && last==='dispatch-unknown');
       if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) {
         if(last!=='dispatch-started' || latest.stage!==r.stage || !interruptedClose(latest,r,pinned,r.nonce)
           || (r.storageWriteReferenceBlock ?? null)!==highestConfirmation(records)) return false;
       }
-      return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),r.stage,{ forWindowProof:true });
+      return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),stage,{ forWindowProof:true });
     });
     return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? { ...signed,refused,paired } : null;
   }
@@ -1719,7 +1719,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const unsentRow=(r) => r.stage==='failed' && (withheldRow(r) || r.failure?.unsent===true);
   const supersededRow=(r) => r.stage==='failed' && r.failure?.supersededByHash!==undefined;
   // Save the closing mark first. A CREATE needs its signed window and a clear address. Record any missing evidence in why.error.
-  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,fresh=false,verify,retirement,why={} }={}) {
+  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,fresh=false,replacing,verify,retirement,why={} }={}) {
     let row=r,saved=null;
     const { content }=row.signedTransaction,native=content.type==='native',reproved=supersededRow(row) || (native && row.stage==='failed' && !unsentRow(row));
     // A row at `failed` frees its lane, so without its own proof it is saved there only when the lane already says so.
@@ -1731,10 +1731,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const unsent=changes.failure?.unsent || unsentRow(row);
       if(unsent && !native && !changes.failure?.unsent && JSON.stringify((await unissuedWrite(address,r.hash))?.signedTransaction)!==JSON.stringify(r.signedTransaction)) return null;
       if((unsent || reproved) && (row.nonce!==content.nonce || row.hash!==row.signedTransaction.hash || sha(JSON.stringify(content))!==row.hash)) return null;
-      const proofRow=broadcast ? await broadcastPayment(row,latest) : row;
+      // A replacement checks the saved pair and original dispatch stage before proving the candidate block.
+      const proofRow=broadcast ? await broadcastPayment(replacing ?? row,latest,replacing?.closing.stage) : row;
       if(!proofRow || (broadcast && content.data?.[1]?.nativeOperation!=='send')) return null;
       const save=async(more) => {
-        const before=row;
+        const before=saved ? row : replacing ?? row;
         row={ ...row,...more };
         if(broadcast && proofRow.paired) {
           // Compare the interrupted pair first, then both copies of each closing mark.
@@ -1921,7 +1922,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(replacement && status?.state==='unknown' && !storageWrite && (ended || r.failure?.unsent===true)
             && r.failure.usedByFailure===undefined && replacement.number===r.closing?.block?.number && replacement.hash!==r.closing.block.hash) {
             const closing={ ...r.closing,block:{ number:replacement.number,hash:replacement.hash } };
-            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ fresh:true,why });
+            const sent=closing.stage!==undefined;
+            if(sent && (!RESENDABLE_STAGES.has(closing.stage) || !latest?.closing?.block)) return pending(r);
+            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ fresh:true,broadcast:sent,replacing:r,why });
             return pending(r);
           }
           if (ended) return finalEnd(r);
