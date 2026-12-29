@@ -44,7 +44,7 @@ async function setup() {
     version: "1.0.0-rc.33", head: 111, status: { state: "unknown" } as unknown, row: null as unknown,
     proofStatus: undefined as unknown, proofBody: undefined as unknown,
     blocks: [] as number[], listed: -1, posts: 0, changed: -1, gap: -1,
-    onRead: (_message: string) => {},
+    onRead: (() => {}) as (message: string) => void,
   };
   const noPost = async () => { node.posts++; throw new Error("read only"); };
   Object.assign(adapter.raw, {

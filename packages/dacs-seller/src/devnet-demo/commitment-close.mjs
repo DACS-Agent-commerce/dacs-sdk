@@ -264,17 +264,21 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
         if (fresh) turn.handoff();
       }
     };
-    const preflight = async (work, onTimeout) => {
-      try { return await turn.read(work, onTimeout); }
-      finally {
-        if (listings.has(tx.hash)) {
-          try { await locked(key, remember); }
-          catch (error) {
-            if (error?.code === 'journal-busy') turn.afterOrders(() => locked(key, remember));
-            throw error;
-          }
-        }
+    // A listing is saved after a read that failed too. When that save fails, its error is the answer.
+    const saveListing = async () => {
+      if (!listings.has(tx.hash)) return;
+      try { await locked(key, remember); }
+      catch (error) {
+        if (error?.code === 'journal-busy') turn.afterOrders(() => locked(key, remember));
+        throw error;
       }
+    };
+    const preflight = async (work, onTimeout) => {
+      let answer;
+      try { answer = await turn.read(work, onTimeout); }
+      catch (error) { await saveListing(); throw error; }
+      await saveListing();
+      return answer;
     };
     const proof = (sent, record, checkpoint, timeoutJournal) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
       onListing: checkpoint && (point => { if (!listings.has(tx.hash)) listings.set(tx.hash, point); }),

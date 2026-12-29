@@ -331,8 +331,9 @@ test('a repeated drop after proof cannot cancel against a conflicting answer for
 
 test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
   const { w, p, node, rows, scope, cancel } = await endedByDrop(t), [lane, saved] = await rows();
-  const { failure, ...open } = lane;
-  await w.durable.put(scope.lane, { ...open, stage: 'broadcast-answered' });
+  const open = { ...lane, stage: 'broadcast-answered' };
+  delete open.failure;
+  await w.durable.put(scope.lane, open);
   node.version = '0.9.8';
   assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
   assert.deepEqual(await rows(), [lane, saved]);
