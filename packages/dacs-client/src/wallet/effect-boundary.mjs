@@ -117,6 +117,12 @@ function operationState(records, operation, pinVersion, stage) {
   return { state: possible ? 'possible' : held ? 'held' : 'signed', signed, passId: open ? signed.passId : `p${signedRecords.length + 1}`, fresh: !open };
 }
 
+// Check the same history before charging a seller CREATE try as we do at dispatch.
+// The caller still has to dispatch through the boundary, which reads it again.
+export function createRecoveryHistoryReady(records, signed, pinVersion) {
+  return signed.kind === 'create' && operationState(records, signed, pinVersion, 'recovery-confirm').state !== 'none';
+}
+
 // Runs the tasks of one key one after another, in call order; a task that fails does
 // not stop the next. An idle key keeps no entry.
 function createKeyedQueue() {

@@ -24,6 +24,7 @@ import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-do
 import { closingVersion } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
+import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
 import { wasNotSent, saveBroadcastRows } from './not-sent-refusal.mjs';
@@ -709,9 +710,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return tx;
   }
   // Read in commit order. A later signature for this publication keeps the earlier bytes on readback.
-  async function currentSellerCreate(tx) {
+  async function currentSellerCreate(tx, recovery) {
     if(!sellerArtifactCreate(tx.content)) return true;
     const records=await createEffectHistory({ journal }).readLane({ lane:lane(tx.content.from) });
+    if(recovery) {
+      // The artifact history used to take the fence must still be the whole operation.
+      const { signed, records:before }=recovery;
+      const current=records.filter(row => row.artifactHash===signed.artifactHash || row.operationId===signed.operationId);
+      if(JSON.stringify(current)!==JSON.stringify(before) || !createRecoveryHistoryReady(current,signed,pinned.pinVersion)) return false;
+    }
     let found=false;
     for(const record of records) {
       if(record.state!=='signed') continue;
@@ -778,6 +785,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
       if(!names(row) || !names(retained)) return unavailable('the lane and intent rows do not name the one retained transaction');
       refuseRetiredPin(row); refuseRetiredPin(retained);
+      if(sellerArtifactCreate(tx.content) && conflictingFirstSend(row,retained)) return unavailable('the lane and intent rows disagree on the first CREATE send time');
       if(!unanswered(row) || !unanswered(retained)) return { status:'earlier-possible',message:'a broadcast answer is retained' };
       // One row at broadcast-started and the other finished as withheld conflict: a reopen keeps rows at broadcast-started as they
       // are, so the withheld row would still say nothing was sent while the bytes are on the wire.
@@ -1246,6 +1254,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // `storageWriteTries` of such a CREATE's row: how often its same bytes were tried again, and when a send or try last started. A
   // row without exactly these two integers has no mark, and its bytes are never sent again.
   const triesOf = ({ storageWriteTries:tries }) => tries && Object.keys(tries).length===2 && [tries.count,tries.lastAt].every((value) => Number.isSafeInteger(value) && value>=0) ? tries : null;
+  const conflictingFirstSend = ({ storageWriteTries:a }, { storageWriteTries:b }) => a?.count===0 && b?.count===0 && a.lastAt!==b.lastAt;
   // When the bytes of a row may go out again: the gap doubles with each try, up to a day. A last time in the future gives now, so
   // that a try can save the new time. Null when they may never go out again, as once they are closed, or the clock gives no valid timestamp.
   const nextTryAt = (row, at = now()) => {
@@ -1615,6 +1624,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
       if(!agreement && r.signedTransaction.content.type!=='native') fail('native_only','the native-only capability does not read or release Agreement CREATE');
       const lostArtifact=sellerArtifactCreate(r.signedTransaction.content);
+      if(lostArtifact && sameLane && kept && conflictingFirstSend(kept,latest))
+        return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,false) };
       const commitment=lostArtifact && r.signedTransaction.content.data[1].metadata.artifactKind==='FinalityCommitmentRecord';
       if(r.failure?.supersededByHash!==undefined && r.signedTransaction.content.type==='storageProgram' && !retirement) {
         const signed=await unissuedWrite(address,hash);
@@ -1763,7 +1774,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if(r.closing!==undefined || latest.closing!==undefined || (!own && !acceptedFirstSend(r))) return pending;
       if(record && (!r.networkBinding || canonicalize(r)!==canonicalize(latest) || (r.storageWriteResends!==undefined && r.storageWriteResends!==0)
         || !Number.isSafeInteger(r.storageWriteReferenceBlock) || r.storageWriteReferenceBlock<0)) return pending;
-      if(own && (r.storageWriteReopened || latest.storageWriteReopened || !await currentSellerCreate(tx))) return pending;
+      if(own && (r.storageWriteReopened || latest.storageWriteReopened || conflictingFirstSend(r,latest) || !await currentSellerCreate(tx))) return pending;
       // The intent row first: it decides, also after a crash between the two.
       const save=async(changes) => { r={...r,...changes}; await retain(intent(hash),r); await retain(lane(address),r); };
       // Payment evidence keeps the same count under a name of its own from its first try on; without it that try is due at once.
@@ -1838,6 +1849,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Dropped seller records repeat the index, number and window checks immediately before broadcast.
           binding=await storageRecoveryBinder.recover(r.networkBinding);
           if(!await absent() || (record && !await unchanged())) return answered('write_not_clearly_unknown');
+          // Recheck under the lane lock after the node reads, before counting or signing a try.
+          if(own && !await currentSellerCreate(tx,{ records,signed })) return pending;
           // Saved before the node is asked to confirm: a crash, a refusal or a lost answer from here on costs one gap, and no other
           // process starts a try in it.
           const tryAt=now();
