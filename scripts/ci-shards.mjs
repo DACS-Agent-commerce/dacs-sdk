@@ -699,6 +699,7 @@ export const WEIGHTS = {
     "test/native-node-fee-view.test.mjs": 1,
     "test/native-payment-evidence-shape.test.mjs": 1,
     "test/native-payment-lane-read.test.mjs": 3,
+    "test/native-payment-pair-dispatch.test.mjs": 3,
     "test/native-recovery-fee-ceiling.test.mjs": 1,
     "test/native-recovery-reservation-crash-cuts.test.mjs": 1,
     "test/native-repeated-confirmation.test.mjs": 1,
