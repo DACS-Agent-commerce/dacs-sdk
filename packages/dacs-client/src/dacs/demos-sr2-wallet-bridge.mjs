@@ -332,6 +332,23 @@ export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sou
   return found;
 }
 
+// A purchase receipt and the wallet observation can have different observation times.
+// Authenticate both against the same claimed plan and its original signed history.
+export async function verifyIssuedAgreement(config, intent, claim, signed, receipts, now) {
+  const retained = await retainedCreate(config, intent, claim);
+  if (!retained || canonicalize(retained.signedProjection) !== canonicalize(signed)) return false;
+  const { plan } = retained;
+  if (plan.stage !== 'verified' || plan.transactionHash !== signed.hash || plan.authorizationMessage !== signed.hash
+    || plan.authorizationProfile !== 'embedded-storage-anchor-create' || canonicalize(plan.authorizedTransaction) !== canonicalize(signed)) return false;
+  const reader = createDemosSr2Adapter({ rpcUrl: config.rpcUrl, sourceCapability: config.sourceCapability, now,
+    journal: createInMemoryDemosSr2Journal([plan]) });
+  for (const receipt of receipts) {
+    if (await reader.verifyReceipt({ receipt, logicalAddress: intent.logicalAddress, artifact: intent.artifact,
+      expectedWriter: intent.writer, artifactKind: 'Agreement', signedProjection: signed }) !== 'valid') return false;
+  }
+  return true;
+}
+
 async function restoredRecord(network, source, plan, signedTransaction, signal) {
   const { hash, signature } = signedTransaction;
   let signatureDomain = BARE_HASH_DOMAIN;

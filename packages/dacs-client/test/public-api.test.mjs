@@ -51,7 +51,7 @@ const ROOT = {
     'createDevnetNativeCommitmentCapability', 'isOfflineWalletAgreement', 'deriveStorageAddress', 'createDemosNetworkBinder', 'assertNodeRpcEndpoint', 'createAuthorityReader', 'createPublicSellerClient',
     'driveCompletedPublicPurchase', 'paymentFeeCeilingOs',
     'createPurchaseOperations', 'isPurchaseOperationId', 'createPurchaseChallenges', 'purchaseApprovalChallengeText', 'createLocalPurchaseAccount', 'readAnchorReservedWriteId', 'agreementRequestHash',
-    'verifyDealPassive', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
+    'verifyDealPassive', 'readPurchaseIssuance', 'withCheckedOperationHistory', 'createKeylessSignedRelayTransport',
     'createBuyerHostInputs', 'openChildApprovalStep', 'openHostApprovalChannel', 'createPaidSendAuthorizer', 'openBuyerEnrollment', 'createDelegatedPurchaseApprovalReader'],
   classes: ['NotConfiguredError', 'OutboundError', 'OperationError', 'NotWiredError', 'StaleProtocolCheck',
     'SellerRefusedError', 'SellerUnavailableError', 'SellerTlsUnusableError', 'DemosSr2BridgeError', 'DemosSr2Error', 'NetworkBindingError', 'BuyerChainReadbackUnsupported', 'WalletFormatError'],
@@ -107,6 +107,7 @@ const modules = {
   "host/delegated-approval-reader.mjs": "createDelegatedPurchaseApprovalReader",
   "wallet/keyless-signed-relay.mjs": "createKeylessSignedRelayTransport",
   "wallet/effect-history.mjs": "withCheckedOperationHistory",
+  "dacs/purchase-issuance.mjs": "readPurchaseIssuance",
   "dacs/purchase-completion.mjs": "PURCHASE_CREATE_CHECKPOINTS",
   "index.mjs": "PAID_WRITE_FEE_CEILING_OS verifyDealPassive"
 };

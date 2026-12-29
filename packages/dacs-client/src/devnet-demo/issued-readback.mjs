@@ -1,11 +1,14 @@
 import { isDeepStrictEqual } from 'node:util';
+import { windowVersion } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, observePayDemTransferCore, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord, nodeProjectedNonce, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { cancelledPaymentsKey, decodeSignedTransaction, nativeTransferTerms, nativeWalletLaneKey, retainedCancellations } from '../wallet/devnet-native-transport.mjs';
 import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
-import { provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
+import { endedWrite, provedCreateEnd, provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
+import { lastRunBlock } from '../wallet/reference-block-window.mjs';
+import { SDK_GAS_OS, signedFeeOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
 import { closedEnd, provenEnd, validClosing } from '../wallet/native-dispatch-history.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
 import { paymentKeyState, paymentLane } from '../wallet/payment-key-end.mjs';
@@ -16,7 +19,10 @@ import { provenUsedNumberContent } from '../wallet/used-number-proof.mjs';
 import { signedTransfersEnded } from './ended-payment-history.mjs';
 import { confirmedOtherReport } from './rejected-payment-report.mjs';
 import { isTransaction, paysHandoff, readIssuedRows, readTransferRows, samePins } from './payment-attribution.mjs';
-import { isWalletLaneKey } from '../wallet/wallet-lane.mjs';
+import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
+import { agreementRequestHash } from '../dacs/agreement-create-delivery.mjs';
+import { isWalletLaneKey, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
+import { ownWalletCall } from '../dacs/own-wallet-delivery.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -25,10 +31,200 @@ const KEPT_HISTORIES = ['signed', 'signed,signed-held'];
 /** The proof of a payment that its host must close before it can be cancelled (paymentToClose). */
 export const CLOSE_REQUIRED = 'close-required';
 
+// A restored record keeps the request itself. The embedded wallet also keeps
+// the exact storage plan and debit it showed the buyer. Check both parts.
+function matchesApproval(approved, requestHash, content) {
+  const { storageAddress, programName, nonce, storageBytes, storageFeeOs: fee, exactCreate, exactStorageBytes, data, debit, ...request } = approved;
+  if (agreementRequestHash(request) !== requestHash) return false;
+  if (isDeepStrictEqual(approved, request)) return true;
+  const op = request.transaction.content.data[1], cost = storageFeeOs(op.data);
+  const fees = content.transaction_fee;
+  const networkFeeOs = signedFeeOs(fees.network_fee), rpcFeeOs = signedFeeOs(fees.rpc_fee), additionalFeeOs = signedFeeOs(fees.additional_fee);
+  if ([networkFeeOs, rpcFeeOs, additionalFeeOs].includes(null)) return false;
+  const total = cost + SDK_GAS_OS + BigInt(networkFeeOs) + BigInt(rpcFeeOs) + BigInt(additionalFeeOs);
+  return storageAddress === content.to && programName === op.programName && nonce === content.nonce
+    && exactCreate === JSON.stringify(op) && exactStorageBytes === JSON.stringify(op.data) && data === JSON.stringify(content.data)
+    && storageBytes === Buffer.byteLength(exactStorageBytes) && fee === String(cost)
+    && isDeepStrictEqual(debit, { storageFeeOs: fee, gasOs: String(SDK_GAS_OS), networkFeeOs, rpcFeeOs, additionalFeeOs, totalOs: String(total) });
+}
+
+// A used number does not retire another hash. For a failed inclusion the node
+// can record a consumed nonce and a null closing block. Reuse requires the window.
+async function earlierEnd(source, row, nonce) {
+  const { signedTransaction: tx, failure, closing } = row, c = tx.content;
+  if (!windowVersion(closing?.build) || !failure || failure.supersededByHash !== undefined || failure.withheld || failure.unsent
+    || c.nonce < 1 || c.nonce > nonce || (c.nonce === nonce && failure.usedByFailure === true) || row.nonce !== c.nonce
+    || row.receipt || sha256Hex(JSON.stringify(c)) !== tx.hash) return false;
+  if (c.type === 'storageProgram') return endedWrite(source, tx);
+  if (c.type !== 'native' || !provenEnd(row, tx, source.pins, c.nonce)) return false;
+  if (failure.usedByFailure === true) return provedFailure(row);
+  if (Object.hasOwn(failure, 'usedByFailure') ? !provedFailure(row) : failure.blockHash !== undefined) return false;
+  if (Object.hasOwn(row, 'storageWriteReferenceBlock')
+    && (!Number.isSafeInteger(row.storageWriteReferenceBlock) || row.storageWriteReferenceBlock < 0)) return false;
+  const last = lastRunBlock(c.reference_block, row.storageWriteReferenceBlock);
+  return last !== null && closing.block.number >= last;
+}
+
+// A destination has its own key-call row, separate from the signed wallet lane.
+// Match this purchase's call to its signed bytes. Any other call needs its own end.
+function readableCall(key, row, pins, signed, claim, intents, calls) {
+  const { from: address, to } = signed.content;
+  const nativeAddress = JSON.parse(key.slice(key.indexOf('[')))[3];
+  const lane = keyCallLane({ ...pins, address, nativeAddress });
+  if ((key !== lane && key !== walletLaneKey(lane)) || typeof nativeAddress !== 'string' || !/^stor-[0-9a-f]{40}$/.test(nativeAddress)
+    || calls.has(lane) || typeof row.requestHash !== 'string' || !TRANSFER_HASH.test(row.requestHash)) return false;
+  calls.add(lane);
+  const own = nativeAddress === to;
+  if (own !== (row.requestHash === claim.requestHash)) return false;
+  if (row.stage === 'key-closed') return !own && Object.keys(row).length === 2;
+  if (row.stage !== 'key-called' || !row.requestId || typeof row.hash !== 'string' || !TRANSFER_HASH.test(row.hash)
+    || !ownWalletCall(row, ['stage', 'requestHash', 'requestId', 'hash', 'nonce', 'referenceBlock'], true, true)) return false;
+  const intent = intents.get(INTENT_PREFIX + row.hash);
+  const tx = own ? signed : intent?.signedTransaction;
+  const content = tx ? tx.content : JSON.parse(row.contentJson);
+  if (content.type !== 'storageProgram' || content.from !== address || content.to !== nativeAddress
+    || content.network !== pins.network || content.chainIdentity !== pins.chainIdentity
+    || (tx && tx.hash !== row.hash) || sha256Hex(JSON.stringify(content)) !== row.hash
+    || (Object.hasOwn(row, 'contentJson') && row.contentJson !== JSON.stringify(content))
+    || (Object.hasOwn(row, 'nonce') && row.nonce !== content.nonce)
+    || (Object.hasOwn(row, 'referenceBlock') && row.referenceBlock !== content.reference_block)) return false;
+  if (own) return !Object.hasOwn(row, 'closing');
+  if (!intent) return provedCreateEnd(row);
+  if (intent.stage === 'failed') {
+    // The intent must also pass earlierEnd in the source scan.
+    return !Object.hasOwn(row, 'closing') || (provedCreateEnd(row) && row.closing.build === intent.closing?.build
+      && isDeepStrictEqual(row.closing.block, intent.closing.block));
+  }
+  if (Object.hasOwn(row, 'closing') || !samePins(intent.networkBinding, pins)) return false;
+  const r = intent.receipt;
+  return intent.stage === 'observed' && intent.hash === row.hash && intent.nonce === content.nonce
+    && r?.hash === row.hash && r.nonce === content.nonce && r.payer === address && r.payee === nativeAddress
+    && r.network === pins.network && r.chainIdentity === pins.chainIdentity && Number.isSafeInteger(r.blockNumber) && TRANSFER_HASH.test(r.blockHash);
+}
+
+// The wallet and transport can keep several copies of a CREATE. Each required
+// record must independently name the same signed bytes and inclusion.
+async function issuedOrder(sourceCapability, issuance, forPayment) {
+  const { walletConfig, operation, claim, signedLane, closedKey, unclaimed, now } = issuance;
+  const { id: operationId, terms, state: { protocol: p } } = operation;
+  const { wallet } = terms.buyer, { jobId } = terms.protocol, { pins } = sourceCapability;
+  const { signedProjection: signed, anchorReceipt, hash: agreementHash } = p.agreement;
+  const { hash, content } = signed, { nonce } = claim;
+  if (!TRANSFER_HASH.test(hash) || content.type !== 'storageProgram' || content.from !== wallet || content.nonce !== nonce
+    || content.to !== claim.nativeAddress || content.data[1].data.jobId !== jobId || sha256Hex(JSON.stringify(content)) !== hash) return null;
+  const lane = walletLane({ ...pins, address: wallet }), walletKey = walletLaneKey(lane);
+  const nativeKey = nativeWalletLaneKey(pins, wallet), intentKey = INTENT_PREFIX + hash;
+  const planKey = 'sr2/adapter/' + claim.planId;
+  const fail = uncertainty(operation);
+  const snapshots = new Map(), receipts = [anchorReceipt];
+  const bound = binding => samePins(binding, pins) && binding.bindingId === sourceCapability.transportBinding.bindingId
+    && binding.endpoint === pins.endpoint && binding.transportAuthority === pins.transportAuthority;
+  if (p.walletAnchorReceipt) receipts.push(p.walletAnchorReceipt);
+  const relay = () => readRelayLane({ sourceCapability, signedLane, operation, fail });
+  relay();
+  const prefix = lane.slice(0, -1) + ',', calls = new Set(), ended = new Map();
+  let history = false, intents;
+  for (const journal of new Set([sourceCapability.journal, walletConfig.journal])) {
+    const rows = structuredClone(await journal.entries()), entries = new Map(rows);
+    if (journal === sourceCapability.journal) intents = entries;
+    if (entries.size !== rows.length) return null;
+    snapshots.set(journal, rows);
+    const required = [];
+    if (journal === walletConfig.journal) required.push(planKey, walletKey);
+    if (journal === sourceCapability.journal) {
+      required.push(nativeKey, intentKey);
+      if (closedKey) required.push(closedKey.key);
+    }
+    for (const key of required) if (!entries.get(key) || !isDeepStrictEqual(await journal.get(key), entries.get(key))) return null;
+    for (const [key, row] of rows) {
+      if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))) {
+        if (!isDeepStrictEqual(row, await journal.get(key)) || !readableCall(key, row, pins, signed, claim, intents, calls)) return null;
+        continue;
+      }
+      if (key.startsWith('devnet/payment-key/')) {
+        if (!row?.operationId) return null;
+        if (row.operationId === operationId || row.createHash === hash || key === closedKey?.key) {
+          if (key !== closedKey?.key || !isDeepStrictEqual(row, closedKey.row)) return null;
+        }
+        continue;
+      }
+      if (key === 'devnet/transfer-claims/' + lane && !isDeepStrictEqual(row,
+        { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [] })) return null;
+      if (key.startsWith('sr2/adapter/')) {
+        if (key === planKey) {
+          if (row.planId !== claim.planId || row.stage !== 'verified' || row.transactionHash !== hash || row.hash !== agreementHash
+            || row.writer !== p.walletAnchor.writer || row.logicalAddress !== claim.logicalAddress
+            || !isDeepStrictEqual(row.authorizedTransaction, signed)) return null;
+        } else if (row?.logicalAddress === claim.logicalAddress || row?.transactionHash === hash) return null;
+        continue;
+      }
+      const tx = row?.signedTransaction, c = tx?.content;
+      if (![walletKey, nativeKey, intentKey].includes(key)) {
+        if (key.startsWith('devnet/native-') || isWalletLaneKey(key) || tx) {
+          if (!c?.from || !Number.isSafeInteger(c.nonce) || tx.hash !== row.hash || row.hash === hash || c.data?.[1]?.data?.jobId === jobId) return null;
+          if (c.from === wallet && row.stage === 'failed') {
+            if (key !== INTENT_PREFIX + row.hash || !isDeepStrictEqual(row, intents.get(key))
+              || !isDeepStrictEqual(row, await journal.get(key)) || !await earlierEnd(sourceCapability, row, nonce)) return null;
+            ended.set(row.hash, tx);
+          } else if (c.from === wallet && (c.nonce >= nonce || row.stage !== 'observed')) return null;
+        }
+        continue;
+      }
+      if (row.hash !== hash || row.nonce !== nonce || !isDeepStrictEqual(tx, signed)) return null;
+      if (key === walletKey) {
+        if ((row.networkBinding && !bound(row.networkBinding)) || row.lane !== lane || row.stage !== 'broadcast-accepted' || row.observation !== 'native-read-visible'
+          || !matchesApproval(row.approved, claim.requestHash, content)) return null;
+        if (!isDeepStrictEqual(row.anchorReceipt, anchorReceipt)) receipts.push(row.anchorReceipt);
+      } else {
+        const r = row.receipt;
+        if (row.stage !== 'observed' || !bound(row.networkBinding) || r.hash !== hash || r.nonce !== nonce
+          || r.payer !== wallet || r.payee !== content.to || r.amount !== content.amount || r.network !== pins.network
+          || r.chainIdentity !== pins.chainIdentity || r.blockHash !== anchorReceipt.blockRef.id
+          || r.blockNumber !== Number(anchorReceipt.blockRef.height)) return null;
+      }
+    }
+    const { records, signed: copies } = await readTransferHistory({ sourceCapability: { pins, journal: { entries: () => rows } },
+      coordinates: { from: wallet }, fail });
+    const hashes = new Set(copies.map(({ record }) => record.artifactHash));
+    if (records.some(r => !hashes.has(r.artifactHash) || (r.kind === 'native' && r.operationId === operationId))) return null;
+    for (const { record, transaction } of copies) {
+      const c = transaction.content;
+      if (c.from !== wallet || !Number.isSafeInteger(c.nonce) || sha256Hex(Buffer.from(record.bytes, 'base64')) !== record.artifactHash) return null;
+      if (ended.has(transaction.hash)) {
+        if (record.pinVersion !== pins.pinVersion || !isDeepStrictEqual(transaction, ended.get(transaction.hash))
+          || record.kind !== (c.type === 'native' ? 'native' : 'create')) return null;
+        continue;
+      }
+      if (c.nonce < nonce && c.data?.[1]?.data?.jobId !== jobId) {
+        const prior = intents.get(INTENT_PREFIX + transaction.hash);
+        if (prior?.stage !== 'observed' || !isDeepStrictEqual(prior.signedTransaction, transaction)) return null;
+        continue;
+      }
+      if (record.kind === 'native' || record.pinVersion !== pins.pinVersion || !isDeepStrictEqual(transaction, signed)) return null;
+      history = true;
+    }
+  }
+  if (!history || !await verifyIssuedAgreement(walletConfig, p.walletAnchor, claim, signed, receipts, now)) return null;
+  if (unclaimed) {
+    const { coordinates } = unclaimed, { key } = paymentLane(sourceCapability, coordinates.payload.content);
+    if (intents.has(key) || await sourceCapability.journal.get(key) != null) return null;
+    const payerNonce = nonceFromNode(await sourceNode(sourceCapability)('getAddressNonce', { address: wallet }));
+    const decision = await decideWalletRelease({ sourceCapability, signedLane, operation, payerNonce, ...unclaimed });
+    if (decision.proof !== 'nothing-signed') return null;
+  }
+  for (const [journal, rows] of snapshots) if (!isDeepStrictEqual(rows, await journal.entries())) return null;
+  relay();
+  if (!forPayment) return { agreementCreate: { status: 'on-chain', txHash: hash, nonce },
+    payment: { status: closedKey || unclaimed ? 'proven-unsent' : 'never-issued' } };
+  return { status: 'readback-only', noResend: true, records: [{ status: 'finalized', observation: 'native-read-visible',
+    hash, operationId, purchaseId: operationId, wallet, jobId, nonce, agreementHash }] };
+}
+
 // Inspect only original signed CREATEs already retained by this source.
 // Adapter reads authenticate the projection, transaction and inclusion block.
 // No binding/readback lane is used: those lanes persist their observations.
-export async function readIssuedArtifacts({sourceCapability,writer,jobId,unknownOnly=false}) {
+export async function readIssuedArtifacts({sourceCapability,writer,jobId,unknownOnly=false,forPayment=false,issuance}) {
+  if (forPayment || issuance) return issuance ? issuedOrder(sourceCapability, issuance, forPayment) : null;
   const address=`0x${writer.slice('did:demos:agent:'.length)}`;
   const projections = new Map();
   for (const [key, value] of await sourceCapability.journal.entries()) {
