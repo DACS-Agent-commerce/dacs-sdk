@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { address, confirmedLine, pins, shop } from './helpers/commitment-close-world.mjs';
+import { address, confirmedLine, lane, pins, shop } from './helpers/commitment-close-world.mjs';
 
 function deadline(t) {
   const { setTimeout } = globalThis;
@@ -75,6 +75,46 @@ for (const sent of [false, true]) {
     assert.equal(await s.completeNext('Deliverable'), true);
   });
 }
+
+test('one changed closing block between retiring the transfer and the lane leaves the proof intact', async () => {
+  const s = shop(6, true), sweep = s.open();
+  const { node, source, artifacts, first } = s;
+  const history = () => [...source].filter(([key]) => key.startsWith('eb/'));
+  const before = structuredClone(history());
+  await sweep();
+  const failure = { supersededByHash: sha256Hex('other'), blockNumber: 101 };
+  for (const key of [first.transfer, lane]) source.set(key, { ...source.get(key), stage: 'failed', failure });
+  node.head = 117;
+  await sweep();
+  assert.equal(s.stopped(), true);
+  assert.equal(s.saved.at(-1), first.transfer);
+  const proof = source.get(first.transfer).commitmentClose;
+  assert.equal(proof.proven, true);
+  assert.deepEqual(source.get(lane).failure, failure);
+
+  let changed = false;
+  node.editBlock = (block, locked) => {
+    if (locked && block.number === proof.closingBlock.number && !changed) {
+      block.hash = sha256Hex('replacement');
+      changed = true;
+    }
+  };
+  await s.open()();
+  assert.equal(changed, true);
+  assert.deepEqual(artifacts.get(first.key).commitmentClose, proof);
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.ended(), undefined);
+  const observed = { disposition: 'pending', tries: { count: 1, nextAt: 1 } };
+  assert.equal(await s.recovery().resendIfEligible(first.hash, first.tx, observed, { resend: true }), false);
+
+  await s.open()();
+  assert.deepEqual(source.get(lane).commitmentClose, proof);
+  assert.equal(s.ended(), first.intent.input.artifact.agreementHash);
+  assert.equal(s.held().state, 'free');
+  assert.equal(s.saved.filter(key => key === 'approval').length, 1);
+  assert.deepEqual(history(), before, 'no new signature or dispatch');
+  assert.equal(await s.completeNext('Deliverable'), true);
+});
 
 test('a different row at the locked restart is left intact for the next pass', async t => {
   const expire = deadline(t), s = shop(0, true);
