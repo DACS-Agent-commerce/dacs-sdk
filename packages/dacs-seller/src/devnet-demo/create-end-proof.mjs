@@ -44,7 +44,7 @@ export async function proveCreateEnded({ source, row, signed, address }) {
     if (row.hash !== hash || sha256Hex(JSON.stringify(content)) !== hash) throw new Error('the retained CREATE hash differs');
     // Both binding reads and the full window share one deadline under the publication locks.
     await resolveWithDeadline(({ signal }) => proveNeverExecuted({
-      hash, nonce: content.nonce, signedReference: content.reference_block ?? null, referenceBlock: row.storageWriteReferenceBlock,
+      sellerWrite: true, hash, nonce: content.nonce, signedReference: content.reference_block ?? null, referenceBlock: row.storageWriteReferenceBlock,
       closingBlock: row.closing.block, address, pins, reads: reads(signal), signal, progressJournal: source.journal,
     }), { timeoutMs: 30_000 });
   } catch (cause) {

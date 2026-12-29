@@ -176,6 +176,28 @@ test('a failed proof save after rollback still asks for approval and leaves the 
   assert.deepEqual(s.counts(), counts(3, 1));
 });
 
+test('a drop that becomes pending during approval blocks replacement until the locked check also clears', async t => {
+  const { s, db, hashes } = await order(t, 1);
+  const [hash] = hashes;
+  let state = 'dropped', pendingReads = 0;
+  s.chain.reply = (message, data) => {
+    if (message !== 'getTransactionStatus' || data.hash !== hash) return undefined;
+    if (state === 'pending') pendingReads++;
+    return { result: 200, response: { state }, extra: null, require_reply: false };
+  };
+  s.approval.script.push(() => { state = 'pending'; });
+  assert.equal(await s.ask(), HELD);
+  assert.ok(pendingReads > 0);
+  assert.deepEqual(liveRow(db), { tx_hash: hash, nonce_free: 0 });
+  assert.deepEqual(s.counts(), counts(1));
+  state = 'dropped';
+  assert.equal(await s.ask(), 'submitted');
+  assert.equal(await s.ask(), 'recorded');
+  assert.deepEqual(s.counts(), counts(2, 1));
+  assert.notEqual(s.chain.broadcasts[1].hash, hash);
+  assert.deepEqual(s.records(), [s.chain.broadcasts[1].hash]);
+});
+
 test('a saved live proof leaves the number and live row held until approval', async t => {
   const { s, db, hashes } = await order(t, 2);
   s.approval.script.push('refuse');

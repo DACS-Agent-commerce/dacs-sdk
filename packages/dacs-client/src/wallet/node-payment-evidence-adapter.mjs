@@ -541,9 +541,9 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // Returns the proof that the retained bytes can never be executed, after the reservation holding them, if any, ended; throws the
   // missing part otherwise. The reservation is read before the chain, so one changed meanwhile, by a send for example, is kept.
-  async function endIfNeverExecuted(asked, signal, readbackCode) {
+  async function endIfNeverExecuted(asked, signal, readback) {
     const retained = await retainedFor(asked), holding = await reservationHolding(retained), tx = parseKept(retained, holding);
-    const { held, closing } = await closingStateFor(holding, tx, readbackCode, signal);
+    const { held, closing } = await closingStateFor(holding, tx, readback, signal);
     const { connectionId } = await owner.getContext();
     const { numberUsedBy, proof } = await verifyNeverExecuted(tx, closing, signal, held?.active.signed.referenceBlock);
     const atAddress = await addressWrite(tx, signal, connectionId);
@@ -558,7 +558,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       return { state: 'applied' };
     } catch (cause) {
       if (![NOT_EXECUTED, READBACK_UNVERIFIED].includes(cause?.code)) throw cause;
-      try { return await endIfNeverExecuted(asked, signal, cause.code); } catch (missing) {
+      try { return await endIfNeverExecuted(asked, signal, cause); } catch (missing) {
         throw refuse(cause.code, new AggregateError([cause, missing], 'the chain shows neither an execution nor that there can be none', { cause: missing }));
       }
     }

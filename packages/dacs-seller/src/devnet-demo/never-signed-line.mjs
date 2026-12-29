@@ -20,7 +20,7 @@
 import { realpathSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { EXECUTION_WINDOW_BLOCKS, FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT, REFERENCE_BLOCK_WINDOW_RULES, SAFETY_MARGIN_BLOCKS, StorageWriteFateError, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, includedInBlock, knownNode, onStorageWriteChain,
-  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
+  proveNeverExecuted, resolveOwnedStorageProgram, rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce, usedAccountNumber, windowVersion, writesSameLogicalAddress } from '@kynesyslabs/dacs/substrate';
 import { signedContentOf } from '@kynesyslabs/dacs-client/node-wallet';
 import { createDemosPublicChainReader } from '@kynesyslabs/dacs-client/substrate/demos';
 import { classifyDispatchHistory, createEffectHistoryReader, nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
@@ -233,7 +233,7 @@ async function endUnused({ line, progressJournal, locked, timeoutProgress, signe
   }
   if (signed) {
     const fresh = locked || content.artifactKind === 'FinalityCommitmentRecord';
-    await proveNeverExecuted({ fresh, timeoutProgress, progressJournal, hash: signed.hash, signedReference: signed.content.reference_block, referenceBlock: signed.confirmed,
+    await proveNeverExecuted({ sellerWrite: true, fresh, timeoutProgress, progressJournal, hash: signed.hash, signedReference: signed.content.reference_block, referenceBlock: signed.confirmed,
       nonce: content.nonce, create: signed.content.data[1], closingBlock, address, pins, reads: reads.fateOn(closingBlock, fresh), signal });
     return { outcome: 'released', reason: 'never-executed', says: `The chain proves that CREATE ${signed.hash} can never run. The entry is released.` };
   }
@@ -273,7 +273,7 @@ async function endByHash({ line, progressJournal, locked, timeoutProgress, saved
     return { ...held(head + PROOF_BLOCKS), closingBlock: await closingBlockOn(reads, connection, build, head) };
   }
   if (head < closingBlock.number + PROOF_BLOCKS) return held(closingBlock.number + PROOF_BLOCKS);
-  await proveNeverExecuted({ fresh: locked, timeoutProgress, progressJournal, hash, nonce: content.nonce, signedReference: content.reference_block, referenceBlock: confirmed, closingBlock, address, pins, reads: reads.fateOn(closingBlock, locked), signal });
+  await proveNeverExecuted({ sellerWrite: true, fresh: locked, timeoutProgress, progressJournal, hash, nonce: content.nonce, signedReference: content.reference_block, referenceBlock: confirmed, closingBlock, address, pins, reads: reads.fateOn(closingBlock, locked), signal });
   return { outcome: 'released', reason: 'never-executed', numberUsed: true, says: `the chain proves that the transaction ${hash} signed for it can never run: every block from ${content.reference_block} to ${closingBlock.number + PROOF_BLOCKS} was read and none shows it. The entry is released. Its account number was used by another transaction.` };
 }
 
@@ -578,7 +578,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
           checked, checkpoint, build, pins, verify, signal })) return wait('reading confirmed blocks');
         if (timeoutProgress?.previous || timeoutProgress?.witness) return wait('prior window changed or listed this commitment');
       } else {
-        await proveNeverExecuted({ fresh: checkpoint === undefined, timeoutProgress, hash, nonce, signedReference: reference, referenceBlock, closingBlock: start,
+        await proveNeverExecuted({ sellerWrite: true, fresh: checkpoint === undefined, timeoutProgress, hash, nonce, signedReference: reference, referenceBlock, closingBlock: start,
           address, pins, signal, reads: reads.fateOn(closingBlock, checkpoint === undefined) });
       }
     } catch (error) {
@@ -611,8 +611,9 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
     const status = await reads.fate.call('getTransactionStatus', { hash }, signal);
     if (status?.result !== 404 || !(decodeDemosUnknownTransactionStatus(status)?.checkedThroughBlock >= head)) doubts.push(status);
     const body = await reads.fate.call('getTxByHash', { hash }, signal);
-    // As in the shared proof, both answers name the height they searched, and it covers the opening head.
-    if (status?.result !== 404 || body?.result !== 404 || !storageWriteAbsentThrough(status, body, head)) return wait('commitment not proven absent, awaiting readback');
+    // The body search must cover the opening head even when the node still reports a drop.
+    const absent = status?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(status, body, head);
+    if (!absent && !sellerWriteDroppedThrough(status, body, head)) return wait('commitment not proven absent, awaiting readback');
     if (await reads.accountNumber() !== number) return wait('chain observation changed');
     if (extended) await verify();
     else {

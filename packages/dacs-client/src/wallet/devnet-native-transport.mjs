@@ -22,7 +22,7 @@ import { withSourceReadLock } from './read-queue.mjs';
 import { createRequestChainChecks } from './request-chain-check.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
-import { closingVersion } from '@kynesyslabs/dacs/substrate';
+import { closingVersion, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
@@ -632,10 +632,22 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     return answer.response;
   };
-  const readStatus = async (hash, options) => {
+  const readStatus = async (hash, options, sellerRow) => {
     const answer = await raw({ method:'nodeCall', params:[{ message:'getTransactionStatus', data:{ hash } }] }, {}, options);
     if (decodeDemosUnknownTransactionStatus(answer) !== null) return { state:'unknown' };
     if (answer?.result !== 200 || answer.response?.state === 'unknown') fail('upstream_unavailable', 'the pinned node did not return a usable observation');
+    // Only the seller CREATE closing path asks this question. The resend path still needs its own positive drop.
+    if (sellerRow?.hash === hash && answer.response?.state === 'dropped') {
+      const last = lastRunBlock(sellerRow.signedTransaction.content.reference_block, sellerRow.storageWriteReferenceBlock);
+      const head = await node('getLastBlockNumber',{});
+      if (last !== null && Number.isSafeInteger(head) && head >= last) {
+        const info = await node('getNetworkInfo',{});
+        if (!['room-1','room-10'].includes(referenceBlockWindow(info).rule)) return answer.response;
+        if (sellerRow.closing?.block && sellerRow.closing.build !== closingVersion(info)) return answer.response;
+        const body = await raw({ method:'nodeCall', params:[{ message:'getTxByHash', data:{ hash } }] });
+        if (sellerWriteDroppedThrough(answer,body,head)) return { state:'unknown' };
+      }
+    }
     return answer.response;
   };
   const reviewedReads = {};
@@ -1712,7 +1724,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return saved;
       }
       if(broadcast && !latest.closing?.block) await retain(lane(address),row);
-      await proveNeverExecuted({ hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
+      await proveNeverExecuted({ sellerWrite:sellerArtifactCreate(content),hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
         address,pins:pinned,reads:fateReads(failedBody,row.closing.build),signal:closing.signal });
       const other=native ? null : await writeAtAddress(() => readProgram(content.to),{ hash:row.hash,storageAddress:content.to });
       if(other?.sameLogicalAddress) throw unproven(`the storage address of the signed write ${row.hash} has the program of ${other.numberUsedBy ?? 'another write'}, so it stays held`);
@@ -1739,7 +1751,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const changes={ stage:'failed',failure:{ unsent:true },...(sellerArtifactCreate(unissued.signedTransaction.content) ? { storageWriteTries:{ count:0,lastAt:now() } } : {}) };
         const binding=await binder.bind();
         if(changes.storageWriteTries) {
-          const status=await readStatus(hash);
+          const status=await readStatus(hash,undefined,unissued);
           if(verifiedInclusion(status)) {
             const receipt=await inclusionReceipt(address,hash,unissued,binding,status);
             await retain(intent(hash),{ ...unissued,stage:'observed',receipt,networkBinding:binding });
@@ -1780,7 +1792,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
-        const status=await readStatus(hash);
+        const status=await readStatus(hash,undefined,lostArtifact ? r : undefined);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);

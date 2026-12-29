@@ -52,7 +52,7 @@ const MISSING = {
   'a block of the window that lists the write': [(node, tx) => { node.block = block(BLOCK, [node.hash, tx.hash]); }],
   'the last block is not confirmed yet': [(node) => { node.head = PROVEN - 1; }],
   'a pending write': [(node) => { node.ownStatus = envelope(200, { state: 'pending' }, ''); }],
-  'a dropped write': [(node) => { node.ownStatus = envelope(200, { state: 'dropped' }, ''); }],
+  'a dropped write with a stale body lookup': [(node) => { node.ownStatus = envelope(200, { state: 'dropped' }, ''); node.ownBody = notFound(PROVEN - 1); }],
   'an included write': [(node) => { node.ownStatus = envelope(200, { state: 'included', blockNumber: BLOCK }, ''); node.ownBody = envelope(200, null, null); }, 'readback_unverified'],
   'a write recorded as failed': [(node) => { node.ownStatus = envelope(200, { state: 'failed' }, ''); }, 'upstream_unavailable'],
   'a status with one more member': [(node) => { node.ownStatus = envelope(200, { state: 'unknown', code: 1 }, ''); }, 'upstream_unavailable'],
@@ -96,6 +96,12 @@ test('whatever the node shows at its number, each missing part of its own proof 
   const node = complete();
   assert.deepEqual(await prove(c, tx, node.hash), released(tx), 'the same write with nothing missing');
   for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure], ['failed', OVER]);
+});
+
+test('a dropped seller CREATE with a current body miss ends only after its complete window, even at a used number', async t => {
+  const { c, tx, node } = await lostCreate(t);
+  node.ownStatus = envelope(200, { state: 'dropped' }, '');
+  await assertReleased(c, tx, node, 'a dropped write');
 });
 
 test('an absent body needs a searched height to end the write, whatever the other transaction is', async (t) => {
@@ -231,6 +237,17 @@ async function retainedPayment(t) {
   await keepSentPayment(c, tx);
   return { c, tx, node: usedNumber(c) };
 }
+test('a dropped buyer payment stays held even after the seller proof would otherwise have cleared it', async t => {
+  const { c, tx, node } = await retainedPayment(t);
+  node.head = LAST_RUN;
+  assert.equal((await prove(c, tx, node.hash)).disposition, 'pending');
+  node.head = PROVEN;
+  node.ownStatus = envelope(200, { state: 'dropped' }, '');
+  await assertHeld(c, tx, node.hash, 'dropped buyer payment');
+  node.ownStatus = undefined;
+  assert.deepEqual(await prove(c, tx, node.hash), released(tx));
+});
+
 test('the payment proof reads the payment itself and its blocks, and neither the other transaction nor the account number', async (t) => {
   const { c, tx, node } = await retainedPayment(t);
   Object.assign(node, { number: 0 });

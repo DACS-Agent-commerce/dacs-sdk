@@ -99,6 +99,84 @@ for (const { title, before, sent, sends, prove } of WAYS) {
   });
 }
 
+test('a drop before the last executable block leaves the original record free to land in that block', async () => {
+  const { chain, wallet, kept, state, counts } = await signedOnce({ before: dropped });
+  chain.reply = droppedStatus(kept.txHash);
+  chain.head = CLOSE_AT - 1;
+  assert.deepEqual(await state(), PENDING);
+  assert.equal((await wallet.reservation()).active.signed.closed, undefined);
+  assert.deepEqual(chain.makeBlock([kept.txHash]).executed, [kept.txHash]);
+  chain.later();
+  chain.reply = () => undefined;
+  assert.deepEqual(await state(), { state: 'applied' });
+  assert.deepEqual(chain.programs(evidenceOf('a').logicalAddress), [kept.txHash]);
+  assert.deepEqual([counts(), settlements(wallet, 'spent'), settlements(wallet, 'released')], [{ signatures: 1, sends: 1 }, 1, 0]);
+});
+
+for (const variant of ['body present', 'stale search', 'extra status field', 'extra body field', '0.9.8', 'unknown build']) {
+  test(`a drop cannot close the evidence write with ${variant}`, async () => {
+    const chain = evidenceChain({ rule: variant === '0.9.8' ? 'old' : 'new' }), wallet = evidenceAdapter({ chain });
+    const kept = await wallet.adapter.signCreate(evidenceOf('a'));
+    dropped(chain);
+    assert.equal(await outcome(wallet.adapter.broadcast(kept)), 'accepted');
+    const drop = droppedStatus(kept.txHash), before = await wallet.reservation();
+    chain.reply = (message, data) => {
+      if (message === 'getNetworkInfo' && variant === 'unknown build') return otherInfo;
+      const status = drop(message, data);
+      if (status && variant === 'extra status field') status.response.hash = kept.txHash;
+      if (message !== 'getTxByHash' || data.hash !== kept.txHash) return status;
+      if (variant === 'body present') return { result: 200, response: chain.broadcasts[0], extra: null, require_reply: false };
+      if (variant === 'stale search' || variant === 'extra body field') {
+        const extra = { reason: 'not_found', checkedThroughBlock: chain.head };
+        if (variant === 'stale search') extra.checkedThroughBlock--;
+        else extra.unexpected = true;
+        return { result: 404, response: null, extra, require_reply: false };
+      }
+      return undefined;
+    };
+    for (const height of [CLOSE_AT, OVER]) {
+      chain.head = height;
+      assert.deepEqual(await wallet.adapter.readTransactionState(kept), PENDING);
+      assert.deepEqual(await wallet.reservation(), before);
+    }
+    assert.deepEqual([wallet.signatures, chain.broadcasts.length, wallet.approval.settlements.length], [1, 1, 0]);
+  });
+}
+
+for (const change of ['pending', 'body present', 'listed hash']) {
+  test(`a drop cannot end a closed write when the window proof finds ${change}`, async () => {
+    const { chain, wallet, kept, state, counts } = await signedOnce({ before: dropped });
+    const drop = droppedStatus(kept.txHash);
+    chain.reply = drop;
+    chain.head = CLOSE_AT;
+    assert.deepEqual(await state(), PENDING);
+    const closed = await wallet.reservation();
+    assert.equal(closed.active.signed.closed.block.number, CLOSE_AT);
+    chain.head = OVER;
+    let scanned = false, changed = false;
+    chain.reply = (message, data) => {
+      if (message === 'getBlockByNumber') {
+        if (data.blockNumber === OVER) scanned = true;
+        if (change === 'listed hash' && data.blockNumber === REFERENCE + 1) {
+          changed = true;
+          return { result: 200, require_reply: false, extra: null, response: { number: data.blockNumber, status: 'confirmed',
+            hash: chain.blockHash(data.blockNumber), content: { previousHash: chain.blockHash(data.blockNumber - 1), ordered_transactions: [kept.txHash] } } };
+        }
+      }
+      if (scanned && data.hash === kept.txHash && (change === 'pending' && message === 'getTransactionStatus'
+          || change === 'body present' && message === 'getTxByHash')) {
+        changed = true;
+        return { result: 200, require_reply: false, extra: null, response: change === 'pending' ? { state: 'pending' } : chain.broadcasts[0] };
+      }
+      return drop(message, data);
+    };
+    assert.deepEqual(await state(), PENDING);
+    assert.equal(changed, true);
+    assert.deepEqual(await wallet.reservation(), closed);
+    assert.deepEqual([counts(), settlements(wallet, 'released')], [{ signatures: 1, sends: 1 }, 0]);
+  });
+}
+
 test('another order signs at the freed number by the same proof, without a separate read of the ended write', async () => {
   const r = await signedOnce({ before: dropped });
   r.chain.head = CLOSE_AT;

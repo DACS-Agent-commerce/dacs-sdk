@@ -120,6 +120,8 @@ export interface StorageWriteClosingBlock {
 }
 
 export interface StorageWriteFateInput {
+  /** Only a seller's own storage write can use a drop with a searched, missing body in its signed window. */
+  readonly sellerWrite?: boolean;
   /** Read every height again except an explicitly authorized timeout prefix. Compare with retained blocks. */
   readonly fresh?: boolean;
   /** A locked signed scan may resume only a previously timed-out fresh read. */
@@ -245,7 +247,11 @@ function absentThrough(status: unknown, transaction: unknown, throughBlock: numb
     return false;
   }
   const legacyNotFound = rpcEnvelope(transaction, 400, null) && transaction.response === "error";
-  const searchedNotFound = isRecord(transaction) &&
+  return (allowHeightless && legacyNotFound) || searchedNotFound(transaction, throughBlock);
+}
+
+function searchedNotFound(transaction: unknown, throughBlock: number | undefined): boolean {
+  return isRecord(transaction) &&
     transaction.response === null &&
     rpcEnvelope(
       transaction,
@@ -257,7 +263,13 @@ function absentThrough(status: unknown, transaction: unknown, throughBlock: numb
         isNonNegativeBlockNumber(throughBlock) &&
         extra.checkedThroughBlock >= throughBlock,
     );
-  return (allowHeightless && legacyNotFound) || searchedNotFound;
+}
+
+/** Paired replies for the same seller hash. A drop is a node-local observation, never a proof by itself. */
+export function sellerWriteDroppedThrough(status: unknown, transaction: unknown, head: number): boolean {
+  return rpcEnvelope(status, 200, (extra: unknown) => extra === null || extra === "") &&
+    hasOwnMembers(status.response, ["state"]) && status.response.state === "dropped" &&
+    searchedNotFound(transaction, head);
 }
 
 // What the two replies about a write lack to show its absence through block `head`, for the reason of a held write.
@@ -353,6 +365,7 @@ export function proveNeverExecuted(input: StorageWriteFateInput): Promise<Storag
 
 /** Journal recovery can retain checked blocks under its wallet lease. */
 export async function checkStorageWriteFate({
+  sellerWrite,
   fresh,
   timeoutProgress,
   progressJournal,
@@ -687,8 +700,9 @@ export async function checkStorageWriteFate({
     // starts at the anchor and repeats the whole close and both hash reads.
     completedWindow = retry;
     const own = await ownReplies(listing, end, head);
-    const unknown = listing.length === 0 && absentThrough(own.status, own.body, head, false);
-    if (!unknown) completedWindow = undefined;
+    const absent = listing.length === 0 && absentThrough(own.status, own.body, head, false);
+    if (!absent) completedWindow = undefined;
+    const unknown = absent || (listing.length === 0 && sellerWrite === true && sellerWriteDroppedThrough(own.status, own.body, head));
     signal.throwIfAborted();
     if (!unknown && (knownNode(atStart.version)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
       blocks.forget();
