@@ -1,0 +1,189 @@
+// One buyer transfer and two orders at the same price, over the production seller host. The transfer pays the order whose
+// settlement it is; only while that order keeps it can the other order be proven unpaid.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { join } from 'node:path';
+import Database from 'better-sqlite3';
+import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
+import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
+import { buyer } from './helpers/protocol-fixture.mjs';
+
+// Loaded after the world, whose purchase switch the product must see.
+const { networkInfo, recordedReads } = await import('../../dacs-client/test/helpers/tp1-node-fixture.mjs');
+const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import('../src/dacs/wallet-transactions.mjs');
+const { agreementTerms, deliverableAddress } = await import('../src/dacs/purchase-protocol.mjs');
+const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
+const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
+
+const HOUR = 3_600_000, COMMITTED = 2, PAID = 20, MARK = 200, SELLER_BLOCK = 1000;
+const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');
+const response = value => jsonResponse(ok(value));
+
+// The buyer's account in full: an Agreement CREATE for each order, then the transfer.
+async function twoOrders(t) {
+  const agreements = new Map(), wallet = [];
+  let artifacts, pins, tick, paidAt, markTime, sellerAt;
+  const every = globalThis.setInterval;
+  t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
+    if (ms === 60_000) tick = callback;
+    return every(callback, ms, ...args);
+  });
+  const r = await resumeHostWorld(t, {
+    deadlineSecAfterCommit: 1800,
+    afterFinalize({ session }, members) {
+      artifacts = session.artifactJournal;
+      pins = session.transport.pins;
+      const anchor = members.agreementAnchor;
+      return { ...members, agreementAnchor: { ...anchor, async readAgreement(query) {
+        const answer = await anchor.readAgreement(query), { logicalAddress } = query;
+        if (answer.disposition !== 'present') return answer;
+        if (!agreements.has(logicalAddress)) {
+          const nonce = wallet.length + 1, programName = logicalToStorageProgramName(logicalAddress);
+          const storageAddress = deriveStorageAddress(buyer.address, programName, nonce, '');
+          const { content } = buildStorageProgramCreatePayload({ from: buyer.address, storageAddress, programName, logicalAddress,
+            signedListing: answer.artifact, nonce, timestamp: r.clock.now() });
+          const tx = signedTransaction(signedCreateContent({ ...content, network: pins.network, chainIdentity: pins.chainIdentity },
+            { referenceBlock: 1, addressLast: true }), sign);
+          agreements.set(logicalAddress, tx);
+          wallet.push(nodeTransactionAnswer(tx, { blockNumber: 1 }));
+        }
+        const tx = agreements.get(logicalAddress);
+        answer.native.nativeAddress = tx.content.to;
+        answer.native.txRef = { kind: 'storage-program', address: tx.content.to, writeTxHash: tx.hash };
+        return answer;
+      } } };
+    },
+  });
+  let { blockOf } = r.node;
+  Object.defineProperty(r.node, 'blockOf', { get: () => tx => Math.max(COMMITTED, blockOf(tx)), set: value => { blockOf = value; } });
+  r.node.head = COMMITTED;
+  const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'));
+  t.after(() => db.close());
+  const [paid, other] = [resumeJob(231), resumeJob(232)];
+  r.node.blockAt = r.clock.now();
+  for (const job of [paid, other]) {
+    const { status, body } = await r.commit(job);
+    assert.equal(status, 200, JSON.stringify(body));
+  }
+  const terms = agreementTerms(r.world.driver.state(paid).agreement);
+  assert.equal(agreementTerms(r.world.driver.state(other).agreement).price.amountOs, terms.price.amountOs);
+  markTime = terms.deadline;
+  r.clock.advance(terms.deadline - 1000 - r.clock.now());
+  // The driver adds each order's commitment evidence to its payment requests here. Its own transfer has no account
+  // number edit, so the orders report the complete signed send below instead.
+  await r.world.payShared([{ jobId: paid }, { jobId: other }]);
+  paidAt = r.clock.now();
+  const send = signedTransaction(nativePaymentContent({ from: buyer.address, to: terms.payee, amount: terms.price.amountOs,
+    nonce: wallet.length + 1, timestamp: paidAt }), sign);
+  wallet.push(nodeTransactionAnswer(send, { blockNumber: PAID }));
+
+  // The node's answers for the buyer's account; `all` adds its number, its history and every block of the proof.
+  const reads = all => r.world.addReply(({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    const own = wallet.find(tx => tx.hash === data?.hash);
+    if (own && message === 'getTransactionStatus') return response({ state: 'included', blockNumber: own.blockNumber });
+    if (own && message === 'getTxByHash') return response(own);
+    if (all && message === 'getNetworkInfo') return jsonResponse(networkInfo({ version: '1.0.0-rc.33', room10: true, reportedHeight: r.node.head }));
+    if (all && message === 'getAddressNonce' && data.address === buyer.address) return response(wallet.length);
+    if (all && message === 'getTransactionHistory' && data.address === buyer.address) return response([...wallet].reverse().slice(data.start, data.start + data.limit));
+    if (message !== 'getBlockByNumber' || !(data.blockNumber > 0)) return undefined;
+    const number = data.blockNumber;
+    if (number === SELLER_BLOCK) {
+      // The seller's later writes, in the form of the recorded node block.
+      const { response: block } = JSON.parse(recordedReads.reads.find(read => read.message === 'getBlockByNumber').rawAnswer);
+      const written = [...r.node.applied.values()].filter(tx => r.node.blockOf(tx) === number).map(tx => tx.hash);
+      sellerAt ??= r.clock.now();
+      return response({ ...block, number, hash: r.node.blockHash(number), content: { ...block.content, timestamp: Math.floor(sellerAt / 1000),
+        previousHash: r.node.blockHash(number - 1), ordered_transactions: written } });
+    }
+    if (!all && number !== PAID) return undefined;
+    const listed = wallet.filter(tx => tx.blockNumber === number).map(tx => tx.hash);
+    if (number === COMMITTED) listed.push(...[...r.node.applied.values()].filter(tx => r.node.blockOf(tx) === number).map(tx => tx.hash));
+    const time = number < COMMITTED ? r.node.blockAt - 1000 : number === COMMITTED ? r.node.blockAt : number <= PAID ? paidAt : markTime;
+    return response({ number, status: 'confirmed', hash: r.node.blockHash(number), validation_data: { simulated: true }, content: {
+      timestamp: Math.floor(time / 1000), previousHash: number === 1 ? pins.chainIdentity : r.node.blockHash(number - 1), ordered_transactions: listed } });
+  });
+  const proof = async job => (await artifacts.entries()).find(([key, row]) => key.startsWith('demo/artifact/')
+    && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === job)[1].unpaidClose;
+  const admittedAt = job => JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job).record).admittedAt;
+  return {
+    r, paid, other, txHash: send.hash, reads, proof,
+    retired: job => db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(job) ?? 0,
+    live: job => db.prepare("SELECT count(*) FROM kit_allocations WHERE jobId = ? AND state = 'live'").pluck().get(job),
+    delivered: job => r.broadcasts(job, deliverableAddress(job)).length,
+    report: job => r.send(paths.payments, job, { jobId: job, txHash: send.hash, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }),
+    sweep: () => sweepCommitments(artifacts),
+    // The closing mark after the deadline, then its whole window.
+    async mark() {
+      r.clock.advance(markTime - r.clock.now());
+      r.node.head = MARK;
+      await sweepCommitments(artifacts);
+      assert.equal((await proof(other))?.closingBlock?.number, MARK);
+      r.node.head += 16;
+    },
+    // The passes of a running seller once the orders may give back their places.
+    async afterHour() {
+      r.clock.advance(Math.max(admittedAt(paid), admittedAt(other)) + HOUR - r.clock.now());
+      // The delivered order is read again, so the node is past the seller's writes for it.
+      r.node.head = SELLER_BLOCK + 16;
+      await sweepCommitments(artifacts);
+      await tick();
+      await tick();
+    },
+  };
+}
+
+test('one payment for two orders at the same price delivers once and returns the unpaid place after its own proof', async t => {
+  const f = await twoOrders(t), { r, paid, other } = f;
+  let remove = f.reads(true);
+  await f.mark();
+  // No order has the transfer yet, so it can still pay either one.
+  await f.sweep();
+  for (const job of [paid, other]) {
+    assert.equal((await f.proof(job)).digest, undefined);
+    assert.deepEqual([f.retired(job), f.live(job)], [0, 1]);
+  }
+  remove();
+  remove = f.reads(false);
+  const answer = await f.report(paid);
+  assert.deepEqual([answer.status, answer.body.delivery?.status], [200, 'delivered'], JSON.stringify(answer.body));
+  assert.equal(answer.body.settlementId, 'demos:' + f.txHash);
+  remove();
+  assert.equal((await f.proof(other)).digest, undefined);
+  assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
+
+  await r.restart();
+  remove = f.reads(true);
+  const effects = r.effects(), approvals = r.approvals();
+  await f.afterHour();
+  assert.match((await f.proof(other)).digest ?? 'held', /^[0-9a-f]{64}$/);
+  assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
+  assert.equal((await f.proof(paid)).digest, undefined);
+  assert.deepEqual([r.effects(), r.approvals()], [effects, approvals], 'the proof signs and sends nothing');
+  remove();
+
+  // The transfer stays with the first order, also for a report after the place was given back.
+  f.reads(false);
+  const late = await f.report(other);
+  assert.notEqual(late.body.delivery?.status, 'delivered');
+  assert.notEqual(late.body.status, 'payment-evidenced');
+  assert.deepEqual([f.delivered(paid), f.delivered(other), r.effects()], [1, 0, effects]);
+});
+
+test('a contested settlement of the other order keeps the unpaid place at the same price', async t => {
+  const f = await twoOrders(t), { r, paid, other } = f;
+  let remove = f.reads(false);
+  assert.equal((await f.report(paid)).status, 200);
+  remove();
+  remove = f.reads(true);
+  await r.world.contestSettlement(paid);
+  await f.mark();
+  await f.afterHour();
+  assert.equal((await f.proof(other)).digest, undefined);
+  assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
+  remove();
+  assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
+});
