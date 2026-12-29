@@ -17,7 +17,7 @@ import { activeRig, committedRigInclusion, rememberNetwork } from '../util/netwo
 // here authenticates real validator signatures, consensus, fees or finality.
 import {
   canonicalize, contentHash, isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
-  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof,
+  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof, demosReceiptMatchesProjection,
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
@@ -610,16 +610,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (artifactKind !== undefined && native.metadata.artifactKind !== artifactKind) contradict('the authenticated CREATE binds another artifact kind');
     if (deliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(deliveryBinding)) contradict('the authenticated CREATE binds another delivery scope');
     if (exactHash(artifact) !== exactHash(record.artifact)) contradict('the authenticated CREATE holds another artifact');
-    // observedAt is the original observation, not this reauthentication's
-    // wall clock: only a copy's observation time changes. Every other field
-    // must match fresh inclusion/native facts. It is the reader's own clock,
-    // which can be behind the chain, so it is not compared with the block's time.
+    // Keep the original reader's observation time, which can precede the block timestamp.
     const evidence = { ...record.demosEvidence, nativeRead: { ...record.demosEvidence.nativeRead, observedAt: receipt.observedAt } };
     if (!demosWriteEvidenceBindsReceiptContent(evidence, logicalAddress, receiptContentHash)) contradict('the authenticated CREATE binds another content hash');
-    // The rest of the receipt (block, proof hashes, nonce) is compared with
-    // fresh node facts that are not signed: a difference is not established.
+    // Every other field must match the fresh facts, allowing only later signatures on the same block.
     const reprojection = demosWriteEvidenceToAnchorReceipt({ logicalAddress, contentHash: receiptContentHash, writer: expectedWriter, evidence });
-    return canonicalize(reprojection) === canonicalize(receipt) && record.receipt.nativeAddress === receipt.nativeAddress
+    return demosReceiptMatchesProjection(receipt, reprojection, proof.finalityProofHash, evidence.finalityProof)
+      && record.receipt.nativeAddress === receipt.nativeAddress
       ? { verdict: 'valid', nativeAddress: record.receipt.nativeAddress, txHash: record.receipt.transactionRef.value, artifactHash: contentHash(record.artifact) }
       : unestablished;
   }

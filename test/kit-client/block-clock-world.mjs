@@ -18,8 +18,9 @@ const kindOf = ({ content }) => (content.type === 'storageProgram' ? content.dat
  * ms pass for everyone until that block is shown. `clocks({ count, polls })` gives how many ms the buyer's and the seller's clock are ahead
  * of the chain's at that moment: `count(kind)` is the number of transactions sent so far, `polls` the buyer's delivery polls so far.
  * `startMs` is how long before the purchase the Listing was published, by the chain's time.
+ * `observeBlock` can update a block answer before it leaves the simulated node.
  */
-export async function buyByBlocks(t, { early = () => 0, wait = () => 0, clocks = () => ({}), startMs = 0, maxPolls = MAX_POLLS } = {}) {
+export async function buyByBlocks(t, { early = () => 0, wait = () => 0, clocks = () => ({}), startMs = 0, maxPolls = MAX_POLLS, observeBlock } = {}) {
   const world = await createPaidWorld(t, { seams }), prior = world.node.intercept, forward = world.options.fetchImpl;
   const count = (kind) => world.node.broadcasts.filter((tx) => kindOf(tx) === kind).length;
   // Both sides read the world's one clock; what it shows depends on which side reads it. The buyer runs inside `buyerSide`.
@@ -27,7 +28,7 @@ export async function buyByBlocks(t, { early = () => 0, wait = () => 0, clocks =
   let chainMs = world.wall.offsetMs + startMs;
   const chainNow = () => T0 + chainMs;
   Object.defineProperty(world.wall, 'offsetMs', { get: () => chainMs + (clocks({ count, polls: world.active.length })[buyerSide.getStore() ?? 'seller'] ?? 0) });
-  const blocks = new Map(), stamps = new Map(), answers = [];
+  const blocks = new Map(), stamps = new Map(), kinds = new Map(), answers = [];
   const watched = async (url, init) => {
     const response = await forward(url, init);
     if (new URL(url).pathname.endsWith('/sessions/commands')) {
@@ -46,6 +47,7 @@ export async function buyByBlocks(t, { early = () => 0, wait = () => 0, clocks =
       const tx = data.response.data.transaction, first = !blocks.has(tx.hash);
       if (first) {
         blocks.set(tx.hash, blocks.size + 2);
+        kinds.set(blocks.get(tx.hash), kindOf(tx));
         stamps.set(blocks.get(tx.hash), Math.floor((chainNow() - early(kindOf(tx))) / 1000));
       }
       const response = await prior(row);
@@ -58,7 +60,10 @@ export async function buyByBlocks(t, { early = () => 0, wait = () => 0, clocks =
     const response = await world.node.fetch(row.url, { method: 'POST', body: JSON.stringify(row.body), headers: { ...row.headers, [INNER]: '1' } });
     world.node.calls.splice(world.node.calls.findIndex((call) => call.headers[INNER]), 1);
     const answer = await response.json();
-    if (message === 'getBlockByNumber') answer.response.content.timestamp = stamps.get(data.blockNumber);
+    if (message === 'getBlockByNumber') {
+      answer.response.content.timestamp = stamps.get(data.blockNumber);
+      observeBlock?.(answer.response, kinds.get(data.blockNumber), count);
+    }
     else if (answer.response?.blockNumber !== undefined) answer.response.blockNumber = blocks.get(data.hash);
     return jsonResponse(answer);
   };

@@ -21,8 +21,8 @@ import { operatorBuyerAccessConfig } from './buyer-access.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { runAheadOperation } from './create-operation.mjs';
 import { keepVetCleanupReads } from './vet-cleanup-read.mjs';
-import { canonicalize, contentHash, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
-import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
+import { canonicalize, contentHash, demosReceiptMatchesProjection, isCanonicalJobId, logicalToStorageProgramName, sha256Hex, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
+import { createDemosSr2Adapter, createInMemoryDemosSr2Journal, DEMOS_SR2_FIXTURE_RECEIPT, demosSr2TxRef } from '../dacs/demos-sr2-adapter.mjs';
 import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { createAnchorProjectionChecker, keptCreates, projectionShapeAdmitted, savedSignatureDomainEntries, sdkSignedCandidate } from './artifact-projection-check.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -383,17 +383,27 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       if(cacheable&&verdict==='invalid') immutable.delete(cacheKey);
       return {status:verdict==='indeterminate'?'indeterminate':'rejected',reason:`native demo receipt is ${verdict}`,noResend:true};
     }
-    const complete={...retained,stage:'verified',hash,receipt:clone(record.receipt),signedProjection:projection};
-    // Only a filed CREATE keeps its original receipt. An active refresh must be durable before it can be cached.
+    // A later signature must leave the verified journal receipt and its cache key unchanged.
+    let receipt=record.receipt;
+    if(retained.stage==='verified'&&retained.receipt&&record.demosEvidence?.finalityProofHash
+      &&['demos-bft-write-proof-v1',DEMOS_SR2_FIXTURE_RECEIPT.evidenceKind].includes(receipt.evidence.kind)) {
+      const saved=JSON.parse(Buffer.from(retained.receipt.evidence.value,'base64url').toString('utf8'));
+      if(saved.finalityProofHash!==record.demosEvidence.finalityProofHash) {
+        if(!demosReceiptMatchesProjection(retained.receipt,receipt,saved.finalityProofHash,record.demosEvidence.finalityProof))
+          fail('invalid','saved receipt differs from current authenticated evidence');
+        receipt=retained.receipt;
+      }
+    }
+    const complete={...retained,stage:'verified',hash,receipt:clone(receipt),signedProjection:projection};
     const key=keyFor(input.logicalAddress);
     try { await journal.put(key,complete); }
     catch(error) {
       if(retained.stage!=='verified'||!['journal-key-exists','journal-capacity'].includes(error?.code)
         ||!journal.usage?.(()=>null).rows.some(row=>row.key===key&&row.archived===true)) throw error;
     }
-    const result={status:'present',artifact:clone(record.artifact),receipt:clone(record.receipt),signedProjection:projection,demosEvidence:clone(record.demosEvidence),
-      ref:{anchor:{kind:'storage-program',locator:input.logicalAddress},contentHash:input.receiptContentHash,signer:claim},txRef:demosSr2TxRef(record.receipt),noResend:true};
-    if(cachedKinds.has(input.artifactKind))immutable.put(cacheScope(input,projection,record.receipt),result);
+    const result={status:'present',artifact:clone(record.artifact),receipt:clone(receipt),signedProjection:projection,demosEvidence:clone(record.demosEvidence),
+      ref:{anchor:{kind:'storage-program',locator:input.logicalAddress},contentHash:input.receiptContentHash,signer:claim},txRef:demosSr2TxRef(receipt),noResend:true};
+    if(cachedKinds.has(input.artifactKind))immutable.put(cacheScope(input,projection,receipt),result);
     return result;
   }
   // The three publication locks in their one order. The source owns the atomic wallet nonce lane used by ALL its CREATE

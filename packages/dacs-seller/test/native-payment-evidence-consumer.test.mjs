@@ -110,6 +110,37 @@ for (const bodyStatus of ['included', 'finalized']) test(`an included transfer w
   assert.equal(result.reason, 'native-evidence-observed-tuple-time-or-commitment-mismatch');
 });
 
+test('payment evidence returns the original receipt across a late signature and a second after retention', async () => {
+  let reads = 0;
+  const f = await consumerFixture({ respond: (url, init, state) => {
+    if (new URL(url).pathname !== '/') return;
+    const { message, data } = JSON.parse(init.body).params[0];
+    if (message !== 'getBlockByNumber' || data.blockNumber !== state.block.number) return;
+    if (++reads === 4) state.block.validation_data.signatures.c = 'three';
+  } });
+  Object.assign(f.block.validation_data, { round: 2, signatures: { a: 'one', b: 'two' } });
+  const first = await f.consumer.readEvidence(f.input);
+  assert.equal(first.disposition, 'present');
+  assert.equal(reads, 2);
+  const saved = JSON.stringify(first.receipt);
+  const raced = await f.consumer.readEvidence(f.input);
+  assert.equal(raced.disposition, 'present', raced.reason);
+  assert.deepEqual(raced.receipt, first.receipt);
+  assert.equal(reads, 4);
+  const fresh = await f.consumer.readEvidence(f.input);
+  assert.equal(fresh.disposition, 'present');
+  assert.deepEqual(fresh.receipt.blockRef, first.receipt.blockRef);
+  assert.notEqual(fresh.receipt.evidence.value, first.receipt.evidence.value);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    if (attempt) f.block.validation_data.signatures.d = 'four';
+    const kept = await f.consumer.readEvidence({ ...f.input, retainedReceipt: attempt ? JSON.parse(saved) : first.receipt });
+    assert.equal(kept.disposition, 'present', kept.reason);
+    assert.equal(JSON.stringify(kept.receipt), saved);
+    assert.notEqual(kept.authenticated, true);
+  }
+  assert.equal(JSON.stringify(first.receipt), saved);
+});
+
 test('an authenticated signed artifact with the wrong payment amount remains rejected', async () => {
   const f = await consumerFixture({ evidence: { paymentAmount: { amount: '3', currency: 'DEM' } } });
   const result = await f.consumer.readEvidence(f.input);

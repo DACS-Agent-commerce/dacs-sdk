@@ -68,6 +68,7 @@ import {
   decodeDemosAnchorReceiptProof,
   demosSignedTransactionProofHash,
   demosTransactionContentDifferencePaths,
+  demosFinalityProofMatches,
   demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from "./demosWriteEvidence.js";
@@ -1619,7 +1620,7 @@ export class DemosAdapter implements SubstrateAdapter {
       demosBlockTimestampMs(blockContent?.timestamp) !== evidence.blockTimestamp ||
       !orderedTransactions.includes(evidence.transactionRef) ||
       block.validation_data === undefined ||
-      serializeSignedTransaction(block.validation_data) !== evidence.finalityProof ||
+      !demosFinalityProofMatches({ text: evidence.finalityProof }, serializeSignedTransaction(block.validation_data)) ||
       nativeResult.success !== true ||
       nativeResult.storageAddress !== evidence.nativeAddress ||
       typeof nativeResult.owner !== "string" ||
@@ -1746,6 +1747,7 @@ export class DemosAdapter implements SubstrateAdapter {
       holder,
     );
     if (!isRecord(compared) || !isRecord(compared.content)) return false;
+    const finalityProof = serializeSignedTransaction(block.validation_data);
     const evidence: DemosWriteEvidence = {
       evidenceVersion: "1",
       chainIdentity: proof.chainIdentity,
@@ -1760,8 +1762,8 @@ export class DemosAdapter implements SubstrateAdapter {
       blockNumber,
       blockHash: receipt.blockRef!.id,
       blockTimestamp: receipt.blockRef!.timestamp!,
-      finalityProof: serializeSignedTransaction(block.validation_data),
-      finalityProofHash: proof.finalityProofHash,
+      finalityProof,
+      finalityProofHash: sha256Hex(finalityProof),
       nativeRead: {
         owner: proof.writer,
         programName: proof.nativeRead.programName,
@@ -1773,6 +1775,9 @@ export class DemosAdapter implements SubstrateAdapter {
       },
     };
     assertDemosWriteEvidence(evidence);
+    if (!demosFinalityProofMatches({ hash: proof.finalityProofHash }, finalityProof)) {
+      throw new DacsError("Demos write evidence has an invalid proof hash (finality)");
+    }
     if (!demosWriteEvidenceBindsReceiptContent(
       evidence,
       receipt.logicalAddress,

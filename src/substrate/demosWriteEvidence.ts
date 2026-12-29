@@ -49,6 +49,77 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
+/** A saved canonical proof must match the fresh block after removing only later signatures. */
+export function demosFinalityProofMatches(
+  saved: { text: string } | { hash: string },
+  fresh: string,
+): boolean {
+  if ("text" in saved ? saved.text === fresh : saved.hash === sha256Hex(fresh)) return true;
+  if (Buffer.byteLength(fresh) > 1024 * 1024) return false;
+  const proof: unknown = JSON.parse(fresh);
+  if (!isRecord(proof) || !isRecord(proof.signatures)) return false;
+  const signatures = proof.signatures;
+  const keys = Object.keys(signatures).sort();
+  if (keys.length < 2 || keys.length > 64) return false;
+
+  if ("text" in saved) {
+    if (Buffer.byteLength(saved.text) >= Buffer.byteLength(fresh)) return false;
+    const original: unknown = JSON.parse(saved.text);
+    if (!isRecord(original) || !isRecord(original.signatures)) return false;
+    const prior = original.signatures;
+    const kept = keys.filter(key => Object.hasOwn(prior, key));
+    return kept.length > 0 && canonicalize({
+      ...proof, signatures: Object.fromEntries(kept.map(key => [key, signatures[key]])),
+    }) === saved.text;
+  }
+
+  // Encode each member once in canonical order, including any unknown block fields.
+  const member = (key: string, value: unknown) => canonicalize({ [key]: value }).slice(1, -1);
+  const entries = keys.map(key => member(key, signatures[key]));
+  const fields = Object.keys(proof).sort();
+  const index = fields.indexOf("signatures");
+  const parts = fields.map(key => key === "signatures" ? "" : member(key, proof[key]));
+  const hash = saved.hash;
+  const removed = new Set<number>();
+  let remaining = 5_000 - 1; // The exact digest was first.
+  function matches(start: number, count: number): boolean {
+    if (count === 0) {
+      remaining--;
+      parts[index] = '"signatures":{' + entries.filter((_, i) => !removed.has(i)).join(",") + "}";
+      return sha256Hex("{" + parts.join(",") + "}") === hash;
+    }
+    for (let i = start; i <= keys.length - count && remaining; i++) {
+      removed.add(i);
+      if (matches(i + 1, count - 1)) return true;
+      removed.delete(i);
+    }
+    return false;
+  }
+  for (let count = 1; count < keys.length && remaining; count++) {
+    if (matches(0, count)) return true;
+  }
+  return false;
+}
+
+/** Compare the complete labelled projection using the saved digest only after verifying it against the fresh proof. */
+export function demosReceiptMatchesProjection(
+  receipt: Readonly<AnchorReceipt>,
+  projection: Readonly<AnchorReceipt>,
+  savedHash: string,
+  fresh: string,
+): boolean {
+  const expected = canonicalize(receipt);
+  if (canonicalize(projection) === expected) return true;
+  const proof: DemosAnchorReceiptProof = JSON.parse(Buffer.from(projection.evidence.value, "base64url").toString("utf8"));
+  if (proof.finalityProofHash !== sha256Hex(fresh) ||
+      !demosFinalityProofMatches({ hash: savedHash }, fresh)) return false;
+  const observedAt = receipt.observedAt;
+  const value = Buffer.from(canonicalize({
+    ...proof, finalityProofHash: savedHash, nativeRead: { ...proof.nativeRead, observedAt },
+  })).toString("base64url");
+  return canonicalize({ ...projection, observedAt, evidence: { ...projection.evidence, value } }) === expected;
+}
+
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.trim() === value;
 }
