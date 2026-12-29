@@ -71,7 +71,7 @@ function sellerReads(t, count, namesakes = 0, onPage, list) {
         assert.equal(result.connectionId, context.connectionId);
       }
     }
-    const offsets = namesakes ? [...Array.from({ length: Math.ceil((count - 1) / 49) }, (_, i) => 49 * i), count - 1, count] : [];
+    const offsets = namesakes ? [...Array.from({ length: Math.ceil((count - 1) / 49) }, (_, i) => 49 * i), ...(count ? [count - 1] : []), count] : [];
     assert.deepEqual(calls.map(c => c.message), ['getBlockByNumber', 'searchStoragePrograms', ...offsets.map(() => 'getStorageProgramsByOwner')]);
     assert.deepEqual(calls[1].data, { query: logicalToStorageProgramName(logicalAddress), options: { exactMatch: true, offset: 0, limit: 50 } });
     assert.deepEqual(calls.slice(2).map(c => c.data), offsets.map(offset => ({ owner: seller.address, offset, limit: 50 })));
