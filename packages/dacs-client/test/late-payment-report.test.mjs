@@ -8,6 +8,7 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import test from 'node:test';
 import { ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
+import { wireOperationId } from '@kynesyslabs/dacs/wire';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
 const { altered, answerOf, ask, askToEnd, assertHeldText, assertLateDelivery, assertNoTrace, committedPurchase, effectsOf, loseReport, MINUTE, ONE_OF_EACH, paidReportLost, PAYMENTS, payloadOf, placeOf, protocolOf, recheck, recordPayment, REFUSED, savedReport,
@@ -31,17 +32,20 @@ function transferFrom(b, p, payer) {
   assert.equal(b.native.node.receive(JSON.stringify(transfer)), true, 'the node took the transfer');
   return transfer.hash;
 }
-const CLAIMS = 'transport/transport.sqlite:kit_payment_transactions', claimsIn = ({ files }) => JSON.parse(files[CLAIMS]).map(({ tx, jobId }) => `${tx} ${jobId}`);
+const CLAIMS = 'transport/transport.sqlite:kit_payment_transactions', claimsIn = ({ files }) => JSON.parse(files[CLAIMS]);
 // Asserts that each case, `[label, report, added, during]`, gets the one refusal and leaves everything as it was, except exactly what `added`
 // names: `claimed`, one saved claim of the report's transaction for this order, and `listed`, its entry with that code in the payments to check.
 async function assertRefused(b, p, cases) {
-  const list = `seller/payments-to-check/${createHash('sha256').update(p.jobId).digest('hex')}.json`;
+  const { jobId } = p, list = `seller/payments-to-check/${createHash('sha256').update(jobId).digest('hex')}.json`;
+  const review = () => JSON.parse(readFileSync(join(b.host.native.dataDirectory, list), 'utf8'));
+  const operationId = wireOperationId({ jobId, seller: b.native.sellerKey.claim, path: PAYMENTS });
   for (const [label, report, { claimed = false, listed = null } = {}, during = (act) => act()] of cases) {
-    const before = await traceOf(b, p), answer = await during(() => ask(b, report)), after = await traceOf(b, p), { txHash } = payloadOf(report);
+    const before = await traceOf(b, p), payments = listed && before.files[list] ? review().payments : [], at = b.native.clock();
+    const answer = await during(() => ask(b, report)), after = await traceOf(b, p), { txHash } = payloadOf(report);
     assert.deepEqual(answer, REFUSED, label);
     assertNoTrace(before, after, label, [...(claimed ? [CLAIMS] : []), ...(listed ? [list] : [])]);
-    assert.deepEqual(claimsIn(after).filter((claim) => !claimsIn(before).includes(claim)), claimed ? [`${txHash} ${p.jobId}`] : [], `${label}: the claim`);
-    if (listed) assert.equal(JSON.parse(readFileSync(join(b.host.native.dataDirectory, list), 'utf8')).payments.find((payment) => payment.txHash === txHash)?.code, listed, label);
+    assert.deepEqual(claimsIn(after), claimed ? [...claimsIn(before), { tx: txHash, jobId, operationId }] : claimsIn(before), `${label}: the claims`);
+    if (listed) assert.deepEqual(review(), { jobId, payments: [...payments, { txHash, code: listed, firstSeenAt: at, lastSeenAt: at }] }, label);
   }
 }
 
