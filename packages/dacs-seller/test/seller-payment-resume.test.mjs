@@ -22,6 +22,8 @@ import { stopOnWriterWait, withWalletClockPaused } from './helpers/payment-resum
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
 const allow = () => true;
+// For a test that waits for a deadline to pass. Every other journal keeps the default of 10 seconds, so a slow machine can't reach it.
+const SHORT_DEADLINE = Object.freeze({ readTimeoutMs: 200 });
 const OTHER_JOB = '01J8N4YV7YVYQ4DB7M8T4C7W0B';
 const declined = () => Object.assign(new Error('TEST the operator declined the send'), { code: 'approval_required' });
 
@@ -46,7 +48,7 @@ function walletAt(path, make = createDeliverableWalletJournal) {
     const db = new DatabaseSync(path);
     try { db.prepare('UPDATE journal_meta SET value = ? WHERE key = ?').run(JSON.stringify({ ...marker(address), disposition }), `payment-create:${address}`); } finally { db.close(); }
   };
-  const open = (overrides = {}) => make({ path, readTimeoutMs: 200, readNetworkInfo: readInactiveForkNetworkInfo, ...(make === createDeliverableWalletJournal ? {} : { table: 'deliverable_creates' }),
+  const open = (overrides = {}) => make({ path, readNetworkInfo: readInactiveForkNetworkInfo, ...(make === createDeliverableWalletJournal ? {} : { table: 'deliverable_creates' }),
     approveAhead: async () => { steps.push('approveAhead'); return { approval: { release: async () => { steps.push('releaseSignature'); } } }; },
     signCreate: async (asked, { authorize }) => { assert.equal(authorize(), true); if (grant.beforeSign) await grant.beforeSign(); calls.sign++; steps.push('sign'); return node.signCreate(asked); },
     approveSendAhead: async (retained, { signal, authorize }) => {
@@ -83,7 +85,7 @@ function otherOrder(w, first) {
 }
 
 // Hold the second job inside its signing transaction while the first receives send approval.
-async function overlap(w, onBroadcast) {
+async function overlap(w, onBroadcast, options = {}) {
   const first = w.input(), other = otherOrder(w, first);
   const asking = Promise.withResolvers(), grant = Promise.withResolvers(), signing = Promise.withResolvers(), signature = Promise.withResolvers();
   const stop = new AbortController(), seen = [];
@@ -101,6 +103,7 @@ async function overlap(w, onBroadcast) {
       seen.push(marker.disposition);
       return onBroadcast?.(signed, marker, first.jobId);
     },
+    ...options,
   });
   const send = delegated(journal, first);
   await Promise.race([asking.promise, send]);
@@ -208,7 +211,8 @@ test('an attempted broadcast is readback only after a crash or unknown result', 
   // Invoked with no answer, or with a lost answer: the send may have reached the node, so nothing sends it again.
   for (const fault of ['hang', 'throw']) {
     const u = approvingWallet(t), unknown = u.input();
-    let held = u.open();
+    // The send must start before this deadline passes, so it is longer than SHORT_DEADLINE.
+    let held = u.open(fault === 'hang' ? { readTimeoutMs: 1_000 } : {});
     t.after(() => held.close());
     u.grant.send = 'open';
     u.faults.broadcast.push(fault);
@@ -337,7 +341,7 @@ test('a declined send waits one read deadline for the writer and keeps the prepa
   const w = approvingWallet(t), first = w.input(), other = otherOrder(w, first);
   const asking = Promise.withResolvers(), decision = Promise.withResolvers();
   const signing = Promise.withResolvers(), signature = Promise.withResolvers();
-  const journal = w.open({ approveSendAhead: () => { asking.resolve(); return decision.promise; } });
+  const journal = w.open({ ...SHORT_DEADLINE, approveSendAhead: () => { asking.resolve(); return decision.promise; } });
   t.after(() => journal.close());
   const send = delegated(journal, first);
   await Promise.race([asking.promise, send]);
@@ -417,6 +421,7 @@ test('a busy SQLite writer cannot start a send after the broadcast timeout', asy
   const w = approvingWallet(t), input = w.input();
   let writer = null;
   const journal = w.open({
+    ...SHORT_DEADLINE,
     approveSendAhead: async () => {
       writer.exec('BEGIN IMMEDIATE');
       return { approval: { release: async () => writer.exec('ROLLBACK') } };
@@ -430,7 +435,7 @@ test('a busy SQLite writer cannot start a send after the broadcast timeout', asy
 });
 
 test('a signature waiting for a queued send and the send both end at their deadlines', async (t) => {
-  const w = approvingWallet(t), { journal, first, seen, signature, second, send } = await overlap(w);
+  const w = approvingWallet(t), { journal, first, seen, signature, second, send } = await overlap(w, undefined, SHORT_DEADLINE);
   t.after(() => journal.close());
   signature.resolve(send);
   // Keep the 200 ms timers from running until the writer wait has used the whole broadcast budget.
@@ -737,6 +742,7 @@ test('a delegated CREATE kept prepared across a separate writer process or a sto
   t.after(releaseChild);
   journal.close();
   journal = w.open({
+    ...SHORT_DEADLINE,
     approveSendAhead: async () => {
       await holdInChild();
       return { approval: { release: releaseChild } };
@@ -1361,7 +1367,7 @@ test('scope guidance identifies the current payment call after a delivery broadc
 
 test('a direct CREATE without a saved send decision reports its hold across reopen', async (t) => {
   const w = approvingWallet(t), input = w.input();
-  let journal = w.open();
+  let journal = w.open(SHORT_DEADLINE);
   t.after(() => journal.close());
   w.grant.send = 'open';
   w.faults.broadcast.push('hang');
