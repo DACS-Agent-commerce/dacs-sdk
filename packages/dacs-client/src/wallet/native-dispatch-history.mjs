@@ -121,6 +121,14 @@ export function stoppedAtItsRows(records) {
     && classifyDispatchHistory(open ? records.slice(0, -1) : records).status === 'never-transmitted';
 }
 
+// The old intent-first refusal could stop before its history append. An open
+// dispatch identifies the split for readback only, never a proven refusal.
+export function interruptedWithholdHistory(records, pinVersion) {
+  return ['dispatch-started', 'dispatch-withheld'].includes(records?.at(-1)?.state)
+    && records.filter(record => record.state === 'dispatch-started').length === 1
+    && pinVersion && records.every(record => record.pinVersion === pinVersion) && stoppedAtItsRows(records);
+}
+
 /**
  * Whether a write on the wallet lane `lane` that was signed and never sent still keeps its account number: its row or its signed record is in
  * `journal` and no proof ended it. The account number is not read: a used one frees nothing.

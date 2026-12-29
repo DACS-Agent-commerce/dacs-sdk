@@ -27,7 +27,7 @@ import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAga
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
+import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
 import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { FATE_UNPROVEN, includedInBlock, noteHeld, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
@@ -1685,7 +1685,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const signed=await unissuedWrite(tx.content.from,hash,records=>{
       const last=records.at(-1)?.state;
       refused=last==='dispatch-withheld';
-      paired=refused || splitAnswer(r,latest) || (r.stage!=='broadcast-started' && ['dispatch-started','dispatch-unknown'].includes(last));
+      paired=refused || splitAnswer(r,latest) || last==='dispatch-started' || (r.stage!=='broadcast-started' && last==='dispatch-unknown');
       if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) return false;
       return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),r.stage,{ forWindowProof:true });
     });
@@ -1837,6 +1837,24 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
+        if(withheldRow(r) && latest?.stage==='broadcast-started' && r.signedTransaction.content.type==='native') {
+          // A withheld intent alone cannot release the started lane. Check the
+          // same split under lock and keep an open dispatch on the broadcast path.
+          const pending={ disposition:'pending',hash,nonce:r.nonce,noResend:true };
+          if(!sameLane || latest.failure!==undefined || latest.closing!==undefined || !buyerPayment(latest)
+            || canonicalize(r)!==canonicalize({ ...latest,stage:'failed',failure:{ withheld:true } })
+            || JSON.stringify(r.signedTransaction)!==JSON.stringify(latest.signedTransaction)) return pending;
+          let open=false;
+          const signed=await unissuedWrite(address,hash,records=>{
+            open=records.at(-1)?.state==='dispatch-started';
+            return interruptedWithholdHistory(records,pinned.pinVersion);
+          });
+          if(JSON.stringify(signed?.signedTransaction)!==JSON.stringify(r.signedTransaction)) return pending;
+          if(open) {
+            await paymentJournalCall(() => saveBroadcastRows(journal,intent(hash),lane(address),latest,JSON.stringify({ lane:latest,intent:r })));
+            r=latest;
+          }
+        }
         const status=await readStatus(hash,undefined,lostArtifact || (kept && buyerPayment(r) && !closedEnd(r)) ? r : undefined);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
