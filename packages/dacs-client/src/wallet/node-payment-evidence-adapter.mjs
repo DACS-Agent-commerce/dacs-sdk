@@ -42,7 +42,7 @@
 // and no longer holds the authorization open. It answers `never-executed` only when the chain proves that these bytes can never be executed; it then ends the
 // reservation holding them and settles its authorization released, so the signer is free. Every other outcome is `pending` with its cause kept. It never
 // answers `absent`.
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosUnknownTransactionStatus, sha256Hex } from '@kynesyslabs/dacs';
 import { matchesRigDomain, rememberNetwork, rigNodeCurrent, selectedRig, trackNetworkWrite } from '../util/network-selection.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { createSignatureDomainLatch, sameSignatureDomain, signatureDomainFromSavedRecord, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
@@ -215,7 +215,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   // attempt, so a call of the library that is still on its way never reaches the key. Only this attempt's own height refusal, before any
   // key call, lets the content be signed once more with a height read again.
   function oneKeyCall(window, mark) {
-    let state = 'ready', heightRefusal, markedContent;
+    let state = 'ready', heightRefusal, markedContent, calledHash;
     const signing = Object.freeze({
       readHead,
       checkContent(content, debit, head) {
@@ -240,42 +240,54 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       abandon() { state = 'ended'; },
       keyCallStarts() {
         if (state !== 'marked') throw new EmbeddedWalletError('approval_required', 'this approval already made its one key call or its attempt has ended; nothing was signed');
+        calledHash = sha256Hex(JSON.stringify(markedContent));
         state = 'signed';
       },
       maySignAgain: error => state === 'ready' && error !== undefined && error === heightRefusal,
     });
-    return { signing, end() { state = 'ended'; } };
+    return { signing, calledHash: () => calledHash, end() { state = 'ended'; } };
   }
   // Signs the planned bytes of an approved claim `{request, held, plan, nonce, debitInputs, window}` in the approved signature form and stores them.
-  // `finalCheck` runs in the gate's last synchronous run, right before the plan's own final content check, the height check and the inner signature. A
-  // signature that arrives after an abort is dropped.
-  async function signPlanned({ request, held, plan, nonce, debitInputs, window }, signal, finalCheck) {
+  // `finalCheck` runs in the gate's last synchronous run, right before the plan's own final content check, the height check and the inner signature.
+  // After a journal deadline the key can complete its own live mark only. The expired call gets no bytes or send authority.
+  async function signPlanned({ request, held, plan, nonce, debitInputs, window }, signal, finalCheck, retainLate = false) {
     return trackNetworkWrite(network, rigSelection, async () => {
       signal.throwIfAborted();
       await assertRigNodeCurrent(signal);
       await connected();
       let marking;
-      const { signatureDomain } = debitInputs, { signing, end } = oneKeyCall(window, reference =>
+      const { signatureDomain } = debitInputs, { signing, calledHash, end } = oneKeyCall(window, reference =>
         marking = reservations.markKeyCallLocked(held, reference));
       const finalContent = content => { network.assertWrite(); finalCheck(); return plan.finalContent(content); };
+      async function keep(signed, late) {
+        if (!marking) throw refuse(UNCERTAIN);
+        const txHash = signed.hash;
+        const projectionText = JSON.stringify({ hash: txHash, content: signed.content, signature: { type: signed.signature.type, data: signed.signature.data } });
+        if (late) {
+          if (!calledHash() || txHash !== calledHash()) throw refuse(RETAINED_INVALID);
+          assertApprovalCovers(held.active.approvalIntent, JSON.parse(projectionText).content);
+        }
+        await reservations.bindSigned(await marking, { txHash, projectionText, inputDigest: request.inputDigest, signatureDomain }, { late });
+        return { signedTransaction: projectionText, txHash, nonce };
+      }
+      const late = retainLate ? Promise.withResolvers() : null;
       try {
         const signed = await withSendLocks(async () => {
           if ((await reservations.current(signer))?.revision !== held.revision) throw refuse('signer_reservation_stale');
           await assertNativeLaneIdle(signal);
           signal.throwIfAborted();
           try {
-            return await settleOnAbort(demos.sign(structuredClone(plan.transaction), { nonce, finalContent, signatureDomain, signing }), signal);
+            return await settleOnAbort(demos.sign(structuredClone(plan.transaction), { nonce, finalContent, signatureDomain, signing }), signal, late?.resolve);
           } finally {
             end();
             // An abort must not let an outstanding journal write outlive the signer lock.
             if (marking) await marking;
           }
         });
-        if (!marking) throw refuse(UNCERTAIN);
-        const projectionText = JSON.stringify({ hash: signed.hash, content: signed.content, signature: { type: signed.signature.type, data: signed.signature.data } });
-        await reservations.bindSigned(await marking, { txHash: signed.hash, projectionText, inputDigest: request.inputDigest, signatureDomain });
-        return { signedTransaction: projectionText, txHash: signed.hash, nonce };
+        return await keep(signed, false);
       } catch (error) {
+        // Register outside both journal locks, after their release. A stale or unverifiable answer leaves the mark held.
+        if (late && marking && signal.aborted) late.promise.then(answer => keep(answer, true)).catch(() => {});
         if (marking && error?.code !== UNCERTAIN) throw refuse(UNCERTAIN, error);
         throw error;
       }
@@ -412,6 +424,19 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   const { assertApprovalCovers, fetchPinned, post, withSendLocks, execute, nodeRead, paymentEvidenceConfirmationMatches, confirmRetained, resendWindow, requireAbsence, requireResend } =
     createPaymentEvidenceRpc({ demos, journal, pins, owner, fetchImpl, stamps, signer, laneKey, sendableReservation, replayReservation });
+  // Only the live key mark establishes that the late answer has never been dispatched.
+  // A conflicting observation blocks its first send and leaves the reservation for readback.
+  async function checkRecovered({ hash, content }, signal) {
+    const { rule } = referenceBlockWindow(await nodeRead('getNetworkInfo', {}, signal));
+    if (rule === 'unknown') throw refuse(RETAINED_INVALID);
+    const head = await nodeRead('getLastBlockNumber', {}, signal);
+    if (!isHeight(head) || head < content.reference_block ||
+        (rule !== 'height-unchecked' && head >= content.reference_block + EXECUTION_WINDOW_BLOCKS)) throw refuse(RETAINED_INVALID);
+    const status = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash } }] }, {}, signal);
+    if (decodeDemosUnknownTransactionStatus(status) === null) throw refuse(RETAINED_INVALID);
+    const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
+    if (number !== content.nonce - 1) throw refuse(RETAINED_INVALID);
+  }
   // With a taken send hold `{hold, attempt}`, the authorization is the hold's, checked again and never asked for anew, and the
   // hold must still be current right before the dispatch and in the gate's last synchronous run before the send.
   async function replay(retained, signal, { hold = null, attempt = null, afterRefusal = false } = {}) {
@@ -425,6 +450,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
       assertApprovalCovers(binding.requestText, tx.content);
       // The confirmation reaches the approval, so it is asked only of a node whose chain is the pinned one.
       await observer.observe({ signal });
+      const recovered = held.active.signed.recovered && held.active.unsentHash === tx.hash;
+      if (recovered) await checkRecovered(tx, signal);
       const validity = await confirmRetained(tx, retained, signal);
       try {
         if (await settleOnAbort(approval.confirm(binding, validity), signal) !== true) throw new Error('the approval ledger did not confirm the write');
@@ -441,6 +468,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
         if (rule === 'unknown') throw refuse(RETAINED_INVALID);
         dispatch = { finalDispatch: rule !== 'height-unchecked' };
       }
+      if (recovered) dispatch = { ...dispatch, checkHead: () => checkRecovered(tx, signal) };
       return await dispatchHeld(retained, validity, signal, hold, dispatch, held);
     } finally {
       const remaining = (activeSends.get(tx.hash) ?? 1) - 1;
@@ -686,7 +714,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
         await assertAuthorizationOpen(attempt.binding, signal);
         const window = await assertPlannedInputs(attempt, current, signal);
         signal.throwIfAborted();
-        return await signPlanned({ ...attempt, window }, signal, finalCheck);
+        return await signPlanned({ ...attempt, window }, signal, finalCheck, true);
       });
     } catch (error) {
       await retireAttempt(attempt, error, { retire });

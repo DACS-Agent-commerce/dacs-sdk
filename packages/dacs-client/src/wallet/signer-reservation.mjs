@@ -144,10 +144,16 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     if (Object.hasOwn(active, 'keyCall')) {
       const mark = active.keyCall;
       check(active.operation === 'payment-evidence' && active.signed === null && active.approvalIntent !== null
-        && hasExactKeys(mark, ['attemptId', 'nonce', 'referenceBlock', 'closing'])
+        && hasExactKeys(mark, ['attemptId', 'nonce', 'referenceBlock', 'closing', ...(Object.hasOwn(mark ?? {}, 'answer') ? ['answer'] : [])])
         && mark.attemptId === active.attemptId && mark.nonce === active.nonce && isCount(mark.referenceBlock)
         && isCount(mark.referenceBlock + EXECUTION_WINDOW_BLOCKS), 'invalid evidence key call');
       const { closing } = mark;
+      if (Object.hasOwn(mark, 'answer')) {
+        const { answer } = mark;
+        check(closing === null && hasExactKeys(answer, ['txHash', 'inputDigest', 'projectionText', 'signatureDomain']), 'invalid evidence key answer');
+        validateSigned(answer, record.signer, active.nonce);
+        check(JSON.parse(answer.projectionText).content.reference_block === mark.referenceBlock, 'key answer height mismatch');
+      }
       check(closing === null || (isClosedMark(closing) && windowVersion(closing.build) && isClosingBlock(closing.block)
         && closing.block.number >= mark.referenceBlock + EXECUTION_WINDOW_BLOCKS), 'invalid evidence closing block');
     }
@@ -306,11 +312,16 @@ export function createSignerReservations({ journal, pins, openApproval = refused
     return marked;
   }
 
-  // First save this attempt's closing observation. Only a later, matching proof ends it.
+  // A late answer takes one reconciliation to become a retained, unsent CREATE.
+  // Without an answer, first save this attempt's closing observation. Only a later, matching proof ends it.
   async function resolveKeyCall(reservation, readClosing, prove) {
     return update(reservation, async ({ active }) => {
       const mark = active.keyCall;
       check(mark && active.signed === null, 'evidence key call required');
+      if (mark.answer) {
+        const { keyCall, ...bound } = active;
+        return { ...bound, signed: { ...keyCall.answer, recovered: true }, unsentHash: keyCall.answer.txHash };
+      }
       if (mark.closing === null) {
         const closing = await readClosing();
         const next = { ...active, keyCall: { ...mark, closing } };
@@ -330,7 +341,7 @@ export function createSignerReservations({ journal, pins, openApproval = refused
    * signatureDomain, and a projection whose hash, signer, nonce or Ed25519 signature do not match. Refuses
    * `signer_retirement_unfinished` for a reservation whose retirement settled the approval released but did not commit.
    */
-  async function bindSigned(reservation, input = {}) {
+  async function bindSigned(reservation, input = {}, { late = false } = {}) {
     assertNoCallerSignatureDomain(input);
     const { txHash, projectionText, inputDigest, signatureDomain } = input;
     return update(reservation, ({ signer, revision, active }) => {
@@ -346,6 +357,12 @@ export function createSignerReservations({ journal, pins, openApproval = refused
       // Only a new evidence signature carries positive evidence that dispatch has never started.
       const { keyCall, ...bound } = active;
       if (keyCall) check(liveCalls.delete(reservation) && keyCall.closing === null, 'key call no longer current');
+      if (late) {
+        check(keyCall && !keyCall.answer, 'open evidence key call required');
+        const next = { ...active, keyCall: { ...keyCall, answer: signed } };
+        validateActive(next, reservation);
+        return next;
+      }
       return { ...bound, signed, ...(active.operation === 'payment-evidence' ? { unsentHash: txHash } : {}) };
     });
   }
