@@ -35,7 +35,7 @@ const response = value => jsonResponse(ok(value));
 // Agreement reader and the node name the same signed storage transaction.
 // The blocks before the commitment's are `earlier` ms older.
 async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, stateFile = undefined, kept = null, agreements = new Map(), wallet = [], contextSessionState = undefined } = {}) {
-  let artifacts, pins, room;
+  let artifacts, pins, room, transport;
   let tick;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
@@ -46,7 +46,8 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     deadlineSecAfterCommit: 1800, files, stateFile, kept, contextSessionState,
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
-      pins = session.transport.pins;
+      transport = session.transport;
+      pins = transport.pins;
       room = session.journalRoom;
       const anchor = members.agreementAnchor;
       return { ...members, agreementAnchor: { ...anchor, async readAgreement(query) {
@@ -104,12 +105,13 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     r, changeProgress, wallet, get db() { return db; }, places, refresh, entry, proof, locks: () => artifacts.inspectLocks(), sweep: () => sweepCommitments(artifacts),
     admitted: job => JSON.parse(state(job).record).admittedAt,
     advanceTo: time => r.clock.advance(time - r.clock.now()),
-    review: async (watch, job, turn) => {
+    get transport() { return transport; },
+    review: async (watch, job, turn, transport) => {
       const [key, row] = await entry(job);
       const source = { currentLocal: () => ({ connectionId: 'fixture' }), observeIdentity: async () => pins.chainIdentity, fetchImpl: r.node.fetch };
       // The qualified build that a running seller reads for this node.
       const readQualifiedBuild = async () => ({ commit: 'e6af8f4023fa4e77f482503dae97f1ca00834bf9', connectionGeneration: 'fixture' });
-      await watch.check({ key, row, artifacts, chain: { source, readQualifiedBuild }, pins }, turn);
+      await watch.check({ key, row, artifacts, chain: { source, readQualifiedBuild }, pins, transport }, turn);
     },
     transfer(to, amount = '1', blockNumber = MARK - 1) {
       const content = nativePaymentContent({ from: buyer.address, to, amount, nonce: wallet.length + 1, timestamp: r.clock.now() });
@@ -119,6 +121,8 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     tick: () => tick(),
     close: async () => { db.close(); await r.world.close(); },
     ordersFit: () => room.report().ordersFit,
+    // The seller's own account of its wallet journals: how many whole orders still fit, and the dispatch history's rows and limits.
+    room: () => { const { ordersFit, stores } = room.report(); return { ordersFit, ...stores.find(({ store }) => store === 'history') }; },
     // Accepted orders of other buyers that go on beside the test's own; each keeps the room of a whole order.
     openOthers(count) {
       const insert = db.prepare("INSERT INTO kit_allocations (jobId, allocationId, state, rev, record) VALUES (?, ?, 'live', 1, ?)");
@@ -153,6 +157,14 @@ async function shop(t, { agreementBlock = 1, earlier = 1000, files = null, state
     return undefined;
   });
   fixture.reads = install;
+  fixture.nextBatch = job => {
+    if (r.node.head >= MARK) {
+      // Each batch starts its sample block sequence at the same height.
+      const hash = r.node.blockHash;
+      r.node.blockHash = number => number > COMMITTED ? sha256Hex(job + hash(number)) : hash(number);
+      r.node.head = COMMITTED;
+    }
+  };
   fixture.begin = async job => {
     r.node.blockAt = r.clock.now();
     const result = await r.commit(job);
@@ -235,6 +247,42 @@ test('unpaid commitments from one buyer return their places after an hour, batch
   assert.equal((await r.pay(paid)).status, 200);
   assert.equal(r.broadcasts(paid, deliverableAddress(paid)).length, 1);
 });
+
+test('with the shipped limits, batches of unpaid commitments past the room of the wallet journals are all accepted, and only the rows they wrote stay', async t => {
+  // Dispatch history rows of a committed order: what its three writes left, and what it keeps for its delivery.
+  const SIZE = 5, WRITTEN = 18, RETAINED = 6, KEPT = 36;
+  const f = await shop(t), { r } = f;
+  // nextBatch changes the hashes at the same heights. The first proof can reject a
+  // remembered block, so let its retry delay elapse as the order clock advances.
+  const steady = performance.now.bind(performance), start = r.clock.now();
+  t.mock.method(performance, 'now', () => steady() + (r.clock.now() - start));
+  assert.equal(f.room().rowsLimit, 4096);
+  // Other orders leave room for one batch and one order more.
+  f.openOthers(f.room().ordersFit - SIZE - 1);
+  const others = f.room().rowsSetAside;
+  const taken = () => { const { rowsUsed, rowsSetAside } = f.room(); return { places: f.places(), written: rowsUsed, kept: rowsSetAside - others }; };
+  for (let batch = 1; batch <= 2; batch++) {
+    const jobs = Array.from({ length: SIZE }, (_, n) => resumeJob(100 + batch * SIZE + n)), written = (batch - 1) * SIZE * RETAINED + SIZE * WRITTEN;
+    f.nextBatch(jobs[0]);
+    for (const job of jobs) await f.begin(job);
+    assert.deepEqual(taken(), { places: SIZE, written, kept: SIZE * KEPT });
+    assert.ok(f.room().ordersFit < SIZE, 'no room for another batch beside this one');
+    const remove = f.reads();
+    await f.mark(jobs[0]);
+    r.node.head = MARK + 16;
+    await f.sweep();
+    // A refused first proof is tried again after its delay and saved before the hour ends.
+    r.clock.advance(120_000);
+    await f.sweep();
+    for (const job of jobs) assert.ok((await f.proof(job))?.digest, job);
+    f.advanceTo(f.admitted(jobs[0]) + HOUR);
+    await f.refresh();
+    assert.deepEqual(taken(), { places: 0, written: batch * SIZE * RETAINED, kept: 0 });
+    assert.ok(f.room().ordersFit >= SIZE, 'room for another batch');
+    remove();
+  }
+});
+await import('./helpers/unpaid-dispatch-cases.mjs');
 
 test('an unpaid deadline block needs one stable node build on both sides of the read', async t => {
   knownVersion(t, '1.0.0-rc.34');
@@ -379,6 +427,80 @@ test('the closing mark, proof and slot retirement survive separate restarts and 
   await f.sweep();
   assert.deepEqual(await f.proof(job), proof);
   assert.equal(f.db.prepare('SELECT count(*) n FROM kit_terminal_closures').get().n, 1);
+  assert.equal(f.places(), 0);
+});
+
+test('a fresh unpaid watcher finds the filed commitment after restart without a chain read', async t => {
+  const f = await shop(t), job = resumeJob(231);
+  await f.begin(job);
+  await proveUnpaid(f, job);
+  await f.r.restart();
+  assert.equal(jobRows(f, job).retired, 1);
+  const found = [];
+  const { pins, journal } = f.transport;
+  const transport = { pins, journal: { async get(key) {
+    const record = await journal.get(key);
+    found.push([key, record?.operationId, record?.state]);
+    return record;
+  } } };
+  const watch = watchUnpaidCommitments({ db: f.db, seller: f.r.world.signer.claim,
+    held: () => assert.fail('an observed dispatch needs no order review') });
+  const turn = { read: () => assert.fail('a filed order took a chain read') };
+  for (let i = 0; i < 2; i++) {
+    watch.begin();
+    await f.review(watch, job, turn, transport);
+  }
+  assert.equal(found.length, 1);
+  assert.match(found[0][0], /\/p1\/observed$/);
+  assert.deepEqual(found[0].slice(1), [(await f.entry(job))[0], 'observed']);
+  assert.equal(watch.ended(job), false);
+});
+
+test('a returned order on a different build gets one filing attempt after 16 open reads and no held-place warning', async t => {
+  const { commitmentSweep } = await import('../src/devnet-demo/commitment-sweep.mjs');
+  const f = await shop(t), { r, db } = f, job = resumeJob(232);
+  await f.begin(job);
+  const seller = r.world.signer.claim, profile = r.world.driver.wire.binding.profile;
+  const state = new Database(join(r.files.dataDirectory, 'seller', 'seller-state.sqlite'), { readonly: true });
+  const stored = state.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(job);
+  state.close();
+  const session = { ...JSON.parse(stored.value).payload.body.session, settlementBound: false };
+  const admission = JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job).record);
+  await proveUnpaid(f, job);
+  assert.equal(jobRows(f, job).retired, 1);
+  const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
+  const agent = { durableSessionOf: () => session, holdsRecordedPayment: () => false, retainsPaymentWork: () => false };
+  const watch = watchUnpaidCommitments({ agent, admissionRecord: () => admission, db, journal, seller, profile, now: r.clock.now, held: () => true });
+  // An older seller returned the place but left the full dispatch history.
+  const transport = { pins: f.transport.pins, journal: { get: async () => null } };
+  knownVersion(t, '1.0.0-rc.34');
+  f.version = '1.0.0-rc.34';
+  f.reads();
+  const log = [], lines = [], write = process.stderr.write.bind(process.stderr);
+  t.mock.method(process.stderr, 'write', (line, ...args) => {
+    if (!String(line).startsWith('Seller places held')) return write(line, ...args);
+    lines.push(line);
+    return true;
+  });
+  const [key, row] = await f.entry(job);
+  const open = Array.from({ length: 16 }, (_, i) => ['demo/artifact/open-' + i,
+    { stage: 'verified', input: { artifactKind: 'FinalityCommitmentRecord', artifact: { jobId: resumeJob(240 + i) } } }]);
+  const sweep = commitmentSweep({ entries: async () => [[key, row], ...open] }, async (name, value, turn) => {
+    if (name !== key) return turn.read(() => log.push(name));
+    await f.review(watch, job, { ...turn, async read(...args) {
+      const result = await turn.read(...args);
+      log.push(result.reason);
+      return result;
+    } }, transport);
+  }, new Map());
+  await sweep(false);
+  watch.report();
+  const { OTHER_BUILD } = await import('../src/devnet-demo/never-signed-line.mjs');
+  assert.deepEqual(log, [...open.map(([name]) => name), OTHER_BUILD]);
+  await sweep(false);
+  watch.report();
+  assert.equal(log.filter(entry => entry === OTHER_BUILD).length, 1);
+  assert.deepEqual(lines, []);
   assert.equal(f.places(), 0);
 });
 

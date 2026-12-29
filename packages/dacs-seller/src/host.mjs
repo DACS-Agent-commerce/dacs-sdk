@@ -487,6 +487,10 @@ export async function startSellerHost(options) {
     // A late report or an earlier seller can finish delivery without a wire answer. Keep the actual operation state for replay.
     const wireOperationView = (target) => {
       const view = inspectWireOperation(journal, target);
+      // A proven closed commitment has no work for an expired attempt.
+      if (view.state === 'pending' && target.seller === sellerClaim
+        && [DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path)
+        && view.leaseUntil <= now() && commitmentEnded(target.jobId)) return { ...view, state: 'ended' };
       if (view.state === 'completed' && target.seller === sellerClaim
         && [DACS_SELLER_HTTP_PATHS.commitments, DACS_SELLER_HTTP_PATHS.commitmentSignature].includes(target.path)
         && unpaid?.ended(target.jobId) === true) return { ...view, closed: true };
@@ -594,9 +598,6 @@ export async function startSellerHost(options) {
         const operation = wireOperationView({ jobId, seller: sellerClaim, path });
         // Only the session reader counts a verified delivery as a completed payment step.
         if (path === DACS_SELLER_HTTP_PATHS.payments && operation.delivered === true) return 'completed';
-        // A proven closed commitment has no work for an expired attempt.
-        if (path === DACS_SELLER_HTTP_PATHS.commitments && operation.state === 'pending'
-          && operation.leaseUntil <= now() && commitmentEnded(jobId)) return 'ended';
         return operation.closed === true ? 'closed' : operation.state;
       },
       ...orderReaders });

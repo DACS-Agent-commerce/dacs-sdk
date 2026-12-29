@@ -191,7 +191,10 @@ for (const outcome of ['delivery', 'restart', 'late', 'parent']) {
   });
 }
 
-test('the running seller returns the open slots of a lapsed commitment attempt on the tick that proves expiry', async t => {
+for (const onSignature of [false, true]) test(onSignature
+  ? 'the running seller returns open slots after a commitment signature attempt lapses and the commitment ends'
+  : 'the running seller returns the open slots of a lapsed commitment attempt on the tick that proves expiry', async t => {
+  if (onSignature) withCommitmentOnSignature(t);
   const every = globalThis.setInterval, timers = [];
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
     const timer = every(callback, ms, ...args);
@@ -208,7 +211,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
     afterFinalize: ({ session }, members) => { artifacts = session.artifactJournal; return members; },
   });
   const tick = timers.at(-1), jobId = resumeJob(605);
-  const kept = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true }));
+  const kept = await assertWithheld(r, jobId, await r.commit(jobId, { withhold: true, onSignature }));
   const db = new Database(join(r.files.dataDirectory, 'transport', 'transport.sqlite'), { readonly: true });
   t.after(() => db.close());
   const allocation = () => {
@@ -216,7 +219,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
     return { state, slots: JSON.parse(record).slots };
   };
   const wire = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { leaseMs: PAST_LEASE_MS - 1, clock: r.clock.now });
-  const target = { jobId, seller: r.world.signer.claim, path: paths.commitments };
+  const target = { jobId, seller: r.world.signer.claim, path: onSignature ? paths.commitmentSignature : paths.commitments };
   const attempt = inspectWireOperation(wire, target);
   assert.equal(attempt.state, 'pending');
   r.clock.advance(3_600_000);
@@ -232,6 +235,7 @@ test('the running seller returns the open slots of a lapsed commitment attempt o
   });
   try {
     const key = commitmentKey(kept.content);
+    r.node.head = Math.max(r.node.head, kept.content.reference_block + 11);
     await tick();
     const { needed } = (await artifacts.get(key)).commitmentClose;
     assert.equal(needed, r.node.head + 17);

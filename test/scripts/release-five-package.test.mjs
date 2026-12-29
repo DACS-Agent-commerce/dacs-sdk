@@ -20,6 +20,20 @@ function assertRefusedBeforeNetwork(result, pattern) {
   assert.equal(result.npmCalls.length, 0);
 }
 
+test("the release set refuses missing, extra and misplaced arguments with its usage and creates no output directory", () => {
+  const output = join(tempDirectory("dacs-release-set-usage-"), "release-set");
+  for (const args of [
+    [], ["--output-dir"], ["--output-dir", "--strict"], [output], [output, "--output-dir"],
+    ["--output-dir", output, "extra"], ["extra", "--output-dir", output], ["--output-dir", output, "--strict", "extra"],
+  ]) {
+    const result = spawnSync(process.execPath, [join(repoRoot, "scripts/verify-release-set.mjs"), ...args], { encoding: "utf8", timeout: 60_000 });
+    const named = JSON.stringify(args);
+    assert.equal(result.status, 1, `${named}\n${result.stdout}${result.stderr}`);
+    assert.match(result.stderr, /Error: usage: node scripts\/verify-release-set\.mjs --output-dir <new-directory> \[--strict\]/, named);
+    assert.equal(existsSync(output), false, named);
+  }
+});
+
 test("the publisher refuses provenance missing one of the five packages before any registry read or publish", () => {
   for (const missing of FIVE) {
     const result = publish(publisherFixture({ names: FIVE.filter((name) => name !== missing) }));

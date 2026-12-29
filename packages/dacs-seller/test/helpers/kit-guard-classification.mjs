@@ -245,6 +245,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/devnet-demo/commitment-sweep.mjs': { effect: {}, pure: ['commitmentSweep'] },
   'src/devnet-demo/commitment-window.mjs': { effect: {}, pure: ['bindCommitmentWindow', 'commitmentKey', 'commitmentWindow', 'guardCommitmentPasses'] },
   'src/devnet-demo/unpaid-commitment.mjs': { effect: {}, pure: ['watchUnpaidCommitments'] },
+  // Filing a verified outcome only reads and replaces local journal rows.
+  'src/devnet-demo/unpaid-dispatch.mjs': { effect: {}, pure: ['compactUnpaidDispatch', 'unpaidDispatchObserved'] },
+  'src/devnet-demo/unpaid-dispatch-store.mjs': { effect: {}, pure: ['saveObservedHistory'] },
   'src/devnet-demo/unpaid-history.mjs': { effect: {}, pure: ['checkUnpaidHistory'] },
   'src/devnet-demo/node-chain-readers.mjs': { effect: {}, pure: ['createNodeChainReaders', 'createReadOnlyDemosSr2Journal', 'revocationProofAnswers'] },
   'src/devnet-demo/durable-file.mjs': { effect: {  }, pure: ['publishFileExclusive', 'readFileUpTo', 'replaceFile', 'syncDirectory', 'syncFile'] },
@@ -330,6 +333,10 @@ export const OTHER_GUARDS = Object.freeze({
   'replacements.prepareSave': [
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'createReplacements({ db, table, now, network, readTimeoutMs,'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'state.value.saveProof = replacements.prepareSave(signed, state.value);'],
+    // A projected proof hands the same guarded save back to the writer.
+    ['src/dacs/payment-evidence-replacements.mjs', 'if (proof) return { proof, saveProof: pending.saveProof };'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'const projected = live ? replacements.takeProjected(live) : undefined;'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'state.value.saveProof = projected.saveProof;'],
     ['src/dacs/payment-evidence-replacements.mjs', 'return () => {\n      network.assertWrite();\n      const saved = db.prepare(`INSERT OR REPLACE INTO journal_meta'],
     ['src/dacs/payment-evidence-replacements.mjs', 'saveProof?.();'],
     ['src/dacs/payment-evidence-replacements.mjs', 'for (const save of saves) save();'],
@@ -536,8 +543,8 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-evidence-wallet-journal.mjs#paymentEvidenceWalletJournalOf': EVIDENCE_JOURNAL,
   'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { guardedCreate: ['guardedCreate'] },
     pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
-  'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [], effect: { prepareSave: ['replacements.prepareSave'] },
-    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede', 'takeProjected'] },
+  'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [], effect: { prepareSave: ['replacements.prepareSave'], takeProjected: ['replacements.prepareSave'] },
+    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede'] },
   'src/dacs/payment-create-admission.mjs#createPaymentAdmissions': { role: [], effect: {}, pure: ['keep', 'read'] },
   // The marker of a kept Deliverable CREATE: journal rows read and moved; nothing is signed or sent.
   'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [], effect: {},

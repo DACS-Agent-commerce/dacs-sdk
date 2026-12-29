@@ -129,7 +129,9 @@ test('a recorded signature is not made again, and one that differs from the save
   const different = signedOf(changed);
   await other.sourceJournal.put(...signedRow(other, `demo/replacement/${other.lostHash}`, different));
   other.clock.time += HOUR_MS;
-  const { error } = await settled(other.publish());
+  const { value, error } = await settled(other.publish());
+  assert.equal(value, undefined);
+  assert.deepEqual(other.chain, []);
   assert.equal(error?.code, 'indeterminate');
   assert.match(error.message, /^the signed job CREATE does not authenticate for its publication$/);
   assert.deepEqual([other.asked.length, other.keyed.length, (await other.row())[1]], [1, 0, kept], 'nothing is asked, signed or changed');

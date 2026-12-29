@@ -82,32 +82,61 @@ async function assertReplacedOnce(w, lost, message) {
   assert.equal(await w.signedAs(`demo/replacement/${lost.hash}`), 1, message);
 }
 
-test('a lost Listing whose number another transaction used stays held until its own window is proven over, and nothing is signed again',{ timeout: ROW_TIMEOUT_MS }, async (t) => {
+for (const missingHeight of [false, true]) test(missingHeight
+  ? 'a lost Listing stays held after a number use when the body search height is missing'
+  : 'a lost Listing whose number another transaction used stays held until its own window is proven over, and nothing is signed again', { timeout: ROW_TIMEOUT_MS }, async (t) => {
   const w = await lostWorld(t), lost = await w.lose(), before = await w.rows(lost.hash);
   w.spend();
   w.control.next = 'lands';
   // A passive read searches nothing.
   assert.equal((await w.read()).status, 'indeterminate');
   assert.equal(w.control.reads.includes('getTransactionHistory'), false, 'a passive read does not search');
-  const held = async (message) => {
+  const held = async (message, expected = before) => {
     for (const answer of [await w.read(active), await w.publish()]) assert.deepEqual([answer.status, isDeadRefusedCreate(answer)], ['indeterminate', false], `${message}: ${answer.reason}`);
     await assertHeld(w, lost, 'number_used_proof_refused', message);
-    assert.deepEqual([w.effects(), w.approvals(), await w.rows(lost.hash)], [[1, 1], 1, before], `${message}: nothing is asked, signed, sent or changed`);
+    assert.deepEqual([w.effects(), w.approvals(), await w.rows(lost.hash)], [[1, 1], 1, expected], `${message}: nothing is asked, signed, sent or changed`);
   };
   await held('the number is used');
   await w.world.restart();
   await held('after a restart');
-  // The used number never ends it. Its own whole window does, on a known build that has one, and that read asks and signs nothing.
-  await w.over();
-  const ended = await w.read(active);
-  assert.deepEqual([ended.status, isDeadRefusedCreate(ended)], ['rejected', true], `after its window: ${ended.reason}`);
-  assert.deepEqual([w.effects(), w.approvals()], [[1, 1], 1], 'after its window: nothing is asked, signed or sent');
+  if (missingHeight) {
+    // A closing block can be saved after the number was used. The missing search height still prevents release.
+    w.control.notFound = NOT_FOUND.bare;
+    await w.over();
+    const closing = { block: { number: 12, hash: w.node.blockHash(12) }, build: '1.0.0-rc.33' };
+    const { connectionId } = await w.world.session.transport.observeBinding();
+    assert.notEqual(connectionId, before[0].networkBinding.connectionId);
+    await held('after its window without a body search height', before.map(row => ({
+      ...row, closing, networkBinding: { ...row.networkBinding, connectionId },
+    })));
+  } else {
+    // The used number never ends it. Its own whole window does, on a known build that has one, and that read asks and signs nothing.
+    await w.over();
+    const ended = await w.read(active);
+    assert.deepEqual([ended.status, isDeadRefusedCreate(ended)], ['rejected', true], `after its window: ${ended.reason}`);
+    assert.deepEqual([w.effects(), w.approvals()], [[1, 1], 1], 'after its window: nothing is asked, signed or sent');
+  }
   // It is in a block after all: it is the one record, and nothing is made beside it.
   w.node.applied.set(lost.hash, lost);
   assert.equal((await w.publish()).status, 'present');
   assert.deepEqual([w.effects(), w.approvals(), w.programs(), await w.held()], [[1, 1], 1, [lost.hash], { state: 'free' }]);
   assert.equal((await w.publishNext()).status, 'present');
   assert.deepEqual(w.effects(), [2, 2]);
+});
+
+test('a lost Listing can be replaced once after a number use and its own complete window proof', { timeout: ROW_TIMEOUT_MS }, async (t) => {
+  // Both searches cover the window on this chain. A new approval can replace only this proven end.
+  const complete = await lostWorld(t), original = await complete.lose();
+  complete.spend();
+  complete.control.next = 'lands';
+  assert.equal((await complete.read(active)).status, 'indeterminate');
+  await complete.over();
+  assert.ok(isDeadRefusedCreate(await complete.read(active)));
+  assert.deepEqual([complete.effects(), complete.approvals()], [[1, 1], 1]);
+  assert.equal((await complete.publish()).status, 'present');
+  assert.deepEqual([complete.effects(), complete.approvals()], [[2, 2], 2]);
+  assert.deepEqual(complete.node.broadcasts.map(tx => tx.content.nonce), [1, 2]);
+  await assertReplacedOnce(complete, original, 'own window proved after number use');
 });
 
 test('a lost Listing the chain proves over is replaced once and the next write goes through', { timeout: ROW_TIMEOUT_MS }, async (t) => {
@@ -841,7 +870,7 @@ for (const proven of [false, true]) test(`a superseded wallet row whose readback
   w.control.shown.set(lost.hash, SHOWN.pending);
   const beforeApprovals = w.approvals(), beforeEffects = w.effects();
   // The wallet's own row is read again before a replacement is prepared, and a pending answer holds it there.
-  const refused = proven ? new RegExp(`retained seller wallet CREATE requires readback \\(pending\\); write ${lost.hash}; its bytes are not sent again`) : /retained seller source transaction requires readback \(pending\)/;
+  const refused = proven ? `the retained seller wallet CREATE requires readback (pending); write ${lost.hash}; its bytes are not sent again; last try: none` : /retained seller source transaction requires readback \(pending\)/;
   for (let round = 0; round < 2; round += 1) await assert.rejects(w.publish(), { code: 'indeterminate', message: refused });
   assert.deepEqual([w.approvals() - beforeApprovals, w.effects()[0] - beforeEffects[0], w.effects()[1] - beforeEffects[1]], [0, 0, 0]);
   if (proven) return;

@@ -1,5 +1,5 @@
 // The seller's authenticated order and its completed wire answer name one commitment.
-// Only admission cleanup consumes this decision. Wallet and approval holds are independent.
+// The full proof also permits shortening observed dispatch histories. Wallet and approval holds are independent.
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
@@ -8,31 +8,53 @@ import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { closedCommitmentProof, NO_UNPAID_VERSION, OTHER_BUILD } from './never-signed-line.mjs';
+import { compactUnpaidDispatch, unpaidDispatchObserved } from './unpaid-dispatch.mjs';
 
 const hashOf = value => sha256Hex(canonicalize(value));
 const hash = value => typeof value === 'string' && /^[a-f0-9]{64}$/.test(value);
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const distance = EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
 
+function openWrites(entries) {
+  const jobs = new Set();
+  for (const [key, row] of entries) {
+    if (!key.startsWith('demo/artifact/') || row?.stage === 'verified' || row?.stage === 'expired' || row?.input?.artifactKind === 'Listing') continue;
+    const job = row?.input?.artifact?.jobId;
+    jobs.add(typeof job === 'string' ? job : null);
+  }
+  return jobs;
+}
+
+const assignmentFields = assignments => assignments === undefined ? {} : { assignments };
+
 function complete(proof, scope) {
   const { closingBlock, head, first, last } = proof;
   return proof.scope === scope && hash(closingBlock?.hash) && count(closingBlock.number)
     && count(head) && head >= closingBlock.number + distance && count(first) && first > 0
     && count(last) && count(closingBlock.account) && last >= closingBlock.account && closingBlock.account >= first
-    && proof.digest === hashOf({ scope, closingBlock, head, first, last });
+    && proof.digest === hashOf({ scope, closingBlock, head, first, last, ...assignmentFields(proof.assignments) });
 }
 
 export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, seller, profile, now, held, inspectOperation = target => inspectWireOperation(journal, target) }) {
-  const proven = new Map(), missing = new Set(), timedOut = new Set();
+  const proven = new Map(), compacted = new Set(), missing = new Set(), timedOut = new Set();
   const withoutVersion = new Set(), otherBuild = new Set();
+  const attempted = new Set();
   const commands = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get();
   const paymentReported = job => db.prepare('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?').get(job)
     || db.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, paths.payments)
     || (commands() && db.prepare('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?').get(job, paths.payments));
 
+  const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
+  function assignmentsKept(assignments) {
+    for (const [hash, claim] of assignments) {
+      if (!isDeepStrictEqual(claimOf(hash), claim)) return false;
+    }
+    return true;
+  }
+
   // The accounting claim locates an order. Only its completed, authenticated answer proves payment.
-  function paymentFor({ hash: txHash, blockNumber }, buyer) {
-    const claim = db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(txHash);
+  function paymentFor({ hash: txHash, blockNumber }, buyer, assignments) {
+    const claim = claimOf(txHash);
     if (!claim) return null;
     const { jobId } = claim, path = paths.payments, target = { jobId, seller, path };
     if (claim.operationId !== wireOperationId(target)) return null;
@@ -45,7 +67,10 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || work?.intake?.settlementIdentity?.blockNumber !== blockNumber || contentHash(session.agreement) !== session.agreementHash
       || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
     return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer,
-      verify: () => agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome }) };
+      verify: async () => {
+        await agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome });
+        assignments.set(txHash, claim);
+      } };
   }
 
   function order(jobId) {
@@ -79,8 +104,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const body = JSON.parse(answer.outcome.text);
     if (body.status !== 'committed' || body.address !== commitment.logicalAddress) return null;
     const scope = hashOf({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: admission.admittedAt });
-    return { scope, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
-      paymentFor: used => paymentFor(used, buyer) };
+    const assignments = new Map();
+    return { assignments, scope, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
+      paymentFor: used => paymentFor(used, buyer, assignments) };
   }
 
   // These rows must survive retirement unchanged. The transaction itself closes the owner,
@@ -105,27 +131,50 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     WHERE j.job = ? AND a.state = 'live' AND o.closed = 0`).get(job);
 
   // usage verifies journal identity and row digests synchronously, without a wallet lock.
-  const describe = (key, value) => value?.stage === 'verified' ? value : null;
+  const describe = (key, value) => key.startsWith('demo/artifact/') ? value : null;
+  function currentProof({ key, row, artifacts, scope, before, current }) {
+    const { jobId } = current;
+    if (order(jobId)?.scope !== scope) return false;
+    const entries = artifacts.usage(describe).rows.map(({ key, facts }) => [key, facts]);
+    const saved = entries.find(([name]) => name === key)?.[1];
+    const writing = openWrites(entries);
+    return !writing.has(jobId) && !writing.has(null) && isDeepStrictEqual(saved, row)
+      && complete(saved.unpaidClose, scope) && assignmentsKept(saved.unpaidClose.assignments ?? [])
+      && (before === null || isDeepStrictEqual(before, records(current)));
+  }
   function ended(jobId) {
     try {
       const entry = proven.get(jobId);
-      if (!entry || order(jobId)?.scope !== entry.scope) return false;
-      const saved = entry.artifacts.usage(describe).rows.find(item => item.key === entry.key)?.facts;
-      return isDeepStrictEqual(saved, entry.row) && complete(saved.unpaidClose, entry.scope)
-        && isDeepStrictEqual(entry.before, records(entry.current));
+      return !!entry && currentProof(entry);
     } catch { return false; }
   }
 
-  async function check({ key, row, artifacts, chain, pins }, turn) {
+  async function check(input, turn) {
+    const { key, row, transport } = input;
     const { jobId } = row.input.artifact;
     proven.delete(jobId);
     withoutVersion.delete(jobId);
     otherBuild.delete(jobId);
-    if (db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId)) {
+    const returned = db.prepare('SELECT 1 FROM kit_slot_retirements WHERE job = ? AND job_retired = 1').get(jobId);
+    if (returned) {
       missing.delete(jobId);
       timedOut.delete(jobId);
-      return;
+      if (!transport || !row.unpaidClose?.digest || compacted.has(key) || attempted.has(key)) return;
+      const file = async () => {
+        attempted.add(key);
+        if (await unpaidDispatchObserved(transport, row, addressForClaim(seller))) {
+          compacted.add(key);
+          return;
+        }
+        await review(input, turn, true);
+      };
+      return turn.afterOrders ? turn.afterOrders(file) : file();
     }
+    return review(input, turn, false);
+  }
+
+  async function review({ key, row, artifacts, chain, pins, transport }, turn, returned) {
+    const { jobId } = row.input.artifact;
     const current = order(jobId);
     if (!current) { missing.delete(jobId); timedOut.delete(jobId); return; }
     const { scope, commitment, tx } = current;
@@ -156,9 +205,9 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
         turn.progress();
       });
     };
-    const before = records(current);
-    const allocation = place(jobId);
-    if (!before || !allocation) return;
+    const before = returned ? null : records(current);
+    const allocation = returned ? null : place(jobId);
+    if (!returned && (!before || !allocation)) return;
     const saved = row.unpaidClose;
     if (saved !== undefined && (saved?.scope !== scope || !count(saved.closingBlock?.time) || saved.closingBlock.time < current.deadline
       || !count(saved.closingBlock.number) || saved.closingBlock.number < tx.blockNumber || !hash(saved.closingBlock.hash)
@@ -168,12 +217,21 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     // Check the saved build even when the history proof was completed before restart.
     {
       const { network, chainIdentity } = pins;
-      const bind = (closingBlock, { first, through, block, below, agreementBlock }) => hashOf({ scope, closingBlock, network, chainIdentity, first, through, block, below, agreementBlock });
+      const bind = (closingBlock, { first, through, block, below, agreementBlock, assignments }) =>
+        hashOf({ scope, closingBlock, network, chainIdentity, first, through, block, below, agreementBlock, ...assignmentFields(assignments) });
       // A checkpoint that doesn't name the Agreement's block and whether the lower numbers were read starts again.
       const kept = saved?.progress, progress = count(kept?.agreementBlock) && typeof kept.below === 'boolean' ? kept : undefined;
       if (progress !== undefined && (!hash(progress?.digest) || progress.digest !== bind(saved.closingBlock, progress))) return;
+      // Carry only the claims used to exclude payments in this saved prefix.
+      const { assignments: prior = [] } = completed ?? progress ?? {};
+      if (!Array.isArray(prior) || !assignmentsKept(prior)) return;
+      for (const [hash, claim] of prior) current.assignments.set(hash, claim);
       const record = (closingBlock, checked) => {
-        if (!checked) return save({ closingBlock });
+        if (!checked) {
+          current.assignments.clear();
+          return save({ closingBlock });
+        }
+        if (current.assignments.size) checked = { ...checked, assignments: [...current.assignments] };
         if (hash(checked.block.hash)) return save({ closingBlock, progress: { ...checked, digest: bind(closingBlock, checked) } });
       };
       const result = await turn.read(() => closedCommitmentProof({ chain, pins, address: current.address, tx: signed,
@@ -191,16 +249,25 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       } else {
         if (!result.proven) return;
         const { head, first, last } = result, { closingBlock } = row.unpaidClose;
-        await save({ closingBlock, head, first, last, digest: hashOf({ scope, closingBlock, head, first, last }) });
+        if (!assignmentsKept(current.assignments)) return;
+        const proof = { closingBlock, head, first, last, ...assignmentFields(current.assignments.size ? [...current.assignments] : undefined) };
+        await save({ ...proof, digest: hashOf({ scope, ...proof }) });
       }
     }
     turn.check();
     if (complete(row.unpaidClose, scope) && order(jobId)?.scope === scope) {
       missing.delete(jobId);
       timedOut.delete(jobId);
-      if (!isDeepStrictEqual(before, records(current))) return;
-      if (!isDeepStrictEqual(allocation, place(jobId))) return;
       const entry = { key, row, artifacts, scope, before, current, allocation };
+      if (!currentProof(entry)) return;
+      if (transport && !compacted.has(key)) {
+        const stillCurrent = () => { turn.check(); return currentProof(entry); };
+        if (await compactUnpaidDispatch({ transport, artifacts, key, row, seller,
+          buyer: current.buyer, owner: current.payee, current: stillCurrent }).catch(() => false)) compacted.add(key);
+        turn.check();
+        if (!currentProof(entry)) return;
+      }
+      if (returned || !isDeepStrictEqual(allocation, place(jobId))) return;
       const proof = row.unpaidClose.digest;
       const verify = () => db.inTransaction && proven.get(jobId) === entry && ended(jobId);
       entry.line = { jobId, seller, proof, proven: verify };
@@ -219,6 +286,12 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       return { ...entry.line, proven: () => false };
     },
     report() {
+      // A place can be returned between visits, including during a timed-out sweep.
+      const active = db.prepare(`SELECT 1 FROM kit_job_holds h WHERE h.jobId = ? AND NOT EXISTS
+        (SELECT 1 FROM kit_slot_retirements r WHERE r.job = h.jobId AND r.job_retired = 1)`);
+      for (const jobs of [withoutVersion, otherBuild, missing, timedOut]) {
+        for (const job of jobs) if (!active.get(job)) jobs.delete(job);
+      }
       if (reportedLegacy !== withoutVersion.size) {
         reportedLegacy = withoutVersion.size;
         process.stderr.write(`Seller places held because ${NO_UNPAID_VERSION}: ${reportedLegacy}\n`);

@@ -1,9 +1,10 @@
 // The client's dispatch history: the authorization and dispatch records of an
 // artifact's exact signed bytes, one per pass and state, in the durable wallet
 // journal under `eb/<lane>/<artifactHash>/<passId>/<state>` (lane, passId and
-// state URI-encoded). Each record has its own key and is only ever added,
-// through the journal's appendUnderLock, never `put`, and never to the native
-// transport's own `lane(...)` and `intent(...)` keys. The journal's commit
+// state URI-encoded). The client adds records through appendUnderLock, each
+// under its own key, separate from the transport's lane and intent keys.
+// For a proven unpaid order the seller can replace complete dispatch passes
+// with the first signed record and one observed outcome. The journal's commit
 // order is the history's order. A lane's records can also be read whole, or
 // for one operation across all its artifacts. The package's `./wallet/effect-history`
 // entry exports the readers and the lane key below; the appender stays internal.
