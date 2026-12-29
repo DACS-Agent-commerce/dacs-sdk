@@ -308,6 +308,14 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     } catch (error) { return refusalEnvelope(error, native); }
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
+    const outcome = await runEntered(record, native, anchorJournal, send).then(value => () => value, error => () => { throw error; });
+    // A take whose key call never began ends here, whatever the request gave. If that cannot be saved, the caller learns only that.
+    if (record.row && record.readFailed && !record.keyCallBegun) {
+      try { await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)); } catch { return refusalEnvelope(refusePaid('paid_approval_used')); }
+    }
+    return outcome();
+  }
+  async function runEntered(record, native, anchorJournal, send) {
     try {
       try {
         if (!await beforeTake(transport, record)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
@@ -325,12 +333,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       }
       if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
       return await requestScope.run(record, () => duringPaidRequest(record, () => send(JSON.parse(record.requestCanonical))));
-    } finally {
-      record.state = 'closed';
-      if (record.row && record.readFailed && !record.keyCallBegun) {
-        try { await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)); } catch { return refusalEnvelope(refusePaid('paid_approval_used')); }
-      }
-    }
+    } finally { record.state = 'closed'; }
   }
   const approval = {
     viewFor(anchorJournal, send) {
