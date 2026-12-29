@@ -1,13 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {DatabaseSync} from 'node:sqlite';
+import {openDurableWalletJournal} from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import {anchorFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
 import {readbackFixture} from './helpers/sr2-readback-fixture.mjs';
 import {seller,JOB,protocolFixture} from './helpers/protocol-fixture.mjs';
 import {fixtureListing} from './fixtures/listings.mjs';
 import {canonicalize,contentHash} from '@kynesyslabs/dacs';
 import {createDevnetPurchasedReportProducer} from '../src/devnet-demo/deliverable.mjs';
-async function world(kind='Listing',options={}){
- const f=await anchorFixture({artifactKinds:[kind]});
+async function world(kind='Listing',options={},journal){
+ const f=await anchorFixture({artifactKinds:[kind],journal});
  f.source.binding=async()=>({disposition:'included'});f.source.observeBinding=async()=>({});
  f.controls.request=async request=>{const signed=await signSdkCreate(request.transaction,options);const backend=readbackFixture({signedTransaction:signed,observedAt:1800000000000});for(const edit of backend.state.tx.content.gcr_edits)edit.txhash=options.storedEditHash==='empty'?'':signed.hash;Object.assign(f.controls.reader,backend.adapter);await f.journal.put('demo/wallet/sdk',{stage:'broadcast-started',hash:signed.hash,signedTransaction:signed});return {success:true,data:{hash:signed.hash}};};return f;
 }
@@ -42,6 +47,31 @@ for(const postFork of [false,true])test('full byte-budget Deliverable authentica
  const report=produce('x'.repeat(16384-(Buffer.byteLength(canonicalize(produce('x')))-1)));
  const deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:report.jobId,phase:'deliver-storage-program',phaseIndex:3,listing:report.listing,agreementHash:report.agreementHash,fulfilmentId:'TEST-fulfilment',purchaseAmount:{amount:'1',currency:'DEM'},payloadHash:contentHash(report)};
  const input={logicalAddress:`dacs4:deliverable:${JOB}`,artifact:report,artifactKind:'Deliverable',deliveryBinding};const result=await f.open().publish(input);assert.equal(result.status,'present');assert.equal(await f.open().verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');
+});
+for(const [reason,confirmationTries] of [
+ ['a clock rollback',{count:1,lastAt:1800000000001}],
+ ['a damaged confirmation time',{count:0,lastAt:'lost'}]
+])test('a filed verified commitment keeps its confirmation tries after '+reason,async t=>{
+ const directory=mkdtempSync(join(tmpdir(),'filed-confirmation-'));
+ const open=name=>openDurableWalletJournal({path:join(directory,name+'.sqlite'),mode:'create'});
+ const transport=open('node2-transport'),journal=open('seller-artifacts');
+ t.after(()=>{journal.close();transport.close();rmSync(directory,{recursive:true,force:true});});
+ const f=await world('FinalityCommitmentRecord',{},journal);
+ assert.equal((await f.publish(f.open(),JOB)).status,'present');
+ const [key,row]=(await journal.entries()).find(([,r])=>r.input);
+ assert.equal(row.stage,'verified');
+ const saved={...row,signedTransaction:row.signedProjection,confirmationTries};
+ await journal.put(key,saved);
+ const db=new DatabaseSync(journal.path),peer=new DatabaseSync(transport.path);
+ try{
+  const {digest}=db.prepare('SELECT digest FROM records WHERE key = ?').get(key);
+  peer.prepare('INSERT INTO meta VALUES (?, ?)').run('archive/'+journal.journalId+'/'+JOB,JSON.stringify([digest]));
+ }finally{db.close();peer.close();}
+ assert.equal(journal.usage(()=>null).rows.find(r=>r.key===key).archived,true);
+ const result=await f.open().read({...row.input,fresh:true},{resend:true,authorizeResend:assert.fail});
+ assert.equal(result.status,'present');
+ assert.deepEqual(await journal.get(key),saved);
+ assert.equal(f.captured.length,1);
 });
 for(const code of ['journal-key-exists','journal-capacity'])test('only the filed commitment can keep its receipt after '+code,async()=>{
  const f=await world('FinalityCommitmentRecord');

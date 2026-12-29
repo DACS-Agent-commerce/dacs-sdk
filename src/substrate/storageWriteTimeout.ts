@@ -16,7 +16,7 @@ export interface TimeoutProgress {
 }
 
 function block(value: unknown): value is StorageWriteClosingBlock {
-  return isRecord(value) && Number.isSafeInteger(value.number) &&
+  return isRecord(value) && typeof value.number === "number" && Number.isSafeInteger(value.number) && value.number >= 0 &&
     typeof value.hash === "string" && /^[0-9a-f]{64}$/.test(value.hash);
 }
 

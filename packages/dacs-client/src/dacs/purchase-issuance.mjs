@@ -133,7 +133,7 @@ function unpaidEvents(operation, events, coords, committed, approved) {
 }
 
 // Before a guard, the original handoff still needs the wallet's nothing-signed decision.
-// After a guard, only the retained closed key can prove non-issuance, for S1 alone.
+// After a guard, readPurchaseIssuance needs the retained closed key to prove non-issuance. Payment stays blocked.
 async function handoffEvidence(context, operation, coords, events, approval, forPayment) {
   const { ops, coordinates, assertBuyerAccess, walletConfig: { sourceCapability: source } } = context;
   const { id, accountId, state: { protocol: p } } = operation;

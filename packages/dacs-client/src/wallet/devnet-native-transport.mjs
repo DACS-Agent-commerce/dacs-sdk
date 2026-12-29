@@ -1884,6 +1884,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // unsent mark. Keeping it would block the next evidence claim forever.
         if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
         if(lostArtifact && kept?.stage==='observed' && kept.receipt) {
+          const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
+          if(canonicalize(observed)!==canonicalize(comparable))
+            fail('readback_unverified','the observed CREATE differs from the saved observation');
           const previous=filingBlockHash(kept.receipt.blockHash);
           const changesHash=receipt.blockHash!=null && previous!==receipt.blockHash;
           if(changesHash && previous!=null) {
@@ -1892,12 +1895,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             if(!includedInBlock(block,hash,receipt.blockNumber) || block.hash!==receipt.blockHash || !sameContext(binding,await context()))
               fail('readback_unverified','the observed CREATE has a different block hash');
           }
-          const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
-          if(canonicalize(observed)===canonicalize(comparable)) {
-            if(!changesHash)observed=kept;
-            else if(journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true))
-              return { disposition:'included',receipt,noResend:true };
-          }
+          if(!changesHash)observed=kept;
+          else if(journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true))
+            return { disposition:'included',receipt,noResend:true };
         }
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);

@@ -98,7 +98,7 @@ for (const mismatch of ['missing lookup', 'request-taken lookup', 'unexpected lo
       try { return await work(); } finally { journal.get = get; journal.entries = entries; }
     });
     await w.check(null);
-    assert.equal(disagreements, 4); // S1 and Pay, before and after reopen.
+    assert.equal(disagreements, 4); // Issuance and payment checks, before and after reopen.
   });
 }
 
@@ -120,7 +120,7 @@ async function checkEveryLockedScan(w, change) {
       try { return await work(); } finally { journal.entries = entries; }
     });
     try { await w.check(null); } finally { journal.withWalletLock = withWalletLock; }
-    assert.ok(changed >= 2, scan); // S1 before and after reopen. A guarded Pay stops before the lock.
+    assert.ok(changed >= 2, scan); // The issuance check runs before and after reopen. A guarded payment stops before the lock.
   }
 }
 
@@ -176,7 +176,7 @@ test('an ordinary handoff has no answer when only its dispatch history scan omit
     return rows.filter(([k]) => k !== key);
   };
   try { await w.check(null); } finally { Object.assign(journal, { entries, get }); }
-  assert.equal(changed, 4); // S1 and Pay, before and after reopen.
+  assert.equal(changed, 4); // Issuance and payment checks, before and after reopen.
 });
 
 test('restoring buyer access after a saved refusal permits readback without handing out a payment', async t => {
@@ -419,7 +419,7 @@ test('interruption after the prepared write and changed approved values on retry
 });
 
 for (const when of ['after', 'before']) {
-  test('a refusal interrupted ' + when + ' the guard needs a completed retry and the exact closed key for S1 alone', async t => {
+  test('a refusal interrupted ' + when + ' the guard needs a completed retry and the exact closed key to prove non-issuance', async t => {
     const w = await savedPurchase(t);
     await w.approve();
     const code = 'payment_refused_before_signature', error = { message: 'declined', code };

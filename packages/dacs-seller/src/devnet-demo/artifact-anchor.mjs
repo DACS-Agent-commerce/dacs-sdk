@@ -243,7 +243,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     // A prior source projection may have no artifact clock. Recovery still
     // checks the retained approval and exact bytes before any resend.
     if(prior && current==null) return true;
-    if(!current) return false;
+    if(!current || current.stage==='verified') return false;
     let repaired;
     const due=confirmationDue(current,now(),mark=>{repaired=mark;});
     if(repaired) await journal.put(key,{...current,confirmationTries:repaired});

@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
-import { address, confirmedLine, lane, pins, shop } from './helpers/commitment-close-world.mjs';
+import { address, confirmedLine, lane, pins, shop, wallet } from './helpers/commitment-close-world.mjs';
 
 function deadline(t) {
   const { setTimeout } = globalThis;
@@ -76,8 +76,11 @@ for (const sent of [false, true]) {
   });
 }
 
-test('one changed closing block between retiring the transfer and the lane leaves the proof intact', async () => {
-  const s = shop(6, true), sweep = s.open();
+for (const [stopAt, name] of [
+  [6, 'one changed closing block between retiring the transfer and the lane leaves the proof intact'],
+  [7, 'a changed closing block after retiring both transfer and lane cannot replace their proof'],
+]) test(name, async () => {
+  const s = shop(stopAt, true), sweep = s.open();
   const { node, source, artifacts, first } = s;
   const history = () => [...source].filter(([key]) => key.startsWith('eb/'));
   const before = structuredClone(history());
@@ -87,10 +90,16 @@ test('one changed closing block between retiring the transfer and the lane leave
   node.head = 117;
   await sweep();
   assert.equal(s.stopped(), true);
-  assert.equal(s.saved.at(-1), first.transfer);
-  const proof = source.get(first.transfer).commitmentClose;
+  const proof = structuredClone(source.get(first.transfer).commitmentClose);
   assert.equal(proof.proven, true);
-  assert.deepEqual(source.get(lane).failure, failure);
+  if (stopAt === 6) {
+    assert.equal(s.saved.at(-1), first.transfer);
+    assert.deepEqual(source.get(lane).failure, failure);
+  } else {
+    assert.equal(s.saved.at(-1), lane);
+    assert.equal(source.get(lane).expiredCommitment.hash, first.hash);
+    assert.deepEqual(source.get(lane).commitmentClose, proof);
+  }
 
   let changed = false;
   node.editBlock = (block, locked) => {
@@ -109,6 +118,10 @@ test('one changed closing block between retiring the transfer and the lane leave
 
   await s.open()();
   assert.deepEqual(source.get(lane).commitmentClose, proof);
+  for (const row of [source.get(first.transfer), artifacts.get(wallet), artifacts.get(first.key)]) {
+    assert.equal(row.expiredCommitment.hash, first.hash);
+    assert.deepEqual(row.commitmentClose, proof);
+  }
   assert.equal(s.ended(), first.intent.input.artifact.agreementHash);
   assert.equal(s.held().state, 'free');
   assert.equal(s.saved.filter(key => key === 'approval').length, 1);
