@@ -594,7 +594,24 @@ test('with a live-shaped native Vet object omitting `createdByTx` and `interacti
   assert.notEqual(await sessionAdmission.verifyVetAnchorReceipt({ ...query, record, receipt: read.receipt }, LIMITS), 'valid');
 });
 
-test('readRevocationSurfaces answers exactly a one-element array for both a present revoked marker and an unavailable read; assert `Array.isArray(result)`, `result.length === 1` and the element shape before passing that same array to the core check; a name-index miss answers unavailable with `readFailureReason: \'name-index-miss\'` exactly, native-address-miss and other failed reads answer unavailable, never active with readStatus ok; the core check refuses those as indeterminate and verifies a present marker as revoked', async (t) => {
+const markerMisses = [
+  ['name-index-miss', { change: (f) => { f.state.rows = []; } }],
+  ['indeterminate', { storageMiss: true }],
+  ['name-index-miss', { ownerList: [] }],
+];
+
+// A source-bound program GET marks its own 404. Only then can the owner list settle an unreadable name candidate.
+async function failedMarker(t, options) {
+  const world = await markerWorld(t, options);
+  if (options.ownerList) world.answer = (path, body) => {
+    if (path.startsWith('/storage-program/')) throw Object.assign(new Error('TEST storage program not found'), { status: 404, storageProgramReply: true });
+    if (body?.params[0].message === 'getStorageProgramsByOwner') return ok(options.ownerList);
+  };
+  return world;
+}
+const ownerListed = world => world.rpc.some(({ body }) => body?.params[0].message === 'getStorageProgramsByOwner');
+
+test('readRevocationSurfaces answers exactly a one-element array for both a present revoked marker and an unavailable read; assert `Array.isArray(result)`, `result.length === 1` and the element shape before passing that same array to the core check; a name-index miss answers unavailable with `readFailureReason: \'name-index-miss\'` exactly, an unverified 404 and other failed reads answer unavailable, never active with readStatus ok; the core check refuses those as indeterminate and verifies a present marker as revoked', async (t) => {
   const world = await markerWorld(t), readers = world.readers(), query = { jobId: JOB, listingPin: world.listingPin };
   const revoked = await readers.sessionAdmission.readRevocationSurfaces(query, LIMITS);
   assert.ok(Array.isArray(revoked) && revoked.length === 1);
@@ -602,13 +619,13 @@ test('readRevocationSurfaces answers exactly a one-element array for both a pres
     listingVersion: world.listingPin.version, listingContentHash: world.listingPin.contentHash, logicalAddress: world.logicalAddress,
     markerAnchor: { kind: 'storage-program', locator: world.logicalAddress }, markerContentHash: contentHash(world.marker) } });
   assert.deepEqual(await world.coreCheck(readers), { code: 'session_not_admitted', status: 409, message: 'the Listing is revoked (verified-revocation-marker)' });
-  const failures = { 'name-index-miss': { change: (f) => { f.state.rows = []; } }, 'native-address-miss': { storageMiss: true },
-    invalid: { change: (f) => { f.state.tx.signature.data = `0x${'0'.repeat(128)}`; } } };
-  for (const [reason, options] of Object.entries(failures)) {
-    const failed = await markerWorld(t, options), failedReaders = failed.readers();
+  const failures = [...markerMisses, ['invalid', { change: (f) => { f.state.tx.signature.data = `0x${'0'.repeat(128)}`; } }]];
+  for (const [reason, options] of failures) {
+    const failed = await failedMarker(t, options), failedReaders = failed.readers();
     const surfaces = await failedReaders.sessionAdmission.readRevocationSurfaces({ jobId: JOB, listingPin: failed.listingPin }, LIMITS);
     assert.ok(Array.isArray(surfaces) && surfaces.length === 1, reason);
     assert.deepEqual(surfaces, UNAVAILABLE(reason), reason);
+    if (options.ownerList) assert.ok(ownerListed(failed));
     assert.equal((await failed.coreCheck(failedReaders)).status, 503, reason);
   }
 });
@@ -623,12 +640,14 @@ test('finalize the production `createSellerWalletSession` port with its bound tr
   assert.ok(world.node.reads.includes('searchStoragePrograms'), 'the name index was read through the port\'s transport');
 });
 
-test('readRevocationMarker answers the marker at its anchor; name-index-miss and native-address-miss reject with the adapter cause rather than answering null; another seller\'s locator also rejects', async (t) => {
+test('readRevocationMarker answers the marker at its anchor; name-index-miss and an indeterminate 404 reject with the adapter cause and never answer null; another seller\'s locator also rejects', async (t) => {
   const world = await markerWorld(t), readMarker = (w, locator = world.logicalAddress) => w.readers().sessionAdmission.readRevocationMarker({ kind: 'storage-program', locator }, LIMITS);
   assert.deepEqual(await readMarker(world), world.marker);
-  for (const [observation, options] of [['name-index-miss', { change: (f) => { f.state.rows = []; } }], ['native-address-miss', { storageMiss: true }]]) {
-    const refused = await refusalOf(readMarker(await markerWorld(t, options)));
-    assert.equal(refused.observation, observation, 'the adapter\'s own refusal, never null');
+  for (const [observation, options] of markerMisses) {
+    const failed = await failedMarker(t, options), refused = await refusalOf(readMarker(failed));
+    if (options.storageMiss) assert.deepEqual([refused.code, refused.observation], [observation, undefined], 'the adapter refuses the 404, never null');
+    else assert.equal(refused.observation, observation, 'the adapter\'s own refusal, never null');
+    if (options.ownerList) assert.ok(ownerListed(failed));
   }
   const reads = world.fixture.state.calls.length;
   const other = `dacs1-revoked:${encodeAddressSegment(buyer.claim)}:${world.listingPin.listingId}:v${world.listingPin.version}`;
