@@ -4,7 +4,7 @@ import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransact
 import { OperationError } from '../client-errors.mjs';
 import { isRecord, nodeProjectedNonce, nonceFromNode } from '../dacs/chain.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
-import { cancelledPaymentsKey, decodeSignedTransaction, nativeTransferTerms, nativeWalletLaneKey, retainedCancellations } from '../wallet/devnet-native-transport.mjs';
+import { cancelledPaymentsKey, decodeSignedTransaction, isClaimRow, nativeTransferTerms, nativeWalletLaneKey, retainedCancellations } from '../wallet/devnet-native-transport.mjs';
 import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
 import { endedWrite, provedCreateEnd, provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
@@ -414,7 +414,7 @@ export async function noPaymentCopy(sourceCapability, coordinates) {
 
 // A confirmation can identify the payment to look up, never its outcome. An older
 // copy of the wallet from before a broadcast would show this same history.
-export async function confirmedOnly(source, operation, coords, intent, snapshot) {
+export async function confirmedOnly(source, operation, coords, intent, snapshot, proof) {
   const { from, expectedNonce, reportedTxHash, payload } = coords, { pins } = source;
   const fail = uncertainty(operation);
   const { rows, laneRow, intents } = snapshot ?? await readTransferRows({ sourceCapability: source, coordinates: coords, fail });
@@ -441,10 +441,21 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot)
       || intent.closing?.stage !== undefined)) return null;
   const key = 'devnet/transfer-claims/' + walletLane({ ...pins, address: from });
   const claims = rows.find(([id]) => id === key)?.[1];
+  if (proof) Object.assign(proof, { claims: claims ?? null, records });
+  const digest = await nativePayloadDigest(payload.content), { operationId } = records[0];
+  if (rows.some(([id, row]) => id !== key && id.startsWith('devnet/transfer-claims/')
+      && row?.claims?.some(c => c.leaseId === operationId || c.payloadDigest === digest))) return null;
   if (claims !== undefined && !isDeepStrictEqual(claims, { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [] })) {
-    // A restore can bring back the lease too. Only an included payment may
-    // be picked up with that claim, and only for settlement.
-    if (reportedTxHash || (await observeTransferReadOnly({ sourceCapability: source, hash })).status !== 'included') return null;
+    const claim = claims?.claims?.[0];
+    // Plain buyer passes use the lease id as their effect operation. The approved payload binds it to the purchase.
+    const own = isClaimRow(claim) && claim.confirmTxAt && claim.confirmTxAt < claim.expiresAt
+      && isDeepStrictEqual(claims, { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [claim] })
+      && (operationId === claim.leaseId || operationId === operation.id) && coords.operationId === operation.id
+      && pins.network === coords.network && pins.chainIdentity === operation.terms.domain.chainIdentity
+      && claim.nonce === expectedNonce && claim.to === coords.target && claim.amountOs === coords.amountOs && claim.payloadDigest === digest
+      && await source.nativeTransferClaimed(from, payload) === null;
+    // Unrelated or live claims permit inclusion lookup only, never a node read in the locked recheck.
+    if (!own && (reportedTxHash || (await observeTransferReadOnly({ sourceCapability: source, hash })).status !== 'included')) return null;
   } else await assertUnclaimed({ sourceCapability: source, coordinates: coords, fail });
   return tx;
 }

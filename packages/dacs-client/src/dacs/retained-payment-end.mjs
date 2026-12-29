@@ -155,7 +155,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
         return checked?.intent === closing.intent && checked.single === closing.single
           && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true }) && unchanged();
       };
-      return source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload, unissued });
+      return source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload, unissued, expiredClaim: closing.expiredClaim });
     });
     if (!result.cancelled) return null;
     // The durable refusal stops late wallet calls. Check for an inclusion reported
@@ -195,10 +195,11 @@ async function closingBlock(source, operation, coords) {
   if (!end || intent.hash !== hash || intent.nonce !== expectedNonce || !fullWindow(intent, intent.signedTransaction)
       || !Number.isSafeInteger(block?.number) || block.number < 0 || !/^[a-f0-9]{64}$/.test(block.hash)
       || intent.failure.nonceFence !== nonceFence) return null;
-  const single = lane?.hash !== hash;
+  const single = lane?.hash !== hash, proof = {};
   if (single) {
     if (canonicalize(intent.failure) !== canonicalize({ blockNumber: block.number, nonceFence })
-        || !await confirmedOnly(source, operation, coords, intent)) return null;
+        || !await confirmedOnly(source, operation, coords, intent, undefined, proof)) return null;
   } else if (lane?.hash !== hash || canonicalize(lane) !== canonicalize(intent)) return null;
-  return { single, intent: canonicalize([intent, lane ?? null]), block, last: block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS };
+  return { single, intent: canonicalize([intent, lane ?? null, proof]), expiredClaim: proof.claims?.claims[0],
+    block, last: block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS };
 }

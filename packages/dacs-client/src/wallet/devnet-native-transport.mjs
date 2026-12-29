@@ -273,7 +273,7 @@ const isIsoTime = (v) => isText(v) && !Number.isNaN(Date.parse(v)) && new Date(v
 // A row of one of the payer's three lists exactly as this source writes it: the transfer's normalized terms and digest, then `rest`.
 const isTransferRow = (row, rest) => hasKeys(row, ['nonce', 'to', 'amountOs', 'payloadDigest', ...rest]) && Number.isSafeInteger(row.nonce) && row.nonce >= 0
   && isText(row.to) && nativeAddress(row.to) === row.to && decimalOs(row.amountOs) !== null && isText(row.payloadDigest) && HASH.test(row.payloadDigest);
-const isClaimRow = (row) => isTransferRow(row, ['leaseId', 'expiresAt', ...(Object.hasOwn(row ?? {}, 'confirmTxAt') ? ['confirmTxAt'] : [])])
+export const isClaimRow = (row) => isTransferRow(row, ['leaseId', 'expiresAt', ...(Object.hasOwn(row ?? {}, 'confirmTxAt') ? ['confirmTxAt'] : [])])
   && isText(row.leaseId) && isIsoTime(row.expiresAt) && (row.confirmTxAt === undefined || isIsoTime(row.confirmTxAt));
 const isRefusalRow = (row) => isTransferRow(row, ['gate', 'refusedAt']) && CANCEL_GATES.includes(row.gate) && isIsoTime(row.refusedAt);
 const isCancelledRow = (row) => isTransferRow(row, ['operationId', 'cancelledAt']) && isText(row.operationId) && isIsoTime(row.cancelledAt);
@@ -2275,7 +2275,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // cancelled, otherwise claimed (a lease that named none) and marked as
         // having reached confirmTx, so a cancellation in any process sees it
         // while the lease runs. confirmAsStage looks again: the lease can end first.
-        const refuseIfCancelled=async()=>{ if(await cancelledTransfer(tx.content.from,transfer))await refuseCancelled(tx.content.from,transfer,'confirmTx'); };
+        const refuseIfCancelled=async()=>{
+          if(await cancelledTransfer(tx.content.from,transfer))await refuseCancelled(tx.content.from,transfer,'confirmTx');
+          if((await journal.get(intent(tx.hash)))?.closing!==undefined) fail('outcome_unknown','the signed write is closed');
+        };
         if(transfer)await journal.withWalletLock(lane(tx.content.from),async()=>{
           await refuseIfCancelled();
           await claimTransfer(l,transfer,true);
@@ -2744,7 +2747,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // however it was re-signed. The payload must carry its own time, as the
       // one the wallet names does. With `closing`, unissued({ payloadDigest,
       // ownEntry }) also closes the payment first (cancelClosed).
-      cancelNativeTransfer:({address,operationId,payload,unissued,closing=false})=>trackedWrite(async()=>{
+      cancelNativeTransfer:({address,operationId,payload,unissued,closing=false,expiredClaim})=>trackedWrite(async()=>{
         const transfer=await identityOf(payload?.content);
         if(!transfer?.readable || !Number.isSafeInteger(payload.content.timestamp) || payload.content.timestamp<=0 || !ADDRESS.test(address ?? '') || payload.content.from!==address
           || typeof operationId!=='string' || !operationId || typeof unissued!=='function' || typeof closing!=='boolean') fail('invalid_params','an exact prepared native transfer by this payer is required');
@@ -2758,6 +2761,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(!held.some((t)=>t.operationId===operationId && samePayload(t,transfer))) {
             await retain(cancelledKey(address),{ cancelledPayments:CANCELLED_PAYMENTS,transfers:[...held,{ ...termsOf(transfer),operationId,cancelledAt:new Date(now()).toISOString() }] });
           }
+          // Keep the durable refusal first. A stop before either remaining save leaves the purchase counted.
+          if(expiredClaim) await journal.withWalletLock(claimsKey(address),async()=>{
+            const list=await paymentRow(claimsKey(address));
+            const claims=wholeList(list,'transferClaims','dacs-chatgpt-plugin/native-transfer-claims/v1','claims',isClaimRow);
+            if(claims.length!==1 || live(claims[0]) || !samePayload(transfer,claims[0]) || canonicalize(claims[0])!==canonicalize(expiredClaim))
+              fail('journal_error','the expired payment claim changed');
+            await retain(claimsKey(address),{ ...list,claims:[] });
+          });
           return { cancelled:true,claimed:null };
         });
       }),
