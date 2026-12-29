@@ -80,6 +80,27 @@ test('an active CREATE gains the verified block hash and refuses a different one
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
 });
 
+test('one stray block hash leaves both observed CREATE rows unchanged through the next read', async t => {
+  const journal = memoryJournal(), original = 'a'.repeat(64);
+  const { connect, first, tx, key, saved, setHash, reads } = await observedCreate(journal, original);
+  const second = connect(), before = JSON.stringify(saved);
+  t.after(() => second.capability.close());
+  const rows = async () => JSON.stringify([await journal.get(key()), await journal.get(second.laneKey)]);
+  assert.deepEqual(saved.map(row => row.receipt.blockHash), [original, original]);
+
+  setHash('b'.repeat(64), original);
+  await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+  assert.equal(reads(), 2);
+  assert.equal(await rows(), before);
+
+  const again = await second.readback(tx.hash);
+  assert.equal(reads(), 3);
+  assert.equal(again.disposition, 'included');
+  assert.deepEqual(again.receipt, saved[0].receipt);
+  assert.equal(await rows(), before);
+  for (const world of [first, second]) assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+});
+
 test('unusable block hashes neither fill a missing hash nor replace a valid one', async t => {
   const journal = memoryJournal(), present = 'b'.repeat(64);
   const { connect, tx, key, saved, setHash } = await observedCreate(journal, '');
