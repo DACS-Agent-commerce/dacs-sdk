@@ -2903,7 +2903,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       work = started.work;
     }
     // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
-    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId }));
+    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.

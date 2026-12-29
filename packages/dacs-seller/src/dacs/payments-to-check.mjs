@@ -74,8 +74,14 @@ export async function recordPaymentToCheck({ directory, jobId, txHash, at, code 
   return true;
 }
 
-/** Removes the record of order `jobId` from `directory`, once its payment is verified; does nothing without one. Throws on any other filesystem error. */
-export async function removePaymentsToCheck({ directory, jobId }) {
+/** Removes only the verified transfer when given its hash. Without a hash, removes the whole record. */
+export async function removePaymentsToCheck({ directory, jobId, txHash }) {
+  if (txHash !== undefined) {
+    const name = recordName(jobId), saved = await readPayments(join(directory, name), name);
+    const payments = saved.filter(payment => payment.txHash !== txHash);
+    if (payments.length === saved.length) return;
+    if (payments.length) return replaceFile(join(directory, name), `${JSON.stringify({ jobId, payments })}\n`);
+  }
   try { await unlink(join(directory, recordName(jobId))); } catch (error) {
     if (error?.code === 'ENOENT') return;
     throw error;

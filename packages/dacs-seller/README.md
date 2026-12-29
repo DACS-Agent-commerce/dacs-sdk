@@ -2718,7 +2718,7 @@ chain by its hash, check its payer, payee and amount, and settle the order with 
 seller accepts and refuses payments without reading the records. An unpaid order with a transfer of
 another amount can end only while its record lists that transfer and the history check passes.
 
-- An order's rows go away only when a payment of that order is verified.
+- Verifying a payment removes only that transfer from the order's review list. Other transfers stay listed.
 - Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
   its first 8 transfers, and its rows then end with `order-limit-reached`.
 - The section shows up to 20 rows and the count of the rest, `incomplete{report_limit_exceeded}` over
