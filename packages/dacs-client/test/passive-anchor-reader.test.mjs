@@ -507,7 +507,7 @@ test('the payment stage answers as before beside a claimed anchor', async () => 
   };
   const beside = await answers();
   assert.deepEqual(beside.map(([{ status }]) => status), ['verified', 'unavailable', 'unavailable']);
-  assert.deepEqual(beside[0], [{ status: 'verified', stage: 'payment', operationId: w.id, evidence: { txHash: paid, nonce: 8, chainIdentity: IDENTITY } }, ['networkIdentity', 'observePassiveTransfer', 'getTransaction']]);
+  assert.deepEqual(beside[0], [{ status: 'verified', stage: 'payment', operationId: w.id, evidence: { txHash: paid, nonce: 8, chainIdentity: IDENTITY } }, ['networkIdentity', 'observePassiveTransfer', 'getTransaction', 'getTransaction']]);
   w.db.prepare('DELETE FROM operation_events WHERE operation_id = ? AND type = ?').run(w.id, CLAIMED);
   editRow(w, ({ protocol: saved }) => { for (const name of ['walletAnchor', 'walletAnchorClaimed', 'agreement']) delete saved[name]; });
   assert.deepEqual(await answers(), beside);
