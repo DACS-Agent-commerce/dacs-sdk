@@ -22,7 +22,7 @@ test('only current verified delivery stages show service, independent of settlem
     assert.deepEqual(view.layers, {
       transfer: 'observed-by-one-rpc-tuple-only',
       dacsPurchase: stage === 'native-payment-evidence-held' ? 'not-evidenced' : 'payment-evidence-verified',
-      service: verified.includes(stage) ? 'test-report-delivered-and-verified' : 'not-delivered',
+      service: verified.includes(stage) ? 'test-report-delivered-and-verified' : 'not-confirmed',
       completedCopies: stage === 'completed' ? 'both-copies-verified' : 'not-exchanged',
       humanAcceptance: 'not-recorded',
     }, stage);

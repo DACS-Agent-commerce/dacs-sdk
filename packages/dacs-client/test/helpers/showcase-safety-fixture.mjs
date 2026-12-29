@@ -230,7 +230,7 @@ export async function deliveryScenario(path,directoryIdentity) {
       assert.equal(answer.disposition,'indeterminate');assert.equal(answer.delivery,undefined);
       const view=protocolView({status:'settled_verified',terms:{protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',jobId:agreement.jobId}},
         state:{protocol:{stage:'payment-evidenced',delivery:{status:'delivery-ready',report:{historical:true}},attempts:[]}}});
-      assert.equal(view.stage,'payment-evidenced');assert.equal(view.layers.service,'not-delivered');assert.equal(view.layers.completedCopies,'not-exchanged');assert.equal(view.delivery,null);
+      assert.equal(view.stage,'payment-evidenced');assert.equal(view.layers.service,'not-confirmed');assert.equal(view.layers.completedCopies,'not-exchanged');assert.equal(view.delivery,null);
       assert.equal(await h.broadcastCount(),1);states.push({state,disposition:answer.disposition,stage:view.stage});
     }
     assert.equal(deliveryReads,3);
