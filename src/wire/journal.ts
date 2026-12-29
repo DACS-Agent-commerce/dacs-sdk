@@ -16,6 +16,8 @@
 // when its publication is done. A mismatch verified during the initial read precedes nonce publication. Other read errors are
 // reported after publication. A worker that loses the first publication race also publishes its key. Key reuse at publication
 // gives peer_request_replayed (409).
+// Nothing here is ever pruned. Keep every k- and o- file. Only tmp- and probe- files a crash left may be deleted, with every worker
+// stopped (docs/dacs-seller-http-v1.md, step 3).
 import { randomBytes } from "node:crypto";
 import { selectedRig } from "../internal/rig-context.js";
 import { readEvidence, stampEvidence } from "../internal/rig-evidence.js";

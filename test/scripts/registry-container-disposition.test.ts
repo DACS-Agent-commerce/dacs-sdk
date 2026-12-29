@@ -282,7 +282,7 @@ describe("registry/container pull_request job", () => {
   });
   it("checks drift, publishes the summary and uploads evidence even after acceptance fails", () => {
     // Without always(), Actions' default success() would skip drift whenever
-    // acceptance exits 3, which masked drift in round 4.
+    // acceptance exits 3, and the drift would go unreported.
     for (const step of ["Check advisory-ID drift", "Publish acceptance summary", "Upload registry/container evidence"]) {
       expect(workflowStepCondition(step)).toBe("always()");
     }
@@ -310,8 +310,8 @@ describe("registry/container workflow wiring", () => {
     for (const input of ["README.md", "packageXjson", "tsconfig-buildXjson"]) {
       expect(paths.some(pattern => matches(input, pattern)), input).toBe(false);
     }
-    // Review rvd-r15 D-1: a PR deleting root LICENSE skipped acceptance although
-    // the release-set verifier requires it. Every non-built required file triggers.
+    // Every non-built file the release-set verifier requires must trigger acceptance,
+    // so a PR that deletes one (root LICENSE, for example) cannot skip it.
     const verifier = readFileSync(join(repoRoot, "scripts/verify-release-set.mjs"), "utf8");
     const required = [...verifier.matchAll(/requiredFiles: \[([^\]]*)\]/g)]
       .flatMap((match) => [...(match[1] ?? "").matchAll(/"([^"]+)"/g)].map((file) => file[1] ?? ""))
@@ -328,8 +328,8 @@ describe("registry/container workflow wiring", () => {
       .toContain("ENFORCE_AUDIT_DRIFT: ${{ inputs.enforce-audit-drift || false }}");
   });
 
-  // Daybreak r9 P2: prerelease publication never ran the advisory gate, so an
-  // advisory published after the baseline could not stop it.
+  // Without the advisory gate here, an advisory published after the baseline
+  // could not stop a prerelease.
   it("publishes a prerelease only after the acceptance job passes with drift enforced", () => {
     const publish = join(repoRoot, ".github/workflows/publish-prerelease-gated.yml");
     expect(workflowBlockKeys(publish, "on")).toEqual(["workflow_dispatch"]);
@@ -351,7 +351,7 @@ describe("registry/container workflow wiring", () => {
     expect(/\npermissions:\n((?: {2}.+\n)+)/.exec(workflow)?.[1]).toBe("  contents: read\n");
     expect(workflow).not.toMatch(/secrets: inherit/);
     expect(acceptance).not.toMatch(/continue-on-error|secrets\./);
-    // Code r10 P3-1: nor can the called side skip the acceptance. A skipped
+    // Nor can the called side skip the acceptance. A skipped
     // called job, or a skipped acceptance step before the drift step, would
     // not run the gate at all; only the later steps run always().
     expect(workflowBlockKeys(workflowPath, "jobs")).toEqual(["registry-container-consumer"]);
@@ -362,10 +362,9 @@ describe("registry/container workflow wiring", () => {
     expect(workflowStepCondition("Check advisory-ID drift")).toBe("always()");
   });
 
-  // Daybreak r10 P2: a manual dispatch runs the workflow file at the selected
-  // ref, so an older tag still ran the ungated publish-prerelease.yml with the
-  // same environment. Publication credentials now belong to a workflow file and
-  // an environment that no older ref names.
+  // A manual dispatch runs the workflow file at the selected ref, so an older tag
+  // still runs the ungated publish-prerelease.yml. Publication credentials belong
+  // to a workflow file and an environment that no older ref names.
   it("keeps publication credentials to a gated workflow and environment no older ref names", () => {
     const directory = join(repoRoot, ".github/workflows");
     const gatedName = "publish-prerelease-gated.yml";
@@ -389,9 +388,9 @@ describe("registry/container workflow wiring", () => {
     }
   });
 
-  // Final r11 review: GitHub creates a missing environment, unprotected, the
-  // first time a job names it, so a dispatch before owner step 1 published
-  // with no approval. The publish job now needs a job that names no
+  // GitHub creates a missing environment, unprotected, the first time a job
+  // names it, so a dispatch before the owner creates it would publish with no
+  // approval. The publish job therefore needs a job that names no
   // environment and fails unless the protected one already exists.
   it("fails closed until the publish environment exists with its protection", () => {
     const publish = join(repoRoot, ".github/workflows/publish-prerelease-gated.yml");
@@ -1724,8 +1723,8 @@ describe("registry dependency allowlist", () => {
       .toEqual([{ location: "package.json", field: "dependencies.avsc", value: spec }]);
   });
 
-  // Daybreak r10 P3: a present map that was not a plain object was read as
-  // empty, so a spec inside it was never checked.
+  // A present map that is not a plain object must not be read as empty: a spec
+  // inside it would never be checked.
   it.each([
     ["an array", ["github:Irys-xyz/avsc#csp-fixes"]],
     ["a string", "github:Irys-xyz/avsc#csp-fixes"],
@@ -1850,8 +1849,8 @@ describe("advisory-ID baseline", () => {
       checks: { audit: "unlisted", registryDependency: "blocked" } });
     expect(runWorkflowStep(4, summary).status).toBe(4);
   });
-  // Code r9 P3-2: SECURITY.md says CI fails on any direct high/critical
-  // advisory, but pull requests only warned on an unlisted direct one.
+  // SECURITY.md says CI fails on any direct high/critical advisory, so a pull
+  // request must not only warn on an unlisted direct one.
   it("fails a pull request on an unlisted advisory that is high or critical on a direct dependency", () => {
     const summary: ReturnType<typeof baselineOnlySummary> & { audit: { directAdvisories?: string[] } } =
       baselineOnlySummary();
@@ -1874,7 +1873,7 @@ describe("advisory-ID baseline", () => {
       .toMatchObject({ exitCode: 4, checks: { audit: "unlisted" } });
     expect(runWorkflowStep(4, summary).status).toBe(0);
   });
-  // Code r10 P3-2: a baseline-only exit 4 lets a prerelease publish, so the
+  // A baseline-only exit 4 lets a prerelease publish, so the
   // #191 baseline may waive transitive findings only.
   it("never lets the #191 baseline waive an advisory that is high or critical on a direct dependency", () => {
     const listed = "GHSA-23hp-3jrh-7fpw";
@@ -3578,8 +3577,8 @@ describe("acceptance failure class", () => {
     return { stage, policy };
   };
 
-  // Daybreak r9 P3: a report whose advisory title carries a network phrase was
-  // classed network and invited a pointless rerun; it is not a policy result either.
+  // A network phrase in an advisory title must not class the stop as a network
+  // failure, which would invite a pointless rerun; it is not a policy result either.
   it("classifies a stop on an incomplete report as functional, whatever text its advisories carry", () => {
     const { stage, policy } = auditStage(rejectedReport, auditLock({}));
     expect(policy.status).not.toBe(0);

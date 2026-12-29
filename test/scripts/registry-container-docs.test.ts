@@ -100,6 +100,14 @@ describe("baseline matching documented against the classifier", () => {
     expect(text).toContain("A clean run with no advisory and every other policy gate passing is exit 0.");
     expect(text).toContain("a listed ID alone does not produce exit 4 when another gate is blocked, which exits 3");
   });
+  it("states the baseline's advisory ID count and additional sources", () => {
+    const baseline = JSON.parse(readFileSync("scripts/registry-container-audit-baseline.json", "utf8"));
+    const text = runbook().replace(/\s+/g, " ");
+    expect(text).toContain(`The JSON now lists ${baseline.advisoryIds.length} advisory IDs.`);
+    const sources: Array<{ commit: string }> = baseline.policyFindings.additionalSources;
+    expect(text).toContain(`\`policyFindings.additionalSources\` in the JSON has ${sources.length} entries`);
+    for (const { commit } of sources) expect(text).toContain(`- \`${commit.slice(0, 7)}\`: `);
+  });
   it("keeps the standalone runbook's top-level heading", () => {
     expect(runbook().startsWith("# Registry/container audit baseline\n")).toBe(true);
   });
