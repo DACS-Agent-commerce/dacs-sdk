@@ -334,23 +334,29 @@ async function stoppedFiveTimes(t) {
   for (const index of [1, 2]) { shop.accept(index); await shop.prepare(index); }
   const limit = historyRows(shop) + 2 * WRITE_ROWS;
   await shop.restart({ maxRecords: limit });
-  // The default replay node lists every applied hash in every block. Keep
-  // closed blocks unchanged when the next order's replacement lands.
-  const { node } = shop.world, prior = node.reply;
-  node.blockOf = tx => tx.content.reference_block === 1 ? 1 : tx.content.reference_block + 1;
-  node.reply = row => {
-    const call = row.body?.params?.[0];
-    if (call?.message !== 'getBlockByNumber' || !call.data.blockNumber) return prior?.(row);
-    const block = scriptedNode();
-    block.applied = new Map([...node.applied].filter(([, tx]) => node.blockOf(tx) === call.data.blockNumber));
-    return block.fetch(row.url, { body: JSON.stringify(row.body) });
-  };
+  keepClosedBlocks(shop.world.node);
   const beforeStops = shop.counts();
   for (let stops = 1; stops <= 5; stops += 1) { await shop.write(1, 'delivery', { stop: true }); waitAfter(stops); }
   assert.equal(historyRows(shop), limit - 2 * WRITE_ROWS + 15);
   assert.deepEqual(since(shop, beforeStops), { signed: 1, sent: 0 });
   return { shop, limit, waitAfter };
 }
+
+function keepClosedBlocks(node) {
+  // The default replay node lists every applied hash in every block. Keep
+  // closed blocks unchanged when the next order's replacement lands.
+  const prior = node.reply;
+  node.blockOf = tx => tx.content.reference_block === 1 ? 1 : tx.content.reference_block + 1;
+  node.reply = row => {
+    const call = row.body?.params?.[0];
+    if (call?.extra === 'broadcastTx') node.head = Math.max(node.head, node.blockOf(call.data.response.data.transaction));
+    if (call?.message !== 'getBlockByNumber' || !call.data.blockNumber) return prior?.(row);
+    const block = scriptedNode();
+    block.applied = new Map([...node.applied].filter(([, tx]) => node.blockOf(tx) === call.data.blockNumber));
+    return block.fetch(row.url, { body: JSON.stringify(row.body) });
+  };
+}
+
 // Use all eighteen rows of one write: two stops, one lost first dispatch and one replacement.
 async function recoverWithEveryRow(shop, waitAfter, name) {
   const write = () => name === 'delivery' ? shop.deliver(2) : shop.write(2, name);
@@ -382,11 +388,6 @@ async function recoverWithEveryRow(shop, waitAfter, name) {
     assert.deepEqual(since(shop, start), { signed: 1, sent: 1 });
   }
   node.head = reference + 27;
-  const reply = node.reply;
-  node.reply = row => {
-    if (row.body?.params?.[0]?.extra === 'broadcastTx') node.head++;
-    return reply(row);
-  };
   const answer = await write();
   assert.equal(answer.status, 'present', JSON.stringify(answer));
   assert.deepEqual(since(shop, start), { signed: 2, sent: 2 });
@@ -405,6 +406,7 @@ test('a lost Listing and a reopened commitment each need their own proof before 
   assert.equal(shop.accept(2), true);
   assert.equal(shop.accept(3), false);
   node.reply = original;
+  keepClosedBlocks(node);
   losingNode(shop.world, { next: 'lands' });
   for (node.head of [12, 27]) {
     assert.equal((await shop.listing()).status, 'indeterminate');
