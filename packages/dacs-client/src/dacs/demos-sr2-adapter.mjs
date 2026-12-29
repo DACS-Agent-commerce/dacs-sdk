@@ -1,3 +1,4 @@
+import { bindAgreementClaim } from '../wallet/taken-agreement.mjs';
 import { isSavedText } from '../util/saved-text.mjs';
 import { checkStorageText } from './storage-text.mjs';
 import { activeRig, committedRigInclusion, rememberNetwork } from '../util/network-selection.mjs';
@@ -511,7 +512,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       const open = () => holders(writer);
       if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
       const own = local ? current : uncalled?.();
-      if (own) await keyCallRow.closeUncalled(own, recordNotIssued);
+      const retirement = {};
+      let takenRequestId;
+      if (own) takenRequestId = await keyCallRow.closeUncalled(own, recordNotIssued, retirement, persist);
       else if (neverCalled) await keyCallRow.close(current);
       const recordOutcome = () => recordNotIssued(heldByHost ? clone(current) : undefined, refused || neverCalled);
       const fetched = !own && (heldByHost ? await keyCallRow.close(current, recordOutcome)
@@ -521,7 +524,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         await refuseUnknownHash(current, signedInJournal);
       }
       const reason = own || neverCalled ? PURCHASE_ENDED_KEY_NEVER_CALLED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
-      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement: { reason } });
+      retirement.reason = reason;
+      if (current.agreementClaim && takenRequestId) retirement.takenRequestId = takenRequestId;
+      if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement });
       if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
       return { retired: true };
     });
@@ -664,9 +669,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       current.authorizationProfile = 'embedded-storage-anchor-create';
       const handoff = () => ({ ...descriptor(current), unsignedTransaction: clone(current.payload) });
       if (issue) {
-        claim?.(handoff());
+        const identity = claim?.(handoff());
         // Change HANDOFF_MARK if this write and readback ever stop preceding the handoff.
         current.stage = 'handoff-issued';
+        bindAgreementClaim(current, identity, journal.wallet, sourceCapability.journal);
         await persist(current);
       }
       return handoff();

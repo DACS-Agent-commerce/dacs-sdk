@@ -2,6 +2,7 @@
 import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '../wallet/effect-history.mjs';
 import { createJournals, registeredJournal } from '../wallet/journal-identity.mjs';
+import { closedPrefix } from '../wallet/later-agreements.mjs';
 import { nonceLock, uncalledRequest } from '../wallet/key-calls.mjs';
 import { keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
@@ -25,12 +26,12 @@ export async function closeCreateRow({ plan, journal, sourceCapability, expected
 }
 
 /** The caller holds the wallet lane. Keep the number locked from the first check through the purchase save. */
-export async function closeUncalledCreate({ plan, journal, sourceCapability, requestHash, expected, record, write, ownClosed }) {
+export async function closeUncalledCreate({ plan, journal, sourceCapability, requestHash, expected, record, write, ownClosed, retirement, persist }) {
   const { pins, journal: source } = sourceCapability, { owner: address, nativeAddress, nonce } = plan;
   const store = registeredJournal(journal);
   if (!store || !registeredJournal(source) || createJournals(journal, source).stores.length !== 1) hold();
   const lane = walletLane({ ...pins, address }), direct = keyCallLane({ ...pins, address, nativeAddress }), key = walletLaneKey(direct);
-  await journal.withWalletLock(nonceLock(pins, { from: address, nonce }), async () => {
+  return journal.withWalletLock(nonceLock(pins, { from: address, nonce }), async () => {
     const taken = await journal.get(key);
     if (canonicalize(taken ?? null) !== expected) hold();
     const closed = { stage: 'key-closed', requestHash };
@@ -52,8 +53,20 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
     };
     await checkCopies();
     if (record(plan, true, false, matches(taken)) !== true) hold();
+    const pending = plan.pendingTakenRequestId;
+    if ('pendingTakenRequestId' in plan && (!plan.agreementClaim || typeof pending !== 'string' || !pending)) hold();
+    // A direct retry can replace the ID of the exact uncalled request. Closing removes that ID from the row.
+    if (!alreadyClosed && plan.agreementClaim && pending !== taken.requestId) {
+      if (persist) await persist({ ...plan, pendingTakenRequestId: taken.requestId });
+      else if (pending) hold();
+    }
     if (!alreadyClosed) await write();
     await checkCopies();
     if (record(plan, true, true, matches(closed)) !== true) hold();
+    // A pre-existing closed row alone says nothing about a take before the key.
+    const id = alreadyClosed ? pending : taken.requestId;
+    if (retirement && plan.agreementClaim && id) retirement.closedPrefix = closedPrefix(await store.entries.call(journal), plan, id);
+    if (pending) delete plan.pendingTakenRequestId;
+    return id;
   });
 }

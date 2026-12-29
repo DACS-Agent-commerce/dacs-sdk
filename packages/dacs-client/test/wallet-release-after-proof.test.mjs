@@ -2,6 +2,7 @@
 // not, and that a payment proven later is still counted once. Native purchases run through the real purchase service, protocol,
 // stores, wallet journal and native source of retained-native-lane-world.mjs; only the node, the seller and the clock are
 // stand-ins. "Another key" signs for the buyer's account: the node may count that key's nonce apart from the wallet's own.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
@@ -241,7 +242,7 @@ test('a payment another key signed at the next nonce does not refuse the next ha
     const tx = w.signedTransfer(first, { from: signer ?? w.wallet.address });
     w.node.set(first, tx);
     assert.equal((await w.reportPortal(first, tx.hash)).operation.status, 'settled_verified');
-    await w.service.acknowledgePaidOrders({ operationId: second.operationId, token: second.token, operationIds: [first.operationId] });
+    await w.service.acknowledgePaidOrders({ operationId: second.operationId, token: second.token, operationIds: [first.operationId] }, ordersForReview(w, second.operationId));
     const handoff = await approve(w, second).catch((error) => error);
     if (refusal) assert.deepEqual([handoff.code, statusOf(w, second), w.coordinates.get(second.operationId)], [refusal, 'approved', null]);
     else assert.deepEqual([handoff.payload?.content.nonce, statusOf(w, second)], [w.chainNonce + 1, 'payment_handoff']);

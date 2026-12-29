@@ -52,7 +52,7 @@ const MISSING = {
   'a block of the window that lists the write': [(node, tx) => { node.block = block(BLOCK, [node.hash, tx.hash]); }],
   'the last block is not confirmed yet': [(node) => { node.head = PROVEN - 1; }],
   'a pending write': [(node) => { node.ownStatus = envelope(200, { state: 'pending' }, ''); }],
-  'a dropped write': [(node) => { node.ownStatus = envelope(200, { state: 'dropped' }, ''); }],
+  'a dropped write with a stale body lookup': [(node) => { node.ownStatus = envelope(200, { state: 'dropped' }, ''); node.ownBody = notFound(PROVEN - 1); }],
   'an included write': [(node) => { node.ownStatus = envelope(200, { state: 'included', blockNumber: BLOCK }, ''); node.ownBody = envelope(200, null, null); }, 'readback_unverified'],
   'a write recorded as failed': [(node) => { node.ownStatus = envelope(200, { state: 'failed' }, ''); }, 'upstream_unavailable'],
   'a status with one more member': [(node) => { node.ownStatus = envelope(200, { state: 'unknown', code: 1 }, ''); }, 'upstream_unavailable'],
@@ -96,6 +96,12 @@ test('whatever the node shows at its number, each missing part of its own proof 
   const node = complete();
   assert.deepEqual(await prove(c, tx, node.hash), released(tx), 'the same write with nothing missing');
   for (const row of await rowsOf(c, tx)) assert.deepEqual([row.stage, row.failure], ['failed', OVER]);
+});
+
+test('a dropped seller CREATE with a current body miss ends only after its complete window, even at a used number', async t => {
+  const { c, tx, node } = await lostCreate(t);
+  node.ownStatus = envelope(200, { state: 'dropped' }, '');
+  await assertReleased(c, tx, node, 'a dropped write');
 });
 
 test('an absent body needs a searched height to end the write, whatever the other transaction is', async (t) => {
@@ -231,6 +237,69 @@ async function retainedPayment(t) {
   await keepSentPayment(c, tx);
   return { c, tx, node: usedNumber(c) };
 }
+test('a dropped buyer payment ends only with a searched 404 and the full signed window', async t => {
+  const { c, tx, node } = await retainedPayment(t);
+  node.head = LAST_RUN;
+  assert.equal((await prove(c, tx, node.hash)).disposition, 'pending');
+  node.head = PROVEN;
+  node.ownStatus = envelope(200, { state: 'dropped' }, '');
+  node.ownBody = notFound(PROVEN - 1);
+  await assertHeld(c, tx, node.hash, 'dropped buyer payment without a current body search');
+  node.ownBody = notFound(PROVEN);
+  assert.deepEqual(await prove(c, tx, node.hash), released(tx));
+  node.ownStatus = undefined;
+  assert.deepEqual(await prove(c, tx, node.hash), released(tx));
+});
+
+test('a drop cannot close a payment with a body, a malformed reply, or no known execution window', async t => {
+  const { c, tx, node } = await retainedPayment(t);
+  node.head = PROVEN;
+  node.ownStatus = envelope(200, { state: 'dropped' }, null);
+  const network = node.network;
+  for (const version of ['0.9.8', 'TEST-unknown']) {
+    node.network = envelope(200, { ...network.response, nodeVersion: { version } }, null);
+    await assertHeld(c, tx, node.hash, version);
+  }
+  node.network = network;
+  for (const body of [envelope(200, tx, null), envelope(400, 'error', null), notFound(PROVEN - 1)]) {
+    node.ownBody = body;
+    await assertHeld(c, tx, node.hash, 'no current searched 404');
+  }
+  node.ownBody = notFound(PROVEN);
+  node.ownStatus = envelope(200, { state: 'dropped', extra: true }, null);
+  await assertHeld(c, tx, node.hash, 'extra status field');
+});
+
+test('a payment changing during the dropped proof stays on both rows through the final locked check', async t => {
+  for (const change of ['pending', 'body', 'build', 'connection', 'listed']) {
+    const { c, tx, node } = await retainedPayment(t);
+    node.ownStatus = envelope(200, { state: 'dropped' }, null);
+    node.head = LAST_RUN;
+    assert.equal((await prove(c, tx, node.hash)).disposition, 'pending');
+    for (const row of await rowsOf(c, tx)) assert.equal(row.closing.block.number, LAST_RUN);
+    node.head = PROVEN;
+    if (change === 'listed') node.block = block(BLOCK, [node.hash, tx.hash]);
+    const { getContext } = c.owner, { withWalletLock } = c.transportJournal;
+    let locked = false, checked = false;
+    c.transportJournal.withWalletLock = (key, work) => withWalletLock(key, async (...args) => {
+      if (key !== c.world.laneKey) return work(...args);
+      locked = true;
+      try { return await work(...args); } finally { locked = false; }
+    });
+    node.asked = name => {
+      if (name === 'status own' && node.requests.includes('history')) checked = locked;
+      if (name !== 'history') return;
+      if (change === 'pending') node.ownStatus = envelope(200, { state: 'pending' }, '');
+      if (change === 'body') node.ownBody = envelope(200, tx, null);
+      if (change === 'build') node.network = envelope(200, { ...node.network.response, nodeVersion: { version: '0.9.8' } }, null);
+      if (change === 'connection') c.owner.getContext = async () => ({ ...await getContext(), connectionId: 'TEST-other-connection' });
+    };
+    await assertHeld(c, tx, node.hash, change);
+    if (change !== 'listed') assert.ok(node.requests.includes('history'), change);
+    if (change === 'pending') assert.ok(checked, 'the last status is read with the payment lane locked');
+  }
+});
+
 test('the payment proof reads the payment itself and its blocks, and neither the other transaction nor the account number', async (t) => {
   const { c, tx, node } = await retainedPayment(t);
   Object.assign(node, { number: 0 });

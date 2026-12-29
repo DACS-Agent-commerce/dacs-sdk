@@ -1012,7 +1012,18 @@ for (const method of ['portalOperation', 'portalEvidence']) {
     clock = NaN;
     assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' });
     clock = Date.parse('9999-01-01T00:00:00Z');
-    assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' });
+    // The ended link of an open payment only reads. The same link to any other purchase is refused.
+    const row = w.db.prepare('SELECT * FROM operations WHERE id=?'), before = row.get(w.op.id), events = w.ops.history(w.op.id).length;
+    for (let repeat = 0; repeat < 2; repeat++) {
+      const view = w.purchases[method](w.op.id, token);
+      if (method === 'portalOperation') assert.deepEqual([view.id, view.status], [w.op.id, before.status]);
+      else assert.equal(view.actionable, false);
+    }
+    assert.deepEqual([row.get(w.op.id), w.ops.history(w.op.id).length], [before, events]);
+    for (const status of ['awaiting_approval', 'approved', 'cancelled', 'expired']) {
+      w.db.prepare('UPDATE operations SET status=? WHERE id=?').run(status, w.op.id);
+      assert.throws(() => w.purchases[method](w.op.id, token), { code: 'not_found' }, status);
+    }
   });
 }
 

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { agreementRequestHash } from '../dacs/demos-sr2-wallet-bridge.mjs';
+import { saveEarlierEnds } from './earlier-agreements.mjs';
 import { createJournals } from './journal-identity.mjs';
 import { createNonceRefusal, nonceLock, withOpenCreate } from './key-calls.mjs';
 import { keyCallLane, walletLane } from './wallet-lane.mjs';
@@ -35,6 +36,7 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
         || canonicalOrNull(previous) !== canonicalize({ ...row, requestId: previous.requestId }))) throw refuse('paid_approval_used');
       if (admitted.has(previous?.requestId)) throw refuse('busy');
       await checkNonce(record, { from, to, nonce }, previous);
+      if (!previous && store !== record.rowStore) await saveEarlierEnds(record, transport.pins, lane, row, to, saveRow);
       await saveRow(store, lane, row);
     };
     await store.withWalletLock(walletLane({ network: laneNetwork, chainIdentity, address: from }), () =>

@@ -67,3 +67,45 @@ export function writeProgress(
     },
   };
 }
+
+/** A separate cache row, never a disposition of the write or its account number. */
+export interface BlockProgressJournal {
+  get(key: string): Promise<unknown>;
+  put(key: string, value: unknown): Promise<unknown>;
+}
+
+/** An unavailable cache can only cost a rescan. Bind every field, including a
+ * possible listing, to the write, node rules, chain and closing block. */
+export async function blockProgress(
+  journal: BlockProgressJournal, key: string, scope: string,
+): Promise<ReturnType<typeof writeProgress> & { reset(): Promise<void> }> {
+  const digest = (prefix: Prefix) => sha256Hex(canonicalize({ scope, prefix }));
+  let saved: unknown;
+  try {
+    const row = await journal.get(key);
+    if (isRecord(row)) saved = row.checked;
+  } catch { /* start at the signed reference */ }
+  return {
+    async reset() {
+      // Replace the entire cache row under the caller's lock. The journal
+      // also holds transport writes, which must never be changed here.
+      await journal.put(key, {});
+      saved = undefined;
+    },
+    resume(first, closing, build, head) {
+      try {
+        if (!checkedPrefix(saved, closing)) return;
+        const { binding, ...prefix } = saved;
+        if (binding !== digest(prefix) || prefix.build !== build || prefix.head > head ||
+            prefix.number < first || (prefix.listed !== null && (prefix.listed < first ||
+              !("listedHash" in prefix) || !digestText(prefix.listedHash)))) return;
+        return prefix;
+      } catch { return; }
+    },
+    async save(prefix) {
+      // A top-level hash identifies a transport write in the seller wallet.
+      try { await journal.put(key, { checked: { ...prefix, binding: digest(prefix) } }); }
+      catch { /* a failed cache write cannot replace any read in this proof */ }
+    },
+  };
+}

@@ -1184,10 +1184,11 @@ test('when a Listing was not sent and the held-write check itself fails, the com
   assert.notEqual((await runCommand(w)).error, null);
   w.node.reply = null;
   const { all } = StatementSync.prototype;
-  let tripped = 0;
+  let reads = 0, tripped = 0;
   t.mock.method(StatementSync.prototype, 'all', function failArtifactEntries(...args) {
     const rows = Reflect.apply(all, this, args);
-    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/'))) {
+    if (this.sourceSQL === 'SELECT key, value, digest, bytes FROM records ORDER BY seq' && rows.every((row) => !String(row.key).startsWith('eb/')) && ++reads === 2) {
+      // The first read is the Listing's own history, the second the held-write check.
       tripped += 1;
       throw new Error('TEST artifact journal read failed');
     }

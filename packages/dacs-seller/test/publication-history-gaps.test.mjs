@@ -343,3 +343,27 @@ test('Listing history verifies the CREATE hash and signature before reporting it
     await assert.rejects(read({ ...tx, ...change }), { code: 'listing_publication_unresolved', detail: 'history-unavailable' });
   }
 });
+
+test('Listing history authenticates the domain saved only on the artifact intent before transport', async () => {
+  const w = await anchorFixture(), lane = nativeWalletLaneKey(w.source.pins, w.owner), operationId = 'demo/artifact/TEST';
+  const logicalAddress = 'dacs1:listing:TEST:1', metadata = { logicalAddress, artifactKind: 'Listing' };
+  const tx = signedTransaction({ from: w.owner, nonce: 1, type: 'storageProgram',
+    data: ['storageProgram', { operation: 'CREATE_STORAGE_PROGRAM', metadata }] }, seller, 'demos-tx:v1:42:');
+  const rows = signedHistory(tx, { lane, operationId, states: ['signed'] });
+  const transport = { journal: { entries: async () => rows } };
+  const read = (entries, at = logicalAddress) => readListingCreateHistory({
+    transport, artifactJournal: { entries }, address: w.owner, logicalAddress: at,
+  });
+  const intent = { signatureDomain: { activated: true, chainId: 42 } };
+  const saved = async () => [[operationId, intent]];
+  const refused = { code: 'listing_publication_unresolved', detail: 'history-unavailable' };
+  await assert.rejects(read(async () => []), refused);
+  await assert.rejects(read(async () => [['other/key', intent]]), refused);
+  await assert.rejects(read(async () => [[operationId, { signatureDomain: { activated: true, chainId: 43 } }]]), refused);
+  await assert.rejects(read(async () => { throw new Error('TEST journal unavailable'); }), refused);
+  const history = await read(saved);
+  assert.deepEqual(history.signed.tx, tx);
+  assert.equal(history.submission, null);
+  assert.equal((await read(saved, 'dacs1:listing:OTHER:1')).signed, null);
+  await assert.rejects(read(async () => [], 'dacs1:listing:OTHER:1'), refused);
+});

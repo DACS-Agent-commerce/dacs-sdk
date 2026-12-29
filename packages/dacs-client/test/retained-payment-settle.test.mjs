@@ -136,6 +136,35 @@ for (const [killAt, hasRows] of [['confirm-started', false], ['dispatch-started'
   });
 }
 
+test('a late link after restart reads the recorded payment and only matching recovery proof settles it', async t => {
+  const week = 7 * 86400000;
+  const { w, p, request } = await leftBeforeStop(t, { handoffTtlMs: week, nonceSlotProof: 'account' });
+  seedRecovered(w, p, request.hash, { status: 'broadcast_reported', verified: false });
+  w.clock += 3 * week;
+  await w.restart();
+  const blocked = () => {
+    assert.equal(w.service.portalOperation(p.operationId, p.token).status, 'broadcast_reported');
+    assert.equal(w.service.portalEvidence(p.operationId, p.token).reportedTxHash, request.hash);
+    assert.equal(w.coordinates.unresolvedForSender(w.wallet.address, '', ['broadcast_reported']).length, 1);
+    assert.equal(Boolean(coordsOf(w, p).verifiedAt), false);
+  };
+  w.node.set(p, { hash: request.hash, mode: 'not-found' });
+  await settlesNothing(w, p, 'no transaction read back despite the used account number');
+  blocked();
+  w.node.set(p, nodeTransactionAnswer(signedTransaction(nativePaymentContent({ ...request.tx.content, to: OTHER_ADDRESS }), w.wallet.signHex)));
+  await settlesNothing(w, p, 'another transaction at that number');
+  blocked();
+  includes(w, p, request);
+  await readsVerified(w, p, request.hash, 'passive proof');
+  blocked();
+  const first = await settlesAs(w, p, request.hash);
+  assert.equal((await settlesAs(w, p, request.hash)).verifiedAt, first.verifiedAt);
+  assert.equal(w.history(p).filter(event => event.type === 'settled_verified').length, 1);
+  assert.equal(w.service.portalOperation(p.operationId, p.token).status, 'settled_verified');
+  await assert.rejects(w.service.prepareHandoff({ operationId: p.operationId, token: p.token }), code('not_found'));
+  assert.throws(() => w.service.portalOperation(p.operationId, 'TEST-wrong-token'), code('not_found'));
+});
+
 test('a repeated settling changes nothing', async (t) => {
   const { w, p, request } = await leftBeforeStop(t);
   const first = await settlesAs(w, p, request.hash), before = await saved(w);
@@ -144,6 +173,80 @@ test('a repeated settling changes nothing', async (t) => {
     assert.equal((await settlesAs(w, p, request.hash)).verifiedAt, first.verifiedAt);
     assert.equal(await saved(w), before);
   }
+});
+
+test('a retained payment waits for a second confirmed body before reporting its hash', async t => {
+  const { w, p, request } = await leftBeforeStop(t);
+  await w.restart();
+  w.chain.getTransaction = async () => null;
+  await settlesNothing(w, p, 'missing body');
+  w.chain.getTransaction = async () => { throw new Error('TEST-unavailable'); };
+  await settlesNothing(w, p, 'unreadable body');
+  assert.deepEqual([coordsOf(w, p).reportedTxHash, reportsOf(w, p), w.sends()], [null, [], 0]);
+  await w.restart();
+  await settlesAs(w, p, request.hash);
+  assert.deepEqual(reportsOf(w, p), [{ txHash: request.hash, source: RECOVERED }]);
+  assert.equal(w.sends(), 0);
+});
+
+test('a reported payment keeps its hash and nonce until both reads agree after restart', async t => {
+  const { w, p, request } = await leftBeforeStop(t);
+  seedRecovered(w, p, request.hash, { verified: false, status: 'broadcast_reported' });
+  const consumed = () => w.db.prepare('SELECT count(*) AS n FROM wallet_nonce_consumptions WHERE operation_id = ?').get(p.operationId).n;
+  const held = async why => {
+    await settlesNothing(w, p, why);
+    const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId });
+    assert.equal(verification.outcome, 'transaction_unconfirmed', why);
+    assert.deepEqual([operation.status, coordsOf(w, p).reportedTxHash, consumed(), w.sends()], ['broadcast_reported', request.hash, 0, 0]);
+  };
+  const read = w.chain.getTransaction;
+  w.chain.getTransaction = async (...args) => {
+    const body = await read(...args);
+    return { ...body, content: { ...body.content, nonce: p.expectedNonce + 1 } };
+  };
+  await held('same hash and block, different nonce');
+  w.chain.getTransaction = async () => null;
+  await held('missing second body');
+  w.chain.getTransaction = read;
+  for (const name of ['observeRetainedTransfer', 'observePurchaseTransfer']) {
+    const observe = w.chain[name];
+    w.chain[name] = async (...args) => ({ ...await observe(...args), execution: undefined });
+  }
+  await held('missing execution');
+  await w.restart();
+  const first = await settlesAs(w, p, request.hash);
+  assert.equal((await settlesAs(w, p, request.hash)).verifiedAt, first.verifiedAt);
+  assert.deepEqual([reportsOf(w, p).length, consumed(), w.sends()], [1, 1, 0]);
+});
+
+test('a confirmed body cannot substitute for execution on the observation itself', async t => {
+  const { observedTransaction, withTransaction } = await import('../src/dacs/transfer-record.mjs');
+  const { w, p, request } = await leftBeforeStop(t);
+  seedRecovered(w, p, request.hash, { verified: false, status: 'broadcast_reported' });
+  // Check the second read with valid execution, then supply a confirmed body with inherited execution.
+  const read = w.chain.getTransaction;
+  w.chain.getTransaction = async () => null;
+  await settlesNothing(w, p, 'execution without a corroborating body');
+  w.chain.getTransaction = read;
+  const checked = new Set();
+  for (const name of ['observeRetainedTransfer', 'observePurchaseTransfer']) {
+    const observe = w.chain[name];
+    w.chain[name] = async (...args) => {
+      const answer = await observe(...args), body = observedTransaction(answer);
+      // The attachment helper can see an inherited value. The purchase needs an own data field.
+      const { execution, ...fields } = answer;
+      const older = Object.assign(Object.create({ execution }), fields);
+      withTransaction(older, body);
+      if (body && observedTransaction(older) === body) checked.add(name);
+      return older;
+    };
+  }
+  await settlesNothing(w, p, 'no execution field on the observation');
+  const { operation, verification } = await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId });
+  assert.equal(checked.size, 2);
+  assert.equal(verification.outcome, 'invalid_observation');
+  assert.deepEqual([operation.status, coordsOf(w, p).reportedTxHash, w.sends()], ['broadcast_reported', request.hash, 0]);
+  assert.equal(w.db.prepare('SELECT count(*) AS n FROM wallet_nonce_consumptions WHERE operation_id = ?').get(p.operationId).n, 0);
 });
 
 test('a lane row without its intent row is released by settling', async (t) => {

@@ -1,6 +1,7 @@
 // Another key can sign for the buyer's account, and the node may count that key's transaction numbers apart from the
 // wallet's own. Such a payment neither uses the wallet's number nor ends another purchase that holds it. The purchase
 // service, protocol, stores, wallet journal and source are the real ones; the node, the seller and the clock are stand-ins.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
@@ -51,7 +52,7 @@ function lands(w, purchase, hash, { signer = OTHER_KEY, observation = {}, body =
 }
 
 async function acknowledge(w, next, earlier) {
-  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] });
+  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] }, ordersForReview(w, next.operationId));
 }
 const MISMATCH = { observation: { amountOs: '7' } };
 const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a native transfer' } };

@@ -30,7 +30,7 @@ import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIN
 import { NOT_AUTHORIZED, PAYMENT_SIGN_MIN_LEFT_MS, approvalDate, paymentSignTooShortMessage } from '../wallet/approval-hold.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { ownWalletDelivery } from './own-wallet-delivery.mjs';
-import { NotWiredError, OperationError } from '../client-errors.mjs';
+import { NotWiredError, OperationError, requestHashOf } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listing.mjs';
 import { EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED, RETAINED_ROUTES, sellerEndpointOrigin, SELLER_REQUEST_POLICY, SellerRefusedError, SellerUnavailableError, sellerFailureCause, sellerFailureAttempt, withheldPaymentError } from './seller-http.mjs';
@@ -41,6 +41,7 @@ import { obtainEndpointProof } from './endpoint-proof.mjs';
 import { createListingEligibilityReader } from './listing-eligibility-reader.mjs';
 import { bindRequestFeeCeiling } from '../wallet/signed-write-fees.mjs';
 import { approvalWindowElapsed } from '../host/purchase-ops.mjs';
+import { registerIssuanceReader, readForPayment } from './purchase-issuance.mjs';
 import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue, endedCreateHelp, failedCreateHelp } from './agreement-create-claim.mjs';
@@ -2898,7 +2899,11 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           current = save(current, { walletAnchor: expected, ...(onAgreementCreateClaimed || p.walletAnchorDelivery ? { walletAnchorDelivery: Boolean(onAgreementCreateClaimed) } : {}) }, { event: ANCHOR_INTENT, data: { logicalAddress, agreementHash: input.agreementHash } });
         }
         let result;
-        try { result = withProof(previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => { current = createClaim.claim(current, create); }, createFeeCeilingOs, Boolean(onAgreementCreateClaimed || readAgreementDelivery))); }
+        try { result = withProof(previous ? await readRetainedCreate(expected) : await createPath.anchor(expected, (create) => {
+          current = createClaim.claim(current, create);
+          return { accountId: current.accountId, operationId: current.id, requestHash: create.requestHash,
+            originalRequestHash: requestHashOf(create.request) };
+        }, createFeeCeilingOs, Boolean(onAgreementCreateClaimed || readAgreementDelivery))); }
         catch (error) {
           // In the pinned adapter `wallet-fenced` precedes any new
           // plan/handoff/wallet request, so a fresh intent is discarded for it.
@@ -3492,7 +3497,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // A refused buyer's reported pointer, observed without any journal write.
     observeReportedPayment:(hash)=>sourceCapability?observeTransferReadOnly({sourceCapability,hash}):null,
     assertSellerReceiptReservation,
-    readIssued:async(operation)=>{
+    readIssued:async(operation,{forPayment=false}={})=>{
+      if(forPayment===true)return readForPayment(purchases,operation);
       if(!sourceCapability)return null;
       if(!buyerAccess)assertBuyerAccess(operation.terms.buyer.wallet,operation);
       return readIssuedArtifacts({sourceCapability,writer:buyerClaim(operation),jobId:operation.terms.protocol.jobId,unknownOnly:operation.status!=='settled_verified'});
@@ -3741,6 +3747,8 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     countersignRequest,
     countersign: endIfStale(countersign),
   };
+  registerIssuanceReader(purchases, { db, ops, coordinates, assertBuyerAccess, walletConfig, nativePayment, sourceTerms, intentFits,
+    createClaim, signedLane, paymentHandedOut, assertSellerReceiptReservation, approvalEnd, readAnchorReservedWriteId, now });
   registerAgreementSettlement(purchases, { walletConfig, nativePayment, withAgreementLock, createClaim, note, now });
   flightReaders.set(purchases, { planRunning, approvalRenewal, closesPayments: closePayment !== null });
   return bindHostStop(purchases, stopped);

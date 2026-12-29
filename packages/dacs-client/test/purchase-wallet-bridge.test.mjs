@@ -2671,12 +2671,22 @@ test('a retirement that races the next CREATE of another process lets it send on
 // The wallet's own record of one CREATE: `request-taken` before the wallet is entered, `key-called` before the key, `key-closed` for good.
 const keyRowKey = (p, plan, nativeAddress = plan.nativeAddress) => 'sr2/wallet/' + JSON.stringify([p.walletAgreement.network, p.walletAgreement.sourceCapability.pins.chainIdentity, plan.owner, nativeAddress]);
 const keyRow = async p => (await p.w.journal.get(keyRowKey(p, await p.plan()))) ?? null;
-const takenRow = requestHash => ({ stage: 'request-taken', requestHash, nonce: 1, requestId: 'TEST-request' });
+const TAKEN_ID = 'TEST-request';
+const takenRow = requestHash => ({ stage: 'request-taken', requestHash, nonce: 1, requestId: TAKEN_ID });
 const calledRow = requestHash => ({ stage: 'key-called', requestHash, requestId: 'TEST-request', hash: 'a'.repeat(64), nonce: 1, referenceBlock: 1 });
 const closedRow = requestHash => ({ stage: 'key-closed', requestHash });
 const requestHashOf = request => agreementRequestHash(request.params[0]);
 const NONE = [0, [], 0], ONE_SEND = [1, ['confirmTx', 'broadcastTx'], 1], OTHER_HASH = 'b'.repeat(64);
 const KEY_NEVER_CALLED = 'purchase-ended-key-never-called', UNFETCHED = 'purchase-ended-before-fetch';
+
+// Closing an existing row updates its value in place. The proof covers the ordered keys from before the close.
+async function retiredTake(journal, plan, takenRequestId = TAKEN_ID) {
+  assert.match(plan.agreementClaim, /^[a-f0-9]{64}$/);
+  assert.match(takenRequestId, /./);
+  const keys = (await journal.entries()).map(([key]) => key);
+  const closedPrefix = { count: keys.length, digest: sha256Hex(canonicalize([plan.agreementClaim, takenRequestId, keys])) };
+  return { ...plan, stage: 'denied-unsigned', retirement: { closedPrefix, reason: KEY_NEVER_CALLED, takenRequestId } };
+}
 const countsOf = p => [p.counts.inSign, executed(p.w), p.w.node.broadcasts.length];
 const eventsOf = p => droppedIntents(p.purchase, p.purchase.get());
 const attemptReason = p => p.purchase.get().state.protocol.attempts.at(-1).reason;
@@ -2950,7 +2960,9 @@ for (const restart of [false, true]) {
     restore();
     assert.equal((await p.cancel()).cancelled, true);
     const plan = await p.plan(), requestHash = requestHashOf(p.operation.requests[0]);
-    assert.deepEqual([plan.stage, (await keyRow(p)).stage, countsOf(p)], ['handoff-issued', 'request-taken', NONE]);
+    const row = await keyRow(p);
+    assert.deepEqual([plan.stage, row.stage, countsOf(p)], ['handoff-issued', 'request-taken', NONE]);
+    const expected = await retiredTake(p.w.journal, plan, row.requestId);
     let { journal } = p.w, { share } = p.purchase;
     if (restart) {
       share.db.close();
@@ -2963,7 +2975,7 @@ for (const restart of [false, true]) {
     assert.deepEqual(await retire(), retired);
     assert.deepEqual(await retire(), retired);
     assert.deepEqual(await journal.get(keyRowKey(p, plan)), closedRow(requestHash));
-    assert.deepEqual(await journal.get(planKey(plan)), retiredPlan(plan, KEY_NEVER_CALLED));
+    assert.deepEqual(await journal.get(planKey(plan)), expected);
     assert.equal(share.ops.get(p.request.accountId, p.request.operationId).state.protocol.walletAnchor, null);
   });
 }
@@ -2978,9 +2990,10 @@ test('a marked prepared request closes only on its own uncalled wallet row and e
   p.purchase.ops.transition(row.id, row.status, row.status, { state: { protocol: { ...row.state.protocol, walletAnchorDelivery: true } } });
   await p.w.journal.put(planKey(prepared), prepared);
   await p.refused('agreement_handoff_issued', await exclusiveRetirement(t, p, OTHER_HASH));
+  const expected = await retiredTake(p.w.journal, prepared);
   assert.deepEqual(await p.retire(await exclusiveRetirement(t, p, p.requestHash)), retired);
   assert.deepEqual(await keyRow(p), closedRow(p.requestHash));
-  assert.deepEqual([await p.plan(), eventsOf(p)], [retiredPlan(prepared, KEY_NEVER_CALLED), ['handoff-never-signed']]);
+  assert.deepEqual([await p.plan(), eventsOf(p)], [expected, ['handoff-never-signed']]);
 });
 
 test('a keyless purchase reader and another process share the request and number locks', async t => {
@@ -3361,10 +3374,12 @@ test('an issued handoff is freed by one of two proofs and by nothing else', asyn
         assert.deepEqual([kept.host.reads(), await kept.plan(), await keyRow(kept), eventsOf(kept)], [1, kept.before, row(kept.requestHash), []], label);
         assert.equal(await kept.snapshot(), unchanged, label);
       }
+      // Only exclusive delivery with a still-taken row proves which request the wallet took.
+      const expected = row === takenRow && name !== 'none' ? await retiredTake(p.w.journal, p.before) : retiredPlan(p.before, KEY_NEVER_CALLED);
       assert.deepEqual(await p.retire(hostedRetire(t, p, name === 'none' ? undefined : own.read)), retired, label);
       assert.equal(own.reads(), name === 'none' ? 0 : 2, label);
       assert.deepEqual([p.host.reads(), await p.plan(), await keyRow(p), eventsOf(p)],
-        [0, retiredPlan(p.before, KEY_NEVER_CALLED), closedRow(p.requestHash), ['handoff-never-signed']], label);
+        [0, expected, closedRow(p.requestHash), ['handoff-never-signed']], label);
     }
   }
   // Without a row the host's record decides, as before.
@@ -3716,8 +3731,58 @@ for (const first of ['call', 'closure']) test(`two wallet processes retain the f
   } finally { journal.withWalletLock = withWalletLock; }
 });
 
+test('a direct retry of the same uncalled request replaces the pending ID before retirement closes the row', async t => {
+  const p = await endablePurchase(t, await walletWorld(t), { unpaid: true, sending: { withholdSend: true } });
+  await p.submit();
+  const { journal } = p.w, { put } = journal, [request] = p.operation.requests, requestHash = requestHashOf(request);
+  const wallet = p.w.session.walletFactory({ anchorJournal: createWalletLaneView({ journal }) });
+  const take = async () => {
+    const restore = insteadOf(p.w, 'getNetworkParameters', noAnswer);
+    try { assert.equal((await wallet.request(request)).error.code, 'upstream_unavailable'); }
+    finally { restore(); }
+    const row = await keyRow(p);
+    assert.deepEqual(row, { ...takenRow(requestHash), requestId: row.requestId });
+    return row;
+  };
+  const first = await take();
+  assert.equal((await p.cancel()).cancelled, true);
+  const plan = await p.plan(), key = keyRowKey(p, plan), retry = await exclusiveRetirement(t, p, requestHash);
+  let current = first;
+  journal.put = async (name, value) => {
+    if (name === key && value.stage === 'key-closed') {
+      assert.deepEqual(await journal.get(planKey(plan)), { ...plan, pendingTakenRequestId: current.requestId });
+      if (current === first) throw new Error('row close interrupted');
+    }
+    return put(name, value);
+  };
+  try {
+    await assert.rejects(p.retire(retry), /row close interrupted/);
+    assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], [first, [], { ...plan, pendingTakenRequestId: first.requestId }]);
+    current = await take();
+    assert.notEqual(current.requestId, first.requestId);
+    assert.deepEqual(await p.plan(), { ...plan, pendingTakenRequestId: first.requestId });
+    await p.refused('agreement_handoff_issued', await exclusiveRetirement(t, p, OTHER_HASH));
+    const expected = await retiredTake(journal, plan, current.requestId);
+    assert.deepEqual(await p.retire(retry), retired);
+    assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan(), countsOf(p)],
+      [closedRow(requestHash), ['handoff-never-signed'], expected, NONE]);
+  } finally { journal.put = put; }
+});
+
+test('a malformed pending ID holds both taken and already closed requests', async t => {
+  for (const row of [takenRow, closedRow]) {
+    const p = await endedWithRow(t, row), retry = await exclusiveRetirement(t, p, p.requestHash);
+    for (const pendingTakenRequestId of ['', null, 1]) {
+      await p.w.journal.put(planKey(p.before), { ...p.before, pendingTakenRequestId });
+      await p.refused('agreement_handoff_issued', retry);
+    }
+    assert.deepEqual([eventsOf(p), countsOf(p)], [[], NONE]);
+  }
+});
+
 test('a keyless reader finishes an exact closed request after the second delivery read is interrupted', async t => {
   const p = await endedWithRow(t, takenRow), { journal } = p.w, { requestHash } = p;
+  const pending = { ...p.before, pendingTakenRequestId: TAKEN_ID }, expected = await retiredTake(journal, p.before);
   const sourceCapability = await keylessSource(journal);
   t.after(() => sourceCapability.close());
   let reads = 0;
@@ -3726,34 +3791,102 @@ test('a keyless reader finishes an exact closed request after the second deliver
     return { operationId, complete: true, delivery: { state: 'own-wallet', requestHash } };
   }, { ...p.config, sourceCapability });
   await assert.rejects(p.retire(retry), /delivery unavailable/);
-  assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], [closedRow(requestHash), [], p.before]);
+  assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], [closedRow(requestHash), [], pending]);
   await p.refused('agreement_handoff_issued', await exclusiveRetirement(t, p, OTHER_HASH));
   await journal.put(p.key, closedRow(OTHER_HASH));
   await assert.rejects(p.retire(retry), { code: 'agreement_delivery_unproven' });
-  assert.deepEqual([eventsOf(p), await p.plan()], [[], p.before]);
+  assert.deepEqual([eventsOf(p), await p.plan()], [[], pending]);
   await journal.put(p.key, closedRow(requestHash));
   assert.deepEqual(await p.retire(retry), retired);
   assert.deepEqual(await p.retire(retry), retired);
   assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan(), countsOf(p)],
-    [closedRow(requestHash), ['handoff-never-signed'], retiredPlan(p.before, KEY_NEVER_CALLED), NONE]);
+    [closedRow(requestHash), ['handoff-never-signed'], expected, NONE]);
 });
 
+// In client6-g4 the row could close before the purchase event or the final plan write.
+// The issued plan had no claim binding and the closed row retained no request ID.
+for (const saved of [false, true]) for (const keyless of [true, false]) {
+  test(`a ${keyless ? 'keyless reader' : 'sending session'} resumes g4 retirement interrupted ${saved ? 'after' : 'before'} the purchase outcome`, async t => {
+    const p = await endedWithRow(t, closedRow), { db, path, op } = p.purchase.share;
+    const issued = { ...p.before }, row = p.purchase.get(), { protocol } = row.state;
+    delete issued.agreementClaim;
+    assert.equal('pendingTakenRequestId' in issued, false);
+    await p.w.journal.put(planKey(issued), issued);
+    db.prepare("UPDATE agreement_delivery SET state = 'own-wallet' WHERE operation_id = ?").run(op.id);
+    const outcome = { stage: protocol.stage, logicalAddress: issued.logicalAddress, agreementHash: issued.hash, reason: 'handoff-never-signed' };
+    if (saved) p.purchase.ops.transition(op.id, row.status, row.status, {
+      state: { protocol: { ...protocol, walletAnchor: null, revision: protocol.revision + 1, progressGeneration: protocol.progressGeneration + 1 } },
+      event: 'protocol_wallet_anchor_not_issued', data: outcome,
+    });
+    assert.deepEqual(countsOf(p), NONE);
+    db.close();
+    await p.w.close();
+
+    const share = { ...openPurchase(t, path), op }, delivery = hostDelivery(share);
+    const world = await paidWalletWorld(t, {}, { path: p.w.path }, p.w.options.keystorePath);
+    const { journal } = world.w, sourceCapability = keyless ? await keylessSource(journal) : world.walletAgreement.sourceCapability;
+    if (keyless) t.after(() => sourceCapability.close());
+    let reads = 0;
+    const readAgreementDelivery = request => {
+      assert.equal(inTransaction(share.db), true);
+      reads++;
+      return delivery.read(request);
+    };
+    const purchase = purchaseService(t, { ...world.walletAgreement, sourceCapability, readAgreementDelivery,
+      bridgeFor: () => assert.fail('requested another wallet') }, p.input, { share });
+    const service = purchasesFor(purchase), plan = () => journal.get(planKey(issued)), closed = closedRow(p.requestHash);
+    const outcomes = () => share.ops.history(op.id).filter(e => e.type === 'protocol_wallet_anchor_not_issued').map(e => e.data);
+    assert.deepEqual(delivery.read(p.request).delivery, { state: 'own-wallet', requestHash: p.requestHash });
+    assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().state.protocol.walletAnchor],
+      [issued, closed, saved ? [outcome] : [], saved ? null : protocol.walletAnchor]);
+    const expected = retiredPlan(issued, KEY_NEVER_CALLED);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.deepEqual(await service.retireUnsentAgreementPlan(p.request), retired);
+      assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().state.protocol.walletAnchor, countsOf(world)],
+        [expected, closed, [outcome], null, NONE]);
+    }
+    assert.equal(reads, 2);
+
+    const next = await endablePurchase(t, world, { jobId: SECOND_JOB, store: share, answer: approve => approve() });
+    assert.equal(next.input.writer, p.input.writer);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await next.submit();
+      assert.deepEqual([next.operation.requests.length, countsOf(next), (await next.plan()).stage], [1, ONE_SEND, 'verified']);
+    }
+    assert.deepEqual([await plan(), await journal.get(p.key), outcomes(), purchase.get().status], [expected, closed, [outcome], 'cancelled']);
+  });
+}
+
+// The first save precedes the close. The final save follows both the close and the purchase event.
+async function interruptTakenRetirement(p, retry) {
+  const { journal } = p.w, { put } = journal;
+  const pending = { ...p.before, pendingTakenRequestId: TAKEN_ID }, expected = await retiredTake(journal, p.before);
+  for (const stop of [pending, expected]) {
+    journal.put = (key, value) => {
+      if (key === planKey(p.before) && value.stage === stop.stage) {
+        assert.deepEqual(value, stop);
+        throw new Error('plan save interrupted');
+      }
+      return put(key, value);
+    };
+    try { await assert.rejects(p.retire(retry), /plan save interrupted/); }
+    finally { journal.put = put; }
+    assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], stop === pending
+      ? [takenRow(p.requestHash), [], p.before] : [closedRow(p.requestHash), ['handoff-never-signed'], pending]);
+  }
+  return { pending, expected };
+}
+
 test('a keyless reader rechecks exclusive delivery after the purchase outcome is saved', async t => {
-  const p = await endedWithRow(t, takenRow), { journal } = p.w, { put } = journal;
+  const p = await endedWithRow(t, takenRow), { put } = p.w.journal;
   const retry = await exclusiveRetirement(t, p, p.requestHash);
-  journal.put = (key, value) => {
-    if (key === planKey(p.before)) throw new Error('plan save interrupted');
-    return put(key, value);
-  };
-  try { await assert.rejects(p.retire(retry), /plan save interrupted/); }
-  finally { journal.put = put; }
-  assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], [closedRow(p.requestHash), ['handoff-never-signed'], p.before]);
+  const { expected } = await interruptTakenRetirement(p, retry);
   await p.refused('agreement_handoff_issued', await exclusiveRetirement(t, p, OTHER_HASH));
   await put(p.key, takenRow(p.requestHash));
   await p.refused('agreement_handoff_issued', retry);
   await put(p.key, closedRow(p.requestHash));
   assert.deepEqual(await p.retire(retry), retired);
-  assert.deepEqual([eventsOf(p), await p.plan(), countsOf(p)], [['handoff-never-signed'], retiredPlan(p.before, KEY_NEVER_CALLED), NONE]);
+  assert.deepEqual([eventsOf(p), await p.plan(), countsOf(p)], [['handoff-never-signed'], expected, NONE]);
 });
 
 test('a sending session waits for fresh delivery proof after the closed request is saved', async t => {
@@ -3791,23 +3924,18 @@ test('exclusive delivery waits for complete signed history before closing the re
 });
 
 test('a saved wallet closure waits for its exact row on a sending session', async t => {
-  const p = await endedWithRow(t, takenRow), { journal } = p.w, { put } = journal;
+  const p = await endedWithRow(t, takenRow), { put } = p.w.journal;
   const retry = p.retirer(({ operationId }) => ({ operationId, complete: true, delivery: { state: 'own-wallet', requestHash: p.requestHash } }));
-  journal.put = (key, value) => {
-    if (key === planKey(p.before)) throw new Error('plan save interrupted');
-    return put(key, value);
-  };
-  try { await assert.rejects(p.retire(retry), /plan save interrupted/); }
-  finally { journal.put = put; }
+  const { pending, expected } = await interruptTakenRetirement(p, retry);
   await put(p.key, closedRow(OTHER_HASH));
   await p.refused('agreement_handoff_issued', p.retirer(p.host.neverFetched));
   await put(p.key, takenRow(p.requestHash));
   await p.refused('agreement_handoff_issued');
-  assert.deepEqual([p.host.reads(), eventsOf(p), await p.plan()], [0, ['handoff-never-signed'], p.before]);
+  assert.deepEqual([p.host.reads(), eventsOf(p), await p.plan()], [0, ['handoff-never-signed'], pending]);
   await put(p.key, closedRow(p.requestHash));
   assert.deepEqual(await p.retire(retry), retired);
   assert.deepEqual([await p.plan(), eventsOf(p), countsOf(p)],
-    [retiredPlan(p.before, KEY_NEVER_CALLED), ['handoff-never-signed'], NONE]);
+    [expected, ['handoff-never-signed'], NONE]);
 });
 
 test('saved delivery and wallet decisions retain the exact closed row through repeated reads', async t => {

@@ -1,6 +1,7 @@
 // Unshipped test helper: a seller's payment evidence from the paid order to the record on the chain. The real evidence journal and pass
 // run over the client's real adapter and signer reservations and a scripted chain (dacs-client's evidence-write-chain.mjs). `ask` stands
 // for the agent's part of one buyer request: it reads the record back, asks the journal while no record is there, and keeps its answer.
+import assert from 'node:assert/strict';
 import { mkdtempSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -18,6 +19,17 @@ export const closeAt = (reference) => reference + EXECUTION_WINDOW_BLOCKS;
 export const overAt = (closingBlock) => closingBlock + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
 export const FIRST_BLOCK = 100;
 const READ_TIMEOUT_MS = 5_000;
+
+export function assertReplacementReads(calls, hashes) {
+  const ask = calls.findIndex(c => c.message === 'approval');
+  assert.ok(ask >= 0);
+  for (const phase of [calls.slice(0, ask), calls.slice(ask + 1)]) for (const hash of hashes) {
+    for (const message of ['getTransactionStatus', 'getTxByHash']) {
+      assert.ok(phase.some(c => c.message === message && c.data.hash === hash), `${message} for ${hash}`);
+    }
+  }
+  assert.equal(calls.slice(ask).filter(c => c.message === 'getTransactionHistory').length, 0);
+}
 
 /** The evidence journal over `wallet`'s adapter through the payment-evidence pass; `operations` collects the passes it ran. */
 export function openEvidenceJournal({ directory, wallet, operations = [], readTimeoutMs = READ_TIMEOUT_MS }) {

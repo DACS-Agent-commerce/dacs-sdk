@@ -170,8 +170,11 @@ export async function reserveConfirmation(anchor, state) {
   if (anchor.continuation) anchor.continuation.retained = marked;
 }
 
-export function confirmationDue(retained, at) {
-  return retained.confirmationTries === undefined || nextConfirmation(retained, null, at)?.timing === 'due';
+export function confirmationDue(retained, at, repair) {
+  if (retained.confirmationTries === undefined) return true;
+  const next = nextConfirmation(retained, null, at);
+  if (next?.timing === 'reset' || next?.timing === 'repair') repair?.(next.confirmationTries);
+  return next?.timing === 'due';
 }
 
 // Resume the original suspended operation once its end is proven again.

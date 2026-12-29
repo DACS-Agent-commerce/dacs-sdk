@@ -22,6 +22,7 @@
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync, statSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join } from 'node:path';
@@ -349,13 +350,19 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   }
 
   // Check each lock and charge each row against the current totals in one IMMEDIATE commit.
-  async function put(key, value) {
+  const put = (key, value) => store(key, value);
+  const compareAndPut = (key, expected, value) => store(key, value, { expected });
+  async function store(key, value, condition) {
     guard.assertWrite();
     checkKey(key);
     const { text, bytes } = checkedRecord(value);
     const lane = broadcastLane(key, value);
     const write = () => tx('BEGIN IMMEDIATE', () => {
       const state = writes.read();
+      if (condition) {
+        const row = db.prepare('SELECT key, value, digest, bytes FROM records WHERE key = ?').get(key);
+        if (!isDeepStrictEqual(row && decode(row), condition.expected)) fail('journal-fenced', 'the record changed before this write');
+      }
       for (const target of lane === null ? [key] : [lane, key]) {
         const mine = held.getStore()?.get(target);
         const lock = db.prepare('SELECT token FROM locks WHERE key = ?').get(target);
@@ -514,7 +521,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     return ['other-boot', 'no-identity', 'lease-unproven'].includes(found) ? 'unproven' : 'refused';
   }
 
-  const journal = { journalId, instance, path, get, put, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
+  const journal = { journalId, instance, path, get, put, compareAndPut, entries, usage, withWalletLock, appendUnderLock, withOwnedOrAcquiredLane, inspectLocks, releaseAbandonedLock, close };
   registerDurableJournal(journal, { maxKeyBytes, walletEntries });
   const holder = { instance, pid: process.pid, acquiredAt: new Date().toISOString(), file };
   const peers = OPEN_FILES.get(file) ?? new Set();

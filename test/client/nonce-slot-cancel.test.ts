@@ -181,7 +181,7 @@ function world(view: View, variant: Variant, gate: Gate, o: Opts = {}) {
       if (error?.code !== 'open_paid_order') throw error;
       const orders = error.details.openPaidOrders;
       if (orders.length !== 1 || orders[0].operationId !== ops.findByKey('TEST-buyer', 'purchase', 'one').id) throw error;
-      await purchases.acknowledgePaidOrders({ ...auth(op), operationIds: [orders[0].operationId] });
+      await purchases.acknowledgePaidOrders({ ...auth(op), operationIds: [orders[0].operationId] }, orders);
       return prepareHandoff(op);
     }
   };

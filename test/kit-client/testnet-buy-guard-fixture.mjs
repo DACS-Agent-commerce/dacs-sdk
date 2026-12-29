@@ -1,3 +1,4 @@
+import { ordersForReview } from '../../packages/dacs-client/test/helpers/order-review.mjs';
 import assert from 'node:assert/strict';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
@@ -80,7 +81,7 @@ export async function driverPayment(t, stop = 'after-key', prior) {
   let { source, service } = compose(w);
   if (prior) {
     // A new order for the same listing needs its own acknowledgement even after cancellation.
-    await service.acknowledgePaidOrders({ operationId, token, operationIds: [prior.operationId] });
+    await service.acknowledgePaidOrders({ operationId, token, operationIds: [prior.operationId] }, ordersForReview(w, operationId));
   }
   // Supply the Agreement deadline also on the wallet's projection of the retained fixture.
   const purchases = { findByJobId(id) {

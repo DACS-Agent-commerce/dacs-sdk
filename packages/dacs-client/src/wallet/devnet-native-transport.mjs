@@ -22,7 +22,7 @@ import { withSourceReadLock } from './read-queue.mjs';
 import { createRequestChainChecks } from './request-chain-check.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
-import { closingVersion } from '@kynesyslabs/dacs/substrate';
+import { closingVersion, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
@@ -632,10 +632,30 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     return answer.response;
   };
-  const readStatus = async (hash, options) => {
+  const buyerPayment = row => row.signedTransaction?.content?.type === 'native' && row.signedTransaction.hash === row.hash
+    && row.signedTransaction.content.data?.[1]?.nativeOperation === 'send' && (RESENDABLE_STAGES.has(row.stage) || closedEnd(row) !== null);
+  const endedPayment = row => buyerPayment(row) && provenEnd(row,row.signedTransaction,pinned,row.signedTransaction.content.nonce) && row.failure.usedByFailure === undefined;
+  // A local drop can start closing only after the signed window and a current search for these same bytes.
+  async function closingDrop(hash, answer, row, options) {
+    const last = lastRunBlock(row.signedTransaction.content.reference_block, row.storageWriteReferenceBlock);
+    if (last === null) return false;
+    const head = await node('getLastBlockNumber',{},options);
+    if (!Number.isSafeInteger(head) || head < last) return false;
+    // A saved payment proof already names the closing build. The current hash search must still agree.
+    if (!endedPayment(row)) {
+      const info = await node('getNetworkInfo',{},options);
+      if (!['room-1','room-10'].includes(referenceBlockWindow(info).rule)) return false;
+      if (row.closing?.block && row.closing.build !== closingVersion(info)) return false;
+    }
+    const body = await raw({ method:'nodeCall', params:[{ message:'getTxByHash', data:{ hash } }] },{},options);
+    return sellerWriteDroppedThrough(answer,body,head);
+  }
+  const readStatus = async (hash, options, closingRow) => {
     const answer = await raw({ method:'nodeCall', params:[{ message:'getTransactionStatus', data:{ hash } }] }, {}, options);
     if (decodeDemosUnknownTransactionStatus(answer) !== null) return { state:'unknown' };
     if (answer?.result !== 200 || answer.response?.state === 'unknown') fail('upstream_unavailable', 'the pinned node did not return a usable observation');
+    if (closingRow?.hash === hash && answer.response?.state === 'dropped' &&
+        await closingDrop(hash,answer,closingRow,options)) return { state:'unknown' };
     return answer.response;
   };
   const reviewedReads = {};
@@ -1712,7 +1732,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return saved;
       }
       if(broadcast && !latest.closing?.block) await retain(lane(address),row);
-      await proveNeverExecuted({ hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
+      await proveNeverExecuted({ sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
         address,pins:pinned,reads:fateReads(failedBody,row.closing.build),signal:closing.signal });
       const other=native ? null : await writeAtAddress(() => readProgram(content.to),{ hash:row.hash,storageAddress:content.to });
       if(other?.sameLogicalAddress) throw unproven(`the storage address of the signed write ${row.hash} has the program of ${other.numberUsedBy ?? 'another write'}, so it stays held`);
@@ -1739,7 +1759,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const changes={ stage:'failed',failure:{ unsent:true },...(sellerArtifactCreate(unissued.signedTransaction.content) ? { storageWriteTries:{ count:0,lastAt:now() } } : {}) };
         const binding=await binder.bind();
         if(changes.storageWriteTries) {
-          const status=await readStatus(hash);
+          const status=await readStatus(hash,undefined,unissued);
           if(verifiedInclusion(status)) {
             const receipt=await inclusionReceipt(address,hash,unissued,binding,status);
             await retain(intent(hash),{ ...unissued,stage:'observed',receipt,networkBinding:binding });
@@ -1780,7 +1800,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
-        const status=await readStatus(hash);
+        const status=await readStatus(hash,undefined,lostArtifact || (kept && buyerPayment(r) && !closedEnd(r)) ? r : undefined);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
@@ -1855,6 +1875,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
         const observed={ ...r,stage:'observed',receipt,networkBinding:binding };
+        // A confirmed execution of these exact bytes supersedes the earlier
+        // unsent mark. Keeping it would block the next evidence claim forever.
+        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));
@@ -2397,10 +2420,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   async function observePassiveTransfer(hash, options={}) {
     return readWithDeadline(hash,options);
   }
-  function readWithDeadline(hash,options,issued) {
+  function readWithDeadline(hash,options,issued,purchase=false) {
     if(typeof hash!=='string' || !HASH.test(hash)) fail('invalid_params','a canonical native transaction hash is required');
     const stop=AbortSignal.any([closing.signal,...(options.signal?[options.signal]:[])]);
-    return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true,issued?.signedTransaction,issued),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
+    return tracked(()=>observeWithDeadline(({signal})=>passiveRead(hash,signal,options.allowUnretained===true,issued?.signedTransaction,issued,purchase),{timeoutMs:PASSIVE_TRANSFER_TIMEOUT_MS,signal:stop}));
   }
   // The same read for the one transfer whose exact signed bytes the dispatch
   // history on `from`'s lane kept for this saved payload; no hash is given. It
@@ -2483,13 +2506,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       amountOs:terms.amountOs,blockNumber,includedAt:timestamp<1_000_000_000_000 ? timestamp*1000 : timestamp};
   }
   // Keep the signed bytes and binding selected by the reader when only the wallet lane holds the transfer.
-  async function passiveRead(hash, signal, allowUnretained, original, saved) {
+  async function passiveRead(hash, signal, allowUnretained, original, saved, purchase) {
     const issued=await journal.get(intent(hash)) ?? saved;
     const retained=Boolean(issued?.hash===hash && issued.signedTransaction?.hash===hash && issued.signedTransaction.content?.type==='native' && issued.networkBinding);
     if(original && issued && (!retained || JSON.stringify(original)!==JSON.stringify(issued.signedTransaction)))
       fail('readback_unverified','the retained transaction changed during observation');
     const signed=original ?? (retained ? issued.signedTransaction : null);
-    const reads=[]; let body, nestedEnvelope=false;
+    const reads=[]; let body, nestedEnvelope=false, dropped=false;
     const refuseEnvelope=()=>fail('readback_unverified','the passive observation has an additional response envelope');
     const read=(message,data)=>{ const answer=(message==='getTransactionStatus'
       ? raw({method:'nodeCall',params:[{message,data}]},{},{signal}).then(envelope=>{
@@ -2497,6 +2520,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(envelope?.result!==200) fail('upstream_unavailable','the pinned node did not return a usable observation');
           if(envelope.response && Object.hasOwn(envelope.response,'response')) { nestedEnvelope=true; refuseEnvelope(); }
           if(envelope.response?.state==='unknown') fail('upstream_unavailable','the pinned node did not return a usable observation');
+          // Only a retained purchase can ask for locked readback. Passive and seller observations stay unchanged.
+          if(purchase && retained && buyerPayment(issued) && envelope.response?.state==='dropped') {
+            dropped=true;
+            return closingDrop(hash,envelope,issued,{signal}).then(ready=>({state:ready?'unknown':'pending'}));
+          }
           return envelope.response;
         })
       : node(message,data,{signal}).then(value=>{
@@ -2518,6 +2546,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     },undefined,signal));
     // The core converts read errors to observations; keep this boundary's refusal after draining reads.
     if(nestedEnvelope) refuseEnvelope();
+    if(dropped && ['pending','not-found'].includes(result.status)) return {...result,reason:'transaction state is dropped'};
     if(result.status!=='included'){
       if(!allowUnretained && !signed && result.status==='unavailable' && body?.status==='confirmed' && body.hash===hash){
         const address=nativeAddress(body.content?.from);
@@ -2666,7 +2695,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           }
           const kept=issued?.signedTransaction;
           const retained=issued?.hash===hash && kept?.hash===hash && kept.content?.type==='native' && issued.networkBinding;
-          const result=retained ? await readWithDeadline(hash,{signal:options?.signal},issued).then((read)=>withDisposition(read))
+          const result=retained ? await readWithDeadline(hash,{signal:options?.signal},issued,purchase).then((read)=>withDisposition(read))
             : await reader.observeTransfer(hash,options);
           options?.signal?.throwIfAborted();
           // A purchase also counts a placed answer that is no valid transfer, as a used nonce, and acts on one that calls the

@@ -42,7 +42,9 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
   const node = { now: 40_001, locks: 0, head: 100, number: 0, calls: [], blocks: [], owner: false, name: false, known: true, readbacks: 0 };
   const saved = [];
   let ended, recovery;
-  let locked = false, stopped = false, released = false;
+  let locked = false, artifactLocked = false, stopped = false, released = false;
+  node.ownsBoth = () => locked && artifactLocked;
+  node.windowWrites = [];
   function save(key) {
     assert.ok(locked);
     saved.push(key);
@@ -50,17 +52,30 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
   }
   function journal(rows) {
     return {
-      get: async (name) => structuredClone(rows.get(name)),
+      get: async (name) => {
+        if (name.startsWith('dacs/locked-window/')) node.windowRead?.(name, node.ownsBoth());
+        return structuredClone(rows.get(name));
+      },
       entries: async () => {
         if (locked && rows === source) node.onHistory?.();
         if (node.unread === (rows === source ? 'wallet' : 'artifact')) throw new Error('TEST unreadable journal');
         return structuredClone([...rows]);
       },
       put: async (name, value) => { rows.set(name, structuredClone(value)); save(name); },
+      async compareAndPut(name, expected, value) {
+        assert.ok(node.ownsBoth());
+        await node.beforeWindowWrite?.(value);
+        assert.ok(node.ownsBoth());
+        assert.deepEqual(rows.get(name), expected);
+        rows.set(name, structuredClone(value));
+        node.windowWrites.push(value);
+      },
       withWalletLock: async (name, work) => {
         assert.ok(locked);
         if (name === `devnet/commitment-send/${hash}` && node.sending) throw new Error('journal-busy');
-        return work();
+        if (rows !== artifacts || name !== key) return work();
+        artifactLocked = true;
+        try { return await work(); } finally { artifactLocked = false; }
       },
     };
   }
@@ -96,7 +111,7 @@ export function shop(stopAt = 0, sent = false, reference = 89) {
     trackCommitments({ session, claim, chain, stateLock: { held: () => !stopped }, withheldReopen, approve,
       authenticate: async (row, projection) => { node.onAuthenticate?.(); assert.deepEqual(projection, tx); return { request: row.input, neverRuns: node.neverRuns }; } }, retryNow);
     ended = () => expiredAgreement(artifactJournal, intent.input.artifact.jobId);
-    return (startup = false) => sweepCommitments(artifactJournal, undefined, startup);
+    return (startup = false, stop) => sweepCommitments(artifactJournal, undefined, startup, stop);
   }
   const held = () => findHeldWrite({ sourceRows: [...source], artifactRows: [...artifacts], isNativeWalletLaneKey });
   async function completeNext(artifactKind = kind) {
@@ -164,11 +179,11 @@ export function confirmedLine() {
 export function closeSource(pins, tx, node, checkClose, isLocked) {
   const { hash } = tx;
   return {
-    observeIdentity: async () => pins.chainIdentity,
+    observeIdentity: async options => { node.onIdentity?.(options); return pins.chainIdentity; },
     fetchImpl: async (url, options) => {
       checkClose();
       const locked = isLocked();
-      await node.onRead?.(locked);
+      await node.onRead?.(locked, options);
       if (String(url).includes('/storage-program/')) return node.owner ? json({}) : new Response(null, { status: 404 });
       const { message, data } = JSON.parse(options.body).params[0];
       node.calls.push(message);
@@ -199,7 +214,7 @@ export function closeSource(pins, tx, node, checkClose, isLocked) {
           return json({ result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: node.head }, require_reply: false });
         case 'searchStoragePrograms':
           assert.equal(data.query, tx.content.data[1].programName);
-          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : []));
+          return json(ok(node.name ? [{ storageAddress: tx.content.data[1].storageAddress, programName: data.query }] : (node.others ?? []).map(storageAddress => ({ storageAddress, programName: data.query }))));
         default: throw new Error(message);
       }
     },

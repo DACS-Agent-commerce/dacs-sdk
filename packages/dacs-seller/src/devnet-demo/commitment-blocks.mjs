@@ -39,7 +39,9 @@ export async function checkCommitmentBlocks({ reads, hash, reference, referenceB
   const first = parent ? parent.number + 1 : reference;
   const last = Math.min(closingBlock.number, first + PER_TURN - 1);
   const through = last === closingBlock.number ? needed : last;
-  let mark;
+  // Keep the normal one save per turn. On slow reads leave time for the
+  // next batch, chain verification and the lock before the proof expires.
+  let mark, savedAt = performance.now();
   for (let from = first; from <= through; from += BATCH) {
     const count = Math.min(BATCH, through - from + 1);
     const blocks = await Promise.all(Array.from({ length: count }, (_, i) => read(from + i)));
@@ -49,6 +51,14 @@ export async function checkCommitmentBlocks({ reads, hash, reference, referenceB
       }
       parent = block;
       if (block.number === last) mark = { scope, number: last, hash: block.hash };
+    }
+    // A slow turn may expire before all 200 heights. Keep only a verified
+    // batch, under the same recheck as the final checkpoint of this turn.
+    if (checkpoint && parent.number < last && performance.now() - savedAt >= 5000) {
+      await verify();
+      signal.throwIfAborted();
+      await checkpoint({ scope, number: parent.number, hash: parent.hash });
+      savedAt = performance.now();
     }
   }
   await verify();

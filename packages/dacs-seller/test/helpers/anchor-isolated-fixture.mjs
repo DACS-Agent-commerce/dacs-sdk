@@ -1,5 +1,6 @@
 import { bindCommitmentWindow } from '../../src/devnet-demo/commitment-window.mjs';
 import assert from 'node:assert/strict';
+import { isDeepStrictEqual } from 'node:util';
 import * as core from '@kynesyslabs/dacs';
 import { seller as fixtureSeller, buyer as fixtureBuyer } from './protocol-fixture.mjs';
 import { privateModule } from './private-module.mjs';
@@ -15,7 +16,9 @@ export const withPassDefaults=anchor=>Object.freeze({...anchor,publish:input=>an
 /** A withheld-broadcast reopen whose three members fail the test when reached: the isolated anchor has no wallet history. */
 export const unreachableReopen=()=>Object.freeze({register:()=>assert.fail('TEST withheldReopen.register reached'),reopen:async()=>assert.fail('TEST withheldReopen.reopen reached'),
  eligibility:async()=>assert.fail('TEST withheldReopen.eligibility reached')});
-export function memoryJournal(){const rows=new Map(),tails=new Map();return {rows,get:async key=>structuredClone(rows.get(key)??null),put:async(key,value)=>rows.set(key,structuredClone(value)),entries:async()=>[...rows].map(([k,v])=>[k,structuredClone(v)]),withWalletLock:async(key,work)=>{const previous=tails.get(key)??Promise.resolve();let release;const gate=new Promise(r=>release=r);tails.set(key,gate);await previous;try{return await work();}finally{release();if(tails.get(key)===gate)tails.delete(key);}}};}
+export function memoryJournal(){const rows=new Map(),tails=new Map();return {rows,get:async key=>structuredClone(rows.get(key)??null),put:async(key,value)=>rows.set(key,structuredClone(value)),
+ compareAndPut:async(key,expected,value)=>{if(!isDeepStrictEqual(rows.get(key)??null,expected??null))throw Object.assign(new Error('the record changed before this write'),{code:'journal-fenced'});rows.set(key,structuredClone(value));},
+ entries:async()=>[...rows].map(([k,v])=>[k,structuredClone(v)]),withWalletLock:async(key,work)=>{const previous=tails.get(key)??Promise.resolve();let release;const gate=new Promise(r=>release=r);tails.set(key,gate);await previous;try{return await work();}finally{release();if(tails.get(key)===gate)tails.delete(key);}}};}
 // sleep (optional): replaces the anchor's wait between readbacks of a pending CREATE. pins (optional): the source's network and
 // chain identity, which the anchor's wallet network follows. transportBinding (optional, none by default): the source's network
 // binding, which the anchor writes into each CREATE's metadata. passiveSource (optional, none by default): the connection an anchor

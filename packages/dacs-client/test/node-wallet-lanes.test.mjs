@@ -4,10 +4,10 @@ import { dirname } from 'node:path';
 import { rmSync } from 'node:fs';
 import { runFreshChild } from './helpers/fresh-node-child.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { api, finalization, world, mnemonicBytes, setPurchaseAdmission, T0 } from './helpers/tp1-node-fixture.mjs';
 import { causeChain } from './helpers/node-wallet-signing-spy.mjs';
+const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 
 test("an accepted native send is broadcast once; its lane stays readback-only across a restart of the composition", async t => {
 const w=await world(t); const sent=await w.send(); assert.equal(sent.success,true,JSON.stringify(sent)); assert.equal(w.node.broadcasts.length,1); await w.restart(); assert.equal(w.node.broadcasts.length,1); const again=await w.send(); assert.equal(again.success,false); assert.equal(w.node.broadcasts.length,1);

@@ -128,9 +128,9 @@ test('passive payment verification authenticates the reserved write and the pinn
   native.source.onPurchaseStep(() => { steps++; });
   const records = JSON.stringify([...native.records]), callsBefore = native.calls.length;
   assert.deepEqual(await sourced.ask(), verified(sourced.operation, native.signed.hash));
-  assert.deepEqual(counts, { networkIdentity: 1, observePassiveTransfer: 1, getTransaction: 0, getAddressNonce: 0, findTransferAtNonce: 0 });
-  // The one body read is the source's own, inside the observation that authenticated it.
-  assert.equal(native.calls.slice(callsBefore).filter(message => message === 'getTxByHash').length, 1);
+  assert.deepEqual(counts, { networkIdentity: 1, observePassiveTransfer: 1, getTransaction: 1, getAddressNonce: 0, findTransferAtNonce: 0 });
+  // The source reads the body inside the observation that authenticated it, and once more to corroborate the retained transfer.
+  assert.equal(native.calls.slice(callsBefore).filter(message => message === 'getTxByHash').length, 2);
   assert.deepEqual(recordingReads, { observePurchaseTransfer: 0, observeTransfer: 0 });
   assert.deepEqual(native.writes, []);
   assert.equal(JSON.stringify([...native.records]), records);
@@ -159,7 +159,7 @@ test('passive payment verification authenticates the reserved write and the pinn
     const { world, operation, ask } = await paidWorld(t);
     const { counts: reads } = decisiveReads(world, [transfer(world, operation, overrides)]);
     assert.deepEqual(await ask(), label === 'the agreeing control' ? verified(operation) : unavailable(operation), label);
-    assert.deepEqual([reads.observePassiveTransfer, reads.getTransaction], [1, 1], label);
+    assert.deepEqual([reads.observePassiveTransfer, reads.getTransaction], [1, 2], label);
   }
   const unread = await paidWorld(t);
   decisiveReads(unread.world, [transfer(unread.world, unread.operation)]);
@@ -224,7 +224,7 @@ test('a diagnostic projection, a foreign stage proof and a mismatched chain iden
     const { world, operation, ask } = await paidWorld(t);
     const { counts } = decisiveReads(world, [transfer(world, operation, overrides)]);
     assert.deepEqual(await ask(), label.startsWith('the agreeing') ? verified(operation) : unavailable(operation), label);
-    assert.deepEqual([counts.observePassiveTransfer, counts.getTransaction], [1, 1], label);
+    assert.deepEqual([counts.observePassiveTransfer, counts.getTransaction], [1, 2], label);
   }
 });
 

@@ -1,7 +1,7 @@
 // Reads the chain back for one signed payment-evidence CREATE of the seller: that the chain executed exactly its bytes, or that it never
 // can. Every read goes through the adapter's bounded requests to the pinned node. Nothing here signs or sends, and only the closing of a
 // write is stored, in its reservation.
-import { storageWriteAbsentThrough, SAFETY_MARGIN_BLOCKS, closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
+import { sellerWriteDroppedThrough, storageWriteAbsentThrough, SAFETY_MARGIN_BLOCKS, closingVersion, proveNeverExecuted as proveStorageWriteNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
 import { canonicalize, decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, demosTransactionContentMatches, withoutDemosFailureText, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { creationProvenanceMatches } from '../dacs/demos-sr2-adapter.mjs';
 import { BARE_HASH_DOMAIN, hasSignatureDomainActivationHeight, transactionSignatureMessage, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
@@ -50,10 +50,11 @@ function sameFailure(saved, current) {
  * - `verifyNeverExecuted(tx, closing, signal, referenceBlock)`: `proveNeverExecuted` for `tx`, over every block from the one it was signed
  *   under to the end of the window behind the saved closing block on the recorded build; `referenceBlock` is the latest one it was sent under;
  * - `addressWrite(tx, signal, connectionId)`: `writeAtAddress` for `tx`, once it can never run;
- * - `closingStateFor(held, tx, readbackCode, signal)`: `{held, closing}` for the reservation `held` of `tx`, or null for an ended one.
+ * - `closingStateFor(held, tx, readback, signal)`: `{held, closing}` for the reservation `held` of `tx`, or null for an ended one.
  *   A used number can stop resends before the last execution block. Only after the window can the adapter save that block.
  *   When `isBeingSent(txHash)` is false, it marks the bytes closed in `reservations`, then reads the
- *   last confirmed block and saves it and its build with the mark. A head below a block already shown as confirmed is refused, and nothing is saved for it.
+ *   last confirmed block and saves it and its build with the mark. For bytes reported dropped it reads that block first, and marks nothing
+ *   unless every answer came from one connection and build. A head below a block already shown as confirmed is refused, and nothing is saved for it.
  */
 export function createEvidenceReadback({ signer, pins, observer, owner, post, fetchPinned, nodeRead, readQualifiedBuild, signatureDomainLatch, reservations, isBeingSent }) {
   // The node's record of the original: with this status, in this block, and with the same signature. The node also reports an empty
@@ -128,6 +129,8 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   async function verifyExecution(tx, signal, savedDomain = null, closing) {
     const connection = closing && (await owner.getContext()).connectionId;
     await observer.observe({ signal });
+    // The chain can be past the saved window by now, also after a restart, so the search must reach the head read here.
+    const opening = closing && await readHead(signal);
     const statusAnswer = await post({ method: 'nodeCall', params: [{ message: 'getTransactionStatus', data: { hash: tx.hash } }] }, {}, signal);
     signal.throwIfAborted();
     if (closing) {
@@ -135,11 +138,15 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
       if (!connection || connection !== (proofConnection ??= connection) || closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== closing.build) throw refuse(FATE_UNPROVEN);
       if (state?.state !== 'included') {
         const body = await fateReads(tx, closing.build).call('getTxByHash', { hash: tx.hash }, signal);
+        const head = Math.max(opening, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
         const clear = closing.failed
           ? sameFailure(closing.failed, statusAnswer) && rpcEnvelope(body, 200, extra => extra === null || extra === '') && body.response?.blockNumber === state.blockNumber && failedMatches(body.response, tx)
-          : statusAnswer?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(statusAnswer, body, Math.max(highestConfirmed, closing.block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS));
+          : (statusAnswer?.result === 404 && body?.result === 404 && storageWriteAbsentThrough(statusAnswer, body, head))
+            || sellerWriteDroppedThrough(statusAnswer, body, head);
         if (!clear) throw refuse(FATE_UNPROVEN);
-        return addressWrite(tx, signal, connection);
+        const atAddress = await addressWrite(tx, signal, connection);
+        if (closingVersion(await nodeRead('getNetworkInfo', {}, signal)) !== closing.build || (await owner.getContext()).connectionId !== connection) throw refuse(FATE_UNPROVEN);
+        return atAddress;
       }
     }
     if (decodeDemosUnknownTransactionStatus(statusAnswer) !== null) throw refuse(NOT_EXECUTED);
@@ -208,7 +215,7 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   const verifyNeverExecuted = async (tx, closing, signal, referenceBlock) => {
     if (closing != null && !windowVersion(closing.build)) throw refuse(FATE_UNPROVEN);
     const proof = { ...closing };
-    const result = await proveNeverExecuted({ hash: tx.hash, nonce: tx.content.nonce, signedReference: tx.content.reference_block, referenceBlock,
+    const result = await proveNeverExecuted({ sellerWrite: true, hash: tx.hash, nonce: tx.content.nonce, signedReference: tx.content.reference_block, referenceBlock,
       closingBlock: closing?.block, address: signer, pins, reads: fateReads(tx, closing?.build, proof), signal });
     return { ...result, proof };
   };
@@ -254,7 +261,9 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
   }
   // Reads the closing block of a marked reservation and saves it; the reservation refuses one that does not end the execution window.
   async function withClosingBlock(marked, tx, signal, headBefore) {
-    const { block, build } = await readClosingBlock(signal, headBefore, tx);
+    return saveClosingBlock(marked, await readClosingBlock(signal, headBefore, tx));
+  }
+  async function saveClosingBlock(marked, { block, build }) {
     const recorded = await reservations.recordClosingBlock(marked, block, build);
     return { held: recorded, closing: recorded.active.signed.closed };
   }
@@ -268,16 +277,31 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     await reservations.recordRetiredClosingBlock(record, { txHash: tx.hash, first: closableAt }, closing.block, closing.build);
     return closing;
   }
-  async function closingStateFor(held, tx, readbackCode, signal) {
+  async function closingStateFor(held, tx, { code: readbackCode, droppedHash }, signal) {
     // The last block that can execute the bytes, counted from the latest reference block they were signed or sent under. A saved closing
     // block below it counts as not saved.
     const { closed, referenceBlock = 0 } = held?.active.signed ?? {}, { reference_block: signedUnder = 0 } = tx.content;
     const closableAt = Math.max(signedUnder, referenceBlock) + EXECUTION_WINDOW_BLOCKS;
     if (held === null) return { held, closing: await retiredClosingBlock(tx, closableAt, signal) };
     if (closed !== undefined) return closed.block?.number >= closableAt ? { held, closing: closed } : withClosingBlock(held, tx, signal);
-    const notExecuted = readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
-    if (held.active.operation === 'native' || !notExecuted || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
-    const head = await readHead(signal);
+    const dropped = readbackCode === READBACK_UNVERIFIED && droppedHash === tx.hash;
+    const canCheck = dropped || readbackCode === NOT_EXECUTED || (readbackCode === READBACK_UNVERIFIED && await isRecordedFailed(tx, signal));
+    if (held.active.operation === 'native' || !canCheck || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN, new Error('the signed bytes cannot be closed yet'));
+    const { connectionId } = await owner.getContext(), head = await readHead(signal);
+    if (dropped) {
+      // Leave in-window resend and unbounded builds alone. Both lookups must still agree before stopping sends.
+      if (head < closableAt) throw refuse(FATE_UNPROVEN);
+      const build = closingVersion(await nodeRead('getNetworkInfo', {}, signal));
+      const { call } = fateReads(tx, build);
+      const status = await call('getTransactionStatus', { hash: tx.hash }, signal);
+      const body = await call('getTxByHash', { hash: tx.hash }, signal);
+      if (!sellerWriteDroppedThrough(status, body, head)) throw refuse(FATE_UNPROVEN);
+      // Another node can still take these bytes again, so sends stop only once one connection and build gave every answer. A send
+      // under a later reference block meanwhile changes the reservation, and the mark is refused.
+      const observed = await readClosingBlock(signal, head);
+      if (observed.build !== build || !connectionId || (await owner.getContext()).connectionId !== connectionId || isBeingSent(tx.hash)) throw refuse(FATE_UNPROVEN);
+      return saveClosingBlock(await reservations.closeSigned(held), observed);
+    }
     if (head < closableAt) {
       // A used number stops further sends. Only the write's own window can end the reservation.
       const number = storageWriteAccountNonce(await nodeRead('getAddressNonce', { address: signer }, signal));
@@ -291,7 +315,6 @@ export function createEvidenceReadback({ signer, pins, observer, owner, post, fe
     if (rule === 'unknown' && unsent) throw refuse(FATE_UNPROVEN);
     if (rule === 'height-unchecked') {
       // A confirmed failure or a dispatched hash the node cannot find stops sends without retiring the bytes.
-      // An explicit drop does not decode as an unknown transaction and never reaches this branch.
       if (!unsent) {
         await reservations.closeSigned(held);
         return refuseUnbounded(tx, signal, 'closedHash');

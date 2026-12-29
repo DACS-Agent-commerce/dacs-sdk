@@ -1,5 +1,6 @@
 // Owner-first storage-program lookup on the client SR-2 adapter: known addresses are read before the name index,
 // each candidate's exact owner is checked before its payload, and unresolved lookups never report absence.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
@@ -677,7 +678,7 @@ test('full client purchase succeeds and frees the wallet when an unreadable fore
     await assert.rejects(w.submit(next), { code: 'unresolved_payment' });
     assert.equal((await w.cancel(first)).cancelled, true);
     assert.equal(await w.source.nativeTransferCancelled(buyer.wallet, payload), true);
-    await w.service.acknowledgePaidOrders({ operationId: next, token: w.ops.handoffTokenFor(next), operationIds: [first] });
+    await w.service.acknowledgePaidOrders({ operationId: next, token: w.ops.handoffTokenFor(next), operationIds: [first] }, ordersForReview(w, next));
     assert.deepEqual([w.wallet.requests, w.node.broadcasts], before);
     return next;
   }

@@ -2,6 +2,7 @@
 // and the buyer opens Pay only when that declaration covers the Pay debit (price plus the chain's network fee) and stays
 // within both its own price plus Pay and anchor fee ceilings and its mandate cap. Every refusal counts zero native
 // payment payloads, wallet guards and wallet signatures.
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { sha256Hex } from '@kynesyslabs/dacs';
@@ -424,7 +425,7 @@ test('another purchase of the same wallet is never counted', async (t) => {
     rehash(state.protocol.agreement);
     const { operation: other } = world.p.ops.createIdempotent({ accountId, kind: 'purchase', terms, state, termsHash, expiresAt,
       idempotencyKey: 'TEST-ended', request: {}, status: 'cancelled' });
-    await world.service.acknowledgePaidOrders({ operationId: id, token: world.p.ops.handoffTokenFor(id), operationIds: [other.id] });
+    await world.service.acknowledgePaidOrders({ operationId: id, token: world.p.ops.handoffTokenFor(id), operationIds: [other.id] }, ordersForReview({ db: world.p.db, ops: world.p.ops, accountId }, id));
     await (delta ? assertNoOffer(world) : assertPaid(world));
   }
 });

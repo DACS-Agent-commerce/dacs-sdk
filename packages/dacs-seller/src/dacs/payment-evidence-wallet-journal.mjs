@@ -159,7 +159,11 @@ const keptUnsent = (txHash, cause) => Object.assign(new Error(KEPT_UNSENT, { cau
 // A round under the writer lock that needs a new signature the journal must first ask the approval for. It never leaves the journal.
 class ApprovalNeeded extends Error {}
 class ConfirmationHeld extends Error {
-  code = 'outcome_unknown';
+  constructor(hash, conflict) {
+    super(conflict?.message ?? 'the previous CREATE is waiting for its next confirmation');
+    this.code = conflict?.code ?? 'outcome_unknown';
+    this.hash = hash;
+  }
 }
 // Each journal's own anchorEvidence and reconcilePaymentEvidence, mapped to it.
 const journals = new WeakMap();
@@ -364,9 +368,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   const sendOptions = { activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
     approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast };
   const sendCreate = markers.markedSend(sendOptions);
-  function confirmationDue(hash) {
-    const mark = confirmationWait(db, hash);
-    return !(mark?.code || mark?.waiting) || confirmationTiming(mark, now()) === 'due';
+  function replacementStatus(hash) {
+    return evidenceConfirmation({ db, locked, now }, { txHash: hash }).replacementStatus();
   }
   // Another publication can encounter this record while reconciling its wallet lane.
   // Leave a paused attempt to the evidence journal, which reserves its next interval.
@@ -476,7 +479,17 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   async function lockedAfterObserving(input, change, signs = true) {
     network.assertWrite(); const signatureDomain = await readSignatureDomain(), observedFate = await observeFate(input, signs);
     const progress = [];
-    return locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);
+    try {
+      return await locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);
+    } catch (error) {
+      // The abandoned replacement rolled back its supersession and any time
+      // repair. Re-read under a fresh writer lock before saving only the repair.
+      if (error instanceof ConfirmationHeld) await locked(() => {
+        network.assertWrite();
+        replacementStatus(error.hash);
+      });
+      throw error;
+    }
   }
   // The live kept CREATE after its fate is known; one that can no longer be
   // included is superseded (compare-and-swap on its live row) and none is live.
@@ -517,8 +530,9 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     let { live: signed, highestNonce, applied, pending } = found ?? await liveFor(input, observed);
     if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
-      if (replacements.ended(input.logicalAddress).some(({ txHash }) => !confirmationDue(txHash))) {
-        throw new ConfirmationHeld('the previous CREATE is waiting for its next confirmation');
+      for (const { txHash } of replacements.ended(input.logicalAddress)) {
+        const { due, conflict } = replacementStatus(txHash);
+        if (!due) throw new ConfirmationHeld(txHash, conflict);
       }
       const attempt = replacements.nextAttempt(input.logicalAddress);
       // Rolls this round back: the operator is asked with no lock held, and the next round decides again.

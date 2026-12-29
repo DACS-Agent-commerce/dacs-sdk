@@ -27,14 +27,22 @@
 // block. With `hash` null it holds for every transaction signed for that number.
 import { DacsError } from "../errors.js";
 import {
+  absenceGap,
+  absentThrough,
   decodeDemosUnknownTransactionStatus,
-  readableDemosFailure,
   isNonNegativeBlockNumber,
+  readableDemosFailure,
+  rpcEnvelope,
+  sellerWriteDroppedThrough,
+  storageWriteAccountNonce,
 } from "../internal/demosTransactionStatus.js";
 import { isRecord } from "../internal/isRecord.js";
-import type { writeProgress } from "./demosWriteProgress.js";
+import { blockProgress, type BlockProgressJournal, type writeProgress } from "./demosWriteProgress.js";
 import { knownNode } from "./knownNodes.js";
+import { timeoutWindow, type TimeoutProgress } from "./storageWriteTimeout.js";
 import { storageWriteFateBlocks } from "./storageWriteFateBlocks.js";
+
+export { rpcEnvelope, sellerWriteDroppedThrough, storageWriteAbsentThrough, storageWriteAccountNonce } from "../internal/demosTransactionStatus.js";
 
 export interface ReferenceBlockWindowRule {
   readonly build: string;
@@ -119,8 +127,15 @@ export interface StorageWriteClosingBlock {
 }
 
 export interface StorageWriteFateInput {
-  /** Read every height again while comparing the replies with retained blocks. */
+  /** Opt in only for the seller's own write or the buyer's retained payment with a complete dispatch history. */
+  readonly sellerWrite?: boolean;
+  readonly buyerPayment?: boolean;
+  /** Read every height again except an explicitly authorized timeout prefix. Compare with retained blocks. */
   readonly fresh?: boolean;
+  /** A locked signed scan may resume only a previously timed-out fresh read. */
+  readonly timeoutProgress?: TimeoutProgress;
+  /** Trusted local scratch space for a signed window. Ignored for fresh reads. */
+  readonly progressJournal?: BlockProgressJournal;
   /** The transaction hash of the signed write, or null when its signed bytes are not known. */
   readonly hash: string | null;
   readonly nonce: number;
@@ -160,9 +175,6 @@ const NEVER_EXECUTED: StorageWriteFateProof = Object.freeze({ numberUsedBy: null
 const unproven = (detail: string, cause?: unknown): StorageWriteFateError =>
   new StorageWriteFateError(detail, cause);
 
-const hasOwnMembers = (value: unknown, keys: readonly string[]): value is Record<string, unknown> =>
-  isRecord(value) && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
-
 const normalizeAccountAddress = (value: unknown): string | null => {
   if (typeof value !== "string") return null;
   const hex = value.trim().replace(/^0x/i, "").toLowerCase();
@@ -191,84 +203,6 @@ const reportsForkAt = (forks: Record<string, unknown>, name: string, blockNumber
     isNonNegativeBlockNumber(fork.activationHeight) &&
     blockNumber >= fork.activationHeight;
 };
-
-/** Strictly matches the 4-field Demos JSON-RPC reply envelope `{ result, response, require_reply: false, extra }`. */
-export function rpcEnvelope(
-  answer: unknown,
-  result: number,
-  extra: ((value: unknown) => boolean) | string | number | boolean | null | undefined | Record<string, unknown>,
-): answer is { result: number; response: unknown; require_reply: false; extra: unknown } {
-  return hasOwnMembers(answer, ["result", "response", "require_reply", "extra"]) &&
-    answer.result === result &&
-    answer.require_reply === false &&
-    (typeof extra === "function"
-      ? (extra as (value: unknown) => boolean)(answer.extra)
-      : answer.extra === extra);
-}
-
-/** Parses an account nonce as a non-negative safe integer from a number or canonical base-10 string; null otherwise. */
-export function storageWriteAccountNonce(value: unknown): number | null {
-  if (isNonNegativeBlockNumber(value)) return value;
-  if (typeof value === "string" && /^(0|[1-9][0-9]*)$/.test(value)) {
-    const parsed = Number(value);
-    return Number.isSafeInteger(parsed) ? parsed : null;
-  }
-  return null;
-}
-
-/**
- * Whether `status` (`getTransactionStatus`) and `transaction` (`getTxByHash`) prove the write is absent through at
- * least `throughBlock`. Accepts the legacy 400 `'error'` body and the 404 `not_found` body with `checkedThroughBlock >= throughBlock`.
- */
-export function storageWriteAbsentThrough(
-  status: unknown,
-  transaction: unknown,
-  throughBlock?: number,
-): boolean {
-  return absentThrough(status, transaction, throughBlock, true);
-}
-
-// Between closing and this proof another build may have executed the write beyond the
-// scanned window. Both indexes must cover the opening head for a window proof.
-function absentThrough(status: unknown, transaction: unknown, throughBlock: number | undefined, allowHeightless: boolean): boolean {
-  const unknown = decodeDemosUnknownTransactionStatus(status);
-  if (unknown === null || (!allowHeightless && unknown.checkedThroughBlock === null)) return false;
-  if (
-    unknown.checkedThroughBlock !== null &&
-    !(isNonNegativeBlockNumber(throughBlock) && unknown.checkedThroughBlock >= throughBlock)
-  ) {
-    return false;
-  }
-  const legacyNotFound = rpcEnvelope(transaction, 400, null) && transaction.response === "error";
-  const searchedNotFound = isRecord(transaction) &&
-    transaction.response === null &&
-    rpcEnvelope(
-      transaction,
-      404,
-      (extra: unknown) =>
-        hasOwnMembers(extra, ["reason", "checkedThroughBlock"]) &&
-        extra.reason === "not_found" &&
-        isNonNegativeBlockNumber(extra.checkedThroughBlock) &&
-        isNonNegativeBlockNumber(throughBlock) &&
-        extra.checkedThroughBlock >= throughBlock,
-    );
-  return (allowHeightless && legacyNotFound) || searchedNotFound;
-}
-
-// What the two replies about a write lack to show its absence through block `head`, for the reason of a held write.
-function absenceGap(status: unknown, transaction: unknown, head: number): string {
-  const unknown = decodeDemosUnknownTransactionStatus(status);
-  const extra = isRecord(transaction) && transaction.result === 404 && isRecord(transaction.extra) ? transaction.extra : null;
-  const gap = (name: string, notFound: boolean, searched: unknown): string | null => {
-    if (!notFound) return `its ${name} is not a clear not-found answer`;
-    if (!isNonNegativeBlockNumber(searched)) return `its ${name} names no searched block`;
-    return searched < head ? `its ${name} was searched only through block ${searched}, behind block ${head}` : null;
-  };
-  return [
-    gap("status", unknown !== null, unknown?.checkedThroughBlock),
-    gap("transaction", extra?.reason === "not_found", extra?.checkedThroughBlock),
-  ].filter((part) => part !== null).join(", and ") || "its transaction answer has an unknown form";
-}
 
 /** Whether the confirmed block `blockNumber` lists `hash`. */
 export function includedInBlock(block: unknown, hash: string, blockNumber: number): boolean {
@@ -348,7 +282,11 @@ export function proveNeverExecuted(input: StorageWriteFateInput): Promise<Storag
 
 /** Journal recovery can retain checked blocks under its wallet lease. */
 export async function checkStorageWriteFate({
+  sellerWrite,
+  buyerPayment,
   fresh,
+  timeoutProgress,
+  progressJournal,
   hash,
   nonce,
   signedReference,
@@ -400,7 +338,9 @@ export async function checkStorageWriteFate({
     return number;
   }
 
-  async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number) {
+  let cache: Awaited<ReturnType<typeof blockProgress>> | undefined;
+  let completedWindow: ReturnType<typeof timeoutWindow> | undefined;
+  async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number, head?: number) {
     // Check each reply as it arrives, even if the next read is interrupted.
     async function reply(message: string, field: "state" | "status") {
       const answer = await read(() => reads.call(message, { hash }, signal));
@@ -409,11 +349,25 @@ export async function checkStorageWriteFate({
         const state = answer.response[field];
         if (isNonNegativeBlockNumber(blockNumber) && blockNumber <= end &&
             !listing.some((entry) => entry.number === blockNumber) &&
-            (state === "included" || state === "confirmed" || state === BODY_FAILED)) blocks.discard();
+            (state === "included" || state === "confirmed" || state === BODY_FAILED)) {
+          blocks.discard();
+          // A retry must also reread a cached absence contradicted by this reply.
+          if (cache && listing.length === 0) {
+            signal.throwIfAborted();
+            try { await cache.reset(); }
+            catch (cause) { throw unproven("the saved block range contradicts the transaction", cause); }
+            cache = undefined;
+          }
+        }
       }
       return answer;
     }
     const status = await reply("getTransactionStatus", "state");
+    if (completedWindow && head !== undefined) {
+      // A drop can pass the paired check below, but never saves a completed scan for a retry.
+      const through = decodeDemosUnknownTransactionStatus(status)?.checkedThroughBlock;
+      if (through == null || through < head) completedWindow = undefined;
+    }
     return { status, body: await reply("getTxByHash", "status") };
   }
 
@@ -515,6 +469,17 @@ export async function checkStorageWriteFate({
   ): Promise<StorageWriteClosingBlock[]> {
     const BLOCKS_AT_ONCE = 20;
     const saved = scan && progress?.resume(first, closing.number, scan.build, scan.head);
+    async function mismatch(detail: string): Promise<never> {
+      // Only the seller's per-hash scratch row is replaceable. Even if the
+      // reset succeeds, this attempt must stop before asking for a verdict.
+      const error = changed(detail);
+      if (cache) {
+        signal.throwIfAborted();
+        try { await cache.reset(); }
+        catch (cause) { throw unproven(detail, cause); }
+      }
+      throw error;
+    }
     const listing: StorageWriteClosingBlock[] = [];
     if (saved && saved.listed !== null && saved.listed < saved.number) {
       if (!("listedHash" in saved) || typeof saved.listedHash !== "string" || !HEX64.test(saved.listedHash)) {
@@ -522,10 +487,21 @@ export async function checkStorageWriteFate({
       }
       listing.push({ number: saved.listed, hash: saved.listedHash });
     }
-    let parent: Record<string, unknown> | null = null;
-    // Read the boundary again so the first new block follows the saved chain.
-    for (let start = saved?.number ?? first; start <= last; start += BLOCKS_AT_ONCE) {
-      const numbers = Array.from({ length: Math.min(BLOCKS_AT_ONCE, last - start + 1) }, (_, index) => start + index);
+    let parentHash: string | undefined;
+    const from = saved?.number ?? first;
+    const finalWindow = from === closing.number - 1;
+    // The first 20 links take 21 reads. Keep two full batches available to a short wallet retry.
+    const split = !finalWindow && (cache || last - from >= 2 * BLOCKS_AT_ONCE);
+    const firstBatch = cache ? BLOCKS_AT_ONCE / 2 + 1 : 1;
+    for (let start = from; start <= last;) {
+      // Split at closing so a serial reader can save its predecessor even
+      // when the remaining window does not fit in this attempt.
+      const through = cache && !finalWindow && start <= closing.number ? closing.number : last;
+      let count = BLOCKS_AT_ONCE;
+      if (split && start - from < BLOCKS_AT_ONCE) {
+        count = start === from ? firstBatch : BLOCKS_AT_ONCE + 1 - firstBatch;
+      }
+      const numbers = Array.from({ length: Math.min(count, through - start + 1) }, (_, index) => start + index);
       const batch = await Promise.all(numbers.map((blockNumber) => answered("getBlockByNumber", { blockNumber })));
       for (const [index, block] of batch.entries()) {
         const blockNumber = numbers[index]!;
@@ -542,34 +518,29 @@ export async function checkStorageWriteFate({
         const listed = hash !== null && transactions.includes(hash);
         if (saved && blockNumber === saved.number && (block.hash !== saved.hash ||
             listed !== (saved.listed === blockNumber))) {
-          throw unproven(`the saved block ${blockNumber} cannot be verified on this chain`);
+          return mismatch(`the saved block ${blockNumber} cannot be verified on this chain`);
         }
         if (blockNumber === closing.number && block.hash !== closing.hash) {
-          throw unproven(`the saved closing block ${blockNumber} cannot be verified on this chain`);
+          return mismatch(`the saved closing block ${blockNumber} cannot be verified on this chain`);
         }
-        if (
-          parent !== null &&
-          (!Object.hasOwn(block.content, "previousHash") || typeof parent.hash !== "string" ||
-            !HEX64.test(parent.hash) || block.content.previousHash !== parent.hash)
-        ) {
-          throw unproven(`block ${blockNumber} does not follow its predecessor`);
+        if (parentHash !== undefined &&
+            (!Object.hasOwn(block.content, "previousHash") || block.content.previousHash !== parentHash)) {
+          return mismatch(`block ${blockNumber} does not follow its predecessor`);
         }
-        if (listed) {
-          if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
-          listing.push({ number: blockNumber, hash: block.hash });
+        if (typeof block.hash !== "string" || !HEX64.test(block.hash)) throw unproven(`block ${blockNumber} has no hash`);
+        if (scan && progress && parentHash !== undefined && index === batch.length - 1 && blockNumber <= closing.number) {
+          const number = blockNumber - 1;
+          if (listing.length > 1) throw unproven(`the block range through ${number} cannot be verified`);
+          // A listing in the child belongs to the next range.
+          signal.throwIfAborted();
+          const prior = listing[0];
+          await progress.save({ ...scan, number, hash: parentHash, listed: prior?.number ?? null,
+            ...(prior ? { listedHash: prior.hash } : {}) });
         }
-        parent = block;
+        if (listed) listing.push({ number: blockNumber, hash: block.hash });
+        parentHash = block.hash;
       }
-      const number = numbers[numbers.length - 1]!;
-      if (scan && progress && number < closing.number) {
-        if (listing.length > 1 || typeof parent?.hash !== "string" || !HEX64.test(parent.hash)) {
-          throw unproven(`the block range through ${number} cannot be verified`);
-        }
-        signal.throwIfAborted();
-        const listed = listing[0];
-        await progress.save({ ...scan, number, hash: parent.hash, listed: listed?.number ?? null,
-          ...(listed ? { listedHash: listed.hash } : {}) });
-      }
+      start += batch.length;
     }
     return listing;
   }
@@ -626,14 +597,33 @@ export async function checkStorageWriteFate({
       throw unproven(`the closing block ${closing.number} is below block ${lastRun}, the last one that can execute the write`);
     }
     const { end, head } = await reachedEnd(closing);
+    if (!progress && !fresh && progressJournal) {
+      const scope = JSON.stringify([pins.network, pins.chainIdentity, address, hash, signedReference, referenceBlock,
+        closing.number, closing.hash, blocks.build]);
+      cache = await blockProgress(progressJournal, "dacs/block-progress/v1/" + hash, scope);
+      progress = cache;
+      signal.throwIfAborted();
+    }
+    const retry = fresh && timeoutProgress && !progress
+      ? timeoutWindow(timeoutProgress, JSON.stringify(["locked-v1", pins.network, pins.chainIdentity, address, hash,
+        signedReference, referenceBlock, blocks.build, atStart.build, timeoutProgress.close.number,
+        timeoutProgress.close.hash, closing.number, closing.hash]), signedReference, closing.number, head,
+        SAFETY_MARGIN_BLOCKS, detail => { throw changed(detail); })
+      : undefined;
     const listing = progress
       ? await readEveryBlock(signedReference, end, closing, { build: atStart.build, head })
       : await blocks.scan(signedReference, end, closing, hash, {
         proof: JSON.stringify([address, nonce, hash, signedReference, referenceBlock, closing.number, closing.hash]), signal,
-      });
-    const own = await ownReplies(listing, end);
+      }, retry);
+    // If only the final reads run out of time, the next locked call still
+    // starts at the anchor and repeats the whole close and both hash reads.
+    completedWindow = retry;
+    const own = await ownReplies(listing, end, head);
+    const absent = ({ status, body }: typeof own, through: number) => absentThrough(status, body, through, false) ||
+      ((sellerWrite === true || buyerPayment === true) && sellerWriteDroppedThrough(status, body, through));
+    const unknown = listing.length === 0 && absent(own, head);
+    if (!unknown) completedWindow = undefined;
     signal.throwIfAborted();
-    const unknown = listing.length === 0 && absentThrough(own.status, own.body, head, false);
     if (!unknown && (knownNode(atStart.version)?.listedHash !== CONFIRMED_HASH_FORK || !(await failedForGood(own, listing, closing, end, atStart.forks)))) {
       blocks.forget();
       throw unproven(listing.length === 0
@@ -677,10 +667,19 @@ export async function checkStorageWriteFate({
     signal.throwIfAborted();
     const historyHash = (value: string) => value.replace(/^0x/i, "").toLowerCase();
     if (rpcEnvelope(reply, 200, (extra: unknown) => extra === null || extra === "") &&
-        Array.isArray(reply.response) && reply.response.length <= limit &&
+        Array.isArray(reply.response) &&
         reply.response.some((row) => isRecord(row) && typeof row.hash === "string" &&
           historyHash(row.hash) === historyHash(hash) && (unknown || row.status !== BODY_FAILED))) {
       throw unproven(`the node contradicts itself: its history names ${hash}, but its status, body and blocks do not show that it ran`);
+    }
+    // The buyer still holds the lane. A pending or included payment during the history read defeats absence.
+    if (buyerPayment === true && unknown) {
+      const last = await answered("getLastBlockNumber", {});
+      if (!isNonNegativeBlockNumber(last) || last < headAfter || !absent(await ownReplies(listing, end, last), last)) {
+        throw unproven("the final payment status and body do not confirm absence");
+      }
+      const final = await readBoundedBuild(connection);
+      if (final.build !== atStart.build || final.version !== atStart.version) throw changed("the payment node build changed");
     }
     return NEVER_EXECUTED;
   }
@@ -742,9 +741,11 @@ export async function checkStorageWriteFate({
     }
     signal.throwIfAborted();
     blocks.complete();
+    if (completedWindow) timeoutProgress?.completed?.(completedWindow);
     return proof;
   } catch (error) {
     blocks.remember();
+    await completedWindow?.interrupted([error]);
     throw error;
   } finally {
     blocks.finish();

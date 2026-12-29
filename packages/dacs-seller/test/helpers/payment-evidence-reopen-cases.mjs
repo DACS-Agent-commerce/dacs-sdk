@@ -15,20 +15,26 @@ const order = evidenceOf('a');
 const ask = (journal, recheck) => journal.ensureEvidence({ ...order, expectedJournalId: journal.journalId, authorize: () => true, recheck });
 
 // Start both commands only after both journals are open. Wait for the children to close the files before inspecting them.
-async function resumeTogether(directory, chain, approval) {
+// With `refused` the first command sends while the second one has read the chain and waits for the lock, and SQLite refuses the
+// commit of the first one's answer. The approval check just before its send holds the first command until the second one has read,
+// so both get a longer read time.
+async function resumeTogether(directory, chain, approval, refused = false) {
   const targets = { ...approval, handle: chain.handle, program: async (url) => {
     const reply = await chain.fetchImpl(url);
     return { status: reply.status, body: await reply.json() };
   } };
-  const sellers = [0, 1].map(() => {
-    const child = fork(new URL('./evidence-replacement-child.mjs', import.meta.url), [directory]);
+  const read = Promise.withResolvers();
+  const sellers = [0, 1].map((index) => {
+    const child = fork(new URL('./evidence-replacement-child.mjs', import.meta.url), refused ? [directory, '20000', index === 0 ? 'answer' : 'none'] : [directory]);
     const ready = Promise.withResolvers(), done = Promise.withResolvers();
     let result;
     child.on('message', async ({ id, target, args }) => {
       if (target === 'ready') return ready.resolve();
       if (target === 'done') { result = args[0]; return; }
+      if (refused && index === 0 && target === 'confirm') { start(1); await read.promise; }
       try { child.send({ id, value: await targets[target](...args) }); }
       catch (error) { child.send({ id, error: { code: error.code, message: error.message } }); }
+      if (index === 1 && target === 'handle' && args[0].params[0].message === 'getTransactionStatus') read.resolve();
     });
     child.once('error', ready.reject);
     child.once('exit', (code) => {
@@ -41,10 +47,14 @@ async function resumeTogether(directory, chain, approval) {
     });
     return { child, ready: ready.promise, done: done.promise };
   });
-  const commands = Promise.all(sellers.map(s => s.done));
+  const commands = Promise.all(sellers.map(s => s.done)), started = new Set();
+  const start = (index) => { if (!started.has(index)) { started.add(index); sellers[index].child.send({ id: 'go' }); } };
   try {
     await Promise.race([Promise.all(sellers.map(s => s.ready)), commands]);
-    for (const { child } of sellers) child.send({ id: 'go' });
+    start(0);
+    // A first command that ends before its approval check still lets the second one run, so that both answers are shown.
+    if (refused) await sellers[0].done;
+    start(1);
     return await commands;
   } finally {
     for (const { child } of sellers) if (child.connected) child.kill();
@@ -57,10 +67,14 @@ const cases = [
   { stop: 'only the reservation has the signed bytes', cut: 'bound', fresh: 0 },
   { stop: 'the journal awaits the last payment check', cut: 'kept', fresh: 0 },
   { stop: 'the send has no answer', cut: 'lost', fresh: 0 },
+  { stop: 'the send has no answer and neither command can report the resend', cut: 'lost', fresh: 0, refused: true },
   { stop: 'the chain proves the kept write is over', cut: 'over', fresh: 1 },
 ];
 
-for (const { stop, cut, fresh } of cases) {
+// The ordinary lost-send races must still report one submission. Only the forced refusal below loses its answer.
+const RESUMED = ['applied + submitted', 'outcome_unknown + submitted', 'submitted + wallet_journal_busy', 'SQLITE_BUSY + submitted'];
+
+for (const { stop, cut, fresh, refused } of cases) {
   test(`two commands after restart read back one payment record when ${stop}`, { timeout: 60_000 }, async t => {
     const directory = realpathSync(mkdtempSync(join(tmpdir(), 'evidence-reopen-')));
     t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -153,15 +167,25 @@ for (const { stop, cut, fresh } of cases) {
       }
       assert.equal(owner.signatures, 0);
     } finally { reopened.close(); }
-    const answers = await resumeTogether(directory, chain, approval);
+    const answers = await resumeTogether(directory, chain, approval, refused);
     assert.equal(answers[0].signatures + answers[1].signatures, fresh, JSON.stringify(answers));
     const [record] = chain.programs(order.logicalAddress);
-    assert.ok(record && answers.some(answer => answer.txHash === record), JSON.stringify(answers));
+    if (refused) {
+      assert.ok(record, JSON.stringify(answers));
+      assert.deepEqual(answers.map(a => a.code), ['wallet_journal_busy', 'outcome_unknown'], JSON.stringify(answers));
+    } else {
+      assert.ok(record && answers.some(answer => answer.txHash === record), JSON.stringify(answers));
+    }
     assert.deepEqual(chain.programs(order.logicalAddress), [record]);
     const live = chain.broadcasts.slice(cut === 'over' ? 1 : 0);
     if (cut === 'lost') {
       assert.equal(live.length, 2, 'one lost send and one resend of the retained bytes');
-      assert.equal(answers.filter(a => a.status === 'submitted' && a.txHash === kept.hash).length, 1, JSON.stringify(answers));
+      if (!refused) {
+        assert.equal(answers.filter(a => a.status === 'submitted' && a.txHash === kept.hash).length, 1, JSON.stringify(answers));
+        const outcome = answers.map(a => a.status ?? a.code).sort().join(' + ');
+        assert.ok(RESUMED.includes(outcome), JSON.stringify(answers));
+      }
+      for (const { txHash } of answers) assert.ok(txHash === undefined || txHash === kept.hash, JSON.stringify(answers));
     }
     if (cut === 'key' || cut === 'unsigned') assert.equal(live.length, 1);
     assert.equal(live.length > 0, true);

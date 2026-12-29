@@ -159,7 +159,12 @@ for(const method of ['read','readRetained'])test(`${method} waits for an in-flig
  await new Promise(resolve=>setImmediate(resolve));
  const callsWhilePending=bindingCalls;finish();
  await publication;const result=await observation;
- assert.equal(callsWhilePending,0);assert.equal(result.status,'indeterminate');assert.equal(resends,1);
+ // Whether a try is due is decided before the readback, so the interval that passes during it counts for the next read.
+ assert.equal(callsWhilePending,0);assert.equal(result.status,'indeterminate');assert.equal(resends,0);
+ for(let again=0;again<2;again++){
+  assert.equal((await retainedReads[method](w.open(),row.input)).status,'indeterminate');
+  assert.equal(resends,1,'the next read sends the same bytes once');
+ }
  assert.equal((await w.journal.get(key)).stage,'rejected');
  use(1);
  await assert.rejects(w.publish(w.open(),JOBS[1]),{code:'indeterminate',message:/requires readback \(pending\)/});assert.equal(w.captured.length,1);

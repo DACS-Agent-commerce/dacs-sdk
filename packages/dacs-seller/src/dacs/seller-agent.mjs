@@ -2852,7 +2852,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     await assertPaymentStillVerifies(session,work);
     durable.assertHeld(session.jobId);assertSettlementCredit(session.jobId);
     // Keep an unanswered request for the buyer if the session changed during readback.
-    if (ownFinish.getStore() && waitsForBuyerApproval(work) && !preparedDelivery.sessionEnded(session.jobId)) return;
+    if (ownFinish.getStore() && !ownFinish.getStore().lateReport && waitsForBuyerApproval(work) && !preparedDelivery.sessionEnded(session.jobId)) return;
     work.anchorAttempts = (work.anchorAttempts ?? 0) + 1;
     // A buyer retry keeps a refusal that needs review until the wallet answers successfully, and clears any stale retry error before persisting.
     if (!paymentEvidenceProblem(work.anchorError)) delete work.anchorError;
@@ -3109,13 +3109,21 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         return { status: 'held', reason: 'the withheld Deliverable needs a buyer request' };
       }
     }
-    if (work && session.deliveryReady && (!drivesDeliveryEvidence(session) || session.deliveryEvidenceWork?.receipt)) {
+    if (!recoverOnly && work && session.deliveryReady && (!drivesDeliveryEvidence(session) || session.deliveryEvidenceWork?.receipt)) {
       if (!claimable()) refuseLate('late_payment_read_timeout');
     } else if (work) {
       await assertPaymentStillVerifies(session, work);
       assertLateClaim(jobId, work.txHash, work.intake.settlementIdentity.includedAt, late);
     }
-    const answer = await withPaymentResume({ jobId, scope, recoverOnly }, () => continuingPayment(jobId, () => submitPayment(payment, { late })));
+    const submit = () => withPaymentResume({ jobId, scope, recoverOnly }, () => continuingPayment(jobId, () => submitPayment(payment, { late })));
+    // A buyer may have advanced the delivery since the pass inspected it. Only
+    // this check runs with the restored session under the job lock.
+    const answer = recoverOnly ? await deliverySweep.run(session, jobSlotReleased, async () => {
+      const open = await readOpenDelivery(session, work, true, true);
+      if (open.problem) return { status: 'held', reason: open.problem };
+      if (!claimable()) refuseLate('late_payment_read_timeout');
+      return ownFinish.run({ ...open, lateReport: true }, submit);
+    }) : await submit();
     if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
     if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
     return answer;

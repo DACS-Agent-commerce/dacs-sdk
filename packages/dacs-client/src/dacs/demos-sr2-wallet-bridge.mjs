@@ -182,8 +182,8 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
     },
     missing: async plan => (await journal.get(rowKey(plan))) == null,
     keyless: typeof sourceCapability.rpc !== 'function',
-    closeUncalled: (plan, record) =>
-      closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed }),
+    closeUncalled: (plan, record, retirement, persist) =>
+      closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed, retirement, persist }),
     // A repeat on a retired, unissued purchase can address the exact direct call that blocked it.
     async retireBlocker(plan) {
       const { key, hash, requestHash, requestId } = plan.blockedBy;
@@ -216,7 +216,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
     async retireSigned(plan, checkDelivery) {
       const call = await savedCreateCall(plan, journal, sourceCapability);
       const { row, key, store = journal } = call ?? {};
-      if (checkDelivery && (row?.stage !== 'key-called' || !ownWalletCall(row, KEY_CALL_ROWS['key-called'], true, true))) return null;
+      if (checkDelivery && (row?.stage !== 'key-called' || !retirementCall(row, true))) return null;
       if (row && (row.stage !== 'key-called' || await keyCallRow.read(plan, true, row) !== 'called')) return null;
       return retireSignedCreate({ source: sourceCapability, journal: store, plan, walletKey: call?.direct ? lane(plan.owner) : laneKey(plan.owner), row, key,
         direct: call?.direct && { calls: call.calls, scoped: () => journal.get(laneKey(plan.owner)) },
@@ -330,6 +330,23 @@ export async function readClaimedAgreementCreate({ rpcUrl, network, journal, sou
   const found = { txHash: receipt.transactionRef.value, nonce: plan.nonce };
   claimedCreates.set(found, { ...retained, receipt });
   return found;
+}
+
+// A purchase receipt and the wallet observation can have different observation times.
+// Authenticate both against the same claimed plan and its original signed history.
+export async function verifyIssuedAgreement(config, intent, claim, signed, receipts, now) {
+  const retained = await retainedCreate(config, intent, claim);
+  if (!retained || canonicalize(retained.signedProjection) !== canonicalize(signed)) return false;
+  const { plan } = retained;
+  if (plan.stage !== 'verified' || plan.transactionHash !== signed.hash || plan.authorizationMessage !== signed.hash
+    || plan.authorizationProfile !== 'embedded-storage-anchor-create' || canonicalize(plan.authorizedTransaction) !== canonicalize(signed)) return false;
+  const reader = createDemosSr2Adapter({ rpcUrl: config.rpcUrl, sourceCapability: config.sourceCapability, now,
+    journal: createInMemoryDemosSr2Journal([plan]) });
+  for (const receipt of receipts) {
+    if (await reader.verifyReceipt({ receipt, logicalAddress: intent.logicalAddress, artifact: intent.artifact,
+      expectedWriter: intent.writer, artifactKind: 'Agreement', signedProjection: signed }) !== 'valid') return false;
+  }
+  return true;
 }
 
 async function restoredRecord(network, source, plan, signedTransaction, signal) {
@@ -574,11 +591,12 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
       await checkBeforeHandoff(target);
       handoff = await adapter.takeStorageAnchorHandoff(target, candidate => {
         assertApproved(candidate);
-        claim?.(createIdentity(request, candidate));
+        const identity = claim?.(createIdentity(request, candidate));
         if (input.artifactKind === 'Agreement') {
           issued = { permit, saved: false };
           permits.set(candidate.planId, issued);
         }
+        return identity;
       });
     } catch (error) {
       // Only this call's completed write can need a retry. Neither readback failure hands the request to the wallet.

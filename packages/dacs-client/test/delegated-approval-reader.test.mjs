@@ -1,5 +1,6 @@
 // The approval reader over the real purchase store: each saved state and its one answer, the links behind a payment approval, and the
 // delegated client that takes the answers. Every key is made at test time.
+import { ordersForReview } from './helpers/order-review.mjs';
 import assert from 'node:assert/strict';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -65,7 +66,7 @@ function store(t) {
       const service = createPurchaseService({ db, ops, protocol, store: adapter, coordinates: createCoordinateStore({ db }), verifier, challenges: createPurchaseChallenges({ db, store: adapter, origin: ORIGIN, purpose: PURPOSE, ttlMs: HOUR_MS }),
         accounts: { listWallets: () => [] }, purposes: { APPROVE_PURCHASE: PURPOSE }, config: { demAmountEncoding: 'os-string', publicOrigin: ORIGIN }, stopped,
         chain: { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }) } });
-      if (operationIds.length) await service.acknowledgePaidOrders({ operationId: id, token, operationIds });
+      if (operationIds.length) await service.acknowledgePaidOrders({ operationId: id, token, operationIds }, ordersForReview({ db, ops, accountId: ACCOUNT }, id));
       const challenge = await service.issueApprovalChallenge({ operationId: id, token, address: wallet.address });
       await assert.rejects(service.approve({ operationId: id, token, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) }), /TEST the payment lane refuses/);
       assert.equal(ops.get(ACCOUNT, id).status, 'approved');

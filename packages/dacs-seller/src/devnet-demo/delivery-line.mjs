@@ -1,5 +1,5 @@
 // A dispatch can use the closing block of its own saved transport proof.
-// The approval still needs the wallet history and a fresh check of the full window.
+// The approval still needs the wallet history and the full locked window, with a prefix only after its own timeout.
 import { isDeepStrictEqual } from 'node:util';
 import { isReleasedRow } from './wallet-lane-hold.mjs';
 

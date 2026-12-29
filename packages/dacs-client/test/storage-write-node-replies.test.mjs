@@ -197,10 +197,12 @@ test('storageWriteAbsent accepts a current 404 unknown status only when checkedT
 
 // A sent CREATE closes at the head observed after its window. Only its own full
 // proof allows another signature for the same job, address and account number.
-async function proveAndReplace(c, tx, last, closingHead = last) {
+async function proveAndReplace(c, tx, last, closingHead = last, reportDrop = false) {
   const before = { ...c.calls };
   const { address, signHex } = c.world.wallet;
   const chain = createReferenceBlockNode({ head: last - 1, notFoundMode: '404', address, signHex });
+  if (reportDrop) chain.reply = (message, data) => message === 'getTransactionStatus' && data.hash === tx.hash
+    ? { result: 200, response: { state: 'dropped' }, require_reply: false, extra: '' } : undefined;
   c.answer = (message, call) => {
     if (['confirmTx', 'broadcastTx'].includes(message) || (message === 'getBlockByNumber' && call.data.blockNumber === 0)) return undefined;
     return chain.handle({ method: 'nodeCall', params: [call] });
@@ -234,6 +236,12 @@ async function proveAndReplace(c, tx, last, closingHead = last) {
   assert.deepEqual(c.calls, { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 });
   return replacement;
 }
+
+test('a persistent drop of the seller commitment still needs its whole window before one replacement', async t => {
+  const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));
+  const replacement = await proveAndReplace(c, tx, LAST, LAST, true);
+  assert.deepEqual(c.sentBytes, [JSON.stringify(tx), JSON.stringify(replacement)]);
+});
 
 test('a forgotten resend holds through the higher confirmation window and its replacement lands once', async t => {
   const { c, tx } = await sendAnswered(t, hash => mempoolReply(hash));

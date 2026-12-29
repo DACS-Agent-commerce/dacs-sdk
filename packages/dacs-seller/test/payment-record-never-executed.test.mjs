@@ -96,6 +96,49 @@ function failFirstRecord(r, order) {
 
 const refuse = (chain) => { chain.onConfirm = () => 'busy'; };
 const drop = (chain) => { chain.onBroadcast = () => 'dropped'; };
+
+test('a permanently dropped payment record is replaced once after closing, restart and the full window proof', { timeout: ROW_TIMEOUT_MS }, async t => {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const seller = await evidenceSeller(t), { chain } = seller;
+  const closing = closeAt(FIRST_BLOCK), end = overAt(closing);
+  let at = Date.now();
+  t.mock.method(Date, 'now', () => at);
+  drop(chain);
+  assert.equal(await seller.ask(), 'submitted');
+  const held = { signatures: 1, sends: 1, records: 0, deliveries: 0 };
+  assert.deepEqual(seller.counts(), held);
+  const first = chain.broadcasts[0].hash, blocks = new Set();
+  let checked = 0;
+  chain.onBroadcast = () => {};
+  chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    if (message !== 'getTransactionStatus' || data.hash !== first) return undefined;
+    if (blocks.has(end)) checked++;
+    return { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false };
+  };
+  const askAt = async height => {
+    chain.head = height;
+    at += 25 * 60 * 60_000;
+    await seller.ask();
+  };
+  await askAt(closing);
+  assert.deepEqual((await seller.wallet.reservation()).active.signed.closed, {
+    block: { number: closing, hash: chain.blockHash(closing) }, build: '1.0.0-rc.33',
+  });
+  assert.deepEqual(seller.counts(), held);
+  await seller.restart();
+  await askAt(end - 1);
+  assert.deepEqual(seller.counts(), held);
+  blocks.clear();
+  await askAt(end);
+  for (let height = FIRST_BLOCK; height <= end; height++) assert.ok(blocks.has(height), `missing block ${height}`);
+  assert.ok(checked >= 2, 'the proof and the locked check both ask about the first hash');
+  assert.equal(await seller.ask(), 'recorded');
+  assert.deepEqual(seller.counts(), { signatures: 2, sends: 2, records: 1, deliveries: 1 });
+  assert.notEqual(chain.broadcasts[1].hash, first);
+  assert.deepEqual(seller.records(), [chain.broadcasts[1].hash]);
+});
 const fail = (chain) => { chain.onBroadcast = () => 'fails'; chain.failedState = 'failed'; };
 const WAYS = [
   { title: 'was refused at its confirmation', fault: refuseFirstRecord, bounded: refuse, sends: 0 },

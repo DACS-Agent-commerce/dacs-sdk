@@ -8,14 +8,14 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { createEffectFence, FENCE_ACQUIRE_TIMEOUT_MS } from '../src/wallet/effect-fence.mjs';
-import { createEffectHistory } from '../src/wallet/effect-history.mjs';
 import { markNotSent } from '../src/wallet/not-sent-refusal.mjs';
 import { currentPassContext, passContext, runInPassContext } from '../src/wallet/pass-context.mjs';
 import { boundaryWorld, createEffectBoundary, setPurchaseAdmission, flush, settleUntil,
   code, digest, signedBytes, states, cutAppend, noEffects } from './helpers/effect-boundary-fixture.mjs';
 import { ownNetwork } from './helpers/own-network.mjs';
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
+const { createEffectHistory } = await import('../src/wallet/effect-history.mjs');
 
 // A mutex standing in for the transport owner's connection fence, with timers
 // the test fires by hand.

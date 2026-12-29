@@ -27,13 +27,15 @@ class UnreadableWait extends Error {
   }
 }
 
+class MalformedWait extends UnreadableWait {}
+
 export function confirmationWait(db, hash) {
   let row;
   try { row = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(key(hash)); }
   catch (error) { throw journalError(error); }
   if (!row) return null;
   let mark;
-  try { mark = JSON.parse(row.value); } catch { throw new UnreadableWait(hash); }
+  try { mark = JSON.parse(row.value); } catch { throw new MalformedWait(hash); }
   if (!valid(mark?.count) || !valid(mark.lastAt) || !['confirm_rejected', 'outcome_unknown', null].includes(mark.code)
       || (mark.waiting !== undefined && (mark.waiting !== true || mark.code !== null))
       || Object.keys(mark).some(name => !['count', 'lastAt', 'code', 'waiting'].includes(name))) throw new UnreadableWait(hash);
@@ -76,24 +78,36 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
     }
   }
 
+  // Replacement checks share the repair rules, but never reserve another
+  // request for bytes that have already been proven unable to run.
+  function schedule(replacement) {
+    const at = now();
+    let mark;
+    try { mark = read(); } catch (error) {
+      if (!(error instanceof UnreadableWait) || !valid(at)) throw error;
+      save(db, hash, { count: 0, lastAt: at, code: null, waiting: true });
+      return { repaired: error };
+    }
+    if (replacement && !(mark?.code || mark?.waiting)) return true;
+    if (!paused(mark)) return null;
+    if (!valid(at)) throw conflict();
+    const timing = confirmationTiming(mark, at);
+    if (replacement && timing !== 'reset') return timing === 'due';
+    if (!timing) throw waiting(mark);
+    const next = { ...mark, lastAt: at };
+    save(db, hash, next);
+    return timing === 'reset' ? next : { due: next };
+  }
+
+  function replacementStatus() {
+    const result = schedule(true);
+    // Repair the clock, but still report a row that was not JSON as a journal conflict.
+    return { due: result === true, conflict: result?.repaired instanceof MalformedWait ? result.repaired : undefined };
+  }
+
   // Commit a due retry under the journal writer lock before asking for approval. A stop costs one gap.
   async function reserve() {
-    const result = await afterTurn(() => {
-      const at = now();
-      let mark;
-      try { mark = read(); } catch (error) {
-        if (!(error instanceof UnreadableWait) || !valid(at)) throw error;
-        save(db, hash, { count: 0, lastAt: at, code: null, waiting: true });
-        return { repaired: error };
-      }
-      if (!paused(mark)) return null;
-      if (!valid(at)) throw conflict();
-      const timing = confirmationTiming(mark, at);
-      if (!timing) throw waiting(mark);
-      const next = { ...mark, lastAt: at };
-      save(db, hash, next);
-      return timing === 'reset' ? next : { due: next };
-    });
+    const result = await afterTurn(() => schedule(false));
     if (result?.repaired) throw result.repaired;
     if (paused(result)) throw waiting(result);
     reserved = result?.due;
@@ -129,7 +143,8 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
   function record(error) {
     if (!refused(error)) {
       if (opened) putBack();
-      else if (reserved) {
+      // The due reservation already saved the new time with the prior refusal.
+      else if (reserved && !(error && reserved.code)) {
         const { count, lastAt } = reserved;
         save(db, hash, { count, lastAt, code: null, ...(error ? { waiting: true } : {}) });
       }
@@ -181,5 +196,5 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
     return result.answer;
   }
 
-  return { reserve, check, finish, run };
+  return { reserve, check, finish, run, replacementStatus };
 }

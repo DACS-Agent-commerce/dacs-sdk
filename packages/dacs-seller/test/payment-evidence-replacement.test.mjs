@@ -10,7 +10,7 @@ import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { completeWireEffect, DACS_SELLER_HTTP_PATHS, openWireRequestJournal } from '@kynesyslabs/dacs/wire';
 import { journalStore, lapsedAttempts, reserveEffect } from '../../../dist/wire/journal.js';
-import { closeAt, evidenceSeller, FIRST_BLOCK, overAt, slowNode } from './helpers/evidence-replacement-world.mjs';
+import { assertReplacementReads, closeAt, evidenceSeller, FIRST_BLOCK, overAt, slowNode } from './helpers/evidence-replacement-world.mjs';
 
 const { evidenceAdapter, evidenceOf, signText } = await import('../../dacs-client/test/helpers/evidence-write-chain.mjs');
 const { signatureDomainPrefix } = await import('../../dacs-client/src/dacs/transaction-signature-domain.mjs');
@@ -581,7 +581,7 @@ async function slowClaims(t, { live = true, used = 0, legacy = false }) {
   assert.deepEqual(s.counts(), THREE_SIGNED);
   if (legacy) {
     // All three rows ended. With today's saved proofs the short hash checks
-    // fit even at 2 s per read. An older journal has to prove each window again.
+    // fit at 1.4 s per read. An older journal has to prove each window again.
     const { DatabaseSync } = await import('node:sqlite');
     const db = new DatabaseSync(join(s.directory, 'evidence.sqlite'));
     try {
@@ -667,7 +667,7 @@ test('with three saved proofs a held claim can deliver at 1.4 s per read', async
   node.readMs = SLOWER_READ_MS;
   const next = await claim();
   assert.ok(next.ms <= LEASE_MS);
-  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 43_400, DELIVERED]);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 51_800, DELIVERED]);
 });
 
 test('a claim asks for approval once its remaining time covers the signing checks', async (t) => {
@@ -677,9 +677,16 @@ test('a claim asks for approval once its remaining time covers the signing check
   assert.deepEqual([answer, afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
   assert.ok(ms <= LEASE_MS, `${ms} ms`);
   node.readMs = HELD_READ_MS;
-  const next = await claim();
+  const held = await claim();
+  assert.ok(held.ms <= LEASE_MS);
+  assert.deepEqual([held.answer, held.afterAskMs, s.counts()], [HELD, null, THREE_SIGNED]);
+  node.readMs = SLOWER_READ_MS;
+  const hashes = s.chain.broadcasts.map(tx => tx.hash), calls = [], { handle } = s.chain;
+  s.chain.handle = body => { calls.push(body.params[0]); return handle(body); };
+  const next = await claim(() => { calls.push({ message: 'approval' }); });
   assert.ok(next.ms <= LEASE_MS);
-  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 62_000, DELIVERED]);
+  assert.deepEqual([next.answer, next.afterAskMs, s.counts()], ['submitted', 51_800, DELIVERED]);
+  assertReplacementReads(calls, hashes);
   node.readMs = SLOW_READ_MS;
   assert.equal((await claim()).answer, 'recorded');
   assert.deepEqual(s.counts(), DELIVERED);

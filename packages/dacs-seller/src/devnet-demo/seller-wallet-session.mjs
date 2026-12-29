@@ -111,7 +111,8 @@ function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAcc
   }
   // The timed pass runs after this returns.
   trackCommitments({ session, claim: signer.claim, chain, stateLock, withheldReopen, approve, authenticate, unsignedProof: (request) => anchor.unsignedProof(request) });
-  const journal = { entries: async () => [...await session.transport.journal.entries(),
+  const journal = { withOwnedOrAcquiredLane: (key, work) => session.transport.journal.withOwnedOrAcquiredLane(key, work),
+    entries: async () => [...await session.transport.journal.entries(),
     ...(await session.artifactJournal.entries()).filter(([key, row]) => key.startsWith('demo/') && savedSignatureDomainEntries(row).length > 0)] };
   const neverSigned = createNeverSignedProof({ journal, artifactJournal: session.artifactJournal, pins: session.transport.pins, address: session.address, stateLock, chain });
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included, operationId) => approve.reconcile(included, neverSigned, operationId) : null;

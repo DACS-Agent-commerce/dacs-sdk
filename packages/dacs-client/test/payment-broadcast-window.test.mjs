@@ -94,7 +94,9 @@ async function recheckWorld(t, interrupt, readback = (source, req) => source.bin
   chain.later(10);
   const counts = () => ({ signs, confirms: relay.confirms.length, sends: relay.broadcasts.length + w.counters.broadcasts });
   const stages = async () => [(await w.durable.get(lane)).stage, (await w.durable.get(intent)).stage];
-  return { w, p, hash, lane, stages, counts, readbacks };
+  const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent)]);
+  return { w, p, hash, lane, stages, counts, readbacks, chain, rows,
+    cancel: () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId }) };
 }
 
 test('a normal accepted payment keeps the same read, signature and send counts through recheck', async t => {
@@ -122,6 +124,58 @@ for (const restart of [false, true]) {
   });
 }
 
+test('a repaired withheld payment finishes by its reported hash after restart and can be cancelled', async t => {
+  const { w, p, hash, stages, counts, readbacks, chain, rows, cancel } = await recheckWorld(t, true);
+  assert.deepEqual(await stages(), ['broadcast-started', 'failed']);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+  assert.deepEqual(await stages(), ['failed', 'failed']);
+  assert.deepEqual(readbacks, [hash]);
+  assert.equal(w.sends(), 0);
+  await w.restart();
+  chain.later(1);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.deepEqual((await rows()).map(row => row.closing.block.number), [111, 111]);
+  chain.later(16);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.deepEqual(readbacks, [hash, hash, hash]);
+  assert.ok((await rows()).every(row => row.hash === hash && row.failure.blockNumber === 111 && row.failure.nonceFence === 1));
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.operation(p).status, 'cancelled');
+  assert.equal(w.history(p).at(-1).data.txHash, hash);
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  assert.equal(w.sends(), 0);
+});
+
+test('a late withheld repair stays held one block short and with a missing block at the deadline', async t => {
+  const { w, p, hash, counts, readbacks, chain, rows, cancel } = await recheckWorld(t, true);
+  chain.later(16);
+  assert.equal(chain.head, 126);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+  assert.equal(w.operation(p).status, 'broadcast_reported');
+  const held = await rows();
+  assert.ok(held.every(row => row.hash === hash && row.failure.withheld && row.closing.block.number === 111));
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  chain.later(1);
+  const readNode = w.readNode;
+  let missing = false;
+  w.readNode = (message, data) => {
+    if (message !== 'getBlockByNumber' || data.blockNumber !== 105) return readNode(message, data);
+    missing = true;
+    return Response.json({ result: 200, response: null, require_reply: false, extra: null });
+  };
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(missing, true);
+  assert.deepEqual(await rows(), held);
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  w.readNode = readNode;
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.ok(readbacks.every(value => value === hash));
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  assert.equal(w.sends(), 0);
+});
+
 test('one readback without a saved repair leaves the payment on hold', async t => {
   const { w, p, hash, counts, readbacks, stages } = await recheckWorld(t, true,
     async (_, req) => ({ hash: req.hash, disposition: 'failed', resolved: true, neverExecuted: true }));
@@ -147,6 +201,214 @@ test('recheck leaves a different lane or an uncertain dispatch history on hold',
   const [key, record] = (await w.durable.entries()).find(([key, row]) => key.startsWith('eb/') && row.state === 'dispatch-withheld');
   await w.durable.put(key, { ...record, state: 'dispatch-unknown' });
   await held();
+});
+
+function reportDrop({ chain, request }) {
+  const blocks = new Set();
+  chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    if (message === 'getTransactionStatus' && data.hash === request.hash)
+      return { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false };
+  };
+  return blocks;
+}
+
+test('a permanently dropped payment waits through restart and every window block before the next signature', async t => {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, cancel, request } = world;
+  const blocks = reportDrop(world);
+  const held = async () => {
+    const { verification } = await w.recheck(p);
+    assert.equal(verification.outcome, 'awaiting_inclusion');
+    assert.match(verification.nextStep, /may have been sent.*do not pay again/i);
+    assert.ok((await rows()).every(row => row.stage === 'broadcast-answered'));
+    await staysLocal(world);
+  };
+  chain.later(10);
+  await held();
+  assert.ok((await rows()).every(row => row.closing === undefined));
+  chain.later(1);
+  await held();
+  for (const row of await rows()) {
+    assert.equal(row.closing.block.number, 111);
+    assert.equal(row.closing.build, '1.0.0-rc.33');
+  }
+  await w.restart();
+  chain.later(15);
+  await held();
+  blocks.clear();
+  chain.later(1);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height), `missing block ${height}`);
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.hash === request.hash));
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.equal(w.sends(), 0);
+  const next = await w.issue('TEST-next', { createNonce: 2 });
+  const signed = await signPayment(w, next, { change: { reference_block: chain.head } });
+  assert.notEqual(signed.hash, request.hash);
+  const relay = openPaymentRelay(w.durable, { nonce: () => 2 });
+  try {
+    const lease = await leasePayment(relay, signed);
+    await releasePayment(relay, signed, lease);
+    assert.deepEqual([relay.confirms, relay.broadcasts], [[], []]);
+  } finally { await relay.transport.close(); }
+});
+
+// The node keeps reporting the drop. `node.version` is its build now, and `node.failing` lists the reads it refuses.
+async function dropAcrossBuilds(world) {
+  reportDrop(world);
+  const { chain } = world, { reply } = chain, node = { version: undefined, failing: [], asked: [] };
+  const info = await chain.handle({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
+  chain.reply = (message, data) => {
+    node.asked.push(message);
+    if (node.failing.includes(message)) return { result: 500, response: null, extra: null, require_reply: false };
+    if (message === 'getNetworkInfo' && node.version) return { ...info, response: { ...info.response, nodeVersion: { version: node.version } } };
+    return reply(message, data);
+  };
+  return node;
+}
+
+async function endedByDrop(t) {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows } = world, node = await dropAcrossBuilds(world);
+  chain.later(11);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  chain.later(16);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.ok((await rows()).every(row => row.stage === 'failed' && row.closing.build === '1.0.0-rc.33'));
+  return { ...world, node };
+}
+
+for (const version of ['0.9.8', 'TEST-unknown']) {
+  test(`a payment ended by its proof is still cancelled when the node moves to build ${version} and repeats the drop`, async t => {
+    const { w, p, node, rows, cancel } = await endedByDrop(t), saved = await rows();
+    node.version = version;
+    await w.restart();
+    const { operation, verification } = await w.recheck(p);
+    assert.deepEqual([operation.status, verification.outcome], ['payment_uncertain', 'never_executed']);
+    assert.match(verification.nextStep, /cannot run/);
+    assert.deepEqual(await rows(), saved);
+    assert.equal((await cancel()).cancelled, true);
+    assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+    assert.equal(w.sends(), 0);
+    assert.equal(w.operation(await w.issue('TEST-next', { createNonce: 2 })).status, 'payment_handoff');
+  });
+}
+
+test('a repeated drop after proof cannot cancel against a conflicting answer for the payment hash', async t => {
+  const { w, p, request, chain, rows, cancel } = await endedByDrop(t), saved = await rows();
+  const { reply } = chain, lookups = [];
+  let body = { result: 200, response: nodeTransactionAnswer(request.tx, { blockNumber: 108 }), extra: null, require_reply: false };
+  let drop;
+  chain.reply = (message, data) => {
+    if (message === 'getTxByHash') {
+      lookups.push(data.hash);
+      return body;
+    }
+    if (message === 'getTransactionStatus' && data.hash === request.hash && drop) return drop;
+    return reply(message, data);
+  };
+  const held = async () => {
+    assert.equal((await cancel()).cancelled, false);
+    assert.deepEqual(lookups.splice(0), [request.hash]);
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.deepEqual(await rows(), saved);
+  };
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.deepEqual(lookups.splice(0), [request.hash]);
+  await held();
+  body = { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: chain.head }, require_reply: false };
+  chain.later(1);
+  await held();
+  body = undefined;
+  drop = { result: 200, response: { state: 'dropped', blockNumber: 108 }, extra: null, require_reply: false };
+  await held();
+  drop = undefined;
+  assert.equal((await cancel()).cancelled, true);
+  assert.deepEqual(lookups, [request.hash]);
+  assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+  assert.equal(w.sends(), 0);
+});
+
+test('a proof saved only on the intent still reaches the lane after a build change with the drop repeated', async t => {
+  const { w, p, node, rows, scope, cancel } = await endedByDrop(t), [lane, saved] = await rows();
+  const open = { ...lane, stage: 'broadcast-answered' };
+  delete open.failure;
+  await w.durable.put(scope.lane, open);
+  node.version = '0.9.8';
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.deepEqual(await rows(), [lane, saved]);
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.sends(), 0);
+});
+
+test('after a build change a repeated drop holds a payment whose proof is unfinished or not its own', async t => {
+  const open = await issued(t, 'broadcast-answered'), moved = await dropAcrossBuilds(open);
+  open.chain.later(11);
+  assert.equal((await open.w.recheck(open.p)).verification.outcome, 'awaiting_inclusion');
+  moved.version = '0.9.8';
+  open.chain.later(40);
+  assert.equal((await open.w.recheck(open.p)).verification.outcome, 'awaiting_inclusion');
+  assert.ok((await open.rows()).every(row => row.stage === 'broadcast-answered' && row.closing.block.number === 111));
+  await assert.rejects(open.cancel(), { code: 'invalid_state' });
+
+  const { w, p, node, rows, scope, intent, cancel } = await endedByDrop(t), [lane, saved] = await rows();
+  node.version = '0.9.8';
+  const { build, ...unnamed } = saved.closing;
+  for (const [outcome, change] of [['chain_unavailable', { failure: { ...saved.failure, blockNumber: saved.failure.blockNumber + 1 } }],
+    ['awaiting_inclusion', { failure: { ...saved.failure, nonceFence: saved.failure.nonceFence + 1 } }], ['chain_unavailable', { closing: unnamed }],
+    ['chain_unavailable', { closing: { build, block: null } }], ['chain_unavailable', { networkBinding: { ...saved.networkBinding, pinVersion: 'other' } }]]) {
+    const damaged = { ...saved, ...change };
+    await w.durable.put(intent, damaged);
+    await w.durable.put(scope.lane, damaged);
+    assert.equal((await w.recheck(p)).verification.outcome, outcome, JSON.stringify(change));
+    assert.equal((await cancel()).cancelled, false);
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.deepEqual(await rows(), [damaged, damaged]);
+  }
+  await w.durable.put(intent, saved);
+  await w.durable.put(scope.lane, lane);
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  assert.equal(w.sends() + open.w.sends(), 0);
+});
+
+test('reading back an ended payment asks for no head, build or body when the drop is repeated', async t => {
+  const { node, read, rows, request } = await endedByDrop(t), saved = await rows();
+  node.failing = ['getLastBlockNumber', 'getNetworkInfo', 'getTxByHash'];
+  node.asked.length = 0;
+  const { hash, disposition, resolved, neverExecuted, noResend } = await read();
+  assert.deepEqual([hash, disposition, resolved, neverExecuted, noResend], [request.hash, 'failed', true, true, true]);
+  assert.ok(node.asked.includes('getTransactionStatus'));
+  assert.deepEqual(node.failing.filter(message => node.asked.includes(message)), []);
+  assert.deepEqual(await rows(), saved);
+});
+
+test('a dropped payment later found in a window block settles the original handoff once', async t => {
+  const world = await issued(t, 'broadcast-started'), { w, p, chain, request, rows } = world;
+  reportDrop(world);
+  chain.later(11);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.ok((await rows()).every(row => row.closing.block.number === 111));
+  chain.reply = () => undefined;
+  chain.record(request.tx, 'confirmed', 108);
+  chain.number = w.chainNonce = 2;
+  const { operation, verification } = await w.recheck(p);
+  assert.deepEqual([operation.status, verification.outcome, verification.txHash], ['settled_verified', 'verified', request.hash]);
+  assert.ok((await rows()).every(row => row.stage === 'observed'));
+  for (const type of ['payment_handoff', 'settled_verified']) assert.equal(w.history(p).filter(event => event.type === type).length, 1);
+  assert.equal(w.sends(), 0);
+});
+
+test('a drop for the reported handoff cannot clear another signature that may have been sent', async t => {
+  const world = await signedTwice(t, 'held'), { w, first, chain, outcome, cancel } = world;
+  reportDrop(world);
+  await w.recordPasses(first.tx, [['p9', 'signed'], ['p9', 'dispatch-started'], ['p9', 'dispatch-unknown']], { operationId: 'TEST-sent' });
+  for (const blocks of [11, 16, 40]) {
+    chain.later(blocks);
+    assert.equal(await outcome(), 'awaiting_inclusion');
+  }
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  await assert.rejects(w.handOff('TEST-blocked', { createNonce: 1 }), { code: 'unresolved_payment' });
+  assert.equal(w.sends(), 0);
 });
 
 async function staysLocal({ w, scope, request }) {

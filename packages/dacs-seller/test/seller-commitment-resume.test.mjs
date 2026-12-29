@@ -14,7 +14,7 @@ import Database from 'better-sqlite3';
 import { canonicalize, finalityCommitmentAddress, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS as PATHS, DACS_SELLER_RESUME_HEADER, signExplicitCreateResume, wireEnvelopeSigningBytes, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { buyer } from './helpers/protocol-fixture.mjs';
-import { setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
+import { COMPOSITION_JOURNAL, ok, setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
 import * as resumeWorlds from './helpers/seller-resume-host-world.mjs';
 import { APPROVAL_LEDGER } from './helpers/seller-wallet-session-world.mjs';
 
@@ -27,6 +27,7 @@ const resumeHostWorld = (t, options = {}) => resumeWorlds.resumeHostWorld(t, { d
 const ownKeyWorld = (t, options = {}) => resumeWorlds.ownKeyWorld(t, { deployment: lostDeployment(t), ...options });
 const forkResumeChild = (t, mode, shared, input) => resumeWorlds.forkResumeChild(t, mode, shared, { ...input, windowed: true });
 
+const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
 const guard = await import('../src/kit-operation-guard.mjs');
 const { createExplicitResume } = await import('../src/dacs/explicit-resume.mjs');
 const { createResumeProofLedger } = await import('../src/dacs/resume-proof-ledger.mjs');
@@ -488,19 +489,29 @@ async function retryResumes(r, jobId, before) {
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
 }
 
-async function assertNeverSentAgain(r, jobId) {
+async function assertDropHeld(r, jobId, checkedThroughBlock) {
   const before = r.effects(), history = await r.history(jobId), approvals = r.approvals();
   const signatures = await r.signatures(jobId);
   await retryResumes(r, jobId, before);
-  // Give the ordinary retry and the passive read the same drop, after the window, for this hash only.
+  // The drop is current, but the body 404 was searched only to an earlier block or gives no search height.
   r.node.head = PROVEN_AT;
-  reportDropped(r.node, r.withheldTransaction(jobId).hash);
-  // The approval ended. A drop cannot prove the replacement is safe or authorize a resume.
+  const { hash } = r.withheldTransaction(jobId);
+  let searches = 0;
+  r.world.addReply(row => {
+    const call = row.body?.params?.[0];
+    if (call?.data?.hash !== hash || r.node.applied.has(hash)) return;
+    if (call.message === 'getTransactionStatus') return Response.json(ok({ state: 'dropped' }));
+    if (call.message === 'getTxByHash') {
+      searches++;
+      return Response.json({ result: 404, response: null, require_reply: false, extra: { reason: 'not_found', checkedThroughBlock } });
+    }
+  });
   const retry = await r.commit(jobId);
   assert.deepEqual([retry.status, retry.signed, retry.body, retry.buyerClass], [503, true, {
     error: 'operation_uncertain',
     message: 'A retained operation needs authenticated reconciliation; its outcome is not established.',
   }, 'unknown']);
+  assert.ok(searches > 0, 'the retry checked the dropped hash for a body');
   await resumeWorlds.assertNeverTransmitted(r, jobId);
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
   assert.deepEqual([read.status, read.noResend], ['indeterminate', true]);
@@ -511,18 +522,18 @@ async function assertNeverSentAgain(r, jobId) {
   assert.deepEqual(r.approvals(), approvals, 'no approval was asked, given or ended');
 }
 
-test('in policy approval mode, once the chain has proved that a withheld commitment never ran and its approval line has ended, no resume, retry or read sends it: not the resume that ends the line, not a later one, none after a restart of the host and none of a second process over the same directory', RESUME_TEST, async (t) => {
+test('in policy approval mode, once the chain has proved that a withheld commitment never ran and its approval line has ended, no resume sends it even from a second process, and a drop with a stale body search before restart or a missing search height after restart leaves the retry and read pending', RESUME_TEST, async (t) => {
   const jobId = resumeJob(18), { r, shared, chain } = await leftWithheld(t, jobId), before = r.effects();
   // The other process must target these same bytes even if the closed line is no longer listed.
   const scope = await r.scope(jobId);
   chain.head = PROVEN_AT;
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
   assert.deepEqual(endsOf(r, jobId), FREED, 'the resume found the proof complete, ended the line and refused');
-  await assertNeverSentAgain(r, jobId);
+  await assertDropHeld(r, jobId, PROVEN_AT - 1);
   await r.restart();
   answerLastBlock(r, chain);
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
-  await assertNeverSentAgain(r, jobId);
+  await assertDropHeld(r, jobId, undefined);
   r.clock.advance(resumeWorlds.PAST_LEASE_MS);
   const resumeElsewhere = () => forkResumeChild(t, 'policy-resume', shared, { kept: r.snapshot(), jobId, scope, head: chain.head });
   const beside = await resumeElsewhere();
@@ -535,14 +546,31 @@ test('in policy approval mode, once the chain has proved that a withheld commitm
   assert.deepEqual(endsOf(r, jobId), FREED, 'the line ended once');
 });
 
-test('with fresh proof for the ended commitment, an ordinary retry sends one replacement and never the withheld CREATE', RESUME_TEST, async (t) => {
+for (const [status, restart] of [['unknown'], ['dropped'], ['dropped', true]]) test(`with fresh proof for the ended commitment (${status}${restart ? ' after restart' : ''}), an ordinary retry sends one replacement and never the withheld CREATE`, RESUME_TEST, async (t) => {
   const jobId = resumeJob(35), { r, chain } = await leftWithheld(t, jobId);
-  const original = r.withheldTransaction(jobId), before = r.effects();
+  const before = r.effects();
   chain.head = PROVEN_AT;
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'not_resumable', before);
   assert.deepEqual(endsOf(r, jobId), FREED);
+  if (restart) {
+    await assertDropHeld(r, jobId, PROVEN_AT - 1);
+    await r.restart();
+    answerLastBlock(r, chain);
+    r.clock.advance(resumeWorlds.PAST_LEASE_MS);
+  }
+  await assertReplacement(r, jobId, status);
+});
+
+async function assertReplacement(r, jobId, status) {
+  const original = r.withheldTransaction(jobId), before = r.effects(), approvals = r.approvals(), ends = endsOf(r, jobId);
   const history = await r.history(jobId), signatures = await r.signatures(jobId);
   await retryResumes(r, jobId, before);
+  await resumeWorlds.assertNeverTransmitted(r, jobId);
+  assert.deepEqual(r.approvals(), approvals, 'the resumes asked for no approval');
+  if (status === 'dropped') {
+    r.node.head = PROVEN_AT;
+    reportDropped(r.node, original.hash);
+  }
   const answer = await r.commit(jobId);
   assert.deepEqual(COMMITTED(answer), [200, 'committed', 'result'], JSON.stringify(answer.body));
   assert.equal(r.broadcasts(jobId).length, 1);
@@ -554,7 +582,19 @@ test('with fresh proof for the ended commitment, an ordinary retry sends one rep
   const read = await r.world.port.artifactAnchor.readRetained({ logicalAddress: finalityCommitmentAddress(jobId), artifactKind: 'FinalityCommitmentRecord' });
   assert.equal(read.status, 'present');
   assert.deepEqual(read.signedProjection, replacement);
-});
+  assert.deepEqual(r.effects(), { confirmTx: before.confirmTx + 1, broadcastTx: before.broadcastTx + 1 });
+  const added = r.approvals().slice(approvals.length).filter(line => isCommitmentApproval(line.requestBytes, jobId));
+  assert.equal(added.filter(line => line.format === POLICY_SIGN).length, 1);
+  assert.deepEqual(added.filter(line => line.decision).map(line => [line.decision, line.confirmation?.hash]), [['approved', replacement.hash]]);
+  assert.deepEqual(endsOf(r, jobId), [...ends, 'spent']);
+  const journal = openDurableWalletJournal({ path: join(r.files.dataDirectory, COMPOSITION_JOURNAL), mode: 'open' });
+  try {
+    const ended = await journal.get(`devnet/native-transfer/${original.hash}`);
+    assert.deepEqual(ended.signedTransaction, original);
+    assert.deepEqual([ended.hash, ended.stage, ended.closing.block.number, ended.failure],
+      [original.hash, 'failed', CLOSING_BLOCK, { blockNumber: CLOSING_BLOCK, nonceFence: original.content.nonce - 1 }]);
+  } finally { journal.close(); }
+}
 
 test('in policy approval mode, a resume that read the approval line as held sends nothing once another write has ended that line on the chain\'s proof, and its own new line is released', RESUME_TEST, async (t) => {
   const jobId = resumeJob(19), { r, chain } = await leftWithheld(t, jobId, 1), before = r.effects(), policy = r.policy(), read = policy.approvedCreateRequests;
@@ -575,7 +615,14 @@ test('in policy approval mode, a resume that read the approval line as held send
   };
   await assertRefusedBeforeRegister(r, jobId, await r.commit(jobId, { resume: true }), 'approval_request_changed', before);
   assert.deepEqual([reads, endsOf(r, jobId), openApprovals(policyLedger(r))], [4, [...FREED, 'wallet-released'], []], 'the lines were read again after the new decision');
-  await assertNeverSentAgain(r, jobId);
+  // The other write ended the approval line only. The first retry saves the end of these bytes and sends nothing.
+  r.clock.advance(resumeWorlds.PAST_LEASE_MS);
+  reportDropped(r.node, r.withheldTransaction(jobId).hash);
+  const effects = r.effects(), signatures = await r.signatures(jobId), first = await r.commit(jobId);
+  assert.deepEqual([first.status, first.body.error, r.effects()], [503, 'operation_uncertain', effects]);
+  assert.deepEqual(await r.signatures(jobId), signatures, 'and signs nothing');
+  r.clock.advance(resumeWorlds.PAST_LEASE_MS);
+  await assertReplacement(r, jobId, 'dropped');
 });
 
 test('in policy approval mode, the new approval of an included resume is spent, so its write stops counting against the hourly limits once the hour has passed', RESUME_TEST, async (t) => {

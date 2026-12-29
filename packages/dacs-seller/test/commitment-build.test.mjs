@@ -44,7 +44,7 @@ test('a seller CREATE release names a build with an execution window', () => {
   assert.equal(isReleasedRow(row), true);
 });
 
-test('CREATE end reads follow the saved hash and closing build', async () => {
+test('CREATE end reads follow the saved hash and closing build', async t => {
   const node = scriptedChain({ head: REFERENCE_BLOCK + 100 });
   const content = { nonce: NONCE, reference_block: REFERENCE_BLOCK }, hash = sha256Hex(JSON.stringify(content));
   const signed = { content, hash }, number = REFERENCE_BLOCK + 11, block = { number, hash: node.blockHash(number) };
@@ -63,6 +63,20 @@ test('CREATE end reads follow the saved hash and closing build', async () => {
   await assert.rejects(prove({ hash, closing: { block } }), { code: 'indeterminate' });
   await assert.rejects(prove({ ...row, hash: 'a'.repeat(64) }), { code: 'indeterminate' });
   assert.equal(node.reads.length, 0);
+  let expire;
+  const timer = t.mock.method(globalThis, 'setTimeout', (fire, ms) => {
+    assert.equal(ms, 30_000);
+    expire = fire;
+  }, { times: 1 });
+  const blocked = t.mock.method(source, 'observeBinding', ({ signal }) => {
+    expire();
+    assert.equal(signal.aborted, true);
+    return new Promise(() => {});
+  });
+  await assert.rejects(prove(row), { code: 'indeterminate', message: /resolver-timeout.*stays held/ });
+  assert.equal(blocked.mock.callCount(), 1);
+  blocked.mock.restore();
+  timer.mock.restore();
   await prove(row);
   for (const changeAt of [1, 2]) {
     node.recount();

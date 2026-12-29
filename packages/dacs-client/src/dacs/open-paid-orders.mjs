@@ -142,7 +142,7 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     if (!isDeepStrictEqual(orders, saved)) refuse(orders);
   }
 
-  function acknowledge(operation, operationIds, assertNativeAgreement, assertNoUnresolved) {
+  function acknowledge(operation, operationIds, reviewedOrders, assertNativeAgreement, assertNoUnresolved) {
     // Return the refusal so the portal's expiry is committed with the transaction.
     try { assertNativeAgreement(operation); }
     catch (error) {
@@ -153,7 +153,8 @@ export function createPaidOrderCheck({ db, ops, chain }) {
     assertNoUnresolved(operation);
     const orders = list(operation, true);
     const ids = Array.isArray(operationIds) ? new Set(operationIds) : null;
-    if (!orders.length || ids?.size !== orders.length || operationIds.length !== orders.length || orders.some(order => !ids.has(order.operationId))) refuse(orders);
+    if (!orders.length || ids?.size !== orders.length || operationIds.length !== orders.length || orders.some(order => !ids.has(order.operationId))
+      || !isDeepStrictEqual(orders, reviewedOrders)) refuse(orders);
     const { id, status } = operation;
     return { operation: ops.transition(id, status, status, { state: { acknowledgedPaidOrders: orders }, event: 'paid_orders_acknowledged' }) };
   }

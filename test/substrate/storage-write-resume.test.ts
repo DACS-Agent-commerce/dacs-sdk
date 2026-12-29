@@ -105,6 +105,96 @@ function attempt(prove: Prove, scenario: Scenario = {}) {
   return { result, submitted, answered, blocks, hashes, counts: () => [submitted.length, started, answered.length] };
 }
 
+// A serialized copy of the seller's per-hash cache, independent of the prover.
+function savedWindow() {
+  const key = "dacs/block-progress/v1/" + target;
+  type Row = { checked?: { number: number; hash: string; binding: string } };
+  let row: Row | undefined;
+  const writes: Row[] = [];
+  const run = (prove: Prove, block?: Scenario["block"]) => attempt(prove, {
+    head: 2516, delay: 1, block,
+    input: {
+      signedReference: 100, closingBlock: { number: 2500, hash: id(2500) },
+      progressJournal: {
+        async get(k) { assert.equal(k, key); return structuredClone(row); },
+        async put(k, value) {
+          assert.equal(k, key);
+          row = JSON.parse(JSON.stringify(value)) as Row;
+          writes.push(row);
+        },
+      },
+    },
+  });
+  return { run, writes, checked: () => row?.checked };
+}
+
+const wrongHash = "f".repeat(64);
+const wrong119 = (n: number) => n === 119 ? { ...linked(n), hash: wrongHash } : linked(n);
+
+for (const restart of [false, true]) {
+  it(`never saves an unlinked block 119 and finishes on a healthy node (restart=${restart})`, async () => {
+    const cache = savedWindow();
+    const prove = await freshProof();
+    const bad = cache.run(prove, wrong119);
+    await assert.rejects(bad.result, { ...held, cause: new Error("block 120 does not follow its predecessor") });
+    assert.deepEqual(bad.hashes, []);
+    assert.ok(!cache.writes.some(row => row.checked?.hash === wrongHash));
+    const retry = cache.run(restart ? await freshProof() : prove);
+    assert.deepEqual(await retry.result, proof);
+    assert.deepEqual(retry.blocks, through(100, 2516));
+    assert.deepEqual(retry.hashes, [target, target]);
+  });
+}
+
+for (const mismatch of ["hash", "listing"]) {
+  it(`drops an old saved boundary on a ${mismatch} mismatch and waits for a new attempt`, async () => {
+    const cache = savedWindow();
+    const seed = cache.run(await freshProof(), n => {
+      if (n === 121) return null;
+      if (mismatch === "listing") return linked(n, n === 119 ? [target] : []);
+      if (n === 120) return { ...linked(n), content: { ...linked(n).content, previousHash: wrongHash } };
+      return wrong119(n);
+    });
+    await assert.rejects(seed.result, held);
+    assert.equal(cache.checked()?.number, 119);
+    const conflict = cache.run(await freshProof());
+    await assert.rejects(conflict.result, { ...held, cause: new Error("the saved block 119 cannot be verified on this chain") });
+    assert.equal(conflict.blocks[0], 119);
+    assert.deepEqual(conflict.hashes, []);
+    assert.equal(cache.checked(), undefined);
+    const retry = cache.run(await freshProof());
+    assert.deepEqual(await retry.result, proof);
+    assert.deepEqual(retry.blocks, through(100, 2516));
+  });
+}
+
+it("keeps a changed chain held and discards all progress on every closing mismatch", async () => {
+  const cache = savedWindow();
+  for (let i = 0; i < 2; i++) {
+    const run = cache.run(await freshProof(), n => n === 2500 ? { ...linked(n), hash: wrongHash } : linked(n));
+    await assert.rejects(run.result, { ...held, cause: new Error("the saved closing block 2500 cannot be verified on this chain") });
+    assert.equal(run.blocks[0], 100);
+    assert.deepEqual(run.hashes, []);
+    assert.equal(cache.checked(), undefined);
+  }
+});
+
+it("rescans damaged progress and cannot replace it with an unlinked block", async () => {
+  const cache = savedWindow();
+  const prove = await freshProof();
+  await assert.rejects(cache.run(prove, n => n === 165 ? null : linked(n)).result, held);
+  const checked = cache.checked()!;
+  assert.ok(checked.number > 119);
+  checked.binding = id(1234);
+  const damaged = cache.run(prove, wrong119);
+  await assert.rejects(damaged.result, held);
+  assert.equal(damaged.blocks[0], 100);
+  assert.ok(!cache.writes.some(row => row.checked?.hash === wrongHash));
+  const retry = cache.run(prove);
+  assert.deepEqual(await retry.result, proof);
+  assert.equal(retry.blocks[0], 100);
+});
+
 async function interrupted(prove: Prove, scenario: Scenario = {}) {
   const run = attempt(prove, { budget: 45_000, ...scenario });
   await assert.rejects(run.result, /deadline/);

@@ -66,7 +66,7 @@ function retainedCreate(operation) {
 }
 
 // The approved handoff: coordinates match the terms and the handoff event, which was saved after the verified commitment.
-function assertHandoff(operation, coords, handoff) {
+export function assertHandoff(operation, coords, handoff) {
   const t = operation.terms, p = operation.state.protocol, d = handoff?.data, commitment = p.commitment;
   if (!d) throw unverified('handoff event');
   if (!text(commitment?.signer) || !text(commitment.contentHash) || !commitmentTimeValid(commitment.committedAt)

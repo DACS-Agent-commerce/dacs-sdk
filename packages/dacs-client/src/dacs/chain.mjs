@@ -279,7 +279,7 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // OutboundError 'invalid' for a history that is not a list within the page,
   // and whatever nodeCall throws (timeout, refused, oversized, the caller's
   // abort) with its own kind.
-  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal } = {}) {
+  async function findTransferAtNonce(address, nonce, { limit = HISTORY_PAGE_SIZE, pages = 1, signal, observeHash } = {}) {
     if (!Number.isSafeInteger(nonce) || nonce < 0) throw new OutboundError('invalid', 'the nonce is not a non-negative safe integer');
     if (!Number.isInteger(limit) || limit < 1 || limit > HISTORY_PAGE_SIZE) throw new OutboundError('invalid', `the history page size is not a whole number from 1 to ${HISTORY_PAGE_SIZE}`);
     if (!Number.isInteger(pages) || pages < 1 || pages > HISTORY_MAX_PAGES) throw new OutboundError('invalid', `the history page count is not a whole number from 1 to ${HISTORY_MAX_PAGES}`);
@@ -288,6 +288,8 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
     async function* rows() {
       for (let page = 0, start = 0; page < pages && last > nonce; page += 1) {
         const history = await nodeCall('getTransactionHistory', { address: wallet, type: 'all', start, limit }, { signal });
+        // A later row can make the lookup inconclusive without undoing a sighting in this page.
+        if (observeHash && Array.isArray(history)) for (const tx of history) observeHash(tx?.hash);
         if (!Array.isArray(history) || history.length > limit) throw new OutboundError('invalid', 'transaction history is not a list within the page size');
         if (history.length === 0) return;
         yield* history;

@@ -4,7 +4,7 @@ import { sha256Hex } from '@kynesyslabs/dacs';
 import { QUALIFIED_LEGACY_ROOM1_COMMIT } from '@kynesyslabs/dacs/substrate';
 import { createNeverSignedProof } from '../src/devnet-demo/never-signed-line.mjs';
 import { WINDOW_BUILD, knownVersion } from './helpers/asked-line-world.mjs';
-import { address, confirmedLine, json, lane, ok, order, pins, shop, wallet } from './helpers/commitment-close-world.mjs';
+import { address, closeSource, confirmedLine, json, lane, ok, order, pins, shop, wallet } from './helpers/commitment-close-world.mjs';
 
 const blocks = (first, last) => Array.from({ length: last - first + 1 }, (_, i) => first + i);
 
@@ -215,34 +215,90 @@ test('an asked commitment waits for the highest saved confirmation and its exact
   assert.equal((await prove(line, path, [])).reason, 'never-executed');
 });
 
+for (const fault of ['lists the signed hash', 'never answers']) test(`an asked commitment stays held when a previously read block ${fault}`, { timeout: 2_000 }, async t => {
+  const { tx, line, journal } = confirmedLine();
+  const path = import.meta.filename, stateLock = { held: () => true, path };
+  const node = { head: 110, number: 1, known: true, calls: [], blocks: [] };
+  const source = closeSource(pins, tx, node, () => {}, stateLock.held);
+  const chain = { source: { ...source, currentLocal: () => ({ connectionId: fault }) } };
+  const prove = createNeverSignedProof({ journal, artifactJournal: { get: async () => ({}) }, pins, address, stateLock, chain });
+  const check = () => prove(line, path, []);
+  line.closingBlock = (await check()).closingBlock;
+  assert.equal(line.closingBlock.number, 110);
+
+  // Interrupt after the scan so the connection remembers the blocks but the line is still open.
+  node.head = 126;
+  node.fail = 'getTransactionStatus';
+  assert.equal((await check()).reason, 'chain-unproven');
+  assert.ok(node.blocks.some(read => read.number === 106));
+  node.fail = undefined;
+  node.blocks.length = 0;
+
+  const deadline = new AbortController(), { timeout } = AbortSignal;
+  if (fault === 'never answers') {
+    t.mock.method(AbortSignal, 'timeout', ms => ms === 30_000 ? deadline.signal : timeout(ms));
+    chain.source.fetchImpl = (url, options) => {
+      const { message, data } = JSON.parse(options.body).params[0];
+      if (message !== 'getBlockByNumber' || data.blockNumber !== 106) return source.fetchImpl(url, options);
+      setImmediate(() => deadline.abort(new DOMException('proof deadline', 'TimeoutError')));
+      return new Promise(() => {});
+    };
+  } else node.listedAt = 106;
+  const overdue = new Promise((_, reject) => {
+    deadline.signal.onabort = () => setImmediate(() => reject(new Error('proof still pending after its deadline')));
+  });
+  const held = await Promise.race([check(), overdue]);
+  assert.deepEqual([held.reason, held.outcome, held.numberUsed], ['chain-unproven', undefined, undefined]);
+  if (fault === 'never answers') assert.equal(deadline.signal.aborted, true);
+  else assert.ok(node.blocks.some(read => read.number === 106));
+
+  t.mock.restoreAll();
+  chain.source.fetchImpl = source.fetchImpl;
+  node.listedAt = undefined;
+  node.blocks.length = 0;
+  const end = await check();
+  assert.deepEqual([end.outcome, end.reason], ['released', 'never-executed']);
+  assert.deepEqual(node.blocks.map(read => read.number), blocks(99, 126));
+  assert.equal(node.calls.includes('getAddressNonce'), false);
+});
+
 test('a late commitment continues its confirmed blocks across restarts and checks the close under lock', async () => {
-  const s = shop(0, true), { key } = s.first;
-  s.node.head = 600;
-  await s.open()();
-  const close = () => s.artifacts.get(key).commitmentClose;
-  assert.equal(close().closingBlock.number, 600);
-  s.node.head = 617;
-  s.node.listedAt = 398;
-  await s.open()();
-  const through = close().checked.number;
-  assert.ok(through >= 89 && through < 398);
-  assert.equal(s.released(), false);
-  s.node.blocks.length = 0;
-  await s.open()();
-  assert.ok(s.node.blocks.every(read => read.number >= through));
-  assert.ok(s.node.blocks.some(read => read.number === 398));
-  assert.equal(s.ended(), undefined);
-  s.node.listedAt = undefined;
-  s.node.onlyLocked = true;
-  s.node.unreadable = 600;
-  for (let i = 0; i < 3; i++) await s.open()();
-  assert.ok(s.node.blocks.some(read => read.locked && read.number === 600));
-  assert.equal(s.released(), false);
-  s.node.unreadable = undefined;
-  await s.open()();
-  assert.ok(s.node.blocks.every(read => !read.locked || read.number >= 600));
-  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
-  assert.equal(s.saved.filter(name => name === 'approval').length, 1);
+  for (const fault of ['listedAt', 'unreadable']) {
+    const s = shop(0, true), { key } = s.first;
+    s.node.head = 600;
+    await s.open()();
+    const close = () => s.artifacts.get(key).commitmentClose;
+    assert.equal(close().closingBlock.number, 600);
+    s.node.head = 617;
+    s.node[fault] = 398;
+    await s.open()();
+    const through = close().checked.number;
+    assert.ok(through >= 89 && through < 398);
+    assert.equal(s.released(), false);
+    s.node.blocks.length = 0;
+    await s.open()();
+    assert.ok(s.node.blocks.every(read => read.number >= through));
+    assert.ok(s.node.blocks.some(read => read.number === 398));
+    assert.equal(s.ended(), undefined);
+    s.node.listedAt = undefined;
+    s.node.onlyLocked = true;
+    s.node.unreadable = 600;
+    for (let i = 0; i < 3; i++) await s.open()();
+    assert.ok(s.node.blocks.some(read => read.locked && read.number === 600));
+    assert.equal(s.released(), false);
+    s.node.unreadable = undefined;
+    await s.open()();
+    assert.ok(s.node.blocks.every(read => !read.locked || read.number >= 600));
+    if (fault === 'listedAt') {
+      assert.equal(s.ended(), undefined);
+      assert.equal(s.released(), false);
+      assert.equal(s.saved.filter(name => name === 'approval').length, 0);
+      assert.equal(s.artifacts.get('dacs/locked-window/v1/commitment/' + s.first.hash).witness.prefix.listed.number, 398);
+      continue;
+    }
+    assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+    assert.equal(s.saved.filter(name => name === 'approval').length, 1);
+  }
 });
 
 test('a never-transmitted commitment can start its proof at the last eligible block after a long stop', async () => {
@@ -431,6 +487,22 @@ for (const [label, change] of [
   assert.equal(s.released(), true);
 });
 
+for (const version of [undefined, '1.0.0-rc.34']) test(`an active room fork with version ${version} cannot set the first closing block`, async () => {
+  const s = shop();
+  s.node.number = 1;
+  s.node.head = 116;
+  s.node.versionInfo = { version };
+  await s.open()();
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose?.closingBlock, undefined);
+  s.node.versionInfo = { version: '1.0.0-rc.33' };
+  await s.open()();
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+  assert.equal(s.saved.filter(name => name === 'approval').length, 1);
+});
+
 for (const version of [undefined, 33, '1.0.0-rc.34', '0.9.8']) test(`a late commitment waits when version ${version} does not name the active room fork`, async () => {
   const s = shop(0, true);
   s.node.head = 300;
@@ -472,21 +544,34 @@ test('a late commitment requires the parent of the closing successor on its firs
   assert.equal(s.artifacts.get(s.first.key).commitmentClose.checked, undefined);
 });
 
-for (const fault of ['missing', 'unreadable']) test(`a middle block ${fault} only under the lock holds the commitment`, async () => {
+for (const fault of ['missing', 'unreadable', 'listedAt']) test(`a middle block ${fault} only under the lock holds the commitment`, async () => {
   let time = 0;
   const s = shop(), sweep = s.open(() => time);
   await sweep();
+  if (fault === 'listedAt') s.node.number = 1;
   s.node.head = 116;
   s.node.onLock = () => { s.node[fault] = 96; };
   await sweep();
   assert.ok(s.node.blocks.some(read => read.locked && read.number === 96));
+  assert.deepEqual(s.node.blocks.filter(read => read.number === 96).map(read => read.locked), [false, true]);
+  assert.equal(s.held().state, 'held');
   assert.equal(s.released(), false);
   assert.equal(s.ended(), undefined);
   s.node.onLock = undefined;
   s.node[fault] = undefined;
   time += 120_000;
   await sweep();
+  if (fault === 'listedAt') {
+    assert.equal(s.held().state, 'held');
+    assert.equal(s.released(), false);
+    assert.equal(s.ended(), undefined);
+    assert.equal(s.saved.filter(name => name === 'approval').length, 0);
+    assert.equal(s.artifacts.get('dacs/locked-window/v1/commitment/' + s.first.hash).witness.prefix.listed.number, 96);
+    return;
+  }
   assert.equal(s.released(), true);
+  assert.equal(s.ended(), s.first.intent.input.artifact.agreementHash);
+  assert.equal(s.saved.filter(name => name === 'approval').length, 1);
 });
 
 for (const change of ['another network', 'another commitment hash', 'missing last block', 'different last block']) {

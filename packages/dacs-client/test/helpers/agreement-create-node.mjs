@@ -62,8 +62,8 @@ export function scriptedNode(signer) {
       searchStoragePrograms: () => (node.indexed ? created : []).filter(({ content }) => content.data[1].programName === data.query).map(({ content }) => ({ storageAddress: content.to, programName: content.data[1].programName })),
       getTransactionStatus: () => (tx ? { state: 'included', blockNumber: 7 } : { state: 'unknown' }),
       getTxByHash: () => (tx ? { ...tx, status: node.status, blockNumber: 7 } : null),
-      getBlockByNumber: () => (data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: IDENTITY, content: {} } : { number: data.blockNumber, status: 'confirmed', hash: blockHash(data.blockNumber),
-        content: { previousHash: blockHash(data.blockNumber - 1), timestamp: BLOCK_SECONDS, ordered_transactions: node.listed && data.blockNumber === 7 ? created.map(({ hash }) => hash) : [] }, validation_data: { TEST: 'single-node-observation', chainIdentity: IDENTITY } }),
+      getBlockByNumber: () => (data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: node.chainIdentity ?? IDENTITY, content: {} } : { number: data.blockNumber, status: 'confirmed', hash: blockHash(data.blockNumber),
+        content: { previousHash: blockHash(data.blockNumber - 1), timestamp: BLOCK_SECONDS, ordered_transactions: node.listed && data.blockNumber === 7 ? created.map(({ hash }) => hash) : [] }, validation_data: { TEST: 'single-node-observation', chainIdentity: node.chainIdentity ?? IDENTITY } }),
     }[message];
     if (!response) throw new Error(`TEST unexpected node call ${message}`);
     return reply({ result: 200, response: response(), require_reply: false, extra: null });

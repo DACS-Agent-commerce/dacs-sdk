@@ -99,6 +99,7 @@ export {
   includedInBlock,
   proveNeverExecuted,
   rpcEnvelope,
+  sellerWriteDroppedThrough,
   storageWriteAbsentThrough,
   storageWriteAccountNonce,
   usedAccountNumber,

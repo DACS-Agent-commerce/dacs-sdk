@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
-import { closeAt, overAt, slowNode, evidenceSeller, openEvidenceJournal } from './helpers/evidence-replacement-world.mjs';
+import { assertReplacementReads, closeAt, overAt, slowNode, evidenceSeller, openEvidenceJournal } from './helpers/evidence-replacement-world.mjs';
 import { evidenceOf, evidenceAdapter, evidenceChain, memoryJournal } from '../../dacs-client/test/helpers/evidence-write-chain.mjs';
 import { createPaymentAskTurns } from '../src/dacs/payment-ask-turns.mjs';
 
@@ -84,13 +84,13 @@ async function order(t, copies, ended = false, readMs = 400, readTimeoutMs = REA
     if (asked !== undefined) assert.ok(node.now - asked <= MARGIN);
     assert.equal(asked !== undefined, answer === 'submitted', 'only ask when the signing round fits');
     const count = key => calls.filter(({ message }) => message === key).length;
-    const reads = (node.now - start) / readMs;
+    const reads = (node.now - start) / node.readMs;
     assert.equal(reads, calls.length - count('approval') + (answer === 'submitted' ? 13 : 9));
     const measured = [reads, count('getBlockByNumber'), count('getTransactionHistory'), count('getTransactionStatus'), count('getTxByHash'), marks(db).length];
-    console.log('claim', copies, ended ? 'ended' : 'live', readMs, answer, measured.join('/'), Object.values(s.counts()).join('/'));
+    console.log('claim', copies, ended ? 'ended' : 'live', node.readMs, answer, measured.join('/'), Object.values(s.counts()).join('/'));
     return { answer, measured };
   }
-  return { s, db, hashes, calls, claim };
+  return { s, db, node, hashes, calls, claim };
 }
 
 for (const at of [1, 2, 3]) for (const when of ['before', 'after']) {
@@ -174,6 +174,28 @@ test('a failed proof save after rollback still asks for approval and leaves the 
   assert.equal(await s.ask(), 'submitted');
   assert.equal(marks(db).length, 2);
   assert.deepEqual(s.counts(), counts(3, 1));
+});
+
+test('a drop that becomes pending during approval blocks replacement until the locked check also clears', async t => {
+  const { s, db, hashes } = await order(t, 1);
+  const [hash] = hashes;
+  let state = 'dropped', pendingReads = 0;
+  s.chain.reply = (message, data) => {
+    if (message !== 'getTransactionStatus' || data.hash !== hash) return undefined;
+    if (state === 'pending') pendingReads++;
+    return { result: 200, response: { state }, extra: null, require_reply: false };
+  };
+  s.approval.script.push(() => { state = 'pending'; });
+  assert.equal(await s.ask(), HELD);
+  assert.ok(pendingReads > 0);
+  assert.deepEqual(liveRow(db), { tx_hash: hash, nonce_free: 0 });
+  assert.deepEqual(s.counts(), counts(1));
+  state = 'dropped';
+  assert.equal(await s.ask(), 'submitted');
+  assert.equal(await s.ask(), 'recorded');
+  assert.deepEqual(s.counts(), counts(2, 1));
+  assert.notEqual(s.chain.broadcasts[1].hash, hash);
+  assert.deepEqual(s.records(), [s.chain.broadcasts[1].hash]);
 });
 
 test('a saved live proof leaves the number and live row held until approval', async t => {
@@ -366,23 +388,82 @@ for (const [ms, deadline] of [[3_000, READ], [2_000, 30_000]]) {
   });
 }
 
+// A finished proof survives a refused approval and a restart. By then the chain is past the end of the saved window.
+async function savedThenRestarted(t) {
+  const { s, db, hashes: [hash] } = await order(t, 1), end = s.chain.head;
+  s.approval.script.push('refuse');
+  await s.ask();
+  assert.deepEqual([marks(db).length, s.counts()], [1, counts(1)]);
+  await s.restart();
+  s.chain.later(23);
+  const held = async () => {
+    const asks = s.approval.prepared.length;
+    assert.equal(await s.ask(), HELD);
+    assert.equal(s.approval.prepared.length, asks);
+    assert.deepEqual([liveRow(db), s.counts()], [{ tx_hash: hash, nonce_free: 0 }, counts(1)]);
+  };
+  const replacedOnce = async () => {
+    assert.equal(await s.ask(), 'submitted');
+    assert.equal(await s.ask(), 'recorded');
+    assert.deepEqual(s.counts(), counts(2, 1));
+  };
+  return { s, hash, end, held, replacedOnce };
+}
+
+for (const state of ['dropped', 'unknown']) {
+  test(`a saved proof of a write reported ${state} waits after a restart until the search reaches the new head`, async t => {
+    const { s, hash, end, held, replacedOnce } = await savedThenRestarted(t);
+    let searched = end;
+    s.chain.reply = (message, data) => {
+      if (data?.hash !== hash) return;
+      if (message === 'getTransactionStatus' && state === 'dropped') return { result: 200, response: { state }, extra: null, require_reply: false };
+      if (message === 'getTxByHash') return { result: 404, response: null, extra: { reason: 'not_found', checkedThroughBlock: searched }, require_reply: false };
+    };
+    await held();
+    searched = s.chain.head - 1;
+    await held();
+    searched = s.chain.head;
+    await replacedOnce();
+  });
+}
+
+for (const change of ['connection', 'build']) {
+  test(`a saved proof stays held when the ${change} changes after its address read`, async t => {
+    const { s, held, replacedOnce } = await savedThenRestarted(t), { fetchImpl } = s.chain, { connection } = s.chain;
+    const info = await s.wallet.readNetworkInfo();
+    let read = false;
+    s.chain.fetchImpl = (...args) => { read = true; return fetchImpl(...args); };
+    s.chain.reply = message => {
+      if (!read || message !== 'getNetworkInfo') return;
+      if (change === 'connection') s.chain.connection = 'TEST-new-connection';
+      else return { result: 200, response: { ...info, nodeVersion: { version: '0.9.8' } }, extra: null, require_reply: false };
+    };
+    await held();
+    assert.equal(read, true);
+    s.chain.reply = () => undefined;
+    s.chain.connection = connection;
+    await replacedOnce();
+  });
+}
+
 // Serialized waits per claim, including five surrounding reads before, four after and four at the send.
-// The approval budget can still hold a fully proven order at 3 s.
+// Three copies hold at 2 s. At 3 s only two copies with the last one ended fit.
 const delays = [400, 800, 1_000, 1_200, 1_400, 2_000, 3_000];
 for (const [copies, ended, old, budgets] of [
-  [2, false, false, [[90], [90], [90], [103], [68, 53], [63, 53], [47, 47, 33, 23]]],
-  [2, true,  false, [[47], [47], [47], [47], [47], [47], [47]]],
-  [3, false, false, [[101], [101], [101], [114], [74, 64], [69, 64], [53, 53, 39, 29]]],
-  [3, true,  false, [[58], [58], [58], [58], [58], [58], [28, 28, 28]]],
-  [2, false, true, [[103], [103], [103], [116], [81, 53], [76, 53], [57, 53, 33, 23]]],
-  [2, true,  true, [[73], [73], [73], [73], [48, 47], [48, 47], [42, 34, 47]]],
-  [3, false, true, [[127], [92, 64], [92, 64], [105, 64], [97, 70], [83, 42, 64], [58, 60, 44, 34, 29]]],
-  [3, true,  true, [[97], [67, 58], [67, 58], [67, 58], [64, 64], [55, 41, 58], [43, 41, 38, 34, 28]]],
+  [2, false, false, [[98], [98], [98], [109], [70, 61], [65, 61], [49, 49, 37, 27]]],
+  [2, true,  false, [[55], [55], [55], [55], [55], [55], [55]]],
+  [3, false, false, [[113], [113], [113], [124], [78, 76], [73, 35, 35], [57, 57, 45, 35]]],
+  [3, true,  false, [[70], [70], [70], [70], [70], [34, 34, 34], [34, 34, 34]]],
+  [2, false, true, [[109], [109], [109], [120], [81, 61], [76, 61], [57, 53, 37, 27]]],
+  [2, true,  true, [[77], [77], [77], [77], [48, 55], [48, 55], [42, 34, 55]]],
+  [3, false, true, [[135], [94, 76], [94, 76], [105, 76], [97, 39, 76], [83, 44, 35, 35], [58, 60, 46, 36, 35]]],
+  [3, true,  true, [[103], [67, 70], [67, 70], [67, 70], [64, 74], [55, 45, 34, 34], [43, 41, 42, 38, 34]]],
 ]) for (const [index, ms] of delays.entries()) {
   test(`${copies} copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, ${ms} ms per read`, async t => {
     const { s, db, hashes, calls, claim } = await order(t, copies, ended, ms);
     if (old) legacyMarks(db);
-    const expected = budgets[index], held = ms === 3_000 && (!ended || copies === 3);
+    const approvals = s.approval.prepared.length;
+    const expected = budgets[index], held = (copies === 3 && ms >= 2_000) || (!ended && ms === 3_000);
     for (const [turn, reads] of expected.entries()) {
       const before = marks(db), complete = !held && turn === expected.length - 1;
       const { answer, measured } = await claim();
@@ -391,7 +472,8 @@ for (const [copies, ended, old, budgets] of [
       assert.deepEqual(s.counts(), complete ? counts(copies + 1, 1) : counts(copies));
       assert.ok(measured[5] >= before.length);
       if (held) {
-        const saved = copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
+        const saved = ms === 2_000 ? (old ? [2, 3, 3, 3] : [3, 3, 3])
+          : copies === 2 ? (old ? [0, 1, 2, 2] : [1, 1, 2, 2])
           : old ? (ended ? [0, 2, 2, 3, 3] : [0, 1, 2, 3, 3]) : (ended ? [3, 3, 3] : [2, 2, 3, 3]);
         assert.equal(measured[5], saved[turn]);
         if (!ended) assert.deepEqual(liveRow(db), { tx_hash: hashes.at(-1), nonce_free: 0 });
@@ -402,21 +484,41 @@ for (const [copies, ended, old, budgets] of [
       if (before.length === copies) assert.deepEqual(measured.slice(1, 3), [Number(complete && !ended), 0]);
       if (!complete) continue;
       assert.equal(measured[5], copies);
-      const ask = calls.findIndex(c => c.message === 'approval');
-      for (const phase of [calls.slice(0, ask), calls.slice(ask + 1)]) for (const hash of hashes) {
-        for (const message of ['getTransactionStatus', 'getTxByHash']) {
-          assert.ok(phase.some(c => c.message === message && c.data.hash === hash), `${message} for ${hash}`);
-        }
-      }
-      assert.equal(calls.slice(ask).filter(c => c.message === 'getTransactionHistory').length, 0);
+      assertReplacementReads(calls, hashes);
     }
     if (held) {
       assert.match(s.order('a').error.message, /stays held on every check/);
       // Outside the slow clock the same node can finish the reads within the deadline.
+      calls.length = 0;
+      s.approval.script.push(() => { calls.push({ message: 'approval' }); });
       assert.equal(await s.ask(), 'submitted');
       assert.equal(marks(db).length, copies);
+      assertReplacementReads(calls, hashes);
       assert.deepEqual(s.counts(), counts(copies + 1, 1));
     }
+    assert.equal(s.approval.prepared.length, approvals + 1);
+  });
+}
+
+// The four rows that hold at 2 s.
+for (const [ended, old] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`3 copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, held at 2000 ms per read go on with one send at 1400 ms`, async t => {
+    const { s, db, node, hashes, calls, claim } = await order(t, 3, ended, 2_000);
+    if (old) legacyMarks(db);
+    const approvals = s.approval.prepared.length;
+    for (let turn = 1; turn <= 4; turn++) {
+      assert.equal((await claim()).answer, HELD);
+      assert.deepEqual(s.counts(), counts(3));
+    }
+    assert.equal(s.approval.prepared.length, approvals);
+    node.readMs = 1_400;
+    assert.equal((await claim()).answer, 'submitted');
+    assert.equal(marks(db).length, 3);
+    assertReplacementReads(calls, hashes);
+    assert.deepEqual(s.counts(), counts(4, 1));
+    assert.equal(await s.ask(), 'recorded');
+    assert.deepEqual(s.counts(), counts(4, 1));
+    assert.equal(s.approval.prepared.length, approvals + 1);
   });
 }
 

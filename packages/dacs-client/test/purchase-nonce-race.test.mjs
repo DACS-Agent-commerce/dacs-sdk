@@ -1,4 +1,5 @@
 import { withTransaction } from '../src/dacs/transfer-record.mjs';
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
@@ -47,7 +48,7 @@ test('settled and mismatched purchases without a recorded wallet nonce allow the
       return true;
     });
     assert.equal(w.coordinates.get(next.operationId), null);
-    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [id] });
+    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [id] }, ordersForReview(w, next.operationId));
     const handoff = await w.service.prepareHandoff(next);
     assert.equal(handoff.payload.content.nonce, 2, status);
     assert.equal(w.operation(next).status, 'payment_handoff');

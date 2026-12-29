@@ -5,11 +5,14 @@ import { findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, uni
 import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
-import { closedEnd } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { fullWindow } from '../wallet/create-end.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
+const warning = record => record?.observation?.reason === 'transaction state is dropped'
+  ? 'The payment may have been sent. Do not pay again. Use verify_deal to check the original payment.' : waiting;
 const ended = 'The chain shows this payment cannot run. Use cancel_wallet_handoff before preparing a new purchase.';
 
 export function paymentWindow(context, { retainedRows, coordinates, ops, namedElsewhere, sameTransferElsewhere, move, atomic }) {
@@ -22,6 +25,12 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return retainedRows(accountId, id).proof;
   }
 
+  async function reached(height) {
+    if (!Number.isSafeInteger(height)) return false;
+    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
+    return reply.result === 200 && Number.isSafeInteger(reply.response) && reply.response >= height;
+  }
+
   async function read(operation, coords, status) {
     if (!source || !nativePayment || !usesNativeAgreementPayment(operation) || !operation.state.protocol.nativePaymentLaneIssued
         || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
@@ -31,10 +40,14 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
     const content = intent?.signedTransaction?.content;
     if (!Number.isSafeInteger(content?.reference_block) || content.type !== 'native' || content.from !== address
-        || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)
-        || (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined)) return null;
+        || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)) return null;
     const terms = nativeTransferTerms(content);
     if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
+    if (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined) {
+      if (!withheldRow(intent) || intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      // Repair may have just saved the withheld lane. Read it back again only once the wallet can start closing it.
+      if (!intent.closing && !await reached(lastRunBlock(content.reference_block, intent.storageWriteReferenceBlock))) return null;
+    }
     // Check an earlier payment reference before readback can replace the failure row.
     const other = intent.failure?.supersededByHash;
     const pending = { pending: true };
@@ -56,9 +69,8 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
         || result.neverExecuted !== true) return { ...pending, reason: heldReason(result) };
     const block = await closingBlock(source, coords);
     if (!block) return pending;
-    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
     const last = block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
-    if (!Number.isSafeInteger(last) || reply.result !== 200 || !Number.isSafeInteger(reply.response) || reply.response < last) return pending;
+    if (!await reached(last)) return pending;
     if (!othersEnded) return pending;
     return { snapshot };
   }
@@ -91,7 +103,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
   function decide(operation, result, proof, record) {
     const hash = result.txHash;
     const complete = proof?.snapshot && current(operation, hash) === proof.snapshot;
-    if (proof) result.nextStep = complete ? ended : proof.reason ? `${waiting} Transaction ${hash}: ${proof.reason}.` : waiting;
+    if (proof) result.nextStep = complete ? ended : proof.reason ? `${warning(result)} Transaction ${hash}: ${proof.reason}.` : warning(result);
     const next = complete ? move(operation, 'payment_uncertain', { txHash: hash, reason: ended }) : operation;
     record(result);
     return { operation: next, verification: { outcome: complete ? 'never_executed' : 'awaiting_inclusion', ...result } };
@@ -122,7 +134,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const record = coords.observation;
     if (record?.txHash === coords.reportedTxHash && record?.nextStep === ended && record.consumedByHash === undefined) return { next: ended };
     if (!record || ['pending', 'not-found', 'unavailable'].includes(record.observation?.status)) {
-      return payment ? { next: `${waiting} ${payment.message}`, unconfirmedPayment: payment } : { next: waiting };
+      return payment ? { next: `${warning(record)} ${payment.message}`, unconfirmedPayment: payment } : { next: warning(record) };
     }
     return null;
   }
