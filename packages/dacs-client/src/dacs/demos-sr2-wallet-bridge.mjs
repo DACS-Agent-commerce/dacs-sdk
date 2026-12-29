@@ -297,7 +297,10 @@ async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, in
   const expected = snapshot(intent, fail), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const saved = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
   // Verify a late inclusion like a prepared host claim. Only the reader's private copy changes.
-  if (closedByHost(saved) && claim.hostDelivery) {
+  const interrupted = saved?.stage === 'handoff-issued' && claim.hostDeliveryId && saved.handoffMark === 1
+    && saved.authorizationProfile === 'embedded-storage-anchor-create' && !('transactionHash' in saved)
+    && planRequestHash(network, saved) === claim.requestHash;
+  if ((closedByHost(saved) || interrupted) && claim.hostDelivery) {
     saved.stage = 'prepared';
     delete saved.authorizationProfile;
   }
@@ -726,7 +729,8 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
     const input = snapshot(raw, fail);
     await retryUnproven();
     const plan = await adapter.retainedPlan(planId, input);
-    if (claim?.hostDelivery && (plan?.stage === 'prepared' || (plan?.stage === 'denied-unsigned' && closedByHost(await adapterJournal.get(planId))))) {
+    if (claim?.hostDelivery && (plan?.stage === 'prepared' || (plan?.stage === 'handoff-issued' && claim.hostDeliveryId)
+      || (plan?.stage === 'denied-unsigned' && closedByHost(await adapterJournal.get(planId))))) {
       const config = { rpcUrl, network, journal, sourceCapability }, found = await readClaimedAgreementCreate(config, input, claim, { now });
       if (!found) return result('indeterminate', { code: 'agreement_delivery_unproven' });
       const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check });

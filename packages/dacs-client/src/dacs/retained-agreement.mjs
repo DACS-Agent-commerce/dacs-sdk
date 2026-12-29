@@ -83,7 +83,7 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
   if (receiptOf(operation)) return settleSaved(context, request);
   if (!context || !['agreement_pending', 'expired', 'cancelled', 'agreement_rejected', 'terms_changed'].includes(operation.status)) return unavailable;
   const { walletConfig, nativePayment, withAgreementLock, createClaim, note, now } = context;
-  const snapshot = () => ({ snapshot: canonicalize([readRows().snapshot, createClaim.soleClaimOf(owner()), createClaim.isWithdrawn(operation)]) });
+  const snapshot = () => ({ snapshot: canonicalize([readRows().snapshot, createClaim.readbackClaimOf(owner()), createClaim.isWithdrawn(operation)]) });
   let before;
   try { before = snapshot(); } catch { return unavailable; }
   const answer = await read(passiveAnchorRead);
@@ -99,7 +99,7 @@ export async function settleAgreement(protocol, request, passiveAnchorRead) {
     const latest = owner();
     if (receiptOf(latest)?.transactionRef?.value === txHash) return verified(latest);
     check();
-    const intent = latest.state.protocol.walletAnchor, claim = createClaim.soleClaimOf(latest);
+    const intent = latest.state.protocol.walletAnchor, claim = createClaim.readbackClaimOf(latest);
     let receipt, signedProjection;
     try {
       receipt = await settleClaimedAgreementCreate(walletConfig, intent, claim, { found: answer.found, signal, now, check });

@@ -2753,7 +2753,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return continueWalletAgreement(current, createFeeCeilingOs);
   }
 
-  const createClaim = createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
+  const createClaim = createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, unsentAnchorProof, now, withAttempt, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
     isSuspended: (row) => Boolean(row?.state?.protocol?.sellerSuspension), isTooLate: tooLateForAgreement, isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
     preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
     // The running submission holds its own purchase's Agreement lock already.
@@ -3520,7 +3520,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     readClaimedCreate: async (operation, { signal } = {}) => {
       if (!sourceCapability || !isOfflineWalletAgreement(operation)) return null;
       if (!buyerAccess) assertBuyerAccess(operation.terms.buyer.wallet, operation);
-      const claim = createClaim.soleClaimOf(operation), { terms, state: { protocol } } = operation, { pins } = sourceCapability;
+      const claim = createClaim.readbackClaimOf(operation), { terms, state: { protocol } } = operation, { pins } = sourceCapability;
       if (!claim || !intentFits(operation, protocol.walletAnchor) || !sourceTerms(operation) || terms.network !== pins.network
         || terms.domain?.mode !== 'public-chain-read' || terms.domain.chainIdentity !== pins.chainIdentity) return null;
       const { walletAnchor: intent, agreement, commitment, walletAnchorReceipt } = protocol;

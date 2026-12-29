@@ -1,0 +1,138 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { agreementCreateWorld } from './helpers/agreement-create-world.mjs';
+
+const { holdsLane } = await import('../src/dacs/sr2-plan.mjs');
+const { walletLane, walletLaneKey } = await import('../src/wallet/wallet-lane.mjs');
+const CLAIM = 'protocol_wallet_anchor_claimed', RELEASE = 'protocol_wallet_anchor_not_issued';
+const READ = 'protocol_wallet_anchor_read_back', REFUSED = 'protocol_wallet_anchor_release_refused';
+
+async function issued(t, end = 'cancelled') {
+  const host = { reads: 0, answer: record => record };
+  const w = agreementCreateWorld(t, {
+    onAgreementCreateClaimed({ operationId, request }) {
+      w.db.prepare('INSERT INTO requests VALUES (?, ?)').run(operationId, JSON.stringify(request));
+    },
+    readAgreementDelivery({ operationId }) {
+      host.reads++;
+      return host.answer({ complete: true, operationId, delivery: structuredClone(host.delivery) });
+    },
+  });
+  w.db.exec('CREATE TABLE requests (id TEXT PRIMARY KEY, body TEXT)');
+  const id = w.purchase();
+  w.at = point => { if (point === 'handoff') throw new Error('TEST stop after handoff'); };
+  await w.submit(id);
+  w.at = undefined;
+  const [claim] = w.events(id, CLAIM), { accountId, termsHash, terms } = w.row(id), { network, chainIdentity } = w.source.pins;
+  const request = JSON.parse(w.db.prepare('SELECT body FROM requests WHERE id = ?').get(id).body).params[0];
+  const mark = { deliveryId: 'page-' + id, accountId, operationId: id, termsHash, wallet: terms.buyer.wallet,
+    jobId: terms.protocol.jobId, network, chainIdentity, ...claim, state: 'claimed' };
+  host.delivery = { state: 'claimed', requestHash: claim.requestHash };
+  if (end === 'cancelled') await w.cancel(id);
+  else {
+    w.passWindow(id);
+    w.ops.transition(id, 'agreement_pending', 'expired', { data: { reason: 'approval window elapsed' } });
+  }
+  host.delivery = { state: 'retired', requestHash: claim.requestHash, signer: 'closed-unused', mark };
+  assert.equal((await w.planOf(id)).stage, 'handoff-issued');
+  assert.equal(w.node.broadcasts, 0);
+  return { w, id, claim, host, mark, tx: w.signCreate(request.transaction.content) };
+}
+
+async function stopRelease(w, id, stage) {
+  w.onPut = (_, row) => { if (row.stage === stage) throw new Error('TEST stop before ' + stage); };
+  await assert.rejects(w.retire(id), /TEST stop before/);
+  w.onPut = undefined;
+  w.reopen();
+  assert.equal(w.events(id, RELEASE).length, 1);
+  assert.equal((await w.planOf(id)).stage, 'handoff-issued');
+}
+
+const activity = w => [w.wallet.requests, w.node.broadcasts, w.sellerCalls];
+const approval = (w, id) => w.row(id).state.protocol.sessionBegin.approvalSnapshot.approved;
+const lane = (w, plan) => walletLaneKey(walletLane({ ...w.source.pins, address: plan.owner }));
+
+async function verified({ w, id, claim, mark, tx }, before, counts) {
+  const row = w.row(id), plan = await w.planOf(id);
+  assert.equal(row.status, 'cancelled');
+  assert.equal(row.state.protocol.agreement, undefined);
+  assert.deepEqual(approval(w, id), before);
+  assert.equal(row.state.protocol.walletAnchorReceipt.transactionRef.value, tx.hash);
+  assert.equal(plan.stage, 'verified');
+  assert.equal(plan.transactionHash, tx.hash);
+  assert.deepEqual(plan.authorizedTransaction, tx);
+  assert.equal(await holdsLane(plan, plan.writer, w.journal, w.source), false);
+  assert.deepEqual(w.events(id, CLAIM), [claim]);
+  assert.deepEqual(w.events(id, RELEASE).map(e => e.hostDeliveryId), [mark.deliveryId]);
+  assert.deepEqual(w.events(id, READ).map(e => e.transactionHash), [tx.hash]);
+  assert.deepEqual(activity(w), counts);
+}
+
+async function guard(w, next) {
+  assert.deepEqual(await w.reachGuard(next), { offered: 'offered', guard: 'broadcast-accepted', issued: true });
+}
+
+for (const stage of ['key-closed', 'denied-unsigned']) {
+  test('the original CREATE appears after a stop before ' + stage, async t => {
+    const world = await issued(t), { w, id, tx, claim } = world, before = approval(w, id);
+    await stopRelease(w, id, stage);
+    w.node.take(tx);
+    const counts = activity(w);
+    w.node.listed = false;
+    await w.recheck(id);
+    assert.deepEqual(w.events(id, READ), []);
+    const held = await w.planOf(id);
+    assert.equal(held.stage, 'handoff-issued');
+    assert.equal(await holdsLane(held, held.writer, w.journal, w.source), true);
+    w.reopen();
+    w.node.listed = true;
+    assert.deepEqual(await w.protocol.readClaimedCreate(w.row(id)), { txHash: tx.hash, nonce: claim.nonce });
+    assert.equal((await w.planOf(id)).stage, 'handoff-issued');
+    await w.recheck(id);
+    w.reopen();
+    await w.recheck(id);
+    await verified(world, before, counts);
+    const record = await w.journal.get(lane(w, await w.planOf(id)));
+    assert.deepEqual([record.stage, record.hash], ['broadcast-accepted', tx.hash]);
+    const next = w.purchase();
+    await w.submit(next);
+    await guard(w, next);
+  });
+}
+
+test('an issued request without the release event still needs its original wallet evidence', async t => {
+  const { w, id, tx } = await issued(t);
+  w.node.take(tx);
+  const plan = await w.planOf(id), counts = activity(w);
+  assert.equal(await w.protocol.readClaimedCreate(w.row(id)), null);
+  await w.recheck(id);
+  w.reopen();
+  assert.deepEqual(await w.planOf(id), plan);
+  assert.deepEqual(w.events(id, READ), []);
+  assert.equal(await holdsLane(plan, plan.writer, w.journal, w.source), true);
+  assert.deepEqual(activity(w), counts);
+});
+
+test('retained settlement of an interrupted release can restart at each wallet write', async t => {
+  const world = await issued(t), { w, id, tx } = world, before = approval(w, id);
+  await stopRelease(w, id, 'denied-unsigned');
+  w.node.take(tx);
+  const counts = activity(w), settle = () => w.service.settleRetainedAgreement({ accountId: w.accountId, operationId: id });
+  for (const stage of ['broadcast-started', 'verified', 'broadcast-accepted']) {
+    let hit = false;
+    w.onPut = (_, row) => {
+      if (row.stage === stage) {
+        hit = true;
+        throw new Error('TEST stop before ' + stage);
+      }
+    };
+    assert.equal((await settle()).verification.outcome, 'chain_unavailable');
+    assert.equal(hit, true, stage);
+    w.onPut = undefined;
+    w.reopen();
+    assert.deepEqual(w.events(id, READ), []);
+  }
+  assert.equal((await settle()).verification.outcome, 'verified');
+  w.reopen();
+  await verified(world, before, counts);
+});

@@ -47,7 +47,7 @@ export function endedCreateHelp(p) {
  * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's candidates for release, and `retire(row, currentId, check)` checks and releases
  * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
+export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins, unsentAnchorProof, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const { run, hookRefused } = createClaimTransaction(db, transaction, onAgreementCreateClaimed);
   // The host can inspect its own cause on the submission that failed. It is
   // attached after persistence and stays out of JSON and subsequent reads.
@@ -69,6 +69,14 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   };
   // Undefined means no host request. A missing or ambiguous claim cannot establish delivery.
   const hostClaimOf = row => needsDelivery(row) && (row.state.protocol.walletAnchorClaimed || claimOf(row)) ? soleClaimOf(row) : undefined;
+  // Only an ended purchase with the saved host release may look for an issued CREATE outside the wallet's history.
+  function readbackClaimOf(row) {
+    const claim = soleClaimOf(row);
+    if (!claim?.hostDelivery || !isEnded(row) || !ops.history(row.id).some(event => event.type === 'protocol_wallet_anchor_not_issued' && event.data?.hostDeliveryId)) return claim;
+    const { hostDeliveryId, savedReason, logicalAddress, agreementHash } = unsentAnchorProof(row);
+    return typeof hostDeliveryId === 'string' && hostDeliveryId && savedReason === 'handoff-never-signed' && claim.logicalAddress === logicalAddress && claim.agreementHash === agreementHash
+      ? { ...claim, hostDeliveryId } : claim;
+  }
   // A stop or suspension check that throws or answers anything other than boolean false refuses.
   const checkRefuses = (check, arg) => {
     try {
@@ -169,10 +177,10 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
 
   // Reads the claimed CREATE of `operation` back from its retained plan and the chain. It never plans, asks or sends.
   function progressCheck(operation) {
-    const hostClaim = hostClaimOf(operation), intent = operation.state.protocol.walletAnchor;
+    const hostClaim = readbackClaimOf(operation), intent = operation.state.protocol.walletAnchor;
     return () => {
       const row = latest(operation);
-      if (stopped() || !sameProgress(operation, row) || canonicalize(hostClaimOf(row)) !== canonicalize(hostClaim)
+      if (stopped() || !sameProgress(operation, row) || canonicalize(readbackClaimOf(row)) !== canonicalize(hostClaim)
         || canonicalize(row.state.protocol.walletAnchor) !== canonicalize(intent)) {
         throw new OperationError('agreement_anchor_unproven', 'the claimed request changed during readback');
       }
@@ -180,7 +188,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   }
   async function observe(path, operation) {
     if (!path) return { status: 'indeterminate', code: 'this wallet bridge cannot read the claimed CREATE back' };
-    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, soleClaimOf(operation), progressCheck(operation));
+    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, readbackClaimOf(operation), progressCheck(operation));
   }
 
   // Read a prepared host claim before resuming the exchange. This call ends at
@@ -253,5 +261,5 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
     });
   }
 
-  return { claimOf, soleClaimOf, hostClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt };
+  return { claimOf, soleClaimOf, hostClaimOf, readbackClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt };
 }
