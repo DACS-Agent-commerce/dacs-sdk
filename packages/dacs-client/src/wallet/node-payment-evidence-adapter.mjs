@@ -270,7 +270,8 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
         await reservations.bindSigned(await marking, { txHash, projectionText, inputDigest: request.inputDigest, signatureDomain }, { late });
         return { signedTransaction: projectionText, txHash, nonce };
       }
-      const late = retainLate ? Promise.withResolvers() : null;
+      let resolveLate;
+      const late = retainLate ? { promise: new Promise(resolve => { resolveLate = resolve; }), resolve: resolveLate } : null;
       try {
         const signed = await withSendLocks(async () => {
           if ((await reservations.current(signer))?.revision !== held.revision) throw refuse('signer_reservation_stale');
