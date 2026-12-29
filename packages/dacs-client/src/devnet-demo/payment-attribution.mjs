@@ -83,13 +83,14 @@ const sameBytes = (a, b) => a.nonce === b.nonce && isRecord(a.networkBinding) &&
 
 // The verified Agreement CREATE bounds the previous lane. It proves no other write ended.
 export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash, operation) {
-  const { signedTransaction: tx, nonce } = lane, c = tx.content;
+  const { signedTransaction: tx, nonce } = lane, c = tx.content, terms = nativeTransferTerms(c);
   const { anchorReceipt: receipt, signedProjection: create, hash: agreementHash } = operation.state.protocol.agreement ?? {};
   let proof;
   try { proof = decodeDemosAnchorReceiptProof(receipt); } catch { return false; }
   const number = create?.content?.nonce, saved = rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1];
   if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
     || (c.from_ed25519_address !== undefined && c.from_ed25519_address !== from)
+    || (c.type !== 'storageProgram' && (c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs))
     || tx.signature?.type !== 'ed25519' || typeof tx.signature.data !== 'string' || !tx.signature.data
     || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
     || !isDeepStrictEqual(saved, lane) || JSON.stringify(saved) !== JSON.stringify(lane)) return false;

@@ -1754,6 +1754,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const last=lastRunBlock(content.reference_block,referenceBlock);
       if(last===null) throw unproven(`the signed write ${row.hash} names no reference block, so it stays held`);
       if(!row.closing?.block || row.closing.block.number<last) {
+        if(broadcast && replacing) return null;
         if(!binding.connectionId || (await context()).connectionId!==binding.connectionId) return null;
         const info=await node('getNetworkInfo',{});
         if(!namesReferenceBlockRule(info)) throw unproven(`the node build ${referenceBlockWindow(info).version ?? 'is unknown and'} names no last block for a signed write, so ${row.hash} stays held there`);
