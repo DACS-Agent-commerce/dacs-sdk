@@ -485,6 +485,16 @@ function registerCases() {
     });
   }
 
+  test('unreadable dispatch history at the locked cancellation check keeps the payment held', async t => {
+    const hooks = {}, x = await world(t, hooks), row = await x.stopped('expired', true);
+    await x.full(row);
+    hooks.beforeSave = () => x.w.durable.put(`eb/${encodeURIComponent(x.lane)}/TEST-not-a-record`, {});
+    await assert.rejects(x.cancel(row.p), { code: 'payment_recovery_uncertain' });
+    assert.equal(await x.w.durable.get(x.refused), undefined);
+    x.held(row.p);
+    x.effects([row.hash]);
+  });
+
   test('another expired claim substituted before the locked comparison is left alone', async t => {
     const hooks = {}, x = await world(t, hooks), row = await x.stopped('expired', true);
     await x.full(row);

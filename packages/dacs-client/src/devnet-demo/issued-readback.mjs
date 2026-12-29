@@ -421,7 +421,8 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot,
   if (intents.length !== (intent ? 1 : 0) || !pins.pinVersion
       || !operation.state.protocol.nativePaymentLaneIssued
       || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
-  const artifacts = await paymentArtifacts(rows, pins, from);
+  let artifacts;
+  try { artifacts = await paymentArtifacts(rows, pins, from); } catch (cause) { throw fail('the dispatch history could not be read', cause); }
   if (!artifacts) return null;
   const matches = [...artifacts.values()].filter(({ transaction }) => transaction.content.nonce === expectedNonce);
   if (matches.length !== 1) return null;
