@@ -763,13 +763,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     close: () => db.close(),
   };
   storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
-    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }));
+    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, neverPaid, delegatedKeys }));
   return store;
 }
 
 /**
  * The one SQLite owner behind a store that `createSellerTransportStore` returned: `{ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits,
- * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, delegatedKeys }`, where `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
+ * terminalSession, sessionState, bindTerminalCleanup, flushTerminalObservations, neverPaid, delegatedKeys }`. `neverPaid(jobId, seller)` requires
+ * both an absent payment operation and no recorded payment. `delegatedKeys` says whether the store has the delegated session key tables, `limits` are the context-record and unpaid-start
  * limits the ledger enforces at issue. `sessionState({ jobId }, source)` is the one observation adapter: it answers a job's closure, else the
  * port's synchronous DACS-5 name or null, and keeps a terminal name (the closure and the capacity's release) with the work that saw it or,
  * when that work is refused, fails or rolls back, in a transaction of its own before the answer leaves. `terminalSession(jobId)` is the

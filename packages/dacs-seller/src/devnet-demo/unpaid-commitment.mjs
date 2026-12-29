@@ -66,7 +66,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     if (terms.seller !== seller || terms.buyer !== buyer || terms.jobId !== jobId || terms.price.currency !== 'DEM'
       || work?.intake?.settlementIdentity?.blockNumber !== blockNumber || contentHash(session.agreement) !== session.agreementHash
       || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
-    return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer,
+    return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer, settlementId: work.intake.settlementId,
       verify: async () => {
         await agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome });
         assignments.set(txHash, claim);

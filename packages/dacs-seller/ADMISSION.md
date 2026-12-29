@@ -124,6 +124,9 @@ started by cleanup or the capacity check. That transaction releases the units, r
 `kit_reservations` rows and matching `kit_reservation_results` with one line in `kit_unpaid_order_lines`. Its final
 check covers the complete unpaid proof for this order, the saved answers, the released allocation, completed cleanup
 and that the rows have stopped counting. A payment, payment report, open write or unfinished attempt fails the check.
+During the history check, a transfer at the same price can count toward another order only with its exact settlement
+ID and a revalidated completed payment answer for that order. A start that failed with `context_start_failed` returns
+its place only when the seller's records show no payment operation and no recorded payment.
 If the check does not pass or an error stops it, the whole transaction is rolled back and the order keeps its place,
 units and rows. Other orders are not affected. Later passes leave orders whose places were already returned in their
 existing form, including orders retired by earlier versions.
