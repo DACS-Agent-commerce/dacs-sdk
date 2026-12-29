@@ -298,6 +298,39 @@ test('a malformed scoped call from another buyer holds both reads', async t => {
   await readable(b);
 });
 
+test('a bare payment call holds its own handoff but not a different order before or after handoff', async t => {
+  const { a, b } = await twoBuyers(t);
+  const { key } = handoff(a, false), bare = { stage: 'key-called' };
+  a.rows.set(key, bare);
+  await held(a);
+  await readable(b);
+  const pending = handoff(b, false);
+  await readable(b, 'proven-unsent');
+  b.rows.set(pending.key, bare);
+  await held(b);
+  b.rows.delete(pending.key);
+  for (const row of [{ ...bare, nonce: b.coords.expectedNonce }, { ...bare, operationId: '' }, { stage: 'prepared' }]) {
+    a.rows.set(key, row);
+    await held(b);
+  }
+  a.rows.delete(key);
+  a.rows.set(key + '-invalid', bare);
+  await held(b);
+});
+
+test('a different bare payment call leaves the exact closed key necessary and never reopens Pay', async t => {
+  const w = await issuanceWorld(t), { key } = handoff(w, true);
+  const content = w.coords.payload.content;
+  const other = paymentLane(w.config.dacsProtocol.nativeAgreementPayment, { ...content, nonce: content.nonce + 1 });
+  assert.notEqual(other.key, key);
+  w.rows.set(other.key, { stage: 'key-called' });
+  assert.deepEqual(await w.read(), { ...w.proof, payment: { status: 'proven-unsent' } });
+  assert.equal(await w.pay(), null);
+  w.rows.set(key, { stage: 'key-called' });
+  await held(w);
+  assert.deepEqual(w.writes, []);
+});
+
 test('the scoped key call must match this CREATE exactly and other requests must have ended', async t => {
   const w = await issuanceWorld(t, { restored: true, called: true });
   await readable(w);

@@ -175,7 +175,12 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
         continue;
       }
       if (key.startsWith(PAYMENT_KEY_PREFIX)) {
-        if (!row?.operationId) return null;
+        // A pre-guard call has only its key. Before handoff this purchase cannot have called it.
+        if (!row?.operationId) {
+          if (key === pendingKey || key === closedKey?.key || !TRANSFER_HASH.test(key.slice(PAYMENT_KEY_PREFIX.length))
+            || !isDeepStrictEqual(row, { stage: 'key-called' })) return null;
+          continue;
+        }
         if (key === pendingKey) {
           if (journal !== sourceCapability.journal || row.stage !== 'prepared'
             || paymentKeyState(row, operation, unclaimed.coordinates.payload) !== 'uncalled') return null;
