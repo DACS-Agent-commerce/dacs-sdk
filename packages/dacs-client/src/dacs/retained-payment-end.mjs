@@ -62,12 +62,12 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return { snapshot };
   }
 
-  async function observe(operation, coords, readTransfer) {
+  async function observe(operation, coords, readTransfer, readStore = run => run()) {
     const hash = coords.reportedTxHash;
     const native = source && nativePayment && usesNativeAgreementPayment(operation) && !coords.verifiedAt;
     // Keep the journal as it stood before chain readback. A failed journal read cannot support settlement or cancellation.
-    const retained = native && await readIssuedRows(source, operation, coords, ops.history(operation.id)).catch(error => ({ error }));
-    const proofBefore = native && current(operation, hash);
+    const retained = native && await readIssuedRows(source, operation, coords, readStore(() => ops.history(operation.id))).catch(error => ({ error }));
+    const proofBefore = native && readStore(() => current(operation, hash));
     let transfer = await readTransfer(operation, hash);
     const { status } = transfer.observation;
     if (retained?.error && status === 'failed') throw retained.error;
@@ -82,7 +82,7 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (match) {
       if (!proofBefore) throw match.fail('the retained handoff needs confirmation');
       await match.check(transfer);
-      if (current(operation, hash) !== proofBefore) throw match.fail('the retained handoff changed during readback');
+      if (readStore(() => current(operation, hash)) !== proofBefore) throw match.fail('the retained handoff changed during readback');
     }
     return transfer;
   }
