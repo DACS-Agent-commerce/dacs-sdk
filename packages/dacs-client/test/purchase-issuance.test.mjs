@@ -215,7 +215,7 @@ test('a saved handoff needs a matching approval and positive nothing-signed proo
   w.relay = 'unsigned';
   w.rows.set(key, { stage: 'prepared', operationId: op.id, createHash: w.proof.agreementCreate.txHash,
     nonce: coords.expectedNonce, requestHash: coords.payloadHash });
-  await held(w);
+  await readable(w, 'proven-unsent');
   w.rows.delete(key);
   p.nativePaymentRequestHash = coords.payloadHash;
   await held(w);

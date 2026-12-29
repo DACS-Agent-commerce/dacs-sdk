@@ -4,7 +4,7 @@ import { agreementTerms, contributionVerifier } from './purchase-protocol.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 import { assertHandoff, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { readIssuedArtifacts } from '../devnet-demo/issued-readback.mjs';
-import { paymentKeyState, paymentLane } from '../wallet/payment-key-end.mjs';
+import { paymentKeyState, paymentLane, REFUSED } from '../wallet/payment-key-end.mjs';
 import { checkPaymentEvents, noCopies } from '../wallet/payment-proof.mjs';
 import { nativeTransferTerms } from '../wallet/devnet-native-transport.mjs';
 
@@ -36,6 +36,101 @@ function signedOrder(operation, claim, intentFits) {
   });
 }
 
+// purchases.prepareHandoffCore records these before it saves any coordinates.
+const recheckRefusals = new Set(['approval_scope_changed', 'commitment_required', 'agreement_unverified',
+  'commitment_unverified', 'agreement_terms_mismatch']);
+const directRefusals = new Set(['listing_recheck_unavailable', 'network_identity_unverified', 'network_identity_unpinned',
+  'dacs_protocol_unavailable', 'seller_receipt_reservation_insufficient', 'payment_time_too_short']);
+
+function refusedBeforeHandoff(data, previous, createNonce) {
+  const { reason, expectedNonce } = data;
+  if (reason === 'payment_terms_cancelled') {
+    return Number.isSafeInteger(expectedNonce) && expectedNonce > createNonce && same(data, { reason, expectedNonce });
+  }
+  if (!same(data, { reason })) return false;
+  return directRefusals.has(reason) || (recheckRefusals.has(reason) && previous.type === 'commitment_recheck_refused'
+    && same(previous.data, { stage: 'handoff', reason }));
+}
+
+// reportWalletResult saves the page's error before waiting for the lookup.
+// Only its exact no-hash shape is informational, even before a handoff.
+function walletError(data) {
+  const { message, code } = data;
+  if (typeof message !== 'string' || message.length > 200
+    || (code !== undefined && (typeof code !== 'string' || !/^[a-z][a-z0-9_]{0,63}$/.test(code)))) return false;
+  return same(data, code === undefined ? { message } : { message, code });
+}
+
+function unpaidEvents(operation, events, coords, committed, approved) {
+  const { status, terms, state: { protocol: p } } = operation;
+  const handed = status === 'payment_handoff', createNonce = Number(p.agreement.anchorReceipt.nonce);
+  const pending = new Map();
+  let approval = false, handoff = false, guard = false, recheckWallet = false;
+  let interruptedRefusal = false;
+  for (let i = 0; i < events.length; i++) {
+    const { type, data } = events[i];
+    switch (type) {
+      case 'approved':
+        if (!approved || approval || i <= committed || data.signer !== terms.buyer.wallet) return false;
+        approval = true;
+        break;
+      case 'handoff_refused':
+        if (!approval || handoff || !refusedBeforeHandoff(data, events[i - 1], createNonce)
+          || ['transfer', 'claim', 'nativeEvidence', 'paymentEvidence', 'paymentProgress'].some(key => Object.hasOwn(p, key))) return false;
+        break;
+      case 'payment_handoff':
+        // assertHandoff below verifies the recheck and both commitments.
+        if (!approval || !handed || handoff || Object.keys(data).length !== 6) return false;
+        handoff = true;
+        break;
+      case 'handoff_readback_only':
+        if (!handoff || !same(data, { reason: 'native payment delivery already issued', payloadHash: coords.payloadHash })) return false;
+        break;
+      case 'wallet_error': {
+        if (!walletError(data)) return false;
+        const { code } = data, next = events[i + 1];
+        if (handoff && next?.type === 'handoff_not_issued' && same(next.data, code === undefined ? {} : { code })) {
+          if (guard && code === REFUSED) interruptedRefusal = false;
+          i++;
+          break;
+        }
+        recheckWallet = true;
+        // After a guard, only a later completed refusal report can cover
+        // an interruption. The matching closed key is checked separately.
+        if (Object.hasOwn(p, 'nativePaymentLaneIssued')) {
+          if (!handoff || code !== REFUSED) return false;
+          interruptedRefusal = true;
+          break;
+        }
+        if (handoff) pending.set(code, (pending.get(code) ?? 0) + 1);
+        break;
+      }
+      case 'protocol_native_wallet_guard_issued': {
+        const issued = { createHash: p.agreement.anchorReceipt.transactionRef.value, createNonce };
+        if (!handoff || guard || p.nativePaymentLaneIssued !== true
+          || !(same(data, issued) || same(data, { stage: p.stage, ...issued }))) return false;
+        guard = true;
+        break;
+      }
+      case 'handoff_not_issued': {
+        const { code } = data, count = pending.get(code);
+        if (count && same(data, code === undefined ? {} : { code })) {
+          pending.set(code, count - 1);
+          break;
+        }
+        // Only the guarded path can also prove this code directly from a
+        // retained key-closed row. That path never answers Pay.
+        if (!guard || !same(data, { code: REFUSED })) return false;
+        break;
+      }
+      default:
+        // Unknown wallet or payment events remain held.
+        if (typeof type !== 'string' || /^(payment_|protocol_native_wallet_guard_|handoff_|protocol_payment|wallet_)/.test(type)) return false;
+    }
+  }
+  return !interruptedRefusal && approved === approval && handed === handoff && { recheckWallet };
+}
+
 // Before a guard, the original handoff still needs the wallet's nothing-signed decision.
 // After a guard, only the retained closed key can prove non-issuance, for S1 alone.
 async function handoffEvidence(context, operation, coords, events, approval, forPayment) {
@@ -48,8 +143,7 @@ async function handoffEvidence(context, operation, coords, events, approval, for
   const terms = nativeTransferTerms(payload.content);
   if (terms.payer !== from || terms.to !== target || terms.amountOs !== amountOs || terms.nonce !== expectedNonce) return false;
   if (!Object.hasOwn(p, 'nativePaymentLaneIssued')) {
-    if (Object.hasOwn(p, 'nativePaymentRequestHash') || events.some(e => e.type !== 'payment_handoff'
-      && /^(payment_|protocol_native_wallet_guard_|handoff_|protocol_payment)/.test(e.type))) return false;
+    if (Object.hasOwn(p, 'nativePaymentRequestHash')) return false;
     assertHandoff(operation, coords, handoffs[0]);
     return { unclaimed: { coordinates: coords, events } };
   }
@@ -63,7 +157,7 @@ async function handoffEvidence(context, operation, coords, events, approval, for
   if (row?.stage !== 'key-closed' || paymentKeyState(row, operation, payload) !== 'uncalled') return false;
   checkPaymentEvents(source.journal, row, { coords, events: () => events });
   if (!await noCopies(source, payload, id)) return false;
-  return { closedKey: { key, row } };
+  return { closedKey: { key, row, payment: { coordinates: coords, events } } };
 }
 
 export function registerIssuanceReader(protocol, context) {
@@ -89,8 +183,7 @@ export function registerIssuanceReader(protocol, context) {
         || terms.domain.network !== terms.network || terms.domain.rail !== terms.rail || !signedOrder(operation, claim, intentFits)) return null;
       if (p.anchorWrite !== undefined) readAnchorReservedWriteId(operation);
       const approved = status === 'approved' || handed;
-      if (approved ? approval?.signer_address !== terms.buyer.wallet || approval.terms_hash !== operation.termsHash
-        || !events.some(e => e.type === 'approved' && e.data.signer === terms.buyer.wallet) : approval != null) return null;
+      if (approved ? approval?.signer_address !== terms.buyer.wallet || approval.terms_hash !== operation.termsHash : approval != null) return null;
       const claimed = events.findIndex(e => e.type === 'protocol_wallet_anchor_claimed');
       const anchored = events.findIndex(e => e.type === 'protocol_agreement' && e.data.outcome === 'anchored');
       const committed = events.findIndex(e => e.type === 'protocol_commitment' && e.data.outcome === 'verified');
@@ -113,12 +206,13 @@ export function registerIssuanceReader(protocol, context) {
         if (forPayment) assertSellerReceiptReservation(operation, 0n);
       }
       if (paymentHandedOut(handed ? { ...p, nativePaymentLaneIssued: false } : p)) return null;
+      if (!handed && (coords !== null || Object.hasOwn(p, 'nativePaymentLaneIssued') || Object.hasOwn(p, 'nativePaymentRequestHash'))) return null;
+      const history = unpaidEvents(operation, events, coords, committed, approved);
+      if (!history) return null;
       const evidence = handed && await handoffEvidence(context, operation, coords, events, approval, forPayment);
       if (handed && !evidence) return null;
-      if (!handed && (coords !== null || p.nativePaymentRequestHash !== undefined || events.some(e =>
-        e.type !== 'handoff_refused' && /^(payment_|protocol_native_wallet_guard_|handoff_|protocol_payment)/.test(e.type)))) return null;
       const result = await readIssuedArtifacts({ sourceCapability, writer: p.walletAnchor.writer, jobId: terms.protocol.jobId, forPayment,
-        issuance: { walletConfig, operation, claim, signedLane, ...evidence, now } });
+        issuance: { walletConfig, operation, claim, signedLane, recheckWallet: history.recheckWallet, ...evidence, now } });
       if (!result || !same(snapshot(), before) || (forPayment && !same(operation, requested))) return null;
       if (forPayment) {
         if (!(now() < p.agreement.artifact.terms.deadline)) return null;

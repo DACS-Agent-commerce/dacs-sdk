@@ -105,7 +105,7 @@ function readableCall(key, row, pins, signed, claim, intents, calls) {
 // The wallet and transport can keep several copies of a CREATE. Each required
 // record must independently name the same signed bytes and inclusion.
 async function issuedOrder(sourceCapability, issuance, forPayment) {
-  const { walletConfig, operation, claim, signedLane, closedKey, unclaimed, now } = issuance;
+  const { walletConfig, operation, claim, signedLane, closedKey, unclaimed, recheckWallet, now } = issuance;
   const { id: operationId, terms, state: { protocol: p } } = operation;
   const { wallet } = terms.buyer, { jobId } = terms.protocol, { pins } = sourceCapability;
   const { signedProjection: signed, anchorReceipt, hash: agreementHash } = p.agreement;
@@ -115,6 +115,7 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
   const lane = walletLane({ ...pins, address: wallet }), walletKey = walletLaneKey(lane);
   const nativeKey = nativeWalletLaneKey(pins, wallet), intentKey = INTENT_PREFIX + hash;
   const planKey = 'sr2/adapter/' + claim.planId;
+  const pendingKey = unclaimed && paymentLane(sourceCapability, unclaimed.coordinates.payload.content).key;
   const fail = uncertainty(operation);
   const snapshots = new Map(), receipts = [anchorReceipt];
   const bound = binding => samePins(binding, pins) && binding.bindingId === sourceCapability.transportBinding.bindingId
@@ -143,7 +144,10 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
       }
       if (key.startsWith('devnet/payment-key/')) {
         if (!row?.operationId) return null;
-        if (row.operationId === operationId || row.createHash === hash || key === closedKey?.key) {
+        if (key === pendingKey) {
+          if (journal !== sourceCapability.journal || row.stage !== 'prepared'
+            || paymentKeyState(row, operation, unclaimed.coordinates.payload) !== 'uncalled') return null;
+        } else if (row.operationId === operationId || row.createHash === hash || key === closedKey?.key) {
           if (key !== closedKey?.key || !isDeepStrictEqual(row, closedKey.row)) return null;
         }
         continue;
@@ -205,15 +209,35 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
     }
   }
   if (!history || !await verifyIssuedAgreement(walletConfig, p.walletAnchor, claim, signed, receipts, now)) return null;
+  // A retried guarded refusal has already supplied its exact closed row.
+  // Check that same key and the wallet again, without reopening Pay.
+  const payment = unclaimed ?? (recheckWallet && closedKey?.payment);
+  let decision, issuanceKey;
   if (unclaimed) {
-    const { coordinates } = unclaimed, { key } = paymentLane(sourceCapability, coordinates.payload.content);
-    if (intents.has(key) || await sourceCapability.journal.get(key) != null) return null;
+    // The guard can stop after armPayment. Its exact row must agree with the
+    // scan, and the wallet still has to prove nothing was signed below.
+    const row = await sourceCapability.journal.get(pendingKey);
+    if (intents.has(pendingKey) ? !isDeepStrictEqual(row, intents.get(pendingKey)) : row != null) return null;
+  }
+  if (payment) {
+    const key = closedKey?.key ?? pendingKey;
+    issuanceKey = { key, row: intents.get(key) };
     const payerNonce = nonceFromNode(await sourceNode(sourceCapability)('getAddressNonce', { address: wallet }));
-    const decision = await decideWalletRelease({ sourceCapability, signedLane, operation, payerNonce, ...unclaimed });
+    decision = await decideWalletRelease({ sourceCapability, signedLane, operation, payerNonce, issuanceKey, ...payment });
     if (decision.proof !== 'nothing-signed') return null;
   }
-  for (const [journal, rows] of snapshots) if (!isDeepStrictEqual(rows, await journal.entries())) return null;
-  relay();
+  // Keep node reads outside the payer lane. Before handoff there is no
+  // transfer to check, so confirm the complete wallet snapshot and relay.
+  const confirm = async () => {
+    if (recheckWallet && payment) {
+      const current = await decideWalletRelease({ sourceCapability, signedLane, operation, earlier: decision, issuanceKey, ...payment });
+      if (current.proof !== 'nothing-signed') return false;
+    }
+    for (const [journal, rows] of snapshots) if (!isDeepStrictEqual(rows, await journal.entries())) return false;
+    relay();
+    return true;
+  };
+  if (!(recheckWallet ? await paymentJournalLock(sourceCapability.journal, nativeKey, confirm) : await confirm())) return null;
   if (!forPayment) return { agreementCreate: { status: 'on-chain', txHash: hash, nonce },
     payment: { status: closedKey || unclaimed ? 'proven-unsent' : 'never-issued' } };
   return { status: 'readback-only', noResend: true, records: [{ status: 'finalized', observation: 'native-read-visible',
@@ -460,7 +484,7 @@ export async function endedKeptPayments({ sourceCapability, operation, coordinat
  * `{ proof: 'close-required', status, identity }` of paymentToClose, which frees nothing by itself: the host must close it first.
  * Both passes must get the same answer from the reader, which is asked before the payer nonce is judged.
  */
-export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier, closing }) {
+export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier, closing, issuanceKey }) {
   const fail = uncertainty(operation), { from, nonceFence, expectedNonce } = coordinates;
   const reported = purchaseShowsPayment(coordinates, events);
   if (reported && !closing?.report) throw fail('the purchase\'s own records show a sign of a payment');
@@ -483,7 +507,7 @@ export async function decideWalletRelease({ sourceCapability, signedLane, operat
   const signed = transactions.filter(({ transaction }) => paysHandoff(transaction.content, coordinates));
   if (toClose && signed.length) throw fail('a signed record carries this transfer');
   if (signed.length === 0) {
-    await assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, fail });
+    await assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, issuanceKey, fail });
     return toClose ?? { proof: 'nothing-signed' };
   }
   const artifacts = new Set(signed.map(({ record }) => record.artifactHash)), { hash } = signed[0].transaction;
@@ -584,13 +608,22 @@ async function assertNodeNeverSaw({ sourceCapability, coordinates, hash, fail })
 
 // A called key can have signed bytes that no record names, so the payment's own key row decides. The second pass runs under the payer's
 // lane lock and reads the row under its key lock, in the order a send takes both.
-async function assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, fail }) {
+async function assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, issuanceKey, fail }) {
   const { journal } = sourceCapability, { payload } = coordinates, key = paymentLane(sourceCapability, payload.content)?.key;
   if (!key) throw fail('the saved payment names no readable transfer');
   let row = rows.find(([name]) => name === key)?.[1];
+  // A different uncalled state cannot substitute for the exact prepared
+  // or closed row (or absence before a guard), even under the lock.
+  if (issuanceKey) {
+    const expected = issuanceKey.row === undefined ? [] : [[key, issuanceKey.row]];
+    if (key !== issuanceKey.key || !isDeepStrictEqual(rows.filter(([name]) => name === key), expected))
+      throw fail('the payment key scan disagrees with the issuance snapshot');
+  }
   if (earlier) {
     try { row = await paymentJournalLock(journal, key, () => paymentJournalCall(() => journal.get(key))); }
     catch (cause) { throw fail('the payment key record could not be read', cause); }
+    if (issuanceKey && !isDeepStrictEqual(row ?? undefined, issuanceKey.row))
+      throw fail('the locked payment key disagrees with the issuance snapshot');
   }
   const state = paymentKeyState(row, operation, payload);
   if (state === 'called') throw fail('the payment key was called and nothing proves that its signature can never run', undefined, { keyCalled: true });
