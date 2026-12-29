@@ -407,6 +407,7 @@ export async function checkStorageWriteFate({
     return number;
   }
 
+  let cache: Awaited<ReturnType<typeof blockProgress>> | undefined;
   let completedWindow: ReturnType<typeof timeoutWindow> | undefined;
   async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number, head?: number) {
     // Check each reply as it arrives, even if the next read is interrupted.
@@ -417,7 +418,16 @@ export async function checkStorageWriteFate({
         const state = answer.response[field];
         if (isNonNegativeBlockNumber(blockNumber) && blockNumber <= end &&
             !listing.some((entry) => entry.number === blockNumber) &&
-            (state === "included" || state === "confirmed" || state === BODY_FAILED)) blocks.discard();
+            (state === "included" || state === "confirmed" || state === BODY_FAILED)) {
+          blocks.discard();
+          // A retry must also reread a cached absence contradicted by this reply.
+          if (cache && listing.length === 0) {
+            signal.throwIfAborted();
+            try { await cache.reset(); }
+            catch (cause) { throw unproven("the saved block range contradicts the transaction", cause); }
+            cache = undefined;
+          }
+        }
       }
       return answer;
     }
@@ -520,8 +530,6 @@ export async function checkStorageWriteFate({
     });
     return { build: [build, ...states].join(":"), version, forks };
   }
-
-  let cache: Awaited<ReturnType<typeof blockProgress>> | undefined;
 
   // Resume only a bound prefix. A listed write keeps its block hash as well as its height.
   async function readEveryBlock(
