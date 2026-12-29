@@ -41,7 +41,7 @@ function signedOrder(operation, claim, intentFits) {
 const recheckRefusals = new Set(['approval_scope_changed', 'commitment_required', 'agreement_unverified',
   'commitment_unverified', 'agreement_terms_mismatch']);
 const directRefusals = new Set(['listing_recheck_unavailable', 'network_identity_unverified', 'network_identity_unpinned',
-  'dacs_protocol_unavailable', 'seller_receipt_reservation_insufficient', 'payment_time_too_short']);
+  'dacs_protocol_unavailable', 'buyer_access_closed', 'seller_receipt_reservation_insufficient', 'payment_time_too_short']);
 
 function refusedBeforeHandoff(data, previous, createNonce) {
   const { reason, expectedNonce } = data;

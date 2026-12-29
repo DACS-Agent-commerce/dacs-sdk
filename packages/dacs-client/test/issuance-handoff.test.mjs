@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { savedPurchase } from './helpers/issuance-handoff-world.mjs';
+import { OperationError } from '../src/client-errors.mjs';
 
 const unsent = 'proven-unsent';
 const listing = { reason: 'listing_recheck_unavailable' };
@@ -178,6 +179,32 @@ test('an ordinary handoff has no answer when only its dispatch history scan omit
   assert.equal(changed, 4); // S1 and Pay, before and after reopen.
 });
 
+test('restoring buyer access after a saved refusal permits readback without handing out a payment', async t => {
+  const reason = 'buyer_access_closed';
+  const w = await savedPurchase(t, { recheckCommitment: async () => {
+    w.denied = true;
+    throw new OperationError(reason, 'buyer access closed during the recheck');
+  } });
+  await w.approve(true);
+  const answer = await w.handoff();
+  assert.equal(answer.refused, reason);
+  assert.equal(answer.payload, null);
+  const [recheck, refusal] = w.events().slice(-2);
+  assert.equal(recheck.type, 'commitment_recheck_refused');
+  assert.deepEqual(recheck.data, { stage: 'handoff', reason });
+  const { type, data, seq } = refusal;
+  assert.equal(type, 'handoff_refused');
+  assert.deepEqual(data, { reason });
+  await w.check(null);
+  w.denied = false;
+  await w.check('never-issued');
+  assert.equal(w.current().status, 'approved');
+  assert.equal(w.coords(), null);
+  assert.equal(w.events().some(e => e.type === 'payment_handoff'), false);
+  replaceData(w, seq, { reason, gate: 'post-sign' });
+  await w.check(null);
+});
+
 test('a refused listing check followed by one complete handoff is readable', async t => {
   const w = await savedPurchase(t);
   assert.equal((await w.approve(true)).refused, listing.reason);
@@ -330,7 +357,8 @@ test('a refusal needs an approved buyer, the exact pre-handoff data and no walle
     replaceData(w, seq, bad);
     await w.check(null);
   }
-  for (const data of [listing, cancelled, { reason: 'seller_receipt_reservation_insufficient' }, { reason: 'network_identity_unverified' }]) {
+  for (const data of [listing, cancelled, { reason: 'buyer_access_closed' },
+    { reason: 'seller_receipt_reservation_insufficient' }, { reason: 'network_identity_unverified' }]) {
     replaceData(w, seq, data);
     await w.check('never-issued');
   }

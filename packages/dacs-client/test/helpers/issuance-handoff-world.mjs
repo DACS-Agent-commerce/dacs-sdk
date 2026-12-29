@@ -19,7 +19,7 @@ const { paymentLane } = await import('../../src/wallet/payment-key-end.mjs');
 const tables = ['accounts', 'challenges', 'operations', 'operation_events', 'approvals', 'write_coordinates'];
 const snapshot = db => tables.map(name => db.prepare('SELECT * FROM ' + name).all());
 
-export async function savedPurchase(t, { session = false } = {}) {
+export async function savedPurchase(t, { session = false, recheckCommitment = async () => {} } = {}) {
   const w = await issuanceWorld(t, { restored: true });
   const { terms, accountId, expiresAt, state } = w.operation;
   const { store, now, dacsProtocol: { nativeAgreementPayment: source } } = w.config;
@@ -52,7 +52,7 @@ export async function savedPurchase(t, { session = false } = {}) {
     protocol = createProtocolPurchases({ ...options, stopped: () => Boolean(w.stop) });
     // Stand in for the seller and challenge verifier, but keep the native
     // payment lane, payment checks and error recovery in the client.
-    const serviceProtocol = { ...protocol, available: true, recheckCommitment: async () => {} };
+    const serviceProtocol = { ...protocol, available: true, recheckCommitment };
     registerPlanFlightReader(serviceProtocol, protocol);
     service = createPurchaseService({ ...options, protocol: serviceProtocol,
       config: { demAmountEncoding: 'os-string' }, purposes: { APPROVE_PURCHASE: 'TEST-approve' },
