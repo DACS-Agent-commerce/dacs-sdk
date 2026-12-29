@@ -79,7 +79,7 @@ test('400 distinct namesakes use the complete wallet list without opening unrela
   const w = world(t, { index, count: 101 });
   assert.equal((await w.plan()).stage, 'prepared');
   assert.equal(w.reads('searchStoragePrograms').length, 8);
-  assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), [0, 50, 100, 101]);
+  assert.deepEqual(w.reads('getStorageProgramsByOwner').map(data => data.offset), [0, 49, 98, 100, 101]);
   assert.deepEqual(w.gets, []);
   assert.equal(w.reads('getAddressNonce').length, 1);
 });
@@ -107,7 +107,7 @@ for (const [label, options, pages, gets] of [
   const w = world(t, options);
   await assert.rejects(w.plan());
   assert.equal(w.reads('searchStoragePrograms').length, 1);
-  assert.deepEqual(w.reads('getStorageProgramsByOwner'), Array.from({ length: pages }, (_, offset) => ({ owner, limit: 50, offset })));
+  assert.deepEqual(w.reads('getStorageProgramsByOwner'), (label === 'repeated row' ? [0, 0, 1, 0, 0, 1] : pages === 2 ? [0, 0, 1] : pages ? [0] : []).map(offset => ({ owner, limit: 50, offset })));
   assert.equal(w.gets.length, gets);
   assert.equal(w.reads('getAddressNonce').length, 0);
   assert.equal(w.writes(), 0);

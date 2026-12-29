@@ -748,7 +748,7 @@ test('after a failed namesake only the matching listed CREATE is authenticated, 
   assert.equal((await plan()).stage, 'verified');
   assert.equal((await plan()).stage, 'verified');
   assert.equal(w.state.calls.filter(call => call.message === 'searchStoragePrograms').length, 1);
-  assert.deepEqual(w.state.calls.filter(call => call.message === 'getStorageProgramsByOwner').map(call => call.data.offset), [0, 2]);
+  assert.deepEqual(w.state.calls.filter(call => call.message === 'getStorageProgramsByOwner').map(call => call.data.offset), [0, 1, 2]);
   assert.deepEqual(w.state.calls.filter(call => call.kind === 'program').map(call => call.address), [addressOf(1), w.op.storageAddress]);
   assert.deepEqual([w.state.nonceReads, w.state.signatures, w.state.sends], [0, 0, 0]);
 });

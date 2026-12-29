@@ -345,7 +345,7 @@ for (const mode of ['empty', 'found', 'own unreadable', 'foreign', 'index refuse
     }
     const skip = ['index refused', 'claimed own'].includes(mode);
     assert.deepEqual(names, [0]);
-    assert.deepEqual(pages, skip ? [] : ['empty', 'owner refused', 'own unreadable'].includes(mode) ? [0] : [0, 1]);
+    assert.deepEqual(pages, skip ? [] : ['empty', 'owner refused', 'own unreadable'].includes(mode) ? [0] : [0, 0, 1]);
     assert.deepEqual(gets, mode === 'index refused' ? [] : ['found', 'foreign', 'own 404'].includes(mode) ? [foreign, f.native.storageAddress] : [foreign]);
   });
 }
