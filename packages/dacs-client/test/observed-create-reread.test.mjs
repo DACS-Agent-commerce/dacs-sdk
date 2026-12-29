@@ -1,0 +1,46 @@
+// A seller can file the rows of an observed CREATE, so another read over a new connection leaves them as they are saved.
+// The journal is in memory. No network, chain or funds.
+import { BOUND_PIN_VERSION } from './helpers/transport-boundary.mjs'; // first: it installs the purchase-admission hook
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
+import { memoryJournal } from './helpers/evidence-write-chain.mjs';
+import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+
+const BLOCK = 7;
+const ok = response => ({ result: 200, response, require_reply: false, extra: null });
+
+test('another read of an observed seller CREATE over a new connection changes neither of its saved rows', async () => {
+  assert.ok(BOUND_PIN_VERSION);
+  const journal = memoryJournal();
+  const blockHash = 'b'.repeat(64);
+  let tx;
+  const answer = (message, call) => {
+    if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber: BLOCK });
+    if (message === 'getTxByHash') return ok(nodeTransactionAnswer(tx, { blockNumber: BLOCK }));
+    if (message === 'getBlockByNumber' && call.data?.blockNumber === BLOCK) return ok({ number: BLOCK, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [tx.hash] } });
+    return undefined;
+  };
+  const storageProgram = () => {
+    const op = tx.content.data[1];
+    return { success: true, owner: tx.content.from, storageAddress: tx.content.to, programName: op.programName, data: op.data, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] };
+  };
+  const connect = () => createWorld({ journal, answer, storageProgram });
+  const first = connect(), key = () => 'devnet/native-transfer/' + tx.hash;
+  tx = await first.makeCreate(JOB_IDS[0], 1);
+  await first.retain(tx, 'broadcast-accepted');
+  const included = await first.readback(tx.hash);
+  assert.equal(included.disposition, 'included');
+  const saved = [await journal.get(key()), await journal.get(first.laneKey)];
+  assert.deepEqual(saved.map(row => row.stage), ['observed', 'observed']);
+  await first.capability.close();
+
+  const second = connect();
+  assert.notEqual(second.owner.getContext().connectionId, first.owner.getContext().connectionId);
+  const again = await second.readback(tx.hash);
+  assert.equal(again.disposition, 'included');
+  assert.equal(again.receipt.hash, tx.hash);
+  assert.deepEqual([await journal.get(key()), await journal.get(first.laneKey)], saved);
+  assert.deepEqual([first.sent, second.sent], [{ confirms: [], broadcasts: [] }, { confirms: [], broadcasts: [] }]);
+  await second.capability.close();
+});
