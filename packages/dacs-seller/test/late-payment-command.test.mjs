@@ -43,7 +43,7 @@ function reportOf(jobId, change = () => {}) {
  */
 function lateHost(t, { run, takeJob, gateRefusal = error('seller_session_capability_expired', 408), readback, trackWork, releaseUnits, saveClaim, retainsPaymentClaim = () => false, dir } = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] });
-  const seen = { runs: [], released: [], entered: 0, left: 0, log: [], claims: [], starts: [], refusals: [] };
+  const seen = { agentCalls: 0, runs: [], released: [], entered: 0, left: 0, log: [], claims: [], starts: [], refusals: [] };
   dir ??= fs.mkdtempSync(join(tmpdir(), 'TEST-late-report-'));
   const store = createSellerTransportStore({ path: join(dir, 'transport.sqlite'), now: () => NOW });
   t.after(() => { store.close(); fs.rmSync(dir, { recursive: true, force: true }); });
@@ -63,6 +63,7 @@ function lateHost(t, { run, takeJob, gateRefusal = error('seller_session_capabil
   } } };
   t.mock.method(fs, 'write', (_fd, line, done) => { seen.log.push(line); done(null); });
   const agent = { submitLatePayment: ({ startReport, ...input }) => {
+    seen.agentCalls++;
     takeJob?.();
     startReport();
     seen.runs.push(input);
@@ -121,6 +122,7 @@ test('a late report claims its transaction for the order before the chain is rea
   await settle();
   const other = 'cd'.repeat(32), second = withHash(`0x${other.toUpperCase()}`);
   assert.equal((await now(busy.ask(second))).refused, busy.gateRefusal);
+  assert.equal(busy.seen.agentCalls, 1);
   assert.deepEqual(busy.seen.claims, [claimOf('one', HASH)]);
   assert.deepEqual(lateRows(busy), [lateRow(reportOf('one'))]);
   await runs.finish('one');
@@ -128,6 +130,7 @@ test('a late report claims its transaction for the order before the chain is rea
   const admitted = busy.ask(second);
   await settle();
   assert.deepEqual(busy.seen.claims, [claimOf('one', HASH), claimOf('one', other)], 'the second transfer is claimed when admitted');
+  assert.equal(busy.seen.agentCalls, 2);
   assert.deepEqual(lateRows(busy), [lateRow(reportOf('one')), lateRow(withHash(other))]);
   assert.equal(busy.seen.runs[1].txHash, other);
   await runs.fail('one', error('late_payment_unproven', 408));
@@ -137,6 +140,7 @@ test('a late report claims its transaction for the order before the chain is rea
 test('a late report cannot reach the chain when saving the claim fails', async t => {
   const failing = lateHost(t, { run: async () => DELIVERED, saveClaim: () => { throw new Error('TEST the store cannot be written'); } });
   assert.equal((await failing.ask(reportOf('one'))).refused, failing.gateRefusal);
+  assert.equal(failing.seen.agentCalls, 1);
   assert.deepEqual(failing.seen.runs, []);
   assert.deepEqual(lateRows(failing), []);
   t.mock.timers.reset();
@@ -144,6 +148,7 @@ test('a late report cannot reach the chain when saving the claim fails', async t
   w.db.exec("CREATE TEMP TRIGGER fail_claim BEFORE INSERT ON kit_payment_transactions BEGIN SELECT RAISE(ABORT, 'TEST claim failed'); END");
   assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
   assert.deepEqual(w.seen.claims, [claimOf('one', HASH)]);
+  assert.equal(w.seen.agentCalls, 1);
   assert.deepEqual([lateRows(w), w.seen.runs, w.seen.released], [[], [], []], 'the late hold rolled back with the claim');
 });
 
@@ -155,6 +160,7 @@ test('one open late report holds the order across restart until its transfer is 
   await settle();
   assert.equal(review(w), false);
   assert.equal((await now(w.ask(other))).refused, w.gateRefusal);
+  assert.equal(w.seen.agentCalls, 1);
   assert.deepEqual(w.seen.claims, [claimOf('one', HASH)]);
   await first.fail('one', error('late_payment_unproven', 408));
   assert.equal((await asked).refused, w.gateRefusal);
@@ -163,6 +169,7 @@ test('one open late report holds the order across restart until its transfer is 
 
   const runs = heldRuns(), next = lateHost(t, { dir: w.dir, run: runs.run });
   assert.deepEqual(lateRows(next), [lateRow(body)]);
+  assert.equal(next.seen.agentCalls, 0);
   assert.deepEqual([next.seen.runs, next.seen.claims], [[], []]);
   assert.equal(review(next), false);
   const reason = 'demos-transfer-payee-mismatch';
@@ -182,6 +189,7 @@ test('one open late report holds the order across restart until its transfer is 
   let busy = true;
   const last = lateHost(t, { dir: w.dir, run: runs.run, takeJob: () => { if (busy) throw error('seller_state_busy'); } });
   for (const report of [body, other]) assert.equal((await last.ask(report)).refused, last.gateRefusal);
+  assert.equal(last.seen.agentCalls, 2);
   assert.deepEqual([last.seen.starts, last.seen.claims, last.seen.refusals, last.seen.runs], [[], [], [], []]);
   assert.deepEqual(lateRows(last), [lateRow(body, reason)]);
   assert.deepEqual(review(last), proof);
@@ -222,6 +230,7 @@ test('malformed late hashes write neither table and a corrected hash reaches the
     assert.equal((await w.ask(withHash(hash))).refused, w.gateRefusal);
   }
   assert.deepEqual([w.seen.starts, w.seen.claims, w.seen.runs, lateRows(w)], [[], [], [], []]);
+  assert.equal(w.seen.agentCalls, 0);
   w.store.close();
   t.mock.timers.reset();
   const next = lateHost(t, { dir: w.dir, run: async () => DELIVERED });
@@ -248,6 +257,7 @@ test('eight unresolved late hashes fit per order across restart and the buyer ca
   t.mock.timers.reset();
   const next = lateHost(t, { dir: first.dir, run: async () => DELIVERED }), ninth = 'ff'.repeat(32);
   assert.equal((await next.ask(withHash(ninth))).refused, next.gateRefusal);
+  assert.equal(next.seen.agentCalls, 1);
   assert.deepEqual([next.seen.runs, next.seen.claims, next.seen.released], [[], [], []]);
   assert.deepEqual(lateRows(next), rows);
   assert.deepEqual(next.db.prepare('SELECT * FROM kit_payment_transactions ORDER BY tx').raw().all(), hashes.map(hash => claimOf('one', hash)));
@@ -314,9 +324,11 @@ test('late reports of many orders run at once, one for each order', async (t) =>
   const runs = heldRuns(), w = lateHost(t, { run: runs.run }), jobs = Array.from({ length: 20 }, (_, n) => `job-${n}`), asked = jobs.map((jobId) => w.ask(reportOf(jobId)));
   await settle();
   assert.equal(w.seen.runs.length, jobs.length);
+  assert.equal(w.seen.agentCalls, jobs.length);
   const other = reportOf('job-0', (command) => { command.body.payload.txHash = 'cd'.repeat(32); });
   assert.equal((await now(w.ask(other))).refused, w.gateRefusal);
   assert.deepEqual(paidOf(await w.ask(reportOf('job-0'))), IN_PROGRESS);
+  assert.equal(w.seen.agentCalls, jobs.length);
   assert.equal(w.seen.runs.length, jobs.length, 'the agent, which reads the chain, was asked once for each order');
   for (const jobId of jobs) await runs.finish(jobId);
   for (const answer of await Promise.all(asked)) assert.deepEqual(paidOf(answer), DELIVERED);
@@ -333,6 +345,7 @@ test('while an order\'s late report runs, the same one is told so without a seco
   }
   await runs.finish('one');
   assert.deepEqual([paidOf(await first), w.seen.runs.length], [DELIVERED, 1]);
+  assert.equal(w.seen.agentCalls, 1);
 });
 
 test('a payment the chain has not proven within eight seconds is refused, may claim nothing afterwards, and is asked for again once that read has ended', async (t) => {
@@ -342,12 +355,14 @@ test('a payment the chain has not proven within eight seconds is refused, may cl
   assert.equal((await asked).refused, w.gateRefusal);
   assert.equal(runs.prove('one'), false, 'the read that ended later may claim nothing');
   assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal, 'refused while that read still runs');
+  assert.equal(w.seen.agentCalls, 1);
   await runs.fail('one', error('late_payment_read_timeout', 408));
   const again = w.ask(reportOf('one'));
   await settle();
   assert.equal(runs.prove('one'), true);
   await runs.finish('one');
   assert.deepEqual([paidOf(await again), w.seen.runs.length], [DELIVERED, 2]);
+  assert.equal(w.seen.agentCalls, 2);
 });
 
 test('a proven payment has no read limit any more: after ten seconds it is answered in progress, and its units come back when the work ends', async (t) => {
@@ -410,12 +425,17 @@ test('every reason to refuse a late report answers the capability gate\'s own re
     const w = lateHost(t, options);
     assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal, code);
     assert.deepEqual([w.seen.log.length, JSON.parse(w.seen.log[0]).code, w.seen.released], [1, code, []]);
-    if (code === 'seller_state_busy') assert.deepEqual([w.seen.starts, w.seen.claims, lateRows(w)], [[], [], []]);
+    if (code === 'seller_state_busy') {
+      assert.deepEqual([w.seen.agentCalls, w.seen.runs.length], [1, 0]);
+      assert.deepEqual([w.seen.starts, w.seen.claims, lateRows(w)], [[], [], []]);
+    }
+    if (code === 'session_scope_refused' || code === 'seller_stopped') assert.equal(w.seen.agentCalls, 0, code);
     t.mock.timers.reset();
   }
   // The job's lock is held by its own payment, started in time.
   const own = lateHost(t, { takeJob: () => { throw busy; }, retainsPaymentClaim: (jobId, { txHash, payerPayingKey }) => jobId === 'one' && txHash === HASH && payerPayingKey === BUYER });
   assert.deepEqual(paidOf(await own.ask(reportOf('one'))), IN_PROGRESS);
+  assert.deepEqual([own.seen.agentCalls, own.seen.runs.length], [1, 0]);
   assert.deepEqual([own.seen.starts, own.seen.claims, lateRows(own)], [[], [], []]);
 });
 
@@ -425,6 +445,7 @@ test('a late report of another payer, job, scope or end is refused before the ag
     'another job in the payment': (command) => { command.body.payload.jobId = 'two'; }, 'another job': (command) => { command.body.jobId = 'two'; command.scope.jobId = 'two'; },
     'another buyer': (command) => { command.scope.buyer = SELLER; }, 'another Agreement': (command) => { command.scope.agreementHash = 'cd'.repeat(32); }, 'another end': (command) => { command.scope.expiresAt = NOW * 2; } };
   for (const [label, change] of Object.entries(changes)) assert.equal((await w.ask(reportOf('one', change))).refused, w.gateRefusal, label);
+  assert.equal(w.seen.agentCalls, 0);
   assert.equal(w.seen.runs.length, 0);
   assert.deepEqual(w.seen.claims, []);
 });
@@ -433,12 +454,14 @@ test('only an ended capability opens the late report, only for a payment, and ne
   const w = lateHost(t, { run: async () => DELIVERED });
   assert.equal((await w.ask(reportOf('one', (command) => { command.body.route = COMMITMENTS; command.scope.route = COMMITMENTS; }))).refused, w.gateRefusal);
   assert.equal((await w.ask(reportOf('one'), { explicitResumeScope: { operationId: 'TEST', lane: 'TEST', hash: HASH } })).refused, w.gateRefusal);
+  assert.equal(w.seen.agentCalls, 0);
   assert.equal(w.seen.runs.length, 0);
   assert.deepEqual(w.seen.claims, []);
   t.mock.timers.reset();
   for (const gateRefusal of [error('seller_stopped'), error('seller_session_request_conflict', 409)]) {
     const other = lateHost(t, { run: async () => DELIVERED, gateRefusal });
     assert.deepEqual([(await other.ask(reportOf('one'))).refused, other.seen.runs.length], [gateRefusal, 0], gateRefusal.code);
+    assert.equal(other.seen.agentCalls, 0, gateRefusal.code);
     assert.deepEqual(other.seen.claims, [], gateRefusal.code);
     t.mock.timers.reset();
   }
@@ -449,6 +472,7 @@ test('a late payment under signature review releases no units and signs no sessi
   const result = await w.ask(reportOf('one'));
   assert.equal(result.refused.code, 'operation_uncertain');
   assert.deepEqual([w.seen.runs.length, w.seen.released, w.seen.entered, w.seen.left], [1, [], 0, 0]);
+  assert.equal(w.seen.agentCalls, 1);
 });
 
 test('signature review keeps the late read deadline while the observation hook runs', async t => {
@@ -483,6 +507,7 @@ test('late authority timeouts through two causes give an unsigned undecided refu
   failure = error('session_scope_refused', 403);
   assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
   assert.deepEqual([w.seen.runs, w.seen.released, w.seen.entered], [[], [], 0]);
+  assert.equal(w.seen.agentCalls, 0);
 });
 
 // One accepted command. The wire journal owns its attempt and the test supplies the seller's saved payment and clock.
