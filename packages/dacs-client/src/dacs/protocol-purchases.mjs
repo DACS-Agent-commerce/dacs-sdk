@@ -1337,6 +1337,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', `this purchase has no saved seller capability; ${paymentSoFar(operation, 'nothing was sent')}`);
     if (restoreResumeSuspension(holder)) throw withheldPaymentError();
     const paid = {}, { client, requestRecords } = delegatedClientOf(holder, selection, paid), pipe = { holder, client, requestRecords, failures: commandFailures() };
+    const checkPayment = async () => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(selection.endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
@@ -1348,7 +1349,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }), // P303B02B-AMEND-1216 A1: preserve the signed CREATE bytes.
-      submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); return paymentCommand(pipe, payments, body); },
+      submitPayment: async (body) => { await checkPayment(); return paymentCommand({ ...pipe, checkPayment }, payments, body); },
       bundleRequest: (jobId) => bundleCommand(pipe, bundleRequest, { jobId }),
       countersign: (jobId, buyerSignature) => bundleCommand(pipe, bundleCountersignature, { jobId, buyerSignature }),
       confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
@@ -1412,6 +1413,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       lateReports.add(id);
       try {
         const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload, { late: true }),
+          reload: async () => {
+            const seen = pipe.holder.get(), row = ops.get(seen.accountId, id);
+            if (!row || !sameProgress(seen, row) || revisionOf(row) !== revisionOf(seen)
+              || !sessionEnded(row.state.protocol) || row.state.protocol.transfer?.txHash !== payload.txHash) throw new StaleRequestRecords(seen);
+            pipe.holder.set(row);
+            pipe.requestRecords.assertNotStopped(DACS_SELLER_SESSION_PATHS.commands, route, true);
+            assertBuyerAccess(row.terms.buyer.wallet, row);
+            assertStoredBinding(row);
+            await pipe.checkPayment();
+          },
           remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })),
           rebase: (_patch, time) => pipe.holder.set(save(pipe.holder.get(), (base) => rebaseLatePayment(base, payload, time), { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
@@ -1888,9 +1899,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const noteLost = (operation, step, outcome, reason, { written, data, causeCode, dispatched } = {}) => {
     try { ops.record(operation.id, `protocol_${step}`, { ...recordedAttempt(outcome, reason, written, causeCode, dispatched), ...data }); } catch { /* the caller's error stands */ }
   };
-  // data: extra event fields only; the protocol attempt view is unchanged.
+  // Only the unsigned late report hint also belongs in the saved attempt.
   const note = (operation, step, outcome, reason, patch = {}, { data, written, causeCode, dispatched, ...options } = {}) => {
     const recorded = recordedAttempt(outcome, reason, written, causeCode, dispatched);
+    if (step === 'native-evidence' && data?.retryLateReport) recorded.retryLateReport = data.retryLateReport;
     try {
       return save(operation, patch, { event: `protocol_${step}`, data: { ...recorded, ...data }, attempt: { at: new Date(now()).toISOString(), step, ...recorded }, ...options });
     } catch (error) {
@@ -3262,7 +3274,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // An Agreement readback that is not a definite rejection is indeterminate.
       if (holding && !(error?.code === 'agreement_unverified' && error.readbackDisposition === 'rejected' && error.readbackAuthenticated === true)) return keepVerified(`the Agreement did not read back (${why.slice(0, 120)})`);
       // Only the plugin's own codes are recorded (e.g. agreement_unverified); a seller refusal's code is seller-chosen.
-      const recorded = error instanceof OperationError ? { code: error.code } : sellerFailureCause(error.causeCode) ? sellerFailureAttempt(error) : undefined;
+      const recorded = error instanceof OperationError ? { code: error.code, ...(error.retryLateReport ? { retryLateReport: error.retryLateReport } : {}) } : sellerFailureCause(error.causeCode) ? sellerFailureAttempt(error) : undefined;
       return settle('native-evidence', 'held', asking ? paidText(operation.state.protocol, why) : paidHeldText(why), { stage: unavailableStage(), delivery: null, ...marked }, null, recorded);
     }
     if (holding && !['delivery-ready', 'delivered'].includes(answer?.delivery?.status)) return asking ? withoutSeller('the seller answer carries no delivery-ready pointer') : keepVerified('the retained answer carries no delivery-ready pointer');

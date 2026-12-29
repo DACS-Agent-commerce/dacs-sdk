@@ -3,7 +3,7 @@
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError, SellerHttpsConnectorError } from '../client-errors.mjs';
-import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, stillUndecided } from './delegated-commands.mjs';
+import { answeredHandoffEntry, commandExpectation, reaskHeldBack, REASK_GAP_MS, refusedWithoutResult, routeEntries, savedAnswer, savedCommandBody, selectedEffectEntry, stillUndecided } from './delegated-commands.mjs';
 import { refusedResumeScope } from './payment-resume-retry.mjs';
 import { sessionRequestKey } from './seller-session-records.mjs';
 
@@ -72,11 +72,12 @@ export function mayUseReadyAnswer(protocol, error) {
     && !error.localWait && !withheldLookup;
 }
 
-export async function reportLate(pipe, payload, timeoutMs, selected, { now, minimum, admit, remember, rebase, paymentOpen }) {
+export async function reportLate(pipe, payload, timeoutMs, selected, options, retry) {
+  const { now, minimum, admit, remember, rebase, paymentOpen } = options;
   const { holder, client, failures } = pipe, p = holder.get().state.protocol;
-  const deadline = performance.now() + timeoutMs;
-  let firstAsk = true;
-  const exhausted = stillUndecided();
+  const deadline = retry?.deadline ?? performance.now() + timeoutMs;
+  let firstAsk = !retry;
+  const exhausted = retry?.error ?? stillUndecided();
   const pause = (lookup) => remember({ requestId: selected, received: now(), pause: REASK_GAP_MS, lookup, ...(lookup ? { lateAfterLookup: true } : {}) });
   async function ask(entry, body, lookup) {
     const remaining = firstAsk ? timeoutMs : Math.floor(deadline - performance.now());
@@ -118,7 +119,20 @@ export async function reportLate(pipe, payload, timeoutMs, selected, { now, mini
   catch (error) {
     if (mayUseReadyAnswer(p, error) && found?.delivery?.status === 'delivery-ready' && found.delivery.evidencePublication === 'held-readback-only'
       && found.signedProjection) return found;
-    throw error;
+    // Only the report itself can invite another lookup and send. Keep the original refusal if time runs out.
+    if (!mayUseReadyAnswer(p, error) || error.code !== 'seller_command_answer_invalid' || error.details?.unsignedStatus !== 408 || error.dispatched === false
+      || p.sellerSuspension || entry.stage !== 'pending') throw error;
+    error.retryLateReport = 'unsigned-408';
+    pipe.lateRetries ??= 0;
+    if (pipe.lateRetries >= 4 || deadline - performance.now() < REASK_GAP_MS + minimum) throw error;
+    pipe.lateRetries++;
+    await new Promise((resolve) => { setTimeout(resolve, REASK_GAP_MS); });
+    if (deadline - performance.now() < minimum) throw error;
+    await options.reload();
+    const current = holder.get().state.protocol, saved = current.delegatedCommandHandoffs?.[selected];
+    if (current.sellerSuspension || current.delivery || saved?.stage !== 'pending' || saved.bodyB64 !== entry.bodyB64
+      || selectedEffectEntry(current, payments, payload) !== selected) throw error;
+    return reportLate(pipe, payload, timeoutMs, selected, options, { deadline, error });
   }
 }
 
