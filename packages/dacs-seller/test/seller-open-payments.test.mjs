@@ -503,8 +503,8 @@ const MODULE_FAULTS = {
   'other text at each call': (report, n) => ({ ...report, content: { ...report.content, text: String(n).padStart(report.content.text.length, 'x') } }),
   'a failure at every second call': (report, n) => { if (n % 2 === 0) throw new Error('TEST module text'); return report; },
 };
-// Longer than an open order's report check waits before it starts, and the time one check stands for later requests.
-const AFTER_OPEN_CHECK_MS = 2_500, OPEN_CHECK_EVERY_MS = 5 * 60_000;
+// Longer than an open order's report check waits before it starts.
+const AFTER_OPEN_CHECK_MS = 2_500;
 
 // Reopen an evidenced payment from a seller that kept no first text.
 // No Deliverable was signed or sent before these legacy diagnostic checks.
@@ -551,16 +551,17 @@ test('a paid delivery held by a report module that changes its answer between tw
     const report = built.deliverableProducer(input);
     return fault === null ? report : fault(report, ++calls);
   } }) });
-  await withoutFirstReport(w);
-  // That wait also ended the interval between two checks. The check of a repeated commitment request asks the module once, which does
-  // not show that it answers the same text again. It comes before the payments, because each of them starts a new interval.
-  assert.ok(PAST_LEASE_MS >= OPEN_CHECK_EVERY_MS);
-  const commitments = DACS_SELLER_HTTP_PATHS.commitments;
-  const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) }), asked = calls;
+  // The check of a repeated commitment request asks the module once, which does not show that it answers the same text again. A restarted
+  // seller has no earlier check to wait for. It comes before any payment, whose own checks at a restart would ask the module too.
+  await w.restart();
+  const commitments = DACS_SELLER_HTTP_PATHS.commitments, before = calls;
+  const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) });
   assert.equal(repeated.status, 200, repeated.text);
+  await until('the module is checked', () => calls > before);
   await pause(AFTER_OPEN_CHECK_MS);
-  assert.equal(calls, asked + 1, 'the module is checked once');
+  assert.equal(calls, before + 1, 'the module is checked once');
   assert.deepEqual(details(), [], 'one answer does not show that the report varies');
+  await withoutFirstReport(w);
   for (const name of ['first', 'second']) await w.pay(name);
   assertStillOpen(w, BEFORE.Deliverable);
   assert.deepEqual(details(), ['report-varies'], 'the first held delivery tells the operator, and the second one adds nothing');
