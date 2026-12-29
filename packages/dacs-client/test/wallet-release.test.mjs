@@ -76,11 +76,15 @@ async function canBeCancelled(w, p, why) {
 // ---- the harmful order ----
 
 // The wallet signs, the node confirms the bytes, and the host stops just before the broadcast.
-async function confirmedThenWithheld(t) {
+async function confirmedThenWithheld(t, { cutLane = false } = {}) {
   const { w, p } = await issued(t);
   let stopping = true, stop = false;
   const grants = createReopenGrants(), request = await signPayment(w, p);
-  const relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce, stopped: () => stop, reopenGrants: { consume: grants.consume },
+  const journal = cutLane ? { ...w.durable, put(key, row) {
+    if (key === laneOf(w) && row.stage === 'failed') throw new Error('TEST-lane-save');
+    return w.durable.put(key, row);
+  } } : w.durable;
+  const relay = openPaymentRelay(journal, { nonce: () => w.chainNonce, stopped: () => stop, reopenGrants: { consume: grants.consume },
     onWrite: (key, row) => { if (stopping && isIntent(key) && row.stage === 'broadcast-started') stop = true; } });
   t.after(() => relay.transport.close());
   await assert.rejects(sendPayment(relay, request), code('writes_stopped'));
@@ -88,6 +92,28 @@ async function confirmedThenWithheld(t) {
   w.node.set(p, { ...request.tx, mode: 'not-found' });
   return { w, p, relay, request, grants, resume: () => { stopping = stop = false; } };
 }
+
+test('a passive lookup keeps an interrupted withhold issued and only the buyer recheck repairs it', async t => {
+  const { w, p, request, relay } = await confirmedThenWithheld(t, { cutLane: true });
+  const lane = laneOf(w), intent = `devnet/native-transfer/${request.hash}`;
+  const stages = async () => [(await w.durable.get(lane)).stage, (await w.durable.get(intent)).stage];
+  const lookup = async () => {
+    const calls = w.native.calls.length;
+    const found = await w.protocol.readIssuedPaymentForHandoff(w.operation(p));
+    assert.deepEqual([found.status, found.hash, found.journalStage], ['issued', request.hash, 'failed']);
+    assert.equal(w.native.calls.length, calls);
+    assert.deepEqual(await stages(), ['broadcast-started', 'failed']);
+    assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null);
+  };
+  await lookup();
+  await w.restart();
+  await lookup();
+  await w.recheck(p);
+  assert.deepEqual(await stages(), ['failed', 'failed']);
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, request.hash);
+  assert.equal(w.coordinates.get(p.operationId).verifiedAt, null);
+  assert.deepEqual([relay.broadcasts, w.sends(), usedByWallet(w)], [[], 0, []]);
+});
 
 for (const reported of [false, true]) {
   test(`a payment the node confirmed before its broadcast was withheld keeps the wallet blocked and settles its own purchase when it lands later, wallet error reported: ${reported}`, async (t) => {
