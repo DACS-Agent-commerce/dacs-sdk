@@ -46,7 +46,7 @@ function assertNotStopped(stopped) {
 }
 
 /**
- * Returns a Promise for `{nativeTransport}`: a frozen, registered Agreement transport view `{binding, walletBinding, rpc, close}` that relays a
+ * Returns a Promise for `{nativeTransport}`: a frozen, registered Agreement transport view `{binding, walletBinding, giveBackLease, rpc, close}` that relays a
  * buyer wallet's own signed TP-1 native payment or Agreement CREATE, which the wallet claims for broadcast, through the confirm and broadcast
  * checks of the client's native transport. It holds no key and signs nothing. `isDevnetAgreementTransport(nativeTransport)` is true.
  *
@@ -55,8 +55,10 @@ function assertNotStopped(stopped) {
  * synchronous stop check, never called during construction. `feeCeilingOs` (a positive decimal OS amount, no default) bounds the sum of the
  * three fees the wallet signed; the payment amount is never compared with it.
  *
- * `walletBinding(request, headers)` takes the wallet phases `bind`, `signature` (with an optional `transfer`), `broadcast`, `release` and
+ * `walletBinding(request, headers, {signal}?)` takes the wallet phases `bind`, `signature` (with an optional `transfer`), `broadcast`, `release` and
  * `readback`, each with exactly its own members; `binding(request)` takes only a `readback`, which also runs while purchase actions are held.
+ * Only bind and signature may take a host wait signal. A queue timeout rejects binding_busy, or outcome_unknown for
+ * a settling wallet. Only giveBackLease({address,leaseHash}) returning {ended:true} establishes an unused lease ended.
  * `rpc(body, headers)` takes one `getNetworkInfo`, `getNetworkParameters`, `getLastBlockNumber` or `getAddressNonce` node call, and `rpc(body, headers,
  * {currentAuthorization})` one `confirmTx` or `broadcastTx`; the transport sends it only when `stopped()` answers `false` and
  * `currentAuthorization()` answers `true`, both synchronously, after every wait. Bytes whose confirmation outcome is unknown, or that another
@@ -77,7 +79,8 @@ export async function createKeylessSignedRelayTransport(options) {
   const held = createHeldTransportFacade({ admission, transport: inner });
   const nativeTransport = Object.freeze({
     async binding(request) { return held.binding(checkWalletRequest(request, READBACK_PHASES)); },
-    async walletBinding(request, headers) { return held.walletBinding(checkWalletRequest(request, WALLET_PHASES), headers); },
+    giveBackLease:held.giveBackLease,
+    async walletBinding(request, headers, options) { return held.walletBinding(checkWalletRequest(request, WALLET_PHASES), headers, options); },
     async rpc(body, headers, ...relay) {
       if (isPreparationRead(body, relay)) return held.rpc(body, headers);
       const [authorization] = relay;

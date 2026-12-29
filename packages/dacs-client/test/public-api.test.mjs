@@ -465,7 +465,7 @@ test('the packed root and node-wallet subpath export one keyless signed relay fa
   t.after(() => relay.close());
   assert.equal(Object.isFrozen(built), true);
   assert.equal(Object.isFrozen(relay), true);
-  assert.deepEqual(Object.keys(relay).sort(), ['binding', 'close', 'rpc', 'walletBinding']);
+  assert.deepEqual(Object.keys(relay).sort(), ['binding', 'close', 'giveBackLease', 'rpc', 'walletBinding']);
   assert.equal(nodeWallet.isDevnetAgreementTransport(relay), true);
   for (const isOther of [nodeWallet.isDevnetSettlementTransport, nodeWallet.isDevnetDemoTransport]) assert.equal(isOther(relay), false);
 });

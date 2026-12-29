@@ -22,7 +22,7 @@ const FEE_SUM_OS = '2300000000';
 const PAYEE = '0x' + '7'.repeat(64);
 const REFUSED = 'keyless_relay_write_refused';
 const OWNER_MEMBERS = ['currentLocal', 'getContext', 'acquireConnectionFence', 'fetchImpl'];
-const RELAY_MEMBERS = ['binding', 'close', 'rpc', 'walletBinding'];
+const RELAY_MEMBERS = ['binding', 'close', 'giveBackLease', 'rpc', 'walletBinding'];
 const JSON_TYPE = { 'content-type': 'application/json' };
 
 const sha = value => createHash('sha256').update(value).digest('hex');

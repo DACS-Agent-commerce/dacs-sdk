@@ -364,6 +364,12 @@ export const OTHER_GUARDS = Object.freeze({
   ],
 });
 const CLIENT_HOLD = ['clientPurchaseHold'];
+// The client-only signed relay exposes an Agreement transport. Seller sessions use the demo
+// transport instead, so their exact member lists must not include giveBackLease.
+export const SIGNED_RELAY_CLASSIFICATION = Object.freeze({
+  role: [], effect: { walletBinding: CLIENT_HOLD, giveBackLease: CLIENT_HOLD, rpc: CLIENT_HOLD },
+  pure: ['binding', 'close'], // binding on this relay accepts only readback.
+});
 const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
 // The client transport facade: its active members run the purchase hold, its passive members only read or observe.
 const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock', 'binding'];
