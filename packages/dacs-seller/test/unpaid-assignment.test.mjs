@@ -132,11 +132,12 @@ async function twoOrders(t, { priceDem, startHost } = {}) {
       r.node.head += 16;
     },
     // The passes of a running seller once the orders may give back their places.
-    async afterHour() {
+    async afterHour(readAgain = () => {}) {
       r.clock.advance(Math.max(admittedAt(paid), admittedAt(other)) + HOUR - r.clock.now());
       // The delivered order is read again, so the node is past the seller's writes for it.
       r.node.head = SELLER_BLOCK + 16;
       await sweepCommitments(artifacts);
+      readAgain();
       await tick();
       await tick();
     },
@@ -276,12 +277,13 @@ test('a late amount mismatch holds until the exact transfer pays the second orde
     assert.equal(answer.body.delivery?.status, 'delivered', JSON.stringify(answer.body));
     assert.equal(answer.body.settlementId, 'demos:' + f.txHash);
     remove();
-    const saved = orderRows(dataDirectory, [paid]);
-    assert.ok(saved.length > 0 && saved.every(row => !row.archived));
     copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
     await r.restart();
     f.reads(true);
-    await f.afterHour();
+    // The delivered order is read again first, which records a later observation. Filing then changes nothing but the archive mark.
+    let saved;
+    await f.afterHour(() => { saved = orderRows(dataDirectory, [paid]); });
+    assert.ok(saved.length > 0 && saved.every(row => !row.archived));
     assert.ok((await f.proof(other)).digest);
     assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
     r.clock.advance(HOUR);
