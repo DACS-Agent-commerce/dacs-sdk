@@ -56,6 +56,25 @@ test('another read of an observed seller CREATE over a new connection changes ne
   await second.capability.close();
 });
 
+test('an active CREATE gains the verified block hash and refuses a different one', async t => {
+  const journal = memoryJournal(), present = 'b'.repeat(64);
+  const { connect, tx, key, saved, setHash } = await observedCreate(journal);
+  assert.equal(saved[0].receipt.blockHash, null);
+  const second = connect(), rows = async () => [await journal.get(key()), await journal.get(second.laneKey)];
+  t.after(() => second.capability.close());
+  setHash(present);
+  const again = await second.readback(tx.hash);
+  assert.equal(again.receipt.blockHash, present);
+  const updated = await rows();
+  assert.deepEqual(updated.map(row => row.receipt), [again.receipt, again.receipt]);
+  setHash(undefined);
+  assert.equal((await second.readback(tx.hash)).receipt.blockHash, null);
+  setHash('c'.repeat(64));
+  await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+  assert.deepEqual(await rows(), updated);
+  assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+});
+
 for (const missing of ['first', 'second']) test('filed CREATE keeps its original bytes when the ' + missing + ' block omits its hash', async t => {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
   const journal = openDurableWalletJournal({ path: join(directory, 'node2-transport.sqlite'), mode: 'create' });

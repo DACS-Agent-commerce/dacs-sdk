@@ -1874,7 +1874,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
-        // A fresh connection can omit or supply the block hash. Keep the filed bytes, but return the fresh proof.
+        // An active CREATE can gain the block hash needed to resolve a lost dispatch answer. Keep filed bytes unchanged.
         let observed={ ...r,stage:'observed',receipt,networkBinding:binding };
         // A confirmed execution of these exact bytes supersedes the earlier
         // unsent mark. Keeping it would block the next evidence claim forever.
@@ -1883,7 +1883,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const previous=kept.receipt.blockHash;
           if(previous!=null && receipt.blockHash!=null && previous!==receipt.blockHash) fail('readback_unverified','the observed CREATE has a different block hash');
           const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
-          if(canonicalize(observed)===canonicalize(comparable))observed=kept;
+          const addsHash=previous==null && receipt.blockHash!=null;
+          if(canonicalize(observed)===canonicalize(comparable) &&
+            (!addsHash || journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true)))observed=kept;
         }
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);

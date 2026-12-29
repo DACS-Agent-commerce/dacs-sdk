@@ -229,6 +229,7 @@ export const WEIGHTS = {
     "http-command-boundaries.test.mjs": 0.6,
     "installed-package.test.mjs": 66,
     "journal-directory-state.test.mjs": 0.5,
+    "journal-filing-readback.test.mjs": 6,
     "journal-filing-store.test.mjs": 6,
     "journal-filing.test.mjs": 6,
     "kill-switch.test.mjs": 0.5,
