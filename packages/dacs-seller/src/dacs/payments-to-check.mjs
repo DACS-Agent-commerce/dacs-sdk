@@ -2,7 +2,7 @@
 // can check each transfer on the chain and settle it with the buyer. The seller ends an unpaid order for
 // payment-amount-mismatch only if the record lists that transfer.
 // Each order has one file, named by the SHA-256 of its job id, `{ jobId, payments }` with each payment
-// `{ txHash, code, firstSeenAt, lastSeenAt }` in the order first seen. Only the holder of the order's job lock writes it.
+// `{ txHash, code, firstSeenAt, lastSeenAt }` in the order first seen. Once serving, only the holder of the order's job lock writes it.
 import { createHash } from 'node:crypto';
 import { unlink } from 'node:fs/promises';
 import { join } from 'node:path';
@@ -30,18 +30,18 @@ const RECORD_MAX_BYTES = 4_096;
 const TX_HASH = /^[0-9a-f]{64}$/;
 
 // Under the host lock, before serving, the agent has already authenticated and restored the saved sessions.
-export async function reviewMissingDeliveries({ db, agent, inspectPayment, stopped }) {
+export async function reviewMissingDeliveries({ db, hasRestoredDelivery, inspectPayment, recordReview, stopped }) {
   let count = 0;
   for (const { jobId, tx: txHash } of db.prepare('SELECT tx, jobId FROM kit_payment_transactions').iterate()) {
     if (++count % 128 === 0) await new Promise(resolve => setImmediate(resolve));
     if (stopped()) break;
     let source = 'seller session';
     try {
-      if (agent.hasRestoredDelivery(jobId)) continue;
+      if (hasRestoredDelivery(jobId)) continue;
       source = 'wire-journal';
       if (inspectPayment(jobId).state !== 'completed') continue;
       source = 'payments-to-check';
-      if (await agent.keepPaymentToCheck({ jobId, txHash, code: 'delivery-record-missing' })) continue;
+      if (await recordReview({ jobId, txHash, code: 'delivery-record-missing' })) continue;
     } catch (error) { source += ' ' + (error?.code ?? 'unreadable'); }
     process.stderr.write(`seller-payments: could not check delivery ${JSON.stringify({ jobId, txHash, source })}\n`);
   }

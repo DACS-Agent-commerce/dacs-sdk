@@ -392,7 +392,7 @@ export const WEIGHTS = {
     "seller-lost-writes.test.mjs": 116,
     "seller-name-reads.test.mjs": 7.5,
     "seller-paid-continuation.test.mjs": 168,
-    "seller-paid-delivery-stop.test.mjs": 300,
+    "seller-paid-delivery-stop.test.mjs": 17,
     "seller-open-payments.test.mjs": 1026,
     "seller-payment-evidence-authority.test.mjs": 36.7,
     "seller-payment-evidence-final-checks.test.mjs": 101,

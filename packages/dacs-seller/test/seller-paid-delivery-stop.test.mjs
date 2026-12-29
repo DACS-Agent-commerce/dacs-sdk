@@ -300,6 +300,35 @@ else {
     });
   }
 
+  test('two starts list a paid order once and leave its restored job lock unchanged', async (t) => {
+    await stoppedAt('payment-evidenced');
+    await stoppedAt('answered');
+    replaceJournal({ older: 'payment-evidenced' });
+    const { job: { jobId }, hash, transfer } = JSON.parse(fs.readFileSync(join(dirname(live), 'order.json'), 'utf8'));
+    const lock = () => readRow(join(live, JOURNAL), 'SELECT rowid, CAST(job AS BLOB) AS job, CAST(owner AS BLOB) AS owner, pid FROM seller_locks WHERE job = ?', jobId);
+    const before = lock(), directory = join(live, 'seller', PAYMENTS_TO_CHECK_DIRECTORY);
+    assert.ok(before);
+    assert.ok(!fs.existsSync(directory) || fs.readdirSync(directory).length === 0);
+    let first;
+    for (let i = 0; i < 2; i++) {
+      const world = await purchaseWorld(t, { dataDirectory: live, stewardTag: STEWARD });
+      assert.equal(world.transfers.include(transfer), hash);
+      const started = await world.start();
+      assert.deepEqual(lock(), before);
+      const files = fs.readdirSync(directory);
+      assert.equal(files.length, 1);
+      const path = join(directory, files[0]), bytes = fs.readFileSync(path);
+      const record = JSON.parse(bytes.toString('utf8'));
+      assert.equal(record.jobId, jobId);
+      assert.deepEqual(record.payments.map(({ txHash, code }) => ({ txHash, code })), [{ txHash: hash, code: 'delivery-record-missing' }]);
+      const saved = { bytes, ino: fs.statSync(path, { bigint: true }).ino };
+      if (i === 0) first = saved;
+      else assert.deepEqual(saved, first, 'the second start did not replace the review file');
+      await started.close();
+      assert.deepEqual(lock(), before);
+    }
+  });
+
   test('a second start keeps one row, and restoring only the database leaves it even after a read-only replay', async (t) => {
     await stoppedAt('answered');
     replaceJournal({ older: 'committed' });
@@ -355,22 +384,23 @@ else {
     for (const job of orders) add.run(job.padStart(64, '0'), job);
     const listed = [], inspected = [], lines = [];
     t.mock.method(process.stderr, 'write', line => { lines.push(line); return true; });
-    await reviewMissingDeliveries({ db, stopped: () => false, agent: {
+    await reviewMissingDeliveries({ db, stopped: () => false,
       hasRestoredDelivery(job) {
         if (job === 'bad-session') throw new Error('unreadable');
         return job === 'delivered';
       },
-      keepPaymentToCheck(record) {
+      recordReview(record) {
         if (record.jobId === 'bad-list') throw new Error('unreadable');
         if (record.jobId === 'full') return false;
         listed.push(record);
         return true;
       },
-    }, inspectPayment(job) {
-      inspected.push(job);
-      if (job === 'bad-wire') throw new Error('unreadable');
-      return { state: ['none', 'pending', 'ended'].includes(job) ? job : 'completed' };
-    } });
+      inspectPayment(job) {
+        inspected.push(job);
+        if (job === 'bad-wire') throw new Error('unreadable');
+        return { state: ['none', 'pending', 'ended'].includes(job) ? job : 'completed' };
+      },
+    });
     assert.deepEqual(inspected, orders.slice(2));
     assert.deepEqual(listed, [{ jobId: 'missing', txHash: 'missing'.padStart(64, '0'), code: 'delivery-record-missing' }]);
     for (const job of orders.slice(1, 5)) assert.ok(lines.some(line => line.includes(job)));
@@ -384,7 +414,7 @@ else {
     for (let i = 0; i < 1000; i++) add.run(String(i), String(i));
     let read = 0, stopped = false;
     setImmediate(() => { stopped = true; });
-    await reviewMissingDeliveries({ db, stopped: () => stopped, agent: { hasRestoredDelivery() { read++; return true; } } });
+    await reviewMissingDeliveries({ db, stopped: () => stopped, hasRestoredDelivery() { read++; return true; } });
     assert.ok(read > 0 && read < 1000);
     assert.equal(db.inTransaction, false);
   });
@@ -426,6 +456,16 @@ else {
     await w.restart();
     assert.equal(fs.existsSync(join(w.native.dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY)), false);
     assert.deepEqual(w.effects(), ONE_OF_EACH);
+  });
+
+  test('a payment held before the wallet signs has no review entry on restart', async (t) => {
+    const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+    const w = await nativePaymentWorld(t), p = await w.purchase();
+    w.faults.walletSignature = 1;
+    assert.equal((await p.send(p.pay(), { delegated: true })).body.status, 'held');
+    assert.ok(sessionOf(w.dataDirectory, p.jobId).nativeEvidenceWork);
+    await w.restart();
+    assert.equal(fs.existsSync(join(w.dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY)), false);
   });
 
   test('the earlier payment checkpoint without deliveryEvidenceRecord still has its delivery on restart', async (t) => {
