@@ -98,7 +98,6 @@ test('cli main enters write scope for write commands and read-only scope for rea
 
   const observed = [];
   const capture = (name) => ({
-    effect: false,
     operands: name === 'approvals',
     options: name === 'backup' ? ['--output'] : undefined,
     async run() {
@@ -148,7 +147,7 @@ test('cli main without networkProfile stays unselected even when operator key en
   const dir = makeTempDir(t);
   writeFileSync(join(dir, SELLER_CONFIG_FILE), JSON.stringify(makeConfig(dir)));
   let seen = 'unset';
-  const commands = { status: { effect: false, async run() { seen = activeRig(); return 0; } } };
+  const commands = { status: { async run() { seen = activeRig(); return 0; } } };
   assert.equal(await main(['status', '--data-dir', dir], { stderr: silentErr(), commands }), 0);
   assert.equal(seen, undefined);
 });
@@ -173,7 +172,6 @@ test('cli start keeps scope open while an in-flight request drains and refuses l
 
   const commands = {
     start: {
-      effect: true,
       async run() {
         startedGuard = rememberNetwork();
         // Simulated in-flight request awaited before start resolves (as stopHost waits for host.idle/close).

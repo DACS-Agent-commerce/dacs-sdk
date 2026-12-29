@@ -34,7 +34,7 @@ const exactRecord = (value) => plainObject(value, FIELDS) && value.format === FO
 const lockRecord = (at) => ({ format: FORMAT, host: hostname(), process: PROCESS_LEASE_ID, pid: process.pid,
   namespace: PROCESS_NAMESPACE && { ns: PROCESS_NAMESPACE.ns, boot: PROCESS_NAMESPACE.boot, start: PROCESS_NAMESPACE.start }, acquiredAt: at });
 function acquiredAtOrThrow(at) {
-  if (!Number.isSafeInteger(at) || at < 0) throw new TypeError(`seller state lock clock must return a non-negative safe integer, got ${String(at)}`);
+  if (!Number.isSafeInteger(at) || at < 0) throw new TypeError(`seller state lock clock must return a non-negative safe integer, got ${typeof at === 'number' ? at : typeof at}`);
   return at;
 }
 

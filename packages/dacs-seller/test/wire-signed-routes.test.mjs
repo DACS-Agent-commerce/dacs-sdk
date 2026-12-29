@@ -432,7 +432,9 @@ test('the wire context is checked where it is made and where the handler takes i
   const w = await world(t);
   const { binding, signer, journal, store, readCommitmentReceipt } = w.handle.wire;
   const valid = { binding, tp1Network: { connection: () => ({ ...TEST_CONNECTION }) }, signer, effectBoundary: w.effectBoundary, journal, store, ready: () => true, stopped: () => false, now: w.clock, agent: w.agent, requireDelegation: false, readCommitmentReceipt };
+  const storeWith = (reservationAccounting) => ({ ...store, reservationAccounting });
   const wrongKinds = { connection: { tp1Network: { connection: 1 } }, ready: { ready: 'yes' }, now: { now: NOW }, signer: { signer: { claim: seller.claim } }, store: { store: {} },
+    'a store without reservation accounting': { store: storeWith(undefined) }, 'reservation accounting without reserveAccounted': { store: storeWith({}) },
     agent: { agent: {} }, continuationEvidence: { agent: { transportAgreementOf: () => null } }, readCommitmentReceipt: { readCommitmentReceipt: 'reader' },
     requireDelegation: { requireDelegation: 'no' }, binding: { binding: null }, journal: { journal: undefined },
     'a signer without the read-only role': { signer: { claim: seller.claim, sign: seller.signBytes } }, 'no effect boundary': { effectBoundary: undefined },

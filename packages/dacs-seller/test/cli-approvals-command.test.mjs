@@ -223,7 +223,7 @@ test('a second approvals abort for the same job refuses approval_abort_already_r
 
 test('approvals list reaches its command with the operand list, listing publish still dispatches as one two-word command, and init or listing publish given a further word exits 2 before any file opens', async (t) => {
   const dataDirectory = privateDirectory(t), calls = [];
-  const entry = (name, operands) => ({ run: async (input) => { calls.push([name, input.operands, input.dataDirectory]); }, effect: false, ...(operands ? { operands: true } : {}) });
+  const entry = (name, operands) => ({ run: async (input) => { calls.push([name, input.operands, input.dataDirectory]); }, ...(operands ? { operands: true } : {}) });
   const commands = { init: entry('init'), 'listing publish': entry('listing publish'), approvals: entry('approvals', true) };
   const run = async (...words) => {
     const stdout = sink(), stderr = sink();

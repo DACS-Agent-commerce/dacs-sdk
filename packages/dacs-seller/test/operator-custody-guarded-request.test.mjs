@@ -102,12 +102,12 @@ test('the custody wallet built with a transport tells callers it checks authoriz
 test('a request whose authorize refuses after the operator approved it signs nothing', async () => {
   const events = [];
   const wallet = await openSeller(events);
-  const before = globalThis[STATE_NAME].signatures;
+  const signedBefore = globalThis[STATE_NAME].signatures;
   const answer = await wallet.request(signMessage, { authorize: () => { events.push('authorization'); return 'TEST withdrawn'; } });
   assert.equal(answer.success, false);
   assert.equal(answer.error.code, 'internal_error');
   assert.deepEqual(events, ['approval', 'authorization'], 'authorize ran once, after the approval');
-  assert.equal(globalThis[STATE_NAME].signatures, before, 'nothing was signed');
+  assert.equal(globalThis[STATE_NAME].signatures, signedBefore, 'nothing was signed');
 });
 
 test('an approved write whose broadcast a stop refused after the broadcast-started marker is settled unknown, and no record written after the marker releases its hold', async () => {
@@ -128,8 +128,8 @@ test('an approved write whose broadcast a stop refused after the broadcast-start
 
 test('a request whose authorize allows it is signed', async () => {
   const wallet = await openSeller();
-  const before = globalThis[STATE_NAME].signatures;
+  const signedBefore = globalThis[STATE_NAME].signatures;
   const answer = await wallet.request(signMessage, { authorize: () => true });
   assert.equal(answer.success, true);
-  assert.equal(globalThis[STATE_NAME].signatures, before + 1);
+  assert.equal(globalThis[STATE_NAME].signatures, signedBefore + 1);
 });

@@ -140,6 +140,9 @@ test('a clock value that is not a non-negative safe integer is refused before an
     await assert.rejects(acquireSellerStateLock(dir, { now: () => value }), { name: 'TypeError', message: /non-negative safe integer/ }, name);
     assert.deepEqual(await readdir(dir), [], name);
   }
+  const dir = await directory(t);
+  await assert.rejects(acquireSellerStateLock(dir, { now: () => 1.5 }), { message: /got 1\.5$/ });
+  await assert.rejects(acquireSellerStateLock(dir, { now: () => 'TEST-clock' }), { message: /got string$/ });
 });
 
 test('a lock taken with a whole-number clock value records it and is read back as held', async t => {
@@ -357,10 +360,10 @@ test('a release whose removal failed keeps the lock and succeeds when called aga
 
 test('a release whose directory sync failed syncs the directory again when called again', async t => {
   const dir = await directory(t), lock = await acquireSellerStateLock(dir);
+  const real = fs.fsyncSync;
   faultOnce(t, 'fsyncSync', isDirectory);
   assert.throws(() => lock.release(), { code: 'EIO' });
   assert.equal(await exists(lock.path), false);
-  const real = fs.fsyncSync;
   let directorySyncs = 0;
   fs.fsyncSync = function (fd) { if (isDirectory(fd)) directorySyncs++; return real.call(this, fd); };
   syncBuiltinESMExports();

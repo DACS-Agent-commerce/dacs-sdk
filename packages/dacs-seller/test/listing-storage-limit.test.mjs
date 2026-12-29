@@ -145,7 +145,7 @@ test('listing publish refuses a Listing over the storage limit before it stores 
   const publishWith = async (category) => {
     writeConfig(dataDirectory, { ...config, listing: { ...config.listing, category } });
     const stdout = sink(), stderr = sink();
-    const status = await main(['listing', 'publish', '--data-dir', dataDirectory], { stdout, stderr, identity, commands: { 'listing publish': { run, effect: true } } });
+    const status = await main(['listing', 'publish', '--data-dir', dataDirectory], { stdout, stderr, identity, commands: { 'listing publish': { run } } });
     assert.deepEqual([status, stdout.text], [1, '']);
     return JSON.parse(stderr.text);
   };
