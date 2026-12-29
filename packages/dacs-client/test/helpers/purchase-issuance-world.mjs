@@ -136,6 +136,16 @@ export async function issuanceWorld(t, { keyless = false, restored = false, call
   const protocol = client.createProtocolPurchases(config);
   const read = (overrides = {}) => client.readPurchaseIssuance({ protocol, accountId, operationId, ...overrides });
   const pay = (op = structuredClone(world.operation)) => protocol.readIssued(op, { forPayment: true });
+  // Rebuild both readers over the saved journal without staging another order.
+  async function readFrom(journal, walletJournal = journal) {
+    const sourceCapability = createDevnetAgreementTransport({ boundary: readOnlyBoundary, expected, journal, fetchImpl: node.fetch, transportOwner: owner });
+    try {
+      const walletAgreement = { ...config.dacsProtocol.walletAgreement, journal: walletJournal, sourceCapability };
+      const dacsProtocol = { ...config.dacsProtocol, walletAgreement, nativeAgreementPayment: sourceCapability };
+      const reader = client.createProtocolPurchases({ ...config, dacsProtocol });
+      return [await read({ protocol: reader }), await reader.readIssued(structuredClone(world.operation), { forPayment: true })];
+    } finally { sourceCapability.close(); }
+  }
   const proof = { agreementCreate: { status: 'on-chain', txHash: hash, nonce }, payment: { status: 'never-issued' } };
   const gate = { status: 'readback-only', noResend: true, records: [{ status: 'finalized', observation: 'native-read-visible',
     hash, nonce, agreementHash, wallet, jobId, operationId, purchaseId: operationId }] };
@@ -159,5 +169,5 @@ export async function issuanceWorld(t, { keyless = false, restored = false, call
     rows.set(key, old);
     return { ...keys, key, old };
   }
-  return Object.assign(world, { journal, read, pay, proof, gate, protocol, config, nativeKey, intentKey, walletKey: walletLaneKey(lane), planId, callKey, earlier });
+  return Object.assign(world, { journal, read, pay, readFrom, proof, gate, protocol, config, nativeKey, intentKey, walletKey: walletLaneKey(lane), planId, callKey, earlier });
 }

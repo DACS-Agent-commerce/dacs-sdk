@@ -863,6 +863,31 @@ test('an ended signed CREATE stays held beside a committed replacement, and its 
   assert.deepEqual(await w.planOf(id), ended);
 });
 
+const { issuanceWorld } = await import('./helpers/purchase-issuance-world.mjs');
+
+async function saveOtherOrder(t, w) {
+  const b = await issuanceWorld(t, { restored: true, jobId: '01M5YKPJG0248H248H248H248J' });
+  assert.notEqual(b.operation.terms.buyer.wallet, w.buyer.address);
+  assert.equal(b.rows.has(b.callKey), false);
+  for (const [key, row] of b.rows) await w.journal.put(key, row);
+  return b;
+}
+
+test('a retired signed CREATE leaves another wallet readable for issuance and Pay across restart', async t => {
+  const stopped = await signedStop(t, 'wallet'), { w, id, key, wallet, hash, plan } = stopped;
+  await passOwnWindow(stopped);
+  assert.deepEqual(await w.retire(id), { retired: true });
+  assert.deepEqual((await w.planOf(id)).retirement, { reason: 'signed-create-ended', proof: { hash, nonce: plan.nonce, neverExecuted: true } });
+  assert.equal(await w.journal.get(wallet), null);
+  assert.equal(JSON.parse((await w.journal.get(key)).contentJson).to, plan.nativeAddress);
+  const b = await saveOtherOrder(t, w), saved = await w.journal.entries();
+  assert.deepEqual(await b.readFrom(w.journal), [b.proof, b.gate]);
+  w.reopen();
+  assert.deepEqual(await b.readFrom(w.journal), [b.proof, b.gate]);
+  assert.deepEqual(await w.journal.entries(), saved);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts, b.node.broadcasts], [1, 0, 0]);
+});
+
 test('a wallet copy alone closes at an unused number only after the full window across restart', async t => {
   const { w, id, plan, wallet, intent } = await signedStop(t, 'wallet');
   await assert.rejects(w.retire(id), heldCreate);

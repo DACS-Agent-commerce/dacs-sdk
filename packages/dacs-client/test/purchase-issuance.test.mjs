@@ -279,6 +279,25 @@ test('each buyer reads an order with another buyer on the same journal', async t
   }
 });
 
+test('only an exact null on another wallet lane leaves both reads open', async t => {
+  const { a, b } = await twoBuyers(t);
+  for (const row of [undefined, {}, false, '', { stage: 'unknown' }]) {
+    a.rows.set(a.walletKey, row);
+    await held(b);
+  }
+  a.rows.set(a.walletKey, null);
+  await readable(b);
+  await held(a);
+  for (const key of [a.walletKey + 'extra', a.walletKey.replace(a.operation.terms.buyer.wallet, 'invalid'),
+    b.walletKey.replace(b.operation.terms.buyer.wallet, b.operation.terms.buyer.wallet.toUpperCase())]) {
+    a.rows.set(key, null);
+    await held(b);
+    a.rows.delete(key);
+  }
+  b.rows.set(b.callKey.slice('sr2/wallet/'.length), b.rows.get(b.callKey));
+  await held(b);
+});
+
 test('a malformed scoped call from another buyer holds both reads', async t => {
   const { a, b } = await twoBuyers(t), called = a.rows.get(a.callKey);
   const closed = { stage: 'key-closed', requestHash: called.requestHash };

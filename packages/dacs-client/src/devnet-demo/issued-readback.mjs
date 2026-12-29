@@ -201,6 +201,13 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
       }
       const tx = row?.signedTransaction, c = tx?.content;
       if (![walletKey, nativeKey, intentKey].includes(key)) {
+        // Signed CREATE retirement clears only the wallet lane. Its call and intent still need their own checks.
+        if (isWalletLaneKey(key) && row === null) {
+          const address = normalizeDemosAddress(JSON.parse(key.slice(key.indexOf('[')))[2]);
+          if (address === normalizeDemosAddress(wallet) || key !== walletLaneKey(walletLane({ ...pins, address }))
+            || await journal.get(key) !== null) return null;
+          continue;
+        }
         if (key.startsWith('devnet/native-') || isWalletLaneKey(key) || tx) {
           if (!c?.from || !Number.isSafeInteger(c.nonce) || tx.hash !== row.hash || row.hash === hash || c.data?.[1]?.data?.jobId === jobId) return null;
           if (c.from === wallet && row.stage === 'failed') {
