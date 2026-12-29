@@ -24,6 +24,16 @@ const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');
 const response = value => jsonResponse(ok(value));
 
 // The buyer's account in full: an Agreement CREATE for each order, then the transfer.
+// The fields a later read of a finalized write may change: the receipt's observedAt, and inside its write proof
+// nativeRead.observedAt with the finalityProofHash over that read.
+const withoutObservationTime = ({ bytes, ...row }) => row.facts.receipt === undefined ? row : { ...row, facts: { ...row.facts,
+  receipt: JSON.parse(JSON.stringify(row.facts.receipt), function (key, value) {
+    if (key === 'observedAt') return undefined;
+    if (key !== 'value' || this.kind !== 'demos-bft-write-proof-v1') return value;
+    const { finalityProofHash, nativeRead: { observedAt, ...nativeRead }, ...proof } = JSON.parse(Buffer.from(value, 'base64url'));
+    return { ...proof, nativeRead };
+  }) } };
+
 async function twoOrders(t, { priceDem, startHost } = {}) {
   const agreements = new Map(), wallet = [];
   let artifacts, journal, room, pins, tick, paidAt, markTime, sellerAt;
@@ -277,6 +287,7 @@ test('a late amount mismatch holds until the exact transfer pays the second orde
     assert.equal(answer.body.delivery?.status, 'delivered', JSON.stringify(answer.body));
     assert.equal(answer.body.settlementId, 'demos:' + f.txHash);
     remove();
+    const earlier = orderRows(dataDirectory, [paid]);
     copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
     await r.restart();
     f.reads(true);
@@ -284,6 +295,8 @@ test('a late amount mismatch holds until the exact transfer pays the second orde
     let saved;
     await f.afterHour(() => { saved = orderRows(dataDirectory, [paid]); });
     assert.ok(saved.length > 0 && saved.every(row => !row.archived));
+    assert.notDeepEqual(saved, earlier);
+    assert.deepEqual(saved.map(withoutObservationTime), earlier.map(withoutObservationTime));
     assert.ok((await f.proof(other)).digest);
     assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
     r.clock.advance(HOUR);
