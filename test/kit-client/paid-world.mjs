@@ -211,7 +211,7 @@ async function openBuyer(t, world) {
  * `receiptFeeCeilings` replaces what the seller reserves for fees; the buyer refuses to pay a fee above that reservation.
  * With `network` (own-network-world.mjs) both parties run on that private network, and the caller has set the clock to T0.
  */
-export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings, network = null }) {
+export async function createPaidWorld(t, { seams, refused = false, receiptFeeCeilings, network = null, sellerApproval }) {
   const root = await mkdtemp(join(tmpdir(), 'paid-world-'));
   t.after(() => rm(root, { force: true, recursive: true }));
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
@@ -221,7 +221,7 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
   const nativeSignatures = [], signedTransactions = [];
   const world = await purchaseWorld(t, { network,
     config: (config) => ({ ...config, ...network?.config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
-      ...(receiptFeeCeilings && { receiptFeeCeilings }) }),
+      ...(receiptFeeCeilings && { receiptFeeCeilings }), ...(sellerApproval && { sellerApproval }) }),
     onSigned(tx) {
       signedTransactions.push(structuredClone(tx));
       if (tx.content.type === 'native') nativeSignatures.push(tx.hash);
