@@ -150,6 +150,8 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         };
         try {
           await look(key, row, { charge, read: waiting ? undefined : read, progress() { progressed = true; },
+            // Give the first locked read its own turn without cancelling an existing retry delay.
+            handoff() { if (!retry) asked = false; },
             afterOrders(work) { filings.push(work); } });
         } catch { failed = !signal.aborted; /* A busy lock or incomplete proof leaves this order held. */ }
         if (progressed) retries.delete(key);

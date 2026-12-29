@@ -261,8 +261,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       const lockNext = { hash: tx.hash, fresh };
       if (!isDeepStrictEqual(row.commitmentClose.lockNext, lockNext)) {
         await journal.put(key, { ...row, commitmentClose: { ...row.commitmentClose, lockNext } });
+        if (fresh) turn.handoff();
       }
-      turn.progress();
     };
     const preflight = async (work, onTimeout) => {
       try { return await turn.read(work, onTimeout); }
@@ -279,7 +279,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     const proof = (sent, record, checkpoint, timeoutJournal) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
       onListing: checkpoint && (point => { if (!listings.has(tx.hash)) listings.set(tx.hash, point); }),
       closingBlock: stale() ? undefined : row.commitmentClose.closingBlock,
-      timeoutJournal, turnDeadline: turn.turnDeadline, resetWindow: direct() && row.commitmentClose.lockNext.fresh,
+      timeoutJournal, turnDeadline: turn.turnDeadline, onAdvance: turn.progress, resetWindow: direct() && row.commitmentClose.lockNext.fresh,
       checked: row.commitmentClose.checked, save: record, checkpoint }, turn.signal);
     const checkpoint = status => checked => recheck(async () => {
       await save({ checked });

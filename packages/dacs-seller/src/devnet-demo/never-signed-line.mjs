@@ -465,7 +465,7 @@ export function createNeverSignedProof({ journal, artifactJournal, pins, address
 // A known, authenticated CREATE closed to every sender. The caller has persisted
 // the mark before entering here and saves the closing block before the proof.
 // This proof trusts the single node configured by the operator.
-export async function closedCommitmentProof({ chain, pins, address, tx, referenceBlock, closingBlock, sent, save, checked, checkpoint, unpaid, timeoutJournal, turnDeadline, resetWindow, onListing }, stop) {
+export async function closedCommitmentProof({ chain, pins, address, tx, referenceBlock, closingBlock, sent, save, checked, checkpoint, unpaid, timeoutJournal, turnDeadline, resetWindow, onListing, onAdvance }, stop) {
   const timeout = AbortSignal.timeout(PROOF_DEADLINE_MS);
   const signal = stop ? AbortSignal.any([timeout, stop]) : timeout;
   signal.throwIfAborted();
@@ -488,7 +488,7 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
   if (!Number.isSafeInteger(reference) || reference < 0) return wait('missing reference block');
   try {
     timeoutProgress = timeoutJournal && !checkpoint && !unpaid && closingBlock
-      ? await takeWindow(timeoutJournal, 'commitment', hash, closingBlock, reference, timeout, turnDeadline) : undefined;
+      ? await takeWindow(timeoutJournal, 'commitment', hash, closingBlock, reference, timeout, turnDeadline, onAdvance) : undefined;
     if (resetWindow && timeoutProgress) timeoutProgress.previous = undefined;
     const connection = await reads.connection();
     const bound = async () => {

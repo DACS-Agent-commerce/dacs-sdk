@@ -97,3 +97,67 @@ test('a different row at the locked restart is left intact for the next pass', a
   held(s);
   assert.equal(artifacts.get(first.key).commitmentClose.closingBlock.number, 117);
 });
+
+test('only a longer saved scan resets the growing delay between locked timeouts', async t => {
+  const expire = deadline(t), s = shop(0, true), { node, first, artifacts } = s;
+  const window = () => artifacts.get('dacs/locked-window/v1/commitment/' + first.hash);
+  let now = 0;
+  const sweep = s.open(() => now);
+  const check = async (minute, reads) => {
+    now = minute * 60_000;
+    const locks = node.locks;
+    await sweep();
+    held(s);
+    assert.equal(node.locks > locks, reads, 'wallet lock at minute ' + minute);
+  };
+  await sweep();
+  node.head = 117;
+  node.editBlock = (_, locked) => { if (locked) expire(); };
+  await check(0, true);
+  assert.equal(window().consumed, true);
+  await check(1, false);
+  await check(2, true);
+  await check(5, false);
+
+  // The first complete scan advances the boundary. Repeating it adds no blocks.
+  node.editBlock = undefined;
+  node.onRead = (locked, options) => {
+    if (locked && !options.body) {
+      expire();
+      options.signal.throwIfAborted();
+    }
+  };
+  await check(6, true);
+  assert.equal(window().prefix.last.number, 99);
+  await check(7, true);
+  assert.equal(window().prefix.last.number, 99);
+  await check(8, false);
+  node.onRead = undefined;
+  now = 9 * 60_000;
+  await sweep();
+  assert.equal(s.held().state, 'free');
+});
+
+test('handing a timed-out preflight to the locks preserves an existing delay', async t => {
+  const expire = deadline(t), s = shop(0, true), { node } = s;
+  let now = 0;
+  const sweep = s.open(() => now);
+  await sweep();
+  await sweep(); // Same head, so the first retry is due in two minutes.
+  now = 120_000;
+  node.head = 117;
+  node.editBlock = (_, locked) => { if (!locked) expire(); };
+  await sweep();
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(s.artifacts.get(s.first.key).commitmentClose.lockNext.fresh, true);
+  held(s);
+  node.editBlock = undefined;
+  const locks = node.locks;
+  now += 180_000;
+  await sweep();
+  held(s);
+  assert.equal(node.locks, locks);
+  now += 60_000;
+  await sweep();
+  assert.equal(s.held().state, 'free');
+});

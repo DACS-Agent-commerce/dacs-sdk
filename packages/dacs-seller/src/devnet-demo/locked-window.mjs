@@ -3,7 +3,7 @@ import { randomUUID } from 'node:crypto';
 // Take one timeout under the publication lock before the first chain read.
 // A crash or any non-timeout failure then costs a full fresh scan. This row
 // contains no top-level transaction hash, approval, disposition or send right.
-export async function takeWindow(journal, role, hash, close, reference, deadline, turnDeadline) {
+export async function takeWindow(journal, role, hash, close, reference, deadline, turnDeadline, onAdvance) {
   if (!journal?.put || !journal.get) return;
   const keyFor = name => 'dacs/locked-window/v1/' + name + '/' + hash;
   const key = keyFor(role);
@@ -40,7 +40,10 @@ export async function takeWindow(journal, role, hash, close, reference, deadline
       return (deadline.aborted && cause === deadline.reason) ||
         (turnDeadline?.aborted && cause === turnDeadline.reason);
     },
-    save: replace,
+    async save(value) {
+      await replace(value);
+      if (onAdvance && value.prefix.last.number > (this.previous?.prefix?.last?.number ?? reference)) onAdvance();
+    },
     // A finished scan keeps its own rules for saving: only a deadline does, and never beside another failure.
     completed(scan) { finished = scan; },
     async interrupted(errors) { await finished?.interrupted(errors); },
