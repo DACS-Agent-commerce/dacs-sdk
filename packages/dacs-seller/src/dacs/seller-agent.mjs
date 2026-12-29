@@ -2599,8 +2599,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
             settlementId: work.intake.settlementId, paidSession: row, consumed: consumedHere });
           // The sweep's initial read has no job lock. Take it only for the report
           // check and refuse a changed snapshot of the purchase we just read.
+          // Another pass may have kept or rejected the report meanwhile. That alone is no other purchase, and this check uses its text.
           const valid = locked || work.reportDraft === undefined ? await check(session) : await durable.withJob(jobId, (current) => {
-            if (!current || sessionFingerprint(current) !== sessionFingerprint(session)) return false;
+            if (!current?.nativeEvidenceWork || sessionFingerprint({ ...current,
+              nativeEvidenceWork: { ...current.nativeEvidenceWork, reportDraft: work.reportDraft } }) !== sessionFingerprint(session)) return false;
             sessions.set(jobId, current);
             return check(current);
           });

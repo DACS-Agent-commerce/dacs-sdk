@@ -558,7 +558,8 @@ test('a paid delivery held by a report module that changes its answer between tw
   assert.match(told[0], new RegExp(`open order deliverable check failed.*"jobId":"${w.s.jobId}"`));
 
   // The check of a repeated commitment request asks the module once, which does not show that it answers the same text again.
-  w.advance(OPEN_CHECK_EVERY_MS);
+  // The wait for the legacy payment's lease already passed the time one check stands for. A second wait would end the session.
+  assert.ok(PAST_LEASE_MS >= OPEN_CHECK_EVERY_MS);
   const commitments = DACS_SELLER_HTTP_PATHS.commitments;
   const repeated = await w.command(w.s, { route: commitments, requestId: 'TEST-commitment-again', payload: await w.payload(w.s, commitments) }), asked = calls;
   assert.equal(repeated.status, 200, repeated.text);
