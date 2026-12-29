@@ -5,7 +5,7 @@ import { once } from 'node:events';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import Database from 'better-sqlite3';
-import { closeAt, overAt, slowNode, evidenceSeller, openEvidenceJournal } from './helpers/evidence-replacement-world.mjs';
+import { assertReplacementReads, closeAt, overAt, slowNode, evidenceSeller, openEvidenceJournal } from './helpers/evidence-replacement-world.mjs';
 import { evidenceOf, evidenceAdapter, evidenceChain, memoryJournal } from '../../dacs-client/test/helpers/evidence-write-chain.mjs';
 import { createPaymentAskTurns } from '../src/dacs/payment-ask-turns.mjs';
 
@@ -482,21 +482,37 @@ for (const [copies, ended, old, budgets] of [
       if (before.length === copies) assert.deepEqual(measured.slice(1, 3), [Number(complete && !ended), 0]);
       if (!complete) continue;
       assert.equal(measured[5], copies);
-      const ask = calls.findIndex(c => c.message === 'approval');
-      for (const phase of [calls.slice(0, ask), calls.slice(ask + 1)]) for (const hash of hashes) {
-        for (const message of ['getTransactionStatus', 'getTxByHash']) {
-          assert.ok(phase.some(c => c.message === message && c.data.hash === hash), `${message} for ${hash}`);
-        }
-      }
-      assert.equal(calls.slice(ask).filter(c => c.message === 'getTransactionHistory').length, 0);
+      assertReplacementReads(calls, hashes);
     }
     if (held) {
       assert.match(s.order('a').error.message, /stays held on every check/);
       // Outside the slow clock the same node can finish the reads within the deadline.
+      calls.length = 0;
+      s.approval.script.push(() => { calls.push({ message: 'approval' }); });
       assert.equal(await s.ask(), 'submitted');
       assert.equal(marks(db).length, copies);
+      assertReplacementReads(calls, hashes);
       assert.deepEqual(s.counts(), counts(copies + 1, 1));
     }
+  });
+}
+
+// The four rows that hold at 2 s.
+for (const [ended, old] of [[false, false], [true, false], [false, true], [true, true]]) {
+  test(`3 copies, last ${ended ? 'ended' : 'live'}, ${old ? 'legacy' : 'current'} marks, held at 2000 ms per read go on with one send at 1400 ms`, async t => {
+    const { s, db, node, hashes, calls, claim } = await order(t, 3, ended, 2_000);
+    if (old) legacyMarks(db);
+    for (let turn = 1; turn <= 4; turn++) {
+      assert.equal((await claim()).answer, HELD);
+      assert.deepEqual(s.counts(), counts(3));
+    }
+    node.readMs = 1_400;
+    assert.equal((await claim()).answer, 'submitted');
+    assert.equal(marks(db).length, 3);
+    assertReplacementReads(calls, hashes);
+    assert.deepEqual(s.counts(), counts(4, 1));
+    assert.equal(await s.ask(), 'recorded');
+    assert.deepEqual(s.counts(), counts(4, 1));
   });
 }
 
