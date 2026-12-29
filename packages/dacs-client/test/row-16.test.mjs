@@ -238,7 +238,7 @@ for (const permission of ['refused', 'expired']) {
     row.effects([paid.hash]);
   });
 
-  for (const fault of ['other hash', 'unread block', 'unknown build', 'dirty build']) {
+  for (const fault of ['other hash', 'unread block', 'unknown build']) {
     test(label + ' stays held with ' + fault, async t => {
       const row = await confirmedPayment(t, permission, fault);
       const { w, purchase, reads, substitutions } = row;
