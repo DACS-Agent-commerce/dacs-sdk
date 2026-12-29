@@ -1641,6 +1641,41 @@ async function checkReplacement(w, journal, txHash, finishWait) {
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
 }
 
+// The reader can report never-executed without returning a reusable block proof.
+test('a saved confirmation wait covers lane recovery and replacement after reopen', async t => {
+  const w = wallet(t);
+  let at = 1_800_000_000_000;
+  const now = () => at, firstJournal = w.open({ now });
+  w.faults.broadcast.push('drop');
+  const { txHash } = await firstJournal.anchorEvidence(w.input());
+  const original = JSON.parse(w.calls.broadcast[0]), canSend = evidenceResendCheck(firstJournal);
+  assert.equal(canSend(original), false);
+  at += 600_000;
+  assert.equal(canSend(original), true);
+  assert.equal(canSend({ ...original, signature: null }), false);
+  firstJournal.close();
+  const db = new DatabaseSync(w.path);
+  try {
+    db.prepare('INSERT OR REPLACE INTO journal_meta (key,value) VALUES (?,?)').run(
+      'confirmation-wait:' + txHash, JSON.stringify({ count: 0, lastAt: at, code: 'confirm_rejected' }));
+  } finally { db.close(); }
+  const journal = w.open({ now });
+  t.after(() => journal.close());
+  assert.equal(evidenceResendCheck(journal)(original), false);
+  w.network.answer = activeFork(7);
+  w.over.add(txHash);
+  assert.equal(w.proofs.has(txHash), false);
+  at += 599_999;
+  await assert.rejects(journal.anchorEvidence(w.input()), { code: 'outcome_unknown', message: /waiting for its next confirmation/ });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1]);
+  at++;
+  w.faults.sign.push({ nonce: 1, signedOver: CHAIN_BOUND('7') });
+  const result = await journal.anchorEvidence(w.input());
+  assert.notEqual(result.txHash, txHash);
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [2, 2]);
+  assert.equal(evidenceResendCheck(journal)(original), false);
+});
+
 test('after reopen proof progresses but the saved wait still covers lane recovery and replacement', async t => {
   const w = wallet(t);
   let at = 1_800_000_000_000;
