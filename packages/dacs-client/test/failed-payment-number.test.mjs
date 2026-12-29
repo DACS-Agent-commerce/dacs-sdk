@@ -2,12 +2,14 @@
 // seller and the node are synthetic, and nothing leaves this machine.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { StatementSync } from 'node:sqlite';
 import './helpers/wire-client-fixture.mjs';
 import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { failureUsesNumber, neverAppliesAgain } from '../src/wallet/reference-block-window.mjs';
 import { nativePaymentContent, nodeTransactionAnswer, signedTransaction as signDemosTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
+import { isPurchaseStoreFailure } from '../src/dacs/purchase-store-failure.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
 
 const standIns = installRetainedReadbackStandIns();
@@ -100,6 +102,34 @@ function afterTheForks(w, then) {
   const value = w.networkInfo;
   Object.defineProperty(w, 'networkInfo', { configurable: true, get() { Object.defineProperty(w, 'networkInfo', { configurable: true, writable: true, value }); then(); return value; } });
 }
+
+test('without a relay close callback, cancel reports unreadable purchase and payment records and can be retried', async t => {
+  const { w, p } = await failedPayment(t);
+  const rows = w.rows(), journal = await w.durable.entries();
+  const unreadable = (name, store, matches) => t.test(name, async t => {
+    const proofRead = w.counters.identityReads + 2;
+    const cause = new Error(name), get = store.get;
+    const read = t.mock.method(store, 'get', function (...args) {
+      if (matches(this, w.counters.identityReads >= proofRead)) throw cause;
+      return get.apply(this, args);
+    });
+    try {
+      await assert.rejects(cancel(w, p), error => isPurchaseStoreFailure(error) && error.code === 'purchase_store_failed'
+        && error.cause === cause && /wallet remain held/.test(error.message), name);
+    } finally { read.mock.restore(); }
+    assert.equal(w.rows(), rows, name);
+    assert.deepEqual(await w.durable.entries(), journal, name);
+    assert.deepEqual([w.operation(p).status, w.sends()], ['payment_uncertain', 0], name);
+  });
+  await unreadable('first purchase read', StatementSync.prototype, row => row.sourceSQL.includes('FROM operations WHERE id = ? AND account_id = ?'));
+  await unreadable('first payment read', w.coordinates, () => true);
+  // The failure proof reads the saved failure and checks for a competing owner after settlement.
+  await unreadable('saved failure', w.coordinates, (_, proof) => proof);
+  await unreadable('failure owner', StatementSync.prototype, (row, proof) => proof && row.sourceSQL.includes('WITH named (id)'));
+  await ends(w, p, 'the records are readable again');
+  await w.handOff('TEST-next-after-cancel', { createNonce: w.chainNonce });
+  assert.equal(w.sends(), 0);
+});
 
 test('cancel keeps a failed payment held if settlement or its domain check cannot read the coordinates', async t => {
   const { w, p } = await failedPayment(t);
