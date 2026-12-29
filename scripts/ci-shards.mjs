@@ -139,6 +139,7 @@ export const WEIGHTS = {
     "commitment-close-host.test.mjs": 72,
     "commitment-close-window.test.mjs": 4,
     "commitment-close.test.mjs": 11,
+    "commitment-lock-restart.test.mjs": 3,
     "confirmation-clock-repair.test.mjs": 2.8,
     "confirmation-reservation.test.mjs": 1,
     "confirmation-wait.test.mjs": 1,
