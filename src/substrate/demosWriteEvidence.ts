@@ -110,10 +110,14 @@ export function demosReceiptMatchesProjection(
 ): boolean {
   const expected = canonicalize(receipt);
   if (canonicalize(projection) === expected) return true;
-  if (!demosFinalityProofMatches({ hash: savedHash }, fresh)) return false;
-  const proof = JSON.parse(Buffer.from(projection.evidence.value, "base64url").toString("utf8"));
-  const value = Buffer.from(canonicalize({ ...proof, finalityProofHash: savedHash })).toString("base64url");
-  return canonicalize({ ...projection, evidence: { ...projection.evidence, value } }) === expected;
+  const proof: DemosAnchorReceiptProof = JSON.parse(Buffer.from(projection.evidence.value, "base64url").toString("utf8"));
+  if (proof.finalityProofHash !== sha256Hex(fresh) ||
+      !demosFinalityProofMatches({ hash: savedHash }, fresh)) return false;
+  const observedAt = receipt.observedAt;
+  const value = Buffer.from(canonicalize({
+    ...proof, finalityProofHash: savedHash, nativeRead: { ...proof.nativeRead, observedAt },
+  })).toString("base64url");
+  return canonicalize({ ...projection, observedAt, evidence: { ...projection.evidence, value } }) === expected;
 }
 
 function nonEmpty(value: unknown): value is string {

@@ -22,6 +22,9 @@ for (const [index, target] of ['payment evidence', 'Deliverable', 'delivery evid
     const saved = structuredClone(effects());
     const [create] = saved.sources[index];
     const { blockNumber } = w.node.inclusion(create);
+    const receiptBytes = () => JSON.stringify(w.retain().journals[0].find(([, row]) => row.hash === create)?.[1].receipt);
+    const savedReceipt = receiptBytes(), savedAnswer = p.storedPaymentAnswer();
+    assert.ok(savedReceipt && savedAnswer);
     const before = structuredClone(w.node.retain().blocks[blockNumber]);
     assert.deepEqual(before.validation_data.signatures, { a: 'one', b: 'two' });
     await w.restart();
@@ -32,6 +35,9 @@ for (const [index, target] of ['payment evidence', 'Deliverable', 'delivery evid
     for (let attempt = 0; attempt < 2; attempt++) {
       const answer = await p.send(hash, { delegated: true });
       replies.push([answer.status, answer.body.error ?? answer.body.status, answer.body.delivery?.status]);
+      assert.deepEqual(replies.at(-1), [200, 'payment-evidenced', 'delivered']);
+      assert.equal(receiptBytes(), savedReceipt);
+      assert.equal(p.storedPaymentAnswer(), savedAnswer);
       assert.deepEqual(effects(), saved);
       assert.deepEqual([w.evidenceCreates(p), w.deliverableWrites(p), w.deliveryEvidenceWrites(p)], [1, 1, 1]);
     }

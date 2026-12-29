@@ -34,7 +34,6 @@ for (const target of ['control', ...kinds]) {
     if (target !== 'control') assert.equal(changed.size, 1, 'the same block was read before and after the addition');
     assert.ok(sends.every(n => n <= 1), 'each transaction was sent at most once');
     assert.ok(world.nativeSignatures.length <= 1, 'at most one native payment signature');
-    if (target === 'control' || record.success) assertDeliveredOnce(purchase);
-    else assert.equal(record.success, false, 'the bounded purchase stopped without reporting delivery');
+    assertDeliveredOnce(purchase);
   });
 }

@@ -6,8 +6,8 @@ import { sharedPurchaseNode } from './shared-purchase-node.mjs';
 
 // The shared purchase node puts all applied transactions in block 1. Close
 // and reopen the buyer's database, journal and service over the same files.
-for (const grow of [false, true]) {
-  test(`restart after payment with ${grow ? 'one more signature' : 'unchanged signatures'}`, async (t) => {
+for (const grow of [0, 1, 2]) {
+  test(`restart after payment with ${['unchanged signatures', 'one more signature', 'two more signatures'][grow]}`, async (t) => {
     const node = sharedPurchaseNode(), fetch = node.fetch, reads = [];
     let restarted = false;
     node.fetch = async (url, init) => {
@@ -17,6 +17,7 @@ for (const grow of [false, true]) {
       const body = await answer.json(), block = body.response;
       const signatures = { a: 'one', b: 'two' };
       if (grow && restarted) signatures.c = 'three';
+      if (grow === 2 && restarted) signatures.d = 'four';
       Object.assign(block.validation_data, { round: 2, signatures });
       reads.push({ restarted, number: block.number, hash: block.hash, signatures });
       return new Response(JSON.stringify(body), { status: answer.status, headers: answer.headers });
@@ -51,11 +52,12 @@ for (const grow of [false, true]) {
     t.diagnostic('OBS ' + JSON.stringify({ grow, afterRestart: later.length, outcomes }));
     assert.ok(later.length > 0);
     assert.ok(later.every(r => r.number === reads[0].number && r.hash === reads[0].hash));
-    assert.deepEqual(later[0].signatures, grow ? { ...reads[0].signatures, c: 'three' } : reads[0].signatures);
+    const added = [{}, { c: 'three' }, { c: 'three', d: 'four' }][grow];
+    for (const read of later) assert.deepEqual(read.signatures, { ...reads[0].signatures, ...added });
     assert.equal(JSON.stringify(receipt(buyer)), saved);
     assert.equal(buyer.approver.seen.length, 0);
     assert.equal(node.broadcasts.filter(tx => tx.content.type === 'native').length, 1);
     assert.equal(node.broadcasts.filter(tx => tx.content.data?.[1]?.metadata?.artifactKind === 'Agreement').length, 1);
-    if (!grow) assert.deepEqual(outcomes.at(-1), ['settled_verified', 'delivery-ready']);
+    assert.deepEqual(outcomes.at(-1), ['settled_verified', 'delivery-ready']);
   });
 }

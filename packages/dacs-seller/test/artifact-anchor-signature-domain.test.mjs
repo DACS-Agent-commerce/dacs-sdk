@@ -129,6 +129,44 @@ test('artifact-anchor active signatureDomain: publish, readRetained, retainedSig
   assert.equal(verdict, 'valid');
 });
 
+test('a seller reopening its commitment keeps the original receipt when one or two signatures arrive', async () => {
+  const ctx = await openDomainAnchor({ networkInfo: activeInfo, signChainId: () => 1337 });
+  const signatures = { a: 'one', b: 'two' };
+  let now = 1800000000000;
+  const reader = signedTransaction => {
+    const f = readbackFixture({ signedTransaction, networkInfo: activeInfo(), adapter: { now: () => now } });
+    Object.assign(f.block.validation_data, { round: 2, signatures: { ...signatures } });
+    return f.adapter;
+  };
+  ctx.f.controls.reader.read = (address, options) => reader(options.signedProjection).read(address, options);
+  ctx.f.controls.reader.verifyReceipt = (input, options) => reader(input.signedProjection).verifyReceipt(input, options);
+  const scope = { logicalAddress: core.finalityCommitmentAddress(JOB), artifactKind: 'FinalityCommitmentRecord' };
+  const artifact = await ctx.f.artifact(JOB);
+  const published = await ctx.open().publish({ ...scope, artifact });
+  assert.equal(published.status, 'present', published.reason);
+  const saved = JSON.stringify(published.receipt);
+  const { rows } = ctx.f.journal;
+  const [key] = [...rows].find(([, row]) => row.receipt?.logicalAddress === scope.logicalAddress);
+  const check = () => ctx.open().verifyReceipt({ ...scope, artifact, receipt: JSON.parse(saved),
+    signedProjection: published.signedProjection, fresh: true });
+  for (const [name, value] of [['c', 'three'], ['d', 'four']]) {
+    rows.set(key, JSON.parse(JSON.stringify(rows.get(key))));
+    signatures[name] = value;
+    now += 1000;
+    const read = await ctx.open().readRetained({ ...scope, fresh: true });
+    assert.equal(read.status, 'present', read.reason);
+    assert.deepEqual(JSON.parse(read.demosEvidence.finalityProof).signatures, signatures);
+    assert.equal(JSON.stringify(read.receipt), saved);
+    assert.equal(JSON.stringify(rows.get(key).receipt), saved);
+    assert.equal(await check(), 'valid');
+  }
+  signatures.b = 'changed';
+  assert.equal(await check(), 'invalid');
+  assert.equal(JSON.stringify(rows.get(key).receipt), saved);
+  assert.equal(JSON.stringify(published.receipt), saved);
+  assert.equal(ctx.walletCalls(), 1);
+});
+
 test('artifact-anchor refuses bare-signed CREATE under active signatureDomain (publish and verifyReceipt)', async () => {
   const ctx = await openDomainAnchor({ networkInfo: () => activeInfo(1337, 0), signChainId: () => null });
   const anchor = ctx.open();
