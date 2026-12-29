@@ -981,11 +981,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // a retained unknown outcome stays fenced for readback.
   const releaseExpiredLeases = async () => { for (const l of [...leases.values()]) if (l.expiresAt <= now() && l.busy === 0 && !l.returning) await stopLease(l); };
   // The caller must call release() once its work under the lease settles; a further release() of the same call counts nothing.
-  const claimLease = async (address) => {
+  const claimLease = async (address, broadcast) => {
     const l = byAddress.get(address);
     const current = () => l && leases.get(l.id) === l && l.expiresAt > now() && !l.releaseRequested && !l.returning && !l.returnFailed;
-    // Even a refused attempt is use. Mark it before yielding to the context read.
-    if (current()) l.used = true;
+    if (current()) {
+      if (broadcast && l.id !== broadcast.leaseId) fail('native_confirmation_required','the exact signed native confirmation is required');
+      // Even a refused attempt on this lease is use. Mark it before yielding to the context read.
+      l.used = true;
+    }
     if (!current() || !sameContext(await context(),l.fence.context) || !current()) fail('network_binding_required','the signature/broadcast connection fence is absent or changed');
     l.busy++;
     let counted = 1;
@@ -2106,9 +2109,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         } catch(error) { if(!l) await fence?.release?.(); throw error; }
       }
       if (phase === 'broadcast') {
-        const { l, release }=await claimLease(address);
+        const { l, release }=await claimLease(address,request);
         try {
-          if(l.id !== request.leaseId || !HASH.test(request.hash ?? '') || l.confirmed?.hash !== request.hash) fail('native_confirmation_required','the exact signed native confirmation is required');
+          if(!HASH.test(request.hash ?? '') || l.confirmed?.hash !== request.hash) fail('native_confirmation_required','the exact signed native confirmation is required');
           // Told here, before the wallet broadcasts, the wallet knows nothing
           // was sent (the SDK reports any broadcastTx refusal as unknown). The
           // broadcast claim below still decides, under the lane lock.

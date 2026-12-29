@@ -29,6 +29,19 @@ for (const kind of ['CREATE', 'payment']) {
   });
 }
 
+test('a late broadcast claim leaves the current unused payment lease returnable', async t => {
+  const { wallet, node, rows } = await relayFixture(t), own = wallet();
+  const previous = await own.lease();
+  assert.deepEqual(await own.give(previous.leaseId), { ended:true });
+  const { tx, transfer } = await own.payment(), { leaseId } = await own.lease(transfer);
+  const before = structuredClone(rows);
+  await assert.rejects(own.claim(previous.leaseId, tx.hash), { code:'native_confirmation_required' });
+  assert.deepEqual(rows, before);
+  assert.deepEqual(await own.give(leaseId), { ended:true });
+  assert.deepEqual(claimRow(rows).claims, []);
+  assert.deepEqual([node.confirms.length, node.broadcasts.length], [0, 0]);
+});
+
 test('only the last 256 proven returns are remembered and a retry leaves a new payment claim alone', async t => {
   const { wallet, rows, journal } = await relayFixture(t), own = wallet();
   const first = await own.lease();
