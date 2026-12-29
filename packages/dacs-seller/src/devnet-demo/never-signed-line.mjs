@@ -97,17 +97,20 @@ const onlyConfirmed = (records, { request: { content }, referenceBlock }, rows) 
 
 // The bounded reads of one proof over the session's own connection, without its fence or its journal lock: an approval can be asked
 // inside a pass that holds them. `call` answers the node's reply as it is, `node` the response of a successful one.
-function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unpaid, observeBlock }) {
+function chainReads({ source, readQualifiedBuild }, { pins, address, signal, unpaid, observeBlock, pending }) {
   const { origin } = new URL(pins.endpoint);
   const withSignal = (options) => ({ ...options, signal: AbortSignal.any([signal, ...(options?.signal ? [options.signal] : [])]) });
   const fetchImpl = (url, options) => source.fetchImpl(url, withSignal(options));
   const fetchBlock = (url, options) => boundedBlockFetch(source, url, withSignal(options));
   const rpc = async (message, data, fetchImpl) => {
-    const reply = await fetchBoundedJson(`${origin}/`, { ...READ_LIMITS, method: 'POST', body: { method: 'nodeCall', params: [{ message, data }] }, expectedOrigin: origin, fetchImpl });
-    if (observeBlock && message === 'getBlockByNumber' && !signal.aborted && reply?.result === 200) {
-      observeBlock(data.blockNumber, reply.response);
-    }
-    return reply;
+    const read = fetchBoundedJson(`${origin}/`, { ...READ_LIMITS, method: 'POST', body: { method: 'nodeCall', params: [{ message, data }] }, expectedOrigin: origin, fetchImpl });
+    if (!observeBlock || message !== 'getBlockByNumber') return read;
+    pending?.add(read);
+    try {
+      const reply = await read;
+      if (!signal.aborted && reply?.result === 200) observeBlock(data.blockNumber, reply.response);
+      return reply;
+    } finally { pending?.delete(read); }
   };
   const call = (message, data) => rpc(message, data, fetchImpl);
   const node = async (message, data, observeHash) => {
@@ -471,7 +474,8 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
   // Refusals and contradictions that a later deadline would hide. Any of them ends the right to save the scan.
   const doubts = [];
   const observeBlock = listingObserver(hash, onListing ?? (timeoutJournal && (point => { observed ??= point; })));
-  const reads = chainReads(chain, { pins, address, signal, unpaid: Boolean(unpaid), observeBlock });
+  const pending = onListing && new Set();
+  const reads = chainReads(chain, { pins, address, signal, unpaid: Boolean(unpaid), observeBlock, pending });
   const create = content.data[1];
   let head;
   // The head sampled after the mark may already have existed when the send ended.
@@ -635,6 +639,8 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
     if (/was not executed|block [0-9]+ lists/.test(detail)) return wait('commitment not proven absent, awaiting readback');
     return wait('chain proof incomplete');
   } finally {
+    // Either preflight scanner can stop on the first failure. The turn still bounds this wait.
+    if (pending) await Promise.allSettled(pending);
     if (observed) await timeoutProgress?.remember(observed);
   }
 }

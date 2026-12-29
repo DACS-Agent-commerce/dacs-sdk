@@ -26,6 +26,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
   const { network, chainIdentity } = pins;
   const lane = nativeWalletLaneKey(pins, owner);
   const history = createEffectHistoryReader(source);
+  const listings = new Map();
   const requireOwnership = () => { if (!stateLock.held()) invalid(); };
 
   async function retained(key, row) {
@@ -235,6 +236,16 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       }
       return;
     }
+    // A busy lane leaves the veto pending. Save it before any further search for this hash.
+    const remember = async () => {
+      requireOwnership();
+      if (!listings.has(tx.hash)) return;
+      const claim = await takeWindow(journal, 'commitment', tx.hash, row.commitmentClose.closingBlock,
+        tx.content.reference_block, turn?.turnDeadline);
+      await claim.remember(listings.get(tx.hash));
+      listings.delete(tx.hash);
+    };
+    if (listings.has(tx.hash)) return turn ? locked(key, remember) : remember();
     if (turn && !turn.read) return;
     // Older confirmation-only closes may have saved reference + 11 before recording their send status.
     const stale = () => kept.confirmationAsked && kept.historyStatus === 'never-transmitted'
@@ -253,22 +264,20 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       }
       turn.progress();
     };
-    let listing;
     const preflight = async (work, onTimeout) => {
       try { return await turn.read(work, onTimeout); }
       finally {
-        // A preflight has no writer. Its caller can carry only a veto into
-        // a separate locked turn, including if the rest of the batch failed.
-        if (listing) await locked(key, async () => {
-          requireOwnership();
-          const claim = await takeWindow(journal, 'commitment', tx.hash, row.commitmentClose.closingBlock,
-            tx.content.reference_block, turn.turnDeadline);
-          await claim.remember(listing);
-        });
+        if (listings.has(tx.hash)) {
+          try { await locked(key, remember); }
+          catch (error) {
+            if (error?.code === 'journal-busy') turn.afterOrders(() => locked(key, remember));
+            throw error;
+          }
+        }
       }
     };
     const proof = (sent, record, checkpoint, timeoutJournal) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
-      onListing: checkpoint && (point => { listing ??= point; }),
+      onListing: checkpoint && (point => { if (!listings.has(tx.hash)) listings.set(tx.hash, point); }),
       closingBlock: stale() ? undefined : row.commitmentClose.closingBlock,
       timeoutJournal, turnDeadline: turn.turnDeadline, resetWindow: direct() && row.commitmentClose.lockNext.fresh,
       checked: row.commitmentClose.checked, save: record, checkpoint }, turn.signal);

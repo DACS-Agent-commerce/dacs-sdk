@@ -557,6 +557,89 @@ for (const pause of ['status', 'save']) test('sweep drains a slow locked ' + pau
   assert.equal(s.held().state, 'held');
 });
 
+for (const close of [210, 600]) test('preflight keeps a late sibling after a failed block, close ' + close, async () => {
+  const s = shop(0, true), { node, first, artifacts } = s;
+  node.head = close;
+  await s.open()();
+  node.head += 17;
+  node.unreadable = 89;
+  node.listedAt = 96;
+  node.onRead = async (locked, options) => {
+    if (!locked && options.body && JSON.parse(options.body).params[0].data.blockNumber === 96) {
+      await new Promise(resolve => setImmediate(resolve));
+    }
+  };
+  await s.open()();
+  const key = 'dacs/locked-window/v1/commitment/' + first.hash;
+  assert.deepEqual(node.blocks.filter(b => b.number === 89 || b.number === 96),
+    [{ number: 89, locked: false }, { number: 96, locked: false }]);
+  assert.equal(artifacts.get(key).witness.prefix.listed.number, 96);
+  assert.equal(artifacts.get(key).prefix, undefined);
+  assert.equal(s.released(), false);
+  delete node.unreadable;
+  delete node.listedAt;
+  delete node.onRead;
+  for (let turn = 0; turn < 4; turn++) await s.open()();
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+});
+
+test('the sweep can stop waiting for a sibling that ignores cancellation', { timeout: 5000 }, async t => {
+  const expire = turnClock(t), s = shop(0, true), { node } = s;
+  node.head = 600;
+  await s.open()();
+  node.head = 617;
+  node.unreadable = 89;
+  const gate = Promise.withResolvers();
+  let interrupted = false;
+  node.onRead = async (locked, options) => {
+    if (locked || !options.body || JSON.parse(options.body).params[0].data.blockNumber !== 96) return;
+    await new Promise(resolve => setImmediate(resolve));
+    expire();
+    interrupted = options.signal.aborted;
+    await gate.promise;
+  };
+  try {
+    await s.open()();
+    assert.ok(interrupted);
+    assert.equal(s.released(), false);
+    assert.equal(s.held().state, 'held');
+  } finally { gate.resolve(); }
+});
+
+for (const staysBusy of [false, true]) test('a busy lane keeps a preflight listing pending, still busy=' + staysBusy, async () => {
+  const s = shop(0, true), { node, first, artifacts } = s;
+  const sweep = s.open(() => 0);
+  node.head = 210;
+  await sweep();
+  node.head = 227;
+  node.listedAt = 96;
+  let busy = 0;
+  node.onLock = () => {
+    if (!staysBusy && busy) return;
+    busy++;
+    throw Object.assign(new Error('wallet lane held'), { code: 'journal-busy' });
+  };
+  await sweep();
+  const key = 'dacs/locked-window/v1/commitment/' + first.hash;
+  assert.ok(busy > 0);
+  assert.equal(s.released(), false);
+  delete node.listedAt;
+  delete node.onLock;
+  if (staysBusy) {
+    assert.equal(artifacts.has(key), false);
+    node.blocks = [];
+    await sweep();
+    assert.deepEqual(node.blocks, [], 'file the veto before starting another proof');
+  }
+  assert.equal(artifacts.get(key).witness.prefix.listed.number, 96);
+  await s.open()();
+  assert.equal(s.held().state, 'held');
+  assert.equal(s.released(), false);
+  assert.equal(s.ended(), undefined);
+});
+
 test('a listing seen only by preflight survives omission on restart', async () => {
   const s = shop(0, true), { node, first, artifacts } = s;
   node.head = 210;
@@ -746,11 +829,12 @@ for (const [size, close] of [['short', 210], ['long', 600]]) for (const [read, a
   });
 }
 
-for (const [source, last] of [
+for (const [source, last, listed] of [
   ['history', 'ambiguous history'], ['history', 'status 404'], ['history', 'body 404'],
   ['history', 'network failure'], ['history', 'block failure'], ['history', 'spent'],
+  ['history', 'spent', true],
   ['status', 'body failure'], ['status', 'other write'], ['body', 'wrong hash'],
-]) test('a locked delivery sees its hash in the used-number ' + source + ' before ' + last, async t => {
+]) test('a locked delivery sees its hash in the used-number ' + source + ' before ' + last + (listed ? ' after a saved listing' : ''), async t => {
   const w = fixture(t, true), blockNumber = 105;
   const sign = text => '0x' + seller.signBytes(Buffer.from(text)).toString('hex');
   // Sign in the seller's member order so the node's answer can be rebuilt all the way to spent.
@@ -761,6 +845,12 @@ for (const [source, last] of [
   const found = source === 'history' ? w.tx : other;
   const row = tx => nodeTransactionAnswer(tx, { blockNumber });
   let reached, history = 0;
+  if (listed) {
+    w.node.listedAt = blockNumber;
+    const key = await w.slow();
+    assert.equal(w.store.get(key).witness.prefix.listed.number, blockNumber);
+    delete w.node.listedAt;
+  }
   w.node.number = 1;
   w.node.editBlock = block => {
     if (block.number === 0) block.hash = pins.chainIdentity;
