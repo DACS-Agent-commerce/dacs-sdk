@@ -988,7 +988,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if (broadcast && l.id !== broadcast.leaseId) fail('native_confirmation_required','the exact signed native confirmation is required');
       // Even a refused attempt on this lease is use. Mark it before yielding to the context read.
       l.used = true;
-    }
+    } else fail('network_binding_required','the signature/broadcast connection fence is absent or changed');
     if (!current() || !sameContext(await context(),l.fence.context) || !current()) fail('network_binding_required','the signature/broadcast connection fence is absent or changed');
     l.busy++;
     let counted = 1;
