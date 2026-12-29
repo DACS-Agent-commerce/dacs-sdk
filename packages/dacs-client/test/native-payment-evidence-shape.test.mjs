@@ -100,6 +100,15 @@ test('`readEvidence` keeps the retained payment projection and payment state on 
     ['a hash that is not of the signed bytes', () => {}, { ...structuredClone(created), content: { ...structuredClone(created.content), amount: 1 } }],
     ['an unrelated node transaction', () => { node.facts.tx = executedAnswer(signedCreate({ TEST: 'other' }, { writer: sellerWriter, logicalAddress: evidenceAddress, artifactKind: 'SettlementEvidence' })); }],
     ['an unconfirmed block', () => { node.facts.block.status = 'pending'; }],
+    ['a signature added between the payment evidence read and receipt check', () => {
+      const proof = { ...node.facts.block.validation_data, round: 2, signatures: { a: 'one', b: 'two' } };
+      let first = true;
+      Object.defineProperty(node.facts.block, 'validation_data', { configurable: true, enumerable: true, get() {
+        if (!first) return { ...proof, signatures: { ...proof.signatures, c: 'three' } };
+        first = false;
+        return proof;
+      } });
+    }],
     ['a foreign error', () => { node.fail('getBlockByNumber', 500); }],
   ];
   for (const [label, change, projection = created] of cases) await t.test(label, async () => {
