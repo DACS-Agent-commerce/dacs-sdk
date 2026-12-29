@@ -83,6 +83,13 @@ async function confirmedThenWithheld(t, { cutLane = false } = {}) {
   const journal = cutLane ? { ...w.durable, put(key, row) {
     if (key === laneOf(w) && row.stage === 'failed') throw new Error('TEST-lane-save');
     return w.durable.put(key, row);
+  }, async putPaymentPair(lane, key, row, expected) {
+    // A legacy refusal saved the failed intent before the lane write failed.
+    if (stop && lane === laneOf(w) && key === `devnet/native-transfer/${request.hash}` && row.stage === 'failed') {
+      await w.durable.put(key, row);
+      throw new Error('TEST-lane-save');
+    }
+    await w.durable.putPaymentPair(lane, key, row, expected);
   } } : w.durable;
   const relay = openPaymentRelay(journal, { nonce: () => w.chainNonce, stopped: () => stop, reopenGrants: { consume: grants.consume },
     onWrite: (key, row) => { if (stopping && isIntent(key) && row.stage === 'broadcast-started') stop = true; } });
