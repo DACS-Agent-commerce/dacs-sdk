@@ -108,7 +108,21 @@ else {
   const images = new Map();
   let live = null;
   const KEPT = () => [basename(live), 'chain.json', 'order.json'];
-  const copyAll = (from, to) => { for (const name of KEPT()) if (fs.existsSync(join(from, name))) fs.cpSync(join(from, name), join(to, name), { recursive: true, preserveTimestamps: true }); };
+  function makePrivate(path) {
+    const entry = fs.lstatSync(path);
+    if (entry.isFile()) fs.chmodSync(path, 0o600);
+    if (entry.isDirectory()) {
+      fs.chmodSync(path, 0o700);
+      for (const name of fs.readdirSync(path)) makePrivate(join(path, name));
+    }
+  }
+  function copyPrivate(from, to) {
+    fs.cpSync(from, to, { recursive: true, preserveTimestamps: true });
+    makePrivate(to);
+  }
+  function copyAll(from, to) {
+    for (const name of KEPT()) if (fs.existsSync(join(from, name))) copyPrivate(join(from, name), join(to, name));
+  }
   function keepImage(name) {
     const image = join(dirname(live), 'images', name);
     fs.mkdirSync(image, { recursive: true, mode: 0o700 });
@@ -220,7 +234,7 @@ else {
   function replaceJournal({ older, directory = false }) {
     if (directory) return fs.rmSync(join(live, 'seller'), { recursive: true });
     fs.rmSync(join(live, JOURNAL));
-    if (older !== null) fs.cpSync(join(images.get(older), basename(live), JOURNAL), join(live, JOURNAL), { preserveTimestamps: true });
+    if (older !== null) copyPrivate(join(images.get(older), basename(live), JOURNAL), join(live, JOURNAL));
   }
 
   const REPLACED = [
@@ -273,7 +287,7 @@ else {
       const wrong = await startAgain(t);
       if (wrong.refused === null) { await wrong.retry(); await wrong.close(); }
       fs.rmSync(join(live, 'seller'), { recursive: true, force: true });
-      fs.cpSync(join(images.get(cut), basename(live), 'seller'), join(live, 'seller'), { recursive: true, preserveTimestamps: true });
+      copyPrivate(join(images.get(cut), basename(live), 'seller'), join(live, 'seller'));
       const seen = await startAgain(t);
       assert.equal(seen.refused, null);
       const answer = await seen.retry();
