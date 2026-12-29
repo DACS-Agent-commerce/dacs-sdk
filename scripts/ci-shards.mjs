@@ -291,6 +291,7 @@ export const WEIGHTS = {
     "payment-evidence-claim-progress.test.mjs": 32,
     "payment-evidence-number.test.mjs": 1,
     "payment-evidence-pass.test.mjs": 0.5,
+    "payment-evidence-pending-proof.test.mjs": 0.5,
     "payment-evidence-readback.test.mjs": 3,
     "payment-evidence-replacement.test.mjs": 58,
     "payment-evidence-retry.test.mjs": 3,

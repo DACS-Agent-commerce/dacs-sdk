@@ -6,7 +6,7 @@ import test from 'node:test';
 import { lostDeployment } from './helpers/lost-write-release-world.mjs';
 import { jobRecords, journalRows, listingRecord, publish, roomWorld } from './helpers/wallet-journal-room-world.mjs';
 import { JOBS, T0, killedSeller, openLines, openSignLineWorld, proveSavedVetUnused, sellerFiles, sellerProcess, signLines, writeKind } from './helpers/open-sign-line-world.mjs';
-import { jsonResponse, ok, replayNode, replyTo, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
+import { jsonResponse, ok, replayNode, replyTo, sellerApproval, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { losingNode, passWindow, spendNumber } from './helpers/lost-write-node.mjs';
 import { sweepCommitments } from '../src/devnet-demo/commitment-close.mjs';
 import { bindCommitmentWindow, commitmentKey } from '../src/devnet-demo/commitment-window.mjs';
@@ -93,6 +93,44 @@ test('the seller admits an approved Deliverable awaiting its first broadcast aft
     assert.equal((await inspect(true)).open, undefined);
     assert.deepEqual(effects(), [1, 2, 2, ['Deliverable']]);
   }));
+});
+
+test('a paid read recognizes the original approval proof during the first gap without sending', limited, async t => {
+  const approve = sellerApproval(), recorded = approve.approvedCreateRequests;
+  let referenceBlock;
+  approve.approvedCreateRequests = async options => {
+    const lines = await recorded(options);
+    if (lines?.length && referenceBlock !== undefined) Object.assign(lines[0], { neverRuns: true, referenceBlock });
+    return lines;
+  };
+  const { isDeadRefusedCreate } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
+  const world = await openRoom(t, { approve, options: { clock: { now: () => T0 } } });
+  await world.finalize();
+  const { delivery } = await jobRecords(world.signer, JOBS[0], { report: 'Fixture report' });
+  replyTo(world.node, 'confirmTx', lost);
+  assert.equal((await publish(world, delivery)).status, 'indeterminate');
+  const [signed] = world.node.confirms;
+  const read = () => continuingPayment(JOBS[0], () => world.port.artifactAnchor.readRetained(delivery));
+  referenceBlock = signed.content.reference_block + 1;
+  assert.equal(isDeadRefusedCreate(await read()), false);
+  referenceBlock = signed.content.reference_block;
+  assert.equal(isDeadRefusedCreate(await read()), true);
+  assert.equal((await continuingPayment(JOBS[0], () => publish(world, delivery))).status, 'indeterminate');
+  assert.deepEqual([world.node.confirms, world.node.broadcasts], [[signed], []]);
+});
+
+test('a normal paid order signs and sends payment evidence and delivery once each within the existing read counts', limited, async t => {
+  const signatures = await spyTransactionSignatures(t.mock);
+  const seller = await openSignLineWorld(t, sellerFiles(t));
+  const { node } = seller, start = node.calls.length;
+  const counts = () => ({
+    reads: node.calls.length - start - node.confirms.length - node.broadcasts.length,
+    signatures: signatures.length, confirmations: node.confirms.length, sends: node.broadcasts.length,
+  });
+  assert.equal((await writeKind(seller, 'paymentEvidence')).status, 'submitted');
+  assert.deepEqual(counts(), { reads: 30, signatures: 1, confirmations: 1, sends: 1 });
+  assert.equal((await writeKind(seller, 'delivery')).status, 'present');
+  assert.deepEqual(counts(), { reads: 122, signatures: 2, confirmations: 2, sends: 2 });
 });
 
 for (const [outcome, answer] of [
@@ -602,7 +640,8 @@ test('a manual seller resolves a lost Listing confirmation after the full proof 
   node.head = closing + 16;
   node.reply = null;
   withoutCreate(node, signed.hash);
-  assert.equal((await publish(world, delivery)).status, 'present');
+  const recovered = await publish(world, delivery);
+  assert.equal(recovered.status, 'present', recovered.reason);
   assert.deepEqual(node.confirms.map((tx) => tx.content.nonce), [1, 1]);
   assert.deepEqual([decisions, signatures.length, node.broadcasts.length], [2, 2, 1]);
 });

@@ -163,7 +163,7 @@ async function finalUnsentDelivery(t, options) {
     assert.equal(answer.status, 'indeterminate');
   }
   const last = w.node.confirms.at(-1);
-  assert.deepEqual(w.effects(), [4, 3]);
+  assert.deepEqual(w.effects(), [4, 3], JSON.stringify({ confirmations: w.node.confirms.length, broadcasts: w.node.broadcasts.length }));
   return { w, chain, record, claim, restart, last, approvals };
 }
 
@@ -222,7 +222,9 @@ test('status keeps the wallet hold and proven order visible when the approval le
   await check('unreadable{not-file}');
 });
 
-test('a replacement whose confirmation got no answer is replaced under the same limit once its own window is proven', async t => {
+for (const early of [false, true]) test(early
+  ? 'an unanswered replacement proves its own window during the gap and waits for the last millisecond'
+  : 'a replacement whose confirmation got no answer is replaced under the same limit once its own window is proven', async t => {
   const { w, chain, first, publish, read, restart } = await orders(t), record = first.delivery;
   const claim = () => continuingPayment(record.artifact.jobId, () => publish(record));
   await publish(record);
@@ -232,7 +234,11 @@ test('a replacement whose confirmation got no answer is replaced under the same 
   chain.later(16);
   assert.equal((await withoutConfirmation(w, claim)).status, 'indeterminate');
   const unsent = w.node.confirms.at(-1);
-  w.clock.time += 600_000;
+  const intent = async () => [...await w.world.session.artifactJournal.entries()]
+    .find(([, row]) => row?.input?.logicalAddress === record.logicalAddress)[1];
+  const mark = { count: 0, lastAt: w.clock.time };
+  assert.deepEqual((await intent()).confirmationTries, mark);
+  if (!early) w.clock.time += 600_000;
   for (const blocks of [11, 15]) {
     chain.later(blocks);
     assert.equal((await claim()).status, 'indeterminate');
@@ -243,10 +249,18 @@ test('a replacement whose confirmation got no answer is replaced under the same 
     }
   }
   chain.later();
+  if (early) {
+    w.clock.time += 599_999;
+    assert.equal((await claim()).status, 'indeterminate');
+    assert.deepEqual((await intent()).confirmationTries, mark);
+    assert.deepEqual(w.effects(), [2, 1]);
+    assert.ok(isDeadRefusedCreate(await continuingPayment(record.artifact.jobId, () => read(record))));
+    w.clock.time++;
+  }
   const replacement = await claim();
   assert.deepEqual(w.effects(), [3, 2], replacement.reason);
   assert.deepEqual(w.node.confirms.map(tx => tx.content.nonce), [1, 1, 1]);
-  const row = [...await w.world.session.artifactJournal.entries()].map(([, value]) => value).find(value => value?.input?.logicalAddress === record.logicalAddress);
+  const row = await intent();
   assert.deepEqual([row.supersedes.hash, row.supersedes.earlier], [unsent.hash, [original.hash]]);
 });
 
@@ -349,9 +363,15 @@ for (const sent of [false, true]) test(`an original ended only in the approval l
   await withoutConfirmation(w, () => publish(record));
   const [original] = w.node.confirms;
   assert.deepEqual(await w.rows(original.hash), []);
+  await prove({ content: { reference_block: original.content.reference_block + 1 } });
+  assert.equal((await claim()).status, 'indeterminate');
+  assert.deepEqual([w.effects(), w.node.confirms.length], [[1, 0], 1], 'a proof for another block cannot bypass the wait');
   chain.later(27);
   await prove(original);
-  w.clock.time += 600_000;
+  w.clock.time += 599_999;
+  assert.equal((await claim()).status, 'indeterminate');
+  assert.deepEqual([w.effects(), w.node.confirms.length], [[1, 0], 1]);
+  w.clock.time++;
   const result = sent ? await claim() : await withoutConfirmation(w, claim);
   assert.equal(result.status, 'indeterminate');
   const effects = sent ? [2, 1] : [2, 0];
@@ -514,7 +534,7 @@ test('each replacement needs operator approval and holds the number while it can
     allow = count === 1;
     const answer = await w.publish();
     assert.equal(answer.status, allow ? 'indeterminate' : 'rejected');
-    assert.deepEqual(w.effects(), [2, 2]);
+    assert.deepEqual(w.effects(), [2, 2], answer.reason);
   }
   assert.deepEqual(decisions, [true, true, false]);
   assert.deepEqual(chain.broadcasts.map(tx => tx.content.nonce), [1, 1]);

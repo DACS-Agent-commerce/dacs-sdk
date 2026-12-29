@@ -417,26 +417,31 @@ it("reports the deadline of a qualified build read while the proof still has tim
   }
 });
 
-it("fits serial replies within each request and waits for all fresh reads in one call", async () => {
+it("fits serial replies within each request and resumes an interrupted signed window", async () => {
+  // The minimum and calls describe the ordinary scan with all five margin
+  // blocks fresh. Only an interrupted signed scan can use the shorter retry.
   const cases = [
-    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], boundary: { delay: 2_999, expected: 4 } },
-    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], boundary: { delay: 1_999, expected: 4 } },
+    { budget: 45_000, input: {}, before: 0, after: 0, minimum: 15, calls: [1, 2, Infinity], resumed: [1, 2, 5], boundary: { delay: 2_999, expected: 4 } },
+    { budget: 30_000, input: {}, before: 0, after: 0, minimum: 15, calls: [2, Infinity, Infinity], resumed: [2, 5, 7], boundary: { delay: 1_999, expected: 4 } },
     // Three identity reads and status precede the proof. The address and head follow.
-    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity] },
+    { budget: 45_000, input: {}, before: 4, after: 2, minimum: 15, calls: [1, 3, Infinity], resumed: [1, 3, 6] },
     // A seller line checks identity, account and head before the unused-number proof.
     { budget: 30_000, input: { signedReference: undefined, hash: null }, before: 5, after: 0, minimum: 13, calls: [1, Infinity, Infinity] },
     { budget: 30_000, input: { signedReference: undefined }, before: 0, after: 0, minimum: 15, calls: [1, Infinity, Infinity] },
   ];
-  for (const { budget, input, before, after, minimum, calls, boundary } of cases) {
-    const timings = calls.map((expected, i) => ({ delay: (i + 1) * 1_000, expected }));
+  for (const { budget, input, before, after, minimum, calls, boundary, resumed } of cases) {
+    const timings = calls.map((ordinary, i) => {
+      const delay = (i + 1) * 1_000;
+      assert.equal((before + minimum + after) * delay >= budget, ordinary === Infinity);
+      return { delay, expected: resumed?.[i] ?? ordinary };
+    });
     if (boundary) timings.push(boundary);
     for (const { delay, expected } of timings) {
       const prove = await freshProof();
       const cold = await attempt(await freshProof(), { input }).result;
       assert.deepEqual(cold, proof);
-      assert.equal((before + minimum + after) * delay >= budget, expected === Infinity);
       let finished = Infinity;
-      for (let call = 1; call <= 6; call++) {
+      for (let call = 1; call <= 7; call++) {
         const run = attempt(prove, { input, delay, budget: budget - before * delay });
         try {
           assert.deepEqual(await run.result, cold);
@@ -451,6 +456,113 @@ it("fits serial replies within each request and waits for all fresh reads in one
       assert.equal(finished, expected, JSON.stringify({ budget, input, before, after, delay }));
     }
   }
+});
+
+it("reconnects an interrupted margin only for the same proof, through an identical confirmed block", async () => {
+  async function ready() {
+    const prove = await freshProof();
+    assert.deepEqual(await attempt(prove).result, proof);
+    const stopped = await interrupted(prove, { delay: 3_000 });
+    assert.deepEqual(stopped.blocks, [reference, closing, ...through(end - 5, end)]);
+    return prove;
+  }
+  const prove = await ready();
+  const retry = attempt(prove);
+  assert.deepEqual(await retry.result, proof);
+  assert.deepEqual(retry.blocks, [end]);
+  assert.deepEqual(retry.answered, ["getNetworkInfo", "getLastBlockNumber", "getBlockByNumber",
+    "getTransactionStatus", "getTxByHash", "getLastBlockNumber", "getNetworkInfo", "getTransactionHistory"]);
+  const next = attempt(prove);
+  assert.deepEqual(await next.result, proof);
+  assert.deepEqual(next.blocks, [reference, closing, ...through(end - 5, end)]);
+  for (const change of [
+    { input: { hash: other } }, { input: { referenceBlock: reference } }, { input: { fresh: true } },
+    { connection: async () => "two" },
+  ]) {
+    const independent = attempt(await ready(), change);
+    assert.deepEqual(await independent.result, proof);
+    assert.deepEqual(independent.blocks.slice(-5), through(end - 4, end));
+  }
+  for (const change of [
+    { block: (n: number) => ({ ...linked(n), hash: id(900) }) },
+    { block: (n: number) => linked(n, [other]) },
+    { block: (n: number) => ({ ...linked(n), chainIdentity: id(900) }) },
+    { block: (n: number) => ({ ...linked(n), content: { ...linked(n).content, previousHash: id(900) } }) },
+    { networkInfo: () => ({ ...info, chainId: 99 }) },
+    { head: end - 1 },
+  ]) {
+    const reader = await ready();
+    await assert.rejects(attempt(reader, change).result, held);
+    const cold = attempt(reader);
+    assert.deepEqual(await cold.result, proof);
+    assert.deepEqual(cold.blocks, full);
+  }
+  const contradiction = attempt(await ready(), {
+    onRead: (message) => message === "getTransactionHistory" ? ok([{ hash: target }]) : undefined,
+  });
+  await assert.rejects(contradiction.result, held);
+  assert.deepEqual(contradiction.blocks, [end]);
+});
+
+it("starts fresh when overlapping calls confirm different blocks in an interrupted margin", async () => {
+  const head = end + 1;
+  const forkHash = (n: number) => id(n < 123 ? n : n + 1_000);
+  const block = (n: number) => ({
+    ...linked(n), hash: forkHash(n),
+    content: { previousHash: forkHash(n - 1), ordered_transactions: n === 123 ? [target] : [] },
+  });
+  const finishing = { head, block, input: { hash: other, nonce: 6, closingBlock: { number: 112, hash: id(112) } } };
+  // Each call takes its snapshot, then waits in its first read.
+  async function paused(prove: Prove, scenario: Scenario) {
+    let ready!: () => void;
+    let release!: () => void;
+    const waiting = new Promise<void>((resolve) => { ready = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const { result } = attempt(prove, { ...scenario, onRead: (_, count) => {
+      if (count !== 1) return undefined;
+      ready();
+      return released.then(() => ok(info));
+    } });
+    await waiting;
+    return async () => {
+      release();
+      if (scenario.budget) await assert.rejects(result, /deadline/);
+      else assert.deepEqual(await result, proof);
+    };
+  }
+  const margin = { head, budget: 21_000 };
+  // The second fork reader stops after 124, below the last block of the other margin.
+  for (const fork of [finishing, { head, block, budget: 15_000, input: { hash: other, nonce: 6 } }]) {
+    for (const order of [[margin, fork], [fork, margin]]) {
+      const prove = await freshProof();
+      assert.deepEqual(await attempt(prove, { head }).result, proof);
+      const calls = [];
+      for (const scenario of order) calls.push(await paused(prove, scenario));
+      for (const finish of calls) await finish();
+      const retry = attempt(prove, { head });
+      assert.deepEqual(await retry.result, proof);
+      assert.deepEqual(retry.blocks, full);
+    }
+  }
+
+  // The saved window is gone before the other blocks arrive. A retry that
+  // already borrowed the margin still compares it before returning a proof.
+  const prove = await freshProof();
+  assert.deepEqual(await attempt(prove, { head }).result, proof);
+  await interrupted(prove, margin);
+  let calls = 0;
+  const retry = attempt(prove, { head, connection: async () => {
+    if (++calls === 2) {
+      await assert.rejects(attempt(prove, { head, input: { hash: other, nonce: 6 }, status: { state: "pending" } }).result, held);
+      assert.deepEqual(await attempt(prove, finishing).result, proof);
+    }
+    return "one";
+  } });
+  await assert.rejects(retry.result, held);
+  assert.deepEqual(retry.blocks, [end]);
+  const next = attempt(prove, { head });
+  assert.deepEqual(await next.result, proof);
+  assert.deepEqual(next.blocks, full);
 });
 
 it("reads a separate full window on each network, identity and connection", async () => {
