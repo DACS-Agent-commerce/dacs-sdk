@@ -464,6 +464,7 @@ export const WEIGHTS = {
     "unpaid-commitment.test.mjs": 876,
     "unpaid-history.test.mjs": 6,
     "unpaid-line-retirement.test.mjs": 8,
+    "verified-payment-review.test.mjs": 19.1,
     "unsigned-commitment-save.test.mjs": 3.5,
     "unsigned-vet.test.mjs": 0.5,
     "vet-anchor-retry.test.mjs": 2.3,
