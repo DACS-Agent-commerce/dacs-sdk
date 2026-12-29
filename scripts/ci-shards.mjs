@@ -584,6 +584,7 @@ export const WEIGHTS = {
     "test/agreement-create-prepared-retired.test.mjs": 30,
     "test/agreement-create-release.test.mjs": 30,
     "test/completed-public-purchase-replies.test.mjs": 30,
+    "test/confirmed-own-create.test.mjs": 15,
     "test/failed-payment-number.test.mjs": 30,
     "test/overtaken-purchase.test.mjs": 30,
     "test/paid-create-nonce.test.mjs": 30,
