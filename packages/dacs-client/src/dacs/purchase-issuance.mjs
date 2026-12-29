@@ -4,6 +4,7 @@ import { agreementTerms, contributionVerifier } from './purchase-protocol.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 import { assertHandoff, readRetainedNativeLaneProof } from './retained-native-lane-proof.mjs';
 import { readIssuedArtifacts } from '../devnet-demo/issued-readback.mjs';
+import { PAYMENT_SIGN_MIN_LEFT_MS } from '../wallet/approval-hold.mjs';
 import { paymentKeyState, paymentLane, REFUSED } from '../wallet/payment-key-end.mjs';
 import { checkPaymentEvents, noCopies } from '../wallet/payment-proof.mjs';
 import { nativeTransferTerms } from '../wallet/devnet-native-transport.mjs';
@@ -215,8 +216,17 @@ export function registerIssuanceReader(protocol, context) {
         issuance: { walletConfig, operation, claim, signedLane, recheckWallet: history.recheckWallet, ...evidence, now } });
       if (!result || !same(snapshot(), before) || (forPayment && !same(operation, requested))) return null;
       if (forPayment) {
-        if (!(now() < p.agreement.artifact.terms.deadline)) return null;
-        if (handed) context.requirePaymentTime(operation, now());
+        const time = now(), deadline = p.agreement.artifact.terms.deadline;
+        if (!(time < deadline)) return null;
+        if (handed) {
+          const ends = [context.approvalEnd(operation), deadline], begin = p.sessionBegin, saved = begin?.approvalSnapshot;
+          if (terms.protocol.sellerTransport?.delegation || begin || p.sessionDelegation || p.sessionCommandCapability) {
+            ends.push(saved?.originalDeadline, saved?.currentDeadline, saved?.expiresAt,
+              begin?.scope?.expiresAt, p.sessionDelegation?.payload?.expiresAt);
+          }
+          if (![time, ...ends].every(value => Number.isSafeInteger(value) && value > 0)
+            || Math.min(...ends) - time < PAYMENT_SIGN_MIN_LEFT_MS) return null;
+        }
         assertSellerReceiptReservation(operation, 0n);
       }
       return result;

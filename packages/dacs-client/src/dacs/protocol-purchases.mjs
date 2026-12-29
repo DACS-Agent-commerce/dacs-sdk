@@ -3748,7 +3748,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     countersign: endIfStale(countersign),
   };
   registerIssuanceReader(purchases, { db, ops, coordinates, assertBuyerAccess, walletConfig, nativePayment, sourceTerms, intentFits,
-    createClaim, signedLane, paymentHandedOut, assertSellerReceiptReservation, requirePaymentTime, readAnchorReservedWriteId, now });
+    createClaim, signedLane, paymentHandedOut, assertSellerReceiptReservation, approvalEnd, readAnchorReservedWriteId, now });
   registerAgreementSettlement(purchases, { walletConfig, nativePayment, withAgreementLock, createClaim, note, now });
   flightReaders.set(purchases, { planRunning, approvalRenewal, closesPayments: closePayment !== null });
   return bindHostStop(purchases, stopped);

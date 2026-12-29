@@ -174,7 +174,7 @@ test('S1 still proves an unpaid CREATE during the last minutes, after approval e
   const end = Date.parse(w.operation.expiresAt);
   for (const approved of [false, true]) {
     if (approved) approve(w);
-    for (w.now of [end - 419999, end + 1]) {
+    for (w.now of [end - 419999, end - 300000, end + 1]) {
       assert.equal(await w.pay(), null);
       assert.deepEqual(await w.read(), w.proof);
     }
@@ -183,6 +183,32 @@ test('S1 still proves an unpaid CREATE during the last minutes, after approval e
   delete w.operation.state.protocol.sellerReceipt;
   assert.equal(await w.pay(), null);
   assert.deepEqual(await w.read(), w.proof);
+});
+
+test('Pay needs only the signing margin after a proven unsent handoff', async t => {
+  const w = await issuanceWorld(t, { restored: true });
+  handoff(w, false);
+  const end = Date.parse(w.operation.expiresAt);
+  for (const [left, pay] of [[300000, true], [120000, true], [119999, false], [60000, false]]) {
+    w.now = end - left;
+    assert.deepEqual(await w.pay(), pay ? w.gate : null);
+    assert.deepEqual(await w.read(), { ...w.proof, payment: { status: 'proven-unsent' } });
+  }
+  assert.equal(w.coords.handoffs, 1);
+  assert.deepEqual(w.writes, []);
+  assert.equal(w.node.broadcasts, 0);
+});
+
+test('the earliest saved session limit also bounds Pay after handoff', async t => {
+  const w = await issuanceWorld(t, { restored: true });
+  const p = w.operation.state.protocol, end = Date.parse(w.operation.expiresAt);
+  p.sessionBegin = { scope: { expiresAt: end }, approvalSnapshot: { originalDeadline: end, currentDeadline: end, expiresAt: end } };
+  p.sessionDelegation = { payload: { expiresAt: end } };
+  handoff(w, false);
+  w.now = end - 300000;
+  await readable(w, 'proven-unsent');
+  p.sessionBegin.approvalSnapshot.currentDeadline = w.now + 60000;
+  assert.equal(await w.pay(), null);
 });
 
 test('a refused listing recheck before handoff permits both reads, never with coordinates or a guard', async t => {
