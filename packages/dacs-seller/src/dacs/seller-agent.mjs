@@ -2551,6 +2551,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ? nativeArtifactAnchor.unsignedProof(query)
       : readRetainedBounded(nativeArtifactAnchor, { ...query, fresh: true, proofOfNoIntent: true }, PASSIVE_RETAINED_READ)));
   }
+  const waitsForBuyerApproval = work => ['operator_closing', 'approval_ask_expired'].includes(work.anchorError?.code);
   async function openProblem(jobId, afterSession) {
     const session = sessionView(durable?.loadSession(jobId)), work = session?.nativeEvidenceWork;
     if (!work) return 'no payment work is retained';
@@ -2603,7 +2604,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       if (work.evidenceSigning !== undefined) return { problem: 'the wallet was asked to sign the payment evidence' };
       const problem = paymentEvidenceProblem(work.anchorError);
       if (problem) return { problem };
-      if (!afterSession && ['operator_closing', 'approval_ask_expired'].includes(work.anchorError?.code)) {
+      if (!afterSession && waitsForBuyerApproval(work)) {
         return { problem: 'the buyer can still request payment approval' };
       }
       if (isEvidenceMissing(paid) && !work.nativeReceipt && !work.publicSignedProjection && !work.publicSignedProjectionJson &&
@@ -2661,7 +2662,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   }
   async function finishPaidDelivery(session, work) {
     const { jobId } = session, { txHash, payerPayingKey } = work;
-    const open = await readOpenDelivery(session, work, true);
+    // The locked review can see a different approval wait from the initial review.
+    const open = await readOpenDelivery(session, work, preparedDelivery.sessionEnded(jobId));
     if (open.problem) return nativeEvidenceResponse(work, { status: 'held', reason: open.problem });
     if (open.needsEvidence) return ownFinish.run(open, () => submitNativePaymentEvidence({
       session, jobId, txHash, payerPayingKey, requestedEvidence: NATIVE_PAYMENT_EVIDENCE,
@@ -2832,6 +2834,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if(work.walletJournal!==walletJournal.journalId)throw new SellerAgentError('wallet_journal_changed','restore the original evidence journal',503);
     await assertPaymentStillVerifies(session,work);
     durable.assertHeld(session.jobId);assertSettlementCredit(session.jobId);
+    // Keep an unanswered request for the buyer if the session changed during readback.
+    if (ownFinish.getStore() && waitsForBuyerApproval(work) && !preparedDelivery.sessionEnded(session.jobId)) return;
     work.anchorAttempts = (work.anchorAttempts ?? 0) + 1;
     // A buyer retry keeps a refusal that needs review until the wallet answers successfully, and clears any stale retry error before persisting.
     if (!paymentEvidenceProblem(work.anchorError)) delete work.anchorError;

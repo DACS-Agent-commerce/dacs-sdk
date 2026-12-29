@@ -4,11 +4,14 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 // The effect reader checks the history key against the lane, hash, pass and state.
 export function maySignAddress(key, row, { address, bytes, artifactHash, lane, pins, seller, owner, intents }) {
   if (row?.state !== 'signed' || row.bytes === bytes) return false;
-  let tx;
-  try { tx = JSON.parse(Buffer.from(row.bytes, 'base64').toString('utf8')); } catch { /* use the intent below */ }
+  let tx, saved;
+  try {
+    saved = Buffer.from(row.bytes, 'base64');
+    tx = JSON.parse(saved.toString('utf8'));
+  } catch { /* use the intent below */ }
   const named = tx?.content?.data?.[1]?.metadata?.logicalAddress;
-  if (typeof named === 'string' && named) return named === address;
-  if (tx?.content?.type && tx.content.type !== 'storageProgram' && sha256Hex(Buffer.from(row.bytes, 'base64')) === row.artifactHash) return false;
+  if (typeof named === 'string' && named) return named === address || sha256Hex(saved) !== row.artifactHash;
+  if (tx?.content?.type && tx.content.type !== 'storageProgram' && sha256Hex(saved) === row.artifactHash) return false;
 
   if (row.lane !== lane || row.artifactHash === artifactHash || !/^[0-9a-f]{64}$/.test(row.artifactHash)) return true;
   if (key !== `eb/${encodeURIComponent(lane)}/${row.artifactHash}/${encodeURIComponent(row.passId)}/signed`) return true;

@@ -2,6 +2,7 @@
 // it. It is about that exact hash; the account number is no part of it. It reads through the wallet's source, and saves and sends nothing.
 import { canonicalize, demosTransactionContentMatches, sha256Hex } from '@kynesyslabs/dacs';
 import { deliverySweep } from './delivery-sweep.mjs';
+import { resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { closingVersion, FATE_UNPROVEN, proveNeverExecuted, windowVersion } from '@kynesyslabs/dacs/substrate';
 
 // Whether the node's failed `record` is of the `signed` bytes. The node may leave out the network and the chain identity the CREATE was
@@ -26,23 +27,26 @@ export async function proveCreateEnded({ source, row, signed, address }) {
   if (!windowVersion(build)) {
     throw Object.assign(new Error(`No last block is known for CREATE ${hash}. Keep the data directory and look up this hash. The closing block needs a qualified build.`), { code: 'indeterminate' });
   }
-  const reads = {
+  const reads = (proofSignal) => ({
     call: async (message, data, signal) => {
       const answer = await source.readRpc('/', { method: 'nodeCall', params: [{ message, data }] }, { signal });
       if (message === 'getNetworkInfo' && closingVersion(answer?.response) !== build) throw new Error('the closing build changed');
       return answer;
     },
     connection: async () => {
-      const connectionId = (await source.observeBinding())?.connectionId;
+      const connectionId = (await source.observeBinding({ signal: proofSignal }))?.connectionId;
       if (typeof connectionId !== 'string' || connectionId === '') throw new Error('the node connection is not identified');
       return connectionId;
     },
     failedMatches: (record) => !deliverySweep.active() && recordOf(record, signed, pins),
-  };
+  });
   try {
     if (row.hash !== hash || sha256Hex(JSON.stringify(content)) !== hash) throw new Error('the retained CREATE hash differs');
-    await proveNeverExecuted({ hash, nonce: content.nonce, signedReference: content.reference_block ?? null, referenceBlock: row?.storageWriteReferenceBlock,
-      closingBlock: row?.closing?.block, address, pins, reads, signal: new AbortController().signal });
+    // Both binding reads and the full window share one deadline under the publication locks.
+    await resolveWithDeadline(({ signal }) => proveNeverExecuted({
+      hash, nonce: content.nonce, signedReference: content.reference_block ?? null, referenceBlock: row.storageWriteReferenceBlock,
+      closingBlock: row.closing.block, address, pins, reads: reads(signal), signal,
+    }), { timeoutMs: 30_000 });
   } catch (cause) {
     if (String(cause?.code).startsWith('journal')) throw cause;
     const missing = String(cause?.cause?.message ?? cause?.message ?? cause).slice(0, 200);

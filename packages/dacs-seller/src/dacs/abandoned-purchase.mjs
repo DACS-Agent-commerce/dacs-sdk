@@ -62,8 +62,10 @@ export function createAbandonedPurchaseState({ admissionRecord, operationState, 
         if (row.contextOutcome !== 'success' || holdsPayment(jobId) !== true || retainsOrder(jobId) !== true) return null;
         const state = path => operationState({ jobId, path });
         const deadline = agreementDeadline(jobId);
-        if (!Number.isSafeInteger(deadline) || deadline < 0 || state(payments) !== 'completed' || state(proposals) !== 'completed'
-          || state(commitments) !== 'completed' || !['none', 'completed'].includes(state(commitmentSignature))) return null;
+        if (!Number.isSafeInteger(deadline) || deadline < 0 || state(payments) !== 'completed' || state(proposals) !== 'completed') return null;
+        // Either route can establish the commitment. Every route used must have completed.
+        const routes = [state(commitments), state(commitmentSignature)];
+        if (!routes.includes('completed') || !routes.every(value => value === 'completed' || value === 'none')) return null;
         return 'finalised';
       }
       if (!provenUnpaid(jobId, { operationState, retainsCommitmentWork: () => committed, holdsPayment, retainsOrder })) return null;
