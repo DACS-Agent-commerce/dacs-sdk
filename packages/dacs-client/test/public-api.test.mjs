@@ -3,6 +3,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
 
@@ -15,6 +16,8 @@ const { copyWithAdmission, installPackedPair } = await import('./helpers/packed-
 const { runFreshChild } = await import('./helpers/fresh-node-child.mjs');
 const { openDatabase } = await import('./helpers/purchase-integrity-database.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
+// Children resolve the package by name from this file's directory, whatever directory the suite runs from.
+const testDirectory = fileURLToPath(new URL('.', import.meta.url));
 function declaresPublicContract(source, line) {
   const preceding = source.slice(0, source.indexOf(line)).trimEnd();
   const comment = /\/\*\*(?:(?!\*\/)[\s\S])*\*\/$/.exec(preceding)?.[0];
@@ -248,7 +251,7 @@ test('the client manifest declares exactly demosdk 4.0.35 and dacs-node and @scu
     };
     module.register('data:text/javascript,' + encodeURIComponent('export const resolve = ' + refuse.toString()), import.meta.url);
     await import('@kynesyslabs/dacs-client');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: process.cwd() });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: testDirectory });
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 
@@ -268,7 +271,7 @@ test('root import never loads SQLite', () => {
       };
     }
     await import('@kynesyslabs/dacs-client');`;
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: process.cwd() });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { encoding: 'utf8', cwd: testDirectory });
   assert.equal(child.status, 0, child.stdout + child.stderr);
 });
 

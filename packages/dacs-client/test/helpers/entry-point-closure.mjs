@@ -29,9 +29,8 @@ export function closureOf(entries) {
 
 /** Package-relative paths of every module reachable from the package's entry points, plus the packed unreached modules, sorted. Throws if an import leaves `src/`. */
 export function entryPointClosure() {
-  const files = closureOf(['src/index.mjs', 'src/wallet/durable-journal.mjs', 'src/wallet/node-wallet-session.mjs', 'src/substrate/demos.mjs',
+  return closureOf(['src/index.mjs', 'src/wallet/durable-journal.mjs', 'src/wallet/node-wallet-session.mjs', 'src/substrate/demos.mjs',
     'src/passive-evidence-recorder.mjs', 'src/rpc-endpoint.mjs', 'src/purchase/wallet-bridge.mjs', 'src/wallet/effect-history-public.mjs',
     'src/wallet/devnet-delivery-transport.mjs', 'src/dacs/sr2-receipts.mjs', 'src/listing/read-only-verifier.mjs',
-    'src/wallet/keyless-effect-sources.mjs', 'src/host/verified-enrollment-reader.mjs', 'src/host/buyer-protocol-inputs.mjs']);
-  return [...new Set([...files, ...PACKED_UNREACHED_MODULES])].sort();
+    'src/wallet/keyless-effect-sources.mjs', 'src/host/verified-enrollment-reader.mjs', 'src/host/buyer-protocol-inputs.mjs', ...PACKED_UNREACHED_MODULES]);
 }

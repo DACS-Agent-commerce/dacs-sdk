@@ -189,20 +189,25 @@ test('payment evidence taking the released nonce lane during an anchor policy de
 
 test('a second publication of the same seller wallet is not held back by the first one\'s open operator ask: it stores its own intent and asks its own operator, and nothing is signed until an operator says yes', async (t) => {
   const answers = [];
-  let secondAsked;
-  const bothAsked = new Promise((resolve) => { secondAsked = resolve; });
+  const asks = [];
+  const asked = [0, 1].map((index) => new Promise((resolve) => { asks[index] = resolve; }));
   const job = await jobWorld(t, { manualOperator: () => {
     const open = new Promise((resolve) => answers.push(resolve));
-    if (answers.length === 2) secondAsked();
+    asks[answers.length - 1]?.();
     return open;
   } });
   const publish = createDevnetDemoListingPublisher({ anchor: job.world.port.artifactAnchor, sign: (bytes) => job.world.signer.signBytes(bytes),
     scanOwnListings: async () => ({ status: 'ok', anchors: [] }), loadRailResolution: railAuthority, runCreate: job.world.port.runCreate });
   const draft = fixtureListing(job.world.signer, { now: T0 });
   delete draft.signature;
+  // An operator ask, or the test's failure when the publication ends without asking.
+  const askedBefore = (ask, publication) => Promise.race([ask, publication.then(({ text }) => assert.fail(`ended before its operator was asked: ${text ?? 'resolved'}`))]);
   const first = settled(publish(draft));
+  // Learning the exact request takes the wallet for a moment, and a second publication then is refused as busy. So the second
+  // starts once the first one's ask is open.
+  await askedBefore(asked[0], first);
   const second = settled(job.commit());
-  await bothAsked;
+  await askedBefore(asked[1], second);
   assert.deepEqual([answers.length, job.effects(), job.ledgerLines().length], [2, NOTHING, 0], 'both asked, with nothing signed, sent or logged');
   assert.notEqual(await job.intent(), null, 'the second stored its intent while the first was asked');
   for (const answer of answers) answer(false);
