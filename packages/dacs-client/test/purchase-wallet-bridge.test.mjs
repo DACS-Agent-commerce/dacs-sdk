@@ -3731,6 +3731,55 @@ for (const first of ['call', 'closure']) test(`two wallet processes retain the f
   } finally { journal.withWalletLock = withWalletLock; }
 });
 
+test('a direct retry of the same uncalled request replaces the pending ID before retirement closes the row', async t => {
+  const p = await endablePurchase(t, await walletWorld(t), { unpaid: true, sending: { withholdSend: true } });
+  await p.submit();
+  const { journal } = p.w, { put } = journal, [request] = p.operation.requests, requestHash = requestHashOf(request);
+  const wallet = p.w.session.walletFactory({ anchorJournal: createWalletLaneView({ journal }) });
+  const take = async () => {
+    const restore = insteadOf(p.w, 'getNetworkParameters', noAnswer);
+    try { assert.equal((await wallet.request(request)).error.code, 'upstream_unavailable'); }
+    finally { restore(); }
+    const row = await keyRow(p);
+    assert.deepEqual(row, { ...takenRow(requestHash), requestId: row.requestId });
+    return row;
+  };
+  const first = await take();
+  assert.equal((await p.cancel()).cancelled, true);
+  const plan = await p.plan(), key = keyRowKey(p, plan), retry = await exclusiveRetirement(t, p, requestHash);
+  let current = first;
+  journal.put = async (name, value) => {
+    if (name === key && value.stage === 'key-closed') {
+      assert.deepEqual(await journal.get(planKey(plan)), { ...plan, pendingTakenRequestId: current.requestId });
+      if (current === first) throw new Error('row close interrupted');
+    }
+    return put(name, value);
+  };
+  try {
+    await assert.rejects(p.retire(retry), /row close interrupted/);
+    assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan()], [first, [], { ...plan, pendingTakenRequestId: first.requestId }]);
+    current = await take();
+    assert.notEqual(current.requestId, first.requestId);
+    assert.deepEqual(await p.plan(), { ...plan, pendingTakenRequestId: first.requestId });
+    await p.refused('agreement_handoff_issued', await exclusiveRetirement(t, p, OTHER_HASH));
+    const expected = await retiredTake(journal, plan, current.requestId);
+    assert.deepEqual(await p.retire(retry), retired);
+    assert.deepEqual([await keyRow(p), eventsOf(p), await p.plan(), countsOf(p)],
+      [closedRow(requestHash), ['handoff-never-signed'], expected, NONE]);
+  } finally { journal.put = put; }
+});
+
+test('a malformed pending ID holds both taken and already closed requests', async t => {
+  for (const row of [takenRow, closedRow]) {
+    const p = await endedWithRow(t, row), retry = await exclusiveRetirement(t, p, p.requestHash);
+    for (const pendingTakenRequestId of ['', null, 1]) {
+      await p.w.journal.put(planKey(p.before), { ...p.before, pendingTakenRequestId });
+      await p.refused('agreement_handoff_issued', retry);
+    }
+    assert.deepEqual([eventsOf(p), countsOf(p)], [[], NONE]);
+  }
+});
+
 test('a keyless reader finishes an exact closed request after the second delivery read is interrupted', async t => {
   const p = await endedWithRow(t, takenRow), { journal } = p.w, { requestHash } = p;
   const pending = { ...p.before, pendingTakenRequestId: TAKEN_ID }, expected = await retiredTake(journal, p.before);

@@ -54,8 +54,12 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
     await checkCopies();
     if (record(plan, true, false, matches(taken)) !== true) hold();
     const pending = plan.pendingTakenRequestId;
-    if ('pendingTakenRequestId' in plan && (!plan.agreementClaim || typeof pending !== 'string' || !pending || (!alreadyClosed && pending !== taken.requestId))) hold();
-    if (!alreadyClosed && plan.agreementClaim && persist && !pending) await persist({ ...plan, pendingTakenRequestId: taken.requestId });
+    if ('pendingTakenRequestId' in plan && (!plan.agreementClaim || typeof pending !== 'string' || !pending)) hold();
+    // A direct retry can replace the ID of the exact uncalled request. Closing removes that ID from the row.
+    if (!alreadyClosed && plan.agreementClaim && pending !== taken.requestId) {
+      if (persist) await persist({ ...plan, pendingTakenRequestId: taken.requestId });
+      else if (pending) hold();
+    }
     if (!alreadyClosed) await write();
     await checkCopies();
     if (record(plan, true, true, matches(closed)) !== true) hold();

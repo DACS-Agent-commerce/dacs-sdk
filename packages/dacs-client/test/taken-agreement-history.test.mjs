@@ -327,6 +327,36 @@ test('stop after key close retains the take ID in the still-issued plan for retr
   assert.deepEqual(await read(a.rows, a.expected), proof(a.expected));
 });
 
+test('a replaced take becomes provable after close only with its newly saved ID', async () => {
+  const a = fixture('order-agreement', operationId, 'retaken');
+  a.plan.pendingTakenRequestId = requestId;
+  await recheck(a, null);
+  const { journal } = handle(a.rows);
+  await assert.rejects(locked(journal, () => closeUncalledCreate({
+    plan: a.plan, journal, sourceCapability: { pins, journal }, requestHash: a.row.requestHash,
+    expected: canonicalize(a.row), record: (_plan, refused, _confirmed, matches) => refused && matches(),
+    write: () => assert.fail('cannot close over a stale ID without saving its replacement'),
+  })), { code: 'agreement_handoff_issued' });
+  await assert.rejects(retire(a, true), /stop after key close/);
+  assert.equal(a.rows.get(a.planKey).pendingTakenRequestId, 'retaken');
+  assert.deepEqual(a.rows.get(a.key), { stage: 'key-closed', requestHash: a.row.requestHash });
+  await recheck(a);
+  a.rows = structuredClone(a.rows);
+  await retire(a);
+  assert.equal(a.rows.get(a.planKey).retirement.takenRequestId, 'retaken');
+  await recheck(a);
+});
+
+test('retirement cannot overwrite a malformed pending ID or close the take', async () => {
+  const a = fixture();
+  for (const value of ['', null, 1]) {
+    a.plan.pendingTakenRequestId = value;
+    const before = structuredClone(a.rows);
+    await assert.rejects(retire(a), { code: 'agreement_handoff_issued' });
+    assert.deepEqual(a.rows, before);
+  }
+});
+
 const binding = { ...pins, pinVersion: 'test-pin' };
 const order = () => fixture('order-agreement', operationId, requestId, binding);
 const cancelled = b => ({ ...b.prepared, stage: 'denied-unsigned', retirement: { reason: 'purchase-ended-before-handoff' } });
