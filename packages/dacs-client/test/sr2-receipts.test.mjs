@@ -165,7 +165,7 @@ test('a CREATE reads back when the node returns its reference block in attrs, an
   assert.deepEqual(w.state.tx, nodeTransactionAnswer(signed, { blockNumber: 7 }), 'the answer is not changed');
 });
 
-test('a later block signature changes the portable proof checked by each buyer receipt entry', async () => {
+test('each buyer receipt entry accepts the original proof after later signatures', async () => {
   const w = world(), block = w.state.block;
   const options = { expectedWriter: w.writer, signedProjection: w.projection };
   const initial = { ...block.validation_data, round: 2, signatures: { a: 'one', b: 'two' } };
@@ -181,13 +181,35 @@ test('a later block signature changes the portable proof checked by each buyer r
     assert.equal(await w.reader().verifyReceipt(input), verdict);
   };
   await check(receipt, 'valid');
-  block.validation_data.signatures.c = 'three';
-  await check(receipt, 'indeterminate');
+  for (const [key, value] of [['c', 'three'], ['d', 'four']]) {
+    block.validation_data.signatures[key] = value;
+    await check(receipt, 'valid');
+    await check(JSON.parse(saved), 'valid');
+  }
+  const grown = clone(block.validation_data);
+  const proof = JSON.parse(Buffer.from(receipt.evidence.value, 'base64url'));
+  for (const changed of [
+    { ...proof, finalityProofHash: '0'.repeat(64) },
+    { ...proof, finalityProofHash: sha256Hex(canonicalize({ ...initial, signatures: {} })) },
+    { ...proof, signedTransactionHash: '0'.repeat(64) }, { ...proof, extra: true },
+  ]) {
+    const value = Buffer.from(canonicalize(changed)).toString('base64url');
+    await check({ ...receipt, evidence: { ...receipt.evidence, value } }, 'indeterminate');
+  }
+  for (const [field, other] of [['number', 8], ['hash', 'b'.repeat(64)]]) {
+    const original = block[field];
+    block[field] = other;
+    await check(receipt, 'indeterminate');
+    block[field] = original;
+  }
   const fresh = await w.adapter().read(f.logical, options);
   assert.deepEqual(fresh.receipt.blockRef, receipt.blockRef);
   assert.notEqual(fresh.receipt.evidence.value, receipt.evidence.value);
   await check(fresh.receipt, 'valid');
+  const extra = Object.fromEntries(Array.from({ length: 63 }, (_, i) => ['extra' + i, 'sig']));
   for (const proof of [
+    { ...grown, signatures: { a: 'one', renamed: 'two', c: 'three' } }, { ...grown, signatures: {} },
+    { ...grown, signatures: { ...initial.signatures, ...extra } }, { ...grown, extra: true }, { ...grown, round: 3 },
     { ...initial, signatures: { a: 'one' } }, { ...initial, signatures: { a: 'other', b: 'two' } },
     { ...initial, round: 3 }, { ...initial, chainIdentity: 'different' }, { ...initial, extra: true }, {}, null,
   ]) {

@@ -124,7 +124,7 @@ test('a commit request may repeat the co-signed Agreement before the first commi
   check(next);
 });
 
-test('a later signature between reading the buyer CREATE and checking its receipt refuses one commit request', async (t) => {
+for (const added of [1, 2]) test(`the buyer CREATE gains ${added} signature(s) before verification and the seller commits once`, async (t) => {
   const f = await cosigned(t, 1), { adapter, block, projection } = f.chain;
   const request = { jobId: JOB, signedProjection: projection };
   Object.assign(block.validation_data, { round: 2, signatures: { a: 'one', b: 'two' } });
@@ -135,13 +135,20 @@ test('a later signature between reading the buyer CREATE and checking its receip
     first = record.receipt;
     saved = JSON.stringify(first);
     block.validation_data.signatures.c = 'three';
+    if (added === 2) block.validation_data.signatures.d = 'four';
     return record;
   }, { times: 1 });
-  await assert.rejects(f.agent.commit(request), { code: 'agreement_anchor_invalid', status: 422 });
+  assert.equal((await f.agent.commit(request)).status, 'committed');
   assert.equal(first.writer, buyer.claim);
   assert.equal(first.blockRef.id, block.hash);
-  assert.equal(f.local.writes.length, 0);
+  assert.equal(f.local.writes.length, 1);
   assert.equal((await f.agent.commit(request)).status, 'committed');
+  assert.equal(f.local.writes.length, 1);
+  const commitment = f.agent.durableSessionOf(JOB).commitment;
+  f.agent.close();
+  const reopened = await f.open();
+  assert.equal((await reopened.commit(request)).status, 'committed');
+  assert.deepEqual(reopened.durableSessionOf(JOB).commitment, commitment);
   assert.equal(f.local.writes.length, 1);
   assert.equal(JSON.stringify(first), saved);
 });

@@ -308,6 +308,7 @@ export {
 export {
   assertDemosWriteEvidence,
   decodeDemosAnchorReceiptProof,
+  demosReceiptMatchesProjection,
   demosSignedTransactionProofHash,
   demosWriteEvidenceBindsReceiptContent,
   demosTransactionContentMatches,

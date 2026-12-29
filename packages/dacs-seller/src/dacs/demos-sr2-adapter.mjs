@@ -10,7 +10,7 @@ import { checkStorageText } from './storage-text.mjs';
 import {
   attestationBundleHash, canonicalize, contentHash, identityBundleHash,
   isAnchorReceipt, logicalToStorageProgramName, sha256Hex,
-  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof,
+  assertDemosWriteEvidence, decodeDemosAnchorReceiptProof, demosReceiptMatchesProjection,
   demosSignedTransactionProofHash, demosWriteEvidenceBindsReceiptContent,
   demosWriteEvidenceToAnchorReceipt,
 } from '@kynesyslabs/dacs';
@@ -610,23 +610,21 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return proof;
   }
 
-  // Reauthenticate current inclusion and native state, then compare every
-  // labelled receipt field while retaining the original observation timestamp.
-  // Returns the fresh authenticated read.
-  async function reauthenticate(receipt, { expectedWriter, signedProjection, ...readOptions }) {
+  // Keep the original observation time and require every labelled field to match except for later block signatures.
+  async function reauthenticate(receipt, proof, { expectedWriter, signedProjection, ...readOptions }) {
     const fresh = await readAuthenticated(receipt.logicalAddress, { ...readOptions, expectedWriter, signedProjection, nativeAddress: receipt.nativeAddress });
     fresh.demosEvidence.nativeRead.observedAt = receipt.observedAt;
     if (!demosWriteEvidenceBindsReceiptContent(fresh.demosEvidence, receipt.logicalAddress, receipt.contentHash)) reject('invalid', 'receipt content hash differs');
     const expected = labelReceipt(demosWriteEvidenceToAnchorReceipt({ logicalAddress: receipt.logicalAddress, contentHash: receipt.contentHash, writer: expectedWriter, evidence: fresh.demosEvidence }), receiptLabels);
-    if (canonicalize(expected) !== canonicalize(receipt)) reject('invalid', 'receipt differs from current authenticated evidence');
-    return fresh;
+    if (!demosReceiptMatchesProjection(receipt, expected, proof.finalityProofHash, fresh.demosEvidence.finalityProof)) reject('invalid', 'receipt differs from current authenticated evidence');
+    return { ...fresh, receipt };
   }
 
   async function recheck(receipt, { expectedWriter, signedProjection, savedAgreement } = {}) {
     network.assertSame();
     return boundedRead(async () => {
-      receiptProof(receipt, expectedWriter, signedProjection);
-      await reauthenticate(receipt, { expectedWriter, signedProjection, ...(savedAgreement === undefined ? {} : { savedAgreement }) });
+      const proof = receiptProof(receipt, expectedWriter, signedProjection);
+      await reauthenticate(receipt, proof, { expectedWriter, signedProjection, ...(savedAgreement === undefined ? {} : { savedAgreement }) });
       return { status: 'present', evidenceMode: mode };
     });
   }
@@ -648,7 +646,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
         const proof = receiptProof(receipt, expectedWriter, signedProjection);
         const derived = deriveStorageAddress(addressForClaim(expectedWriter), logicalToStorageProgramName(logicalAddress), Number(receipt.nonce), '');
         if (derived !== receipt.nativeAddress || proof.nativeRead.valueHash !== exactHash(artifact)) return 'invalid';
-        const fresh = await reauthenticate(receipt, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding, savedAgreement: artifact });
+        const fresh = await reauthenticate(receipt, proof, { expectedWriter, signedProjection, isKept, expectedArtifactKind: artifactKind, expectedDeliveryBinding: deliveryBinding, savedAgreement: artifact });
         return exactHash(fresh.artifact) === exactHash(artifact) ? 'valid' : 'invalid';
       });
     } catch (error) {

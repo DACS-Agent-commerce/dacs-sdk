@@ -167,7 +167,7 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         if (!observedTransferMatches(observed, { txHash, terms, committedAt }) || observed.blockNumber !== blockNumber || record.artifact.observedAt !== observed.includedAt
             || record.artifact.settlementFinality.finalityObservedAt !== observed.includedAt) return { disposition: 'indeterminate', reason: 'native-evidence-observed-tuple-time-or-commitment-mismatch' };
         if (!projection) return { disposition:'indeterminate',nativeReadStatus:'public-projection-missing',reason:'original-public-signed-create-projection-unavailable' };
-        return { disposition: 'present', artifact: record.artifact, ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: contentHash(record.artifact) }, receipt: record.receipt,
+        return { disposition: 'present', artifact: record.artifact, ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: contentHash(record.artifact) }, receipt: retainedReceipt ?? record.receipt,
           signedProjection: JSON.parse(JSON.stringify(projection)),
           evidenceMode: source ? 'explicit-pinned-source; one-node-included-view; not-independent-finality' : 'simulated-fixture; one-node-included-view; not-independent-finality' };
       } catch (error) { return { disposition: 'indeterminate', nativeReadStatus: error.code ?? 'error',

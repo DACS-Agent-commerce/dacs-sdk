@@ -110,7 +110,7 @@ for (const bodyStatus of ['included', 'finalized']) test(`an included transfer w
   assert.equal(result.reason, 'native-evidence-observed-tuple-time-or-commitment-mismatch');
 });
 
-test('payment evidence can be read again after a new signer but its retained receipt stays unconfirmed', async () => {
+test('payment evidence returns the original receipt across a late signature and a second after retention', async () => {
   let reads = 0;
   const f = await consumerFixture({ respond: (url, init, state) => {
     if (new URL(url).pathname !== '/') return;
@@ -124,16 +124,18 @@ test('payment evidence can be read again after a new signer but its retained rec
   assert.equal(reads, 2);
   const saved = JSON.stringify(first.receipt);
   const raced = await f.consumer.readEvidence(f.input);
-  assert.equal(raced.disposition, 'indeterminate');
-  assert.equal(raced.nativeReadStatus, 'receipt-invalid');
+  assert.equal(raced.disposition, 'present', raced.reason);
+  assert.deepEqual(raced.receipt, first.receipt);
+  assert.equal(reads, 4);
   const fresh = await f.consumer.readEvidence(f.input);
   assert.equal(fresh.disposition, 'present');
   assert.deepEqual(fresh.receipt.blockRef, first.receipt.blockRef);
   assert.notEqual(fresh.receipt.evidence.value, first.receipt.evidence.value);
   for (let attempt = 0; attempt < 2; attempt++) {
-    const kept = await f.consumer.readEvidence({ ...f.input, retainedReceipt: first.receipt });
-    assert.equal(kept.disposition, 'indeterminate');
-    assert.equal(kept.reason, 'native-retained-receipt-unconfirmed-or-different');
+    if (attempt) f.block.validation_data.signatures.d = 'four';
+    const kept = await f.consumer.readEvidence({ ...f.input, retainedReceipt: attempt ? JSON.parse(saved) : first.receipt });
+    assert.equal(kept.disposition, 'present', kept.reason);
+    assert.equal(JSON.stringify(kept.receipt), saved);
     assert.notEqual(kept.authenticated, true);
   }
   assert.equal(JSON.stringify(first.receipt), saved);

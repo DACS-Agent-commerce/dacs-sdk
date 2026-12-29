@@ -101,6 +101,21 @@ export function demosFinalityProofMatches(
   return false;
 }
 
+/** Compare the complete labelled projection using the saved digest only after verifying it against the fresh proof. */
+export function demosReceiptMatchesProjection(
+  receipt: Readonly<AnchorReceipt>,
+  projection: Readonly<AnchorReceipt>,
+  savedHash: string,
+  fresh: string,
+): boolean {
+  const expected = canonicalize(receipt);
+  if (canonicalize(projection) === expected) return true;
+  if (!demosFinalityProofMatches({ hash: savedHash }, fresh)) return false;
+  const proof = JSON.parse(Buffer.from(projection.evidence.value, "base64url").toString("utf8"));
+  const value = Buffer.from(canonicalize({ ...proof, finalityProofHash: savedHash })).toString("base64url");
+  return canonicalize({ ...projection, evidence: { ...projection.evidence, value } }) === expected;
+}
+
 function nonEmpty(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && value.trim() === value;
 }
