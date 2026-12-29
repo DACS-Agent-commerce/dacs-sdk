@@ -1081,13 +1081,17 @@ for (const cut of ['mark', 'block', 'failure']) {
   });
 }
 
-for (const [intentStage, laneStage] of [
+for (const [intentStage, laneStage, cut] of [
   ['broadcast-accepted', 'broadcast-started'],
   ['broadcast-answered', 'broadcast-answered'],
   ['failed', 'broadcast-started'],
+  ['broadcast-started', 'broadcast-started', 'closing mark'],
+  ['broadcast-started', 'broadcast-started', 'closing block'],
+  ['failed', 'broadcast-started', 'second dispatch open'],
+  ['failed', 'broadcast-started', 'second dispatch withheld'],
 ]) {
   for (const included of [false, true]) {
-    test(`buyer restarts with ${intentStage}/${laneStage} before acknowledgement and proves ${included ? 'inclusion' : 'absence'}`, async t => {
+    test(`buyer restarts with ${intentStage}/${laneStage} ${cut ?? 'before acknowledgement'} and proves ${included ? 'inclusion' : 'absence'}`, async t => {
       const wallet = createEphemeralWallet();
       let signs = 0;
       const { w, p, chain, request } = await preparePayment(t, {
@@ -1098,8 +1102,21 @@ for (const [intentStage, laneStage] of [
       await w.durable.put(lane, row);
       await w.durable.put(intent, { ...row, stage: intentStage, ...(intentStage === 'failed' ? { failure: { withheld: true } } : {}) });
       const confirmation = { result: 200, response: { data: { valid: true, transaction: tx, reference_block: 100 } } };
-      await w.recordPasses(tx, sending.map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
+      const passes = cut?.startsWith('second') ? [...withheld, ['p3', 'signed'], ['p3', 'dispatch-started']] : sending;
+      if (cut === 'second dispatch withheld') passes.push(['p3', 'dispatch-withheld']);
+      await w.recordPasses(tx, passes.map(([pass, state]) => [pass, state, state === 'confirm-acknowledged' ? confirmation : undefined]));
       const before = signs;
+      if (cut?.startsWith('closing')) {
+        readReferenceChain(w, chain);
+        assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+        assert.equal(coordinates(w, p).reportedTxHash, hash);
+        const marked = { ...row, networkBinding: await w.native.source.observeBinding(), storageWriteReferenceBlock: 100,
+          closing: { block: null, stage: laneStage } };
+        if (cut === 'closing block') await w.durable.put(lane, marked);
+        const closing = cut === 'closing mark' ? marked.closing
+          : { block: { number: 111, hash: chain.blockHash(111) }, stage: laneStage, build: '1.0.0-rc.33' };
+        await w.durable.put(intent, { ...marked, closing });
+      }
       await w.restart();
       readReferenceChain(w, chain);
       chain.later(11);

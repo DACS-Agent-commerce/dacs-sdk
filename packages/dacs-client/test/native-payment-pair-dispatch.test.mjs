@@ -72,13 +72,22 @@ async function attempt(t, fault, cut) {
     broadcastReply: fault === 'unaccepted' ? () => Response.json({ result: 200, response: null, require_reply: false, extra: null }) : undefined,
   });
   t.after(() => relay.transport.close());
+  if (cut?.repeat) {
+    await assert.rejects(sendPayment(relay, request), { code: 'writes_stopped' });
+    assert.equal(history().at(-1), 'dispatch-withheld');
+    stopped = false;
+  }
   const error = await sendPayment(relay, request).then(() => null, cause => cause);
   // Restore the prefix that would have survived the old separate writes.
   if (cut) {
     assert.equal(error?.code, fault === 'stop' ? 'writes_stopped' : undefined);
-    const [key, end] = [...records].find(([, row]) => row.state === (fault === 'stop' ? 'dispatch-withheld' : 'dispatch-acknowledged'));
-    records.delete(key);
-    if (cut.unknown) put(key.replace('dispatch-acknowledged', 'dispatch-unknown'), { ...end, state: 'dispatch-unknown' });
+    const [key, end] = [...records].findLast(([, row]) => row.state === (fault === 'stop' ? 'dispatch-withheld' : 'dispatch-acknowledged'));
+    if (!cut.durable) records.delete(key);
+    if (cut.unknown) put(key.replace(end.state, 'dispatch-unknown'), { ...end, state: 'dispatch-unknown' });
+    if (cut.uncertainFirst) {
+      const [first] = [...records].find(([, row]) => row.state === 'dispatch-withheld');
+      records.delete(first);
+    }
     if (cut.split) {
       const [lane, row] = [...records].find(([key]) => key.startsWith('devnet/native-wallet/'));
       const { failure, ...started } = row;
@@ -312,21 +321,25 @@ const cuts = [
   { fault: 'accepted', split: true }, { fault: 'unaccepted', split: true, unknown: true },
   { fault: 'accepted', unknown: true }, { fault: 'unaccepted' },
   { fault: 'stop', split: true },
+  { fault: 'stop', split: true, repeat: true }, { fault: 'stop', split: true, repeat: true, durable: true },
 ];
 for (const cut of cuts) for (const outcome of ['full window', 'missing block', 'unknown build', 'different binding', 'late inclusion']) {
-  const name = [cut.split ? 'split' : 'pair', cut.fault, cut.unknown ? 'unknown' : 'open'].join(' ');
+  const name = [cut.split ? 'split' : 'pair', cut.repeat ? 'second refusal' : cut.fault, cut.durable ? 'withheld' : cut.unknown ? 'unknown' : 'open'].join(' ');
   test('restart before acknowledgement, ' + outcome + ', ' + name, async t => {
     const first = await attempt(t, cut.fault, cut);
     const { hash, view, request, coordinates } = first, { address } = request;
     const signs = first.signs();
     await first.transport.close();
-    assert.equal(first.last, cut.unknown ? 'dispatch-unknown' : 'dispatch-started');
+    assert.equal(first.last, cut.durable ? 'dispatch-withheld' : cut.unknown ? 'dispatch-unknown' : 'dispatch-started');
+    if (cut.repeat) assert.deepEqual(first.confirms, [hash]);
     const lane = view.entries().find(([key]) => key.startsWith('devnet/native-wallet/'))[0];
     const intent = 'devnet/native-transfer/' + hash;
     const saved = view.get(intent), pins = saved.networkBinding;
     assert.equal(saved.stage, { stop: 'failed', accepted: 'broadcast-accepted', unaccepted: 'broadcast-answered' }[cut.fault]);
     assert.equal(view.get(lane).stage, cut.split ? 'broadcast-started' : saved.stage);
     const records = await createEffectHistory({ journal: view }).readLane({ lane });
+    if (cut.repeat) assert.deepEqual(records.filter(r => r.state.startsWith('dispatch-')).map(r => r.state),
+      ['dispatch-started', 'dispatch-withheld', 'dispatch-started', ...(cut.durable ? ['dispatch-withheld'] : [])]);
     if (cut.fault !== 'stop') assert.equal(completePaymentPasses(records, () => true, saved.stage), false);
 
     if (outcome === 'different binding') {
@@ -412,5 +425,133 @@ for (const cut of cuts) for (const outcome of ['full window', 'missing block', '
     assert.deepEqual([relay.confirms, relay.broadcasts], [[next.hash], [next.hash]]);
     assert.equal(view.get(lane).hash, next.hash);
     assert.deepEqual(view.get(intent), end);
+  });
+}
+
+async function splitRestart(t, fault, cut) {
+  const first = await attempt(t, fault, { split: true, ...cut });
+  const { view, request, hash } = first, { address } = request;
+  const signs = first.signs();
+  await first.transport.close();
+  const lane = view.entries().find(([key]) => key.startsWith('devnet/native-wallet/'))[0];
+  const intent = 'devnet/native-transfer/' + hash;
+  const chain = createReferenceBlockNode({ address, notFoundMode: '404' });
+  const blocks = new Set(), queried = new Set();
+  const restart = (outcome, journal = view) => {
+    const relay = openPaymentRelay(journal, { connectionId: `TEST-split-${++connection}`, async readNode(message, data) {
+      if (message === 'getBlockByNumber' && !data.blockNumber) return;
+      if (message === 'getNetworkInfo' && outcome === 'unknown build') return;
+      if (message === 'getTransactionStatus' || message === 'getTxByHash') queried.add(data.hash);
+      if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+      const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+      if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
+      if (outcome === 'missing block' && message === 'getBlockByNumber' && data.blockNumber === 105) answer.response = null;
+      return Response.json(answer);
+    } });
+    t.after(() => relay.transport.close());
+    const bind = relay.transport.binding;
+    const read = () => bind({ phase: 'readback', address, hash });
+    const quiet = () => assert.deepEqual([first.signs() - signs, relay.confirms, relay.broadcasts], [0, [], []]);
+    const held = async () => {
+      assert.equal((await read()).disposition, 'pending');
+      assert.equal(view.get(lane).stage.startsWith('broadcast-'), true);
+      const { binding } = await bind({ phase: 'bind', address });
+      await assert.rejects(bind({ phase: 'signature', address, binding }), { code: 'outcome_unknown' });
+      quiet();
+    };
+    const include = async () => {
+      chain.record(request.tx, 'confirmed', 108);
+      chain.number = 1;
+      const result = await read();
+      assert.equal(result.disposition, 'included');
+      assert.equal(result.receipt.hash, hash);
+      assert.equal(view.get(intent).stage, 'observed');
+      assert.deepEqual(view.get(lane), view.get(intent));
+      quiet();
+    };
+    return { relay, read, quiet, held, include };
+  };
+  return { first, view, lane, intent, hash, chain, blocks, queried, restart };
+}
+
+for (const cut of ['mark', 'block']) {
+  for (const outcome of ['full window', 'missing block', 'unknown build', 'different field', 'late inclusion']) {
+    test(`restart with an open dispatch and only the intent's closing ${cut}, ${outcome}`, async t => {
+      const { first, view, lane, intent, hash, chain, blocks, queried, restart } = await splitRestart(t, 'accepted');
+      assert.equal(first.last, 'dispatch-started');
+      const started = view.get(lane);
+      await view.withWalletLock(lane, () => view.put(intent, started));
+      chain.later(EXECUTION_WINDOW_BLOCKS);
+      // Keep exactly the prefix of the old intent-then-lane writes, including the refreshed binding and height.
+      const saved = [started];
+      const old = restart('prepare', { ...view, putPaymentPair(...args) {
+        saved.push(structuredClone(args[2]));
+        return view.putPaymentPair(...args);
+      } });
+      await old.held();
+      await old.relay.transport.close();
+      assert.deepEqual(saved.map(row => row.closing?.block?.number ?? row.closing?.block), [undefined, null, 111]);
+      assert.notEqual(saved[1].networkBinding.connectionId, started.networkBinding.connectionId);
+      assert.equal(saved[1].storageWriteReferenceBlock, 100);
+      const index = cut === 'mark' ? 1 : 2;
+      const prior = structuredClone(saved[index - 1]);
+      if (outcome === 'different field') prior.storageWriteReferenceBlock = 99;
+      await view.withWalletLock(lane, () => {
+        view.put(intent, saved[index]);
+        view.put(lane, prior);
+      });
+      const { relay, read, quiet, held, include } = restart(outcome, { ...view, put(key, row) {
+        assert.ok(!key.startsWith('devnet/native-') || row.stage === 'observed', 'the close compares both earlier rows');
+        return view.put(key, row);
+      } });
+      await held();
+      chain.later(EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+      blocks.clear();
+      if (outcome === 'late inclusion') return include();
+      if (outcome !== 'full window') {
+        await held();
+        if (outcome === 'missing block') assert.ok(blocks.has(105));
+        if (outcome === 'different field') assert.deepEqual([view.get(lane), view.get(intent)], [prior, saved[index]]);
+        return;
+      }
+      assert.deepEqual(await read(), { disposition: 'failed', hash, nonce: 1, noResend: true, resolved: true, neverExecuted: true });
+      assert.deepEqual([...queried], [hash]);
+      for (let height = 100; height <= chain.head; height++) assert.ok(blocks.has(height), 'missing block ' + height);
+      assert.deepEqual(view.get(lane), view.get(intent));
+      assert.deepEqual(view.get(intent).failure, { blockNumber: 111, nonceFence: 0 });
+      quiet();
+      const next = await first.nextPayment(chain.head);
+      assert.notEqual(next.hash, hash);
+      assert.equal((await sendPayment(relay, next)).result, 200);
+      assert.deepEqual([relay.confirms, relay.broadcasts], [[next.hash], [next.hash]]);
+      assert.equal(view.get(lane).hash, next.hash);
+    });
+  }
+}
+
+for (const [reason, cut, stage = 'broadcast-started', failure = 'withheld'] of [
+  ['different binding', { durable: true }], ['unknown', { unknown: true }], ['acknowledged', { durable: true }],
+  ['earlier open', { repeat: true, uncertainFirst: true }], ['earlier open before refusal', { repeat: true, uncertainFirst: true, durable: true }],
+  ['withheld beside answer', { durable: true }, 'broadcast-answered'],
+  ['withheld beside acceptance', { durable: true }, 'broadcast-accepted'],
+  ...['broadcast-started', 'broadcast-accepted', 'broadcast-answered'].map(stage => ['unsent beside ' + stage, { durable: true }, stage, 'unsent']),
+]) {
+  test(`restart holds a conflicting refusal until exact inclusion, ${reason}`, async t => {
+    const { view, lane, intent, chain, restart } = await splitRestart(t, reason === 'acknowledged' ? 'accepted' : 'stop', cut);
+    const started = view.get(lane);
+    const kept = { ...started, stage: 'failed', failure: { [failure]: true } };
+    const latest = { ...structuredClone(started), stage };
+    if (reason === 'different binding') latest.networkBinding.connectionId = 'TEST-other';
+    await view.withWalletLock(lane, () => {
+      view.put(intent, kept);
+      view.put(lane, latest);
+    });
+    const { held, include } = restart();
+    chain.later(EXECUTION_WINDOW_BLOCKS);
+    await held();
+    chain.later(EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS);
+    await held();
+    assert.deepEqual([view.get(intent), view.get(lane)], [kept, latest]);
+    await include();
   });
 }
