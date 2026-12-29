@@ -15,6 +15,16 @@ export function hasOnlyDataKeys(value, keys) {
   return Reflect.ownKeys(descriptors).length === keys.length && keys.every((key) => Object.hasOwn(descriptors[key] ?? {}, 'value'));
 }
 
+// Whether `value` is a plain object (no class instance) whose own members, hidden and symbol-keyed ones included, are exactly `keys`, each a data member.
+export function hasOnlyDataMembers(value, keys) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const own = Reflect.ownKeys(value);
+  return own.length === keys.length && keys.every(name => own.includes(name))
+    && Object.values(Object.getOwnPropertyDescriptors(value)).every(descriptor => descriptor.enumerable && Object.hasOwn(descriptor, 'value'));
+}
+
 /** Returns the purchase, buyer and canonical binding of a non-terminal approval answer, or null when one is missing or malformed. */
 export function approvalScope(answer) {
   if (typeof answer?.purchaseId !== 'string' || typeof answer.buyer !== 'string' || answer.buyer === '' || answer.terminal !== false) return null;
