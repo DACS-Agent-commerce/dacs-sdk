@@ -2,14 +2,18 @@
 // two of one wallet signed with the chain id. No network, chain or funds.
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { test } from 'node:test';
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
 import * as proofs from '../src/wallet/used-number-proof.mjs';
 import { networkIdentityRecord } from '../src/util/network-selection.mjs';
-import { proveOtherTransaction } from '../src/wallet/create-end.mjs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
+import { approvedWrite, pins } from './helpers/paid-create-nonce.mjs';
+import { end, fixture as retirement, held } from './helpers/retire-key-call.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
 
@@ -136,7 +140,35 @@ test('a kept consumer needs the held signature too, and a node cannot supply a m
       if (held === bare) assert.match(why.reason, /profile is missing a pinned signature chain id/);
     }
   }
-  assert.equal(await proveOtherTransaction(), null, 'a different transaction cannot retire a CREATE');
+});
+
+test('a different transaction at the same number cannot retire a CREATE before its own proof', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'used-number-retirement-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const journal = openDurableWalletJournal({ path: join(directory, 'wallet.sqlite'), mode: 'create' });
+  t.after(() => journal.close());
+  const { address: from, signHex } = createEphemeralWallet();
+  assert.equal((await approvedWrite(journal, { name: 'first', from })).calls, 1);
+  const { key, row, node, retire } = await retirement(journal);
+  await assert.rejects(retire(), held(/closing block is saved/));
+
+  const other = signedTransaction(nativePaymentContent({
+    from, to: SENT.content.from, amount: '1', nonce: row.nonce, timestamp: 1_793_102_400_000,
+  }), signHex);
+  assert.notEqual(other.hash, row.hash);
+  await journal.put('devnet/native-transfer/' + other.hash, { stage: 'observed', nonce: row.nonce,
+    hash: other.hash, signedTransaction: other, networkBinding: pins });
+  const marked = await journal.get(key);
+  marked.closing.proof = { numberUsedBy: other.hash, sameLogicalAddress: false };
+  await journal.put(key, marked);
+  node.nonce = row.nonce;
+  node.head = end - 1;
+  await assert.rejects(retire(), held(/once block/));
+  assert.deepEqual(await journal.get(key), marked);
+  assert.equal((await approvedWrite(journal, { from })).calls, 0);
+  node.head++;
+  assert.deepEqual(await retire(), { numberUsedBy: null, sameLogicalAddress: false });
+  assert.equal((await journal.get(key)).hash, row.hash);
 });
 
 test('a recorded answer that differs from the signed transaction in one member proves nothing', async () => {
