@@ -197,7 +197,7 @@ test('only an explicitly failed history row agrees with a listed failure, and no
 test('one unreadable history page leaves the complete window proof intact', async () => {
   for (const getTransactionHistory of [
     () => envelope(503, [{ hash: HASH }]), () => envelope(200, { hash: HASH }), async () => undefined,
-    () => envelope(200, Array(historyPage.limit + 1).fill({ hash: HASH })),
+    () => envelope(200, Array(historyPage.limit + 1).fill({ hash: OTHER })),
     () => { throw new Error('unknown message'); },
     () => { throw Object.assign(new Error('too large'), { code: 'response_byte_limit' }); },
   ]) {
@@ -205,6 +205,12 @@ test('one unreadable history page leaves the complete window proof intact', asyn
     assert.deepEqual(await prove(over), NEVER);
     checkReads(over, true);
   }
+});
+
+test('an overlong history page that names the write holds the window proof', async () => {
+  const over = node({ replies: { getTransactionHistory: () => envelope(200, Array(historyPage.limit + 1).fill({ hash: HASH })) } });
+  await assert.rejects(prove(over), contradiction);
+  checkReads(over, true);
 });
 
 test('a hanging history read expires even if the reader ignores cancellation', { timeout: 6000 }, async () => {
