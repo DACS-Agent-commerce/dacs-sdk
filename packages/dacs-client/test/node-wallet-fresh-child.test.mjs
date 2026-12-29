@@ -58,6 +58,14 @@ for (let i=0;i<names.length;i++) test(names[i],t=>{
  assert.deepEqual(child.result,{broadcasts:2,globals:['undefined','undefined','undefined']});
  if(i)assert.deepEqual(child.stdout.trim().split('\n').map(line=>JSON.parse(line).id),[1,2]);else assert.equal(child.stdout,'');
 });
+test('a fresh child stays silent when the parent has NODE_USE_ENV_PROXY and a proxy set',t=>{
+ const names=['NODE_USE_ENV_PROXY','HTTPS_PROXY'],saved=names.map(name=>process.env[name]);
+ t.after(()=>names.forEach((name,i)=>{if(saved[i]===undefined)delete process.env[name];else process.env[name]=saved[i];}));
+ Object.assign(process.env,{NODE_USE_ENV_PROXY:'1',HTTPS_PROXY:'http://127.0.0.1:9'});
+ const child=runFreshChild(t,"import { writeFileSync } from 'node:fs';writeFileSync('result.json',JSON.stringify(typeof fetch));");
+ assert.equal(child.status,0,child.stderr);assert.equal(child.result,'function');
+ assert.equal(child.stdout+child.stderr,'');
+});
 test('the child stderr check forgives only the Node Ed25519 experimental warning and its hint',()=>{
  const warning='(node:2853) ExperimentalWarning: The Ed25519 Web Crypto API algorithm is an experimental feature and might change at any time\n';
  const hint='(Use `node --trace-warnings ...` to show where the warning was created)\n';

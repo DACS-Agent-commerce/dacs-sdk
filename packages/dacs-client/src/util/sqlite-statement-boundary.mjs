@@ -280,9 +280,11 @@ function install(db) {
  * Predicate SQL bypasses recursive checks. Accessor/proxy bindings, SQL callbacks,
  * virtual tables, EXPLAIN and statements prepared before installation are refused.
  * On Node 22.13.0/23.4.0 only iterators created after installation have own next
- * wrapped; an own next that is not a function is refused. Native methods stay unrestricted outside guards. Captured native
- * writers fail between grants; deliberately clearing the native flag requires
- * a native authorizer, which Node 22 lacks.
+ * wrapped. The patches stay installed: an own next that cannot be wrapped is
+ * refused when its iterator is created, inside or outside a guard. The other
+ * limits above apply only while a guard is active. Captured native writers fail
+ * between grants; deliberately clearing the native flag requires a native
+ * authorizer, which Node 22 lacks.
  */
 export function withSqliteStatementGuard(db, predicate, fn) {
   if ([predicate, fn].some(callback => typeof callback !== 'function' || types.isAsyncFunction(callback) || types.isGeneratorFunction(callback))) {
