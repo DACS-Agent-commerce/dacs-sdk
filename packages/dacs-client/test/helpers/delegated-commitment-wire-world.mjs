@@ -184,8 +184,8 @@ export async function commitmentWireWorld(t, { capabilityLifetimeMs = 900_000, s
       verifyReceipt: async () => 'valid' },
     { anchor: async (wanted, claim, limitOs) => {
         counts.agreementWrites++;
-        claim?.({ planId: agreementSignedTx.hash, nonce: 1, nativeAddress: 'stor-agreement', feeCeilingOs: limitOs,
-          requestHash: sha256Hex(canonicalize({ planId: agreementSignedTx.hash, nonce: 1, nativeAddress: 'stor-agreement' })),
+        const request = { planId: agreementSignedTx.hash, nonce: 1, nativeAddress: 'stor-agreement' };
+        claim?.({ ...request, feeCeilingOs: limitOs, request, requestHash: sha256Hex(canonicalize(request)),
           scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash,
             envelopeHash: sha256Hex(canonicalize(wanted.artifact)), network: sourceCapability.pins.network, chainIdentity: sourceCapability.pins.chainIdentity } });
         return { status: 'native-read-visible', artifact: made.agreement, receipt: agreementReceipt };
