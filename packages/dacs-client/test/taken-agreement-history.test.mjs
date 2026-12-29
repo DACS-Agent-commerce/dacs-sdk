@@ -1,9 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { includedInBlock } from '@kynesyslabs/dacs/substrate';
+import { releaseNetworkInfo } from './helpers/network-info.mjs';
+import { failedAgreementReads, readFailedAgreement, releaseFailedAgreement } from '../src/wallet/failed-agreement-create.mjs';
+import { finishFailedAgreement } from '../src/dacs/failed-agreement.mjs';
 import { withCheckedOperationHistory, nativeWalletLaneKey } from '../src/wallet/effect-history-public.mjs';
 import { registerDurableJournal } from '../src/wallet/journal-identity.mjs';
-import { keyCallLane, walletLane, walletLaneKey } from '../src/wallet/wallet-lane.mjs';
+import { createWalletLaneView, keyCallLane, walletLane, walletLaneKey } from '../src/wallet/wallet-lane.mjs';
+import { createKeyRows } from '../src/wallet/create-key-row.mjs';
+import { sendRequest } from '../src/dacs/agreement-create-delivery.mjs';
 import { closeUncalledCreate } from '../src/dacs/uncalled-create.mjs';
 import { buildStorageProgramCreatePayload, communityProgramName, deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 
@@ -35,10 +41,10 @@ function handle(rows) {
   return { journal, lose: () => owners.clear() };
 }
 
-function fixture(logicalAddress = 'order-agreement', operationId = 'order', requestId = 'taken-once') {
+function fixture(logicalAddress = 'order-agreement', operationId = 'order', requestId = 'taken-once', binding, programNameFor = communityProgramName) {
   const nonce = 7, writer = 'did:demos:agent:' + address.slice(2);
   const scope = canonicalize(['https://example.invalid', pins.chainIdentity, 'binding']);
-  const programName = communityProgramName(logicalAddress), nativeAddress = deriveStorageAddress(address, programName, nonce);
+  const programName = programNameFor(logicalAddress), nativeAddress = deriveStorageAddress(address, programName, nonce);
   const artifact = { artifactType: 'Agreement', jobId: operationId === 'order' ? 'job' : operationId }, envelopeHash = hash(artifact);
   const payload = buildStorageProgramCreatePayload({ from: address, storageAddress: nativeAddress, programName,
     logicalAddress, signedListing: artifact, nonce, timestamp: 1 });
@@ -47,6 +53,10 @@ function fixture(logicalAddress = 'order-agreement', operationId = 'order', requ
   const plan = { stage: 'handoff-issued', handoffMark: 1, authorizationProfile: 'embedded-storage-anchor-create',
     planId, scope, writer, owner: address, logicalAddress, nativeAddress, programName, nonce,
     payload, artifactKind: 'Agreement', artifact, hash: contentHash(artifact), envelopeHash };
+  if (binding) {
+    plan.metadata = { logicalAddress, artifactKind: 'Agreement', networkBinding: binding };
+    payload.content.data[1].metadata = structuredClone(plan.metadata);
+  }
   const create = { kind: 'devnet-agreement-storage-create', profile: 'devnet-agreement', network: pins.network,
     owner: writer, artifactKind: 'Agreement', jobId: artifact.jobId, logicalAddress, contentHash: plan.hash, envelopeHash, transaction: payload };
   const requestHash = hash(create), originalRequestHash = hash({ method: 'sendTransaction', params: [create] });
@@ -186,11 +196,11 @@ test('the same-journal claim blocks the plan gate until retirement, then one nex
   assert.deepEqual(await holders(plan.writer), [next]);
 });
 
-async function retire(a, stop = false) {
+async function retire(a, stop = false, sourcePins = pins) {
   const { rows, planKey, key, row } = a, plan = structuredClone(rows.get(planKey));
   const { journal } = handle(rows), retirement = { reason: 'purchase-ended-key-never-called' };
   const id = await locked(journal, () => closeUncalledCreate({
-    plan, journal, sourceCapability: { pins, journal }, requestHash: row.requestHash,
+    plan, journal, sourceCapability: { pins: sourcePins, journal }, requestHash: row.requestHash,
     expected: canonicalize(rows.get(key)), retirement,
     persist: next => rows.set(planKey, structuredClone(next)),
     record: (_plan, refused, _confirmed, matches) => refused && matches(),
@@ -203,8 +213,8 @@ async function retire(a, stop = false) {
   rows.set(planKey, { ...plan, stage: 'denied-unsigned', retirement });
 }
 
-function successor() {
-  const b = fixture('next-agreement', 'next', 'next-take');
+function successor(binding, programNameFor) {
+  const b = fixture('next-agreement', 'next', 'next-take', binding, programNameFor);
   const prepared = structuredClone(b.plan);
   prepared.stage = 'prepared';
   delete prepared.agreementClaim;
@@ -217,6 +227,7 @@ function successor() {
   const called = { ...b.row, stage: 'key-called', hash: txHash, contentJson, referenceBlock: 10 };
   const bytes = JSON.stringify(tx), artifactHash = sha256Hex(bytes);
   const history = { lane, artifactHash, operationId: 'next', kind: 'create', passId: 'p' };
+  if (binding) history.pinVersion = binding.pinVersion;
   const name = 'eb/' + encodeURIComponent(lane) + '/' + artifactHash + '/p/';
   const signed = { ...history, state: 'signed', bytes: Buffer.from(bytes).toString('base64') };
   const wallet = walletLaneKey(walletLane({ ...pins, address }));
@@ -314,4 +325,259 @@ test('stop after key close retains the take ID in the still-issued plan for retr
   await retire(a);
   assert.equal(a.rows.get(a.planKey).retirement.takenRequestId, requestId);
   assert.deepEqual(await read(a.rows, a.expected), proof(a.expected));
+});
+
+const binding = { ...pins, pinVersion: 'test-pin' };
+const order = () => fixture('order-agreement', operationId, requestId, binding);
+const cancelled = b => ({ ...b.prepared, stage: 'denied-unsigned', retirement: { reason: 'purchase-ended-before-handoff' } });
+
+async function recheck(a, answer = proof(a.expected)) {
+  const snapshot = structuredClone(a.rows);
+  await locked(handle(a.rows).journal, async history => {
+    assert.deepEqual(await history.readTakenAgreement(a.expected), answer, 'original handle');
+  });
+  assert.deepEqual(await read(structuredClone(a.rows), a.expected), answer, 'reopened');
+  assert.deepEqual(a.rows, snapshot);
+}
+
+test('B cancelled before handoff needs the exact unsigned end, without a key row', async () => {
+  const a = order(), b = successor(binding);
+  await retire(a);
+  a.rows.set(b.planKey, cancelled(b));
+  await recheck(a);
+  a.rows.set(b.key, b.row);
+  await recheck(a, null);
+  a.rows.delete(b.key);
+  a.rows.get(b.planKey).metadata = {};
+  await recheck(a, null);
+});
+
+for (const reason of ['purchase-ended-key-never-called', 'purchase-ended-before-fetch',
+  'refused-before-signature', 'explicit-wallet-denial-without-signed-record']) {
+  test('B closed without a take ID needs its own closed request and release proof, ' + reason, async () => {
+    const a = order(), b = successor(binding);
+    await retire(a);
+    const retirement = { reason };
+    if (reason.includes('refused') || reason.includes('denial')) retirement.observedAccountNonce = b.plan.nonce - 1;
+    a.rows.set(b.planKey, { ...b.plan, stage: 'denied-unsigned', retirement });
+    a.rows.set(b.key, { stage: 'key-closed', requestHash: b.row.requestHash });
+    await recheck(a);
+    retirement.takenRequestId = requestId;
+    await recheck(a, null);
+    delete retirement.takenRequestId;
+    if ('observedAccountNonce' in retirement) {
+      retirement.observedAccountNonce++;
+      await recheck(a, null);
+    }
+    a.rows.get(b.key).requestHash = a.expected.requestHash;
+    await recheck(a, null);
+    a.rows.delete(b.key);
+    await recheck(a, null);
+  });
+}
+
+test('A stays provable when B failed in its own confirmed block and used the number, including retry and reopen', async () => {
+  const a = order(), b = successor(binding, logicalToStorageProgramName);
+  await retire(a);
+  const { rows } = a, { journal } = handle(rows);
+  const { hash } = b.tx, { nonce, logicalAddress } = b.issued, { requestHash } = b.called;
+  const key = 'devnet/native-transfer/' + hash;
+  const connection = { ...binding, endpoint: 'https://example.invalid', connectionId: 'bound' };
+  const sent = { stage: 'broadcast-accepted', hash, nonce, networkBinding: connection, signedTransaction: b.tx };
+  const save = (k, row) => rows.set(k, structuredClone(row));
+  save(b.planKey, b.issued);
+  save(b.key, b.called);
+  save(b.name + 'signed', b.signed);
+  for (const k of [b.wallet, key, lane]) save(k, sent);
+
+  const block = { number: 12, status: 'confirmed', hash: '4'.repeat(64), content: { ordered_transactions: [hash] } };
+  const reads = {
+    journal, pins: connection, binding: connection, kept: true, context: () => connection, recover: () => connection,
+    readStatus: h => h === hash && { state: 'failed', blockNumber: block.number },
+    failedInBlock: status => status.state === 'failed' && status.blockNumber === block.number,
+    node(message, data) {
+      if (message === 'getNetworkInfo') return releaseNetworkInfo();
+      if (message === 'getTxByHash' && data.hash === hash) return { ...b.tx, status: 'failed', blockNumber: block.number };
+      if (message === 'searchStoragePrograms') return [];
+      assert.fail(message);
+    },
+    failedStorageWrite(h, row, _binding, status, body, kept, noteBlock) {
+      assert.ok(kept && h === body.hash && h === row.hash && includedInBlock(block, h, status.blockNumber));
+      noteBlock(block);
+      return { disposition: 'failed' };
+    },
+    fetchImpl: async () => new Response('{}', { status: 404 }), timeoutMs: 1000,
+    saveIntent: row => save(key, row), saveLane: row => save(lane, row),
+    closeUnrun: () => assert.fail('a counted failure needs no closing window'),
+  };
+  const release = order => releaseFailedAgreement(order, { ...reads, row: rows.get(key), latest: rows.get(lane) });
+  await finishFailedAgreement({
+    input: { artifactKind: 'Agreement', logicalAddress, receiptContentHash: b.plan.hash },
+    claim: { ...b.issued, agreementHash: b.plan.hash, requestHash }, journal, key: b.wallet,
+    source: { journal, pins: connection, binding: ({ writeProof }) => release(failedAgreementReads.get(writeProof)) },
+    adapterJournal: { get: () => journal.get(b.planKey), put: plan => save(b.planKey, plan) },
+    exactPut: save, requestHash: () => requestHash, retained: () => ({ plan: b.issued, signedProjection: b.tx }),
+    result: (status, details) => ({ status, ...details }),
+  });
+  const failure = { blockNumber: block.number, blockHash: block.hash, nonceFence: nonce - 1, usedByFailure: true };
+  assert.deepEqual(rows.get(key).closing, { build: '1.0.0-rc.33', block: null });
+  assert.deepEqual(rows.get(key).failure, failure);
+  assert.deepEqual(rows.get(b.planKey).failure, failure);
+  const saved = structuredClone(rows);
+  const check = () => locked(journal, history => history.readTakenAgreement(a.expected));
+  const first = await check();
+  assert.deepEqual((await release({ plan: b.issued, journal, requestHash })).failure, failure);
+  assert.deepEqual((await readFailedAgreement(rows.get(key), reads)).failure, failure);
+  const repeat = await check();
+  const reopened = await read(new Map(JSON.parse(JSON.stringify([...rows]))), a.expected);
+  assert.deepEqual(rows, saved);
+  assert.deepEqual([first, repeat, reopened], Array(3).fill(proof(a.expected)));
+
+  for (const change of [
+    intent => { delete intent.closing.build; },
+    intent => { intent.closing.build = 'unknown'; },
+    intent => { intent.closing.build = '0.9.8'; },
+    intent => { delete intent.closing.block; },
+    intent => { intent.hash = 'f'.repeat(64); },
+    intent => { intent.failure.blockHash = 'f'.repeat(64); },
+    (intent, plan) => { delete intent.failure.blockNumber; delete plan.failure.blockNumber; },
+    (intent, plan) => { delete intent.failure.blockHash; delete plan.failure.blockHash; },
+    (intent, plan) => { intent.failure.usedByFailure = plan.failure.usedByFailure = false; },
+  ]) {
+    const copy = structuredClone(rows);
+    change(copy.get(key), copy.get(b.planKey));
+    await recheck({ ...a, rows: copy }, null);
+  }
+});
+
+function signedEnd(b, failed) {
+  const { hash } = b.tx, { nonce } = b.plan;
+  const closing = { build: '1.0.0-rc.33', block: { number: 21, hash: '3'.repeat(64) } };
+  const failure = { nonceFence: nonce - 1, blockNumber: 21 };
+  const intent = { stage: 'failed', hash, nonce, networkBinding: binding, signedTransaction: b.tx, failure, closing };
+  const call = { ...b.called };
+  if (failed) {
+    Object.assign(failure, { blockNumber: 12, blockHash: '4'.repeat(64), usedByFailure: false });
+    call.closing = { ...closing, proof: { numberUsedBy: null, sameLogicalAddress: false } };
+  }
+  const plan = failed ? { ...b.issued, stage: 'failed', transactionHash: hash, failure: structuredClone(failure) }
+    : { ...b.issued, stage: 'never-included', retirement: { reason: 'signed-create-ended', proof: { hash, nonce, neverExecuted: true } } };
+  const key = 'devnet/native-transfer/' + hash;
+  const rows = new Map([[b.planKey, plan], [b.key, call], [b.name + 'signed', b.signed],
+    [key, intent], [lane, structuredClone(intent)], [b.wallet, failed ? { hash, signedTransaction: b.tx } : null]]);
+  return { rows, intent, key, plan };
+}
+
+for (const failed of [false, true]) {
+  test('B signed ' + (failed ? 'and included but failed' : 'and never included') + ' needs its full matching saved proof', async () => {
+    const a = order(), b = successor(binding);
+    await retire(a);
+    const end = signedEnd(b, failed);
+    a.rows = new Map([...a.rows, ...end.rows]);
+    await recheck(a);
+    for (const change of [
+      intent => { delete intent.closing; },
+      intent => { intent.closing.build = 'unknown'; },
+      intent => { intent.closing.block.number--; },
+      intent => { intent.hash = 'f'.repeat(64); },
+      intent => { intent.networkBinding = { ...binding, pinVersion: 'wrong' }; },
+      intent => { intent.operationId = operationId; },
+      intent => { intent.failure.nonceFence++; },
+    ]) {
+      const rows = structuredClone(a.rows);
+      change(rows.get(end.key));
+      await recheck({ ...a, rows }, null);
+    }
+    for (const key of [end.key, b.key, b.name + 'signed']) {
+      const rows = new Map(a.rows);
+      rows.delete(key);
+      await recheck({ ...a, rows }, null);
+    }
+    const named = structuredClone(a.rows);
+    named.get(lane).approved = { logicalAddress: b.plan.logicalAddress, transaction: b.plan.payload, requestId };
+    await recheck({ ...a, rows: named }, null);
+    if (failed) {
+      // The key call still proves the number unused, contradicting the edited failure.
+      end.intent.failure.usedByFailure = end.plan.failure.usedByFailure = true;
+      end.intent.closing.block = null;
+      await recheck(a, null);
+    } else {
+      delete end.plan.authorizedTransaction;
+      await recheck(a);
+      end.plan.retirement.proof.hash = 'f'.repeat(64);
+      await recheck(a, null);
+      // A call with no saved signed bytes has a different release proof.
+      const earlier = order();
+      await retire(earlier);
+      const proof = { numberUsedBy: null, sameLogicalAddress: false };
+      const closing = { ...end.intent.closing, proof };
+      earlier.rows.set(b.planKey, { ...b.plan, stage: 'never-included', retirement: { reason: 'key-call-ended', proof } });
+      earlier.rows.set(b.key, { ...b.called, closing });
+      await recheck(earlier);
+      closing.build = 'unknown';
+      await recheck(earlier, null);
+    }
+  });
+}
+
+// Use the real scoped take. No key is opened and the provider is never entered.
+async function takeAfter(earlier) {
+  const a = order();
+  a.rows = new Map([...earlier, [a.planKey, a.plan]]);
+  const { journal } = handle(a.rows);
+  journal.put = async (key, value) => a.rows.set(key, structuredClone(value));
+  const copy = sendRequest(pins.network, a.plan, 'devnet-agreement-storage-create',
+    { contentHash: a.plan.hash, envelopeHash: a.plan.envelopeHash, unsignedTransaction: a.plan.payload });
+  const calls = createKeyRows({ pins: binding, journal }, code => Error(code), value => value == null ? null : canonicalize(value));
+  await calls.takeRow({ copy }, createWalletLaneView({ journal }), a.plan.payload.content);
+  a.row = a.rows.get(a.key);
+  assert.equal(a.row.requestHash, a.expected.requestHash);
+  return a;
+}
+
+test('E cancelled before the take survives A retirement, but identical cancellation after the take stays held', async () => {
+  const e = successor(binding), end = cancelled(e);
+  const a = await takeAfter([[e.planKey, end]]);
+  await recheck(a);
+  const marker = [...a.rows.keys()].find(key => key.startsWith('sr2/before-take/'));
+  assert.ok(marker);
+  for (const change of [
+    rows => rows.delete(marker),
+    rows => rows.set(marker, { digest: '0'.repeat(64) }),
+    rows => { rows.delete(marker); rows.set(marker, a.rows.get(marker)); },
+    rows => { rows.get(a.key).requestId += '-retry'; },
+    rows => { rows.get(e.planKey).retirement.reason = 'unknown'; },
+  ]) {
+    const rows = structuredClone(a.rows);
+    change(rows);
+    await recheck({ ...a, rows }, null);
+  }
+  const legacy = order();
+  legacy.rows = new Map([[e.planKey, end], ...legacy.rows]);
+  await recheck(legacy, null);
+  const late = await takeAfter([[e.planKey, e.prepared]]);
+  await recheck(late, null);
+  late.rows.set(e.planKey, end);
+  await recheck(late, null);
+  await retire(late);
+  await recheck(late, null);
+  await retire(a);
+  await recheck(a);
+  a.rows.set(e.planKey, e.prepared);
+  await recheck(a, null);
+});
+
+test('a prior signed end must already have its exact closing proof when A is taken', async () => {
+  const e = successor(binding), end = signedEnd(e, false);
+  const a = await takeAfter(end.rows);
+  await recheck(a);
+  const changed = structuredClone(a.rows);
+  changed.get(end.key).closing.block.hash = '8'.repeat(64);
+  await recheck({ ...a, rows: changed }, null);
+  // Retirement independently refuses a shared slot still at this number.
+  await assert.rejects(retire(a, false, binding), { code: 'agreement_handoff_issued' });
+  await recheck(a);
+  a.rows.set(lane, { signedTransaction: { content: { nonce: 8, to: 'another-address' } } });
+  await retire(a, false, binding);
+  await recheck(a);
 });

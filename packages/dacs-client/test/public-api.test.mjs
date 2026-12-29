@@ -209,6 +209,9 @@ test('the client manifest is public, carries the release metadata and declares t
   const client = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs-client'))));
   const core = JSON.parse(readFileSync(new URL('../package.json', import.meta.resolve('@kynesyslabs/dacs'))));
   assert.equal(Object.hasOwn(client, 'private'), false);
+  for (const proof of ['taken-agreement', 'earlier-agreements', 'later-agreements']) {
+    assert.ok(client.files.includes(`src/wallet/${proof}.mjs`), `the Agreement history reader ships ${proof}`);
+  }
   assert.deepEqual(client.publishConfig, { access: 'public', provenance: true });
   assert.equal(client.engines.node, core.engines.node);
   assert.equal(client.type, 'module');

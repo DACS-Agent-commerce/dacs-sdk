@@ -89,7 +89,7 @@ function signedHistory(records, operationId) {
   return records.every(record => artifacts.has(record.artifactHash)) ? signed : null;
 }
 
-function onlyLocalCall(rows, plan, q, lane, records) {
+async function onlyLocalCall(rows, plan, q, lane, records) {
   const { network, chainIdentity } = plan.payload.content;
   const pins = { network, chainIdentity, address: plan.owner };
   const raw = walletLane(pins), prefix = raw.slice(0, -1) + ',';
@@ -104,7 +104,9 @@ function onlyLocalCall(rows, plan, q, lane, records) {
   const id = taken.requestId ?? plan.pendingTakenRequestId ?? plan.retirement.takenRequestId;
   const signed = signedHistory(records, q.operationId);
   if (!signed) return false;
-  const later = laterAgreements(rows, plan, q, pins, records, signed);
+  let later;
+  try { later = await laterAgreements(rows, plan, q, pins, records, signed, id); }
+  catch { return false; }
   if (!later) return false;
   for (const [record, tx] of signed) {
     if (!separate(tx, plan) && !later.allowed.has(record)) return false;
@@ -137,7 +139,7 @@ export async function takenAgreement({ q, lane, nativeKey, readEntries, readLane
   return underNumber(nonceLock(content, content), async () => {
     const rows = await readEntries();
     const plan = issuedPlan(rows, q, lane, nativeKey);
-    if (!plan || !isDeepStrictEqual(first, plan) || !onlyLocalCall(rows, plan, q, lane, await readLane(rows))) return null;
+    if (!plan || !isDeepStrictEqual(first, plan) || !await onlyLocalCall(rows, plan, q, lane, await readLane(rows))) return null;
     return { ...q, stage: 'request-taken', keyMarked: false };
   });
 }
