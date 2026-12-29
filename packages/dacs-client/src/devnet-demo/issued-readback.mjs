@@ -17,6 +17,7 @@ import { includedInBlock, usedAccountNumber } from '../wallet/storage-write-fate
 import { activeRig, committedRigInclusion } from '../util/network-selection.mjs';
 import { provenUsedNumberContent } from '../wallet/used-number-proof.mjs';
 import { signedTransfersEnded } from './ended-payment-history.mjs';
+import { createDispatch } from './issued-create-history.mjs';
 import { confirmedOtherReport } from './rejected-payment-report.mjs';
 import { isTransaction, paysHandoff, readIssuedRows, readTransferRows, samePins } from './payment-attribution.mjs';
 import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
@@ -155,7 +156,7 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
   const relay = () => readRelayLane({ sourceCapability, signedLane, operation, fail });
   relay();
   const prefix = lane.slice(0, -1) + ',', calls = new Set(), ended = new Map();
-  let history = false, intents, keyJournal;
+  let history = false, held = false, sent = false, intents, keyJournal;
   for (const journal of new Set([sourceCapability.journal, walletConfig.journal])) {
     const rows = structuredClone(await journal.entries()), entries = new Map(rows);
     if (entries.size !== rows.length) return null;
@@ -202,7 +203,7 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
           if (row.planId !== claim.planId || row.stage !== 'verified' || row.transactionHash !== hash || row.hash !== agreementHash
             || row.writer !== p.walletAnchor.writer || row.logicalAddress !== claim.logicalAddress
             || !isDeepStrictEqual(row.authorizedTransaction, signed)) return null;
-        } else if (row?.logicalAddress === claim.logicalAddress || row?.transactionHash === hash) return null;
+        } else if (row?.logicalAddress === claim.logicalAddress || row?.nativeAddress === claim.nativeAddress || row?.transactionHash === hash) return null;
         continue;
       }
       const tx = row?.signedTransaction, c = tx?.content;
@@ -231,7 +232,8 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
         if (!isDeepStrictEqual(row.anchorReceipt, anchorReceipt)) receipts.push(row.anchorReceipt);
       } else {
         const r = row.receipt;
-        if (row.stage !== 'observed' || !bound(row.networkBinding) || r.hash !== hash || r.nonce !== nonce
+        // An inclusion beside a finished proof that these bytes never ran leaves two proofs that disagree.
+        if (row.stage !== 'observed' || closedEnd({ ...row, stage: 'failed' }) !== null || !bound(row.networkBinding) || r.hash !== hash || r.nonce !== nonce
           || r.payer !== wallet || r.payee !== content.to || r.amount !== content.amount || r.network !== pins.network
           || r.chainIdentity !== pins.chainIdentity || r.blockHash !== anchorReceipt.blockRef.id
           || r.blockNumber !== Number(anchorReceipt.blockRef.height)) return null;
@@ -241,6 +243,10 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
       coordinates: { from: wallet }, fail });
     const hashes = new Set(copies.map(({ record }) => record.artifactHash));
     if (records.some(r => !hashes.has(r.artifactHash) || (r.kind === 'native' && r.operationId === operationId))) return null;
+    const dispatch = createDispatch(records, signed, copies.find(({ transaction }) => transaction.hash === hash)?.record.artifactHash);
+    if (!dispatch) return null;
+    held ||= dispatch.held;
+    sent ||= dispatch.sent;
     for (const { record, transaction } of copies) {
       const c = transaction.content;
       if (c.from !== wallet || !Number.isSafeInteger(c.nonce) || sha256Hex(Buffer.from(record.bytes, 'base64')) !== record.artifactHash) return null;
@@ -258,7 +264,8 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
       history = true;
     }
   }
-  if (!history || !await verifyIssuedAgreement(walletConfig, p.walletAnchor, claim, signed, receipts, now)) return null;
+  // Records that only kept these bytes back cannot belong to an included CREATE.
+  if (!history || (held && !sent) || !await verifyIssuedAgreement(walletConfig, p.walletAnchor, claim, signed, receipts, now)) return null;
   // A retried guarded refusal has already supplied its exact closed row.
   // Check that same key and the wallet again, without reopening Pay.
   const payment = unclaimed ?? (recheckWallet && closedKey?.payment);

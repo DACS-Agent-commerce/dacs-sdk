@@ -46,7 +46,7 @@
     "src/dacs/seller-sr2-agreement-consumer.mjs", "src/dacs/seller-wire-dispatch-history.mjs",
     "src/dacs/source-demo-seller-transport.mjs", "src/dacs/sr2-program-lookup.mjs", "src/dacs/sr2-receipts.mjs", "src/dacs/sr2-signed-create.mjs", "src/dacs/tp1-authority-label.mjs", "src/dacs/tp1-authority-token.mjs", "src/dacs/transaction-signature-domain.mjs", "src/dacs/verification.mjs",
     "src/dacs/wallet-transactions.mjs", "src/devnet-demo/commitment-consumer.mjs",
-    "src/devnet-demo/deliverable.mjs", "src/devnet-demo/ended-payment-history.mjs", "src/devnet-demo/issued-readback.mjs", "src/devnet-demo/payment-attribution.mjs",
+    "src/devnet-demo/deliverable.mjs", "src/devnet-demo/ended-payment-history.mjs", "src/devnet-demo/issued-create-history.mjs", "src/devnet-demo/issued-readback.mjs", "src/devnet-demo/payment-attribution.mjs",
     "src/devnet-demo/payment-dispatch-proof.mjs", "src/devnet-demo/rejected-payment-report.mjs",
     "src/devnet-demo/operator-approval.mjs", "src/devnet-demo/stop-request.mjs",
     "src/devnet-demo/storage-write-recovery.mjs", "src/diagnostic-projection.mjs",
