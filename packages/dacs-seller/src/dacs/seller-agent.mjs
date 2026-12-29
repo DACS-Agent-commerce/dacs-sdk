@@ -2734,9 +2734,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
   // binding and evidence signature are local and replay-idempotent for this
   // exact job/payment. The intake's own refusal is returned as it is. A failure
   // caught here judges nothing about the payment: it is a no-effect transport
-  // answer, always indeterminate, so the buyer retries the paid order. Thrown, it
-  // would leave the transport fenced as uncertain with no retained work for its
-  // reconciliation, and the order undeliverable. A durable checkpoint keeps throwing.
+  // answer, always indeterminate, so the buyer retries the paid order. If it were
+  // thrown, the transport would stay fenced as uncertain with no retained work to
+  // reconcile, and the order could not be delivered. A durable checkpoint still throws.
   // The claim intake's observer for one job: with the host's callback, the intake waits for it after the observation and before
   // its settlement claim; a callback that rejects makes the observation fail. The later re-checks and the readback are not wrapped.
   // A late report's own check comes first, so a refused one reaches neither.
