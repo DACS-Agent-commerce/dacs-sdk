@@ -734,9 +734,18 @@ async function signedTwice(t, state) {
   const world = await issued(t, 'broadcast-answered', {}, async ({ w, p, relay }) => {
     const { amountOs } = w.coordinates.get(p.operationId), to = `0x${'6'.repeat(64)}`;
     first = await signPayment(w, p, { change: { reference_block: 99, ...(state === 'held, for another payee' ? { to, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }] } : {}) } });
-    if (state !== 'confirmed') return w.recordPasses(first.tx, [['p1', 'signed'], ['p1', 'signed-held']], { operationId: 'TEST-first' });
+    if (state === 'confirmed on retry') {
+      const silent = openPaymentRelay(w.durable, { nonce: () => 1, confirm: 'silent' });
+      try {
+        const lease = await leasePayment(silent, first);
+        try { await assert.rejects(confirmPayment(silent, first)); }
+        finally { await releasePayment(silent, first, lease); }
+        assert.deepEqual([silent.confirms, silent.broadcasts], [[first.hash], []]);
+      } finally { await silent.transport.close(); }
+    } else if (state !== 'confirmed') return w.recordPasses(first.tx, [['p1', 'signed'], ['p1', 'signed-held']], { operationId: 'TEST-first' });
     const leaseId = await leasePayment(relay, first);
     await confirmPayment(relay, first);
+    assert.deepEqual([relay.confirms, relay.broadcasts], [[first.hash], []]);
     return releasePayment(relay, first, leaseId);
   });
   const { w, p, request } = world;
@@ -745,6 +754,45 @@ async function signedTwice(t, state) {
   const outcome = async () => (await w.service.verifyDeal({ accountId: w.accountId, operationId: p.operationId, txHash: request.hash })).verification.outcome;
   return { ...world, first, outcome, firstRow: () => w.durable.get(`devnet/native-transfer/${first.hash}`) };
 }
+
+test('a later payment signed after the first payment ended leaves its cancellation proof intact', async t => {
+  const { w, p, request, chain, rows, cancel } = await endedByDrop(t);
+  const ended = await rows();
+  const later = await signPayment(w, p, { change: { nonce: p.expectedNonce + 1, reference_block: chain.head } });
+  assert.equal(later.address, request.address);
+  assert.equal(later.tx.content.nonce, request.tx.content.nonce + 1);
+  await w.recordPasses(later.tx, [['p1', 'signed'], ['p1', 'signed-held']], { operationId: 'TEST-later' });
+  await w.restart();
+  assert.equal((await cancel()).cancelled, true);
+  assert.equal(w.operation(p).status, 'cancelled');
+  assert.deepEqual(await rows(), ended);
+  const records = await createEffectHistory({ journal: w.durable }).readLane({ lane: paymentLane(w) });
+  assert.deepEqual(records.filter(r => r.operationId === 'TEST-later').map(r => r.state), ['signed', 'signed-held']);
+  assert.equal(w.sends(), 0);
+});
+
+test('a copy confirmed on retry and another at its number both need proof before cancellation', async t => {
+  const { w, p, chain, first, request, firstRow, rows, cancel, outcome } = await signedTwice(t, 'confirmed on retry');
+  assert.equal(first.tx.content.nonce, request.tx.content.nonce);
+  const records = await createEffectHistory({ journal: w.durable }).readLane({ lane: paymentLane(w) });
+  assert.deepEqual(records.slice(0, 6).map(r => [r.passId, r.state]), [
+    ['p1', 'signed'], ['p1', 'confirm-started'], ['p1', 'confirm-unknown'],
+    ['p2', 'signed'], ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged'],
+  ]);
+  chain.later(11);
+  assert.equal(await outcome(), 'awaiting_inclusion');
+  chain.later(16);
+  assert.equal(await outcome(), 'awaiting_inclusion');
+  assert.equal((await firstRow())?.failure.nonceFence, 1);
+  await assert.rejects(cancel(), { code: 'invalid_state' });
+  await w.restart();
+  chain.later(15);
+  assert.equal(await outcome(), 'awaiting_inclusion');
+  chain.later(1);
+  assert.equal(await outcome(), 'never_executed');
+  for (const row of [await firstRow(), ...await rows()]) assert.deepEqual([row.stage, row.failure.nonceFence], ['failed', 1]);
+  assert.deepEqual([(await cancel()).cancelled, w.operation(p).status, w.sends()], [true, 'cancelled', 0]);
+});
 
 test('a payment that the wallet signed twice ends once each signed transfer has its own proof that it never ran', async t => {
   // A first signature of the same payment is proven before the payment's own proof begins; one for another payee at the same time.
