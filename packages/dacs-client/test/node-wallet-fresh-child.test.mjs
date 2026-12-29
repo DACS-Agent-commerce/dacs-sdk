@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { paymentPairWriter } from './helpers/payment-pair-writer.mjs';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { childOwnStderr, runFreshChild } from './helpers/fresh-node-child.mjs';
@@ -41,7 +42,13 @@ const journal={get:async k=>records.get(k)??null,put,entries:async()=>[...record
 const session=await api.createNodeWalletSession({admission:{binding,currentLocal:owner.currentLocal},owner,journal,key:new Uint8Array(JSON.parse(process.argv[2])),approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'});
 const address=session.wallet.getPublicAccount().address;
 if(process.argv[3]==='frames')process.stdout.write(JSON.stringify({jsonrpc:'2.0',id:1,result:address})+'\\n');
-const send=await session.wallet.request({method:'sendTransaction',params:[buildNativeTransferPayload({from:address,to:'0x'+'2'.repeat(64),amountOs:'2500000000',nonce:1,timestamp:T0,encoding:'os-string'})]});
+const payment={method:'sendTransaction',params:[buildNativeTransferPayload({from:address,to:'0x'+'2'.repeat(64),amountOs:'2500000000',nonce:1,timestamp:T0,encoding:'os-string'})]};
+const before=[node.calls.length,records.size];
+const refused=await session.wallet.request(payment);
+assert.equal(refused.error?.code,'journal_error');
+assert.deepEqual([node.calls.length,records.size],before);
+journal.putPaymentPair=(${paymentPairWriter})(records,nativeWalletLaneKey,null);
+const send=await session.wallet.request(payment);
 assert.equal(send.success,true,JSON.stringify(send));
 // Resolve the native lane by authenticated readback before the second effect.
 const receipt=await session.wallet.request({method:'readNativeTransfer',params:[{hash:node.broadcasts[0].hash}]});

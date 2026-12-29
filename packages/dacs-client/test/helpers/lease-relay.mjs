@@ -2,6 +2,7 @@
 import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD as record } from '@kynesyslabs/dacs/wire';
 import { api, scriptedNode, setPurchaseAdmission, T0 } from './tp1-node-fixture.mjs';
+import { paymentPairWriter } from './payment-pair-writer.mjs';
 import { createAuthorityFixture } from '../fixtures/tp1-authority-reader.mjs';
 const { buildNativeTransferPayload } = await import('../../src/dacs/wallet-transactions.mjs');
 const { nativePayloadDigest } = await import('../../src/wallet/payload-helpers.mjs');
@@ -15,6 +16,7 @@ export async function relayFixture(t) {
   const binding = await bindTp1Profile({ record, local:owner.currentLocal(), readAuthority:createAuthorityFixture().read });
   const rows = new Map(), locks = new Set();
   const journal = {
+    putPaymentPair: paymentPairWriter(rows, nativeWalletLaneKey, undefined, locks),
     async get(key) { return structuredClone(rows.get(key)); },
     async put(key, value) {
       // The durable journal writes the broadcast-started intent and its lane together.
