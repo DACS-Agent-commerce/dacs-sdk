@@ -141,13 +141,14 @@ function publish(directory, path, text, replace) {
   return true;
 }
 // Replaces the lock judged exited, inside a takeover section that one process
-// at a time holds (an exclusive SQLite lock the kernel frees if it crashes).
+// at a time holds (SQLite's one write lock, which the kernel frees if it crashes).
 // Inside it the lock is read again: a lock changed meanwhile is judged afresh.
 // Returns false when the lock disappeared meanwhile.
 function takeOver(directory, path, text) {
   const section = new Database(leaseFile(directory, TAKEOVER));
   try {
-    try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) {
+    // Not EXCLUSIVE: two starters that both hold the shared lock it begins with would refuse each other.
+    try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE'); } catch (error) {
       const held = error?.code === 'SQLITE_BUSY' || error?.code === 'SQLITE_LOCKED';
       throw refuse(held ? 'held' : 'takeover', error);
     }
