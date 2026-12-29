@@ -538,7 +538,7 @@ export const WEIGHTS = {
     "paid-delivery-resend.test.mjs": 70,
     "payment-signing-time.test.mjs": 349,
     "preagreement.test.mjs": 4,
-    "prepayment-text.test.mjs": 30,
+    "prepayment-text.test.mjs": 10,
     "purchase-record.test.mjs": 4,
     "purchase-recovery.test.mjs": 19,
     "purchase-signature-domain.test.mjs": 119,
