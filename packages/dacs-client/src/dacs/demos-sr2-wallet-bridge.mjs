@@ -182,8 +182,8 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
     },
     missing: async plan => (await journal.get(rowKey(plan))) == null,
     keyless: typeof sourceCapability.rpc !== 'function',
-    closeUncalled: (plan, record) =>
-      closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed }),
+    closeUncalled: (plan, record, retirement, persist) =>
+      closeUncalledCreate({ ...closure(plan), requestHash: requestHash(plan), record, ownClosed, retirement, persist }),
     // A repeat on a retired, unissued purchase can address the exact direct call that blocked it.
     async retireBlocker(plan) {
       const { key, hash, requestHash, requestId } = plan.blockedBy;
@@ -591,11 +591,12 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
       await checkBeforeHandoff(target);
       handoff = await adapter.takeStorageAnchorHandoff(target, candidate => {
         assertApproved(candidate);
-        claim?.(createIdentity(request, candidate));
+        const identity = claim?.(createIdentity(request, candidate));
         if (input.artifactKind === 'Agreement') {
           issued = { permit, saved: false };
           permits.set(candidate.planId, issued);
         }
+        return identity;
       });
     } catch (error) {
       // Only this call's completed write can need a retry. Neither readback failure hands the request to the wallet.

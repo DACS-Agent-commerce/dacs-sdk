@@ -44,10 +44,10 @@ export function boundJournalId(binding, journal, buyer) {
 export function registerDurableJournal(journal, { maxKeyBytes, walletEntries }) {
   handles.set(journal.withWalletLock, journal);
   handles.set(journal.entries, journal);
-  registrations.set(journal, Object.freeze({ maxKeyBytes, walletEntries, entries: journal.entries, withOwnedOrAcquiredLane: journal.withOwnedOrAcquiredLane }));
+  registrations.set(journal, Object.freeze({ journalId: journal.journalId, maxKeyBytes, walletEntries, entries: journal.entries, withOwnedOrAcquiredLane: journal.withOwnedOrAcquiredLane }));
 }
 
-/** registeredJournal(candidate) returns the frozen {maxKeyBytes, walletEntries, entries, withOwnedOrAcquiredLane} of a registered handle whose two methods are still its own, else undefined. It never throws. */
+/** registeredJournal(candidate) returns the frozen {journalId, maxKeyBytes, walletEntries, entries, withOwnedOrAcquiredLane} of a registered handle whose two methods are still its own, else undefined. It never throws. */
 export function registeredJournal(candidate) {
   const registration = registrations.get(candidate);
   if (!registration || candidate.entries !== registration.entries || candidate.withOwnedOrAcquiredLane !== registration.withOwnedOrAcquiredLane) return undefined;
