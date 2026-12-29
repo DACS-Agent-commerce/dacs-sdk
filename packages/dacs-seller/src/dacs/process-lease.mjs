@@ -70,11 +70,12 @@ export const PROCESS_LEASE_ID = globalThis[REALM_KEY].process;
 /** This process's `{ ns, boot, start, pids }` identity, or null where the host does not give one. */
 export const PROCESS_NAMESPACE = globalThis[REALM_KEY].namespace ?? null;
 
-/** A refused lease: `code` is seller_state_directory_unsafe, seller_state_file_unsafe or seller_state_lease_unavailable. */
+/** A refused lease: `code` is seller_state_directory_unsafe, seller_state_file_unsafe or seller_state_lease_unavailable;
+ * `cause` is the filesystem or SQLite error behind it, when there is one. */
 export class ProcessLeaseError extends Error {
-  constructor(code) { super(code); this.name = 'ProcessLeaseError'; this.code = code; }
+  constructor(code, options) { super(code, options); this.name = 'ProcessLeaseError'; this.code = code; }
 }
-const refuse = (code) => { throw new ProcessLeaseError(code); };
+const refuse = (code, cause) => { throw new ProcessLeaseError(code, cause === undefined ? undefined : { cause }); };
 const privateEntry = (stat, kind) => stat[kind]() && !stat.isSymbolicLink() && stat.uid === process.getuid?.() && !(stat.mode & 0o077);
 const sameInode = (a, b) => a?.ino === b.ino && a.dev === b.dev;
 
@@ -101,7 +102,7 @@ function discardFailedLease(file, created, lease, fd) {
  * lock), and the descriptor that created it stays open. Returns the lease id.
  * Throws ProcessLeaseError when the directory or lease file is unsafe or the
  * lease is held or can't be locked; any error while taking the lock, SQLite's
- * included, becomes seller_state_lease_unavailable. A failure before that (a
+ * included, becomes seller_state_lease_unavailable with that error as its `cause`. A failure before that (a
  * missing directory, a permission error, a full disk while creating the file or
  * opening the database) is thrown as the original filesystem or SQLite error,
  * unwrapped. Either way nothing is registered, and a failed call removes the
@@ -116,7 +117,7 @@ export function takeLease(dir) {
   if (!privateEntry(lstatSync(holders), 'isDirectory')) refuse('seller_state_directory_unsafe');
   const file = leaseFile(canonical, PROCESS_LEASE_ID);
   let fd;
-  try { fd = openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW, 0o600); } catch (error) { if (error.code === 'EEXIST') refuse('seller_state_lease_unavailable'); throw error; }
+  try { fd = openSync(file, constants.O_CREAT | constants.O_EXCL | constants.O_RDWR | constants.O_NOFOLLOW, 0o600); } catch (error) { if (error.code === 'EEXIST') refuse('seller_state_lease_unavailable', error); throw error; }
   let lease, created = null;
   try {
     created = fstatSync(fd);
@@ -124,7 +125,7 @@ export function takeLease(dir) {
     const stat = lstatSync(file);
     if (!privateEntry(stat, 'isFile') || (stat.mode & 0o777) !== 0o600 || !sameInode(stat, created)) refuse('seller_state_file_unsafe');
     lease = new Database(file);
-    try { lease.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch { refuse('seller_state_lease_unavailable'); }
+    try { lease.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE'); } catch (error) { refuse('seller_state_lease_unavailable', error); }
     // Hold only the file this process created, still at its path. The open
     // descriptor keeps its inode from being reused meanwhile.
     let locked = null;
