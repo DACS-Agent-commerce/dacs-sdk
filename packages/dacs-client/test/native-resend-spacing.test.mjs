@@ -14,6 +14,7 @@ import { buildStorageProgramCreatePayload, deriveStorageAddress } from '../src/d
 import { STORAGE_WRITE_SUBMISSION_PROFILE } from '../src/devnet-demo/storage-write-recovery.mjs';
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { cutAppend } from './helpers/effect-boundary-fixture.mjs';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
 import { createWorld, JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 import { commitment, droppedAt, retainCommitment, sendThenDrop } from './helpers/windowed-commitment.mjs';
@@ -693,9 +694,7 @@ function signedDeliverable({ wallet, capability }) {
   return { ...tx, ...signedTransaction(signedCreateContent(content, { referenceBlock: 1 }), wallet.signHex) };
 }
 
-// Queue recovery after confirmation, while the lease still holds the connection. The first broadcast is then
-// withheld and its failed-row write interrupted. The clock moves across the gap before recovery acquires the lane.
-async function countedDelivery(t, afterSave, stopAtCount = false) {
+async function confirmedDelivery(t, afterSave) {
   const grants = createReopenGrants();
   let stamp = 0;
   const c = await boundedCreateWorld(t, {
@@ -709,25 +708,42 @@ async function countedDelivery(t, afterSave, stopAtCount = false) {
   c.referenceBlock = 1;
   const lease = await world.lease(), confirmed = await world.confirm(tx);
   const [{ operationId }] = await c.records(tx), scope = { operationId, lane: world.laneKey, hash: tx.hash };
-  const recovery = reasonOf(world, tx);
-  await c.owner.queued();
+  // Stop before the request and interrupt the write that would finish both rows as failed.
   c.putFault = (_key, value) => {
-    if (value.stage === 'broadcast-started' && (value.storageWriteTries.count === 0 || stopAtCount)) c.stopped = true;
+    if (value.stage === 'broadcast-started') c.stopped = true;
     if (value.stage !== 'failed') return false;
     c.stopped = false;
     c.elapsedMs = GAP;
     return true;
   };
-  await assert.rejects(world.broadcast(lease, confirmed, tx.hash), { code: 'writes_stopped' });
-  assert.equal(await recovery, 'not_sent_again');
+  const interrupt = () => assert.rejects(world.broadcast(lease, confirmed, tx.hash), { code: 'writes_stopped' });
+  const rows = () => rowsOf(c.journal, c.world, tx);
+  return { c, tx, rows, scope, grants, interrupt };
+}
+
+async function countedDelivery(t, afterSave) {
+  const { c, tx, rows, scope, grants, interrupt } = await confirmedDelivery(t, afterSave);
+  // A saved dispatch-withheld rules out timed recovery. Restart at the cut before that record commits.
+  cutAppend(c, 'dispatch-withheld');
+  await interrupt();
+  c.restart();
+  const history = await c.states(tx);
+  assert.equal(history.at(-1), 'dispatch-started');
+  assert.deepEqual((await rows()).map(row => [row.stage, row.storageWriteTries]), Array(2).fill(['broadcast-started', { count: 0, lastAt: NOW }]));
+  // Stop after saving the try, before recovery can ask the node to confirm.
+  c.putFault = (_key, value) => {
+    if (value.storageWriteTries?.count === 1) c.stopped = true;
+    return false;
+  };
+  assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
   c.stopped = false;
   c.restart();
   c.elapsedMs += GAP;
   c.answer = message => message === 'getNetworkInfo' ? envelope(200, releaseNetworkInfo(), null) : undefined;
-  const rows = () => rowsOf(c.journal, c.world, tx);
   const [intent, lane] = await rows();
   assert.deepEqual(intent, lane);
   assert.deepEqual([intent.stage, intent.storageWriteTries], ['broadcast-started', { count: 1, lastAt: NOW + GAP }]);
+  assert.deepEqual(await c.states(tx), history);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
   assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
   const reopen = () => c.world.capability.reopenWithheldBroadcast({
@@ -743,7 +759,7 @@ for (const stop of [false, true]) {
     const { c, tx, rows, scope, reopen } = await countedDelivery(t, async (current, key, row) => {
       saves.push({ key, row, pair: await rows() });
       if (stop && saves.length === 1) current.stopped = true;
-    }, !stop);
+    });
     c.nodeHook = (message, call) => { if (message === 'broadcastTx') sent.push(JSON.stringify(call.data.response.data.transaction)); };
     if (stop) {
       await assert.rejects(reopen(), { code: 'writes_stopped' });
@@ -799,6 +815,24 @@ test('a single-key save of a counted row keeps its order and a split count holds
   }
   assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'unavailable');
   await assert.rejects(reopen(), { code: 'outcome_unknown' });
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+});
+
+test('recovery neither counts nor sends a Deliverable when dispatch history changes while it waits', async t => {
+  const { c, tx, rows, interrupt } = await confirmedDelivery(t);
+  const before = await c.states(tx);
+  let checked = false;
+  c.nodeHook = message => { if (message === 'getTransactionStatus') checked = true; };
+  const recovery = reasonOf(c.world, tx);
+  await c.owner.queued();
+  await interrupt();
+  assert.equal(await recovery, 'not_sent_again');
+  c.restart();
+  assert.equal(checked, true);
+  assert.deepEqual(await c.states(tx), [...before, 'signed', 'dispatch-started', 'dispatch-withheld']);
+  const [intent, lane] = await rows();
+  assert.deepEqual(intent, lane);
+  assert.deepEqual([intent.stage, intent.storageWriteTries], ['broadcast-started', { count: 0, lastAt: NOW }]);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
 });
 
