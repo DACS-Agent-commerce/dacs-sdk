@@ -7,6 +7,7 @@ import { nodeInclusionAnswer, nodeTransactionAnswer } from '../../../test/helper
 import { createReferenceBlockNode } from '../../../test/helpers/reference-block-node.mjs';
 import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
 import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 
@@ -385,6 +386,111 @@ test('reading back an ended payment asks for no head, build or body when the dro
   assert.deepEqual(node.failing.filter(message => node.asked.includes(message)), []);
   assert.deepEqual(await rows(), saved);
 });
+
+// Take the relay's actual records before broadcast. The buyer reopens that
+// snapshot even though the relay subsequently sent the signed transaction.
+test('a broadcast included after restoring the pre-broadcast store settles once', async t => {
+  const { w, p, request, chain } = await preparePayment(t);
+  const store = openDurableWalletJournal({ path: w.directory + '/relay.sqlite', mode: 'create' });
+  const relay = openPaymentRelay(store, { nonce: () => 1 });
+  const { address, hash, tx } = request;
+  try {
+    const leaseId = await leasePayment(relay, request);
+    const confirmation = await confirmPayment(relay, request);
+    const before = await store.entries();
+    await relay.transport.binding({ phase: 'broadcast', address, leaseId, hash });
+    await relay.transport.rpc({ method: 'execute', params: [{ extra: 'broadcastTx', data: confirmation }] }, request.headers.shift());
+    await releasePayment(relay, request, leaseId);
+    assert.deepEqual(relay.broadcasts, [hash]);
+    for (const [key, value] of before) await w.durable.put(key, value);
+  } finally { await relay.transport.close(); store.close(); }
+  await w.reportWalletError(p);
+  await w.restart();
+  assert.equal(await w.durable.get(paymentLane(w)), undefined);
+  assert.equal(await w.durable.get(intentKey(request)), undefined);
+  readReferenceChain(w, chain);
+  chain.later(27);
+  chain.record(tx, 'confirmed', 108);
+  chain.number = w.chainNonce = 2;
+  const account = { accountId: w.accountId, operationId: p.operationId };
+  assert.equal((await w.recheck(p)).verification.txHash, hash);
+  assert.equal(w.operation(p).status, 'settled_verified');
+  await w.restart();
+  assert.equal((await w.service.settleRetainedPayment(account)).verification.txHash, hash);
+  await assert.rejects(w.service.cancel(account), { code: 'invalid_state' });
+  assert.deepEqual(w.history(p).filter(e => ['settled_verified', 'cancelled'].includes(e.type)).map(e => e.type), ['settled_verified']);
+  assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[hash], [hash], 0]);
+});
+
+for (const missing of ['lane', 'intent']) {
+  test('a completed broadcast proof stays held if the buyer loses its ' + missing, async t => {
+    let lost;
+    const { w, p, chain, rows, scope, intent, cancel } = await issued(t, 'broadcast-answered', {
+      ownRpc: false, sourceMembers: source => ({ journal: { ...source.journal,
+        get: key => key === lost ? undefined : source.journal.get(key),
+        entries: async () => (await source.journal.entries()).filter(([key]) => key !== lost),
+      } }),
+    });
+    chain.later(11);
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    chain.later(16);
+    assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+    assert.ok((await rows()).every(row => row.stage === 'failed'));
+    lost = missing === 'lane' ? scope.lane : intent;
+    await w.restart();
+    assert.equal((await cancel()).cancelled, false);
+    assert.equal(w.operation(p).status, 'payment_uncertain');
+    assert.equal(w.history(p).some(e => e.type === 'cancelled'), false);
+  });
+}
+
+for (const change of ['none', 'expired claim', 'dispatch', 'inclusion']) {
+  test('confirmed payment checks the locked history again before cancellation with ' + change, async t => {
+    const wallet = createEphemeralWallet(), signatures = [];
+    let checks = 0;
+    const { w, p, request, chain } = await preparePayment(t, {
+      buyerWallet: { ...wallet, signHex(message) { signatures.push(message); return wallet.signHex(message); } },
+      ownRpc: false, sourceMembers: source => ({ rpc: source.rpc, cancelNativeTransfer(input) {
+        return source.cancelNativeTransfer({ ...input, async unissued() {
+          checks++;
+          const locks = w.durable.inspectLocks().map(row => row.key);
+          assert.ok(locks.includes(paymentLane(w)) && locks.includes('sr2/wallet/' + p.key));
+          assert.ok(locks.some(key => key.startsWith('plugin/native-payment/')));
+          if (change === 'expired claim') await w.claimRow(p, { expiresInMs: -1 });
+          if (change === 'dispatch') await w.recordPasses(request.tx, [['late', 'signed'], ['late', 'dispatch-started']]);
+          if (change === 'inclusion') {
+            chain.record(request.tx, 'confirmed', 108);
+            chain.number = w.chainNonce = 2;
+          }
+          return input.unissued();
+        } });
+      } }),
+    });
+    const relay = openPaymentRelay(w.durable, { nonce: () => 1 });
+    try {
+      const lease = await leasePayment(relay, request);
+      await confirmPayment(relay, request);
+      await releasePayment(relay, request, lease);
+    } finally { await relay.transport.close(); }
+    readReferenceChain(w, chain);
+    await w.reportWalletError(p);
+    chain.later(11);
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    await w.restart();
+    chain.later(16);
+    for (let attempt = 0; attempt < 2; attempt++) assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+    const account = { accountId: w.accountId, operationId: p.operationId };
+    const ended = await w.service.cancel(account);
+    assert.equal(checks, 1);
+    assert.equal(ended.cancelled, change === 'none');
+    assert.equal(w.operation(p).status, change === 'inclusion' ? 'settled_verified' : change === 'none' ? 'cancelled' : 'payment_uncertain');
+    if (change === 'inclusion') assert.equal((await w.service.settleRetainedPayment(account)).verification.txHash, request.hash);
+    assert.equal(w.history(p).filter(e => e.type === 'settled_verified').length, Number(change === 'inclusion'));
+    assert.equal(w.history(p).filter(e => e.type === 'cancelled').length, Number(change === 'none'));
+    assert.deepEqual(signatures.filter(message => message === request.hash), [request.hash]);
+    assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[request.hash], [], 0]);
+  });
+}
 
 test('a dropped payment later found in a window block settles the original handoff once', async t => {
   const world = await issued(t, 'broadcast-started'), { w, p, chain, request, rows } = world;
