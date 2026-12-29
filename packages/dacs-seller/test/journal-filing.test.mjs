@@ -2,6 +2,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
+import { SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
 import { EXECUTION_WINDOW_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { commitMembership, completedGroups, deliveredOrder } from '../src/devnet-demo/journal-filing.mjs';
@@ -214,4 +219,49 @@ test('half of a damaged list leaves its order charged and the next order is stil
   file();
   assert.equal(lists().length, 3);
   assert.ok(lists().some(list => list.join() === half[0].join()));
+});
+
+for (const missing of [0, 1]) test('losing the ' + SELLER_ISSUANCE_JOURNALS[missing] + ' list charges only the damaged order after reopen', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-lists-'));
+  const open = mode => SELLER_ISSUANCE_JOURNALS.slice(0, 2).map(name => openDurableWalletJournal({ path: join(directory, name), mode }));
+  let journals = open('create');
+  const close = () => { for (const journal of journals) journal.close(); };
+  t.after(() => { close(); rmSync(directory, { recursive: true, force: true }); });
+  const a = finishedOrder(), b = finishedOrder({ jobId: '01JKZHGB5Z01FM7HGPW9C1ZJTM', firstNonce: 6 });
+  const stores = ['transport', 'artifacts'];
+  const write = async order => {
+    for (const [i, store] of stores.entries()) for (const { key, facts } of order[store]) await journals[i].put(key, facts);
+  };
+  const usage = () => journals.map(journal => journal.usage(journalRowFacts));
+  const charges = ([transport, artifacts]) => walletJournalReport({ transport, artifacts, openOrders: [], artifactKinds: kinds, freeDisk: 1e10 })
+    .stores.map(({ rowsUsed, bytesUsed }) => [rowsUsed, bytesUsed]);
+  await write(a);
+  const original = charges(usage());
+  assert.deepEqual(original.map(([count]) => count), [30, 5, 5]);
+  await write(b);
+  const indexes = journals.map(({ journalId, path }, i) => {
+    const db = new DatabaseSync(path, { readOnly: true });
+    try {
+      const byKey = new Map(db.prepare('SELECT key, digest FROM records').all().map(row => [row.key, row.digest]));
+      const store = stores[i];
+      return [journalId, new Map([...a[store], ...b[store]].map(row => [row, byKey.get(row.key)]))];
+    } finally { db.close(); }
+  });
+  const db = new DatabaseSync(journals[0].path);
+  try {
+    db.exec('BEGIN IMMEDIATE');
+    commitMembership(db, a.groups(), indexes, () => true);
+    assert.equal(db.prepare('DELETE FROM meta WHERE key GLOB ?').run('archive/' + journals[missing].journalId + '/*').changes, 1);
+    db.exec('BEGIN IMMEDIATE');
+    commitMembership(db, [...a.groups(), ...b.groups()], indexes, () => true);
+  } finally { db.close(); }
+  close();
+  journals = open('open');
+  const reopened = usage();
+  assert.deepEqual(charges(reopened), original);
+  for (const [i, store] of stores.entries()) {
+    const { rows } = reopened[i];
+    assert.deepEqual(rows.filter(row => !row.archived).map(row => row.key), a[store].map(row => row.key));
+    assert.deepEqual(rows.filter(row => row.archived).map(row => row.key), b[store].map(row => row.key));
+  }
 });
