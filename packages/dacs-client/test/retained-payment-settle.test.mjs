@@ -2,15 +2,18 @@
 // kept, and settled by a separate step that signs, sends and asks nothing. Through the real purchase service, protocol, stores,
 // wallet journal and native transport. Keys, funds, the seller, the listing and the node are synthetic, and nothing leaves this
 // process or the child processes it starts.
-import { BOUND_PIN_VERSION, NOW, openPaymentRelay, signPayment } from './helpers/native-payment-relay.mjs'; // first: it installs the purchase-admission hook
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { setPurchaseAdmission } from './helpers/wire-client-fixture.mjs';
+import { installPurchaseAdmissionHook } from './helpers/purchase-admission-hook.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 import { nativePaymentContent, nodeInclusionAnswer, nodeTransactionAnswer, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 
+// Both fixtures reach the admission state through the wallet before their own hooks run.
+installPurchaseAdmissionHook();
+const { BOUND_PIN_VERSION, NOW, openPaymentRelay, signPayment } = await import('./helpers/native-payment-relay.mjs');
+const { setPurchaseAdmission } = await import('./helpers/wire-client-fixture.mjs');
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld, IDENTITY } = await import('./helpers/retained-native-lane-world.mjs');
 const { createLocalPurchaseAccount, createSqlitePurchaseStore } = await import('../src/index.mjs');
