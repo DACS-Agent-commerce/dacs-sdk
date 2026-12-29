@@ -52,6 +52,7 @@ const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await im
 const { agreementRequestHash, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 const { bindRequestFeeCeiling, requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 const { createEffectHistory, nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
+const { withCheckedOperationHistory } = await import('../src/wallet/effect-history-public.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
 const { DEVNET_DELIVERY_POLICY } = await import('../src/wallet/devnet-native-transport.mjs');
 
@@ -3024,6 +3025,51 @@ test('a keyless purchase reader requires a readable uncalled request and exclusi
   for (const read of [undefined, p.host.claimed, p.host.neverFetched]) {
     await p.refused('agreement_handoff_issued', hostedRetire(t, p, read, { ...p.config, sourceCapability }));
   }
+});
+
+test('after a stop at request-taken the keyless reader proves the purchase claim and the next Agreement sends once', async t => {
+  const world = await walletWorld(t), { w } = world, put = w.journal.put;
+  const p = await endablePurchase(t, world, { unpaid: true });
+  const stop = t.mock.method(w.journal, 'put', async (key, row) => {
+    await put(key, row);
+    if (row.stage === 'request-taken') throw new DurableWalletJournalError('journal-error', 'TEST stopped after take');
+  });
+  try { await p.submit(); } finally { stop.mock.restore(); }
+  const plan = await p.plan(), row = await keyRow(p), [request] = p.operation.requests;
+  const requestHash = requestHashOf(request), { operationId } = p.request;
+  assert.deepEqual([plan.stage, row.stage, row.requestHash, countsOf(p)], ['handoff-issued', 'request-taken', requestHash, NONE]);
+  assert.equal((await p.cancel()).cancelled, true);
+  const { db, path, op } = p.purchase.share, lane = nativeWalletLaneKey(w.session.transport.pins, plan.owner);
+  const expected = { ...p.request, walletJournalId: w.journal.journalId, network: p.config.network, wallet: plan.owner,
+    nonce: plan.nonce, logicalAddress: plan.logicalAddress, requestHash, originalRequestHash: sha256Hex(canonicalize(request)) };
+  db.close();
+  await w.close();
+
+  const share = { ...openPurchase(t, path), op };
+  const journal = openDurableWalletJournal({ path: w.path, mode: 'open' });
+  t.after(() => journal.close());
+  const key = keyRowKey(p, plan), before = await journal.entries();
+  const proof = await withCheckedOperationHistory({ journal, lane, operationId }, async history => {
+    assert.equal(await history.readTakenAgreement({ ...expected, originalRequestHash: OTHER_HASH }), null);
+    return history.readTakenAgreement(expected);
+  });
+  assert.deepEqual(proof, { ...expected, stage: 'request-taken', keyMarked: false });
+  assert.deepEqual(await journal.entries(), before);
+  const retiredPlan = await retiredTake(journal, plan, row.requestId);
+  const retire = await exclusiveRetirement(t, p, proof.requestHash, journal, share);
+  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(await retire(), retired);
+  assert.deepEqual([await journal.get(key), await journal.get(planKey(plan)), countsOf(p)], [closedRow(requestHash), retiredPlan, NONE]);
+  assert.deepEqual(droppedIntents(share, op), ['handoff-never-signed']);
+  journal.close();
+
+  const nextWallet = await finalizedWorld(t, { path: w.path, node: w.node });
+  const counts = await buildCountingSigns(t, nextWallet);
+  const next = await endablePurchase(t, { w: nextWallet, counts, walletAgreement: agreementConfiguration(nextWallet) },
+    { unpaid: true, jobId: SECOND_JOB, store: share });
+  await next.submit();
+  await next.submit();
+  assert.deepEqual([next.operation.requests.length, countsOf(next), (await next.plan()).stage], [1, ONE_SEND, 'verified']);
+  assert.deepEqual(await nextWallet.journal.get(key), closedRow(requestHash));
 });
 
 test('a process killed between the handoff and the key call leaves a wallet that can be freed', async t => {
