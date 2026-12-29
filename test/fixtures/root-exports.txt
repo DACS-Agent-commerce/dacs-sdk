@@ -1567,6 +1567,7 @@ value defaultParserEngine
 value defaultParserEngineCapabilities
 value demosAgentClaimRef
 value demosAgentPublicKey
+value demosReceiptMatchesProjection
 value demosSignedTransactionProofHash
 value demosTransactionContentMatches
 value demosWriteEvidenceBindsReceiptContent

@@ -1345,6 +1345,102 @@ describe("DemosAdapter.anchorAndWait", () => {
     accountNonce = 2;
   });
 
+  it("checks a saved write and its portable receipt against successive block answers", async () => {
+    const { adapter, raw, wallet } = await makeAdapter();
+    const name = "late-signatures";
+    const value = { value: 1 };
+    const address = await adapter.anchorAddress(name);
+    vi.mocked(adapter.resolveAnchorByName)
+      .mockResolvedValueOnce({ status: "absent" })
+      .mockResolvedValue({ status: "present", address });
+    raw.storagePrograms.read.mockResolvedValue({
+      success: true, storageAddress: address, owner: wallet, programName: name, data: value,
+    });
+    const initial = { round: 2, signatures: { a: "one", b: "two" }, flags: { final: true } };
+    const grown = { ...initial, signatures: { ...initial.signatures, c: "three" } };
+    const block = raw.getBlockByNumber.getMockImplementation()!;
+    let change: Record<string, unknown> = { validation_data: initial };
+    raw.getBlockByNumber.mockImplementation(async (height: number) => ({
+      ...await block(height), ...structuredClone(change),
+    }));
+    const { demosEvidence: evidence } = await adapter.anchorWriteOnce(name, value, {
+      timeoutMs: 1_000, pollMs: 1,
+    });
+    const receipt = demosWriteEvidenceToAnchorReceipt({
+      logicalAddress: name, contentHash: contentHash(value), writer: wallet, evidence: evidence!,
+    });
+    const saved = JSON.stringify({ evidence, receipt });
+    const full = () => adapter.verifyDemosWriteEvidence(evidence!);
+    const portable = () => adapter.verifyDemosAnchorReceipt(receipt);
+    expect(await full()).toBe(true);
+    expect(await portable()).toBe(true);
+    const restarted = await makeAdapter({ wallet });
+    restarted.raw.getTxByHash = raw.getTxByHash;
+    restarted.raw.getBlockByNumber = raw.getBlockByNumber;
+    restarted.raw.storagePrograms.read = raw.storagePrograms.read;
+    const twice = { ...grown, signatures: { ...grown.signatures, d: "four" } };
+    for (const validation_data of [grown, twice]) {
+      change = { validation_data };
+      expect(await full()).toBe(true);
+      expect(await portable()).toBe(true);
+      const restored = JSON.parse(saved);
+      expect(await restarted.adapter.verifyDemosWriteEvidence(restored.evidence)).toBe(true);
+      expect(await restarted.adapter.verifyDemosAnchorReceipt(restored.receipt)).toBe(true);
+      expect(JSON.stringify(restored)).toBe(saved);
+    }
+    const withProof = (finalityProof: string) => ({
+      ...evidence!, finalityProof, finalityProofHash: sha256Hex(finalityProof),
+    });
+    for (const signatures of [{}, { a: "one", b: "absent" }]) {
+      const other = withProof(canonicalize({ ...initial, signatures }));
+      const stale = demosWriteEvidenceToAnchorReceipt({
+        logicalAddress: name, contentHash: contentHash(value), writer: wallet, evidence: other,
+      });
+      expect(await adapter.verifyDemosWriteEvidence(other)).toBe(false);
+      await expect(adapter.verifyDemosAnchorReceipt(stale)).rejects.toThrow("invalid proof hash (finality)");
+    }
+    await expect(adapter.verifyDemosWriteEvidence({
+      ...evidence!, finalityProof: canonicalize(grown),
+    })).rejects.toThrow("invalid proof hash (finality)");
+    const extra = Object.fromEntries(Array.from({ length: 63 }, (_, i) => ["key" + i, "extra"]));
+    for (const [label, answer] of Object.entries({
+      removed: { validation_data: { ...grown, signatures: { a: "one", c: "three" } } },
+      changed: { validation_data: { ...grown, signatures: { ...grown.signatures, b: "other" } } },
+      renamed: { validation_data: { ...grown, signatures: { a: "one", other: "two", c: "three" } } },
+      unknown: { validation_data: { ...grown, extra: true } },
+      none: { validation_data: { ...initial, signatures: {} } },
+      excess: { validation_data: { ...initial, signatures: { ...initial.signatures, ...extra } } },
+      missing: { validation_data: { round: 2, flags: initial.flags } },
+      round: { validation_data: { ...grown, round: 3 } },
+      flags: { validation_data: { ...grown, flags: { final: false } } },
+      empty: { validation_data: {} },
+      absent: { validation_data: undefined },
+      unreadable: { validation_data: null },
+      hash: { validation_data: initial, hash: "different" },
+      height: { validation_data: initial, number: 43 },
+      changedBlock: { validation_data: grown, hash: "different" },
+      changedHeight: { validation_data: grown, number: 43 },
+    })) {
+      change = answer;
+      expect(await full(), label).toBe(false);
+      expect(await portable().catch(() => false), label).toBe(false);
+    }
+    const foreign = { ...evidence!, chainIdentity: "other" };
+    change = { validation_data: grown };
+    expect(await adapter.verifyDemosWriteEvidence(foreign)).toBe(false);
+    expect(await adapter.verifyDemosAnchorReceipt(demosWriteEvidenceToAnchorReceipt({
+      logicalAddress: name, contentHash: contentHash(value), writer: wallet, evidence: foreign,
+    }))).toBe(false);
+    change = { validation_data: initial };
+    expect(await adapter.verifyDemosWriteEvidence({ ...evidence!, chainIdentity: "other" })).toBe(false);
+    for (const finalityProof of ["", "{"]) {
+      await expect(adapter.verifyDemosWriteEvidence({ ...evidence!, finalityProof })).rejects.toThrow();
+    }
+    expect(await full()).toBe(true);
+    expect(await portable()).toBe(true);
+    expect(JSON.stringify({ evidence, receipt })).toBe(saved);
+  });
+
   it("binds an immutable create to the nonce used to derive its address", async () => {
     const { adapter, raw, wallet } = await makeAdapter();
     const name = "immutable-nonce-bound";
