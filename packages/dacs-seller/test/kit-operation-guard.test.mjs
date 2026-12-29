@@ -139,6 +139,44 @@ test('every function exported by a shipped module is classified as an effect ent
   assert.deepEqual(guarding, Object.keys(GUARD_SITES).sort(), 'every module that calls the guard is listed with its entries');
 });
 
+test('payment CREATE journal writes name their guards, including supersession and restoration of a kept row', async (t) => {
+  const { default: Database } = await import('better-sqlite3');
+  const { createReplacements } = await import('../src/dacs/payment-evidence-replacements.mjs');
+  const db = new Database(':memory:');
+  t.after(() => db.close());
+  db.exec(`CREATE TABLE journal_meta (key TEXT PRIMARY KEY, value TEXT);
+    CREATE TABLE evidence_creates (logical_address TEXT, tx_hash TEXT, nonce INTEGER,
+      signed_transaction TEXT, superseded_at INTEGER, nonce_free INTEGER)`);
+  const hash = 'a'.repeat(64);
+  db.prepare('INSERT INTO evidence_creates VALUES (?, ?, 1, ?, NULL, 0)').run('order', hash, 'fixture');
+  const replacements = createReplacements({ db, table: 'evidence_creates', now: () => 1, readTimeoutMs: 1000,
+    readState: async () => ({ state: 'applied' }) });
+  replacements.supersede('order', hash, { neverExecuted: true });
+  assert.equal(replacements.live('order'), null);
+  assert.equal(replacements.isEnded('order', hash), true);
+  await replacements.landedAfterAll('order', null, null, undefined, { progress: [], preliminary: false });
+  assert.equal(replacements.live('order').txHash, hash);
+
+  const guarded = (key, member, guard) => {
+    const row = RETURNED_CLASSIFICATION['src/dacs/' + key];
+    assert.equal(row.pure.includes(member), false, member);
+    assert.ok(row.effect[member]?.includes(guard), member + ' reaches ' + guard);
+  };
+  const key = 'payment-evidence-replacements.mjs#createReplacements';
+  guarded(key, 'supersede', 'signedCreate.locked');
+  guarded(key, 'landedAfterAll', 'signedCreate.locked');
+  guarded(key, 'prepareSave', 'replacements.prepareSave');
+  for (const journal of ['payment-evidence-wallet-journal.mjs#createSignedCreateJournal',
+    'payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal', 'deliverable-wallet-journal.mjs#createDeliverableWalletJournal']) {
+    guarded(journal, 'clearHeldWrite', 'signedCreate.locked');
+  }
+  guarded('payment-create-admission.mjs#createPaymentAdmissions', 'keep', 'signedCreate.locked');
+  const markers = 'payment-create-markers.mjs#createPaymentCreateMarkers';
+  guarded(markers, 'keepPrepared', 'signedCreate.locked');
+  guarded(markers, 'sendDecision', 'signedCreate.locked');
+  guarded(markers, 'markedSend', 'paymentCreate.markedSend');
+});
+
 test('every capability a shipped constructor returns, whatever its export class, is classified as an effect entry guarded at each call, a closed non-effect signing role, or pure; an unclassified returned method, including one added to a constructor whose export is pure, fails', async (t) => {
   const { returnedCapabilities } = await import('./helpers/kit-returned-capabilities.mjs');
   const capabilities = await returnedCapabilities(t);

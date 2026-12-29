@@ -140,8 +140,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
   // The turns of payment claims at the operator only run the work they are given.
   'src/dacs/payment-ask-turns.mjs': { effect: {}, pure: ['askInTurn', 'createPaymentAskTurns', 'keptBytesAskWindow'] },
-  // The replacements of an ended evidence CREATE are journal rows, read and moved; they sign and send nothing.
   'src/dacs/confirmation-wait.mjs': { effect: {}, pure: ['confirmationTiming', 'confirmationWait', 'evidenceConfirmation'] },
+  // The factory builds the journal helpers. Their write paths are classified on the returned capability.
   'src/dacs/payment-evidence-replacements.mjs': { effect: {}, pure: ['createReplacements', 'neverExecutedAnswer', 'neverExecutedFate'] },
   'src/dacs/payment-evidence-pass.mjs': { effect: { createPaymentEvidencePass: ['paymentEvidence.approveAhead', 'paymentEvidence.signCreate', 'paymentEvidence.approveSendAhead', 'paymentEvidence.broadcast'] }, pure: [] },
   'src/dacs/process-lease.mjs': { effect: {  }, pure: ['ProcessLeaseError', 'leaseFile', 'leaseHolderState', 'leaseState', 'takeLease'] },
@@ -318,6 +318,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
 // helpers/kit-returned-capabilities.mjs). A member's class is what that member can reach, never the class of the export that
 // returned it: an effect member names the guard entries it reaches at each call (each listed in kit-operation-guard.test.mjs), a
 // role member is one of the seller key's closed non-effect roles, and a pure member signs, sends and rebroadcasts nothing itself.
+// For payment CREATEs, effects also name the enclosing journal guard for local writes and the call-time guard for deferred work.
 // `()` is a capability that is itself a function; `a.b` is a function member of a plain object member. `as` names, for a plain
 // object member that is itself another row's capability, the row it is enumerated against. A row that equals another row (an
 // accessor that hands back a capability another constructor built) is that row.
@@ -329,6 +330,23 @@ export const OTHER_GUARDS = Object.freeze({
   clientPurchaseHold: [['../dacs-client/src/wallet/effect-boundary.mjs', 'assertPurchaseActionsAdmitted();'],
     ['../dacs-client/src/wallet/node-wallet-session.mjs', 'assertAdmitted: assertPurchaseActionsAdmitted']],
   'artifactAnchor.resend': [['src/devnet-demo/retained-create-recovery.mjs', 'if (!kitOperationAdmitted()) {']],
+  // The journal checks the network before entering the SQLite writer. Its private helpers run inside that transaction.
+  // Operator clearance uses the same writer after reading the held CREATE's fate.
+  'signedCreate.locked': [
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'network.assertWrite();\n    if (immediate && queue) throw journalBusy();'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'return locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'await replacements.landedAfterAll(input.logicalAddress, live, checked,'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'replacements.supersede(input.logicalAddress, live.txHash,'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'return locked(() => {\n      const { outcome: recorded } = heldRowToClear(request);'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', "if (outcome === 'superseded') replacements.supersede(logicalAddress, txHash, checked);"],
+  ],
+  // markedSend returns the sender. It checks the network and permit again at dispatch.
+  'paymentCreate.markedSend': [
+    ['src/dacs/payment-create-markers.mjs', 'const check = () => {\n            network.assertWrite();\n            permit();'],
+    ['src/dacs/payment-create-markers.mjs', "await locked(() => { check(); moveMarker(input.logicalAddress, marker, 'sending'); }"],
+    ['src/dacs/payment-create-markers.mjs', 'try { check(); } catch (error) {\n            if (sending) await recordStop('],
+    ['src/dacs/payment-create-markers.mjs', 'return broadcast(retained, { signal, ...extra });'],
+  ],
   // Supersession and the ended-row loop save under the writer lock. The
   // progress loop runs after rollback. Each closure checks at the INSERT.
   'replacements.prepareSave': [
@@ -377,10 +395,11 @@ const walletRow = () => {
     'withheldReopen.reopen': ['withheldReopen.reopen'] }, pure: [...row.pure, ...prefixed('paymentEvidenceAdapter', EVIDENCE_READS)] };
 };
 const sessionRow = () => ({ ...nodeWalletRow('transport', ['acquireConnectionFence', 'endApprovalWaits']), as: { paymentEvidence: EVIDENCE_JOURNAL_KEY, nativePaymentEvidence: EVIDENCE_CONSUMER_KEY } });
-const EVIDENCE_JOURNAL = { role: [], effect: { anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },
-  pure: ['clearHeldWrite', 'close', 'readSignedProjection'] };
-const DELIVERABLE_JOURNAL = { role: [], effect: { submitAuthorized: ['guardedCreate'], resume: ['guardedCreate'] },
-  pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] };
+const JOURNAL_WRITE = ['signedCreate.locked'];
+const EVIDENCE_JOURNAL = { role: [], effect: { clearHeldWrite: JOURNAL_WRITE, anchorEvidence: ['anchorEvidence'], ensureEvidence: ['ensureEvidence'], reconcilePaymentEvidence: ['reconcilePaymentEvidence'] },
+  pure: ['close', 'readSignedProjection'] };
+const DELIVERABLE_JOURNAL = { role: [], effect: { clearHeldWrite: JOURNAL_WRITE, submitAuthorized: ['guardedCreate'], resume: ['guardedCreate'] },
+  pure: ['close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] };
 const LEDGER_LOCAL = ['accept', 'acceptWithin', 'attempt', 'closeLostValidations', 'importAccepted', 'jobBinding', 'recordFailed', 'recordFailedWithin', 'retained', 'retainedForSession'];
 const AGENT_EFFECTS = ['agreementState', 'bundleRequest', 'commit', 'commitOnSignature', 'countersign', 'receiveProposal', 'reconcileTransport', 'resume', 'submitDelegatedPayment', 'submitLatePayment', 'submitPayment'];
 const EFFECT_ROUTE_PATHS = ['/dacs/v1/agreements/proposals', '/dacs/v1/bundles/countersignature', '/dacs/v1/bundles/request', '/dacs/v1/commitments', '/dacs/v1/commitments/signature', '/dacs/v1/payments'];
@@ -542,14 +561,16 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/purchase-protocol.mjs#commitmentReader': { role: [], effect: {}, pure: ['resolve', 'verifyAnchorReceipt'] },
   [EVIDENCE_JOURNAL_KEY]: EVIDENCE_JOURNAL,
   'src/dacs/payment-evidence-wallet-journal.mjs#paymentEvidenceWalletJournalOf': EVIDENCE_JOURNAL,
-  'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { guardedCreate: ['guardedCreate'] },
-    pure: ['clearHeldWrite', 'close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
-  'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [], effect: { prepareSave: ['replacements.prepareSave'], takeProjected: ['replacements.prepareSave'] },
-    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'landedAfterAll', 'live', 'nextAttempt', 'readBack', 'supersede'] },
-  'src/dacs/payment-create-admission.mjs#createPaymentAdmissions': { role: [], effect: {}, pure: ['keep', 'read'] },
-  // The marker of a kept Deliverable CREATE: journal rows read and moved; nothing is signed or sent.
-  'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [], effect: {},
-    pure: ['keepPrepared', 'markedSend', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'sendDecision', 'withheldMarkerOf'] },
+  'src/dacs/payment-evidence-wallet-journal.mjs#createSignedCreateJournal': { role: [], effect: { clearHeldWrite: JOURNAL_WRITE, guardedCreate: ['guardedCreate'] },
+    pure: ['close', 'readSignedProjection', 'readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
+  'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [],
+    effect: { landedAfterAll: JOURNAL_WRITE, prepareSave: ['replacements.prepareSave'], supersede: JOURNAL_WRITE, takeProjected: ['replacements.prepareSave'] },
+    pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'live', 'nextAttempt', 'readBack'] },
+  // guardedCreate records the admission and moves the Deliverable marker under the journal lock.
+  'src/dacs/payment-create-admission.mjs#createPaymentAdmissions': { role: [], effect: { keep: ['guardedCreate', ...JOURNAL_WRITE] }, pure: ['read'] },
+  'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [],
+    effect: { keepPrepared: ['guardedCreate', ...JOURNAL_WRITE], markedSend: ['paymentCreate.markedSend'], sendDecision: ['guardedCreate', ...JOURNAL_WRITE] },
+    pure: ['readWithheldCreateScope', 'requireWithheldCreateScope', 'withheldMarkerOf'] },
   'src/dacs/deliverable-wallet-journal.mjs#createDeliverableWalletJournal': DELIVERABLE_JOURNAL,
   'src/dacs/deliverable-wallet-journal.mjs#deliverableJournalFor': DELIVERABLE_JOURNAL,
   'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer': { role: [], effect: { anchorEvidence: ['anchorEvidence'] }, pure: ['observeDemosTransfer', 'readEvidence'] },
