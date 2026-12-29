@@ -90,7 +90,15 @@ function world(t, reopen, nonceSlotProof, maxUnpaidPerWallet = 1) {
   w.restart = () => { if (reopen) { w.db.close(); open(); } };
   w.prepare = options => w.service.prepare({ ...request, ...options });
   w.auth = id => ({ operationId: id, token: w.ops.handoffTokenFor(id) });
-  w.ack = (id, ...operationIds) => w.service.acknowledgePaidOrders({ ...w.auth(id), operationIds });
+  w.ack = (id, ...operationIds) => {
+    let reviewedOrders;
+    try { reviewedOrders = createPaidOrderCheck(w).list(w.get(id)); }
+    catch (error) {
+      // Still exercise the service's own refusal when the fixture is unreadable.
+      if (error.code !== 'open_paid_order_unknown') throw error;
+    }
+    return w.service.acknowledgePaidOrders({ ...w.auth(id), operationIds }, reviewedOrders);
+  };
   w.plan = id => w.service.agreementPlan(w.auth(id));
   w.handoff = id => w.service.prepareHandoff(w.auth(id));
   w.get = id => w.ops.get(accountId, id);
@@ -328,6 +336,77 @@ for (const reopen of [false, true]) {
     assert.equal((await w.service.cancel({ accountId, operationId: pending })).cancelled, true);
   });
 }
+
+test('a cancelled payment verified during review needs a new decision before signing', async t => {
+  const w = world(t, true), earlier = cancelled(w);
+  const { operation: { id }, openPaidOrders } = await w.prepare();
+  const review = { ...w.auth(id), operationIds: [earlier] };
+  assert.equal(openPaidOrders[0].payment, 'unknown');
+  bindTransfer(w);
+  const result = await w.service.verifyDeal({ accountId, operationId: earlier, txHash });
+  assert.equal(result.verification.outcome, 'verified');
+  w.restart();
+  const paid = [{ ...openPaidOrders[0], payment: 'paid', paidAt: w.coordinates.get(earlier).verifiedAt, txHash }];
+  const before = w.ops.history(id);
+  await assert.rejects(w.service.acknowledgePaidOrders(review, openPaidOrders), error => {
+    assert.equal(error.code, 'open_paid_order');
+    assert.deepEqual(error.details.openPaidOrders, paid);
+    return true;
+  });
+  assert.deepEqual(w.ops.history(id), before);
+  assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  await warning(w.plan(id), [earlier]);
+  assert.equal(w.coordinates.get(id), null);
+  assert.equal(w.get(earlier).status, 'settled_verified');
+
+  const refreshed = (await w.prepare()).openPaidOrders;
+  assert.deepEqual(refreshed, paid);
+  await w.service.acknowledgePaidOrders(review, refreshed);
+  assert.deepEqual(w.get(id).state.acknowledgedPaidOrders, paid);
+  assert.equal(w.ops.history(id).filter(event => event.type === 'paid_orders_acknowledged').length, 1);
+  assert.equal((await w.plan(id)).request.agreementMessage, 'TEST-agreement');
+  w.db.prepare("UPDATE operations SET terms = json_set(terms, '$.listing.version', 2) WHERE id = ?").run(earlier);
+  await warning(w.plan(id), [earlier]);
+  assert.equal(w.coordinates.get(id), null);
+});
+
+test('the full ordered review is required even with every purchase number', async t => {
+  const w = world(t, false);
+  const ids = [previous(w, 'TEST-first'), previous(w, 'TEST-second')];
+  const { operation: { id }, openPaidOrders } = await w.prepare();
+  const review = { ...w.auth(id), operationIds: ids };
+  const [first, second] = openPaidOrders;
+  for (const shown of [undefined, [first], [second, first], ...Object.keys(first).map(field => {
+    const row = { ...first };
+    delete row[field];
+    return [row, second];
+  })]) {
+    await warning(w.service.acknowledgePaidOrders(review, shown), ids);
+  }
+  assert.equal(w.get(id).state.acknowledgedPaidOrders, undefined);
+  assert.equal(w.ops.history(id).some(event => event.type === 'paid_orders_acknowledged'), false);
+});
+
+test('an unreadable order at review leaves the existing handoff and guard hold intact', async t => {
+  const w = world(t, true), earlier = cancelled(w);
+  const { operation: { id }, openPaidOrders } = await w.prepare();
+  const review = { ...w.auth(id), operationIds: [earlier] };
+  w.ops.transition(id, 'agreement_pending', 'approved');
+  await w.service.acknowledgePaidOrders(review, openPaidOrders);
+  await w.handoff(id);
+  w.coordinates.reportHash(earlier, txHash);
+  await warning(w.service.acknowledgePaidOrders(review, openPaidOrders), [earlier]);
+  const refreshed = (await w.prepare()).openPaidOrders;
+  assert.equal(refreshed[0].txHash, txHash);
+  const held = () => [w.get(id), w.ops.history(id), w.coordinates.get(id), w.ops.history(earlier), w.coordinates.get(earlier)];
+  const before = held();
+  w.db.prepare("UPDATE operations SET terms = json_remove(terms, '$.listing.version') WHERE id = ?").run(earlier);
+  w.restart();
+  await assert.rejects(w.service.acknowledgePaidOrders(review, refreshed), { code: 'open_paid_order_unknown' });
+  assert.throws(() => createPaidOrderCheck(w).check(w.get(id)), { code: 'open_paid_order_unknown' });
+  assert.deepEqual(held(), before);
+  assert.equal(w.get(earlier).status, 'cancelled');
+});
 
 test('an owner cancellation keeps the payment open until its own proof', async t => {
   const w = world(t, true, 'account');
@@ -794,7 +873,6 @@ test('a foreign order with damaged terms and a non-0x nonce consumption stays he
 });
 
 test('an unreadable unpaid foreign order uses write coordinates and holds when neither can be read', async t => {
-  const future = new Date(Date.now() + 60_000).toISOString();
   const addresses = [['other', other], ['own', wallet], ['malformed', 'not-an-address'], ['missing', null]];
   for (const status of ['agreement_pending', 'awaiting_approval', 'approved', 'payment_handoff']) {
     for (const readable of [true, false]) {
@@ -802,6 +880,8 @@ test('an unreadable unpaid foreign order uses write coordinates and holds when n
         for (const [approvalKind, approval] of addresses) {
           const w = world(t, true);
           const old = previous(w, `TEST-unpaid-${status}-${readable}-${coordKind}-${approvalKind}`, status, { accountId: 'TEST-other', wallet: other, coordinates: false });
+          // Each database tests a live unpaid order, even when the full matrix takes over a minute.
+          const future = new Date(Date.now() + 60_000).toISOString();
           w.db.prepare('UPDATE operations SET expires_at = ? WHERE id = ?').run(future, old);
           if (!readable) w.db.prepare("UPDATE operations SET terms = '{' WHERE id = ?").run(old);
           if (coord !== null) {
@@ -816,6 +896,7 @@ test('an unreadable unpaid foreign order uses write coordinates and holds when n
               .run(`TEST-ap-${old}`, old, cid, approval, hashOf(old), 'sig', nowIso);
           }
           const label = `status=${status} readable=${readable} coord=${coordKind} approval=${approvalKind}`;
+          assert.ok(Date.parse(future) > Date.now(), label);
           const otherOnly = (coordKind === 'other' && approvalKind === 'other')
             || (coordKind === 'other' && approvalKind === 'missing')
             || (coordKind === 'missing' && approvalKind === 'other');

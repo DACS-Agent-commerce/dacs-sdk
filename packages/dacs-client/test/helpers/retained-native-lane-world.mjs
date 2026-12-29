@@ -230,12 +230,14 @@ export async function retainedLaneWorld(t, standIns, { handoffTtlMs = DAY_MS, fi
     const purchase = await world.seedCommitted(key, options);
     const request = { operationId: purchase.operationId, token: purchase.token };
     if (earlier) {
+      let reviewedOrders;
       await assert.rejects(world.service.issueApprovalChallenge({ ...request, address: wallet.address }), error => {
         assert.equal(error.code, 'open_paid_order');
         assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlier.operationId]);
+        reviewedOrders = error.details.openPaidOrders;
         return true;
       });
-      await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] });
+      await world.service.acknowledgePaidOrders({ ...request, operationIds: [earlier.operationId] }, reviewedOrders);
     }
     const challenge = await world.service.issueApprovalChallenge({ ...request, address: wallet.address });
     const handoff = await world.service.approve({ ...request, challengeId: challenge.challengeId, signature: wallet.signHex(challenge.message) });

@@ -574,12 +574,12 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     });
   }
 
-  async function acknowledgePaidOrders({ operationId, token, operationIds }) {
+  async function acknowledgePaidOrders({ operationId, token, operationIds }, reviewedOrders) {
     assertPurchaseOpen();
     const result = transaction(db, () => {
       const operation = portalOperation(operationId, token);
       assertPurchaseOpen();
-      return paidOrders.acknowledge(operation, operationIds, assertNativeAgreement, assertNoUnresolved);
+      return paidOrders.acknowledge(operation, operationIds, reviewedOrders, assertNativeAgreement, assertNoUnresolved);
     });
     if (result instanceof OperationError) throw result;
     return result;

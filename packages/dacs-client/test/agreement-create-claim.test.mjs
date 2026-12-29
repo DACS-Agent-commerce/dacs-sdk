@@ -1,5 +1,6 @@
 // A purchase's one claim on its Agreement CREATE, the release of a plan that can never be used, and the readback of a claimed CREATE
 // after its purchase closed. The purchase store and the wallet journal are real SQLite files (helpers/agreement-create-world.mjs).
+import { ordersForReview } from './helpers/order-review.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { inTransaction } from './helpers/sqlite-engine-floor.mjs';
@@ -773,12 +774,12 @@ test('a cancelled payment stays visible after Agreement readback', async t => {
   const old = pendingPayment(w, fence);
   w.ops.transition(old, 'payment_handoff', 'cancelled', { data: { nonceFence: fence } });
   const request = { operationId: id, token: w.ops.handoffTokenFor(id), operationIds: [old] };
-  await w.service.acknowledgePaidOrders(request);
+  await w.service.acknowledgePaidOrders(request, ordersForReview(w, id));
   await w.submit(id);
   w.reopen();
   const saved = w.row(id).state.protocol, receipt = saved.agreement.anchorReceipt;
   assert.equal(receipt.nonce, String(fence + 1));
-  const review = () => w.service.acknowledgePaidOrders(request);
+  const review = () => w.service.acknowledgePaidOrders(request, ordersForReview(w, id));
   assert.equal((await review()).operation.state.acknowledgedPaidOrders[0].operationId, old);
   const before = spent(w);
   for (const change of [{ nonce: String(fence + 2) }, { writer: w.seller.claim }, { state: 'pending' }, { evidence: null }]) {

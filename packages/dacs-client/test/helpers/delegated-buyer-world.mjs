@@ -23,6 +23,7 @@ const { paidDelegatedHostWorld } = await import('../../../dacs-seller/test/helpe
 const { jobOf } = await import('../../../dacs-seller/test/helpers/delegated-session-routes-world.mjs');
 const { fetchAsHost } = await import('../../../dacs-seller/test/helpers/listener-host.mjs');
 const { TEST_CONNECTION, authorityReader } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+const { ordersForReview } = await import('./order-review.mjs');
 const { purchaseSupport } = await import('../../../dacs-seller/src/dacs/listing.mjs');
 const { listingPin } = await import('../../../dacs-seller/src/dacs/purchase-protocol.mjs');
 const { createCoordinateStore, createDemDeliveryContextRouteCaller, createProtocolPurchases, createPurchaseService, createSourceDemoSellerTransport, createSqlitePurchaseStore,
@@ -521,7 +522,15 @@ export async function delegatedBuyerWorld(t, { resolvers = 'delegated-only', ope
       termsHash: contentHash(terms), state: { protocol: { stage: 'identity', listing, attempts: [] } }, expiresAt: approvalExpiresAt });
     current.db.prepare('UPDATE operations SET handoff_expires_at = ? WHERE id = ?').run(later(HANDOFF_TTL_MS), operation.id);
     const token = current.raw.handoffTokenFor(operation.id);
-    return { id: operation.id, jobId, token, call: (method, args = {}) => current.service[method]({ operationId: operation.id, token, ...args }) };
+    function call(method, args = {}) {
+      const request = { operationId: operation.id, token, ...args };
+      if (method === 'acknowledgePaidOrders') {
+        const orders = ordersForReview({ db: current.db, ops: current.raw, accountId: ACCOUNT_ID }, operation.id);
+        return current.service.acknowledgePaidOrders(request, orders);
+      }
+      return current.service[method](request);
+    }
+    return { id: operation.id, jobId, token, call };
   };
   const stored = (id) => current.raw.get(ACCOUNT_ID, id);
   const seedProtocol = (id, patch) => {

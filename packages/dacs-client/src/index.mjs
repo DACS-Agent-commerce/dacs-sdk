@@ -157,7 +157,9 @@ export { PURCHASE_CREATE_CHECKPOINTS } from './dacs/purchase-completion.mjs';
  * prepare returns openPaidOrders oldest first for this seller and Listing across versions, for the same account or wallet.
  * Each entry has operationId, listingId, version, payment ('paid', 'unknown' or 'mismatch'), paidAt and txHash (null if unavailable).
  * An unreadable order list rejects open_paid_order_unknown before creation. Review the list and separately call
- * acknowledgePaidOrders({operationId,token,operationIds}) with every listed ID to save that list and resolve {operation}.
+ * acknowledgePaidOrders({operationId,token,operationIds}, reviewedOrders) with every listed ID and the complete
+ * ordered copy shown to the buyer. Missing or changed rows reject open_paid_order with the current list.
+ * A matching review saves that list and resolves {operation}.
  * Before handoff, a nonempty list must match the saved review. In payment_handoff, until the one-time wallet guard
  * is issued, the buyer can review again. The guard accepts a shorter list if each remaining entry is unchanged.
  * A new or changed entry requires review. open_paid_order includes details.openPaidOrders. The completed purchase
