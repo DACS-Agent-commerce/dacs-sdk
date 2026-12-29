@@ -1760,8 +1760,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
       if(!agreement && r.signedTransaction.content.type!=='native') fail('native_only','the native-only capability does not read or release Agreement CREATE');
       const lostArtifact=sellerArtifactCreate(r.signedTransaction.content);
-      if(lostArtifact && sameLane && kept && conflictingFirstSend(kept,latest))
-        return { disposition:'pending',hash,nonce:r.nonce,noResend:true,...keptReferenceBlock(r),...keptTries(r,false) };
+      // Disputed send times rule out a retry, but the chain can still settle this hash.
+      const conflictingTimes=lostArtifact && sameLane && kept && conflictingFirstSend(kept,latest);
+      const retryIntent=Boolean(kept) && !conflictingTimes;
       const commitment=lostArtifact && r.signedTransaction.content.data[1].metadata.artifactKind==='FinalityCommitmentRecord';
       if(r.failure?.supersededByHash!==undefined && r.signedTransaction.content.type==='storageProgram' && !retirement) {
         const signed=await unissuedWrite(address,hash);
@@ -1782,7 +1783,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const status=await readStatus(hash);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
-        const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,Boolean(kept)) },why.error);
+        const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
           latest.nonce!==r.nonce || JSON.stringify(latest.signedTransaction)!==JSON.stringify(r.signedTransaction));
@@ -1793,7 +1794,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           r.closing.block && r.failure.blockNumber===r.closing.block.number && r.failure.usedByFailure===undefined;
         const failedCreate=async(tx) => {
           if(ownRecord && !ended && laneConflict()) return pending(r);
-          const answer=await failedStorageWrite(hash,r,binding,status,tx,Boolean(kept));
+          const answer=await failedStorageWrite(hash,r,binding,status,tx,retryIntent);
           if(!ownRecord || answer.disposition!=='failed') return answer;
           if(ended) {
             if(!provenCreateEnd()) return pending(r);
@@ -1829,6 +1830,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const checked=await closeUnrun(address,{ ...r,failure:{} },latest,binding,{ why });
             return closedEnd(checked) ? finalEnd(checked) : pending(r);
           }
+          // Do not copy an unproven unsent mark onto an open lane with a different send time.
+          if (conflictingTimes && unsent && latest.stage!=='failed') return pending(r);
           if ((unsent || ended) && latest?.hash === hash && (latest.stage !== 'failed' || (ended && !closedEnd(latest)))) await retain(lane(address),r,retirement?.checkDelivery);
           if (ended) return finalEnd(r);
           const row=(status?.state === 'unknown' ? await closeUnrun(address,r,latest,binding,{ broadcast,retirement,why }) : null) ?? r;

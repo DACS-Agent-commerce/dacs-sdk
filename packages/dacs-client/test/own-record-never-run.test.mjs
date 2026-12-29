@@ -68,6 +68,57 @@ for (const notFoundMode of ['400', '404']) {
   });
 }
 
+test('different first send times block retries but an accepted CREATE can be included or proven over', async t => {
+  for (const included of [true, false]) {
+    const grants = createReopenGrants();
+    const w = await sentRecord(t, { world: { reopenGrants: grants } }), { c, chain, tx } = w;
+    const [{ operationId }] = await c.records(tx), scope = { operationId, lane: c.world.laneKey, hash: tx.hash };
+    const [intent, lane] = await w.rows();
+    assert.deepEqual([intent.stage, lane.stage], ['broadcast-accepted', 'broadcast-accepted']);
+    assert.equal(intent.storageWriteTries.count, 0);
+    await c.journal.put(scope.lane, { ...lane, storageWriteTries: { count: 0, lastAt: intent.storageWriteTries.lastAt + 1 } });
+    const before = await w.rows();
+    c.restart();
+    c.elapsedMs = GAP + 1;
+    const hashes = new Set(), blocks = new Set(), signRpc = t.mock.fn();
+    c.nodeHook = (message, { data }) => {
+      if (message === 'getTransactionStatus' || message === 'getTxByHash') hashes.add(data.hash);
+      if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    };
+    const { capability } = c.world;
+    assert.equal((await capability.reopenEligibility(scope)).status, 'unavailable');
+    await assert.rejects(capability.reopenWithheldBroadcast({ capability: grants.register(scope), signRpc }),
+      { code: 'outcome_unknown', eligibility: 'unavailable' });
+    assert.equal((await capability.recoverStorageWrite({ signedTransaction: tx, signRpc })).reason, 'not_sent_again');
+    const held = await w.read();
+    assert.deepEqual([held.disposition, held.tries], ['pending', { count: 0, nextAt: null }]);
+    assert.deepEqual(await w.rows(), before);
+    if (included) {
+      chain.injectConfirmed(tx.hash);
+      chain.later(1);
+      const { programName, data, metadata } = tx.content.data[1];
+      c.storageProgram = { success: true, owner: tx.content.from, storageAddress: tx.content.to, programName, data, metadata };
+      const answer = await w.read();
+      assert.equal(answer.disposition, 'included');
+      assert.equal(answer.receipt.hash, tx.hash);
+      for (const row of await w.rows()) assert.deepEqual([row.stage, row.receipt], ['observed', answer.receipt]);
+    } else {
+      chain.later(11);
+      assert.equal((await w.read()).disposition, 'pending');
+      for (const row of await w.rows()) assert.deepEqual([row.stage, row.closing], ['broadcast-accepted', closing(111)]);
+      chain.later(15);
+      assert.equal((await w.read()).disposition, 'pending');
+      chain.later(1);
+      assert.deepEqual(await w.read(), over(tx));
+      for (let number = HEAD; number <= 127; number++) assert.ok(blocks.has(number), 'block ' + number);
+      for (const row of await w.rows()) assert.deepEqual([row.stage, row.failure], ['failed', { blockNumber: 111, nonceFence: 0 }]);
+    }
+    assert.deepEqual([...hashes], [tx.hash]);
+    assert.equal(signRpc.mock.callCount(), 0);
+    assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 1 });
+  }
+});
+
 test('a record the node lists as expired is over the same way, and is held as failed until then', async t => {
   const w = await sentRecord(t), { chain, tx } = w;
   chain.later(11);
