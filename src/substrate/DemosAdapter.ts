@@ -657,8 +657,8 @@ export class DemosAdapter implements SubstrateAdapter {
     return this.#demosClient;
   }
 
-  private walletQueueKey(): string {
-    return `${normalizeRpcQueueKey(this.config.rpc)}\0${this.getAddress().toLowerCase()}`;
+  private walletQueueKey(owner = this.getAddress()): string {
+    return `${normalizeRpcQueueKey(this.config.rpc)}\0${owner.toLowerCase()}`;
   }
 
   private snapshot(
@@ -4714,12 +4714,15 @@ export class DemosAdapter implements SubstrateAdapter {
     }
   }
 
-  private async waitForAuthenticatedDahrInclusion(txRef: string): Promise<void> {
-    const ctx = this.newContext(
-      `dahr:${txRef}`,
-      DAHR_INCLUSION_TIMEOUT_MS,
-      DAHR_INCLUSION_POLL_MS,
-    );
+  private async waitForAuthenticatedDahrInclusion(txRef: string, turn: AnchorContext): Promise<void> {
+    // Keep the existing observation window for wallet safety even if the caller
+    // stops waiting. Share the receipt without extending the caller's deadline.
+    const ctx: AnchorContext = {
+      ...turn,
+      signal: undefined,
+      deadline: performance.now() + DAHR_INCLUSION_TIMEOUT_MS,
+    };
+    ctx.receipt.name = `dahr:${txRef}`;
     ctx.receipt.txRef = txRef;
     ctx.receipt.state = "accepted";
     ctx.receipt.completion = "accepted";
@@ -4778,16 +4781,15 @@ export class DemosAdapter implements SubstrateAdapter {
    * hash, and `anchorTxRef` identifies that on-chain commitment. This does not
    * claim a validator body-signature stronger than the current Demos binding.
    */
-  async proxyFetch(req: ProxyFetchRequest): Promise<ProxyFetchResult> {
+  async proxyFetch(req: ProxyFetchRequest & { signal?: AbortSignal }): Promise<ProxyFetchResult> {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    const ctx = this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS);
-    const key = this.walletQueueKey();
-    return queueWalletWrite(
-      key,
-      (turn) => turn,
-      () => this.withWriteLease<ProxyFetchResult>(async () => {
+    const { signal } = req;
+    const owner = this.getAddress();
+    const key = this.walletQueueKey(owner);
+    const start = (ctx: AnchorContext) =>
+      this.withWriteLease<ProxyFetchResult>(async () => {
         const lease = this.activeWriteLease!;
         const client = this.#requireDemos();
         const result = (async (): Promise<ProxyFetchResult> => {
@@ -4800,7 +4802,8 @@ export class DemosAdapter implements SubstrateAdapter {
             // channel instead.
             const requestOptions = dahrRequestOptions(req.headers);
             await this.signingFence(ctx, lease);
-            this.assertMaySign(ctx, lease, client, lease.key.wallet);
+            this.assertMaySign(ctx, lease, client, owner);
+            ctx.receipt.state = "broadcast-unknown";
             const response = await dahr.startProxy({
               url: req.url,
               method: req.method ?? "GET",
@@ -4810,7 +4813,7 @@ export class DemosAdapter implements SubstrateAdapter {
                 response.txHash.length > 0
               ? response.txHash
               : undefined;
-            if (txRef) await this.waitForAuthenticatedDahrInclusion(txRef);
+            if (txRef) await this.waitForAuthenticatedDahrInclusion(txRef, ctx);
             return {
               body: String(response?.body ?? response?.data ?? ""),
               status: Number(response?.status ?? 0),
@@ -4835,8 +4838,19 @@ export class DemosAdapter implements SubstrateAdapter {
             () => undefined,
           ),
         };
-      }),
-    );
+      });
+
+    return queueWalletWrite(key, (turn) => turn, async () => {
+      const ctx = this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS, { signal });
+      if (ctx.signal?.aborted) throw this.fail(ctx, "cancelled", "proxy cancelled in wallet queue");
+      const write = start(ctx);
+      // One caller deadline covers lease acquisition, setup, signing and inclusion.
+      // Only the underlying write and its cleanup can release the wallet lane.
+      return {
+        result: this.waitFor(ctx, () => write.then(({ result }) => result), "DAHR proxy"),
+        safe: write.then(({ safe }) => safe, () => undefined),
+      };
+    });
   }
 
   /**
