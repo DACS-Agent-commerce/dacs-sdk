@@ -65,6 +65,7 @@ function lateHost(t, { run, gateRefusal = error('seller_session_capability_expir
 // The outcome of `asked`, or that it still runs, so a report that should have been refused fails its assertion and hangs nothing.
 const now = (asked) => Promise.race([asked, settle().then(() => ({ refused: 'it was started' }))]);
 const paidOf = ({ answer }) => JSON.parse(answer.text).result.answer;
+const claimOf = (jobId, txHash) => [txHash, jobId, wireOperationId({ jobId, seller: SELLER, path: PAYMENTS })];
 // One late payment per call, ended by `finish(jobId, answer)` or `fail(jobId, error)`.
 function heldRuns() {
   const waiting = new Map();
@@ -77,6 +78,7 @@ test('a late report hands the agent four members of the payment and the end the 
   const w = lateHost(t, { run: async () => DELIVERED });
   const body = reportOf('one', (command) => Object.assign(command.body.payload, { includedBefore: NOW * 2, late: { includedBefore: NOW * 2 }, claimable: true })), { answer } = await w.ask(body);
   const [{ claimable, ...input }] = w.seen.runs;
+  assert.deepEqual(w.seen.claims, [claimOf('one', HASH)]);
   assert.deepEqual(input, { jobId: 'one', txHash: HASH, payerPayingKey: BUYER, nativePaymentEvidence: 'TEST-evidence', includedBefore: END });
   assert.equal(typeof claimable, 'function');
   assert.deepEqual([Object.keys(answer).sort(), answer.status, JSON.parse(answer.text)], [['sessionAnswer', 'status', 'text'], 200,
@@ -87,7 +89,6 @@ test('a late report hands the agent four members of the payment and the end the 
 });
 
 test('a late report claims its transaction for the order before the chain is read, also when it is refused, and is not run without that claim', async (t) => {
-  const claimOf = (jobId, txHash) => [txHash, jobId, wireOperationId({ jobId, seller: SELLER, path: PAYMENTS })];
   let before;
   const w = lateHost(t, { run: async () => { before = [...w.seen.claims]; throw error('late_payment_read_timeout', 408); } });
   assert.equal((await w.ask(reportOf('one'))).refused, w.gateRefusal);
@@ -220,6 +221,7 @@ test('a late report of another payer, job, scope or end is refused before the ag
     'another buyer': (command) => { command.scope.buyer = SELLER; }, 'another Agreement': (command) => { command.scope.agreementHash = 'cd'.repeat(32); }, 'another end': (command) => { command.scope.expiresAt = NOW * 2; } };
   for (const [label, change] of Object.entries(changes)) assert.equal((await w.ask(reportOf('one', change))).refused, w.gateRefusal, label);
   assert.equal(w.seen.runs.length, 0);
+  assert.deepEqual(w.seen.claims, []);
 });
 
 test('only an ended capability opens the late report, only for a payment, and never with a resume pointer', async (t) => {
@@ -227,10 +229,12 @@ test('only an ended capability opens the late report, only for a payment, and ne
   assert.equal((await w.ask(reportOf('one', (command) => { command.body.route = COMMITMENTS; command.scope.route = COMMITMENTS; }))).refused, w.gateRefusal);
   assert.equal((await w.ask(reportOf('one'), { explicitResumeScope: { operationId: 'TEST', lane: 'TEST', hash: HASH } })).refused, w.gateRefusal);
   assert.equal(w.seen.runs.length, 0);
+  assert.deepEqual(w.seen.claims, []);
   t.mock.timers.reset();
   for (const gateRefusal of [error('seller_stopped'), error('seller_session_request_conflict', 409)]) {
     const other = lateHost(t, { run: async () => DELIVERED, gateRefusal });
     assert.deepEqual([(await other.ask(reportOf('one'))).refused, other.seen.runs.length], [gateRefusal, 0], gateRefusal.code);
+    assert.deepEqual(other.seen.claims, [], gateRefusal.code);
     t.mock.timers.reset();
   }
 });
