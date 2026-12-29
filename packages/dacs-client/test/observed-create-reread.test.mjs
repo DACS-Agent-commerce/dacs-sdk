@@ -28,7 +28,7 @@ async function observedCreate(journal, blockHash) {
     const op = tx.content.data[1];
     return { success: true, owner: tx.content.from, storageAddress: tx.content.to, programName: op.programName, data: op.data, metadata: op.metadata, createdByTx: tx.hash, interactionTxs: [tx.hash] };
   };
-  const connect = () => createWorld({ journal, answer, storageProgram });
+  const connect = (store = journal) => createWorld({ journal: store, answer, storageProgram });
   const first = connect(), key = () => 'devnet/native-transfer/' + tx.hash;
   tx = await first.makeCreate(JOB_IDS[0], 1);
   await first.retain(tx, 'broadcast-accepted');
@@ -72,6 +72,50 @@ test('an active CREATE gains the verified block hash and refuses a different one
   setHash('c'.repeat(64));
   await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
   assert.deepEqual(await rows(), updated);
+  assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+});
+
+test('unusable block hashes neither fill a missing hash nor replace a valid one', async t => {
+  const journal = memoryJournal(), present = 'b'.repeat(64);
+  const { connect, tx, key, saved, setHash } = await observedCreate(journal, '');
+  assert.deepEqual(saved.map(row => row.receipt.blockHash), [null, null]);
+  const second = connect(), rows = async () => [await journal.get(key()), await journal.get(second.laneKey)];
+  t.after(() => second.capability.close());
+  for (const invalid of ['g'.repeat(64), present.toUpperCase(), present.slice(1), present + '0', [present]]) {
+    setHash(invalid);
+    assert.equal((await second.readback(tx.hash)).receipt.blockHash, null);
+    assert.deepEqual(await rows(), saved);
+  }
+  setHash(present);
+  await second.readback(tx.hash);
+  const updated = await rows();
+  assert.deepEqual(updated.map(row => row.receipt.blockHash), [present, present]);
+  setHash('');
+  assert.equal((await second.readback(tx.hash)).receipt.blockHash, null);
+  assert.deepEqual(await rows(), updated);
+  assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+});
+
+test('a valid block hash repairs an empty hash saved by an earlier wallet after reopen', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
+  const path = join(directory, 'node2-transport.sqlite');
+  let journal = openDurableWalletJournal({ path, mode: 'create' });
+  t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
+  const { connect, first, tx, key, setHash } = await observedCreate(journal);
+  const keys = [key(), first.laneKey];
+  for (const name of keys) {
+    const row = await journal.get(name);
+    row.receipt.blockHash = '';
+    await journal.put(name, row);
+  }
+  journal.close();
+  journal = openDurableWalletJournal({ path, mode: 'open' });
+  const second = connect(journal), present = 'a'.repeat(64);
+  t.after(() => second.capability.close());
+  setHash(present);
+  const again = await second.readback(tx.hash);
+  assert.equal(again.receipt.blockHash, present);
+  for (const name of keys) assert.deepEqual((await journal.get(name)).receipt, again.receipt);
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
 });
 

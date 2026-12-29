@@ -31,7 +31,10 @@ function retire(world, commitment, delivery) {
   } finally { db.close(); }
 }
 
-test('a fresh commitment read resolves a lost dispatch answer for filing and the next order after restart', async t => {
+test('a fresh commitment read resolves a lost dispatch answer for filing and the next order after restart', t => fileAfterReadback(t));
+test('an empty block hash between omission and restart still allows a valid read, retry and filing', t => fileAfterReadback(t, true));
+
+async function fileAfterReadback(t, emptyBeforeRestart = false) {
   const shop = await roomShop(t, { limits: { maxRecords: 72 }, manualOperator: () => true });
   const { world } = shop, { node, directory } = world;
   assert.equal(shop.accept(1), true);
@@ -56,19 +59,28 @@ test('a fresh commitment read resolves a lost dispatch answer for filing and the
   const intent = () => journalRows(directory).native.find(row => row.key === 'devnet/native-transfer/' + hash).value;
   const read = () => world.port.artifactAnchor.read({ ...input, fresh: true });
 
-  // Only the transport's first inclusion block omits its hash. The artifact reader gets the full block.
+  // Change only the transport's inclusion block. The artifact reader gets the full block.
   const number = node.blockOf(node.applied.get(hash)), reply = node.reply;
-  let seen = false;
-  node.reply = row => {
-    const call = row.body?.params?.[0];
-    if (call?.message === 'getTxByHash' && call.data.hash === hash) seen = true;
-    if (!seen || call?.message !== 'getBlockByNumber' || call.data.blockNumber !== number) return reply?.(row);
-    node.reply = reply;
-    return jsonResponse(ok({ number, status: 'confirmed', content: { ordered_transactions: [...node.applied.keys()] } }));
+  const readWithoutUsableHash = async blockHash => {
+    let seen = false;
+    node.reply = row => {
+      const call = row.body?.params?.[0];
+      if (call?.message === 'getTxByHash' && call.data.hash === hash) seen = true;
+      if (!seen || call?.message !== 'getBlockByNumber' || call.data.blockNumber !== number) return reply?.(row);
+      node.reply = reply;
+      return jsonResponse(ok({ number, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [...node.applied.keys()] } }));
+    };
+    const result = await read();
+    assert.equal(result.status, 'present', result.reason);
+    assert.equal(node.reply, reply);
+    assert.equal(intent().receipt.blockHash, null);
   };
-  const first = await read();
-  assert.equal(first.status, 'present', first.reason);
-  assert.equal(intent().receipt.blockHash, null);
+  await readWithoutUsableHash();
+  if (emptyBeforeRestart) {
+    await readWithoutUsableHash('');
+    await shop.restart();
+    assert.equal(intent().receipt.blockHash, null);
+  }
   const fresh = await read();
   assert.equal(fresh.status, 'present', fresh.reason);
   assert.equal(intent().receipt.blockHash, node.blockHash(number));
@@ -77,6 +89,11 @@ test('a fresh commitment read resolves a lost dispatch answer for filing and the
 
   await shop.restart();
   assert.equal(intent().receipt.blockHash, node.blockHash(number));
+  if (emptyBeforeRestart) {
+    const retry = await read();
+    assert.equal(retry.status, 'present', retry.reason);
+    assert.equal(intent().receipt.blockHash, node.blockHash(number));
+  }
   assert.deepEqual(shop.counts(), before);
   const delivered = await shop.deliver(1);
   assert.equal(delivered.status, 'present', delivered.reason);
@@ -90,4 +107,4 @@ test('a fresh commitment read resolves a lost dispatch answer for filing and the
   assert.equal(shop.accept(2), true);
   checkFiledRows(directory, [job], saved);
   assert.deepEqual(shop.counts(), { signed: 4, sent: 4 });
-});
+}
