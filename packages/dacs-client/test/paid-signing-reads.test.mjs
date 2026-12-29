@@ -203,8 +203,9 @@ for (const kind of ['CREATE', 'payment']) {
       w.reopen();
       const saved = await w.journal.get(key);
       if (run.refuseKey) assert.equal(saved.stage, 'key-called');
+      else if (kind === 'CREATE' && run.stop) assert.deepEqual(saved, { stage: 'key-closed', requestHash: value.requestHash, reason: 'key-never-called' });
       else assert.deepEqual(saved, value);
-      // A fresh approval of this exact request cannot replace either kind of hold.
+      // A fresh approval of this exact request cannot replace a take, call or closure.
       if (kind === 'CREATE') assert.equal((await (await prepare(w, kind)).send()).error.code, 'paid_approval_used');
       else {
         const { payload } = w.coords.get('purchase-1');
