@@ -4,13 +4,16 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import './helpers/wire-client-fixture.mjs';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
+import { makeRigFixture, withOperator } from '../../../test/rig/client-profile.mjs';
+import { withRigProfile } from '@kynesyslabs/dacs/rig';
+import { releaseNetworkInfo } from './helpers/network-info.mjs';
 import { installRetainedReadbackStandIns } from './helpers/retained-native-readback-stand-ins.mjs';
 const standIns = installRetainedReadbackStandIns();
 const { overtakenWorld, intentKey, LAST_RUN, NUMBER, PROVEN } = await import('./helpers/overtaken-purchase-world.mjs');
 await import('../../dacs-seller/test/helpers/kit-guard-fixture.mjs');
 const { delegatedBuyerWorld, plannedPurchase } = await import('./helpers/delegated-buyer-world.mjs');
-const { retainedLaneWorld, NOW } = await import('./helpers/retained-native-lane-world.mjs');
+const { retainedLaneWorld, IDENTITY, NOW } = await import('./helpers/retained-native-lane-world.mjs');
 const { BLOCKS_PURCHASE } = await import('../src/purchases.mjs');
 const { PAYMENT_START_MIN_LEFT_MS, requirePaymentTime } = await import('../src/dacs/protocol-purchases.mjs');
 const [OWN, OTHER] = ['b2', 'c3'].map((byte) => byte.repeat(32)), OTHER_CHAIN = 'e5'.repeat(32);
@@ -596,6 +599,88 @@ test('a recheck holds the later payment when the earlier handoff cannot be ruled
     await assert.rejects(w.recheck(p), code('payment_recovery_uncertain'), reason);
     assert.deepEqual([w.operation(p).status, w.coordinates.get(p.operationId).reportedTxHash, w.sends()], ['payment_handoff', null, 0], reason);
   }
+});
+
+test('a failed payment signed before activation ends after restart only with a pinned, committed consumer of its number', async t => {
+  const { signatureDomainPrefix } = await import('../src/dacs/transaction-signature-domain.mjs');
+  const { nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
+  const height = 8, rig = await makeRigFixture(t, {
+    rpc: 'https://127.0.0.1:53570', genesisHash: IDENTITY, signatureDomainActivationHeight: height,
+  });
+  async function check(profile) {
+    let original, consumer;
+    const answers = {}, reads = [];
+    const w = await retainedLaneWorld(t, standIns, {
+      fileBacked: true, profile, pinVersion: profile?.record.pinVersion, ownRpc: false,
+      sourceMembers: source => ({
+        // The wallet already proved the original failure. The purchase must still prove who used its number.
+        binding: req => req.failedNonceFence === undefined ? source.binding(req) : {
+          disposition: 'failed', hash: original.hash, resolved: true, neverExecuted: true, consumedByHash: consumer.hash,
+        },
+        readRpc: async (path, body) => {
+          const { message, data } = body.params[0];
+          if (!Object.hasOwn(answers, message)) return source.readRpc(path, body);
+          reads.push([message, data]);
+          return { result: 200, response: answers[message] };
+        },
+      }),
+    });
+    const info = releaseNetworkInfo(true, rig.signatureChainId, height);
+    info.nodeVersion = { version: rig.reportedVersion, commit: rig.commit, dirty: false };
+    if (profile) w.readNode = (message, data) => {
+      const reply = response => Response.json({ result: 200, response, require_reply: false, extra: '' });
+      if (message === 'getChainIdentity') return reply(profile.chain);
+      if (message === 'getNetworkInfo') return reply(info);
+      if (message === 'getAddressNonce') return reply(w.chainNonce);
+      if (message === 'getBlockByNumber' && data.blockNumber === 0) return reply({ number: 0, status: 'confirmed', hash: IDENTITY });
+    };
+    const p = await w.issue('TEST-before-activation', { createNonce: 1 });
+    original = w.signedTransfer(p, { reference_block: height - 2 });
+    const row = await w.sendRecorded(p, original);
+    if (profile) for (const key of ['network', 'chainIdentity', 'pinVersion']) {
+      assert.equal(row.networkBinding[key], profile.record[key], key);
+    }
+    // A previous observer saved the failure. On cancellation that observer is unavailable.
+    assert.equal(w.coordinates.reportHash(p.operationId, original.hash), true);
+    w.coordinates.recordObservation(p.operationId, {
+      txHash: original.hash, txStatus: 'failed', txNonce: original.content.nonce, slotConsumed: false,
+    }, false);
+    w.ops.transition(p.operationId, 'payment_handoff', 'payment_uncertain');
+    const { from, amount, nonce, timestamp } = original.content;
+    const other = nativePaymentContent({ from, to: '0x' + OTHER, amount, nonce, timestamp: timestamp + 1 });
+    consumer = signedTransaction({ ...other, reference_block: height },
+      w.wallet.signHex, signatureDomainPrefix(rig.signatureChainId));
+    const block = { number: height - 1, hash: 'a'.repeat(64) };
+    const closed = { ...row, stage: 'failed', failure: { supersededByHash: consumer.hash, blockNumber: height },
+      closing: { build: '1.0.0-rc.33', block, failure: { blockNumber: block.number, blockHash: block.hash, nonceFence: 1, usedByFailure: false } } };
+    await w.durable.put(intentKey(original.hash), closed);
+    await w.durable.put(nativeWalletLaneKey(w.native.source.pins, w.wallet.address), closed);
+    w.node.answer(original.hash, { observation: { status: 'unavailable' } });
+    Object.assign(answers, {
+      getNetworkInfo: info,
+      getTransactionStatus: { state: 'included', blockNumber: height, resultCommittedInBlock: height + 1, checkedThroughBlock: height + 1 },
+      getTxByHash: { ...consumer, status: 'confirmed', blockNumber: height },
+      getBlockByNumber: { number: height, status: 'confirmed', content: { ordered_transactions: [consumer.hash] } },
+    });
+    const cancel = () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId });
+    await w.restart();
+    reads.length = 0;
+    const result = await cancel();
+    if (!profile) {
+      assert.equal(result.cancelled, false);
+      assert.match(result.message, /missing a pinned signature chain id/);
+      assert.equal(w.operation(p).status, 'payment_uncertain');
+    } else {
+      assert.equal(result.cancelled, true, result.message);
+      assert.equal(w.operation(p).status, 'cancelled');
+      assert.equal(w.history(p).filter(event => event.type === 'cancelled').length, 1);
+    }
+    assert.deepEqual(reads.filter(([name]) => name === 'getTxByHash'), [['getTxByHash', { hash: consumer.hash }]]);
+    assert.deepEqual(await w.durable.get(intentKey(original.hash)), closed);
+    assert.equal(w.sends(), 0);
+  }
+  await check();
+  await withOperator(rig.operatorKey, () => withRigProfile(rig.path, check, { write() {} }));
 });
 
 test('an ordinary issued payment settles once across two rechecks without another send', async t => {
