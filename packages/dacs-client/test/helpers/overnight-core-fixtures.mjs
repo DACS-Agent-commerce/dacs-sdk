@@ -115,6 +115,8 @@ export async function startOvernightChain({ networkFee = 0, rpcFee = 0, osDenomi
 
   function nodeCall(message, data) {
     switch (message) {
+      case 'getLastBlockNumber':
+        return blocks.length;
       case 'getNetworkInfo':
         return { network: 'overnight-core-fixture', simulated: true, forks: { osDenomination: { activated: osDenominationActivated } } };
       case 'getNetworkParameters':
@@ -188,7 +190,7 @@ export async function startOvernightChain({ networkFee = 0, rpcFee = 0, osDenomi
         apply(tx, checked);
         broadcasts.push({ hash: tx.hash, applied: true, kind: checked.kind });
         if (faults.broadcastDropAfterApply) return req.socket.destroy();
-        return send(res, 200, { result: 200, response: JSON.stringify({ message: 'recorded (SIMULATED, not settlement)', hash: tx.hash }), require_reply: false, extra: null });
+        return send(res, 200, { result: 200, response: null, require_reply: false, extra: { confirmationBlock: blocks.length + 1, lastBlockNumber: blocks.length, published: true, hash: tx.hash, disposition: 'mempool' } });
       }
       return send(res, 200, { result: 400, response: 'unknown execute', require_reply: false, extra: null });
     }

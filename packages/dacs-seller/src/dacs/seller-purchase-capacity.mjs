@@ -1,7 +1,7 @@
 // Purchase capacity on the transport store's one SQLite owner. An admitted purchase holds one allocation with a slot of 17
 // reservation units per route; a charged request spends one unit of its slot, or one general unit, as the accounting row it commits.
 // `used` is the accounting rows that still count (a refused row or a settled repeat stops counting once its request has expired, and
-// every expired row of a retired job does unless it is still reserving, as in the accounting's own limit), `allotted` the unspent units of the open slots of
+// every expired row of a retired job does unless its effect is unresolved), `allotted` the unspent units of the open slots of
 // live allocations, and `free` is what is left of `maxRecords`. Nothing here signs, sends or deletes a journal file.
 import { randomUUID } from 'node:crypto';
 import { canonicalize, isCanonicalJobId } from '@kynesyslabs/dacs';
@@ -44,14 +44,15 @@ export function ownsPurchaseCapacity(store, capacity) {
 
 /**
  * Creates the purchase capacity on `store`'s SQLite owner (one per store and `maxRecords`); `sessionState` must be that store's own
- * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. It binds the store's terminal cleanup, so a
+ * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. With `journalRoom` (createWalletJournalRoom) it
+ * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. It binds the store's terminal cleanup, so a
  * terminal job's closure and the release of its allocation commit together. `terminalSession(jobId)` and `flushTerminalObservations()`
  * forward to the store's check and pending-observation barrier. Throws TypeError for an option it cannot use, or a store that already has
  * a capacity. The `Within` methods run in the
  * store's open transaction and throw TypeError outside it; every snapshot is detached and frozen. A return is a compare-and-swap on the
  * allocation's one revision: it answers the units it freed, and 0 for a stale, repeated or unknown one. Refusals are SellerTransportErrors.
  */
-export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState }) {
+export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState, journalRoom = null }) {
   const internals = sellerStoreInternals(store), { db, transaction } = internals;
   if (!isUint(maxRecords) || maxRecords === 0 || typeof commitOnSignature !== 'boolean' || typeof now !== 'function' || sessionState !== internals.sessionState) {
     throw new TypeError("purchase capacity needs a positive maxRecords, a boolean commitOnSignature, a clock and the store's own session-state adapter");
@@ -75,7 +76,14 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     return { used, allotted, free: maxRecords - used - allotted };
   }
   const allotment = () => SLOT_UNITS * routes.length;
-  const fitsNewPurchase = () => totals().free >= allotment();
+  journalRoom?.bindOpenOrders(() => liveAllocations().map(({ jobId, slots }) => ({ jobId, openRoutes: Object.keys(slots).filter((route) => slots[route].state === 'open') })));
+  function fitsNewPurchase() {
+    if (totals().free < allotment()) return false;
+    if (journalRoom === null) return true;
+    // Filing reads committed retirement proof and commits to a different database.
+    if (!db.inTransaction) return journalRoom.fitsNewOrder();
+    try { return journalRoom.report().ordersFit > 0; } catch { return false; }
+  }
   function requireWithin() {
     if (!db.inTransaction) throw new TypeError('purchase capacity changes run in the store transaction');
   }
@@ -185,7 +193,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     const { used, allotted, free } = totals();
     const exhausted = db.prepare(`SELECT e.operationId, e.jobId, e.route, e.cause FROM kit_capacity_exhaustion e
       JOIN kit_allocations a ON a.allocationId = e.allocationId WHERE a.state = 'live' ORDER BY a.rowid, e.route`).all().map((row) => Object.freeze({ ...row }));
-    return Object.freeze({ maxRecords, used, allotted, free, allotment: allotment(), ready: free >= allotment(),
+    return Object.freeze({ maxRecords, used, allotted, free, allotment: allotment(), ready: fitsNewPurchase(),
       allocations: Object.freeze(db.prepare('SELECT * FROM kit_allocations ORDER BY rowid').all().map(snapshot)), exhausted: Object.freeze(exhausted) });
   }
 

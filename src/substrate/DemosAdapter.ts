@@ -1,10 +1,11 @@
 import { types as nodeTypes } from "node:util";
-import { Demos } from "@kynesyslabs/demosdk/websdk";
+import type { Demos } from "@kynesyslabs/demosdk/websdk";
+import type { StorageProgramListItem } from "@kynesyslabs/demosdk/storage";
 import {
-  StorageProgram,
-  type StorageProgramListItem,
-} from "@kynesyslabs/demosdk/storage";
-import { Identities } from "@kynesyslabs/demosdk/abstraction";
+  loadDemosConstructor,
+  loadIdentities,
+  loadStorageProgram,
+} from "./demosSdkLoaders.js";
 
 import {
   canonicalize,
@@ -19,7 +20,22 @@ import {
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
 import {
+  decodeDemosCommittedInclusion,
+  isNonNegativeBlockNumber,
+  readableDemosFailure,
+  readableDemosUnknown,
+} from "../internal/demosTransactionStatus.js";
+import {
+  readActiveDemosNetworkInfo,
+  SIGNATURE_DOMAIN_REQUIRED,
+} from "../crypto/demosTransactionSignature.js";
+import {
+  OS_DENOMINATION_REQUIRED,
+  OsDenominationRequiredError,
+} from "../internal/osDenomination.js";
+import {
   createDemosClient,
+  watchTransactionPosts,
   TransactionPostNotSentError,
 } from "../rails/demosClient.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
@@ -30,8 +46,23 @@ import {
 } from "../identity/index.js";
 import type { AnchorReceipt as ProtocolAnchorReceipt } from "../artifacts/types.js";
 import { AnchorWaitError } from "./AnchorWaitError.js";
+import { isDemosChainId } from "../canonical/demosChainId.js";
 import { DemosChainIdentityError, readDemosChainCall, type DemosChainIdentity } from "./demosChainIdentity.js";
 import { createDemosHistoryPageFetcher } from "./demosHistory.js";
+import {
+  assertDemosConfirmedWriteFee,
+  DEMOS_OS_PER_DEM,
+  readDemosWriteFunds,
+  verifyDemosSignedWriteOs,
+} from "./demosWriteOsDenomination.js";
+import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
+import { StorageWriteFateError } from "./storageWriteFate.js";
+import { hasWriteFailureProof, proveWriteFailure, saveWriteFailure } from "./demosWriteFailure.js";
+import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
+import {
+  compareTransactionWithKeptWrite,
+  failedStorageWriteMismatchReason,
+} from "./demosWriteComparison.js";
 import {
   assertDemosWriteEvidence,
   decodeDemosAnchorReceiptProof,
@@ -183,61 +214,6 @@ function sameDemosWallet(left: unknown, right: unknown): boolean {
       left.toLowerCase() === right.toLowerCase();
 }
 
-const DEMOS_OS_PER_DEM = 1_000_000_000n;
-
-function demosConfirmedFeeComponentOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (typeof value === "string" && /^(?:0|[1-9][0-9]*)$/.test(value)) {
-    return BigInt(value);
-  }
-  if (!postFork && typeof value === "number" && Number.isSafeInteger(value) &&
-      value >= 0 && !Object.is(value, -0)) {
-    return BigInt(value) * DEMOS_OS_PER_DEM;
-  }
-  return undefined;
-}
-
-function demosConfirmedTransactionFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  if (!isJsonObject(value)) return undefined;
-  const network = demosConfirmedFeeComponentOs(value.network_fee, postFork);
-  const rpc = demosConfirmedFeeComponentOs(value.rpc_fee, postFork);
-  const additional = demosConfirmedFeeComponentOs(value.additional_fee, postFork);
-  return network === undefined || rpc === undefined || additional === undefined
-    ? undefined : network + rpc + additional;
-}
-
-function demosConfirmedValidityFeeOs(
-  value: unknown,
-  postFork: boolean,
-): bigint | undefined {
-  const data = isRecord(value) && isRecord(value.response) &&
-      isRecord(value.response.data)
-    ? value.response.data : undefined;
-  if (data === undefined) return undefined;
-  if (data.gas_operation !== null && data.gas_operation !== undefined) {
-    if (!isJsonObject(data.gas_operation) ||
-        data.gas_operation.fees === null || data.gas_operation.fees === undefined) {
-      return undefined;
-    }
-    return demosConfirmedTransactionFeeOs(data.gas_operation.fees, postFork);
-  }
-  return isRecord(data.transaction) && isRecord(data.transaction.content)
-    ? demosConfirmedTransactionFeeOs(data.transaction.content.transaction_fee, postFork)
-    : undefined;
-}
-
-function demosOsDenominationActivated(value: unknown): boolean | undefined {
-  return isRecord(value) && isRecord(value.forks) &&
-      isRecord(value.forks.osDenomination) &&
-      typeof value.forks.osDenomination.activated === "boolean"
-    ? value.forks.osDenomination.activated : undefined;
-}
-
 function demosTransferAmountOs(
   value: unknown,
   denomination: "os" | "dem",
@@ -283,6 +259,7 @@ interface AnchorContext {
   signal?: AbortSignal;
   onProgress?: (receipt: AnchorAttemptReceipt) => void;
   receipt: MutableReceipt;
+  walletRecovery?: boolean;
   canonicalTransaction?: Record<string, unknown>;
 }
 
@@ -322,13 +299,7 @@ export interface DemosRawClient {
     | null
     | undefined
   >;
-  getAddressInfo(address: string): Promise<
-    | {
-        balance?: bigint;
-      }
-    | null
-    | undefined
-  >;
+  getAddressInfo(address: string): Promise<{ balance?: bigint; nonce?: unknown } | null | undefined>;
   getBlockByNumber(blockNumber: number): Promise<unknown>;
   getTxByHash(txHash?: string): Promise<unknown>;
   nodeCall(message: unknown, args?: Record<string, unknown>): Promise<unknown>;
@@ -371,6 +342,9 @@ const JOURNAL_STAGE_RANK: Record<DemosWriteStage, number> = {
   "native-visible": 4,
   "index-visible": 5,
 };
+
+/** Durable fee limits of one write and of every write under the same budget. */
+type DemosFeeBudget = NonNullable<AnchorWriteOnceOptions["feeBudget"]>;
 
 function queueWalletWrite<T>(
   key: string,
@@ -440,32 +414,39 @@ function isDemosNodeReadError(value: unknown): boolean {
 
 /** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
 type DemosStatusAnswer =
-  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" }
+  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" | "awaiting-result" }
   | { state: "included"; blockNumber: number }
   | { state: "failed"; blockNumber: number | undefined };
 
 /**
- * The node answers `{state:"pending"}`, `{state:"unknown"}` (never seen),
- * `{state:"included", blockNumber}` or `{state:"failed", ...}`. The SDK's
- * transport-failure answer and the node's own read-error answer are
- * `transport-failure`; anything else is unrecognised.
+ * Read only known status shapes. An inclusion with an outstanding block
+ * result waits for that result before consulting the transaction row.
  */
 function demosStatusAnswer(value: unknown): DemosStatusAnswer {
+  if (decodeDemosUnknownTransactionStatus(value) !== null) {
+    return { state: "unknown" };
+  }
   if (isDemosTransportFailure(value) || isDemosNodeReadError(value)) {
     return { state: "transport-failure" };
   }
   if (!isRecord(value)) return { state: "unrecognised" };
-  const blockNumber = demosNonNegativeInteger(value.blockNumber);
   switch (value.state) {
     case "pending":
+      return Object.keys(value).length === 1 && Object.hasOwn(value, "state")
+        ? { state: "pending" } : { state: "unrecognised" };
     case "unknown":
-      return { state: value.state };
-    case "included":
-      return blockNumber === undefined
-        ? { state: "unrecognised" }
-        : { state: "included", blockNumber };
+      return readableDemosUnknown(value) ? { state: "unknown" } : { state: "unrecognised" };
+    case "included": {
+      const inclusion = decodeDemosCommittedInclusion(value);
+      if (!inclusion) return { state: "unrecognised" };
+      return inclusion.state === "committed"
+        ? { state: "included", blockNumber: inclusion.blockNumber }
+        : { state: "awaiting-result" };
+    }
     case "failed":
-      return { state: "failed", blockNumber };
+      return readableDemosFailure(value)
+        ? { state: "failed", blockNumber: demosNonNegativeInteger(value.blockNumber) }
+        : { state: "unrecognised" };
     default:
       return { state: "unrecognised" };
   }
@@ -551,7 +532,44 @@ function isDefinitiveBroadcastRejection(value: unknown): boolean {
  * A node reply is decoded JSON, so it cannot hold that error instance.
  */
 function broadcastNeverSent(value: unknown): boolean {
-  return isRecord(value) && value.response instanceof TransactionPostNotSentError;
+  return (
+    isRecord(value) &&
+    value.result !== 200 &&
+    value.response instanceof TransactionPostNotSentError
+  );
+}
+
+function reportsFailure(part: unknown): boolean {
+  return isJsonObject(part) && (Object.hasOwn(part, "error") || part.success === false);
+}
+
+/**
+ * Whether the node took the broadcast write `hash` into its pool: `result` 200,
+ * no failure reported on the envelope, `response` or `extra`, `extra.hash`
+ * equal to `hash`, `extra.disposition` equal to `"mempool"`, and no other hash
+ * field naming another hash. Any other answer with `result` 200 leaves the
+ * outcome unknown (`broadcast-unknown`).
+ */
+function broadcastTaken(answer: unknown, hash: unknown): boolean {
+  if (!isJsonObject(answer) || answer.result !== 200) return false;
+  const { response, extra } = answer;
+  if ([answer, response, extra].some(reportsFailure)) return false;
+  if (
+    !isJsonObject(extra) ||
+    typeof hash !== "string" ||
+    hash.length === 0 ||
+    extra.hash !== hash ||
+    extra.disposition !== "mempool"
+  ) {
+    return false;
+  }
+  const responseRecord = isRecord(response) ? response : undefined;
+  const others = [
+    responseRecord?.hash,
+    responseRecord?.txHash,
+    extra.txHash,
+  ].filter((value) => value !== undefined);
+  return others.every((value) => value === hash);
 }
 
 function journalPortableValue(
@@ -619,7 +637,9 @@ function serializeSignedTransaction(value: unknown): string {
  * `resolveIdentity` and `sign` against it.
  */
 export class DemosAdapter implements SubstrateAdapter {
-  readonly #demos: Demos;
+  #demosClient?: Demos;
+  #initializePromise?: Promise<void>;
+  #connectPromise?: Promise<void>;
   private readonly config: Readonly<Omit<DemosAdapterConfig, "secret">>;
   #pendingWalletSecret?: string;
   #connectionFailed = false;
@@ -627,6 +647,15 @@ export class DemosAdapter implements SubstrateAdapter {
   private chainIdentity?: Readonly<DemosChainIdentity>;
   private activeWriteLease?: DemosWriteJournalLease;
   private activeWriteRecord?: DemosWriteJournalRecord;
+
+  #requireDemos(): Demos {
+    if (this.#demosClient === undefined) {
+      throw new DacsError(
+        "DemosAdapter client is not initialized — call await adapter.initialize() or await adapter.connect() first",
+      );
+    }
+    return this.#demosClient;
+  }
 
   private walletQueueKey(): string {
     return `${normalizeRpcQueueKey(this.config.rpc)}\0${this.getAddress().toLowerCase()}`;
@@ -1040,7 +1069,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (this.chainIdentity) return this.chainIdentity;
     const node = await readDemosChainCall(this.config.rpc, "getChainIdentity");
     if (node !== undefined && (!isJsonObject(node) ||
-        !(node.chainId === null || typeof node.chainId === "string") ||
+        !isDemosChainId(node.chainId) ||
         typeof node.genesisHash !== "string" || !node.genesisHash.trim() ||
         typeof node.genesisDataHash !== "string" || !node.genesisDataHash.trim())) {
       throw new DemosChainIdentityError("chain_identity_invalid");
@@ -1050,7 +1079,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const genesisHash = await this.readGenesisHash();
     const identity: DemosChainIdentity = {
-      chainId: isJsonObject(node) ? node.chainId as string | null : null,
+      chainId: isJsonObject(node) ? node.chainId as DemosChainIdentity["chainId"] : null,
       genesisHash,
       genesisDataHash: isJsonObject(node) ? (node.genesisDataHash as string).trim().toLowerCase() : null,
       source: node === undefined ? "genesis-read" : "node-call",
@@ -1058,7 +1087,7 @@ export class DemosAdapter implements SubstrateAdapter {
     const expected = this.config.expectedIdentity;
     if ((isJsonObject(node) && (node.genesisHash as string).trim().toLowerCase() !== genesisHash) ||
         (expected && expected.genesisHash.trim().toLowerCase() !== genesisHash) ||
-        (expected?.chainId !== undefined && expected.chainId !== identity.chainId) ||
+        (expected?.chainId !== undefined && (!isDemosChainId(expected.chainId) || expected.chainId !== identity.chainId)) ||
         (this.config.chainIdentity !== undefined && this.config.chainIdentity.trim().toLowerCase() !== genesisHash)) {
       throw new DemosChainIdentityError("chain_identity_mismatch");
     }
@@ -1079,7 +1108,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     return this.config.writeJournal.acquire({
       chainIdentity: await this.resolveChainIdentity(),
-      wallet: this.#demos.getAddress().toLowerCase(),
+      wallet: this.#requireDemos().getAddress().toLowerCase(),
     });
   }
 
@@ -1174,44 +1203,202 @@ export class DemosAdapter implements SubstrateAdapter {
     validity: unknown,
     requireConfirmedFee = false,
   ): Promise<bigint | undefined> {
-    const maximumFeeOs = this.config.maximumFeeOs;
-    if (maximumFeeOs === undefined && !requireConfirmedFee) return undefined;
-    const postFork = demosOsDenominationActivated(
-      await this.#demos.getNetworkInfo(),
+    return assertDemosConfirmedWriteFee(
+      validity,
+      (message, args) => this.#requireDemos().nodeCall(message, args),
+      this.config.maximumFeeOs,
+      requireConfirmedFee,
     );
-    if (postFork === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling cannot authenticate the network denomination",
-      );
-    }
-    const confirmedFeeOs = demosConfirmedValidityFeeOs(validity, postFork);
-    if (confirmedFeeOs === undefined) {
-      throw new SubstrateError(
-        "Demos fee ceiling requires authoritative confirmed transaction fees",
-      );
-    }
-    if (maximumFeeOs !== undefined && confirmedFeeOs > maximumFeeOs) {
-      throw new SubstrateError(
-        "Demos confirmed transaction fee exceeds maximumFeeOs",
-      );
-    }
-    return confirmedFeeOs;
   }
 
-  private reserveAggregateFeeBudget(
-    input: Readonly<{
-      budgetId: string;
-      maximumPerWriteFeeOs: bigint;
-      maximumTotalFeeOs: bigint;
-    }>,
-    confirmedFeeOs: bigint,
-  ) {
+  private readActiveOsDenomination(
+    ctx: AnchorContext,
+    stage: "before-sign" | "signed-unsaved" = "before-sign",
+  ): Promise<Record<string, unknown>> {
+    return readActiveDemosNetworkInfo((message, args) =>
+      this.waitFor(
+        ctx,
+        () => this.#requireDemos().nodeCall(message, args),
+        "OS denomination check",
+      ),
+    { stage });
+  }
+
+  /**
+   * Before signing, require active OS denomination and a balance that covers
+   * this record together with the earlier writes still counted for the wallet.
+   */
+  private async assertBalanceCoversRecord(
+    ctx: AnchorContext,
+    data: Record<string, unknown>,
+  ): Promise<void> {
+    const refusal = (why: string, cause?: unknown) => this.fail(
+      ctx,
+      "prepare-failed",
+      `Demos record ${ctx.receipt.name} was not signed and nothing was sent: ${why}`,
+      cause,
+    );
+    const demos = this.#requireDemos();
+    const lease = this.activeWriteLease;
+    if (!lease) throw new DacsError("Demos write journal lease is missing");
+    const fundsReader = {
+      getAddress: () => demos.getAddress(),
+      getAddressInfo: (address: string) => demos.getAddressInfo(address),
+      nodeCall: (message: string, args: Record<string, unknown>) =>
+        message === "getNetworkInfo"
+          ? this.waitFor(ctx, () => demos.nodeCall(message, args), "OS denomination check")
+          : demos.nodeCall(message, args),
+    };
+    let funds: Awaited<ReturnType<typeof readDemosWriteFunds>>;
+    try {
+      funds = await this.waitFor(
+        ctx, () => readDemosWriteFunds(fundsReader, data, lease.snapshot),
+        "wallet balance check",
+      );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
+      }
+      const detail = error instanceof SubstrateError ? `: ${error.message}` : "";
+      throw refusal(`the wallet's balance could not be compared with the record's fees${detail}`, error);
+    }
+    if (funds.balanceOs < funds.earlierOs + funds.costOs) {
+      throw refusal(funds.earlierOs === 0n
+        ? `the wallet holds ${funds.balanceOs} OS and the record costs ${funds.costOs} OS; add DEM and write it again`
+        : `the wallet holds ${funds.balanceOs} OS. The check counts ${funds.earlierOs} OS for earlier writes ` +
+          `and ${funds.costOs} OS for this record. Wait for the account number to advance or add DEM before retrying`);
+    }
+  }
+
+  /**
+   * Refuse a signed write that lacks active OS text denomination or whose fee
+   * is over a ceiling or unreadable, while the node has nothing yet.
+   */
+  private async assertSignedFeeWithinCaps(
+    ctx: AnchorContext,
+    signed: unknown,
+    feeBudget?: DemosFeeBudget,
+  ): Promise<void> {
+    const ceilings = [this.config.maximumFeeOs, feeBudget?.maximumPerWriteFeeOs]
+      .filter((ceiling) => ceiling !== undefined);
+    let checked: Awaited<ReturnType<typeof verifyDemosSignedWriteOs>>;
+    try {
+      checked = await verifyDemosSignedWriteOs(
+        signed,
+        () => this.readActiveOsDenomination(ctx, "signed-unsaved"),
+        ceilings,
+        this.#requireDemos().getAddress(),
+      );
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      if (error instanceof OsDenominationRequiredError) {
+        throw this.fail(ctx, OS_DENOMINATION_REQUIRED, error.message, error.cause);
+      }
+      if (error instanceof DacsError && error.code === SIGNATURE_DOMAIN_REQUIRED) {
+        throw this.fail(ctx, SIGNATURE_DOMAIN_REQUIRED, error.message, error.cause);
+      }
+      throw error;
+    }
+    if (checked.problem !== undefined) {
+      throw this.fail(ctx, "prepare-failed", checked.problem);
+    }
+  }
+
+  /**
+   * Ask the node to confirm a write whose hash the journal already holds, then
+   * save the broadcast intent. Confirmation posts the signed bytes. Only a
+   * local stop or proof that no post connected can end the write here.
+   */
+  private async confirmSavedWrite(
+    ctx: AnchorContext,
+    signed: Parameters<Demos["tx"]["confirm"]>[0],
+    txRef: string,
+    feeBudget?: DemosFeeBudget,
+  ): Promise<Awaited<ReturnType<Demos["tx"]["confirm"]>>> {
+    const demos = this.#requireDemos();
+    const neverConnected = watchTransactionPosts(demos);
+    let unreadableReference = false;
+    let started = false;
+    try {
+      const validity = await this.waitFor(
+        ctx,
+        () => {
+          started = true;
+          return demos.tx.confirm(signed, demos);
+        },
+        "confirmation",
+      );
+      const { response } = validity as unknown as {
+        response?: { data?: { valid?: unknown; transaction?: { hash?: string }; reference_block?: unknown } };
+      };
+      const reference = response?.data?.reference_block;
+      if (response?.data != null && Object.hasOwn(response.data, "reference_block")) {
+        if (!isNonNegativeBlockNumber(reference)) {
+          unreadableReference = true;
+          await this.putActiveWrite("signed", { confirmedReference: null });
+          throw new SubstrateError("The reference block from confirmation cannot be read");
+        }
+        await this.putActiveWrite("signed", { confirmedReference: reference });
+      }
+      if (isDemosTransportFailure(validity) || response?.data?.valid === false) {
+        throw new SubstrateError("the node did not confirm it");
+      }
+      const confirmedTxRef = response?.data?.transaction?.hash;
+      if (confirmedTxRef !== undefined && confirmedTxRef !== txRef) {
+        throw new SubstrateError(
+          `confirmation returned transaction hash ${confirmedTxRef}; expected ${txRef}`,
+        );
+      }
+      const confirmedFeeOs = await this.waitFor(
+        ctx,
+        this.assertConfirmedFeeWithinCap(validity, feeBudget !== undefined),
+        "confirmed fee ceiling",
+      );
+      if (this.remaining(ctx) <= 0) {
+        throw this.fail(ctx, "timeout", "timed out before broadcast");
+      }
+      await this.putActiveWrite(
+        "broadcast-intent",
+        feeBudget === undefined || confirmedFeeOs === undefined
+          ? {}
+          : { feeBudget: this.reserveAggregateFeeBudget(feeBudget, confirmedFeeOs) },
+      );
+      return validity;
+    } catch (error) {
+      if (!started || (!unreadableReference && neverConnected())) {
+        await saveWriteFailure(this.activeWriteLease!, this.activeWriteRecord!, "not-sent");
+        ctx.receipt.state = "not-broadcast";
+        throw this.fail(ctx, error instanceof AnchorWaitError ? error.code : "prepare-failed",
+          `Demos write ${txRef} was not sent during confirmation`, error);
+      }
+      throw this.fail(
+        ctx,
+        error instanceof AnchorWaitError ? error.code : "prepare-failed",
+        `Demos write ${txRef} may have been sent, but was not broadcast: ` +
+          `${error instanceof Error ? error.message : String(error)}. ` +
+          "Its journal entry is kept, so the wallet stays blocked until that " +
+          "transaction is found; nothing is resent.",
+        error,
+      );
+    }
+  }
+
+  /**
+   * The reservation of the active write at `feeOs`. Before `confirm` that is the
+   * per-write maximum, so the total limit holds while the real fee is unknown.
+   */
+  private reserveAggregateFeeBudget(input: DemosFeeBudget, feeOs: bigint) {
     const lease = this.activeWriteLease;
     if (!lease) throw new DacsError("Demos write journal lease is missing");
     let reserved = 0n;
     for (const record of lease.snapshot.records) {
       const budget = record.feeBudget;
-      if (budget?.budgetId !== input.budgetId) continue;
+      if (budget?.budgetId !== input.budgetId ||
+          record.writeId === this.activeWriteRecord?.writeId) continue;
       if (BigInt(budget.maximumTotalFeeOs) !== input.maximumTotalFeeOs) {
         throw new DacsError("Demos aggregate fee budget ceiling conflicts with its journal");
       }
@@ -1220,17 +1407,17 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       reserved += BigInt(budget.reservedFeeOs);
     }
-    if (confirmedFeeOs > input.maximumPerWriteFeeOs) {
+    if (feeOs > input.maximumPerWriteFeeOs) {
       throw new SubstrateError("Demos confirmed fee exceeds per-write purchase budget");
     }
-    if (reserved + confirmedFeeOs > input.maximumTotalFeeOs) {
+    if (reserved + feeOs > input.maximumTotalFeeOs) {
       throw new SubstrateError("Demos aggregate confirmed fee exceeds purchase budget");
     }
     return {
       budgetId: input.budgetId,
       maximumPerWriteFeeOs: input.maximumPerWriteFeeOs.toString(),
       maximumTotalFeeOs: input.maximumTotalFeeOs.toString(),
-      reservedFeeOs: confirmedFeeOs.toString(),
+      reservedFeeOs: feeOs.toString(),
     };
   }
 
@@ -1268,12 +1455,45 @@ export class DemosAdapter implements SubstrateAdapter {
       ...(chainIdentity === undefined ? {} : { chainIdentity }),
     });
     this.#pendingWalletSecret = secret;
-    this.#demos = createDemosClient(Demos);
   }
 
-  /** Underlying demosdk instance through a peer-independent escape-hatch type. */
+  /**
+   * Lazily load `@kynesyslabs/demosdk/websdk` and construct `raw` without
+   * opening a network or wallet connection. Safe to call more than once.
+   */
+  async initialize(): Promise<void> {
+    if (this.#connectionFailed) {
+      throw new DacsError(
+        "DemosAdapter initialization previously failed; construct a new adapter",
+      );
+    }
+    if (this.#demosClient !== undefined) return;
+    if (this.#initializePromise !== undefined) return this.#initializePromise;
+    this.#initializePromise = (async () => {
+      try {
+        const DemosCtor = await loadDemosConstructor();
+        if (this.#connectionFailed) {
+          throw new DacsError(
+            "DemosAdapter initialization previously failed; construct a new adapter",
+          );
+        }
+        if (this.#demosClient === undefined) {
+          this.#demosClient = createDemosClient(DemosCtor);
+        }
+      } catch (error) {
+        this.#connectionFailed = true;
+        this.#pendingWalletSecret = undefined;
+        throw error;
+      } finally {
+        this.#initializePromise = undefined;
+      }
+    })();
+    return this.#initializePromise;
+  }
+
+  /** Underlying demosdk instance after `initialize()` or `connect()`. */
   get raw(): DemosRawClient {
-    return this.#demos;
+    return this.#requireDemos();
   }
 
   /**
@@ -1287,7 +1507,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    return createDemosHistoryPageFetcher(this.#demos, expectedOwner);
+    return createDemosHistoryPageFetcher(this.#requireDemos(), expectedOwner);
   }
 
   async connect(): Promise<void> {
@@ -1297,29 +1517,36 @@ export class DemosAdapter implements SubstrateAdapter {
         "DemosAdapter initialization previously failed; construct a new adapter",
       );
     }
-    const walletSecret = this.#pendingWalletSecret;
-    this.#pendingWalletSecret = undefined;
-    try {
-      await this.#demos.connect(this.config.rpc);
-      if (walletSecret !== undefined) {
-        await this.#demos.connectWallet(walletSecret);
-      }
-      this.connected = true;
-    } catch (error) {
-      this.#connectionFailed = true;
-      throw error;
-    } finally {
-      // A failed initialization requires a new adapter. Never retain a wallet
-      // secret indefinitely merely to make a later retry convenient.
+    if (this.#connectPromise !== undefined) return this.#connectPromise;
+    this.#connectPromise = (async () => {
+      const walletSecret = this.#pendingWalletSecret;
       this.#pendingWalletSecret = undefined;
-    }
+      try {
+        await this.initialize();
+        const demos = this.#requireDemos();
+        await demos.connect(this.config.rpc);
+        if (walletSecret !== undefined) {
+          await demos.connectWallet(walletSecret);
+        }
+        this.connected = true;
+      } catch (error) {
+        this.#connectionFailed = true;
+        throw error;
+      } finally {
+        // A failed initialization requires a new adapter. Never retain a wallet
+        // secret indefinitely merely to make a later retry convenient.
+        this.#pendingWalletSecret = undefined;
+        this.#connectPromise = undefined;
+      }
+    })();
+    return this.#connectPromise;
   }
 
   getAddress(): string {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
-    return this.#demos.getAddress();
+    return this.#requireDemos().getAddress();
   }
 
   private demosEvidenceMatchesObservations(
@@ -1408,16 +1635,50 @@ export class DemosAdapter implements SubstrateAdapter {
     if (await this.resolveChainIdentity() !== evidence.chainIdentity) return false;
 
     const observations = await Promise.all([
-      this.#demos.getTxByHash(evidence.transactionRef),
-      this.#demos.getBlockByNumber(evidence.blockNumber),
-      this.#demos.storagePrograms.read(evidence.nativeAddress),
+      this.#requireDemos().getTxByHash(evidence.transactionRef),
+      this.#requireDemos().getBlockByNumber(evidence.blockNumber),
+      this.#requireDemos().storagePrograms.read(evidence.nativeAddress),
     ]) as unknown[];
+    const signed = JSON.parse(evidence.signedTransaction) as { content: Record<string, unknown> };
     return this.demosEvidenceMatchesObservations(
       evidence,
-      observations[0],
+      await this.transactionToCompare(
+        observations[0],
+        evidence.transactionRef,
+        evidence.writer,
+        signed.content,
+      ),
       observations[1],
       observations[2],
     );
+  }
+
+  /**
+   * The transaction of a `getTxByHash` answer for comparison with its signed content: a reference block the node returns in
+   * `attrs` is part of `content` when the hash and the sender's signature prove it was signed. Null when the answer names two.
+   */
+  private async transactionToCompare(
+    transactionResult: unknown,
+    hash: string,
+    sender: string,
+    signedContent: unknown,
+    readNetworkInfo = (): Promise<unknown> => this.#requireDemos().nodeCall("getNetworkInfo", {}),
+  ): Promise<unknown> {
+    const transaction = isRecord(transactionResult) &&
+        isRecord(transactionResult.response)
+      ? transactionResult.response
+      : transactionResult;
+    if (!isRecord(transaction)) return transaction;
+    const content = await withSignedReferenceBlock({
+      hash,
+      sender,
+      signedContent,
+      content: transaction.content,
+      transaction,
+      signedMessage: async () =>
+        demosSignedMessage(await readNetworkInfo(), hash, transaction.blockNumber),
+    });
+    return content === transaction.content ? transaction : { ...transaction, content };
   }
 
   /** Re-authenticate a compact portable CORE AnchorReceipt without name-index IO. */
@@ -1432,9 +1693,9 @@ export class DemosAdapter implements SubstrateAdapter {
     const nonce = Number(receipt.nonce);
     const blockNumber = Number(receipt.blockRef!.height);
     const observations = await Promise.all([
-      this.#demos.getTxByHash(receipt.transactionRef.value),
-      this.#demos.getBlockByNumber(blockNumber),
-      this.#demos.storagePrograms.read(receipt.nativeAddress),
+      this.#requireDemos().getTxByHash(receipt.transactionRef.value),
+      this.#requireDemos().getBlockByNumber(blockNumber),
+      this.#requireDemos().storagePrograms.read(receipt.nativeAddress),
     ]) as unknown[];
     const transactionResult = observations[0];
     const blockResult = observations[1];
@@ -1449,6 +1710,16 @@ export class DemosAdapter implements SubstrateAdapter {
         block.validation_data === undefined) {
       return false;
     }
+    // The receipt holds only a hash of the signed transaction. The answer is taken as served when it has that hash.
+    const served = demosSignedTransactionProofHash(transaction) === proof.signedTransactionHash;
+    const holder = served ? transaction.content : transaction.attrs;
+    const compared = await this.transactionToCompare(
+      transaction,
+      receipt.transactionRef.value,
+      proof.writer,
+      holder,
+    );
+    if (!isRecord(compared) || !isRecord(compared.content)) return false;
     const evidence: DemosWriteEvidence = {
       evidenceVersion: "1",
       chainIdentity: proof.chainIdentity,
@@ -1458,7 +1729,7 @@ export class DemosAdapter implements SubstrateAdapter {
       operation: proof.operation,
       nonce,
       transactionRef: receipt.transactionRef.value,
-      signedTransaction: serializeSignedTransaction(transaction),
+      signedTransaction: serializeSignedTransaction(compared),
       signedTransactionHash: proof.signedTransactionHash,
       blockNumber,
       blockHash: receipt.blockRef!.id,
@@ -1483,7 +1754,7 @@ export class DemosAdapter implements SubstrateAdapter {
     )) return false;
     return this.demosEvidenceMatchesObservations(
       evidence,
-      observations[0],
+      compared,
       observations[1],
       observations[2],
     );
@@ -1515,7 +1786,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
     let nativeObservation: unknown;
     try {
-      nativeObservation = await this.#demos.storagePrograms.read(input.nativeAddress);
+      nativeObservation = await this.#requireDemos().storagePrograms.read(input.nativeAddress);
     } catch (error) {
       if (httpStatus(error) === 404) return null;
       throw new SubstrateError("Demos receipt native read failed", { cause: error });
@@ -1559,7 +1830,7 @@ export class DemosAdapter implements SubstrateAdapter {
     let lastFailure: unknown;
     for (const transactionRef of provenanceCandidates) {
       try {
-        const transactionObservation = await this.#demos.getTxByHash(transactionRef);
+        const transactionObservation = await this.#requireDemos().getTxByHash(transactionRef);
         const transaction = isRecord(transactionObservation) &&
             isRecord(transactionObservation.response)
           ? transactionObservation.response
@@ -1582,7 +1853,7 @@ export class DemosAdapter implements SubstrateAdapter {
           throw new SubstrateError("Demos receipt transaction lacks write provenance");
         }
 
-        const blockObservation = await this.#demos.getBlockByNumber(blockNumber);
+        const blockObservation = await this.#requireDemos().getBlockByNumber(blockNumber);
         const block = isRecord(blockObservation) && isRecord(blockObservation.response)
           ? blockObservation.response : blockObservation;
         const blockContent = isRecord(block) && isRecord(block.content)
@@ -1670,7 +1941,7 @@ export class DemosAdapter implements SubstrateAdapter {
     let firstHash: string | undefined;
     for (let page = 0; page < RECEIPT_HISTORY_MAX_PAGES; page += 1) {
       const start = page * RECEIPT_HISTORY_PAGE_SIZE;
-      const raw = await this.#demos.getTransactionHistory(
+      const raw = await this.#requireDemos().getTransactionHistory(
         ownerAddress,
         "storageProgram",
         { start, limit: RECEIPT_HISTORY_PAGE_SIZE },
@@ -1687,7 +1958,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       rows.push(...raw);
       if (raw.length < RECEIPT_HISTORY_PAGE_SIZE) {
-        const lookahead = await this.#demos.getTransactionHistory(
+        const lookahead = await this.#requireDemos().getTransactionHistory(
           ownerAddress,
           "storageProgram",
           { start: start + raw.length, limit: 1 },
@@ -1704,7 +1975,7 @@ export class DemosAdapter implements SubstrateAdapter {
     if (firstHash === undefined) {
       throw new SubstrateError("Demos receipt native provenance is unavailable");
     }
-    const headCheck = await this.#demos.getTransactionHistory(
+    const headCheck = await this.#requireDemos().getTransactionHistory(
       ownerAddress,
       "storageProgram",
       { start: 0, limit: 1 },
@@ -1771,7 +2042,7 @@ export class DemosAdapter implements SubstrateAdapter {
         !sameOptionalJsonObject(latest.metadata ?? undefined, observedMetadata)) {
       throw new SubstrateError("Demos receipt history does not bind the native value");
     }
-    const fresh = await this.#demos.storagePrograms.read(nativeAddress) as unknown;
+    const fresh = await this.#requireDemos().storagePrograms.read(nativeAddress) as unknown;
     if (!isRecord(fresh) || fresh.success !== true ||
         fresh.storageAddress !== nativeAddress ||
         normalizedDemosAddress(fresh.owner) !== owner ||
@@ -1792,7 +2063,7 @@ export class DemosAdapter implements SubstrateAdapter {
       throw new SubstrateError("Demos Ed25519 signer input is invalid");
     }
     if (this.config.expectedIdentity || this.config.chainIdentity !== undefined) await this.resolveChainIdentity();
-    const identity = await (this.#demos as any).crypto.getIdentity("ed25519") as {
+    const identity = await (this.#requireDemos() as any).crypto.getIdentity("ed25519") as {
       privateKey?: unknown;
       publicKey?: unknown;
     };
@@ -1823,7 +2094,7 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   async getPublicKey(): Promise<Uint8Array> {
-    const { publicKey } = await (this.#demos as any).crypto.getIdentity(
+    const { publicKey } = await (this.#requireDemos() as any).crypto.getIdentity(
       "ed25519",
     );
     return publicKey as Uint8Array;
@@ -1848,7 +2119,7 @@ export class DemosAdapter implements SubstrateAdapter {
    */
   private async nextAnchorNonce(key = this.walletQueueKey()): Promise<number> {
     const chainNext =
-      (await this.#demos.getAddressNonce(this.#demos.getAddress())) + 1;
+      (await this.#requireDemos().getAddressNonce(this.#requireDemos().getAddress())) + 1;
     void key;
     const confirmed = this.activeWriteLease?.snapshot.records.reduce<number | undefined>(
       (highest, record) =>
@@ -1875,8 +2146,9 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
+    const StorageProgram = await loadStorageProgram();
     return StorageProgram.deriveStorageAddress(
-      this.#demos.getAddress(),
+      this.#requireDemos().getAddress(),
       logicalToStorageProgramName(name), // Demos requires colon-free names (§6.3.4)
       await this.nextAnchorNonce(),
       ANCHOR_SALT,
@@ -1889,7 +2161,7 @@ export class DemosAdapter implements SubstrateAdapter {
     name: string,
     data: Record<string, unknown>,
   ) {
-    const owner = this.#demos.getAddress();
+    const owner = this.#requireDemos().getAddress();
     const journalBindings = (this.activeWriteLease?.snapshot.records ?? [])
       .filter((record) =>
         record.kind !== "native-transfer" &&
@@ -1907,6 +2179,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const journalAddress = journalBindings.at(-1)?.nativeAddress;
     const resolution = await this.resolveAnchorByName(name, owner);
+    const StorageProgram = await loadStorageProgram();
     if (resolution.status === "present") {
       if (journalAddress !== undefined && journalAddress !== resolution.address) {
         throw new SubstrateError(
@@ -1969,18 +2242,17 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Polls a broadcast write until the node settles it. `signedNonce` is the
-   * journalled nonce of a write this adapter signed; the DAHR wait has none.
-   * Throws `demos-write-unresolved` when the answers cannot settle it (see
-   * `stopUnknownWrite`), or when the deadline passes with only transport
-   * failures answered. It writes nothing, so the journal entry is kept.
+   * Polls without writing. Only storage recovery returns an unknown hash for
+   * the window proof. Unreadable answers and transport-only deadlines leave
+   * the write unresolved. DAHR waits have no signed nonce.
    */
   private async waitForTerminal(
     txRef: string,
     ctx: AnchorContext,
     signedNonce: number | undefined,
     broadcastPromise?: Promise<unknown>,
-  ): Promise<"included" | "failed"> {
+    expectedStorageWrite?: DemosWriteJournalRecord | null,
+  ): Promise<"included" | "failed" | "unknown"> {
     // A transport-failure answer tells nothing about the write, so the wait
     // polls on. If no other answer arrives by the deadline, the wait ends
     // unresolved with what it last read, instead of as a plain timeout.
@@ -2014,9 +2286,8 @@ export class DemosAdapter implements SubstrateAdapter {
     if (broadcastPromise) {
       void broadcastPromise.then(
         (value) => {
-          const response = isRecord(value) ? value : undefined;
           broadcast =
-            response?.result === 200
+            broadcastTaken(value, txRef)
               ? { state: "accepted" }
               : isDefinitiveBroadcastRejection(value)
                 ? { state: "rejected", cause: value }
@@ -2034,11 +2305,9 @@ export class DemosAdapter implements SubstrateAdapter {
 
     for (;;) {
       ctx.receipt.attempts.inclusionPolls += 1;
-      // A node answers `unknown` for bytes it has not received yet. That
-      // answer settles nothing while this process's broadcast may still be in
-      // flight, so the receipt is read before this round's reads go out.
+      // Check for a live broadcast before each read. Recovery only observes the saved hash.
       const broadcastSettledBeforeRead =
-        ctx.receipt.state !== "broadcast-unknown";
+        ctx.walletRecovery || ctx.receipt.state !== "broadcast-unknown";
       let status: DemosStatusAnswer | undefined;
       let row: DemosRowAnswer | undefined;
       try {
@@ -2053,7 +2322,7 @@ export class DemosAdapter implements SubstrateAdapter {
         continue;
       }
 
-      if (status) ctx.receipt.lastObservedState = status.state;
+      if (status) ctx.receipt.lastObservedState = status.state === "awaiting-result" ? "pending" : status.state;
       if (status?.state === "unrecognised" || row?.status === "unrecognised") {
         throw this.unresolvedWrite(
           ctx,
@@ -2080,6 +2349,11 @@ export class DemosAdapter implements SubstrateAdapter {
         accountNonce = (await this.readAccountNonce(ctx)) ?? accountNonce;
         lastBlock = (await this.readLastBlock(ctx)) ?? lastBlock;
       }
+      if (status?.state === "awaiting-result") {
+        nonceUnread = false;
+        await this.delay(ctx);
+        continue;
+      }
       const statusBlockNumber = status?.state === "included" ||
           status?.state === "failed"
         ? status.blockNumber
@@ -2090,6 +2364,15 @@ export class DemosAdapter implements SubstrateAdapter {
         : undefined) ?? statusBlockNumber;
 
       if (row?.status === "failed" || status?.state === "failed") {
+        if (expectedStorageWrite !== undefined) {
+          await this.assertFailedStorageWriteMatches(
+            txRef,
+            ctx,
+            signedNonce,
+            expectedStorageWrite,
+            row,
+          );
+        }
         ctx.receipt.state = "failed";
         ctx.receipt.lastObservedState = "failed";
         if (observedBlockNumber !== undefined) {
@@ -2139,12 +2422,12 @@ export class DemosAdapter implements SubstrateAdapter {
       // the node, to fail promptly. Ambiguous 5xx, timeout, and other
       // connection errors keep polling the already-known hash.
       if (broadcast?.state === "not-sent") {
-        ctx.receipt.state = "not-broadcast";
+        ctx.receipt.state = "broadcast-unknown";
         this.emit(ctx);
         throw this.fail(
           ctx,
           "broadcast-failed",
-          `anchor ${ctx.receipt.address ?? txRef} never reached the node`,
+          `anchor ${ctx.receipt.address ?? txRef} was not broadcast after confirmation`,
           broadcast.cause,
         );
       }
@@ -2160,6 +2443,7 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       if (signedNonce !== undefined && broadcastSettledBeforeRead &&
           status?.state === "unknown" && row?.status === "none") {
+        if (ctx.walletRecovery && expectedStorageWrite) return "unknown";
         const nonceAnswer =
           await this.stopUnknownWrite(txRef, ctx, signedNonce, deadlineFailure);
         nonceUnread = nonceAnswer === "transport-failure";
@@ -2198,8 +2482,8 @@ export class DemosAdapter implements SubstrateAdapter {
     const [status, row] = await this.waitFor(
       ctx,
       Promise.allSettled([
-        this.#demos.nodeCall("getTransactionStatus", { hash: txRef }),
-        this.#demos.getTxByHash(txRef),
+        this.#requireDemos().nodeCall("getTransactionStatus", { hash: txRef }),
+        this.#requireDemos().getTxByHash(txRef),
       ]),
       "inclusion",
       deadlineFailure,
@@ -2213,14 +2497,9 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Ends the wait for a journalled write the node reports as `unknown` with no
-   * row. The account nonce is read first and the hash again after it, so a
-   * write that reaches a block between the two reads is seen rather than
-   * reported unknown. Returns, and the caller keeps polling, when a read threw
-   * or the second hash read shows the node now knows the write. Returns
-   * `transport-failure` when the nonce read got the SDK's transport-failure
-   * answer: no information, so the caller counts it and keeps polling.
-   * @throws AnchorWaitError `demos-write-unresolved` in every other case.
+   * Live writes and native transfers recheck an unknown hash after reading the
+   * account nonce. A second unknown with no row keeps the wallet held. The
+   * caller counts transport failures and polls again on inconclusive reads.
    */
   private async stopUnknownWrite(
     txRef: string,
@@ -2235,8 +2514,8 @@ export class DemosAdapter implements SubstrateAdapter {
       // answer could only be ignored.
       nonceAnswer = await this.waitFor(
         ctx,
-        () => this.#demos.nodeCall("getAddressNonce", {
-          address: this.#demos.getAddress(),
+        () => this.#requireDemos().nodeCall("getAddressNonce", {
+          address: this.#requireDemos().getAddress(),
         }),
         "account nonce read",
         deadlineFailure,
@@ -2275,7 +2554,7 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       return demosNonNegativeInteger(await this.waitFor(
         ctx,
-        this.#demos.nodeCall("getLastBlockNumber"),
+        this.#requireDemos().nodeCall("getLastBlockNumber"),
         "last block read",
       ));
     } catch {
@@ -2288,8 +2567,8 @@ export class DemosAdapter implements SubstrateAdapter {
     try {
       return demosNonNegativeInteger(await this.waitFor(
         ctx,
-        this.#demos.nodeCall("getAddressNonce", {
-          address: this.#demos.getAddress(),
+        this.#requireDemos().nodeCall("getAddressNonce", {
+          address: this.#requireDemos().getAddress(),
         }),
         "account nonce read",
       ));
@@ -2332,7 +2611,7 @@ export class DemosAdapter implements SubstrateAdapter {
       try {
         const result = await this.waitFor(
           ctx,
-          this.#demos.storagePrograms.read(record.nativeAddress),
+          this.#requireDemos().storagePrograms.read(record.nativeAddress),
           "authenticated native readback",
           () => timeoutFailure(),
         ) as unknown;
@@ -2404,6 +2683,42 @@ export class DemosAdapter implements SubstrateAdapter {
     }
   }
 
+  private async assertFailedStorageWriteMatches(
+    txRef: string,
+    ctx: AnchorContext,
+    signedNonce: number | undefined,
+    record: DemosWriteJournalRecord | null,
+    row: DemosRowAnswer | undefined,
+  ): Promise<void> {
+    let reason: string | null;
+    try {
+      reason = await failedStorageWriteMismatchReason({
+        txRef,
+        record,
+        failedRow: row?.status === "failed" ? row.row : undefined,
+        readNetworkInfo: () => this.waitFor(
+          ctx,
+          () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
+          "signature domain read",
+        ),
+      });
+    } catch (error) {
+      if (error instanceof AnchorWaitError && error.code === "demos-write-unresolved") {
+        throw error;
+      }
+      reason = "the failed transaction row could not be compared with the kept signed bytes";
+    }
+    if (reason !== null) {
+      throw this.unresolvedWrite(
+        ctx,
+        txRef,
+        signedNonce,
+        await this.readLastBlock(ctx),
+        reason,
+      );
+    }
+  }
+
   private async authenticateCanonicalWrite(
     record: DemosWriteJournalRecord,
     ctx: AnchorContext,
@@ -2434,63 +2749,39 @@ export class DemosAdapter implements SubstrateAdapter {
         `canonical Demos transaction hash ${String(transaction.hash)} does not match ${record.txRef}`,
       );
     }
-    if (
-      !record.signedTransaction ||
-      !record.signedTransactionHash
-    ) {
-      throw this.fail(
+    const comparison = await compareTransactionWithKeptWrite({
+      record,
+      transaction,
+      readNetworkInfo: () => this.waitFor(
         ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} has an invalid signed envelope hash`,
+        () => this.#requireDemos().nodeCall("getNetworkInfo", {}),
+        "signature domain read",
+      ),
+    });
+    if (comparison.status === "uncomparable") {
+      throw this.fail(ctx, "inclusion-failed", comparison.reason);
+    }
+    if (comparison.status === "unproved-reference-block") {
+      throw this.unresolvedWrite(
+        ctx,
+        record.txRef ?? "",
+        record.nonce,
+        await this.readLastBlock(ctx),
+        "the node does not prove the signed reference block",
       );
     }
-    let signed: unknown;
-    try {
-      signed = JSON.parse(record.signedTransaction) as unknown;
-      if (canonicalize(signed) !== record.signedTransaction) throw new Error();
-    } catch {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} is not canonical JSON`,
-      );
-    }
-    if (demosSignedTransactionProofHash(signed) !== record.signedTransactionHash) {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction ${record.txRef} has an invalid signed envelope hash`,
-      );
-    }
-    if (!isRecord(signed) || signed.hash !== record.txRef) {
-      throw this.fail(
-        ctx,
-        "inclusion-failed",
-        `journaled Demos transaction does not bind hash ${record.txRef}`,
-      );
-    }
-    const content = isRecord(signed.content) ? signed.content : undefined;
-    const canonicalContent = isRecord(transaction.content)
-      ? transaction.content
-      : undefined;
-    const contentDifferences = content && canonicalContent
-      ? demosTransactionContentDifferencePaths(
-          content,
-          canonicalContent,
-          record.txRef ?? "",
-        )
-      : ["content"];
     if (
       transaction.content !== undefined &&
-      contentDifferences.length > 0
+      comparison.status === "mismatch"
     ) {
       throw this.fail(
         ctx,
         "inclusion-failed",
         `canonical Demos transaction ${record.txRef} changed its signed content at ` +
-          contentDifferences.join(", "),
+          comparison.differences.join(", "),
       );
     }
+    const content = comparison.signedContent;
     const payloadTuple = Array.isArray(content?.data) ? content.data : [];
     const payload = isRecord(payloadTuple[1]) ? payloadTuple[1] : undefined;
     const expectedOperation = record.operation === "create"
@@ -2525,7 +2816,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "canonical block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -2669,7 +2960,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "canonical transfer block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -2727,7 +3018,7 @@ export class DemosAdapter implements SubstrateAdapter {
       try {
         const observed = await this.waitFor(
           ctx,
-          this.#demos.getAddressNonce(this.#demos.getAddress()),
+          this.#requireDemos().getAddressNonce(this.#requireDemos().getAddress()),
           "wallet nonce visibility",
         ) as unknown;
         if (typeof observed === "number" && Number.isSafeInteger(observed) &&
@@ -2761,9 +3052,11 @@ export class DemosAdapter implements SubstrateAdapter {
   }
 
   /**
-   * Reconcile every broadcast-intent for this wallet before another nonce is
-   * signed. Anchors and native transfers share one Demos account nonce, so a
-   * caller may never recover only its own write kind.
+   * Reconcile every write of this wallet that may have been sent before another
+   * nonce is signed. A pending row or a `canonical-failed` row without a saved
+   * proof holds the wallet until settled. A row without a hash stays held.
+   * Anchors and native transfers share one Demos account nonce, so a caller may
+   * never recover only its own write kind.
    */
   async reconcileWalletJournal(
     lease: DemosWriteJournalLease,
@@ -2783,7 +3076,7 @@ export class DemosAdapter implements SubstrateAdapter {
     // the subsequently prepared write is still retained under this exact
     // chain/wallet lease before any broadcast is attempted.
     if (lease.snapshot.records.length === 0) return;
-    const wallet = normalizedDemosAddress(this.#demos.getAddress());
+    const wallet = normalizedDemosAddress(this.#requireDemos().getAddress());
     if (!this.connected) throw new DacsError("Demos adapter is not connected");
     if (wallet === undefined) throw new DacsError("Demos wallet address is invalid");
     if (!sameDemosWallet(lease.key.wallet, wallet)) {
@@ -2797,20 +3090,35 @@ export class DemosAdapter implements SubstrateAdapter {
     const contextOptions = options.signal === undefined
       ? undefined
       : { signal: options.signal };
-    for (const retained of lease.snapshot.records) {
-      if (retained.stage === "prepared" ||
-          retained.stage === "canonical-failed") continue;
+    // Journal updates move a row to the end. Finish a started proof before opening another.
+    const records = [...lease.snapshot.records];
+    records.sort((a, b) => Number(!!b.closingBlock) - Number(!!a.closingBlock));
+    for (const retained of records) {
+      if (hasWriteFailureProof(retained, lease.key.chainIdentity)) continue;
+      const mayHaveBeenSent = retained.stage === "canonical-failed" ||
+        JOURNAL_STAGE_RANK[retained.stage] <= JOURNAL_STAGE_RANK["broadcast-intent"];
+      const recoveryContext = () => {
+        const ctx = this.newContext(retained.logicalName, Math.max(1, deadline - performance.now()), pollMs, contextOptions);
+        ctx.walletRecovery = true;
+        if (mayHaveBeenSent) ctx.receipt.state = "broadcast-unknown";
+        return ctx;
+      };
+      if (retained.stage === "prepared" && !retained.txRef) {
+        throw this.fail(
+          recoveryContext(),
+          "demos-write-unresolved",
+          `Demos write ${retained.writeId} (${retained.logicalName}, nonce ` +
+            `${retained.nonce}) has no saved transaction hash, so it cannot be ` +
+            "looked up and may have been sent. Its journal entry is kept, so the " +
+            "wallet stays blocked; an operator must check that nonce on the chain.",
+        );
+      }
       if (retained.kind === "native-transfer") {
         if (retained.stage === "canonical-confirmed") continue;
-        if (retained.stage !== "broadcast-intent" || !retained.txRef) {
+        if (!mayHaveBeenSent || !retained.txRef) {
           throw new DacsError("native DEM wallet journal has an invalid pending record");
         }
-        const ctx = this.newContext(
-          retained.logicalName,
-          Math.max(1, deadline - performance.now()),
-          pollMs,
-          contextOptions,
-        );
+        const ctx = recoveryContext();
         ctx.receipt.address = retained.nativeAddress;
         ctx.receipt.txRef = retained.txRef;
         const terminal = await this.waitForTerminal(
@@ -2818,11 +3126,18 @@ export class DemosAdapter implements SubstrateAdapter {
           ctx,
           retained.nonce,
         );
-        const current = { ...retained, generation: lease.generation };
+        // Only a transfer found as executed ends its row. A failed record keeps
+        // the row as it is, so no later write of this wallet is signed.
         if (terminal === "failed") {
-          await lease.put({ ...current, stage: "canonical-failed", updatedAt: Date.now() });
-          continue;
+          throw this.unresolvedWrite(
+            ctx,
+            retained.txRef,
+            retained.nonce,
+            await this.readLastBlock(ctx),
+            "the DEM transfer is recorded as failed",
+          );
         }
+        const current = { ...retained, generation: lease.generation };
         const finality = await this.authenticateCanonicalNativeTransfer(current, ctx);
         await lease.put({
           ...current,
@@ -2833,35 +3148,45 @@ export class DemosAdapter implements SubstrateAdapter {
         continue;
       }
 
-      if (retained.stage !== "broadcast-intent" &&
-          retained.stage !== "canonical-confirmed") continue;
+      if (!mayHaveBeenSent && retained.stage !== "canonical-confirmed") continue;
       if (!retained.txRef) {
         throw new DacsError("Demos wallet journal has an anchor without a transaction hash");
       }
-      const ctx = this.newContext(
-        retained.logicalName,
-        Math.max(1, deadline - performance.now()),
-        pollMs,
-        contextOptions,
-      );
+      const ctx = recoveryContext();
       ctx.receipt.address = retained.nativeAddress;
       ctx.receipt.txRef = retained.txRef;
       let current = { ...retained, generation: lease.generation };
-      if (retained.stage === "broadcast-intent") {
+      if (mayHaveBeenSent) {
         const terminal = await this.waitForTerminal(
           retained.txRef,
           ctx,
           retained.nonce,
+          undefined,
+          current,
         );
-        if (terminal === "failed") {
-          await lease.put({
-            ...current,
-            stage: "canonical-failed",
-            updatedAt: Date.now(),
-          });
+        if (terminal !== "included") {
+          try {
+            await proveWriteFailure(
+              lease, current,
+              (init) => this.waitFor(ctx,
+                () => this.requestBoundedJson(this.config.rpc, init, "write proof"), "write proof"),
+              () => this.waitFor(ctx, () => this.readGenesisHash(), "write chain"),
+              ctx.signal,
+            );
+          } catch (error) {
+            if (error instanceof AnchorWaitError) throw error;
+            const reason = error instanceof StorageWriteFateError && error.cause instanceof Error ? error.cause : error;
+            const nonce = terminal === "unknown" ? await this.readAccountNonce(ctx) : undefined;
+            const observation = terminal === "failed" ? "the write is recorded as failed" :
+              nonce !== undefined && nonce >= retained.nonce ? `nonce ${retained.nonce} is already used` :
+                "the node does not know the write";
+            throw this.unresolvedWrite(ctx, retained.txRef, retained.nonce, await this.readLastBlock(ctx),
+              `${observation} and the write awaits proof: ${reason instanceof Error ? reason.message : String(reason)}`);
+          }
           continue;
         }
         const finality = await this.authenticateCanonicalWrite(current, ctx);
+        delete current.proofProgress;
         current = {
           ...current,
           ...finality,
@@ -2955,7 +3280,13 @@ export class DemosAdapter implements SubstrateAdapter {
     // re-establish canonical terminal state before releasing the wallet lane.
     const terminal = canonicalConfirmed
       ? "included"
-      : await this.waitForTerminal(txRef, ctx, signedNonce);
+      : await this.waitForTerminal(
+          txRef,
+          ctx,
+          signedNonce,
+          undefined,
+          this.activeWriteRecord ?? null,
+        );
     if (terminal === "included") {
       void key;
       if (this.activeWriteRecord?.nonce !== signedNonce) {
@@ -2965,8 +3296,6 @@ export class DemosAdapter implements SubstrateAdapter {
       }
       await this.persistCanonicalWrite(ctx);
       await this.persistNativeReadback(ctx);
-    } else {
-      await this.putActiveWrite("canonical-failed");
     }
   }
 
@@ -3016,7 +3345,8 @@ export class DemosAdapter implements SubstrateAdapter {
       if (error instanceof AnchorWaitError) {
         throw new AnchorWaitError(
           error.code,
-          "previous wallet write is unresolved; refusing a potentially conflicting nonce",
+          "previous wallet write is unresolved; refusing a potentially conflicting " +
+            `nonce: ${error.message}`,
           error.receipt,
           { cause: error },
         );
@@ -3069,9 +3399,6 @@ export class DemosAdapter implements SubstrateAdapter {
       if (outcome === "definitive") {
         controller.abort();
         await reconciliation;
-        if (this.activeWriteRecord?.stage === "broadcast-intent") {
-          await this.putActiveWrite("canonical-failed");
-        }
         return;
       }
       if (outcome === "reconcile") await reconciliation;
@@ -3135,6 +3462,7 @@ export class DemosAdapter implements SubstrateAdapter {
         "owner-bound storage lookup",
       );
       ctx.receipt.address = prepared.address;
+      await this.assertBalanceCoversRecord(ctx, data);
       const lease = this.activeWriteLease;
       if (!lease) throw new DacsError("Demos write journal lease is missing");
       const preparedRecord: DemosWriteJournalRecord = {
@@ -3145,14 +3473,14 @@ export class DemosAdapter implements SubstrateAdapter {
         stage: "prepared",
         logicalName: name,
         programName: prepared.programName,
-        owner: this.#demos.getAddress(),
+        owner: this.#requireDemos().getAddress(),
         nativeAddress: prepared.address,
         valueHash: exactJsonHash(data),
         nonce: prepared.nonce,
         updatedAt: Date.now(),
       };
+      // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      await lease.put(preparedRecord);
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
       throw this.fail(
@@ -3164,25 +3492,14 @@ export class DemosAdapter implements SubstrateAdapter {
     }
 
     let signed: Awaited<ReturnType<Demos["storagePrograms"]["sign"]>>;
-    let validity: Awaited<ReturnType<Demos["tx"]["confirm"]>>;
     try {
       signed = await this.waitFor(
         ctx,
-        this.#demos.storagePrograms.sign(
+        this.#requireDemos().storagePrograms.sign(
           prepared.payload,
           { nonce: prepared.nonce },
         ),
         "signing",
-      );
-      validity = await this.waitFor(
-        ctx,
-        this.#demos.tx.confirm(signed, this.#demos),
-        "confirmation",
-      );
-      await this.waitFor(
-        ctx,
-        this.assertConfirmedFeeWithinCap(validity),
-        "confirmed fee ceiling",
       );
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
@@ -3194,9 +3511,6 @@ export class DemosAdapter implements SubstrateAdapter {
       );
     }
 
-    const validityRecord = validity as unknown as {
-      response?: { data?: { transaction?: { hash?: string } } };
-    };
     const signedRecord = signed as unknown as {
       hash?: string;
       content?: { nonce?: unknown };
@@ -3220,23 +3534,15 @@ export class DemosAdapter implements SubstrateAdapter {
         `signed anchor ${prepared.address} used nonce ${signedNonce}; expected ${prepared.nonce}`,
       );
     }
-    const signedTxRef = signedRecord.hash;
-    const confirmedTxRef = validityRecord.response?.data?.transaction?.hash;
-    if (!signedTxRef) {
+    const preBroadcastTxRef = signedRecord.hash;
+    if (!preBroadcastTxRef) {
       throw this.fail(
         ctx,
         "prepare-failed",
         `signed anchor ${prepared.address} has no transaction hash`,
       );
     }
-    if (confirmedTxRef !== undefined && confirmedTxRef !== signedTxRef) {
-      throw this.fail(
-        ctx,
-        "prepare-failed",
-        `confirmed anchor ${prepared.address} returned transaction hash ${confirmedTxRef}; expected ${signedTxRef}`,
-      );
-    }
-    const preBroadcastTxRef = signedTxRef;
+    await this.assertSignedFeeWithinCaps(ctx, signed);
     ctx.receipt.txRef = preBroadcastTxRef;
     const signedTransaction = serializeSignedTransaction(signed);
     await this.putActiveWrite("signed", {
@@ -3247,11 +3553,11 @@ export class DemosAdapter implements SubstrateAdapter {
     ctx.receipt.state = "broadcast-unknown";
     this.emit(ctx);
 
-    await this.putActiveWrite("broadcast-intent");
+    const validity = await this.confirmSavedWrite(ctx, signed, preBroadcastTxRef);
     await this.activeWriteLease!.assertCurrent();
-    const broadcastPromise = this.#demos.tx.broadcast(
+    const broadcastPromise = this.#requireDemos().tx.broadcast(
       validity,
-      this.#demos,
+      this.#requireDemos(),
     ) as Promise<unknown>;
 
     // For inclusion/read visibility, the signed hash is the authoritative
@@ -3264,9 +3570,9 @@ export class DemosAdapter implements SubstrateAdapter {
           ctx,
           signedNonce,
           broadcastPromise,
+          this.activeWriteRecord ?? null,
         );
         if (terminal === "failed") {
-          await this.putActiveWrite("canonical-failed");
           return {
             result: Promise.reject(
               this.fail(
@@ -3288,9 +3594,6 @@ export class DemosAdapter implements SubstrateAdapter {
                 `anchor inclusion failed for ${prepared.address}`,
                 error,
               );
-        if (wrapped.code === "broadcast-failed") {
-          await this.putActiveWrite("canonical-failed");
-        }
         return {
           result: Promise.reject(wrapped),
           safe:
@@ -3404,21 +3707,18 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const txRef = preBroadcastTxRef;
 
-    if (response?.result !== 200 || !txRef) {
+    if (!txRef || !broadcastTaken(broadcast, txRef)) {
       const notSent = broadcastNeverSent(response);
       const ambiguous = Boolean(txRef) && !notSent &&
         !isDefinitiveBroadcastRejection(response);
-      ctx.receipt.state = notSent
-        ? "not-broadcast"
-        : ambiguous ? "broadcast-unknown" : "failed";
+      ctx.receipt.state = notSent || ambiguous ? "broadcast-unknown" : "failed";
       this.emit(ctx);
       const error = this.fail(
         ctx,
         "broadcast-failed",
-        `anchor ${prepared.address} ${notSent ? "never reached" : "was not accepted by"} the node`,
+        `anchor ${prepared.address} ${notSent ? "was not broadcast after confirmation" : "was not accepted by the node"}`,
         response,
       );
-      if (!ambiguous) await this.putActiveWrite("canonical-failed");
       return {
         result: Promise.reject(error),
         safe:
@@ -3456,9 +3756,14 @@ export class DemosAdapter implements SubstrateAdapter {
     }
 
     try {
-      const terminal = await this.waitForTerminal(txRef, ctx, signedNonce);
+      const terminal = await this.waitForTerminal(
+        txRef,
+        ctx,
+        signedNonce,
+        undefined,
+        this.activeWriteRecord ?? null,
+      );
       if (terminal === "failed") {
-        await this.putActiveWrite("canonical-failed");
         return {
           result: Promise.reject(
             this.fail(
@@ -3641,7 +3946,7 @@ export class DemosAdapter implements SubstrateAdapter {
     metadata: Record<string, unknown> | null;
   } | null> {
     try {
-      const result = (await this.#demos.storagePrograms.read(address)) as {
+      const result = (await this.#requireDemos().storagePrograms.read(address)) as {
         success?: boolean;
         data?: unknown;
         metadata?: unknown;
@@ -3768,11 +4073,7 @@ export class DemosAdapter implements SubstrateAdapter {
         "anchorWriteOnce timeoutMs/pollMs must be non-negative",
       );
     }
-    let feeBudget: Readonly<{
-      budgetId: string;
-      maximumPerWriteFeeOs: bigint;
-      maximumTotalFeeOs: bigint;
-    }> | undefined;
+    let feeBudget: DemosFeeBudget | undefined;
     if (opts?.feeBudget !== undefined) {
       const raw = opts.feeBudget;
       if (raw === null || typeof raw !== "object") {
@@ -3833,7 +4134,7 @@ export class DemosAdapter implements SubstrateAdapter {
       () => this.withWriteLease<AnchorRef>(async () => {
       const ctx = this.newContext(name, timeoutMs, pollMs, opts);
       await this.reconcilePrevious(ctx);
-      const owner = this.#demos.getAddress();
+      const owner = this.#requireDemos().getAddress();
       const programName = logicalToStorageProgramName(name);
       const metadataLogicalAddress = typeof metadata?.logicalAddress === "string" &&
           metadata.logicalAddress.length > 0 &&
@@ -3907,11 +4208,13 @@ export class DemosAdapter implements SubstrateAdapter {
       }
 
       // Absent → CREATE ONLY. Never call the update-capable anchor() path here.
+      await this.assertBalanceCoversRecord(ctx, data);
       const nonce = await this.waitFor(
         ctx,
         this.nextAnchorNonce(key),
         "immutable nonce acquisition",
       );
+      const StorageProgram = await loadStorageProgram();
       const address = StorageProgram.deriveStorageAddress(
         owner,
         programName,
@@ -3946,22 +4249,12 @@ export class DemosAdapter implements SubstrateAdapter {
         nonce,
         updatedAt: Date.now(),
       };
+      // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      await lease.put(preparedRecord);
       const signed = await this.waitFor(
         ctx,
-        this.#demos.storagePrograms.sign(payload, { nonce }),
+        this.#requireDemos().storagePrograms.sign(payload, { nonce }),
         "immutable signing",
-      );
-      const validity = await this.waitFor(
-        ctx,
-        this.#demos.tx.confirm(signed, this.#demos),
-        "immutable confirmation",
-      );
-      const confirmedFeeOs = await this.waitFor(
-        ctx,
-        this.assertConfirmedFeeWithinCap(validity, feeBudget !== undefined),
-        "immutable confirmed fee ceiling",
       );
       const signedRecord = signed as unknown as {
         hash?: string;
@@ -3982,23 +4275,13 @@ export class DemosAdapter implements SubstrateAdapter {
           `immutable anchor ${name} signed with nonce ${signedNonce}; expected ${nonce}`,
         );
       }
-      const validityRecord = validity as unknown as {
-        response?: { data?: { transaction?: { hash?: string } } };
-      };
-      const signedTxRef = signedRecord.hash;
-      const confirmedTxRef = validityRecord.response?.data?.transaction?.hash;
-      if (!signedTxRef) {
+      const txRef = signedRecord.hash;
+      if (!txRef) {
         throw new SubstrateError(
           `immutable anchor ${name} signed without a transaction hash`,
         );
       }
-      if (confirmedTxRef !== undefined && confirmedTxRef !== signedTxRef) {
-        throw new SubstrateError(
-          `immutable anchor ${name} confirmation returned transaction hash ` +
-            `${confirmedTxRef}; expected ${signedTxRef}`,
-        );
-      }
-      const txRef = signedTxRef;
+      await this.assertSignedFeeWithinCaps(ctx, signed, feeBudget);
 
       ctx.receipt.txRef = txRef;
       const signedTransaction = serializeSignedTransaction(signed);
@@ -4006,36 +4289,30 @@ export class DemosAdapter implements SubstrateAdapter {
         txRef,
         signedTransaction,
         signedTransactionHash: demosSignedTransactionProofHash(signed),
-        ...(feeBudget === undefined || confirmedFeeOs === undefined
-          ? {}
-          : { feeBudget: this.reserveAggregateFeeBudget(feeBudget, confirmedFeeOs) }),
+        ...(feeBudget === undefined ? {} : {
+          feeBudget: this.reserveAggregateFeeBudget(feeBudget, feeBudget.maximumPerWriteFeeOs),
+        }),
       });
-      if (this.remaining(ctx) <= 0) {
-        throw this.fail(
-          ctx,
-          "timeout",
-          `immutable anchor ${name} timed out before broadcast`,
-        );
-      }
       ctx.receipt.state = "broadcast-unknown";
-      await this.putActiveWrite("broadcast-intent");
+      const validity = await this.confirmSavedWrite(ctx, signed, txRef, feeBudget);
       await lease.assertCurrent();
-      const broadcastPromise = this.#demos.tx.broadcast(
+      const broadcastPromise = this.#requireDemos().tx.broadcast(
         validity,
-        this.#demos,
+        this.#requireDemos(),
       ) as Promise<unknown>;
 
       let completionFailure: AnchorWaitError | undefined;
       const result = this.waitFor(
         ctx,
         (async (): Promise<AnchorRef> => {
-          let terminal: "included" | "failed";
+          let terminal: "included" | "failed" | "unknown";
           try {
             terminal = await this.waitForTerminal(
               txRef,
               ctx,
               signedNonce,
               broadcastPromise,
+              this.activeWriteRecord ?? null,
             );
           } catch (error) {
             // A thrown submission/transport/timeout error does not prove absence.
@@ -4048,12 +4325,6 @@ export class DemosAdapter implements SubstrateAdapter {
                     `immutable anchor ${name} status reconciliation failed`,
                     error,
                   );
-            // A broadcast that never reached the node used no nonce, so its
-            // journal entry is released. Another writer may still have
-            // created the same program, so the winner wait below still runs.
-            if (broadcastNeverSent(completionFailure.cause)) {
-              await this.putActiveWrite("canonical-failed");
-            }
             return this.waitForConcurrentImmutableWinner(
               name,
               data,
@@ -4193,13 +4464,13 @@ export class DemosAdapter implements SubstrateAdapter {
       };
     }
 
-    const owner = normalizeAnchorOwner(options?.expectedOwner ?? this.#demos.getAddress());
+    const owner = normalizeAnchorOwner(options?.expectedOwner ?? this.#requireDemos().getAddress());
     const anchors: OwnedAnchor[] = [];
     for (const candidate of candidates) {
       if (!candidate.programName.startsWith(programPrefix)) continue;
       try {
         const result = (options === undefined
-          ? await this.#demos.storagePrograms.read(candidate.storageAddress)
+          ? await this.#requireDemos().storagePrograms.read(candidate.storageAddress)
           : await this.readStorageProgram(candidate.storageAddress)) as {
           success?: boolean;
           owner?: string;
@@ -4262,7 +4533,7 @@ export class DemosAdapter implements SubstrateAdapter {
     expectedOwner: string,
   ): Promise<AnchorResolution | null> {
     const journal = this.config.writeJournal;
-    const wallet = this.#demos.getAddress().toLowerCase();
+    const wallet = this.#requireDemos().getAddress().toLowerCase();
     const expectedWallet = expectedOwner.toLowerCase();
     if (
       !journal ||
@@ -4294,7 +4565,7 @@ export class DemosAdapter implements SubstrateAdapter {
         };
       }
       const address = addresses[0]!;
-      const native = await this.#demos.storagePrograms.read(address) as unknown;
+      const native = await this.#requireDemos().storagePrograms.read(address) as unknown;
       const programName = logicalToStorageProgramName(name);
       if (
         !isRecord(native) ||
@@ -4349,7 +4620,7 @@ export class DemosAdapter implements SubstrateAdapter {
     for (const c of candidates) {
       if (c.programName !== programName) continue; // exactMatch is the node's contract, not ours to assume
       try {
-        const res = (await this.#demos.storagePrograms.read(
+        const res = (await this.#requireDemos().storagePrograms.read(
           c.storageAddress,
         )) as {
           success?: boolean;
@@ -4391,7 +4662,7 @@ export class DemosAdapter implements SubstrateAdapter {
 
   async readAnchor(address: string): Promise<Record<string, unknown> | null> {
     try {
-      const res = (await this.#demos.storagePrograms.read(address)) as {
+      const res = (await this.#requireDemos().storagePrograms.read(address)) as {
         success?: boolean;
         data?: Record<string, unknown> | null;
         error?: string;
@@ -4450,7 +4721,7 @@ export class DemosAdapter implements SubstrateAdapter {
     }
     const observed = await this.waitFor(
       ctx,
-      this.#demos.getBlockByNumber(blockNumber!),
+      this.#requireDemos().getBlockByNumber(blockNumber!),
       "DAHR canonical block authentication",
     ) as unknown;
     const block = isRecord(observed) && isRecord(observed.response)
@@ -4491,7 +4762,7 @@ export class DemosAdapter implements SubstrateAdapter {
       (turn) => turn,
       () => this.withWriteLease<ProxyFetchResult>(async () => {
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (this.#demos as any).web2.createDahr();
+          const dahr = await (this.#requireDemos() as any).web2.createDahr();
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw
@@ -4560,8 +4831,9 @@ export class DemosAdapter implements SubstrateAdapter {
         },
       };
     }
+    const Identities = await loadIdentities();
     const raw = await new Identities().getIdentities(
-      this.#demos,
+      this.#requireDemos(),
       "getIdentities",
       ref,
     );
@@ -4586,7 +4858,6 @@ export class DemosAdapter implements SubstrateAdapter {
         `findSubjectsByClaim: "${claimRef}" is not a reverse-resolvable linked-claim ref`,
       );
     }
-    const identities = new Identities();
     // Guard and call in one branch so `platform` narrows away "domain":
     // demosdk's web2 context has no "domain", which its types enforce once
     // they resolve with NodeNext (4.0.18; 4.0.16's are `any`).
@@ -4597,14 +4868,18 @@ export class DemosAdapter implements SubstrateAdapter {
           "findSubjectsByClaim: domain reverse lookup is not exposed by the current Demos SDK",
         );
       }
+      const Identities = await loadIdentities();
+      const identities = new Identities();
       accounts = await identities.getDemosIdsByWeb2Identity(
-        this.#demos,
+        this.#requireDemos(),
         parsed.platform,
         parsed.handle,
       );
     } else {
+      const Identities = await loadIdentities();
+      const identities = new Identities();
       accounts = await identities.getDemosIdsByWeb3Identity(
-        this.#demos,
+        this.#requireDemos(),
         `${parsed.chainType}.${parsed.subchain}`,
         parsed.address,
       );

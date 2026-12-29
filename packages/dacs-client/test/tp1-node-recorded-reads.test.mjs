@@ -81,6 +81,10 @@ test('the evidence file names the ruled testnet node, a UTC time, the exact requ
     assert.equal(request.params[0].message, read.message);
     assert.equal(JSON.parse(read.rawAnswer).result, 200);
   }
+  // The exact recorded request bodies: the exact-name query with its paging options, and the block number above zero.
+  assert.deepEqual(JSON.parse(pageRead.request), { method: 'nodeCall', params: [{ message: 'searchStoragePrograms',
+    data: { query: 'dacs3%3Acommit%3A01M5Y3MEF9CHTJS67KDBTMB140', options: { exactMatch: true, limit: 50, offset: 0 } } }] });
+  assert.deepEqual(JSON.parse(blockRead.request), { method: 'nodeCall', params: [{ message: 'getBlockByNumber', data: { blockNumber: 1 } }] });
   assert.ok(Buffer.byteLength(fileText) < 64 * 1024);
 });
 
@@ -139,10 +143,13 @@ test('the test node\'s block above zero has the key set and value types of the r
   assert.ok(answer.response.content.timestamp * 1000 >= T0);
 });
 
-test('the block above zero keeps the fields the test node already set, and block zero is unchanged', async t => {
+test('a block above zero has its own hash and names the block before it, and block zero is unchanged', async t => {
   const w = await world(t);
   const { response } = await ask(w.node, blockRead, { blockNumber: 5 });
-  assert.deepEqual([response.number, response.hash, response.status, response.content.previousHash], [5, 'b'.repeat(64), 'confirmed', chainIdentity]);
+  const before = (await ask(w.node, blockRead, { blockNumber: 4 })).response, one = (await ask(w.node, blockRead, { blockNumber: 1 })).response;
+  assert.deepEqual([response.number, response.status, response.content.previousHash], [5, 'confirmed', before.hash]);
+  assert.deepEqual([one.hash, one.content.previousHash], ['b'.repeat(64), chainIdentity]);
+  assert.equal(new Set([one.hash, before.hash, before.content.previousHash, response.hash]).size, 4, 'each block has its own hash');
   assert.equal(response.content.timestamp, Math.floor(T0 / 1000));
   // Every requested number other than 0 gets the recorded block envelope; the test node does not judge the number.
   assert.equal((await ask(w.node, blockRead, { blockNumber: '1' })).response.number, '1');

@@ -7,6 +7,7 @@ import { admitTp1Authority, createSellerSr2AgreementAnchor } from '@kynesyslabs/
 import { createDemDeliveryContext } from '../dacs/dem-delivery-context-consumer.mjs';
 import { createDemosSr2Adapter, createInMemoryDemosSr2Journal } from '../dacs/demos-sr2-adapter.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
+import { requestChainCheck } from '../dacs/request-chain-check.mjs';
 import { createDevnetDemoAgreementContextProvider } from '../devnet-demo/agreement-context.mjs';
 import { createDevnetDemoDeliveryCapability } from '../devnet-demo/native-delivery.mjs';
 import { openPartyVetStore } from '../devnet-demo/party-vet-store.mjs';
@@ -35,7 +36,7 @@ function admitRailAuthority(railAuthority) {
 // The seller's own records are held to the exact binding and any other writer's to the shared tuple.
 function agreementAnchorOver({ session, binding, observeIdentity, key, now }) {
   const reader = createDemosSr2Adapter({ rpcUrl: session.transport.pins.endpoint, journal: createInMemoryDemosSr2Journal(), sourceCapability: session.transport,
-    binding, observeIdentity, ownWriter: key.claim, now });
+    binding, observeIdentity, ownWriter: key.claim, now, chainCheck: requestChainCheck });
   return createSellerSr2AgreementAnchor({ reader });
 }
 

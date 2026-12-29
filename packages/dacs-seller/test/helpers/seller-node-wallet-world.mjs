@@ -3,6 +3,7 @@
 // and the key record `init` writes for the fixture mnemonic. The client's purchase hold is lifted through its test-only hook,
 // which tp1-node-fixture.mjs installs before any client module loads, so every module that reaches the client is imported
 // after it. The seller test runner's fixture loader admits the kit guard.
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -10,7 +11,8 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { bindTp1Profile, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { agreementRequest, api, finalization, mnemonicBytes, ok, scriptedNode, setPurchaseAdmission, T0 } from '../../../dacs-client/test/helpers/tp1-node-fixture.mjs';
-import { RECORDED_REVIEWED_BUILD, shippedEvidenceReader } from './shipped-build-evidence.mjs';
+import { recordedNetworkInfo } from './recorded-testnet-node.mjs';
+import { shippedEvidenceReader } from './shipped-build-evidence.mjs';
 
 const { createAuthorityFixture } = await import('../../../dacs-client/test/fixtures/tp1-authority-reader.mjs');
 const { recordingApproval } = await import('../../../dacs-client/test/helpers/payment-evidence-approval-double.mjs');
@@ -60,20 +62,32 @@ const answer = value => new Response(JSON.stringify(value), { headers: { 'conten
 const confirmation = tx => ok({ data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: tx },
   signature: { type: 'ed25519', data: `0x${'5'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } });
 
-// The client's scripted node answers getNetworkInfo without a build; the serving node also reports the reviewed build's version.
-// An answer that already carries nodeVersion (a test's own reply) is left as it is.
+/** The same signed transaction and envelope as a positive confirmation, with a refusal at its own height. */
+export function refuseSignedConfirmation(transaction) {
+  const reply = confirmation(transaction);
+  Object.assign(reply.response.data, { valid: false, message: 'TEST-refused', reference_block: transaction.content.reference_block });
+  return jsonResponse(reply);
+}
+
+// The client's scripted node answers getNetworkInfo without a build; the serving node also reports the `nodeVersion` recorded from
+// the testnet node. An answer that already carries nodeVersion (a test's own reply) is left as it is.
 async function withReviewedVersion(init, response) {
   if (JSON.parse(init?.body ?? 'null')?.params?.[0]?.message !== 'getNetworkInfo') return response;
   const reply = await response.clone().json().catch(() => null);
   if (reply?.result !== 200 || reply.response?.nodeVersion !== undefined) return response;
-  return answer({ ...reply, response: { ...reply.response, nodeVersion: { version: RECORDED_REVIEWED_BUILD.reportedVersion } } });
+  return answer({ ...reply, response: { ...reply.response, nodeVersion: recordedNetworkInfo().nodeVersion } });
 }
+
+const WRITTEN_AFTER_PAYMENT = new Set(['SettlementEvidence', 'Deliverable']);
+/** The `blockOf` of a node whose payments have blocks of their own: the seller writes its evidence and its Deliverable after the payment, so
+ * their block is above every payment's. Every other write is in block 1. */
+export const blockAfterPayments = (tx) => (WRITTEN_AFTER_PAYMENT.has(tx.content.data[1]?.metadata?.artifactKind) ? 1000 : 1);
 
 /**
  * The client's scripted node, answering confirmTx as the serving node does and applying each broadcast, and getNetworkInfo with
- * the reviewed build's `nodeVersion`. `node.reply(row)`, when
+ * the testnet node's recorded `nodeVersion`. `node.reply(row)`, when
  * set, answers a request first (a Response, or a promise of one); `node.reads` lists each nodeCall message and execute stage in order.
- * With `stateFile`, the chain (nonce, applied transactions, confirmations and broadcasts) is read from it first and written to it
+ * With `stateFile`, the chain (nonce, head, window fork, applied transactions, confirmations and broadcasts) is read from it first and written to it
  * after each confirmation, broadcast and application, so a process killed at any request leaves what it sent.
  */
 export function replayNode(stateFile) {
@@ -82,9 +96,10 @@ export function replayNode(stateFile) {
   if (stateFile && existsSync(stateFile)) {
     const saved = JSON.parse(readFileSync(stateFile, 'utf8'));
     node.nonce = saved.nonce; node.confirms.push(...saved.confirms); node.broadcasts.push(...saved.broadcasts);
+    if (saved.head !== undefined) Object.assign(node, { head: saved.head, room10: saved.room10 });
     for (const tx of saved.applied) node.applied.set(tx.hash, tx);
   }
-  node.save = () => { if (stateFile) writeFileSync(stateFile, JSON.stringify({ nonce: node.nonce, applied: [...node.applied.values()], confirms: node.confirms, broadcasts: node.broadcasts })); };
+  node.save = () => { if (stateFile) writeFileSync(stateFile, JSON.stringify({ nonce: node.nonce, head: node.head, room10: node.room10, applied: [...node.applied.values()], confirms: node.confirms, broadcasts: node.broadcasts })); };
   // The scripted node calls intercept in the same step as fetch, so the signal recorded here is that request's.
   const fetch = node.fetch;
   let signal;
@@ -96,13 +111,16 @@ export function replayNode(stateFile) {
     node.reads.push(call.message || call.extra);
     if (call.extra === 'confirmTx') { node.confirms.push(structuredClone(call.data)); node.save(); }
     if (call.extra === 'broadcastTx') { node.broadcasts.push(structuredClone(call.data.response.data.transaction)); node.save(); }
+    if (call.extra === 'confirmTx' && node.head - call.data.content.reference_block > (node.room10 === false ? 1 : 10)) {
+      return answer(ok({ data: { valid: false, message: 'reference block expired', gas_operation: null, transaction: call.data } }));
+    }
     const changed = await node.reply?.(row);
     if (changed) return changed;
     if (call.extra === 'confirmTx') return answer(confirmation(call.data));
     if (call.extra === 'broadcastTx') {
       const tx = call.data.response.data.transaction;
       node.applied.set(tx.hash, structuredClone(tx)); node.nonce = tx.content.nonce; node.save();
-      return answer(ok({ hash: tx.hash }));
+      return answer({ result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } });
     }
     return undefined;
   };
@@ -193,17 +211,28 @@ export async function spyRpcSignatures(mocker, onSigned = () => {}) {
 export const replyTo = (node, message, respond) => { node.reply = row => ((row.body?.params[0].message || row.body?.params[0].extra) === message ? respond(row) : undefined); };
 export const jsonResponse = answer;
 
-/** Connects an owner to `node` and binds the TP-1 admission through the authority fixture, returned as `authority`. */
-export async function nodeConnection(node = replayNode()) {
-  const owner = api.createNodeTransportOwner({ endpoint: ENDPOINT, transportAuthority: 'vector-authority', fetchImpl: node.fetch });
+/** Connects an owner to `node` and binds the TP-1 admission through the authority fixture, returned as `authority`. With `own` (the
+ * client's own-network.mjs) the owner and the binding are that network's; call it under that network. Without it, `endpoint` is the node's. */
+export async function nodeConnection(node = replayNode(), own = null, endpoint = ENDPOINT) {
+  const network = own ? { endpoint: own.endpoint, chainIdentity: own.rig.chain.genesisHash } : { endpoint };
+  const owner = api.createNodeTransportOwner({ ...network, transportAuthority: 'vector-authority', fetchImpl: node.fetch });
   const authority = createAuthorityFixture();
-  const binding = await bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: authority.read });
+  const binding = await bindTp1Profile({ record: own?.rig.record ?? TP1_APPROVED_IDENTITY_RECORD, local: owner.currentLocal(), readAuthority: own?.authority ?? authority.read });
   return { node, owner, authority, admission: { binding, currentLocal: owner.currentLocal } };
 }
 
 /** The composed seller approval double: `retained` is the ledger (the recording one by default); `confirm` records each confirmed write and approves it. */
 export function sellerApproval(retained = recordingApproval()) {
-  const approve = async () => true;
+  const decisions = [];
+  const approve = async (request) => {
+    if (request?.method === 'sendTransaction') decisions.push({ request: structuredClone(request),
+      approvalHash: createHash('sha256').update(JSON.stringify(request)).digest('hex'), approved: true });
+    return true;
+  };
+  approve.approvedCreateRequests = async ({ writesTo, asked } = {}) => {
+    if (writesTo !== undefined && (!decisions.length || (asked && !decisions.some(({ request }) => request.content.logicalAddress === writesTo)))) return null;
+    return structuredClone(decisions);
+  };
   approve.confirmed = [];
   approve.confirm = async validity => { approve.confirmed.push(validity); return true; };
   approve.retained = retained;
@@ -223,12 +252,14 @@ export async function walletOptions({ connection, directory, stateLock, ...overr
 /**
  * Builds a seller Node wallet over a fresh scripted node in `directory` (a new private one by default). `t.after` closes the
  * wallet, the owner and the lock, and holds the client again. `restart()` closes the wallet and builds it again over the same
- * files, lock and node.
+ * files, lock and node. With `own` the wallet is that network's (see nodeConnection). With `deployment` (`{ endpoint,
+ * readDeploymentEvidence }`, see asked-line-deployment.mjs) it runs on that deployment, for a node of another build than the reviewed one.
  */
-export async function sellerWalletWorld(t, { held = false, directory = privateDataDirectory(t), node = replayNode(), options = {} } = {}) {
+export async function sellerWalletWorld(t, { held = false, directory = privateDataDirectory(t), node = replayNode(), own = null, deployment = null, options = {} } = {}) {
   setPurchaseAdmission(held ? 'held' : 'testnet-tp1');
-  const connection = await nodeConnection(node), stateLock = await acquireSellerStateLock(directory), diagnostics = [];
-  const built = await walletOptions({ connection, directory, stateLock, diagnostics: entry => diagnostics.push(entry), ...options });
+  const connection = await nodeConnection(node, own, deployment?.endpoint), stateLock = await acquireSellerStateLock(directory), diagnostics = [];
+  const built = await walletOptions({ connection, directory, stateLock, diagnostics: entry => diagnostics.push(entry),
+    ...(deployment && { readDeploymentEvidence: deployment.readDeploymentEvidence }), ...options });
   const world = { ...connection, directory, stateLock, diagnostics, options: built, approve: built.approve, approval: built.approve.retained, journals: [] };
   world.wallet = await createSellerNodeWallet(built);
   // The payment-evidence journals built over the wallet (payment-evidence-test-journals.mjs) close with it.

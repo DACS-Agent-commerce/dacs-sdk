@@ -3,7 +3,8 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runBoundedCommand } from "./bounded-command.mjs";
 
-const RELEASE_COMMAND_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
+/** The default byte limit on each of a release command's output streams; a command that passes it is killed. */
+export const RELEASE_COMMAND_OUTPUT_MAX_BYTES = 32 * 1024 * 1024;
 const BOUNDED_TRANSPORT = join(dirname(fileURLToPath(import.meta.url)), "bounded-npm-http.cjs");
 // The fetch timeouts bounded-transport.sh exports, so npm gives up on a stalled registry itself.
 const NPM_FETCH_LIMITS = {

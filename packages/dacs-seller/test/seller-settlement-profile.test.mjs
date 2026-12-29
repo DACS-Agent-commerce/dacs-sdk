@@ -1,7 +1,7 @@
 const nativeStage=false; // This part deliberately stages native settlement.
 // Native proposal admission and authenticated Vet contexts use real fixed-key
 // Listings, exact session challenges and durable contribution recovery.
-// Commitment, payment and delivery behavior is introduced separately.
+// Native delivery is part of this profile and requires guarded submission.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash, sign, verify } from 'node:crypto';
@@ -90,8 +90,17 @@ async function world(t, { listingChanges = () => {}, sellerRequirement = null } 
     buyerAccess: seller.createOperatorBuyerAccess({ openBuyerAccess: true, buyerForJob: candidate => candidate === jobId ? buyerKey.address : null }),
     agreementAnchor: { source: 'settlement-profile/agreement-readback', readAgreement: refuse('readAgreement') },
     nativeArtifactAnchor: { writer: sellerKey.claim, publish: refuse('publish'), readRetained: refuse('readRetained'), verifyReceipt: refuse('verifyReceipt') },
-    deliverySchemaVerifier: { schemaUrl: listing.offering.deliverable.schemaUrl, verify: refuse('verifyDeliverySchema') },
-    deliverableProducer: () => { reached.push('deliverableProducer'); throw new Error('not reached'); },
+    deliverySchemaVerifier: { schemaUrl: listing.offering.deliverable.schemaUrl, verify: () => ({ disposition: 'valid' }) },
+    deliverableProducer: ({ agreement, listing: currentListing, settlementId }) => {
+      const value = { jobId: agreement.jobId, agreementHash: core.contentHash(agreement), settlementId };
+      const target = currentListing.offering.deliverable.expectedSizeBytes;
+      if (typeof target === 'number') {
+        const extra = target - Buffer.byteLength(core.canonicalize(value), 'utf8');
+        if (extra === 5) value[''] = 0;
+        else if (extra >= 6) value[''] = 'a'.repeat(extra - 6);
+      }
+      return value;
+    },
     observeDemosTransfer: refuse('observeDemosTransfer'),
     railAuthority: steward.railAuthority(),
     sessionAdmission: admission.sessionAdmission,

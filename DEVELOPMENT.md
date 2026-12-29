@@ -10,7 +10,11 @@ of truth for scope. This file covers how to build, test, and lay out the code.
 ```bash
 npm install
 npm run conformance:sync   # pull DACS-Standard §14 vectors into vendor/ (pinned)
+npm cache add npm@11.19.0  # the release tests install this npm from npm's cache
 ```
+
+The install also fetches or builds the native `better-sqlite3` module; see the
+prerequisites in [`CONTRIBUTING.md`](./CONTRIBUTING.md#prerequisites).
 
 ## Commands
 
@@ -64,9 +68,10 @@ src/
   index.ts           public entry point (subpaths: see "exports" in package.json)
 packages/
   dacs-node/         Node.js host contracts and adapters (SQLite, Postgres)
-  dacs-client/       buyer purchase services (private, not published)
-  dacs-seller/       self-hosted seller kit with test authorities (private, not published)
+  dacs-client/       buyer purchase services (not yet published)
+  dacs-seller/       self-hosted seller kit with test authorities (not yet published)
   create-dacs-agent/ project generator
+  dev-workspace-links/ private member that only links the core into the workspace
 test/                one folder per src/ area, plus conformance/, integration/,
                      e2e/, package-consumer/ and scripts/
 scripts/

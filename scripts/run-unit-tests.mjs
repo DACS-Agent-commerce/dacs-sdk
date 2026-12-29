@@ -25,9 +25,12 @@ const scratch = mkdtempSync(join(tmpdir(), "dacs-unit-shard-"));
 const report = join(scratch, "vitest-report.json");
 let failed = false;
 try {
-  const npm = process.platform === "win32" ? "npm.cmd" : "npm";
-  const child = spawnSync(npm, [
-    "test", "--", "--reporter=default", "--reporter=json", `--outputFile.json=${report}`, ...files,
+  // Naming any reporter turns off the github-actions reporter Vitest adds by itself under GitHub Actions,
+  // so ask for it again there to keep failing tests annotated on the pull request.
+  const reporters = ["--reporter=default", "--reporter=json"];
+  if (process.env.GITHUB_ACTIONS === "true") reporters.push("--reporter=github-actions");
+  const child = spawnSync("npm", [
+    "test", "--", ...reporters, `--outputFile.json=${report}`, ...files,
   ], { cwd: unitDir, stdio: "inherit", env });
   if (child.error) throw child.error;
   if (child.status !== 0) {

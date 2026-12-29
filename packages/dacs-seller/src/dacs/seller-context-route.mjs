@@ -2,13 +2,14 @@
 // Admission reserves two writes. Pre-payment writes still require exact
 // seller approval. This is the kit's only context mode.
 import { identityBundleHash, isCanonicalClaimReference, isCanonicalJobId, isIdentityBundle, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as PATHS, admitPreAgreementRequest, admitWireRequestBody, inspectWireOperation, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as PATHS, admitPreAgreementRequest, admitWireRequestBody, inspectWireOperation, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { boundedCall } from './bounded-call.mjs';
 import { KitOperationGuardError, kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { addressForClaim, isCanonicalEd25519Signature } from './demos-claims.mjs';
 import { AGREEMENT_CONTEXT_SOURCE } from './agreement-context-consumer.mjs';
 import { DEM_RAIL, canonicalize, purchaseSupport, verifyComponent } from './listing.mjs';
+import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { listingPin } from './purchase-protocol.mjs';
 import { deepFreeze } from './seller-challenge-ledger.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
@@ -20,11 +21,11 @@ import { resumeContext } from './seller-context-recovery.mjs';
 import { createPlannedAgreementReader } from './seller-planned-agreement.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired } from './explicit-resume.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextChallengeScope, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
+import { GENERATED_AT_SKEW_MS } from './seller-proposal-time.mjs';
 
 // The deadline of each buyer-access and known-job callback (DC18).
 const POLICY_READ_TIMEOUT_MS = 10_000;
 // The seller's clock window for the buyer's generatedAt (seller-agent.mjs).
-const GENERATED_AT_SKEW_MS = 10 * 60 * 1000;
 
 // The challenge scope is the context scope without the bundle hash, which only the presentation carries.
 const CHALLENGE_SCOPE_KEYS = SELLER_CONTEXT_SCOPE_KEYS.filter((key) => key !== 'buyerBundleHash');
@@ -33,7 +34,7 @@ const record = (value) => value !== null && typeof value === 'object' && !Array.
 const keys = (value, expected) => record(value) && Object.keys(value).length === expected.length && expected.every((key) => Object.hasOwn(value, key));
 const same = (left, right) => { try { return canonicalize(left) === canonicalize(right); } catch { return false; } };
 const failureText = (error) => { try { return String(error?.message ?? error); } catch { return 'unreadable error'; } };
-const refuse = (code) => { throw new SellerTransportError(code, 409); };
+const refuse = (code, message = code) => { throw Object.assign(new SellerTransportError(code, 409), { message }); };
 function requireJobId(jobId) {
   if (!isCanonicalJobId(jobId)) refuse('peer_job_invalid');
 }
@@ -88,7 +89,8 @@ async function admittedUnlessStopped(admission, stopped) {
   }
 }
 
-function bundleAuthentic(bundle) {
+/** True when `bundle` is a one-claim identity bundle whose presenter signed its presentation with a canonical Ed25519 signature. */
+export function bundleAuthentic(bundle) {
   try {
     if (!isIdentityBundle(bundle) || bundle.claims.length !== 1 || bundle.claims[0].ref !== bundle.presentedBy) return false;
     const proof = bundle.presentation?.kind === 'per-claim' && bundle.presentation.signatures.find((entry) => entry.ref === bundle.presentedBy);
@@ -101,16 +103,17 @@ const PARTY_VET_NON_PASS = 'party_vet_non_pass';
 const VET_FAILURE_CLASSES = ['counterparty', 'permanent'];
 
 /**
- * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support` and the `now` clock). With a `bundleHash`
+ * A context scope against the host's own values (`seller`, Listing `pin`, purchase `support`, the `now` clock and `newOrdersUntil`, the
+ * last time an order may carry, from which its deadline counts). With a `bundleHash`
  * the scope must also carry it: the challenge scope has none. Returns the refusal code, or null when the scope is admissible.
  */
-function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now }) {
+export function scopeTermsProblem(scope, bundleHash, { seller, pin, support, now, newOrdersUntil }) {
   let wallet = null;
   try { wallet = addressForClaim(scope.buyer); } catch { /* refused below */ }
   if (scope.source !== AGREEMENT_CONTEXT_SOURCE || scope.wallet !== wallet || scope.seller !== seller || !same(scope.listingPin, pin)
       || (bundleHash !== null && scope.buyerBundleHash !== bundleHash) || scope.payee !== support.payee || !same(scope.price, support.price)
       || !same(scope.rail, { railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion })) return 'context_scope_invalid';
-  if (!Number.isSafeInteger(scope.generatedAt) || Math.abs(scope.generatedAt - now()) > GENERATED_AT_SKEW_MS) return 'context_generated_at';
+  if (!Number.isSafeInteger(scope.generatedAt) || Math.abs(scope.generatedAt - now()) > GENERATED_AT_SKEW_MS || scope.generatedAt > newOrdersUntil) return 'context_generated_at';
   return null;
 }
 
@@ -144,14 +147,14 @@ function challengeAttemptInput(request, body) {
 // The seller's route for the context challenge on the wire. Its policy ports are operator capabilities: callback deadlines throw a
 // SellerTransportError with the original cause, and invalid options throw a TypeError. The context step itself is
 // `createWireSellerContextRoute`.
-export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob = null, now = () => Date.now() }) {
+export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob = null, now = () => Date.now(), newOrdersUntil = Infinity }) {
   const support = purchaseSupport(listing);
   if (!support.supported || typeof assertBuyerAccess !== 'function' || (knownJob !== null && typeof knownJob !== 'function')) {
     throw new TypeError('the seller context route needs a supported Listing and buyer access');
   }
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing);
   // The challenge scope has no bundle hash; the transport has already bound the job and the buyer, so this checks the rest against the seller's own values.
-  const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now });
+  const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now, newOrdersUntil });
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
   return Object.freeze({
     path: PATHS.context,
@@ -160,10 +163,11 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
      * The challenge route on the wire (K1 issue steps 1-17, K2 for `contextChallenge`). `wire` is a `createWireContext` context
      * with its stop check; `input` is the raw request: `header`, `method`, `path`, the exact `rawBody` and its parsed `body`, and
      * `onOpened(request)`, called once the envelope is verified so that later refusals can be signed. No Agreement is needed and
-     * the wire journal is never written: the ledger's insert is the only write. Returns `{ sessionNonce, expiresAt }`. Throws the
+     * the wire journal is never written: the ledger's insert is the only write. An optional `onIssueWithin(answer, db)` runs inside
+     * the ledger's issue transaction, as the ledger's `issue` describes. Returns `{ sessionNonce, expiresAt }`. Throws the
      * refusal, a SellerTransportError or the wire's WireError, with its code, status and cause.
      */
-    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened }) => {
+    challengeOnWire: async (wire, { header, method, path, rawBody, body, onOpened, onIssueWithin }) => {
       const opened = await openWireRequest(wire, header, onOpened);
       const request = opened.payload;
       // K2 compares its route with the signed path as a fault of the host (`wire_input_invalid` 500): a request signed for another path is the peer's.
@@ -186,7 +190,7 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
         const current = await admittedUnlessStopped(admit(), wire.stopped);
-        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt));
+        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt), onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }
@@ -226,7 +230,10 @@ function providerOutcome(answer, scope) {
  * challenge it owns. A reservation refused after the acceptance, and a provider that fails by itself, end the accepted row (compensation
  * trigger a), which releases its hold and slot unless the effect evidence is undetermined; a provider stopped at the deadline or by `closeAttempts`
  * keeps the attempt open, and so does a failed provider whose job holds a withheld Vet CREATE (`provider.withheldVet`): that request is
- * answered the withheld answer (503 seller_stopped, cause explicit_resume_required). With `explicitResume` (createExplicitResume), the
+ * answered the withheld answer (503 seller_stopped, cause explicit_resume_required). A failed provider whose error carries `vetWriteUnknown: true`,
+ * as a Vet CREATE of it may have left and its outcome is not known, keeps the attempt open too: while the attempt's lease lasts, the same signed
+ * request goes on with that attempt as a recovery (below), which looks the CREATE up and never signs or sends it, or another in its place, again;
+ * the proof that it can never land ends the row as a failed start. With `explicitResume` (createExplicitResume), the
  * request's `resumeHeader` is used only by the recovery of an accepted admission: the provider's `resumeWithheldVet` may then send the
  * withheld Vet once, under the admitted scope hash, and a resume refused before it registered answers 503 seller_stopped with its
  * cause. A first contact, a stored or completed outcome ignore the header. Any other error after the reservation leaves the attempt open and answers `operation_uncertain`, or the 503
@@ -238,7 +245,7 @@ function providerOutcome(answer, scope) {
  * operation completed answers that outcome. One with an unfinished earlier attempt is refused `seller_effect_pending` (503) while that attempt's lease
  * lasts, and afterwards recovered by a new attempt (`resumeContext`): it works from the retained request, reads back the retained Vet records, completes
  * with what they prove or writes only the Vets still missing, and keeps the original hold and start. A recovery that cannot prove what is missing stays
- * open as `operation_uncertain` (503); neither a refused continuation nor a failed recovery ends the row. A row left running is ended by the
+ * open as `operation_uncertain` (503); neither a refused continuation nor a failed recovery ends the row, but for that proof. A row left running is ended by the
  * admission transaction's sweep instead: a direct request's once it is 5 minutes old, a delegated one's once its expiry plus the grace has passed,
  * and any at the host's startup.
  * A stored outcome is answered only after `revalidateContextOutcome({ jobId, outcome })` has read the retained records back through the
@@ -247,20 +254,24 @@ function providerOutcome(answer, scope) {
  * instance of each: the tuple is kept inside the acceptance, so the construction registers its hook before the first admission, and throws a
  * TypeError for a missing port, an unsupported Listing, a capacity of another store or a provider pinned to another seller presenter.
  */
-export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null }) {
+export function createWireSellerContextRoute({ listing, wire, store, ledger, admissionTransaction, coordinator, capacity, provider, assertBuyerAccess, knownJob, ready, stopped, now, monotonicNow, trackContextWork, explicitResume = null, newOrdersUntil = Infinity }) {
   const support = purchaseSupport(listing);
   const ports = [assertBuyerAccess, ready, stopped, now, monotonicNow, trackContextWork, wire?.admitPresentation, wire?.bindPlannedAgreementReader, coordinator?.reserveCoordinated, admissionTransaction?.begin, ledger?.attempt,
     provider?.resolveBuyer, provider?.bindRetainedScope];
   if (!support.supported || !ports.every((port) => typeof port === 'function') || (knownJob !== null && typeof knownJob !== 'function') || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('the wire context route needs a supported Listing, the wire, its stores, ports and provider, buyer access and clocks');
   }
-  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), terms = { seller, pin, support, now };
+  const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), terms = { seller, pin, support, now, newOrdersUntil };
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
   const running = new Set();
   // The refusals of a provider that failed by itself, not one that was stopped at the deadline or by `closeAttempts`.
   const failedProviders = new WeakSet();
+  // The open starts whose Vet write may have left with no known outcome, by job: the attempt that made it and its request's hash. Only this
+  // process continues them; a stopped one leaves the row to the startup sweep.
+  const openStarts = new Map();
   const { db, keepPurchaseProfileWithin } = sellerStoreInternals(store);
   admissionTransaction.addAcceptanceHook(({ jobId, purchaseProfile }) => keepPurchaseProfileWithin(jobId, purchaseProfile));
+  const sizeProblem = inlineDeliverySizeProblem(listing);
   const records = createSellerContextRecords({ listing, admission: admissionTransaction.admissionRecord, contextOutcome: completedContextOutcome(wire.journal, seller), acceptedPresentation: (nonce) => ledger.retained(nonce)?.accepted ?? null });
   const revalidateStored = createContextOutcomeRevalidation({ provider, retainedBody: records.retainedBody });
   const { sellerBundlePresentedBy } = provider.bindRetainedScope(records.completedScope);
@@ -301,7 +312,9 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
   // The nonce attempt: this caller owns the challenge until it accepts or fails it, or the presentation was already accepted
   // and the answer carries its retained `accepted` record, to continue from.
   function attemptChallenge(request, body) {
-    const input = challengeAttemptInput(request, body), result = ledger.attempt(input);
+    const input = challengeAttemptInput(request, body);
+    if (sizeProblem && !ledger.retained(input.nonce)?.accepted) refuse('unsupported_inline_delivery', sizeProblem);
+    const result = ledger.attempt(input);
     if (result.kind === 'refused') throw new SellerTransportError(result.code, result.status, { cause: result.cause });
     if (result.kind === 'continuation') return { accepted: result.accepted };
     return { owner: result.owner, nonce: input.nonce };
@@ -333,6 +346,18 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
     return row?.state === 'running' && row.rev === capability.rev;
   }
 
+  // Keeps the attempt of a start whose Vet write may have left, for the same request to go on with, and forgets those whose row has moved on.
+  function keepStart(request, capability) {
+    openStarts.set(request.jobId, { capability, requestHash: wireRequestHash(request) });
+    for (const [jobId, start] of openStarts) if (!holdsAttempt(jobId, start.capability)) openStarts.delete(jobId);
+  }
+  // The attempt an accepted `request` goes on with: the one kept for exactly this signed request while its row is still at that attempt, or
+  // null. It needs no reservation, as it holds its own, and it signs and sends nothing for the kept write.
+  function keptAttempt(request) {
+    const start = openStarts.get(request.jobId);
+    return start?.requestHash === wireRequestHash(request) && holdsAttempt(request.jobId, start.capability) ? start.capability : null;
+  }
+
   // The provider's work under the job's effect mutex, kept until the work has settled even when its answer was given at the deadline.
   // Resolves with the outcome once it is durable; rejects with what ended the work, an error after the reservation always being uncertain.
   // `recovering` runs the retained `body` as the recovery of an earlier attempt of an accepted admission (see `resumeContext`), with the
@@ -353,7 +378,7 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
         if (recovering && !holdsAttempt(jobId, capability)) throw new SellerTransportError('context_admission_closed', 409);
         attempt = createContextAttempt({ jobId, effect: capability.effect, capability, admissionTransaction, now, monotonicNow });
         running.add(attempt);
-        const run = attempt.run(recovering ? (options) => resumeContext(provider, body)({ ...options, admitResume, expectedAgreementHash }) : (options) => provider.resolveBuyer(body, options));
+        const run = attempt.run(recovering ? (options) => resumeContext(provider, body)({ ...options, admitResume, expectedAgreementHash, keptStart: openStarts.has(jobId) }) : (options) => provider.resolveBuyer(body, options));
         settled = run.settled;
         const result = await run.result.catch((error) => { failedOnItsOwn = !attempt.isClosed(); throw error; });
         const final = providerOutcome(result, body.scope);
@@ -392,6 +417,12 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       const admitted = await openRequest(input, (payload) => { request = payload; });
       const { body } = admitted;
       const challenge = attemptChallenge(request, body);
+      if (challenge.accepted !== undefined) {
+        const settledOutcome = await continueAccepted(request, admitted, challenge);
+        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
+      }
+      // Completed answers may replay; new and unfinished accepted attempts refuse before any Vet write.
+      if (sizeProblem) refuse('unsupported_inline_delivery', sizeProblem);
       if (challenge.accepted === undefined) {
         try { await admitFirstContact(request, admitted, challenge); } catch (error) {
           const { code, status } = refusalOf(error);
@@ -399,13 +430,13 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
           try { ledger.recordFailed(challenge.owner, challenge.nonce, code, status); } catch { /* the owner's record is retried at startup */ }
           throw error;
         }
-      } else {
-        const settledOutcome = await continueAccepted(request, admitted, challenge);
-        if (settledOutcome !== null) return { status: settledOutcome.status, text: settledOutcome.text, request };
       }
-      let capability;
+      // The same request of a kept start goes on with the attempt it holds, while the request is live; every other one reserves its own.
+      const kept = challenge.accepted === undefined ? null : keptAttempt(request);
+      if (kept !== null) expiryRecheck(now, request, admitted.delegationExpiresAt).assertStillLive();
+      let capability = kept;
       try {
-        capability = await admissionTransaction.reserveContext(request.jobId, (jobLease) => coordinator.reserveCoordinated({ checked: admitted, payload: request, route: request.path,
+        capability ??= await admissionTransaction.reserveContext(request.jobId, (jobLease) => coordinator.reserveCoordinated({ checked: admitted, payload: request, route: request.path,
           operationId: wireOperationId(request), paymentTx: null, keepProfile: wire.binding.profile, retainedWork: false }, { jobLease }));
       } catch (error) {
         // A resend never ends the job: an attempt of its own may be running it, or have settled it while this one waited, which is answered from its stored outcome.
@@ -423,16 +454,21 @@ export function createWireSellerContextRoute({ listing, wire, store, ledger, adm
       }
       if (typeof capability.complete !== 'function') throw new SellerTransportError('session_admission_unavailable', 503);
       // The recovery of an unfinished earlier attempt of an accepted admission works from the retained request, never from the retry's body.
-      const recovering = challenge.accepted !== undefined && capability.effect.state === 'recover';
+      const recovering = kept !== null || (challenge.accepted !== undefined && capability.effect.state === 'recover');
       const retained = recovering ? records.retainedBody(request.jobId) : null;
       if (recovering && retained === null) throw new SellerTransportError('operation_uncertain', 503, { cause: 'retained_context_missing' });
-      const resume = recovering ? recoveryResume(input, request, admitted, retained) : { admitResume: null, used: () => false };
+      const resume = recovering && kept === null ? recoveryResume(input, request, admitted, retained) : { admitResume: null, used: () => false };
       let final;
       try { final = await perform(capability, request.jobId, retained ?? body, recovering, resume.admitResume, resume.expectedAgreementHash); } catch (error) {
         // A recovery that failed on its own keeps its attempt open: the earlier attempt may have written, so it never ends the row. A
         // failed start whose job holds a withheld Vet keeps it too: only an explicit resume may still send that Vet, until the sweep.
         const withheld = !isResumeAnswer(error) && !resume.used() && await keepsWithheldVet(request.jobId);
-        if (failedProviders.has(error) && !recovering && !withheld) await endFailedStart(request.jobId);
+        // A start whose Vet write may have left with no known outcome keeps its attempt for the same request, until the proof that the write
+        // can never land ends it as a failed start.
+        const open = openStarts.has(request.jobId) || (failedProviders.has(error) && error.cause?.vetWriteUnknown === true);
+        const ends = failedProviders.has(error) && !withheld && (open ? error.vetWriteRefused === true : !recovering);
+        if (ends) await endFailedStart(request.jobId);
+        else if (open) keepStart(request, capability);
         throw withheld ? resumeRequired() : error;
       }
       return { status: final.status, text: final.text, request };

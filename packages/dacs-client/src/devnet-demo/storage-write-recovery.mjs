@@ -1,14 +1,11 @@
 // The source uses bounded JSON RPC replies, not SDK/Axios transport wrappers.
 // A success code alone cannot authorize recovery of an ambiguous submission.
-export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
+import { EXECUTION_WINDOW_BLOCKS, rpcEnvelope, storageWriteAbsentThrough, storageWriteAccountNonce } from '@kynesyslabs/dacs/substrate';
+import { broadcastTaken } from '../wallet/payload-helpers.mjs';
+import { executionWindow } from '../wallet/reference-block-window.mjs';
 
-export function rpcEnvelope(answer, result, extra) {
-  return answer!==null && typeof answer==='object' && !Array.isArray(answer)
-    && Object.keys(answer).length===4
-    && ['result','response','require_reply','extra'].every(key=>Object.hasOwn(answer,key))
-    && answer.result===result && answer.require_reply===false
-    && (typeof extra==='function'?extra(answer.extra):answer.extra===extra);
-}
+export { rpcEnvelope, storageWriteAccountNonce };
+export const STORAGE_WRITE_SUBMISSION_PROFILE = 'hash-or-validator-relay/v3';
 
 function exactFields(value, keys) {
   return value!==null && typeof value==='object' && !Array.isArray(value)
@@ -36,48 +33,22 @@ export function storageWriteIdentityMatches(block) {
 const blockNumber=value=>Number.isSafeInteger(value) && value>=0;
 
 export function classifyStorageWriteSubmission(answer, hash) {
-  const response=answer?.response;
-  const hashes=['hash','txHash'].filter(key=>Object.hasOwn(response ?? {},key));
-  const hashBound=rpcEnvelope(answer,200,null) && response!==null && typeof response==='object' && !Array.isArray(response)
-    && hashes.length>0 && Object.keys(response).length===hashes.length && hashes.every(key=>response[key]===hash);
-  // An older node that relays writes echoes no storage hash. Only its positively
-  // accepted relay reply qualifies without one; direct null replies and parked relays do not.
-  const relayAccepted=response?.message==='Transaction relayed to validators'
-    && Object.keys(response).length===1 && rpcEnvelope(answer,200,extra=>
-      extra!==null && typeof extra==='object' && !Array.isArray(extra)
-      && Object.keys(extra).length===1 && Object.hasOwn(extra,'confirmationBlock')
-      && Number.isSafeInteger(extra.confirmationBlock) && extra.confirmationBlock>=0);
-  // A current node admits the write to its own mempool and names the hash it took.
-  const mempoolAccepted=response===null && rpcEnvelope(answer,200,extra=>
-    exactFields(extra,['confirmationBlock','lastBlockNumber','published','hash','disposition'])
-    && extra.disposition==='mempool' && typeof hash==='string' && extra.hash===hash
-    && blockNumber(extra.confirmationBlock) && blockNumber(extra.lastBlockNumber) && typeof extra.published==='boolean');
   // In production mode a current node that is not a staked validator refuses
   // before its mempool and publication: nothing was submitted, and this node takes no writes.
   if(rpcEnvelope(answer,400,extra=>exactFields(extra,['error']) && extra.error==='NOT_A_VALIDATOR')
-    && exactFields(response,['message']) && typeof response.message==='string') return 'refused-not-validator';
-  return response?.success!==false
-    && !Object.hasOwn(response ?? {},'error') && (hashBound || relayAccepted || mempoolAccepted) ? 'accepted' : 'unknown';
+    && exactFields(answer.response,['message']) && typeof answer.response.message==='string') return 'refused-not-validator';
+  // Only a complete reply envelope can name a taken write here.
+  return rpcEnvelope(answer,200,()=>true) && broadcastTaken(answer,hash) ? 'accepted' : 'unknown';
 }
 
-// `referenceBlock` is the reference block R of the write's kept confirmation. The
-// node executes such a write only in block R+1 or R+2 (later it can only record
-// it as failed), so a current node's not-found answer proves absence only once it
-// has searched through R+2. An older relay node's not-found answer names no block. A
-// failed lookup never proves absence.
-export function storageWriteAbsent(status, transaction, referenceBlock) {
-  const notFound=(rpcEnvelope(transaction,400,null) && transaction.response==='error')
-    || (transaction?.response===null && rpcEnvelope(transaction,404,extra=>
-      exactFields(extra,['reason','checkedThroughBlock']) && extra.reason==='not_found'
-      && blockNumber(extra.checkedThroughBlock) && blockNumber(referenceBlock)
-      && referenceBlock<=Number.MAX_SAFE_INTEGER-2 && extra.checkedThroughBlock>=referenceBlock+2));
-  return rpcEnvelope(status,200,'') && status.response?.state==='unknown'
-    && Object.keys(status.response).length===1 && notFound;
-}
-
-export function storageWriteAccountNonce(value) {
-  return Number.isSafeInteger(value) && value>=0 ? value
-    : typeof value==='string' && /^(0|[1-9][0-9]*)$/.test(value) && Number.isSafeInteger(Number(value)) ? Number(value) : null;
+// A retry sends the same signed bytes. Even on a build without a last block,
+// a reply that names a search height must cover the full search window.
+// Releasing a reservation requires the separate saved proof.
+export function storageWriteAbsent(status, transaction, referenceBlock, signedReference = referenceBlock) {
+  const window = executionWindow() ?? EXECUTION_WINDOW_BLOCKS;
+  const reference = blockNumber(referenceBlock) && blockNumber(signedReference) ? Math.max(referenceBlock, signedReference) : null;
+  const through = reference !== null && reference <= Number.MAX_SAFE_INTEGER - window ? reference + window : undefined;
+  return storageWriteAbsentThrough(status, transaction, through);
 }
 
 // RPC authentication signs only the timestamp-bound header message. It never

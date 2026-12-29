@@ -45,7 +45,7 @@ function readOnlyJournal(records) {
 }
 
 // Runs `work(signal)` under one operation deadline. The deadline aborts `signal` and settles the call even if the work
-// ignores the abort; the timer is cleared when the work settles.
+// ignores the abort; work that settles on the abort itself is the answer. The timer is cleared when the work settles.
 function withOperationDeadline(work) {
   const controller = new AbortController();
   let timer;
@@ -53,7 +53,7 @@ function withOperationDeadline(work) {
     timer = setTimeout(() => {
       const timedOut = refusal('source-read-timeout');
       controller.abort(timedOut);
-      rejectDeadline(timedOut);
+      setImmediate(rejectDeadline, timedOut);
     }, SR2_OPERATION_MAX_MS);
   });
   return Promise.race([work(controller.signal), deadline]).finally(() => clearTimeout(timer));
@@ -68,10 +68,11 @@ function withOperationDeadline(work) {
  * Returns a frozen `{read, verifyReceipt}`. `read(logicalAddress, {expectedWriter, expectedArtifactKind,
  * expectedDeliveryBinding, signedProjection})` resolves the adapter's `present` or `absent` result. It rejects with
  * `DemosSr2Error`: `source-read-over-limit` for a program name over 256 characters, a native artifact over 64 KiB, a reply
- * over 1 MiB, an exhausted name index or retained records over their bound; `source-read-timeout` at a deadline; otherwise the
- * adapter's code (a contradiction keeps its mark) or `indeterminate`. Messages are fixed text. `verifyReceipt(input)` takes the
- * adapter's input and resolves `valid`, `invalid` or `indeterminate`: `invalid` with no node call for a program name over
- * 256 characters or a caller artifact that is not a JSON object of at most 64 KiB, and `indeterminate` at the deadline.
+ * over 1 MiB, an exhausted name index or retained records over their bound; `source-read-timeout` at a deadline, unless only other
+ * programs of the name were still being read beside the authenticated one that `signedProjection` names; otherwise the adapter's code
+ * (a contradiction keeps its mark) or `indeterminate`. Messages are fixed text. `verifyReceipt(input)` takes the adapter's input
+ * and resolves `valid`, `invalid` or `indeterminate`: `invalid` with no node call for a program name over 256 characters or a
+ * caller artifact that is not a JSON object of at most 64 KiB, and `indeterminate` at the deadline.
  *
  * Throws `DemosSr2Error` at construction: `source-held` for an unregistered source, `offline-only` for another endpoint,
  * `invalid` for a bad `timeoutMs` and `journal-required` for a journal without `records`.

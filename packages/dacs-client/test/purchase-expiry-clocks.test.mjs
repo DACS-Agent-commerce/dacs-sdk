@@ -7,7 +7,9 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/pur
 installPurchaseAdmissionHook();
 const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { createPurchaseService } = await import('../src/purchases.mjs');
-const { OFFLINE_AGREEMENT_MODE } = await import('../src/dacs/protocol-purchases.mjs');
+const { OFFLINE_AGREEMENT_MODE, OFFLINE_AGREEMENT_PROFILE } = await import('../src/dacs/protocol-purchases.mjs');
+const { NATIVE_AGREEMENT_PAYMENT } = await import('../src/dacs/native-agreement-payment-consumer.mjs');
+const { SELLER_SR2_PUBLIC_PROJECTION } = await import('../src/dacs/seller-sr2-agreement-consumer.mjs');
 const { createCoordinateStore } = await import('../src/dacs/wallet-transactions.mjs');
 const { createOperationStore } = await import('./helpers/purchase-integrity-operations.mjs');
 const { openDatabase, transaction, isUniqueViolation } = await import('./helpers/purchase-integrity-database.mjs');
@@ -35,7 +37,7 @@ function world(t, purchaseLimits = { maxUnpaidPerAccount: 1, maxUnpaidPerWallet:
     accounts: { listWallets: () => [{ address: WALLET }] }, now: () => Date.now() - 10 * MINUTE,
     config: { demAmountEncoding: 'os-string', publicOrigin: 'https://portal.invalid', purchaseLimits } });
   const open = (key, expiresAt) => ops.createIdempotent({ accountId: 'TEST-buyer', kind: 'purchase', idempotencyKey: key, request: {}, status: 'awaiting_approval',
-    terms: { buyer: { wallet: WALLET }, price }, termsHash: CHAIN, expiresAt: new Date(expiresAt).toISOString() });
+    terms: { buyer: { wallet: WALLET }, price, protocol: { profile: OFFLINE_AGREEMENT_PROFILE, nativePayment: NATIVE_AGREEMENT_PAYMENT, sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION } }, termsHash: CHAIN, expiresAt: new Date(expiresAt).toISOString() });
   return { db, ops, purchases, open };
 }
 

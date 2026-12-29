@@ -11,15 +11,22 @@ import {
   type DemosWriteJournal,
   type DemosWriteJournalRecord,
 } from "../../src/substrate/index.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
+import { nodeBroadcastAnswer } from "../helpers/node-transaction-answer.mjs";
 
-const WALLET = `0x${"ab".repeat(32)}`;
+const SIGNER = createTestEd25519Signer();
+const WALLET = SIGNER.address;
 const BROADCAST = "execute:broadcastTx";
 const ACCEPTED = { completion: "accepted", timeoutMs: 1_500, pollMs: 5 } as const;
 const WRITE_ONCE = { timeoutMs: 500, pollMs: 5 } as const;
 const servers: Server[] = [];
 
-/** 521 is answered with a `cf-ray` header, as a server that read the whole post may. */
-type Failure = 502 | 521 | "reset";
+/**
+ * 521 is answered with a `cf-ray` header, as a server that read the whole post may.
+ * 400 is the node's own RPC result, sent in a complete HTTP answer.
+ */
+type Failure = 400 | 502 | 521 | "reset";
 
 interface NodePost {
   key: string;
@@ -76,6 +83,23 @@ async function startNode(
         res.writeHead(521, { "cf-ray": "test-ray" }).end();
         return;
       }
+      if (failure === 400) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: 400, response: { message: "not taken" }, require_reply: false, extra: null }));
+        return;
+      }
+      // The proof reader checks the build before the height. The head is still at the signed block.
+      if (key === "nodeCall:getNetworkInfo" || key === "nodeCall:getLastBlockNumber") {
+        const response = key === "nodeCall:getNetworkInfo"
+          ? {
+              nodeVersion: { version: "1.0.0-rc.33" },
+              forks: { referenceBlockRoom10: { activated: true } },
+            }
+          : 42;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ result: 200, response, require_reply: false, extra: null }));
+        return;
+      }
       const reply = key === "execute:confirmTx"
         ? {
             result: 200,
@@ -83,7 +107,9 @@ async function startNode(
               data: { valid: true, transaction: { hash: content.data.hash } },
             },
           }
-        : key === "nodeCall:getTransactionStatus"
+        : key === "execute:broadcastTx"
+          ? nodeBroadcastAnswer(content.data.response.data.transaction.hash)
+          : key === "nodeCall:getTransactionStatus"
           ? { result: 200, response: { state: "included", blockNumber: 42 } }
           : key === "nodeCall:getChainIdentity"
             ? {
@@ -136,7 +162,8 @@ function unsentCause(error: AnchorWaitError): unknown {
  * demosdk's own transport. Signing and the inclusion reads are stubbed; the
  * node never reports the transaction, so a lost broadcast stays unknown.
  */
-async function makeAdapter(rpc: string) {
+async function makeAdapter(rpc: string, write?: { hash: string; referenceBlock: number }) {
+  const hash = write?.hash ?? "tx-write-once";
   const journal = createInMemoryDemosWriteJournal();
   const puts: DemosWriteJournalRecord[] = [];
   const writeJournal: DemosWriteJournal = {
@@ -155,8 +182,8 @@ async function makeAdapter(rpc: string) {
     chainIdentity: "test-chain",
     writeJournal,
   });
-  const raw = adapter.raw as any;
   await adapter.connect();
+  const raw = adapter.raw as any;
   raw.crypto = {
     ed25519KeyPair: { publicKey: new Uint8Array(32) },
     sign: vi.fn(async () => ({ signature: new Uint8Array(64) })),
@@ -168,18 +195,21 @@ async function makeAdapter(rpc: string) {
   });
   raw.storagePrograms.sign = vi.fn(
     async (payload: Record<string, unknown>, options?: { nonce?: number }) => ({
-      hash: "tx-write-once",
+      hash,
       content: {
         type: "storageProgram",
         from: WALLET,
         to: payload.storageAddress,
         nonce: options?.nonce,
+        ...(write && { reference_block: write.referenceBlock }),
         data: ["storageProgram", payload],
       },
+      signature: SIGNER.signHash(hash),
     }),
   );
   raw.nodeCall = vi.fn(async () => ({ state: "pending" }));
   raw.getTxByHash = vi.fn(async () => null);
+  fundDemosWallet(raw);
   return { adapter, puts };
 }
 
@@ -260,11 +290,10 @@ describe("DemosAdapter transaction posts", () => {
       expect(node.count("execute:broadcastTx")).toBe(0);
       expect(error).toMatchObject({
         code: "prepare-failed",
-        receipt: { state: "not-broadcast" },
+        receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
       });
-      expect(puts.map((record) => record.stage)).not.toContain(
-        "broadcast-intent",
-      );
+      // The node was given the signed write, so its entry holds the wallet.
+      expect(puts.map((record) => record.stage)).toEqual(["signed"]);
     },
   );
 
@@ -292,7 +321,7 @@ describe("DemosAdapter transaction posts", () => {
 });
 
 describe("DemosAdapter broadcasts that never reached the node", () => {
-  it("releases the wallet when the node refuses the broadcast connection, and sends the next write once", async () => {
+  it("holds an accepted-mode write after confirmation while the broadcast connection is refused", async () => {
     const node = await startNode({}, { downAfter: "execute:confirmTx" });
     const { adapter, puts } = await makeAdapter(node.url);
 
@@ -300,23 +329,28 @@ describe("DemosAdapter broadcasts that never reached the node", () => {
 
     expect(refused).toMatchObject({
       code: "broadcast-failed",
-      receipt: { state: "not-broadcast", txRef: "tx-write-once" },
+      receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
     });
+    expect(refused.message).toMatch(/was not broadcast after confirmation/);
     expect(unsentCause(refused)).toBe("ECONNREFUSED");
     expect(node.count(BROADCAST)).toBe(0);
-    expect(finalStages(puts)).toEqual(["canonical-failed"]);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
 
     await node.reopen();
-    const next = await adapter.anchorAndWait("after-refused", { value: 2 }, ACCEPTED);
+    adapter.raw.nodeCall = async (message) => message === "getTransactionStatus" ? { state: "unknown" } : 0;
+    const next = await acceptedError(adapter, "after-refused");
 
-    expect(next).toMatchObject({ state: "accepted", txRef: "tx-write-once" });
-    expect(node.count(BROADCAST)).toBe(1);
-    expect(finalStages(puts)).toEqual(["canonical-failed", "broadcast-intent"]);
-    // The refused write's nonce was never used, so the next write takes it.
+    expect(next).toMatchObject({
+      code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
+    });
+    expect(node.count("execute:confirmTx")).toBe(1);
+    expect(node.count(BROADCAST)).toBe(0);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
+    // Only the confirmed write has a reserved nonce.
     expect(new Set(puts.map((record) => record.nonce))).toEqual(new Set([1]));
   });
 
-  it("releases the wallet when the node refuses an included-mode broadcast connection", async () => {
+  it("holds an included-mode write after confirmation while the broadcast connection is refused", async () => {
     const node = await startNode({}, { downAfter: "execute:confirmTx" });
     const { adapter, puts } = await makeAdapter(node.url);
 
@@ -324,34 +358,78 @@ describe("DemosAdapter broadcasts that never reached the node", () => {
 
     expect(refused).toMatchObject({
       code: "broadcast-failed",
-      receipt: { state: "not-broadcast" },
+      receipt: { state: "broadcast-unknown" },
     });
+    expect(refused.message).toMatch(/was not broadcast after confirmation/);
     expect(unsentCause(refused)).toBe("ECONNREFUSED");
-    expect(finalStages(puts)).toEqual(["canonical-failed"]);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
 
     await node.reopen();
+    adapter.raw.nodeCall = async (message) => message === "getTransactionStatus" ? { state: "unknown" } : 0;
     const next = await anchorError(adapter, "after-refused-included");
 
-    expect(next).toMatchObject({ code: "timeout", receipt: { state: "accepted" } });
-    expect(node.count(BROADCAST)).toBe(1);
-    expect(finalStages(puts)).toEqual(["canonical-failed", "broadcast-intent"]);
+    expect(next).toMatchObject({
+      code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
+    });
+    expect(node.count("execute:confirmTx")).toBe(1);
+    expect(node.count(BROADCAST)).toBe(0);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
   });
 
-  it("releases the wallet when the node refuses a write-once broadcast connection", async () => {
+  it("holds a write-once record after confirmation while the broadcast connection is refused", async () => {
     const node = await startNode({}, { downAfter: "execute:confirmTx" });
     const { adapter, puts } = await makeAdapter(node.url);
 
     const refused = await writeOnceError(adapter, "refused-once");
 
     expect(refused).toMatchObject({ code: "broadcast-failed" });
-    expect(finalStages(puts)).toEqual(["canonical-failed"]);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
 
     await node.reopen();
-    await writeOnceError(adapter, "after-refused-once");
+    adapter.raw.nodeCall = async (message) => message === "getTransactionStatus" ? { state: "unknown" } : 0;
+    expect(await writeOnceError(adapter, "after-refused-once")).toMatchObject({
+      code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: "tx-write-once" },
+    });
 
-    expect(node.count(BROADCAST)).toBe(1);
-    expect(finalStages(puts)).toEqual(["canonical-failed", "broadcast-intent"]);
+    expect(node.count("execute:confirmTx")).toBe(1);
+    expect(node.count(BROADCAST)).toBe(0);
+    expect(finalStages(puts)).toEqual(["broadcast-intent"]);
   });
+
+  it.each([
+    ["accepted-mode", acceptedError],
+    ["included-mode", anchorError],
+    ["write-once", writeOnceError],
+  ] as const)(
+    "holds a confirmed %s write when the node answers 400 to its broadcast and does not know its hash",
+    async (_mode, write) => {
+      const node = await startNode({ [BROADCAST]: [400] });
+      const hash = "ab".repeat(32);
+      const { adapter, puts } = await makeAdapter(node.url, { hash, referenceBlock: 42 });
+      const { nodeCall } = adapter.raw;
+      adapter.raw.nodeCall = async (message, args) =>
+        message === "getTransactionStatus" ? { state: "unknown" } : nodeCall(message, args);
+
+      expect(await write(adapter, "answered-400")).toMatchObject({
+        code: "broadcast-failed", receipt: { txRef: hash },
+      });
+      expect(finalStages(puts)).toEqual(["broadcast-intent"]);
+
+      // The next write reads the first one back and waits for its proof before it signs.
+      const buildReads = node.count("nodeCall:getNetworkInfo");
+      const proofReads = node.count("nodeCall:getLastBlockNumber");
+      expect(await write(adapter, "after-answered-400")).toMatchObject({
+        code: "demos-write-unresolved", receipt: { state: "broadcast-unknown", txRef: hash },
+      });
+      expect(node.count("nodeCall:getNetworkInfo")).toBe(buildReads + 1);
+      expect(node.count("nodeCall:getLastBlockNumber")).toBe(proofReads + 1);
+      expect(adapter.raw.storagePrograms.sign).toHaveBeenCalledTimes(1);
+      expect(node.count("execute:confirmTx")).toBe(1);
+      expect(node.count(BROADCAST)).toBe(1);
+      expect(finalStages(puts)).toEqual(["broadcast-intent"]);
+      expect(puts.some((record) => record.failureProof !== undefined)).toBe(false);
+    },
+  );
 
   it.each<Failure>([502, 521, "reset"])(
     "keeps an accepted-mode write unresolved when the node answers %s to its broadcast",

@@ -61,12 +61,12 @@ const CHECKED_BLOCK = 1;
 /**
  * A journal that approves ahead over the stand-in wallet chain `wallet` (payment-evidence-wallet-chain.mjs), at `path`: each ask
  * answers a hold, each send records its hash in `wallet.chain.sent` (after `onSend(txHash)`), and the reads answer the chain
- * with a nonce snapshot and a complete absence index through the same block. Unlike the client adapter, these reads can prove
- * that a kept CREATE whose nonce another write took will never execute, so the journal supersedes it.
+ * with a nonce snapshot and a complete absence index through the same block. After `wallet.proveOver(txHash)` they answer that this
+ * kept CREATE can never be executed, so the journal supersedes it. `now` is the journal's clock.
  */
-export function approvingChainJournal(path, wallet, { onSend = () => {} } = {}) {
+export function approvingChainJournal(path, wallet, { onSend = () => {}, now } = {}) {
   const ask = async () => ({ approval: { revision: () => 'TEST-hold', release: async () => ({ released: true }) } });
-  return createPaymentEvidenceWalletJournal({ path, approveAhead: ask, approveSendAhead: ask, signCreate: (input) => wallet.signCreate(input),
+  return createPaymentEvidenceWalletJournal({ path, now, approveAhead: ask, approveSendAhead: ask, signCreate: (input) => wallet.signCreate(input),
     broadcast: async ({ txHash }) => {
       onSend(txHash);
       wallet.chain.sent = [...(wallet.chain.sent ?? []), txHash];
@@ -74,7 +74,7 @@ export function approvingChainJournal(path, wallet, { onSend = () => {} } = {}) 
       return { status: 'accepted', txHash };
     },
     readAccountNonce: async () => ({ nonce: wallet.accountNonce(), blockHeight: CHECKED_BLOCK }),
-    readTransactionState: async ({ txHash }) => ({ state: wallet.transactionState(txHash), checkedThroughBlock: CHECKED_BLOCK }) });
+    readTransactionState: async ({ txHash }) => wallet.readState(txHash, CHECKED_BLOCK) });
 }
 
 /**

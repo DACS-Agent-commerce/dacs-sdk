@@ -1,5 +1,6 @@
 // The flip protocol's rules for harness-index.json (K12 section 1), as a check over an index value so the meta-test can also run it on synthetic indexes.
 import { canonicalize, contentHash } from '@kynesyslabs/dacs';
+import { isRecord } from '../../packages/dacs-client/src/dacs/chain.mjs';
 import { deliverableAddress } from '../../packages/dacs-client/src/dacs/purchase-protocol.mjs';
 import { isDevnetPurchasedReport } from '../../packages/dacs-client/src/devnet-demo/deliverable.mjs';
 
@@ -18,7 +19,6 @@ const HASH = /^[0-9a-f]{64}$/;
 
 const extraMembers = (value, allowed) => Object.keys(value).filter((key) => !allowed.includes(key));
 const isCount = (value) => Number.isInteger(value) && value >= 0;
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const isIdentifier = (value) => typeof value === 'string' && value.length > 0 && value.trim() === value;
 
 function currentProblems(entry) {

@@ -32,7 +32,8 @@ vi.mock("@kynesyslabs/demosdk/websdk", () => ({
     readonly connect = demosSdk.connect;
     readonly connectWallet = demosSdk.connectWallet;
     readonly getNetworkInfo = demosSdk.getNetworkInfo;
-    readonly nodeCall = vi.fn();
+    readonly nodeCall = (message: string) =>
+      message === "getNetworkInfo" ? demosSdk.getNetworkInfo() : undefined;
     readonly transfer = demosSdk.transfer;
     readonly waitForNonce = vi.fn();
 
@@ -1075,7 +1076,11 @@ describe("pay-DEM registry dispatch requires a prepared-transfer journal unless 
     mocks.createPayDemRail.mockReset().mockImplementation(actual.createPayDemRail);
     mocks.payDemSettle.mockReset().mockImplementation(actual.payDemSettle);
     demosSdk.getNetworkInfo.mockReset().mockResolvedValue({
-      forks: { osDenomination: { activated: true } },
+      forks: {
+        osDenomination: { activationHeight: 0, activated: true, currentHeight: 198175 },
+        signatureDomain: { activationHeight: null, activated: false, currentHeight: 198175 },
+      },
+      chainId: 1,
     });
     demosSdk.transfer.mockReset().mockRejectedValue(signingReached);
     demosSdk.connect.mockClear();

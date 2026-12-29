@@ -64,10 +64,11 @@ artifact `dacs-registry-container-275d856a1bbea2de6f666c069878277b23544ff1`:
   violation of the registry-only allowlist: each installed lock entry must
   resolve to a tarball under the run's registry with an integrity, and every
   dependency spec must be a version, range, tag or `npm:` alias.
-- `engineViolations`: 16 non-optional packages of the sigstore 5 chain
+- `engineViolations`: non-optional packages of the sigstore 5 chain
   (demosdk → sigstore → @sigstore/sign → make-fetch-happen → ...) require
   Node `^22.22.2 || ^24.15.0 || >=26.0.0`, which that run's Node 20 consumer
-  container did not meet. `--engine-strict` reports only the first. The disposition
+  container did not meet. The JSON lists each one, with those added from later
+  runs. `--engine-strict` reports only the first. The disposition
   lists them all from the generated lock: it tests every non-optional
   package's `engines.node` and `engines.npm` against the consumer
   container's recorded Node and npm versions, as npm's EBADENGINE check does.
@@ -142,8 +143,9 @@ the version and integrity its source run observed, and matching uses them:
   integrity. The pqcrypto image finding therefore matches only the
   exact recorded manifest version `1.0.01`; another manifest version is
   unlisted even at the same package name and location.
-- SBOM findings match one `npm sbom` line with the installed and required
-  versions elided after `invalid:`/`extraneous:` and `required by`. Only these
+- SBOM findings match one `npm sbom` line with the installed version elided
+  after `invalid:`/`extraneous:` and the dependent package's version elided
+  after `required by`. Any required range in the line is retained. Only these
   rules ignore installed versions. An npm alias such as
   `@ton/core@npm:other@1.0.0` installs another package under the recorded
   name, so its version is not elided and the line is unlisted.

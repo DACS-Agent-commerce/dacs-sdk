@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { canonicalize } from '@kynesyslabs/dacs';
 import * as wire from '@kynesyslabs/dacs/wire';
-import { world, purchase, JOB, PUBLIC_ENDPOINT, validReceipt } from './wire-client-fixture.mjs';
+import { world, purchase, JOB, PUBLIC_ENDPOINT, T0, validReceipt } from './wire-client-fixture.mjs';
 import { committedPurchase } from './wire-committed-purchase.mjs';
 import { contextScope } from '../../../../test/kit-client/fixtures.mjs';
 import { fetchClient } from './seller-https-rig.mjs';
@@ -9,6 +9,7 @@ const { createSellerRequestRecords } = await import('../../src/dacs/protocol-pur
 const { createSqlitePurchaseStore } = await import('../../src/seams/purchase-store-not-wired.mjs');
 const { createHostStop } = await import('../../src/host-stop.mjs');
 const { createSellerHttpsClient } = await import('../../src/dacs/seller-http.mjs');
+const { createPurchaseService } = await import('../../src/purchases.mjs');
 const clientOverFetch = fetchClient(createSellerHttpsClient);
 
 export const PATHS = wire.DACS_SELLER_HTTP_PATHS;
@@ -17,19 +18,42 @@ const READS = new Set([PATHS.state, PATHS.bundleBuyerCopy]);
 export const STORED_PATHS = Object.values(PATHS).filter(path => !READS.has(path));
 export const errorCode = code => error => error.code === code;
 
+/** The seller suspension recorded on the stored world's purchase, or undefined. */
+export const suspension = s => s.p.get().state.protocol.sellerSuspension;
+
 /**
- * A purchase row with a retained Agreement plan, the real wire authentication and an in-process seller that
+ * The purchase service over the stored world `s` and the real public protocol object (or `protocol`), which supplies
+ * admission and the request guards. Returns `{ service, counters, request }`: `counters.broadcasts` counts chain
+ * broadcasts, and `request` names the purchase, its handoff token and the current suspension's id.
+ */
+export function reader(s, protocol = s.p.service) {
+  s.p.db.prepare('UPDATE operations SET handoff_expires_at = expires_at WHERE id = ?').run(s.p.op.id);
+  const counters = { broadcasts: 0 };
+  const service = createPurchaseService({ db: s.p.db, ops: s.p.ops, coordinates: { get: () => null }, protocol,
+    chain: { broadcastTransaction() { counters.broadcasts++; } }, config: {}, store: createSqlitePurchaseStore(), now: () => s.w.state.time, purposes: { APPROVE_PURCHASE: 'TEST-approve' } });
+  return { service, counters, request: { accountId: s.p.op.accountId, operationId: s.p.op.id, token: s.p.ops.handoffTokenFor(s.p.op.id), resumeSuspensionId: suspension(s)?.id } };
+}
+
+/**
+ * A purchase row with a retained Agreement plan, the test wire authentication and an in-process seller that
  * signs with the wire's `signWireResponse`. `clock` is injected, and `advance(ms)` moves it and the purchase clock.
  * `records(holder, transaction, hostStop, readbackReplay)` and `client({ readbackReplay: true })` make the request records of a
- * readback replay, which may send a held route's stored bytes again.
+ * readback replay, which may send a held route's stored bytes again. `listingValidity`, when given, is the signed Listing's window,
+ * and `effectClock` the effect boundary's clock. `delegated` gives the purchase the transport's delegated resolver and the saved
+ * session capability, wallet-signed delegation and begin scope a delegated command needs. `walletJournal` is a paid purchase's wallet journal.
  */
-export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, sessionSignerFor } = {}) {
-  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT });
-  const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt });
-  const p = await purchase(t, w, { status, paid, configureTerms, ...(sessionSignerFor ? { sessionSignerFor } : {}), signedListing: paid ? made.listing : undefined, protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true } } });
+export async function storedWorld(t, { stage = 'agreement-signing', accepted = true, status = 'agreement_pending', paid = false, configureTerms, listingValidity, effectClock, delegated = false, walletJournal } = {}) {
+  const made = await committedPurchase({ jobId: JOB, publicEndpoint: PUBLIC_ENDPOINT, ...(listingValidity ? { validity: listingValidity } : {}) });
+  const w = await world(t, { pin: made.pin, agreementHash: made.agreementHash, readCommitmentReceipt: validReceipt, effectClock });
+  const delegatedPatch = delegated ? { sessionCommandCapability: { token: 'TEST-session-capability', scope: {}, generation: 1, expiresAt: T0 + 1_800_000 },
+    sessionDelegation: w.delegation, sessionBegin: { scope: { jobId: JOB, buyer: w.buyer.claim, seller: w.seller.claim, listingPin: w.pin,
+      contextScopeHash: 'c'.repeat(64), agreementHash: null, route: '/dacs/v1/sessions/begin', expiresAt: T0 + 1_800_000 } } } : {};
+  const p = await purchase(t, w, { status, paid, configureTerms, walletJournal, signedListing: paid ? made.listing : undefined,
+    ...(delegated ? { delegatedCommandsFor: (operation, approval) => ({ endpoint: w.publicEndpoint, approval }) } : {}),
+    protocolPatch: { stage, ...(accepted ? { planned: { draft: made.agreement } } : {}), paymentEvidence: { retained: true }, ...delegatedPatch } });
   const bytes = value => Buffer.from(canonicalize(value));
   const evidence = async () => ({ commitment: bytes(made.anchored), agreement: bytes(made.agreement), signedListing: bytes(made.listing) });
-  const auth = w.createSellerWireAuthentication({ ...w.options, evidence });
+  const auth = w.signedPeerAuthentication({ ...w.options, evidence });
   const { transaction } = createSqlitePurchaseStore();
   let current = p.get(), time = 0;
   const holder = { get: () => current, set: next => { current = next; } };
@@ -46,7 +70,7 @@ export async function storedWorld(t, { stage = 'agreement-signing', accepted = t
   // `stopped` gives the client the host stop check on its request records and its wire signer, as the protocol factory does.
   const client = ({ respond = init => reply(init), stopped, readbackReplay = false, requestRecords = records(holder, transaction, createHostStop(stopped), readbackReplay), ...options } = {}) => clientOverFetch({
     url: PUBLIC_ENDPOINT, requestRecords, clock, commitOnSignature: true,
-    authentication: stopped ? w.createSellerWireAuthentication({ ...w.options, evidence, assertNotStopped: requestRecords.assertNotStopped }) : auth,
+    authentication: stopped ? w.signedPeerAuthentication({ ...w.options, evidence, assertNotStopped: requestRecords.assertNotStopped }) : auth,
     fetchImpl: async (_url, init) => { fetches.push(init); return respond(init); }, ...options
   });
   const patch = (protocol = {}, nextStatus = p.get().status) => {

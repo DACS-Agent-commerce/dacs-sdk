@@ -116,6 +116,7 @@ test('restart refuses a retained vetted session with no exact, job-bound, verifi
  for(const [checkpoint,pattern] of [
   [null,/no exact buyer and seller Vet checkpoint/],
   [{buyer:null,seller:null},/not an exact signed record reference/],
+  [{buyer:{...vetRef(JOB,buyer.claim,seller.claim),contentHash:'B'.repeat(64)},seller:vetRef(JOB,seller.claim,buyer.claim)},/not an exact signed record reference/],
   [{buyer:vetRef('01J8N4YV7YVYQ4DB7M8T4C7W0C',buyer.claim,seller.claim),seller:vetRef(JOB,seller.claim,buyer.claim)},/canonical composite address/],
   [{buyer:vetRef(JOB,buyer.claim,buyer.claim),seller:vetRef(JOB,seller.claim,buyer.claim)},/signed by its counterparty verifier/],
  ]) {

@@ -1,0 +1,190 @@
+{
+  "recording": {
+    "capturedAt": "2026-12-22",
+    "node": {
+      "version": "0.9.9 RC",
+      "commit": "<stabilisation>e6af8f4023fa4e77f482503dae97f1ca00834bf9"
+    },
+    "nodes": [
+      "https://demosnode.discus.sh",
+      "https://node3.demos.sh"
+    ],
+    "values": "the `response` member of each nodeCall answer, the same from both nodes; listRowContent is the `content` text of this transaction's getTransactions row: the signed content with the transaction's own hash in gcr_edits",
+    "scrubbed": []
+  },
+  "reads": {
+    "getTransactionStatus": {
+      "state": "included",
+      "blockNumber": 193149
+    },
+    "getTxByHash": {
+      "content": {
+        "type": "native",
+        "from": "0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973",
+        "to": "0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165",
+        "from_ed25519_address": "0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973",
+        "amount": 1000000000,
+        "nonce": "1",
+        "timestamp": "1797524941736",
+        "transaction_fee": {
+          "network_fee": 1000000000,
+          "rpc_fee": 1000000000,
+          "additional_fee": 0,
+          "rpc_address": null
+        },
+        "data": [
+          "native",
+          {
+            "nativeOperation": "send",
+            "args": [
+              "0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165",
+              "1000000000"
+            ]
+          }
+        ],
+        "gcr_edits": [
+          {
+            "type": "balance",
+            "operation": "remove",
+            "isRollback": false,
+            "account": "0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973",
+            "txhash": "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434",
+            "amount": "1000000000"
+          },
+          {
+            "type": "balance",
+            "operation": "add",
+            "isRollback": false,
+            "account": "0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165",
+            "txhash": "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434",
+            "amount": "1000000000"
+          },
+          {
+            "type": "balance",
+            "account": "0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973",
+            "operation": "remove",
+            "amount": "1000000000",
+            "txhash": "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434",
+            "isRollback": false
+          },
+          {
+            "type": "nonce",
+            "operation": "add",
+            "account": "0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973",
+            "amount": 1,
+            "txhash": "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434",
+            "isRollback": false
+          }
+        ]
+      },
+      "signature": {
+        "type": "ed25519",
+        "data": "0xdcde1cd168b6c2e02894f1190c78c44803ba5858a5c9a272da17edc670dd0a5314dde87395d05e00f08c13aebe54f52b374a96e4109d8b922f388a1d9094c607"
+      },
+      "ed25519_signature": null,
+      "hash": "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434",
+      "status": "confirmed",
+      "blockNumber": 193149,
+      "attrs": {
+        "reference_block": 193147
+      }
+    },
+    "getBlockByNumber": {
+      "id": 193154,
+      "number": 193149,
+      "hash": "46df8bfb784cac174b86441d11aedcdc58de084f7b5f9a2a065c67015ccc0d61",
+      "content": {
+        "ordered_transactions": [
+          "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434"
+        ],
+        "encrypted_transactions_hashes": {},
+        "per_address_transactions": {},
+        "web2data": {},
+        "previousHash": "f149686e7bd205cfe171ac96202736bb83d8e43a7475ec90f28f171a12db97ed",
+        "timestamp": 1797525044,
+        "l2ps_partecipating_nodes": {},
+        "l2ps_banned_nodes": {},
+        "native_tables_hashes": {
+          "native_subnets_txs": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945",
+          "native_tlsnotary": "4f53cda18c2baa0c0354bb5f9a3ecbe5ed12ab4d8e11ba873c2f11161202b945"
+        }
+      },
+      "status": "confirmed",
+      "proposer": "c2c4d81c43f1f4516680387691386d55879a5ec7f408d065a9a5bf3b07bdc009",
+      "next_proposer": "86b86df08df4cee6b0e76a08acb7951cc51eac7da87391920b1529cb1d9c33ce",
+      "validation_data": {
+        "signatures": {
+          "0x24c664d9ef529f798e979357c6a7a01088226eefe05cfdb77fb42841f771e156": "0x3086ab0d2dd8486fd446ccd79493bd1b69c04517e458e94b68294c56e29800b64dbc3fc7c2cd3446ef09d9e862c44a9a8d78f232532c793f9c11e6f5cc85dc00",
+          "0xe82018bdc6e2fb3a2f422e3a1ac1e37c34e67c5092094c11a723d0fbb3049e34": "0x15483524c7bfc86cc42cc587dcb8a83460ad003bd18cf21bd2e2539e2f2e75fc587bbc0496f030747ba2a05785182ba6e7ac510bd8dea2970183d67b9adb690f",
+          "0x95cbd7147cf09dc46d91cd6ae8f2912ae0f597fac9c61d0b0c347a46374af80f": "0x51e14e46d768502bf2d5301ae418074c994a484cad0da79826ef467f0eaad624991a84fe7e58bbf86cd2d492ef376d33e51492b2062adbfa8fcedefeb657290b",
+          "0x9c64cb7c902d9f100a4fd39f7d084da82abbdc18bd087c5f8df4794631dfb63f": "0x065c366cc105fb2c79e3c0d34267556c373167f413df5f07eb327fa0b50b7f9b99ec66ae5ffc93728b1ccebb1685f7cc55c11950d9e33a296c5342c8030d4c0d",
+          "0xf5abbb44e3ef6e0ca3318f196dd79e096e96cddb84671bf53a73b341cd07d208": "0x1003537bba6d13418318b79a39c03c36b73ab66aef0f7fc82cd954a783238f9537bde896a597d832b0936f99cd1f71eb2384a469a7461615c85c4b95b088ec0e",
+          "0x8569015e374d1dce8f4b972805eda2fccbce00553b876845e38b296de1dec1fd": "0x476f26d7ff72dabf0f1819d63dd49b0f95ba9317ac1a73bc99b8fd321dde56980c2331c16bf8587b5275539ee7c3c642581ac2bb4a11ab9d12cd578a9bcd7a03",
+          "0xdad5ae081825bcf93353bb76157ae8368c33fee6fc0f692b85155bb37e4ae0ab": "0x549a4de9bb2292c1999dd51732c785cbd1a9ad3cf47ba85853841891268ead7d0ce9374eb5e3eb222d29a22a27b7eb6aec0972509b259a5844d41410c7259104",
+          "0x765ccff781f21af0d2d6fc86b600dff9eac519358ff0846cb527efddbb0f238c": "0xfe847dafce7f3818181951f9ddaeaab3a1941e0c4e63ed5d66f01782e19088d080c4482be29209e4691ab850d619307a8877037d7b5adf7d9d7c547aebc8f306",
+          "0xa0cf8bbac4d4d7bb1b7a8833e7fcb75da4a740023d5e57951050947acc57f66d": "0x9db60f0c1936541b41e9664cdb5d2be63b8a0093dc09e23495ebc2fb524a289a7fb9892e6bec012c213b6d3702ba2381eb33575a36245b6d850c2d01425c8902",
+          "0x4a8af07a6928fc4b10771153bdd1f629a47a64f778ce3dfd38d192d744410e63": "0x6c8d889b677c859bac168522e92b8ab457f0b34e7877fd2239932d7975f19791d29e10561b76cfe2b115ea19a502cc8cdc92b5125cfbbb31e205c4953eaced0b"
+        }
+      },
+      "attrs": {
+        "gcrAppliedTxs": [
+          "0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434"
+        ],
+        "gcrAppliedTxCount": 1,
+        "gcrAppliedTxsHash": "b9cd04dda586170b04ff160895bfa3359d7dbfc2cacb1452e090a75108359a4f"
+      }
+    },
+    "getNetworkInfo": {
+      "forks": {
+        "osDenomination": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198175
+        },
+        "gasFeeSeparation": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198175
+        },
+        "nonceEnforcement": {
+          "activationHeight": 0,
+          "activated": true,
+          "currentHeight": 198175
+        },
+        "signatureDomain": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198175
+        },
+        "web2ProofBinding": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198175
+        },
+        "tlsnProofEnforcement": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198175
+        },
+        "atomicWork": {
+          "activationHeight": null,
+          "activated": false,
+          "currentHeight": 198175
+        }
+      },
+      "forkScheduleDigest": "5cd8e3f046942f2b348e078f049f9aa80fe9824a43fe68b6b7bb129b427ee825",
+      "chainId": 1,
+      "nodeVersion": {
+        "name": "demos-node-software",
+        "version": "0.9.8",
+        "commit": "e6af8f4023fa4e77f482503dae97f1ca00834bf9",
+        "commitShort": "e6af8f4",
+        "commitMessage": "fix secretary manage instances cleanup",
+        "branch": "stabilisation",
+        "dirty": true,
+        "builtAt": "2026-10-23T13:00:29Z"
+      }
+    }
+  },
+  "listRowContent": "{\"type\":\"native\",\"from\":\"0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973\",\"to\":\"0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165\",\"amount\":\"1000000000\",\"data\":[\"native\",{\"nativeOperation\":\"send\",\"args\":[\"0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165\",\"1000000000\"]}],\"nonce\":1,\"timestamp\":1797524941736,\"transaction_fee\":{\"network_fee\":\"1000000000\",\"rpc_fee\":\"1000000000\",\"additional_fee\":\"0\",\"rpc_address\":null},\"from_ed25519_address\":\"0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973\",\"gcr_edits\":[{\"type\":\"balance\",\"operation\":\"remove\",\"isRollback\":false,\"account\":\"0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973\",\"txhash\":\"0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434\",\"amount\":\"1000000000\"},{\"type\":\"balance\",\"operation\":\"add\",\"isRollback\":false,\"account\":\"0x59c6f1b855c27ec23e79b630f45335ec6da22787bc58dd6d9f75d5c10c0e3165\",\"txhash\":\"0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434\",\"amount\":\"1000000000\"},{\"type\":\"balance\",\"account\":\"0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973\",\"operation\":\"remove\",\"amount\":\"1000000000\",\"txhash\":\"0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434\",\"isRollback\":false},{\"type\":\"nonce\",\"operation\":\"add\",\"account\":\"0xb3369d4043db5f46389c97aed981a327f5d1c49fc381669278298f7d3c841973\",\"amount\":1,\"txhash\":\"0aebce466fdd06a3117ca611dcfc0b238b554f77082bfa9405ddb9d0d072f434\",\"isRollback\":false}],\"reference_block\":193147}"
+}

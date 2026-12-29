@@ -6,6 +6,12 @@ export type DemosWriteKind = "mutable" | "immutable" | "native-transfer";
 export type DemosWriteOperation = "create" | "update";
 export type DemosWriteJournalOperation = DemosWriteOperation | "transfer";
 
+/**
+ * How far a write got. `prepared`, `signed` and `broadcast-intent` each mean that
+ * the node may have the signed transaction. A `canonical-failed` storage write
+ * needs a saved proof. Native transfers wait for execution. A record without
+ * a `txRef` holds the wallet for an operator.
+ */
 export type DemosWriteStage =
   | "prepared"
   | "signed"
@@ -45,7 +51,10 @@ export interface DemosNativeTransferJournalBinding {
   settlementKey?: string;
 }
 
-/** Per-write and aggregate fee reservation retained before an anchor broadcast. */
+/**
+ * Per-write and aggregate fee reservation of an anchor write. `reservedFeeOs` is
+ * the per-write maximum until the node confirms the fee.
+ */
 export interface DemosWriteFeeBudgetReservation {
   budgetId: string;
   maximumPerWriteFeeOs: string;
@@ -70,6 +79,22 @@ export interface DemosWriteJournalRecord {
   /** Canonical portable encoding of the signed Demos transaction envelope. */
   signedTransaction?: string;
   signedTransactionHash?: string;
+  /** Highest reference block named by confirmation. Null means named but unreadable. */
+  confirmedReference?: number | null;
+  /** Saved under the wallet lease before checking the complete execution window. */
+  closingBlock?: { number: number; hash: string };
+  /** Exact node version observed at closing. Older records have none. */
+  closingBuild?: string;
+  /** Last checked block before the closing block, with any listing in the checked range. */
+  proofProgress?: {
+    number: number;
+    hash: string;
+    listed: number | null;
+    head: number;
+    build: string;
+    binding: string;
+  };
+  failureProof?: { kind: "not-sent" | "never-executed"; binding: string };
   blockNumber?: number;
   blockHash?: string;
   blockTimestamp?: number;

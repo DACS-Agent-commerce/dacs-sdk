@@ -33,10 +33,10 @@ import { boundedCall, isBoundedCallTimeout } from '../src/dacs/bounded-call.mjs'
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore as createUnboundTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { createSellerTransportStore } from './helpers/bound-transport-store.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const HOST_URL = new URL('../src/host.mjs', import.meta.url);
 const PACKAGE_DIRECTORY = fileURLToPath(new URL('../', import.meta.url));
-const GUARD_FIXTURE = 'kit-guard-fixture.mjs';
 const MARKER_FILE = 'kit-format.json';
 const STATE_ENTRIES = ['seller', 'transport', 'wire-journal'];
 const JOURNAL_DIRECTORY = 'wire-journal';
@@ -322,6 +322,12 @@ test('host start releases the open slots of a finished session once, starts with
   withCapacity((capacity, { transaction }) => {
     for (const id of [finished, live]) transaction(() => capacity.allocateWithin({ jobId: id, buyer: claim('buyer'), seller: claim('seller'), listingPin: { listingId: 'host-listing', version: 1, contentHash: derive('listing') } }));
   });
+  // An admission saves the order's owner before its slots are allotted.
+  const owners = new DatabaseSync(f.path(STORE_FILE));
+  try {
+    for (const id of [finished, live]) owners.prepare('INSERT INTO kit_job_owners(job, buyer, seller, pin) VALUES (?, ?, ?, ?)')
+      .run(id, claim('buyer'), claim('seller'), canonicalize({ listingId: 'host-listing', version: 1, contentHash: derive('listing') }));
+  } finally { owners.close(); }
   const states = () => withCapacity((capacity) => Object.fromEntries(capacity.capacityReport().allocations.map((allocation) => [allocation.jobId, allocation.state])));
   assert.deepEqual(states(), { [finished]: 'live', [live]: 'live' });
   const contextSessionState = ({ jobId: id }) => (id === finished ? 'finalised' : null);
@@ -749,7 +755,7 @@ test('P10-T11 the host binds only the SDK\'s approved record; no option or envir
   assert.deepEqual(binding.profile, PROFILE);
 });
 
-test('P10-T14 with the shipped guard off, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
+test('P10-T14 with the guard re-held, start refuses before the binding read, the marker, the lock and the journal', async (t) => {
   const directory = realpathSync(mkdtempSync(join(tmpdir(), 'TEST-host-wire-guard-')));
   chmodSync(directory, 0o700);
   t.after(() => rmSync(directory, { recursive: true, force: true }));
@@ -760,8 +766,7 @@ test('P10-T14 with the shipped guard off, start refuses before the binding read,
     const walletSession = { authority: { authorityRpc: read, context: () => { reads++; return {}; }, connectionGeneration: read }, connectionAuthority: read, finalize: read };
     try { await startSellerHost({ dataDirectory: process.env.DATA_DIRECTORY, walletSession }); }
     catch (error) { process.stdout.write(JSON.stringify({ code: error.code, reads }) + '\\n'); }`;
-  const kept = (process.env.NODE_OPTIONS ?? '').split(' ').filter((option) => option !== '' && !option.includes(GUARD_FIXTURE)).join(' ');
-  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: kept, DATA_DIRECTORY: directory } });
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', script], { cwd: PACKAGE_DIRECTORY, encoding: 'utf8', env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), DATA_DIRECTORY: directory } });
   assert.equal(child.status, 0, child.stderr);
   assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { code: 'kit_operation_guard_off', reads: 0 });
   assert.deepEqual(namesIn(directory), []);

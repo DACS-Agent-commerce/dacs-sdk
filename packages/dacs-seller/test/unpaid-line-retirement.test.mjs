@@ -1,0 +1,519 @@
+// SQLite retirement with the wire, session and proof readers fixed at the purchase boundary.
+import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import test from 'node:test';
+import { fileURLToPath } from 'node:url';
+import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { createContextAdmissionTransaction } from '../src/dacs/seller-admission-transaction.mjs';
+import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
+import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
+import { closeUnpaidOrderWithin, lineCompleted, lineKeeps, lineRequests } from '../src/dacs/unpaid-order-line.mjs';
+
+const jobId = '01M5YKPJG0248H248H248H248H', otherJob = '01M5YKPJG048H248H248H248H2', seller = 'TEST-seller', buyer = 'TEST-buyer';
+const listingPin = { listingId: 'TEST-listing', version: 1, contentHash: sha256Hex('listing') };
+const routes = [paths.context, paths.proposals, paths.commitments];
+const now = () => 10_000_000;
+// Whether the place is back, the job rows, the accounting rows, the lines and the indexed requests.
+const HELD = [false, 1, 3, 0, 0], RETURNED = [true, 0, 0, 1, 3];
+const answered = ({ path }) => routes.includes(path) ? { state: 'completed', closed: path === paths.commitments } : { state: 'none' };
+const keyOf = (job, path) => sha256Hex(job === jobId ? path : job + path);
+
+function fixture(t, inspect, { jobs = [jobId], dir = mkdtempSync(join(tmpdir(), 'TEST-retirement-')), seed = true, units, purchase, ...options } = {}) {
+  const { seller, buyer, agreementHash } = purchase ?? { seller: 'TEST-seller', buyer: 'TEST-buyer', agreementHash: sha256Hex('agreement') };
+  const store = createSellerTransportStore({
+    path: join(dir, 'transport.sqlite'), now, contextSessionState: () => 'aborted-by-self',
+    wireOperationView: inspect ?? answered,
+    keepsPurchase: () => true, retainsCommitmentWork: () => false, holdsPayment: () => false, retainsOrder: () => true, ...options,
+  });
+  t.after(() => { store.close(); rmSync(dir, { recursive: true, force: true }); });
+  const { db, sessionState, transaction, retireSlots, closeUnpaidOrder } = sellerStoreInternals(store);
+  const capacity = createPurchaseCapacity({ store, sessionState, now, ...(units === undefined ? {} : { maxRecords: units }) });
+  const run = (sql, ...args) => db.prepare(sql).run(...args);
+  const pin = JSON.stringify(listingPin);
+  if (seed) for (const job of jobs) transaction(() => {
+    run('INSERT INTO kit_job_holds VALUES (?, ?, ?, ?, 1)', job, buyer, seller, pin);
+    run('INSERT INTO kit_job_owners VALUES (?, ?, ?, ?, ?, 0)', job, buyer, seller, pin, agreementHash);
+    run('INSERT INTO peer_jobs VALUES (?, ?)', job, JSON.stringify({ jobId: job, buyer, seller, listingPin, agreementHash }));
+    run("INSERT INTO kit_purchase_profiles VALUES (?, '{}', 1)", job);
+    run("INSERT INTO kit_context_admissions VALUES (?, ?, 1, 'settled', 4, ?)", job, buyer,
+      JSON.stringify({ jobId: job, seller, buyer, listingPin, cleanup: { releasePending: false, holdCall: 'none', cause: null } }));
+    capacity.allocateWithin({ jobId: job, buyer, seller, listingPin });
+    for (const path of routes) {
+      run("INSERT INTO kit_reservations VALUES (?, ?, ?, ?, ?, NULL, 'general', ?, 1, 'new', NULL, 1)",
+        keyOf(job, path), buyer, job, wireOperationId({ jobId: job, seller, path }), path, sha256Hex('request ' + path));
+      run("INSERT INTO kit_reservation_results VALUES (?, '{}')", keyOf(job, path));
+    }
+  });
+  const retire = () => retireSlots(now(), jobId, { capacity: true, jobs: [] });
+  const prove = proven => closeUnpaidOrder(id => id === jobId ? { jobId, seller, proof: sha256Hex('proof'), proven } : undefined);
+  const count = table => db.prepare(`SELECT count(*) n FROM ${table}`).get().n;
+  const state = () => [store.jobSlotReleased(jobId), count('peer_jobs'), count('kit_reservations'), count('kit_unpaid_order_lines'), lineRequests(db).length];
+  // Every row of every table: accounting, index, counters, place, owner, units and closure.
+  const everything = () => Object.fromEntries(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all()
+    .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name}"`).all()]));
+  return { db, dir, retire, prove, state, capacity, store, everything };
+}
+// The records of orders that a reader names and whose session is known to have ended, with their units still live: what a check that does
+// not pass must leave as it is.
+function endedRecords({ store, capacity, everything }, jobs = [jobId]) {
+  sellerStoreInternals(store).closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof'), proven: () => false }));
+  for (const job of jobs) assert.equal(store.sessionTerminal(job), true);
+  assert.deepEqual(capacity.capacityReport().allocations.map(({ state }) => state), jobs.map(() => 'live'));
+  return everything();
+}
+
+// The saves of an order's transaction. As a child of the stop case this file ends its process directly after one of them.
+const SAVES = {
+  'its place is marked': 'INSERT ON main.kit_slot_retirements',
+  'its owner row is closed': 'UPDATE ON main.kit_job_owners',
+  'its retirement names the owner': 'UPDATE ON main.kit_slot_retirements',
+  'its job row is gone': 'DELETE ON main.peer_jobs',
+  'its units are released': 'UPDATE ON main.kit_allocations',
+  'its line is written': 'INSERT ON main.kit_unpaid_order_lines',
+  'its index is written': 'INSERT ON main.kit_unpaid_keys',
+  'its count is written': 'INSERT ON main.kit_unpaid_totals',
+  'its results are gone': 'DELETE ON main.kit_reservation_results',
+  'its last row is gone, before the commit': 'DELETE ON main.kit_reservations WHEN NOT EXISTS (SELECT 1 FROM kit_reservations)',
+};
+if (process.argv[2] === 'stop') {
+  const [dir, point] = process.argv.slice(3), { db, prove, retire } = fixture({ after() {} }, undefined, { dir, seed: false });
+  const stop = () => { process.kill(process.pid, 'SIGKILL'); return null; };
+  db.function('test_stop', stop);
+  if (point in SAVES) db.exec(`CREATE TEMP TRIGGER stop_here AFTER ${SAVES[point]} BEGIN SELECT test_stop(); END`);
+  prove(() => true);
+  retire();
+  if (point === 'committed') stop();
+  process.exit(3);
+}
+
+test('the slot return and its request index commit together', t => {
+  const { db, retire, prove, state, capacity } = fixture(t);
+  let checked = 0;
+  prove(() => {
+    assert.equal(db.inTransaction, true);
+    assert.equal(capacity.allocationWithin(jobId).state, 'released');
+    checked++;
+    return true;
+  });
+  db.exec("CREATE TRIGGER stop_index AFTER INSERT ON kit_unpaid_keys BEGIN SELECT RAISE(ABORT, 'TEST index stop'); END");
+  assert.throws(() => retire(), /TEST index stop/);
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+  assert.equal(lineKeeps(db, sha256Hex(paths.context)), false);
+  db.exec('DROP TRIGGER stop_index');
+  retire();
+  retire();
+  assert.deepEqual(state(), [true, 0, 0, 1, 3]);
+  assert.equal(checked, 2);
+  assert.equal(capacity.capacityReport().used, 0);
+  for (const path of routes) {
+    const key = sha256Hex(path);
+    assert.equal(lineKeeps(db, key), true);
+    assert.equal(lineRequests(db).get(key).requestHash, sha256Hex('request ' + path));
+  }
+});
+
+test('a later proof check leaves the records of an already retired place intact', t => {
+  const { db, store, prove, retire, state } = fixture(t);
+  prove(() => false);
+  retire();
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+  // An earlier version returned this place and kept the rows.
+  sellerStoreInternals(store).transaction(() => {
+    db.prepare('INSERT INTO kit_slot_retirements(job, job_retired, context_retired) VALUES (?, 1, 1)').run(jobId);
+    db.prepare('UPDATE kit_job_owners SET closed = 1 WHERE job = ?').run(jobId);
+    db.prepare('DELETE FROM peer_jobs WHERE job = ?').run(jobId);
+  });
+  prove(() => true);
+  retire();
+  assert.deepEqual(state(), [true, 0, 3, 0, 0]);
+});
+
+test('a payment claim saved with retirement keeps the purchase records', t => {
+  const { db, prove, retire, state } = fixture(t);
+  const claim = () => db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(sha256Hex('payment'), jobId,
+    wireOperationId({ jobId, seller, path: paths.payments }));
+  // In the order's own transaction, directly before the accounting is checked, and then saved before it.
+  prove(() => claim().changes === 1);
+  retire();
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+  claim();
+  prove(() => true);
+  retire();
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+});
+
+for (const record of ['answer', 'proof']) test(`an order waits for its saved ${record} while another order is admitted`, t => {
+  const messages = [];
+  t.mock.method(process.stderr, 'write', text => { messages.push(String(text)); return true; });
+  let readable = false;
+  const { db, prove, state, capacity, store, retire } = fixture(t, ({ path }) => {
+    if (!readable && record === 'answer' && path === paths.context) throw new Error('TEST saved answer unavailable');
+    return routes.includes(path) ? { state: 'completed', closed: path === paths.commitments } : { state: 'none' };
+  });
+  db.prepare("UPDATE kit_reservations SET state = 'completed' WHERE route = ?").run(paths.context);
+  prove(() => {
+    if (!readable && record === 'proof') throw new Error('TEST saved proof unavailable');
+    return true;
+  });
+  const rows = () => db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all();
+  const allocation = () => capacity.capacityReport().allocations.find(row => row.jobId === jobId);
+  const before = rows(), held = allocation();
+  assert.equal(held.state, 'live');
+  const { transaction, reserveAdmissionWithin, admissionCounts } = sellerStoreInternals(store);
+  capacity.releaseTerminalAllocations();
+  retire();
+  transaction(() => reserveAdmissionWithin({ jobId: '01M5YKPJG048H248H248H248H2', buyer: 'TEST-next', seller, listingPin }, now()));
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+  assert.deepEqual(rows(), before);
+  assert.deepEqual(allocation(), held);
+  assert.equal(admissionCounts().contextRecords, 1);
+  assert.equal(db.prepare('SELECT closed FROM kit_job_owners WHERE job = ?').get(jobId).closed, 0);
+  assert.ok(messages.some(text => text.includes(jobId) && /restore/i.test(text)));
+  readable = true;
+  capacity.releaseTerminalAllocations();
+  retire();
+  assert.deepEqual(state(), [true, 0, 0, 1, 3]);
+});
+
+test('a key kept by a line preserves a later refusal and its accounting', t => {
+  const { db, prove, state, retire } = fixture(t);
+  const key = sha256Hex('prior request'), other = '01M5YKPJG048H248H248H248H2';
+  const original = [key, wireOperationId({ jobId: other, seller, path: paths.context }), sha256Hex('saved context'), 'new'];
+  db.prepare('INSERT INTO kit_unpaid_order_lines VALUES (?, ?, ?)').run(other, sha256Hex('saved proof'), JSON.stringify([original]));
+  db.prepare(`INSERT INTO kit_reservations SELECT ?, buyer, jobId, operationId, route, allocationId, class,
+    ?, at, 'refused', 'peer_request_replayed', rev FROM kit_reservations WHERE route = ?`).run(key, sha256Hex('next context'), paths.context);
+  prove(() => true);
+  retire();
+  assert.deepEqual(state(), [false, 1, 4, 1, 1]);
+  assert.equal(lineRequests(db).get(key).operationId, original[1]);
+  assert.equal(db.prepare('SELECT state FROM kit_reservations WHERE key = ?').get(key).state, 'refused');
+});
+
+test('the line identifies the completed operation for its own order', t => {
+  const { db, prove, retire } = fixture(t);
+  const completed = wireOperationId({ jobId, seller, path: paths.context });
+  db.prepare("UPDATE kit_reservations SET state = 'completed' WHERE operationId = ?").run(completed);
+  prove(() => true);
+  retire();
+  assert.equal(lineCompleted(db, jobId, completed), true);
+  assert.equal(lineCompleted(db, jobId, wireOperationId({ jobId, seller, path: paths.proposals })), false);
+  assert.equal(lineCompleted(db, '01M5YKPJG048H248H248H248H2', completed), false);
+});
+
+test('a payment reservation keeps the rows even with every operation answered', t => {
+  const { db, prove, retire, state } = fixture(t, () => ({ state: 'completed' }));
+  db.prepare("INSERT INTO kit_reservations VALUES (?, ?, ?, ?, ?, NULL, 'general', ?, 1, 'new', NULL, 1)")
+    .run(sha256Hex('payment key'), buyer, jobId, wireOperationId({ jobId, seller, path: paths.payments }), paths.payments, sha256Hex('payment request'));
+  prove(() => true);
+  retire();
+  assert.deepEqual(state(), [false, 1, 4, 0, 0]);
+});
+
+const changes = {
+  'a delegated payment command': db => {
+    db.exec('CREATE TABLE delegated_command_requests (jobId TEXT, route TEXT)');
+    return db.prepare('INSERT INTO delegated_command_requests VALUES (?, ?)').run(jobId, paths.payments);
+  },
+  'no purchase profile': db => db.prepare('DELETE FROM kit_purchase_profiles WHERE job = ?').run(jobId),
+  'no terminal closure': db => db.prepare('DELETE FROM kit_terminal_closures WHERE jobId = ?').run(jobId),
+  'a counting request': db => db.prepare('UPDATE kit_reservations SET at = ? WHERE route = ?').run(now(), paths.context),
+};
+
+for (const [name, change] of Object.entries(changes)) test(`an order with ${name} keeps its rows at the final accounting check`, t => {
+  const f = fixture(t), { db, prove, retire, state, everything } = f, before = endedRecords(f);
+  // The change is made in the order's own transaction, directly before the accounting is checked.
+  let changed;
+  prove(() => { changed = change(db).changes; return true; });
+  retire();
+  assert.equal(changed, 1);
+  assert.deepEqual(state(), [false, 1, 3, 0, 0]);
+  assert.deepEqual(everything(), before);
+});
+
+const unreadable = () => { throw new Error('TEST record unavailable'); };
+for (const [name, check] of Object.entries({
+  'answers false': () => false,
+  'gives no answer': () => undefined,
+  'answers another value than true': () => 'true',
+  'answers with a promise': () => Promise.resolve(true),
+  throws: unreadable,
+})) test(`a final check that ${name} leaves every record as it was until a later one passes`, t => {
+  const messages = [];
+  t.mock.method(process.stderr, 'write', text => { messages.push(String(text)); return true; });
+  const f = fixture(t), { db, prove, retire, state, capacity, everything } = f, before = endedRecords(f);
+  let checked = 0;
+  prove(() => { checked++; return check(); });
+  for (let pass = 1; pass <= 2; pass++) {
+    capacity.releaseTerminalAllocations();
+    retire();
+    assert.equal(checked, pass);
+    assert.equal(db.inTransaction, false);
+    assert.deepEqual(everything(), before);
+  }
+  assert.deepEqual(state(), HELD);
+  assert.equal(messages.filter(text => text.includes(jobId)).length, 1, 'the held order is named once');
+  prove(() => true);
+  retire();
+  assert.deepEqual(state(), RETURNED);
+});
+
+test('a returned place stays returned once when cleanup runs again', t => {
+  const { prove, retire, state, capacity, everything } = fixture(t);
+  let checked = 0;
+  prove(() => { checked++; return true; });
+  retire();
+  assert.deepEqual(state(), RETURNED);
+  const after = everything();
+  retire();
+  capacity.releaseTerminalAllocations();
+  retire();
+  assert.deepEqual(everything(), after);
+  assert.equal(checked, 1);
+});
+
+test('the transaction of other work leaves an unpaid order to its own', t => {
+  const f = fixture(t), { store, prove, retire, state, everything } = f, before = endedRecords(f);
+  const { transaction, retireSlotsWithin } = sellerStoreInternals(store);
+  let checked = 0;
+  prove(() => { checked++; return true; });
+  transaction(() => retireSlotsWithin(now(), jobId, { capacity: true, jobs: [] }));
+  transaction(() => retireSlotsWithin(now()));
+  assert.deepEqual(everything(), before);
+  assert.equal(checked, 0);
+  retire();
+  assert.deepEqual(state(), RETURNED);
+});
+
+test('an unpaid order that cannot be read, is named for another order or has no usable proof keeps its place', t => {
+  const f = fixture(t), { store, retire, everything } = f, before = endedRecords(f), { closeUnpaidOrder, retireSlots } = sellerStoreInternals(store);
+  const order = { jobId, seller, proof: sha256Hex('proof'), proven: () => true };
+  for (const read of [unreadable, () => ({}), () => ({ ...order, jobId: otherJob }), () => ({ ...order, seller: 'TEST-other' }),
+    () => ({ ...order, proof: 'no digest' }), () => ({ ...order, proven: undefined })]) {
+    closeUnpaidOrder(read);
+    retire();
+    retireSlots(now());
+    assert.deepEqual(everything(), before, String(read));
+  }
+});
+
+for (const [name, run] of Object.entries({
+  'the periodic sweep': admission => admission.sweep({ startup: false }),
+  'the capacity check': admission => assert.equal(admission.fitsNewPurchase(), true),
+})) test(`${name} returns the place and units of a proven unpaid order`, async t => {
+  // One purchase holds 68 units, so a second does not fit beside it.
+  const { store, capacity, prove, state } = fixture(t, undefined, { units: 100 });
+  const admission = createContextAdmissionTransaction({ store, capacity, policy: { reserve: unreadable, release: unreadable }, effectEvidence: unreadable,
+    inspectContextOutcome: unreadable, completeWire: unreadable, now, ready: () => true, stopped: () => false, deadlines: { policyMs: 1000 } });
+  prove(() => false);
+  assert.equal(admission.fitsNewPurchase(), false);
+  await admission.sweep({ startup: false });
+  assert.deepEqual(state(), HELD);
+  prove(() => true);
+  await run(admission);
+  assert.deepEqual(state(), RETURNED);
+  assert.equal(capacity.capacityReport().allocations[0].state, 'released');
+});
+
+for (const [name, { step, ...options }] of Object.entries({
+  'a completed payment step': { step: () => ({ state: 'completed' }) },
+  'an open payment attempt': { step: () => ({ state: 'pending' }) },
+  'an ended payment attempt': { step: () => ({ state: 'ended' }) },
+  'a verified delivery': { step: () => ({ state: 'none', delivered: true }) },
+  'a delivery after an ended attempt': { step: () => ({ state: 'ended', delivered: true }) },
+  'a payment step without a state': { step: () => ({}) },
+  'no view of its payment step': { step: () => null },
+  'a payment step that cannot be read': { step: unreadable },
+  'a recorded payment': { holdsPayment: () => true },
+  'a payment record that gives no answer': { holdsPayment: () => undefined },
+  'a payment record that cannot be read': { holdsPayment: unreadable },
+})) test(`an order with ${name} never returns its place as unpaid`, t => {
+  const inspect = target => target.path === paths.payments && step ? step() : answered(target);
+  const f = fixture(t, inspect, options), { store, prove, retire, capacity, everything } = f, before = endedRecords(f);
+  prove(() => true);
+  for (let pass = 0; pass < 2; pass++) {
+    capacity.releaseTerminalAllocations();
+    retire();
+    sellerStoreInternals(store).retireSlots(now());
+  }
+  assert.deepEqual(everything(), before);
+});
+
+for (const held of [jobId, otherJob]) for (const [name, { check, raise }] of Object.entries({
+  'a final check that answers false': { check: () => false },
+  'a final check that throws': { check: unreadable },
+  'a refused write': { raise: 'ABORT' },
+  'a write that ends the transaction': { raise: 'ROLLBACK' },
+})) test(`of two orders, the ${held === jobId ? 'first' : 'second'} with ${name} stays held and the other returns its place`, t => {
+  const jobs = [jobId, otherJob], free = jobs.find(job => job !== held);
+  const f = fixture(t, undefined, { jobs }), { db, store } = f, { closeUnpaidOrder, retireSlots } = sellerStoreInternals(store);
+  const recordsOf = job => Object.fromEntries(Object.entries(f.everything()).map(([table, rows]) => [table, rows.filter(row => [row.jobId, row.job].includes(job))]));
+  const name = checkOf => closeUnpaidOrder(id => ({ jobId: id, seller, proof: sha256Hex('proof ' + id), proven: checkOf(id) }));
+  endedRecords(f, jobs);
+  const before = recordsOf(held);
+  name(id => id === held && check ? check : () => true);
+  if (raise) {
+    db.exec(`CREATE TRIGGER stop_line AFTER INSERT ON kit_unpaid_order_lines WHEN NEW.jobId = '${held}' BEGIN SELECT RAISE(${raise}, 'TEST line stop'); END`);
+    assert.throws(() => retireSlots(now()), /TEST line stop/);
+    db.exec('DROP TRIGGER stop_line');
+  } else retireSlots(now());
+  assert.equal(db.inTransaction, false);
+  assert.deepEqual(recordsOf(held), before);
+  assert.deepEqual([held, free].map(job => store.jobSlotReleased(job)), [false, true]);
+  assert.deepEqual([recordsOf(free).kit_reservations.length, recordsOf(free).kit_unpaid_order_lines.length, lineRequests(db).length], [0, 1, 3]);
+  name(() => () => true);
+  retireSlots(now());
+  assert.deepEqual([store.jobSlotReleased(held), lineRequests(db).length], [true, 6]);
+});
+
+test('a process that stops at a save before the commit leaves the order held, and after the commit its place is returned once', { concurrency: 4 }, async t => {
+  await Promise.all([...Object.keys(SAVES), 'committed'].map(point => t.test(point, async t => {
+    const first = fixture(t), before = endedRecords(first);
+    first.store.close();
+    const ended = await new Promise(resolve => execFile(process.execPath, [...process.execArgv, fileURLToPath(import.meta.url), 'stop', first.dir, point],
+      error => resolve(error?.signal ?? error)));
+    assert.equal(ended, 'SIGKILL');
+    const { state, prove, retire, everything } = fixture(t, undefined, { dir: first.dir, seed: false });
+    if (point !== 'committed') assert.deepEqual(everything(), before);
+    assert.deepEqual(state(), point === 'committed' ? RETURNED : HELD);
+    let checked = 0;
+    prove(() => { checked++; return true; });
+    retire();
+    assert.deepEqual(state(), RETURNED);
+    assert.equal(checked, point === 'committed' ? 0 : 1);
+  })));
+});
+
+test('no way out of the close leaves its savepoint open', t => {
+  const { db } = fixture(t), order = { jobId, seller, proof: sha256Hex('proof'), proven: () => true };
+  const close = (change, release = () => {}, inspect = answered) => closeUnpaidOrderWithin({ db, inspect }, { ...order, ...change }, release);
+  const finish = close => close({ where: '1', cutoff: 0 });
+  for (const run of [
+    () => assert.equal(close({}, undefined, unreadable), null),
+    () => assert.throws(() => close({}, unreadable), /TEST record unavailable/),
+    () => assert.equal(close({ proven: unreadable }), null),
+    () => assert.equal(finish(close({ proven: () => undefined })), false),
+    () => assert.equal(finish(close({})), false),
+    () => { db.exec('DROP TABLE kit_payment_transactions'); assert.throws(() => finish(close({})), /no such table/); },
+  ]) {
+    db.exec('BEGIN IMMEDIATE');
+    try { run(); assert.throws(() => db.exec('RELEASE unpaid_release'), /no such savepoint/); } finally { db.exec('ROLLBACK'); }
+  }
+});
+
+test('the watcher rechecks the exact saved proof and order in the retirement transaction', async t => {
+  const { scriptedChain, WINDOW_BUILD } = await import('./helpers/asked-line-world.mjs');
+  const { buyer: payer, seller: shop } = await import('./helpers/protocol-fixture.mjs');
+  const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
+  const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
+  const buyer = payer.claim, seller = shop.claim, profile = {}, deadline = 100_000;
+  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+    terms: { payoutBindings: [{ payeeAddress: shop.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
+  const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'TEST-commitment';
+  const agreementAnchor = { nativeAddress: 'TEST-agreement', txRef: { kind: 'storage-program', address: 'TEST-agreement', writeTxHash: sha256Hex('agreement') } };
+  const hash = sha256Hex('commitment'), receipt = { writer: seller, contentHash: contentHash(record), logicalAddress,
+    nativeAddress: 'TEST-address', transactionRef: { value: hash }, blockRef: { height: '2' } };
+  const commitment = { logicalAddress, committedAt: 1, record, agreementHash, anchorReceipt: receipt,
+    anchorTxRef: { kind: 'storage-program', address: receipt.nativeAddress, writeTxHash: hash } };
+  const agent = {
+    durableSessionOf: () => ({ jobId, stage: 'committed', settlementBound: false, agreement, agreementHash, agreementAnchor,
+      buyerBundle: { presentedBy: buyer }, commitment }),
+    retainsPaymentWork: () => false, holdsRecordedPayment: () => false,
+  };
+  const binding = wireOperationBinding({ profile, buyer, agreementHash });
+  const answer = { state: 'completed', binding, outcome: { status: 200, text: JSON.stringify({ status: 'committed', address: logicalAddress }) } };
+  const inspectOperation = ({ path }) => routes.includes(path) ? answer : { state: 'none' };
+  let watch;
+  const view = target => ({ ...inspectOperation(target), closed: target.path === paths.commitments && watch?.ended(target.jobId) === true });
+  const { db, store, retire, state, everything } = fixture(t, view, { purchase: { buyer, seller, agreementHash } });
+  const admissionRecord = () => ({ jobId, seller, buyer, state: 'settled', admittedAt: 1, contextOutcome: 'success' });
+  const open = () => watchUnpaidCommitments({ agent, db, admissionRecord, inspectOperation, profile, seller, now, held: () => true });
+  const node = scriptedChain({ number: 2, head: 200 });
+  node.answer = (message, data) => {
+    assert.equal(db.inTransaction, false);
+    if (message === 'getBlockByNumber') return { number: data.blockNumber, status: 'confirmed', hash: node.blockHash(data.blockNumber),
+      content: { timestamp: 100, ordered_transactions: [] } };
+  };
+  const pins = { endpoint: 'https://node.invalid', network: 'testnet', chainIdentity: node.identity };
+  const content = { from: shop.address, network: pins.network, chainIdentity: pins.chainIdentity, reference_block: 1,
+    data: ['storageProgram', { data: record, metadata: { logicalAddress, artifactBinding: { writer: seller } } }] };
+  const key = commitmentKey(content), input = { writer: seller, logicalAddress, artifact: record, artifactKind: 'FinalityCommitmentRecord' };
+  const digest = value => sha256Hex(canonicalize(value));
+  const scope = digest({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: 1 });
+  const old = { scope, closingBlock: { number: 180, hash: node.blockHash(180), account: 2, time: deadline }, progress: { through: 1 } };
+  let row = { stage: 'verified', input, inputHash: digest(input), hash, receipt, signedProjection: { hash, content }, transaction: { content }, unpaidClose: old };
+  const attempts = [];
+  let tail = Promise.resolve(), writes = 0, stop = true;
+  const artifacts = {
+    get: async () => structuredClone(row),
+    withWalletLock: (_, work) => {
+      const result = tail.then(work);
+      attempts.push(result);
+      tail = result.catch(() => {});
+      return result;
+    },
+    put: async (_, value) => {
+      if (stop) throw new Error('TEST stop before save');
+      writes++;
+      row = structuredClone(value);
+    },
+    usage: describe => ({ rows: [{ key, facts: describe(key, structuredClone(row)) }] }),
+  };
+  const turn = { signal: t.signal, check() {}, read: work => work(), progress() {} };
+  const check = () => watch.check({ key, row: structuredClone(row), artifacts, chain: node.proof, pins }, turn);
+  retire();
+  assert.deepEqual(state(), HELD);
+  watch = open();
+  // The reader holds on a failed write. Check the error at the lock boundary.
+  await check();
+  await assert.rejects(attempts.shift(), /TEST stop before save/);
+  assert.equal(watch.ended(jobId), false);
+  assert.deepEqual(row.unpaidClose, old);
+  watch = open();
+  stop = false;
+  node.number = 1;
+  await check();
+  assert.deepEqual(row.unpaidClose, old);
+  node.number = 2;
+  assert.equal(attempts.length, 0);
+  await Promise.all([check(), check()]);
+  const results = await Promise.allSettled(attempts);
+  assert.equal(results.length, 2);
+  assert.equal(writes, 1);
+  assert.equal(results.filter(result => result.reason?.message === 'order changed').length, 1);
+  const closingBlock = { number: 200, hash: node.blockHash(200), account: 2, time: deadline, build: WINDOW_BUILD };
+  assert.deepEqual(row.unpaidClose, { scope, closingBlock });
+  node.head += 16;
+  const proof = { scope, closingBlock, head: node.head, first: 1, last: 2 };
+  row.unpaidClose = { ...proof, digest: digest(proof) };
+  await check();
+  assert.equal(watch.ended(jobId), true);
+  assert.equal(watch.ended(otherJob), false);
+  assert.equal(watch.lineFor(jobId).proven(), false);
+  retire();
+  assert.deepEqual(state(), HELD);
+  sellerStoreInternals(store).closeUnpaidOrder(watch.lineFor);
+  const before = everything(), saved = structuredClone(row), reads = node.reads.length;
+  for (const change of [
+    () => { row.unpaidClose.digest = sha256Hex('other'); },
+    () => { row.unpaidClose.closingBlock.build = 'other'; },
+    () => { row.unpaidClose.scope = sha256Hex('other'); },
+    () => { row = undefined; },
+  ]) {
+    change();
+    retire();
+    assert.deepEqual(everything(), before);
+    row = structuredClone(saved);
+  }
+  db.exec("CREATE TEMP TRIGGER change_order AFTER UPDATE ON kit_allocations BEGIN UPDATE kit_reservations SET rev = rev + 1; END");
+  retire();
+  assert.deepEqual(everything(), before);
+  db.exec('DROP TRIGGER change_order');
+  retire();
+  assert.deepEqual(state(), RETURNED);
+  assert.equal(db.prepare('SELECT proof FROM kit_unpaid_order_lines').pluck().get(), digest(proof));
+  assert.equal(node.reads.length, reads);
+});

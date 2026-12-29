@@ -2,18 +2,20 @@
 // operation files and the store do not change under it. A charge is committed before its nonce key is published (the key is never
 // ahead of its row), so every key must name a row; a row that is still `reserving` keeps its charge and is told what the journal
 // holds for it; a completed operation whose slot is still open returns that slot once. One transaction makes every change, and
-// any evidence that cannot be read, or does not match, changes nothing and leaves the host not ready.
+// a missing or conflicting binding leaves the host not ready. An indexed, retired job with unreadable requests is held separately.
 import { DACS_SELLER_HTTP_PATHS as PATHS, listWireNonceKeys, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { bindReconciledJournal } from './unstarted-reservations.mjs';
+import { lineRequests } from './unpaid-order-line.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { storedCause } from './seller-admission-transaction.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
 
+const UNPAID_ROUTES = [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature];
 const MISMATCH_CODE = 'kit_journal_accounting_mismatch';
 // A plan is built again when a row or allocation moved after it was read; the store has one writer, so a repeat is rare.
 const MAX_PLAN_ATTEMPTS = 3;
 const MAX_CAUSE_MESSAGE_CHARS = 512;
-const SCHEMA = `CREATE TABLE IF NOT EXISTS kit_reservation_results (key TEXT PRIMARY KEY, result TEXT NOT NULL);
-  CREATE TABLE IF NOT EXISTS kit_accounting_reconciliation (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL CHECK (state IN ('consistent', 'mismatch')), cause TEXT)`;
+const SCHEMA = `CREATE TABLE IF NOT EXISTS kit_accounting_reconciliation (id INTEGER PRIMARY KEY CHECK (id = 1), state TEXT NOT NULL CHECK (state IN ('consistent', 'mismatch')), cause TEXT)`;
 
 const mismatch = (detail, cause) => Object.assign(new Error(`${MISMATCH_CODE}: ${detail}`, cause === undefined ? undefined : { cause }), { code: MISMATCH_CODE, status: 503 });
 const conflict = () => Object.assign(new Error('the accounting rows moved while reconciliation was planned'), { code: 'peer_reconciliation_conflict', status: 503 });
@@ -34,7 +36,8 @@ function resultOf(row, nonce, view) {
  * Creates the startup reconciler over the transport `store`, the purchase `capacity` built on it, the wire request `journal` and
  * `inspectOperation(target)`, the wire's read-only operation view of `{ seller, jobId, path }`. Throws a TypeError for anything else.
  * `reconcileStartup()` resolves `{ ready, code, cause }`: `ready` true (code and cause null) once the journal and the store agree and every
- * change is committed, `ready` false with code `kit_journal_accounting_mismatch` and the stored cause when evidence is unreadable, a nonce
+ * change is committed or an indexed retired order is held separately. Returns `ready` false with code
+ * `kit_journal_accounting_mismatch` and the stored cause when shared evidence is unreadable, a nonce
  * key names no row or another request, or an operation is bound to another binding. A mismatch changes no row and no slot. It rejects
  * when the store cannot commit. No journal file is published, ended or deleted.
  */
@@ -49,10 +52,40 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
   // Reads everything and changes nothing: the nonce keys against all N rows, each unclassified `reserving` row, each open slot's operation.
   function plan() {
     const rows = db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all();
-    const nonces = new Map(listWireNonceKeys(journal, rows.length).map((nonce) => [nonce.key, nonce]));
+    const lines = lineRequests(db);
+    const nonces = new Map(listWireNonceKeys(journal, rows.length + lines.length).map((nonce) => [nonce.key, nonce]));
     const keys = new Map(rows.map((row) => [row.key, row]));
+    const held = new Set();
+    const operations = new Map();
+    const unpaidOperation = (jobId, operationId) => {
+      if (!operations.has(jobId)) {
+        const seller = sellerOf(jobId);
+        if (!seller) return false;
+        operations.set(jobId, UNPAID_ROUTES.map(path => wireOperationId({ jobId, seller, path })));
+      }
+      return operations.get(jobId).includes(operationId);
+    };
     for (const nonce of nonces.values()) {
-      const row = keys.get(nonce.key);
+      let row;
+      const charge = keys.get(nonce.key);
+      try { row = lines.get(nonce.key); }
+      catch (error) {
+        // Require independent evidence for both the job's retirement and the operation named by the journal.
+        const jobId = error.unreadableJob;
+        if (!jobId || (charge && charge.state !== 'refused') || !db.prepare(`SELECT 1 FROM kit_slot_retirements r JOIN kit_allocations a ON a.jobId = r.job
+          JOIN kit_job_owners o ON o.job = r.job WHERE r.job = ? AND r.job_retired = 1 AND r.context_retired = 1
+          AND o.closed = 1 AND a.state = 'released'
+          AND NOT EXISTS (SELECT 1 FROM kit_payment_transactions WHERE jobId = r.job)
+          AND NOT EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND route = ? AND state <> 'refused')`).get(jobId, PATHS.payments)
+          || !unpaidOperation(jobId, nonce.operationId)) throw error;
+        if (!held.has(jobId)) process.stderr.write(`Seller order ${JSON.stringify(jobId)} held. Restore its saved request line and index from a verified backup and restart.\n`);
+        held.add(jobId);
+        continue;
+      }
+      if (row && !unpaidOperation(row.jobId, nonce.operationId)) throw mismatch(`nonce key ${nonce.key} is outside its unpaid order`);
+      // A refused reservation may share an older journal key. Its refusal stays with its own order.
+      if (row && charge && charge.state !== 'refused') throw mismatch(`nonce key ${nonce.key} names two accounting requests`);
+      row ??= charge;
       if (row === undefined) throw mismatch(`nonce key ${nonce.key} names no accounting row`);
       if (row.operationId !== nonce.operationId || row.requestHash !== nonce.requestHash) throw mismatch(`nonce key ${nonce.key} differs from its accounting row`);
     }
@@ -103,6 +136,7 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
 
   return Object.freeze({
     async reconcileStartup() {
+      bindReconciledJournal(db, null);
       for (let attempt = 1; ; attempt++) {
         let planned;
         try { planned = plan(); } catch (error) { return recordMismatch(error); }
@@ -110,6 +144,7 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
           if (error?.code === 'peer_reconciliation_conflict' && attempt < MAX_PLAN_ATTEMPTS) continue;
           throw error;
         }
+        bindReconciledJournal(db, journal);
         return Object.freeze({ ready: true, code: null, cause: null });
       }
     },

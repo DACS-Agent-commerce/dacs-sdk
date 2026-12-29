@@ -2,33 +2,45 @@
 // authority capability and its connection reader, which the host binds through. Under the state lock the host finalizes the
 // port with its binding and effect boundary: the port checks both, loads the key, builds the seller Node wallet over its own
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { join } from 'node:path';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { admitTp1Authority, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
+import { admitTp1Authority, createNodeObserver, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { effectBoundaryBinding } from '../dacs/effect-boundary.mjs';
 import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
 import { createPaymentEvidencePass } from '../dacs/payment-evidence-pass.mjs';
-import { createPaymentEvidenceWalletJournal } from '../dacs/payment-evidence-wallet-journal.mjs';
+import { createPaymentEvidenceWalletJournal, evidenceResendCheck } from '../dacs/payment-evidence-wallet-journal.mjs';
+import { createSignatureDomainLatch } from '../dacs/signature-domain.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { SellerKeyError } from '../seller-key.mjs';
 import { createDevnetDemoArtifactAnchor } from './artifact-anchor.mjs';
 import { createConnectionAuthorityReader } from './connection-authority.mjs';
 import { createSellerCreatePass, lateSellerCreatePass } from './create-pass.mjs';
+import { readQualificationObservation } from './deployment-qualification.mjs';
+import { createAnchorProjectionChecker, indexKeptSignatureDomains, savedSignatureDomainEntries } from './artifact-projection-check.mjs';
+import { trackCommitments } from './commitment-close.mjs';
+import { assertApprovedCreate } from './retained-resume.mjs';
+import { createNeverSignedProof } from './never-signed-line.mjs';
 import { createNodeChainReaders } from './node-chain-readers.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 import { createSellerNodeWallet } from './seller-node-wallet.mjs';
+import { keepVetCleanupReads, keptVetCleanupReads } from './vet-cleanup-read.mjs';
 
 const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 'signer', 'loadKeyRecord', 'approve', 'approvalMode', 'journalMode', 'publications',
   'diagnostics', 'clock', 'buyerAccess', 'participantImplementations', 'sessionOf', 'trustedFinality', 'readDeploymentEvidence']);
 const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
-const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt']);
+const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'unsignedProof', 'verifyReceipt', 'readNetworkInfo']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
 // The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
 const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
+// Each wallet call has its own deadline. The proof covers the signed reference
+// through the closing block and its confirmed successors. Earlier writes also
+// share a time budget within the claim, including the check before signing.
+const PAYMENT_EVIDENCE_READ_TIMEOUT_MS = 30 * 1_500;
 const APPROVALS_ENDED = 'the seller host is closing: no new payment-evidence approval or signature is made, and nothing was signed or kept for this call';
 const ports = new WeakSet();
 // Each session finalize returned, to its wallet's one-use reopen of a withheld broadcast; never a member of the session or the port.
@@ -80,23 +92,54 @@ export function createNodeAuthorityReader(inputs) {
 // The one place the kit builds the artifact anchor over a finalized session, with the host's binding and connection reader.
 // Its wallet CREATEs and resends run through runCreate, the port's one pass over the host's effect boundary and this session;
 // `stopped`, the host's stop check, keeps a read under a stop to its readback; `qualify` is the wallet's qualification step;
-// `withheldReopen` is the wallet's reopen of a withheld CREATE, which only the anchor's explicit resume reaches. A job's explicit
-// resume reads the CREATEs `approve` recorded as approved for this seller's claim, wallet address and transport binding.
-function composeSellerArtifactAnchor({ session, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve }) {
+// `withheldReopen` sends retained bytes only on an explicit resume or an eligible job continuation. Each reads
+// the CREATEs approved for this seller's claim, wallet address and transport binding. The anchor's
+// own unsigned proof asks the same reader about every write to one address. Approval reconciliation gets, beside the anchor's inclusion reader, this wallet's proof that an open sign line was never signed or can never
+// run; its chain part reads through `passiveSource` and, for a node build that does not report its block window, `readQualifiedBuild`.
+function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAccess, clock, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch }) {
   const approvedCreateRequests = typeof approve?.approvedCreateRequests === 'function'
-    ? () => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding }) : null;
-  return createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
+    ? (write) => approve.approvedCreateRequests({ seller: signer.claim, address: session.address, sourceBinding: session.transport.transportBinding, ...write }) : null;
+  const chain = { source: passiveSource, readQualifiedBuild };
+  const checker = createAnchorProjectionChecker({ owner: session.address, sourceCapability: session.transport });
+  const approvals = { owner: session.address, claim: signer.claim, approvedCreateRequests, createBinding: (tx) => tx.content.data[1].metadata.artifactBinding };
+  async function authenticate(row, tx, sourceRows, walletRows) {
+    checker.rememberKeptDomains(indexKeptSignatureDomains(sourceRows, walletRows));
+    if (!checker.projectionAuthentic(tx, { transactionRef: { value: tx.hash } }, { domain: checker.domainFromRow(row, tx.hash) })) {
+      throw new OperationError('indeterminate', 'the retained commitment does not authenticate');
+    }
+    return assertApprovedCreate(approvals, row, tx);
+  }
+  // The timed pass runs after this returns.
+  trackCommitments({ session, claim: signer.claim, chain, stateLock, withheldReopen, approve, authenticate, unsignedProof: (request) => anchor.unsignedProof(request) });
+  const journal = { entries: async () => [...await session.transport.journal.entries(),
+    ...(await session.artifactJournal.entries()).filter(([key, row]) => key.startsWith('demo/') && savedSignatureDomainEntries(row).length > 0)] };
+  const neverSigned = createNeverSignedProof({ journal, artifactJournal: session.artifactJournal, pins: session.transport.pins, address: session.address, stateLock, chain });
+  const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included, operationId) => approve.reconcile(included, neverSigned, operationId) : null;
+  const anchor = createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
     network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
-    approvedCreateRequests, reconcileApprovals: approve?.reconcile });
+    approvedCreateRequests, reconcileApprovals, evidenceResend, journalRoom: session.journalRoom, passiveSource,
+    readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
+  return anchor;
 }
 
 // The session's payment-evidence journal, which signs and sends only in runCreate passes and asks its approvals before them,
 // and the native payment-evidence consumer that anchors through it. `endApprovalWaits()` ends every approval the journal waits
 // for and refuses later ones and every new signature; it is idempotent and never throws.
-function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity }) {
+function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity, domainLatch }) {
   const approvalsEnd = new AbortController();
   const pass = createPaymentEvidencePass({ runCreate, adapter: wallet.paymentEvidenceAdapter });
-  const journal = createPaymentEvidenceWalletJournal({ path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL), ...pass, approvalSignal: approvalsEnd.signal, now: () => clock.now() });
+  const journal = createPaymentEvidenceWalletJournal({
+    path: join(dataDirectory, PAYMENT_EVIDENCE_JOURNAL),
+    ...pass,
+    readNetworkInfo: async ({ signal }) => {
+      const info = await wallet.observer.readNodeInfo('getNetworkInfo', { signal });
+      domainLatch.observe(info);
+      return info;
+    },
+    approvalSignal: approvalsEnd.signal,
+    now: () => clock.now(),
+    readTimeoutMs: PAYMENT_EVIDENCE_READ_TIMEOUT_MS,
+  });
   try {
     const nativePaymentEvidence = createNativePaymentEvidenceConsumer({ rpcUrl: wallet.sourceCapability.pins.endpoint, sourceCapability: wallet.sourceCapability, binding, observeIdentity,
       now: () => clock.now(), anchorEvidence: journal.anchorEvidence, readSignedProjection: journal.readSignedProjection });
@@ -147,7 +190,8 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
  *   gives a publication naming `tp1AuthorityLabel(binding)` one token for `binding` in the wallet build's copy (the anchor keeps the label),
  *   then calls `loadKeyRecord` once, zero-fills what it returned on every outcome, builds the seller Node wallet and resolves the
  *   frozen session `{ effectPass, runInEffectPass, walletFactory, transport, acquireConnectionFence, address, observer, artifactJournal,
- *   paymentEvidence, nativePaymentEvidence, endApprovalWaits, readBalance, close }`:
+ *   journalRoom, paymentEvidence, nativePaymentEvidence, endApprovalWaits, readBalance, close }`:
+ *   - `journalRoom` is the wallet journals' room (createWalletJournalRoom), which the host gives its purchase capacity;
  *   - `paymentEvidence` is the session's payment-evidence journal. It signs and sends only in `runCreate` passes and asks the
  *     operator's approval before each pass. `nativePaymentEvidence` is the native payment-evidence consumer anchoring through it;
  *   - `endApprovalWaits()` ends every approval that journal waits for and refuses later ones and every new signature
@@ -167,6 +211,7 @@ function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApp
 export function createSellerWalletSession(options) {
   assertKitOperationAdmitted('createSellerWalletSession');
   checkOptions(options);
+  const network = rememberNetwork();
   const { endpoint, transportAuthority, fetchImpl, signer, loadKeyRecord, approve, approvalMode, journalMode, publications, diagnostics,
     clock = { now: () => Date.now() }, buyerAccess = null, participantImplementations, sessionOf, trustedFinality, readDeploymentEvidence } = options;
   const owner = createNodeTransportOwner({ endpoint, transportAuthority, fetchImpl });
@@ -185,18 +230,29 @@ export function createSellerWalletSession(options) {
   // The anchor readback's observeIdentity({ signal, timeoutMs }): the chain identity of this port's connection decision, which the
   // readback compares with the binding; the host gives its afterFinalize hook the same observer.
   const observeConnectionIdentity = connectionIdentityObserver({ connectionAuthority, local: owner.currentLocal });
+  // The port's connection for reads that take no fence and no journal lock. Its identity is what both the node's own first blocks, read
+  // under the same reviewed policy as the binding's, and the connection decision answer; two answers are no authenticated identity.
+  const observer = createNodeObserver({ owner, clock, reviewedNodeReplies: true });
+  const passiveSource = Object.freeze({ fetchImpl: owner.fetchImpl, currentLocal: owner.currentLocal, observeIdentity: async (limits) => {
+    const { chainIdentity } = await observer.observe({ signal: limits?.signal });
+    return await observeConnectionIdentity(limits) === chainIdentity ? chainIdentity : undefined;
+  } });
   const boundAnchor = () => {
+    network.assertSame();
     if (closed) throw sessionClosed();
     if (anchor === null) throw notFinalized();
     return anchor;
   };
   const boundRunCreate = () => {
+    network.assertWrite();
     if (closed) throw sessionClosed();
     if (finalizedRunCreate === null) throw notFinalized();
     return finalizedRunCreate;
   };
   const artifactAnchor = Object.freeze({ source: ARTIFACT_SOURCE, authority: publications.demoArtifactPublication.authority, writer: signer.claim, vetMode: VET_MODE,
     ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, async (...args) => boundAnchor()[name](...args)])) });
+  // The bound anchor's reads for the host's Vet cleanup, under the same checks as the handle's methods and never a member of it.
+  keepVetCleanupReads(artifactAnchor, () => keptVetCleanupReads(boundAnchor()));
 
   // The publications the wallet build gets: each one whose authority is the binding's own TP1- label carries one token admitted
   // for that binding instead. Any other label stays as it is, so a TP1- label of another record is refused by the build.
@@ -227,7 +283,7 @@ export function createSellerWalletSession(options) {
         if (closed) throw sessionClosed();
         return owner.acquireConnectionFence();
       },
-      address: wallet.address, observer: wallet.observer, artifactJournal: wallet.artifactJournal, readBalance: wallet.readBalance,
+      address: wallet.address, observer: wallet.observer, artifactJournal: wallet.artifactJournal, journalRoom: wallet.journalRoom, readBalance: wallet.readBalance,
       close() {
         closed = true;
         sessionClosing ??= wallet.close();
@@ -253,10 +309,12 @@ export function createSellerWalletSession(options) {
       let evidence = null;
       try {
         const finalized = sessionOver(wallet);
+        const domainLatch = createSignatureDomainLatch();
         const { runCreate } = createSellerCreatePass({ effectBoundary, session: finalized, stopped, feeCeilingOs, clock });
-        evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity });
-        const composedAnchor = composeSellerArtifactAnchor({ session: finalized, signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
-          withheldReopen: wallet.withheldReopen, approve });
+        evidence = composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock, binding, observeIdentity: observeConnectionIdentity, domainLatch });
+        const readQualifiedBuild = ({ signal }) => readQualificationObservation({ binding, currentLocal: owner.currentLocal, observer: wallet.observer, source: wallet.sourceCapability, readDeploymentEvidence, clock, signal });
+        const composedAnchor = composeSellerArtifactAnchor({ session: finalized, evidenceResend: evidenceResendCheck(evidence.journal), signer, buyerAccess, clock, binding, observeIdentity: observeConnectionIdentity, runCreate, stopped, qualify: wallet.qualify,
+          withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
         anchor = composedAnchor;

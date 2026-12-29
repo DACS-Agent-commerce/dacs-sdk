@@ -1,0 +1,12 @@
+# DACS seller (testnet): Caddy terminates TLS and proxies to the seller's
+# loopback listener. Placeholders to replace before use:
+#   <your-domain>    the host name of publicOrigin in seller.json
+#                    (publicOrigin is https://<your-domain>)
+#   <listener-port>  listener.port in seller.json, with listener.mode "proxy"
+#                    and listener.host "127.0.0.1"
+# Caddy obtains and renews the certificate for <your-domain>. It passes the
+# original Host header to the seller unchanged; the seller answers only the
+# Host its publicOrigin names and reads no forwarding header.
+<your-domain> {
+	reverse_proxy 127.0.0.1:<listener-port>
+}

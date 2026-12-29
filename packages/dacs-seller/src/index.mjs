@@ -1,6 +1,8 @@
-// Public entry of @kynesyslabs/dacs-seller: the standalone host, the pieces it
-// composes and every kit-built value a root constructor accepts (the context
-// route is the handler's `context`), for operators that compose their own host.
+// Public entry of @kynesyslabs/dacs-seller: the standalone host and pieces it
+// composes, for operators that compose their own host (the context route is the
+// handler's `context`). Three kit-built values that startSellerHost accepts have
+// no constructor here, because they are internal to the kit: nativePaymentEvidence,
+// demDeliveryContext and nativeDemDelivery. The README names their modules.
 export { startSellerHost } from './host.mjs';
 export { SellerAgentError } from './dacs/seller-agent.mjs';
 export { createSellerHttpHandler, createSellerAgentClient } from './dacs/seller-http.mjs';

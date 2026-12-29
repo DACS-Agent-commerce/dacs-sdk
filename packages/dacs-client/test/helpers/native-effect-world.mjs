@@ -8,6 +8,7 @@ import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { nodeTransactionAnswer } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { buildNativeTransferPayload } from '../../src/dacs/wallet-transactions.mjs';
 import { createDevnetAgreementTransport, createDevnetNativeTransport, nativeWalletLaneKey } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
@@ -21,7 +22,7 @@ const OWNER = 'TEST-native-owner', PAYEE = '0x' + '7'.repeat(64);
 export const IDENTITY = 'c'.repeat(64);
 export const CURRENT_PIN = BOUND_PIN_VERSION, RETIRED_PIN = 'TEST-native-pins-retired';
 export const PINS = { network: 'testnet', chainIdentity: IDENTITY, pinVersion: CURRENT_PIN, endpoint: 'https://rpc.invalid/', transportAuthority: OWNER };
-const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: OWNER, connectionId: 'TEST-connection' };
+const CONTEXT = { network: PINS.network, endpoint: PINS.endpoint, transportAuthority: OWNER };
 export const LANE_PREFIX = 'devnet/native-wallet/';
 const sha = value => createHash('sha256').update(value).digest('hex');
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
@@ -38,6 +39,7 @@ function testNode() {
       if (message === 'getBlockByNumber') answer = ok(data.blockNumber === 0 ? { number: 0, status: 'confirmed', hash: node.genesisHash, content: {} }
         : { number: data.blockNumber, status: 'confirmed', hash: 'b'.repeat(64), content: { ordered_transactions: [...node.applied.keys()] } });
       else if (message === 'getAddressNonce') answer = ok(node.nonce);
+      else if (message === 'getLastBlockNumber') answer = ok(1);
       else if (message === 'getNetworkInfo') {
         node.networkInfoReads++;
         const info = typeof node.networkInfo === 'function' ? node.networkInfo() : node.networkInfo;
@@ -45,7 +47,7 @@ function testNode() {
         answer = info?.result === undefined ? ok(info) : info;
       } else if (message === 'getNetworkParameters') answer = ok({ networkFee: 1, rpcFee: 1, additionalFee: 0 });
       else if (message === 'getTransactionStatus') answer = ok(node.applied.has(data.hash) ? { state: 'included', blockNumber: 1 } : { state: 'unknown' });
-      else if (message === 'getTxByHash') answer = ok({ ...structuredClone(node.applied.get(data.hash)), status: 'confirmed', blockNumber: 1 });
+      else if (message === 'getTxByHash') answer = ok(nodeTransactionAnswer(node.applied.get(data.hash), { blockNumber: 1 }));
       else throw new Error(`unexpected TEST node read ${message}`);
     } else if (call.extra === 'confirmTx') {
       node.confirms++;
@@ -57,7 +59,7 @@ function testNode() {
       node.broadcasts.push(tx.hash);
       node.applied.set(tx.hash, structuredClone(tx));
       node.nonce = tx.content.nonce;
-      answer = ok({ message: 'TEST accepted' });
+      answer = { result: 200, response: null, require_reply: false, extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' } };
     }
     return new Response(JSON.stringify(answer), { headers: { 'content-type': 'application/json' } });
   };
@@ -68,7 +70,8 @@ function testNode() {
 function firstComeOwner(fence, gate) {
   const waiters = [];
   let held = false;
-  const connection = () => ({ ...CONTEXT, ...(fence.connectionId ? { connectionId: fence.connectionId } : {}) });
+  const connectionId = crypto.randomUUID();
+  const connection = () => ({ ...CONTEXT, connectionId: fence.connectionId ?? connectionId });
   const grant = () => { if (!held && waiters.length) { held = true; waiters.shift()(); } };
   const acquire = () => { fence.acquired++; fence.onAcquire?.(); return new Promise(resolve => { waiters.push(() => resolve({ context: connection(), release() { held = false; fence.released++; grant(); } })); grant(); }); };
   return { getContext: async () => { await gate.pass(); return connection(); }, acquireConnectionFence: acquire };

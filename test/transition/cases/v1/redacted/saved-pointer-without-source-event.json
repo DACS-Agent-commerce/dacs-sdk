@@ -1,0 +1,40 @@
+{
+  "operation": {
+    "id": "1004", "accountId": "2004", "kind": "purchase", "requestHash": "70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f", "status": "payment_handoff", "jobId": "3004", "termsHash": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+    "events": [{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"},{"data":{},"seq":3,"type":"approved"},{"data":{"expectedNonce":7,"nonceFence":6},"seq":4,"type":"payment_handoff"}],
+    "state": {}
+  },
+  "pointer": {"reportedTxHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verifiedAt":null},
+  "sourceEvent": null,
+  "journal": {"entries":[],"journalId":"04040404040404040404040404040404","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+  "retained": null,
+  "witness": {
+    "approval": "approved", "coordinates": {"amountOs":"1000","expectedNonce":7,"from":"aa","nonceFence":6,"payload":"dd","target":"bb"}, "pins": {"chainIdentity":"cc","network":"devnet","pinVersion":1},
+    "intents": [],
+    "lane": null, "claim": null, "dispatch": []
+  },
+  "before": {
+    "format": "dacs-recovery", "version": 1, "revision": 1, "operationId": "1004",
+    "subject": {"accountId":"2004","jobId":"3004","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f", "journalId": "04040404040404040404040404040404",
+    "plan": {"exact":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"04040404040404040404040404040404","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+    "operation": {"accountId":"2004","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"},{"data":{},"seq":3,"type":"approved"},{"data":{"expectedNonce":7,"nonceFence":6},"seq":4,"type":"payment_handoff"}],"id":"1004","jobId":"3004","kind":"purchase","requestHash":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","state":{},"status":"payment_handoff","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "pointer": {"reportedTxHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verifiedAt":null}, "sourceEvent": null, "approval": "approved", "coordinates": {"amountOs":"1000","expectedNonce":7,"from":"aa","nonceFence":6,"payload":"dd","target":"bb"}, "rejectedHashes": [],
+    "prior": null, "readback": null
+  },
+  "after": {
+    "format": "dacs-recovery", "version": 1, "revision": 2, "operationId": "1004",
+    "subject": {"accountId":"2004","jobId":"3004","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f", "journalId": "04040404040404040404040404040404",
+    "plan": {"exact":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"04040404040404040404040404040404","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+    "operation": {"accountId":"2004","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"},{"data":{},"seq":3,"type":"approved"},{"data":{"expectedNonce":7,"nonceFence":6},"seq":4,"type":"payment_handoff"}],"id":"1004","jobId":"3004","kind":"purchase","requestHash":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","state":{},"status":"payment_handoff","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+    "pointer": {"reportedTxHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verifiedAt":null}, "sourceEvent": null, "approval": "approved", "coordinates": {"amountOs":"1000","expectedNonce":7,"from":"aa","nonceFence":6,"payload":"dd","target":"bb"}, "rejectedHashes": [],
+    "prior": {
+      "format": "dacs-recovery", "version": 1, "revision": 1, "operationId": "1004", "subject": {"accountId":"2004","jobId":"3004","profileId":"dacs-chatgpt-plugin/sr2-wallet-agreement/v1","role":"buyer"}, "requestDigest": "70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f", "journalId": "04040404040404040404040404040404", "plan": {"exact":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","key":{"leg":"native","occurrence":0,"phase":"payment"},"resources":["devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"]}, "selector": {"entryKey":"devnet/native-transfer/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","journalId":"04040404040404040404040404040404","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"},
+      "operation": {"accountId":"2004","events":[{"data":{"status":"agreement_pending"},"seq":1,"type":"created"},{"data":{"outcome":"verified","stage":"seller-committed"},"seq":2,"type":"protocol_commitment"},{"data":{},"seq":3,"type":"approved"},{"data":{"expectedNonce":7,"nonceFence":6},"seq":4,"type":"payment_handoff"}],"id":"1004","jobId":"3004","kind":"purchase","requestHash":"70f35d04491b13cdd0c0d26c4cc79e61cc5710c6980d7bcfcabda90cf4f88b1f","state":{},"status":"payment_handoff","termsHash":"cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"},
+      "pointer": {"reportedTxHash":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","verifiedAt":null}, "sourceEvent": null, "approval": "approved", "coordinates": {"amountOs":"1000","expectedNonce":7,"from":"aa","nonceFence":6,"payload":"dd","target":"bb"}, "rejectedHashes": [], "prior": null, "readback": null
+    },
+    "readback": {
+      "journal": {"entries":[],"journalId":"04040404040404040404040404040404","laneKey":"devnet/native-wallet/[\"devnet\",\"cc\",\"aa\"]"}, "retained": null,
+      "witness": {"approval":"approved","claim":null,"coordinates":{"amountOs":"1000","expectedNonce":7,"from":"aa","nonceFence":6,"payload":"dd","target":"bb"},"dispatch":[],"intents":[],"lane":null,"pins":{"chainIdentity":"cc","network":"devnet","pinVersion":1}}
+    }
+  }
+}

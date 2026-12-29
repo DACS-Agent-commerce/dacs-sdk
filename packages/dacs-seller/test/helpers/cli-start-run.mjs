@@ -19,14 +19,14 @@ export const { startEvidence } = await import('./cli-start-evidence-stand-in.mjs
 export { fixtureIdentity, runStart };
 
 /**
- * Until `t` ends, `Date.now` answers the fixture clock and `fetch` answers the fixture node's endpoint from `world.node`, passing
- * every other URL (the host's loopback) through. Both are plain functions: the kit refuses a proxied clock, which a node:test
- * mock is.
+ * Until `t` ends, `Date.now` answers the fixture clock and `fetch` answers the fixture node's endpoint, or that of
+ * `startEvidence.deployment`, from `world.node`, passing every other URL (the host's loopback) through. Both are plain functions: the
+ * kit refuses a proxied clock, which a node:test mock is.
  */
 export function useWorldNode(t, world) {
-  const { now } = Date, loopback = globalThis.fetch;
-  Date.now = () => T0;
-  globalThis.fetch = (url, init) => (String(url).startsWith(ENDPOINT) ? world.node.fetch(url, init) : loopback(url, init));
+  const { now } = Date, loopback = globalThis.fetch, endpoint = startEvidence.deployment?.endpoint ?? ENDPOINT;
+  Date.now = () => T0 + (world.wall?.offsetMs ?? 0);
+  globalThis.fetch = (url, init) => (String(url).startsWith(endpoint) ? world.node.fetch(url, init) : loopback(url, init));
   t.after(() => { Date.now = now; globalThis.fetch = loopback; });
 }
 
@@ -52,10 +52,21 @@ export function callbackSink() {
   return sink;
 }
 
-/** Resolves the status of a GET of `path` on `host` (a started host) with its public origin's Host header. */
-export const routeStatus = (host, path) => new Promise((resolve, reject) => {
-  get(new URL(path, host.url), { headers: { host: new URL(host.publicOrigin).host } }, (response) => { response.resume(); resolve(response.statusCode); }).on('error', reject);
+/**
+ * Resolves `{ status, body }` of a GET of `path` on `host` (a started host) with its public origin's Host header, `body` as text.
+ * Rejects when the connection fails, also when it is cut before the body ends.
+ */
+export const routeAnswer = (host, path) => new Promise((resolve, reject) => {
+  get(new URL(path, host.url), { headers: { host: new URL(host.publicOrigin).host } }, (response) => {
+    let body = '';
+    response.setEncoding('utf8').on('data', (chunk) => { body += chunk; }).on('end', () => resolve({ status: response.statusCode, body }))
+      .on('error', reject)
+      .on('close', () => { if (!response.complete) reject(Object.assign(new Error('the response closed before its body ended'), { code: 'ECONNRESET' })); });
+  }).on('error', reject);
 });
+
+/** Resolves the status of a GET of `path` on `host` (a started host) with its public origin's Host header. */
+export const routeStatus = async (host, path) => (await routeAnswer(host, path)).status;
 
 /** Sends SIGTERM to this process's listeners, as the operator's service manager would to the process. */
 export const sendStop = () => process.emit('SIGTERM', 'SIGTERM');

@@ -2,11 +2,14 @@
 // CREATE pass traced read by read and stop by stop, the authorized control, and each lane's current-authorization binding
 // moved during the broadcast's last awaits.
 import test, { describe } from 'node:test';
+import { windowDeployment } from './helpers/asked-line-deployment.mjs';
 import assert from 'node:assert/strict';
 import { TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
-import { T0, jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
+import { T0, jsonResponse, ok, replayNode } from './helpers/seller-node-wallet-world.mjs';
 import { GATED_PHASES, assertCalibratedTail, assertOwnRefusal } from './helpers/seller-publish-trace.mjs';
 import { assertTransmittedOnce, authorizedControl, createOperationOf, listingWorld, publishListing } from './helpers/seller-publish-listing.mjs';
+import { losingNode } from './helpers/lost-write-node.mjs';
+import { dueDrop } from './helpers/dropped-create.mjs';
 import { seedPendingCreate } from './helpers/seller-publish-seeder.mjs';
 
 const { currentAuthorizationFor } = await import('../src/devnet-demo/create-pass.mjs');
@@ -28,9 +31,11 @@ function assertNoRecovery(world, since) {
 // A finalized traced world whose Listing CREATE is left pending, so its one resend is eligible. Resolves the world, its
 // session, the Listing input, the CREATE's hash and the log index after the seeding.
 async function pendingWorld(t) {
-  const opened = await listingWorld(t);
+  const node = Object.assign(replayNode(), { version: '1.0.0-rc.33', room10: true });
+  const opened = await listingWorld(t, { node, options: windowDeployment(t) });
   const seedingSince = opened.world.trace.baseline();
   const { hash } = await seedPendingCreate(opened.world, opened.listing);
+  await dueDrop(opened.world, hash);
   return { ...opened, hash, seedingSince, since: opened.world.trace.baseline() };
 }
 
@@ -49,7 +54,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     assert.equal(verdict, 'valid', 'the finalized receipt authenticates');
   });
 
-  test('the boundary\'s pass and failure vectors through the kit composition', async (t) => {
+  test('the boundary\'s failure vectors through the kit composition', async (t) => {
     // Each vector is set by the anchor's caller check on its second ask, the last step before runCreate starts, so the
     // anchor's own reads and the approval, which runs before the pass, have already passed. The kit pre-check refuses.
     await authorizedControl(t);
@@ -61,11 +66,6 @@ describe('through publish over the real seller session: the boundary\'s failure 
       const outcome = await outcomeOf(publishListing(world, listing, () => true, { authorize }));
       guard.setKitOperationGuardForTest('testnet-tp1');
       const events = world.trace.events().slice(since);
-      if (vector.refusal === null) {
-        assert.equal(outcome.status, 'present', `${vector.name}: ${JSON.stringify(outcome)}`);
-        assertTransmittedOnce(world, since);
-        continue;
-      }
       assertOwnRefusal(outcome, vector.refusal, { trace: world.trace, since });
       assert.deepEqual({ approvals: countOf(events, 'approve'), signs: countOf(events, 'sign'), kitReads: countOf(events, 'kit-read') }, { approvals: 1, signs: 0, kitReads: vector.kitReads },
         `${vector.name}: the approval was asked once, nothing was signed and S = ${vector.kitReads}`);
@@ -73,7 +73,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     }
   });
 
-  test('a CREATE whose broadcast is dispatch-withheld makes zero automatic transmissions after the stop clears and after restart, and the next seller CREATE is refused indeterminate', async (t) => {
+  test('a CREATE whose broadcast is dispatch-withheld makes zero automatic transmissions after the stop clears and after restart, and the next seller CREATE reports the held number', async (t) => {
     const control = await authorizedControl(t);
     const index = control.world.trace.clientFinalCheckIndex('broadcastTx');
     assert.ok(index < control.world.trace.finalStopIndex('broadcastTx'), 'the client\'s final check comes before the gate\'s final stop');
@@ -89,8 +89,8 @@ describe('through publish over the real seller session: the boundary\'s failure 
     assert.equal(withheld.length, 1, `one withheld dispatch: ${JSON.stringify(states)}`);
     assertOwnRefusal(outcome, 'writes_stopped', { trace: world.trace, since, allow: { sign: 1, 'node:confirmTx': 1 }, historyCause: withheld[0].cause });
 
-    // The lane was finished before the request: the intent and lane rows are failed as withheld, and readback, after an
-    // interrupted lane write too, answers a finished failure that is never resent.
+    // The intent and lane failed as withheld. Repairing the interrupted
+    // lane cannot prove an end on the build without an execution window.
     const { transport } = session, laneKey = nativeWalletLaneKey(transport.pins, session.address);
     const intents = [...await transport.journal.entries()].filter(([key]) => key.startsWith('devnet/native-transfer/')).map(([, row]) => row);
     assert.equal(intents.length, 1, 'one transport intent');
@@ -99,7 +99,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
     const { failure, ...started } = await transport.journal.get(laneKey);
     await transport.journal.put(laneKey, { ...started, stage: 'broadcast-started' });
     const observed = await transport.binding({ phase: 'readback', address: session.address, hash });
-    assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: true, noResend: true });
+    assert.deepEqual({ disposition: observed.disposition, resolved: observed.resolved, noResend: observed.noResend }, { disposition: 'failed', resolved: false, noResend: true });
     const repaired = await transport.journal.get(laneKey);
     assert.deepEqual({ stage: repaired?.stage, failure: repaired?.failure }, { stage: 'failed', failure }, 'readback repaired the interrupted lane write');
 
@@ -114,20 +114,43 @@ describe('through publish over the real seller session: the boundary\'s failure 
     }
     const other = { logicalAddress: 'dacs1:listing:fixture-report-b:1', artifact: fixtureListing(world.signer, { now: T0, listingId: 'fixture-report-b' }), artifactKind: 'Listing' };
     const next = await outcomeOf(publishListing(world, other, () => true));
-    assertOwnRefusal(next, 'indeterminate');
-    assert.match(next.message, /requires readback \(failed\)/, 'the prior source lane\'s failed disposition refused it');
+    assert.deepEqual([next.status, next.reason], ['indeterminate', `wallet-number-held: the unsent Listing ${hash} holds account number 1 and has not been proven unrun (failed); no approval was asked`],
+      'the prior source lane\'s failed disposition refused it');
+    assertOwnRefusal(next, 'wallet-number-held');
+    assert.equal(next.noResend, true);
+    assert.ok(next.reason.includes(hash));
+    assert.match(next.reason, /holds account number 1 and has not been proven unrun \(failed\); no approval was asked/);
     assertNoTransmission(world, after, 'the next seller CREATE');
   });
 
   test('a pass without the private check is withheld', async (t) => {
     // The control's calibrated tail shows the kit's own check runs before the gate's: either one alone would refuse here.
     await authorizedControl(t);
-    for (const [name, check] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
+    for (const [name, answer] of [['an answer of false', () => false], ['a promise of true', () => Promise.resolve(true)]]) {
       const { world, listing } = await listingWorld(t);
       const since = world.trace.baseline();
+      // The anchor asks the check before it opens the pass, where no kit read has run yet, and is answered true: the pass's own check
+      // is the one that must withhold.
+      const check = () => (countOf(world.trace.events().slice(since), 'kit-read') === 0 ? true : answer());
       const outcome = await outcomeOf(publishListing(world, listing, check));
       assertOwnRefusal(outcome, 'context_authorization_refused', { trace: world.trace, since });
       assertSignPhaseRefusal(world, since, name);
+    }
+  });
+
+  test('a check that does not answer true after the approval is refused under its own code before any pass opens, with nothing signed and the intent askable', async (t) => {
+    for (const [name, answer, code] of [['an answer of false', () => false, 'not-authorized'], ['a promise of true', () => Promise.resolve(true), 'not-authorized'],
+      ['a throw with its own code', () => { throw Object.assign(new Error('TEST-check-failed'), { code: 'TEST-check-failed' }); }, 'TEST-check-failed']]) {
+      const { world, session, listing } = await listingWorld(t);
+      const since = world.trace.baseline();
+      // The ask ahead of the approval answers true; the anchor's ask after it, before the pass, does not.
+      const check = () => (countOf(world.trace.events().slice(since), 'approve') === 0 ? true : answer());
+      const outcome = await outcomeOf(publishListing(world, listing, check));
+      assertOwnRefusal(outcome, code, { trace: world.trace, since });
+      const events = world.trace.events().slice(since);
+      assert.deepEqual({ approvals: countOf(events, 'approve'), signs: countOf(events, 'sign'), kitReads: countOf(events, 'kit-read') }, { approvals: 1, signs: 0, kitReads: 0 },
+        `${name}: the approval was asked once, nothing was signed and no pass opened`);
+      assert.equal((await intentOf(session, listing))?.stage, 'intent', `${name}: the intent stays askable`);
     }
   });
 
@@ -150,7 +173,7 @@ describe('through publish over the real seller session: the boundary\'s failure 
 });
 
 // Each vector set at the anchor's caller check, on its second ask. `arrange` changes the world there and may return the stop check's new answer;
-// `refusal` is the kit pre-check's code (null for a vector that passes) and `kitReads` the admission reads it made.
+// `refusal` is the kit pre-check's code and `kitReads` the admission reads it made.
 const FENCE_VECTORS = Object.freeze([
   { name: 'the guard turned off', refusal: 'kit_operation_guard_off', kitReads: 0, arrange: ({ t }) => { guardOff(t); } },
   { name: 'stopped', refusal: 'seller_stopped', kitReads: 0, arrange: () => () => true },
@@ -286,14 +309,15 @@ describe('with the guard off, passive retained readback remains available and ev
     assertNoRecovery(world, since);
   });
 
-  test('a guard turned off after resend eligibility refuses kit_operation_guard_off before any recovery read, and the one resend stays unused', async (t) => {
+  test('a guard turned off after resend eligibility refuses kit_operation_guard_off before any recovery read, and no try is counted', async (t) => {
     const { world, session, listing, hash } = await pendingWorld(t);
     let flippedAt = null;
     const authorize = () => { guardOff(t); flippedAt = world.trace.baseline(); return true; };
     const outcome = await publishListing(world, listing, () => true, { authorize }).then((answer) => answer, (error) => error);
     assert.notEqual(flippedAt, null, 'the resend check was asked and turned the guard off');
     assertOwnRefusal(outcome, 'kit_operation_guard_off');
-    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row: the one resend is unused');
+    assert.equal(await session.artifactJournal.get(`demo/recovery/${hash}`), undefined, 'no recovery row');
+    assert.equal((await session.transport.journal.get(`devnet/native-transfer/${hash}`)).storageWriteTries.count, 0, 'no try is counted');
     assertNoRecovery(world, flippedAt);
   });
 });
@@ -314,8 +338,13 @@ describe('zero signatures and transmissions on the CREATE lanes and recovery for
       { network: TP1_APPROVED_IDENTITY_RECORD.network, chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion },
       'the signed CREATE carries the approved record\'s network binding');
 
-    // The one resend of the same input runs inside runCreate: its RPC-authentication signature precedes its confirmation.
+    // The resend of the same input runs inside runCreate: its RPC-authentication signature precedes its confirmation.
     const recovery = `demo/recovery/${hash}`;
+    const { node } = world, dropped = node.reply;
+    node.reply = row => row.body?.params?.[0]?.extra === 'broadcastTx'
+      ? jsonResponse({ result: 200, response: null, require_reply: false,
+        extra: { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash, disposition: 'mempool' } })
+      : dropped(row);
     await publishListing(world, listing, () => true);
     const events = world.trace.events().slice(since), details = world.trace.eventDetails().slice(since);
     assert.deepEqual(RECOVERY_EFFECTS.map((name) => countOf(events, name)), [0, 2, 1, 1], 'two RPC-authentication signatures, one confirmTx and one broadcastTx');
@@ -325,5 +354,29 @@ describe('zero signatures and transmissions on the CREATE lanes and recovery for
     const windows = world.trace.recoveryWindows(recovery, { since });
     assert.deepEqual(['S', 'confirm', 'resend'].map((window) => countOf(windows[window], 'kit-read')), [1, 1, 1], 'S = 1, F(confirm) = 1, F(resend) = 1');
     assert.equal((await session.artifactJournal.get(recovery))?.stage, 'issued', 'the recovery row ends issued');
+    const [original] = node.broadcasts;
+    assert.deepEqual(node.broadcasts, [original, original]);
+
+    // Losing the single authorized resend does not authorize another. The
+    // approved path now needs the complete proof and one fresh CREATE.
+    node.reply = undefined;
+    losingNode(world, { next: 'lands' });
+    const publish = () => publishListing(world, listing, () => true);
+    for (node.head of [12, 27]) {
+      assert.equal((await publish()).status, 'indeterminate');
+      assert.deepEqual(node.broadcasts, [original, original]);
+      assert.equal(countOf(world.trace.events().slice(since), 'sign'), 0);
+    }
+    node.head = 28;
+    const replaced = await publish();
+    assert.equal(replaced.status, 'present', replaced.reason);
+    assert.equal((await publish()).status, 'present');
+    assert.equal(countOf(world.trace.events().slice(since), 'sign'), 1);
+    assert.equal(node.broadcasts.length, 3);
+    const replacement = node.broadcasts.at(-1);
+    assert.notEqual(replacement.hash, hash);
+    assert.equal(replacement.content.nonce, original.content.nonce);
+    assert.deepEqual(replacement.content.data, original.content.data);
+    assert.deepEqual([...node.applied.keys()], [replacement.hash]);
   });
 });

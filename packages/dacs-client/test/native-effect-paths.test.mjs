@@ -13,14 +13,17 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
-import { NetworkBindingError } from '../src/dacs/network-binding.mjs';
-import { nativeWalletLaneKey } from '../src/wallet/devnet-native-transport.mjs';
 import { bindFixture } from './fixtures/tp1-authority-reader.mjs';
-import { createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil } from './helpers/effect-boundary-fixture.mjs';
-import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
-import { JOB_IDS } from './helpers/native-create-world.mjs';
-import { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld as world } from './helpers/native-effect-world.mjs';
-import { inPass } from './helpers/pass-context-fixture.mjs';
+import { boundaryWorld, createEffectBoundary, cutAppend, flush, refusedAfterContext, setPurchaseAdmission, settleUntil, signedBytes } from './helpers/effect-boundary-fixture.mjs';
+
+// Loaded after the admission hook, so everything under test sees the admission double.
+const { NetworkBindingError } = await import('../src/dacs/network-binding.mjs');
+const { nativeWalletLaneKey } = await import('../src/wallet/devnet-native-transport.mjs');
+const { sendThenDrop } = await import('./helpers/windowed-commitment.mjs');
+const { boundedCreateWorld } = await import('./helpers/native-create-boundary.mjs');
+const { JOB_IDS } = await import('./helpers/native-create-world.mjs');
+const { CURRENT_PIN, IDENTITY, LANE_PREFIX, PINS, RETIRED_PIN, nativeWorld: world } = await import('./helpers/native-effect-world.mjs');
+const { inPass } = await import('./helpers/pass-context-fixture.mjs');
 
 const LEASE_MS = 1000;
 const OTHER_PURCHASE = '0x' + '9'.repeat(64);
@@ -115,6 +118,44 @@ test('a transport refuses a missing or malformed boundary with a TypeError and s
   w.open({});
   const { answer } = await w.send(1);
   assert.equal(answer.result, 200);
+});
+
+test('a transaction signed with its own attrs is confirmed, broadcast once and kept byte for byte, and attrs the node adds are refused', async t => {
+  const own = world(t);
+  own.open({});
+  const lease = await own.lease(), tx = { ...own.signedTransfer(1), attrs: { note: 'TEST-own-attrs' } };
+  const confirmation = await own.confirm(tx);
+  await own.prepareBroadcast(lease.leaseId, tx.hash);
+  assert.equal((await own.broadcast(confirmation)).result, 200);
+  assert.deepEqual(own.node.broadcasts, [tx.hash]);
+  const [, lane] = (await own.journalEntries()).find(([key]) => key.startsWith(LANE_PREFIX));
+  assert.equal(JSON.stringify(lane.signedTransaction), JSON.stringify(tx), 'the stored signed bytes are the signed bytes');
+
+  // Attributes that were not signed change the confirmed bytes.
+  const added = world(t);
+  added.open({}, { fetchImpl: async (url, init) => {
+    const response = await added.node.fetch(url, init);
+    if (JSON.parse(init.body).params[0].extra !== 'confirmTx') return response;
+    const reply = await response.json();
+    reply.response.data.transaction.attrs = { reference_block: 1, total_fee: '2000000000' };
+    return new Response(JSON.stringify(reply), { headers: { 'content-type': 'application/json' } });
+  } });
+  await added.lease();
+  await assert.rejects(added.confirm(added.signedTransfer(1)), { code: 'signed_bytes_changed' });
+  assert.deepEqual(added.node.broadcasts, []);
+});
+
+test('a write starts after the caller\'s current step, like every other call of the transport', async t => {
+  const w = world(t);
+  w.open({});
+  const tx = w.signedTransfer(1);
+  let read = false;
+  const body = { method: 'execute', get params() { read = true; return [{ extra: 'confirmTx', data: tx }]; } };
+  await w.lease();
+  const confirming = w.transport().rpc(body, w.authHeaders());
+  assert.equal(read, false);
+  assert.equal((await confirming).result, 200);
+  assert.equal(read, true);
 });
 
 test('a reconnect made behind the fence while the signer is awaited leaves signed-held; a fenced replacement waits', async t => {
@@ -383,6 +424,58 @@ const CHANGES = [['a stop', 'writes_stopped', w => { w.stopped = true; }],
   ['a re-hold', 'profile_not_admitted', () => setPurchaseAdmission('held')],
   ['a reconnect behind the fence', 'tp1_local_binding_changed', w => { w.bound.current.connectionId = 'TEST-reconnected'; }]];
 const NOTHING_SENT = { confirmTx: 1, broadcastTx: 1 };
+// A recovery sends the same bytes again no sooner than this after the last send.
+const RESEND_GAP_MS = 10 * 60_000;
+const settled = promise => promise.then(value => ({ value }), error => ({ error }));
+
+// Makes `target.stopped` a counted stop read that answers false; read number `changeAt` first moves the live connection.
+function changeConnectionAtRead(target, bound, changeAt) {
+  const reads = { count: 0 };
+  Object.defineProperty(target, 'stopped', { configurable: true, set() {},
+    get() { if (++reads.count === changeAt) bound.current.connectionId = 'TEST-reconnected'; return false; } });
+  return reads;
+}
+
+// A boundary bound by the approved record whose signer counts its calls; `readsAtSign` is the stop read count when the signer ran.
+async function countingSigner(t, changeAt) {
+  const b = await boundaryWorld(t), reads = { count: 0 }, counts = { signatures: 0, readsAtSign: null };
+  b.resetBoundary({ stopped: async () => { if (++reads.count === changeAt) b.current.connectionId = 'TEST-reconnected'; return false; } });
+  const sign = () => b.boundary.signPass(b.op, () => { counts.readsAtSign ??= reads.count; counts.signatures++; return signedBytes; });
+  return { sign, counts };
+}
+
+// Each send runs on approved retained bytes; `changeAt` moves the live connection at that stop read. Each returns the send's
+// transmission count, the stop read count when it reached the node, and the outcome.
+const SENDS = [
+  ['initial confirmation', async (t, changeAt) => {
+    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
+    w.open({});
+    await w.lease();
+    const tx = w.signedTransfer(1), atNode = { value: null };
+    // The node reads its confirmation gate once per confirmation it receives.
+    Object.defineProperty(w.node, 'confirmGate', { get() { atNode.value ??= reads.count; return null; } });
+    const outcome = await settled(w.confirm(tx));
+    assert.ok(states(await w.records(tx)).includes('signed'), 'the approved signed bytes are retained');
+    return { outcome, sent: w.node.confirms, atNode: atNode.value };
+  }],
+  ['initial broadcast', async (t, changeAt) => {
+    const bound = await bindFixture(), w = world(t, { bound }), reads = changeConnectionAtRead(w, bound, changeAt);
+    w.open({});
+    const lease = await w.lease(), tx = w.signedTransfer(1), confirmation = await w.confirm(tx);
+    await w.prepareBroadcast(lease.leaseId, tx.hash);
+    const atNode = { value: null }, applied = w.node.applied, set = applied.set.bind(applied);
+    applied.set = (key, value) => { atNode.value ??= reads.count; return set(key, value); };
+    const outcome = await settled(w.broadcast(confirmation));
+    return { outcome, sent: w.node.broadcasts.length, atNode: atNode.value };
+  }],
+  ['recovery resend', async (t, changeAt) => {
+    const c = await boundedCreateWorld(t), reads = changeConnectionAtRead(c, c.bound, changeAt), tx = await sendThenDrop(c), atNode = { value: null };
+    c.elapsedMs = RESEND_GAP_MS;
+    c.nodeHook = message => { if (message === 'broadcastTx') atNode.value ??= reads.count; };
+    const outcome = await settled(c.world.recover(tx));
+    return { outcome, sent: c.calls.broadcastTx - 1, atNode: atNode.value };
+  }],
+];
 
 test('native payment, storage CREATE, confirmation, broadcast and recovery sign and transmit zero times for a mainnet-labelled, self-approved or refused record', async t => {
   const w = world(t), c = await boundedCreateWorld(t);
@@ -394,6 +487,24 @@ test('native payment, storage CREATE, confirmation, broadcast and recovery sign 
   assert.equal(w.fence.acquired, 0);
   assert.deepEqual(c.calls, { confirmTx: 0, broadcastTx: 0 });
   assert.equal(c.owner.events.length, 0);
+
+  // A boundary built over the approved record: the live connection changes after construction, at the last stop read before the
+  // signer, so only the final synchronous check stands between it and the signer. The unchanged control signs once.
+  const control = await countingSigner(t, null);
+  await control.sign();
+  assert.equal(control.counts.signatures, 1, 'the unchanged control signs once');
+  const changed = await countingSigner(t, control.counts.readsAtSign);
+  await assert.rejects(changed.sign(), { code: 'tp1_local_binding_changed' });
+  assert.equal(changed.counts.signatures, 0, 'inner signatures after the connection changed at the final check');
+
+  // The same change at the last stop read before each send: the unchanged control transmits once, the changed run never.
+  for (const [name, run] of SENDS) {
+    const sent = await run(t, null);
+    assert.equal(sent.sent, 1, `${name}: the unchanged control transmits once`);
+    assert.equal(sent.outcome.error, undefined, `${name}: the unchanged control succeeds`);
+    const refused = await run(t, sent.atNode);
+    assert.equal(refused.sent, 0, `${name}: transmissions after the connection changed at the final check`);
+  }
 });
 
 test('the approved record signs and transmits once on each native path', async t => {
@@ -403,9 +514,10 @@ test('the approved record signs and transmits once on each native path', async t
   assert.equal(w.node.confirms, 1);
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
   assert.deepEqual(states(await w.records(tx)), ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started', 'dispatch-acknowledged']);
-  const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+  const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
   assert.deepEqual(c.calls, NOTHING_SENT);
-  assert.deepEqual(await c.world.recover(create), { disposition: 'pending', hash: create.hash, noResend: true });
+  c.elapsedMs = RESEND_GAP_MS;
+  assert.deepEqual(await c.world.recover(create), { disposition: 'pending', hash: create.hash, noResend: true, reason: 'sent_again' });
   assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'recovery confirms once and resends once');
   assert.deepEqual((await c.states(create)).slice(6), ['signed', 'recovery-confirm-started', 'recovery-confirm-acknowledged', 'signed', 'recovery-dispatch-started', 'recovery-dispatch-acknowledged']);
 });
@@ -414,7 +526,8 @@ test('a swap between transmit and recovery leaves recovery readback-only', async
   const c = await boundedCreateWorld(t), { tx } = await c.send(JOB_IDS[0], 1);
   const retained = JSON.stringify(await c.journal.entries());
   c.bound.current.connectionId = 'TEST-swapped';
-  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true });
+  c.elapsedMs = RESEND_GAP_MS;
+  assert.deepEqual(await c.world.recover(tx), { disposition: 'pending', hash: tx.hash, noResend: true, reason: 'not_sent_again' });
   assert.deepEqual(c.calls, NOTHING_SENT);
   assert.equal(JSON.stringify(await c.journal.entries()), retained, 'recovery keeps the lane key, the bytes and the history');
 });
@@ -483,7 +596,7 @@ test('no host ceiling refuses fee_ceiling_required; a send whose fees are within
   }
 });
 
-test('a native send is broadcast once and stays readback-only across restart; a recovery resend happens at most once and never under a stop or a re-hold', async t => {
+test('a native send is broadcast once and stays readback-only across restart; a dropped commitment is resent only once and never under a stop or a re-hold', async t => {
   const w = world(t, { bound: await bindFixture() });
   w.open({});
   const { tx } = await w.send(1);
@@ -491,20 +604,23 @@ test('a native send is broadcast once and stays readback-only across restart; a 
   await assert.rejects(w.lease(), { code: 'outcome_unknown' });
   assert.deepEqual(w.node.broadcasts, [tx.hash]);
 
-  const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1), pending = { disposition: 'pending', hash: create.hash, noResend: true };
+  const c = await boundedCreateWorld(t), create = await sendThenDrop(c), pending = reason => ({ disposition: 'pending', hash: create.hash, noResend: true, reason });
+  c.elapsedMs = RESEND_GAP_MS;
   c.stopped = true;
-  assert.deepEqual(await c.world.recover(create), pending);
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
   c.stopped = false;
   setPurchaseAdmission('held');
-  assert.deepEqual(await c.world.recover(create), pending);
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
   assert.deepEqual(c.calls, NOTHING_SENT, 'a stop or a re-hold sends nothing');
   setPurchaseAdmission('testnet-tp1');
-  assert.deepEqual(await c.world.recover(create), pending);
+  assert.deepEqual(await c.world.recover(create), pending('sent_again'));
   assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'once admitted, recovery resends once');
-  assert.deepEqual(await c.world.recover(create), pending);
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
   c.restart();
-  assert.deepEqual(await c.world.recover(create), pending);
-  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'neither a repeat nor a restart resends');
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
+  c.elapsedMs += 2 * RESEND_GAP_MS;
+  assert.deepEqual(await c.world.recover(create), pending('not_sent_again'));
+  assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 2 }, 'neither a repeat nor a restart permits a second resend');
 });
 
 test('while held, every native path refuses profile_not_admitted with zero signer, fence and transport calls', async t => {
@@ -525,8 +641,9 @@ test('while held, every native path refuses profile_not_admitted with zero signe
 
   setPurchaseAdmission('testnet-tp1');
   const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1), fences = c.owner.events.length;
+  c.elapsedMs = RESEND_GAP_MS;
   setPurchaseAdmission('held');
-  assert.deepEqual(await c.world.recover(create), { disposition: 'pending', hash: create.hash, noResend: true });
+  assert.deepEqual(await c.world.recover(create), { disposition: 'pending', hash: create.hash, noResend: true, reason: 'not_sent_again' });
   assert.equal(c.owner.events.length, fences, 'recovery takes no fence');
   assert.deepEqual(c.calls, NOTHING_SENT);
 });
@@ -552,7 +669,8 @@ test("with the real transport's final getContext() held pending, a stop, a re-ho
     assert.equal(states(await w.records(other)).at(-1), 'dispatch-withheld');
 
     setPurchaseAdmission('testnet-tp1');
-    const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+    const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
+    c.elapsedMs = RESEND_GAP_MS;
     outcome = await refusedAfterContext(c, mutate => cutAppend(c, 'recovery-confirm-started', { mutate }), () => c.world.recover(create), () => change(c));
     assert.equal(outcome.value?.disposition, 'pending');
     assert.deepEqual(c.calls, NOTHING_SENT, `recovery confirmation after ${label}`);
@@ -561,7 +679,8 @@ test("with the real transport's final getContext() held pending, a stop, a re-ho
   }
   for (const [label, code, change] of CHANGES) {
     setPurchaseAdmission('testnet-tp1');
-    const c = await boundedCreateWorld(t), { tx: create } = await c.send(JOB_IDS[0], 1);
+    const c = await boundedCreateWorld(t), create = await sendThenDrop(c);
+    c.elapsedMs = RESEND_GAP_MS;
     const outcome = await refusedAfterContext(c, rearm => c.world.capability.onStorageWriteResend(rearm), () => c.world.recover(create), () => change(c));
     assert.equal(outcome.value?.disposition, 'pending');
     assert.deepEqual(c.calls, { confirmTx: 2, broadcastTx: 1 }, `recovery resend after ${label}`);
@@ -631,7 +750,7 @@ const { fileURLToPath } = await import('node:url');
 const { finalizedWorld, cutHistory } = await import('./helpers/finalized-node-world.mjs');
 const { agreementRequest } = await import('./helpers/tp1-node-fixture.mjs');
 const { createDemosSr2WalletBridge } = await import('../src/dacs/demos-sr2-wallet-bridge.mjs');
-const { gateWorld, openPass } = await import('./helpers/effect-gate-world.mjs');
+const { gateWorld, inPass: inGatePass, openPass } = await import('./helpers/effect-gate-world.mjs');
 const { passContext } = await import('../src/wallet/pass-context.mjs');
 const { OS_IDENTITY } = await import('../src/wallet/holder-incarnation.mjs');
 const { resumeRetainedConfirmation } = await import('./helpers/resume-retained-confirmation.mjs');
@@ -871,4 +990,115 @@ test('a wallet request whose answer is lost after the node took the CREATE is re
   w = await w.restart();
   await bridge().anchor(input);
   assert.equal(w.node.broadcasts.length, 1, 'the issued plan reconciles without another CREATE');
+});
+
+const { ARTIFACT_SEPARATORS, canonicalize, paymentEvidenceAddress, signComponentArtifact } = await import('@kynesyslabs/dacs');
+const { signingWallet } = await import('./helpers/seller-facade-confirm.mjs');
+
+// What becomes of a payment evidence CREATE the node lost: the broadcasts it saw and the resends the wallet started.
+const LOST_EVIDENCE = {
+  'the one resend is lost too': { broadcasts: 2, resends: 1 },
+  'the one resend was counted and never left': { broadcasts: 1, resends: 1 },
+  'the first answer was lost': { broadcasts: 1, resends: 0 },
+};
+for (const [label, expected] of Object.entries(LOST_EVIDENCE)) {
+  test(`a lost payment evidence CREATE gets no second resend through the wallet bridge after the gap: ${label}`, async t => {
+    let cut = label === 'the one resend was counted and never left';
+    const w = await gateWorld(t, { journalWrap: journal => ({ ...journal, put: async (key, value) => {
+      await journal.put(key, value);
+      if (cut && key.startsWith('devnet/native-wallet/') && value.storageWriteResends === 1) { cut = false; throw new Error('TEST-stopped-after-the-count'); }
+    } }) });
+    const writer = await signingWallet(w), jobId = JOB_IDS[0], start = w.clock.now(), waited = new Set();
+    const reply = (result, response, extra) => new Response(JSON.stringify({ result, response, require_reply: false, extra }), { headers: { 'content-type': 'application/json' } });
+    // The node takes the CREATE and forgets it. The status read right after an accepted broadcast fails, which ends the inclusion wait.
+    w.node.intercept = ({ body }) => {
+      const call = body?.params?.[0];
+      if (call?.extra === 'confirmTx') {
+        w.node.confirms.push(structuredClone(call.data));
+        return reply(200, { data: { valid: true, reference_block: 1, message: 'TEST-valid', gas_operation: null, transaction: call.data },
+          signature: { type: 'ed25519', data: `0x${'7'.repeat(128)}` }, rpc_public_key: { type: 'ed25519', data: `0x${'6'.repeat(64)}` } }, null);
+      }
+      if (call?.extra === 'broadcastTx') {
+        const tx = call.data.response.data.transaction;
+        w.node.broadcasts.push(structuredClone(tx));
+        if (label === 'the first answer was lost') throw new Error('TEST-answer-lost');
+        // Only the first send waits for inclusion.
+        if (w.node.broadcasts.length === 1) waited.add(tx.hash);
+        // The node's answer to a write it took: src/libs/network/endpointExecution.ts of node build b4f11efe2.
+        return reply(200, null, { confirmationBlock: 2, lastBlockNumber: 1, published: true, hash: tx.hash, disposition: 'mempool' });
+      }
+      if (call?.message === 'searchStoragePrograms') return reply(200, [], null);
+      if (call?.message === 'getBlockByNumber' && call.data.blockNumber === 0) return reply(200, { number: 0, status: 'confirmed', hash: TP1_APPROVED_IDENTITY_RECORD.chainIdentity }, '');
+      if (call?.message === 'getTransactionStatus') return waited.delete(call.data.hash) ? reply(503, 'TEST-unavailable', null) : reply(200, { state: 'unknown' }, '');
+      // Block 12 is the last one that could run a write confirmed under block 1, without a signed network record.
+      return call?.message === 'getTxByHash' ? reply(404, null, { reason: 'not_found', checkedThroughBlock: 12 }) : undefined;
+    };
+    const artifact = await signComponentArtifact({ evidenceVersion: '1', jobId, phase: 'pay-dem', outcome: 'success', observedAt: start,
+      paymentTxRefs: [{ kind: 'demos', txHash: 'a'.repeat(64), blockNumber: 7 }], paymentAmount: { amount: '2.5', currency: 'DEM' }, settlementFinality: { model: 'bft-final', finalityObservedAt: start } },
+    ARTIFACT_SEPARATORS.SettlementEvidence, { algorithm: 'ed25519', signer: writer.claim, sign: bytes => writer.signBytes(bytes) });
+    const input = { writer: writer.claim, artifactKind: 'SettlementEvidence', logicalAddress: paymentEvidenceAddress(jobId, 'demos-native:DEM', 2), artifact };
+    const anchor = () => inGatePass(w, () => createDemosSr2WalletBridge({ rpcUrl: w.currentOwner().currentLocal().endpoint, network: w.session.wallet.getWriteProfile().network, journal: w.journal(),
+      sourceCapability: w.session.transport, walletFactory: w.session.walletFactory, signer: { claim: writer.claim, sign: async bytes => writer.signBytes(bytes) }, fetchImpl: w.node.fetch, now: () => w.clock.now() }).anchor(input));
+    const seen = async () => {
+      const entries = await w.journal().entries();
+      assert.ok(entries.every(([, value]) => !Object.hasOwn(value ?? {}, 'storageWriteTries')), 'no row takes the mark');
+      return { broadcasts: w.node.broadcasts.length, resends: entries.filter(([key, value]) => key.startsWith('eb/') && value.state === 'recovery-dispatch-started').length };
+    };
+    assert.equal((await anchor()).status, 'indeterminate');
+    assert.deepEqual(await seen(), expected, 'the first call');
+    const confirms = w.node.confirms.length, [{ hash, content: { from } }] = w.node.broadcasts;
+    for (const [when, elapsed, restart] of [['15 minutes later', 15 * 60_000], ['a day later', 24 * 3600_000], ['two days later, after a restart', 48 * 3600_000, true]]) {
+      w.clock.now = () => start + elapsed;
+      if (restart) await w.restart();
+      assert.equal((await anchor()).status, 'indeterminate', when);
+      assert.deepEqual([await seen(), w.node.confirms.length], [expected, confirms], when);
+      const readback = await w.session.transport.binding({ phase: 'readback', address: from, hash });
+      assert.deepEqual([readback.disposition, Object.hasOwn(readback, 'tries')], ['pending', false], when);
+    }
+    assert.equal(new Set(w.node.broadcasts.map(tx => JSON.stringify(tx))).size, 1, 'the same signed bytes');
+  });
+}
+
+// A send whose confirmation was acknowledged and whose process died before its broadcast intent was written, restarted once
+// over the same journal under the approved record, with its retained operation registered for one explicit reopen. Stop reads
+// are counted from the reopen on; `replaceAt` replaces the live connection at that read.
+async function retainedReopenWorld(t, replaceAt) {
+  let cut = true;
+  const first = await finalizedWorld(t, { journalWrap: journal => ({ ...journal, appendUnderLock: async (lane, key, record) => {
+    if (cut && record.state === 'dispatch-started') { cut = false; throw new Error('TEST-before-broadcast-intent'); }
+    return journal.appendUnderLock(lane, key, record);
+  } }) });
+  await first.build(); await first.send();
+  assert.equal(first.node.broadcasts.length, 0);
+  const next = await first.restart(), records = await next.records();
+  const signed = records.find(record => record.state === 'signed' && record.bytes), restored = records.find(record => record.state === 'confirm-acknowledged');
+  const tx = JSON.parse(Buffer.from(signed.bytes, 'base64').toString()), wallet = await signingWallet(next);
+  const reads = { counting: false, count: 0, beforeBroadcast: null };
+  next.state.onStop = () => { if (reads.counting && ++reads.count === replaceAt) next.owner.replaceConnection(); };
+  next.node.intercept = row => { if (row.body?.params?.[0]?.extra === 'broadcastTx') reads.beforeBroadcast ??= reads.count; };
+  const capability = next.session.withheldReopen.register({ operationId: signed.operationId, lane: signed.lane, hash: tx.hash, operationClass: 'job-resume', currentAuthorization: () => true });
+  const reopen = () => { reads.counting = true; return settled(next.session.withheldReopen.reopen({ capability, signRpc: async message => wallet.signBytes(Buffer.from(message)).toString('hex') })); };
+  return { next, signed, restored, tx, reads, reopen, confirms: next.node.confirms.length };
+}
+
+test('the explicit withheld reopen refuses a changed live connection after restart with retained bytes and zero transmissions', async t => {
+  // The control: the same cut, restart and entry with no replacement sends the retained bytes once, answered from the retained confirmation.
+  const control = await retainedReopenWorld(t, null), sent = await control.reopen();
+  assert.equal(sent.error, undefined, 'the unchanged control is sent');
+  assert.equal(control.next.node.broadcasts.length, 1, 'the unchanged control broadcasts once');
+  assert.equal(control.next.node.confirms.length, control.confirms, 'the retained confirmation answers it; the node is not asked again');
+  assert.equal(canonicalize(control.next.node.applied.get(control.tx.hash)), canonicalize(control.restored.confirmation.response.data.transaction));
+  assert.notEqual(control.reads.beforeBroadcast, null);
+
+  // The live connection is replaced at the last stop read before the broadcast, after the session was built over the approved record.
+  const w = await retainedReopenWorld(t, control.reads.beforeBroadcast), refused = await w.reopen();
+  assert.equal(w.next.node.calls.filter(row => row.body?.params?.[0]?.extra === 'broadcastTx').length, 0, 'transmissions after the live connection changed at the final check');
+  assert.equal(refused.error?.code, 'tp1_local_binding_changed', 'the reopen was invoked and refused at its final check');
+  assert.equal(w.reads.count >= control.reads.beforeBroadcast, true, 'the replacement happened at the last send check');
+  assert.equal(w.next.node.confirms.length, w.confirms, 'the reopen asked the node for no confirmation');
+  const records = await w.next.records();
+  assert.equal(records.find(record => record.state === 'signed' && record.bytes).bytes, w.signed.bytes, 'the retained signed bytes are unchanged');
+  assert.ok(records.some(record => record.state === 'dispatch-started'), 'the reopen started its dispatch');
+  assert.ok(records.some(record => record.state === 'dispatch-withheld'), 'the dispatch is recorded withheld');
+  assert.deepEqual(w.next.node.broadcasts, []);
 });

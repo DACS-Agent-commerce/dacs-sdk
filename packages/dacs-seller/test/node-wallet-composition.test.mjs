@@ -1,4 +1,4 @@
-// The seller's Node wallet, built through the client's held Node composition: the kit guard and the state lock come first,
+// The seller's Node wallet, built through the client's Node composition: the kit guard and the state lock come first,
 // the key copy and every derived copy are zeroed, the custody claim must match, the client's lock recovery runs on the
 // journals the wallet opens, and the kit builders that need the devnet source accept only the client's own capability.
 import test from 'node:test';
@@ -10,10 +10,12 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { installNoEgress } from '../../dacs-client/test/helpers/no-egress.mjs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { finalizedWorld } from '../../dacs-client/test/helpers/finalized-node-world.mjs';
 import { api, ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, createSellerNodeWallet, evidenceInput, FIXTURE_MNEMONIC, inWalletPass, keyRecordBytes, nodeConnection,
   privateDataDirectory, restartedWorld, runWalletChild, sellerWalletWorld, setPurchaseAdmission, walletOptions } from './helpers/seller-node-wallet-world.mjs';
 import { productionObserveIdentity } from './helpers/sr2-live-fixture.mjs';
-import { journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
+import { causeCodes, journalOverAdapter } from './helpers/payment-evidence-test-journals.mjs';
+import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
 
 const egress = installNoEgress();
 const { acquireSellerStateLock } = await import('../src/devnet-demo/seller-state-lock.mjs');
@@ -57,9 +59,8 @@ test('an environment variable or seller.json key cannot turn the guard or the cl
   const probe = `const { createSellerNodeWallet } = await import(${JSON.stringify(pathToFileURL(WALLET_MODULE).href)});
     try { await createSellerNodeWallet({ kitOperationGuard: 'testnet-tp1', purchaseAdmission: 'testnet-tp1', keyRecord: new Uint8Array(1) }); console.log('built'); }
     catch (error) { console.log(error.code); }`;
-  const nodeOptions = (process.env.NODE_OPTIONS ?? '').split(' ').filter(option => option && !option.includes('kit-guard-fixture.mjs')).join(' ');
   const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe], { cwd: packageDirectory, encoding: 'utf8',
-    env: { ...process.env, NODE_OPTIONS: nodeOptions, DACS_KIT_GUARD: 'testnet-tp1', DACS_KIT_OPERATION_GUARD: 'testnet-tp1', DACS_PURCHASE_ADMISSION: 'testnet-tp1' } });
+    env: { ...process.env, NODE_OPTIONS: heldNodeOptions(), DACS_KIT_GUARD: 'testnet-tp1', DACS_KIT_OPERATION_GUARD: 'testnet-tp1', DACS_PURCHASE_ADMISSION: 'testnet-tp1' } });
   assert.equal(child.stdout.trim(), 'kit_operation_guard_off', child.stderr);
   process.env.DACS_PURCHASE_ADMISSION = 'testnet-tp1';
   t.after(() => { delete process.env.DACS_PURCHASE_ADMISSION; });
@@ -178,6 +179,32 @@ test('on Node 22.12.0 or 23.3.0 the composition refuses runtime_unsupported befo
   }
 });
 
+test('when the client journal module fails to load inside the composition, the construction rejects with its error, opens no journal, sends nothing and zeroes the key record', async t => {
+  const directory = privateDataDirectory(t), helper = (name) => JSON.stringify(pathToFileURL(join(packageDirectory, name)).href);
+  const probe = `import { registerHooks } from 'node:module';
+    import { readdirSync } from 'node:fs';
+    // Only the wallet module's own import of the journal module fails; the test helpers load it as usual.
+    registerHooks({ resolve(specifier, context, next) {
+      if (specifier === '@kynesyslabs/dacs-client/wallet/durable-journal' && context.parentURL?.endsWith('/src/devnet-demo/seller-node-wallet.mjs')) {
+        throw Object.assign(new Error('TEST-journal-module-unavailable'), { code: 'TEST-journal-module-unavailable' });
+      }
+      return next(specifier, context);
+    } });
+    const world = await import(${helper('test/helpers/seller-node-wallet-world.mjs')});
+    const { acquireSellerStateLock } = await import(${helper('src/devnet-demo/seller-state-lock.mjs')});
+    const { createSellerNodeWallet } = await import(${JSON.stringify(pathToFileURL(WALLET_MODULE).href)});
+    world.setPurchaseAdmission('testnet-tp1');
+    const directory = process.argv[1], connection = await world.nodeConnection(), stateLock = await acquireSellerStateLock(directory);
+    const options = await world.walletOptions({ connection, directory, stateLock }), before = readdirSync(directory);
+    const error = await createSellerNodeWallet(options).then(() => null, (refused) => refused.code);
+    const added = readdirSync(directory).filter((name) => !before.includes(name));
+    stateLock.release(); await connection.owner.close();
+    console.log(JSON.stringify({ error, added, calls: connection.node.calls.length, keyZeroed: options.keyRecord.every((byte) => byte === 0) }));`;
+  const child = spawnSync(process.execPath, ['--input-type=module', '-e', probe, directory], { cwd: packageDirectory, encoding: 'utf8', env: process.env });
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').at(-1)), { error: 'TEST-journal-module-unavailable', added: [], calls: 0, keyZeroed: true });
+});
+
 test('without the seller state lock, or with a released one, createSellerNodeWallet refuses state_ownership_required before any journal opens', async t => {
   const other = privateDataDirectory(t), otherLock = await acquireSellerStateLock(other);
   t.after(() => otherLock.release());
@@ -236,6 +263,47 @@ test('a storage CREATE for an artifact and for payment evidence signs under the 
     assert.equal(world.node.broadcasts.length, 2);
     assert.deepEqual(world.node.broadcasts[1], world.node.confirms.at(-1), 'the artifact CREATE sent is the one confirmed');
     assert.equal(world.approve.confirmed.length, approvalMode === 'policy' ? 1 : 0, `${approvalMode}: the confirmed-write policy runs only in policy mode`);
+  }
+});
+
+test('a wallet without paid approvals signs with the same reads as before', async t => {
+  const keyRows = entries => entries.filter(([key]) => key.startsWith('sr2/wallet/') && JSON.parse(key.slice('sr2/wallet/'.length)).length === 4);
+  const directStage = async (journal, request) => {
+    const { network, chainIdentity, from, to } = request.params[0].transaction.content;
+    return (await journal.get(JSON.stringify([network, chainIdentity, from, to])))?.stage;
+  };
+  // The node reads and sends in order, without the genesis reads that prove the connection. Demos itself reads the height. The gate reads it once
+  // more for a payment evidence, whose signed height it compares, and adds no read to any other write. A payment evidence that still holds its
+  // account number is read back by its own hash, status and body, before the next write is sent. The account number is not read for it.
+  const calls = names => names.filter(name => name !== 'getBlockByNumber').join(' ');
+  const PREPARED = 'getNetworkInfo getAddressNonce getNetworkParameters getNetworkInfo getAddressNonce getNetworkParameters getLastBlockNumber getNetworkInfo';
+  const SENT = 'getNetworkInfo getNetworkInfo';
+  const world = await sellerWalletWorld(t, { options: { approvalMode: 'manual' } }), { reads } = world.node;
+  await anchor(world);
+  assert.equal(calls(reads), 'getAddressNonce getNetworkInfo getNetworkParameters getNetworkParameters getLastBlockNumber getNetworkInfo getNetworkInfo getLastBlockNumber getNetworkInfo confirmTx getNetworkInfo broadcastTx');
+  const unknown = await sellerWalletWorld(t, { options: { approvalMode: 'manual' } });
+  unknown.node.version = '9.9.9';
+  await assert.rejects(anchor(unknown), error => causeCodes(error).includes('node_window_unknown'));
+  assert.deepEqual([unknown.approval.prepared.length, unknown.node.confirms.length, unknown.node.broadcasts.length], [0, 0, 0], 'nobody is asked and nothing is sent');
+  const wallet = world.wallet.walletFactory({ anchorJournal: world.wallet.artifactJournal });
+  const request = await agreementRequest({ session: { wallet }, node: world.node });
+  reads.length = 0;
+  assert.equal((await inWalletPass(world, () => wallet.request(request), { context: api.passContext({ operationClass: 'job-create', currentAuthorization: () => true }) })).success, true);
+  assert.equal(calls(reads), `${PREPARED} ${SENT} getNetworkInfo confirmTx getNetworkInfo getTransactionStatus getTxByHash getNetworkInfo broadcastTx getTransactionStatus getTxByHash`);
+  assert.deepEqual(keyRows(await world.wallet.artifactJournal.entries()), []);
+  assert.equal(await directStage(world.wallet.artifactJournal, request), 'key-called');
+  // A buyer's session without paid approvals signs on a node whose height rule is unknown.
+  const answers = [[{ feeCeilingOs: '1' }, 'write-fee-cap', PREPARED],
+    [undefined, undefined, `${PREPARED} getNetworkInfo confirmTx getNetworkInfo broadcastTx getTransactionStatus getTxByHash readback`]];
+  for (const [version, [limit, code, expected]] of ['0.9.8', '9.9.9'].flatMap(name => answers.map(row => [name, row]))) {
+    const w = await finalizedWorld(t);
+    w.node.version = version;
+    await w.build();
+    const create = await agreementRequest(w);
+    const before = w.node.calls.length, answer = await w.session.wallet.request(create, limit);
+    assert.deepEqual([answer.error?.code, calls(w.node.calls.slice(before).map(({ body }) => (body ? body.params[0].message || body.params[0].extra : 'readback')))], [code, expected], version);
+    assert.deepEqual(keyRows(await w.journal.entries()), [], version);
+    assert.equal(await directStage(w.journal, create), code ? 'request-taken' : 'key-called', version);
   }
 });
 

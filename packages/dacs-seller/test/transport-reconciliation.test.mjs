@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import {createSellerDurableState} from '../src/dacs/seller-durable-state.mjs';
-import {agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {proposalAdmissionFixture} from './helpers/proposal-admission-fixture.mjs';
 import {railSteward} from './helpers/rail-authority-fixture.mjs';
 import {seller,buyer,JOB} from './helpers/protocol-fixture.mjs';
@@ -63,7 +63,7 @@ test('transport recovery keeps failures uncertain',async t=>{
 
 function command(agent,path,body,agreementHash){const rawBody=Buffer.from(JSON.stringify(body));return{body,rawBody,request:{method:'POST',path,jobId:body.transportIdentity?.jobId??body.jobId,buyer:buyer.claim,seller:seller.claim,listingPin:agent.listingPin,agreementHash,bodyHash:core.sha256Hex(rawBody)}};}
 test('read-only commitment reconciliation neither signs nor publishes absent work and authenticates retained work',async()=>{
- const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],request=command(f.agent,'/dacs/v1/commitments',{jobId},f.agent.durableSessionOf(jobId).agreementHash),before=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'indeterminate');assert.equal(f.anchors.writes.length,before);await f.agent.commit({jobId});const writes=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'present');assert.equal(f.anchors.writes.length,writes);}finally{f.close();}
+ const f=await agentFixture();try{const jobId=JOBS[0],request=command(f.agent,'/dacs/v1/commitments',{jobId},f.agent.durableSessionOf(jobId).agreementHash),before=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'indeterminate');assert.equal(f.anchors.writes.length,before);await f.agent.commit({jobId});const writes=f.anchors.writes.length;assert.equal((await f.agent.reconcileTransport({...request,readOnly:true})).disposition,'present');assert.equal(f.anchors.writes.length,writes);}finally{f.close();}
 });
 test('read-only proposal reconciliation cannot produce a missing contribution and replays a retained one without signing',async t=>{
  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),body=await f.proposal(agent),request=command(agent,'/dacs/v1/agreements/proposals',body,body.proposal.plan.agreementHash),signed=f.signed.length;
@@ -71,16 +71,16 @@ test('read-only proposal reconciliation cannot produce a missing contribution an
 });
 // Historical rvc-r6 C-1.
 test('actual resume recovers a lost fixture evidence answer after reopen without another CREATE',async()=>{
- const f=await agentFixture({lifecycle:true});try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:'a'.repeat(64),payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
+ const f=await agentFixture();try{const jobId=JOBS[0],address=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await f.agent.commit({jobId});f.anchors.controls.failAfterWrite=address;await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();assert.notEqual((await f.agent.reconcile({jobId})).status,'held');assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.equal(f.anchors.writes.filter(a=>a===address).length,1);}finally{f.close();}
 });
 test('unfinished work is read from the saved session for the route asked about',async()=>{
- const f=await agentFixture({lifecycle:true});try{
+ const f=await agentFixture();try{
   const jobId=JOBS[0],kept=()=>['/dacs/v1/agreements/proposals','/dacs/v1/payments'].map(path=>f.agent.retainsUnfinishedWork({jobId,path}));
   assert.deepEqual(kept(),[false,false],'an Agreement alone leaves nothing to finish');
   f.anchors.controls.failAfterWrite=`dacs3:commit:${jobId}`;await assert.rejects(f.agent.commit({jobId}));await f.reopen();
   assert.deepEqual(kept(),[true,true],'a commitment write waits for its read-back');
   await f.agent.commit({jobId});assert.deepEqual(kept(),[false,false]);
-  f.anchors.controls.failAfterWrite=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await assert.rejects(f.agent.submitPayment({jobId,txHash:'a'.repeat(64),payerPayingKey:buyer.claim}));await f.reopen();
+  f.anchors.controls.failAfterWrite=core.paymentEvidenceAddress(jobId,'demos-native:DEM',2);await assert.rejects(f.agent.submitPayment({jobId,txHash:firstPayment,payerPayingKey:buyer.claim}));await f.reopen();
   assert.deepEqual(kept(),[false,true],'a recorded payment waits for its stored answer');
   assert.equal((await f.agent.resume({jobId})).status,'delivered');assert.deepEqual(kept(),[false,true],'delivery alone stores no answer');
  }finally{f.close();}
@@ -118,6 +118,9 @@ test('one outcome classifier: refusals keep their status, releases need proof, r
  assert.deepEqual(pick(transportOutcome(C,{error:new SellerAgentError('not_agreed','TEST')},{retained:false})),['no-effect',422,false,true,true],'its first run keeps the ordinary refusal');
  assert.deepEqual(pick(transportOutcome(PAY,{error:gate},{retained:true,recovering:true})),['retry',503,true,false,true],'a refused payment claim with retained work stays a retry');
  assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'delivered'}},{retained:true,recovering:true,readOnly:true})),['present',200,false,false,true]);
+ assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'payment-evidenced',delivery:{status:'held'}}},{retained:true})),['retry',200,true,false,true],'a held delivery with a resolved send is progress');
+ assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'payment-evidenced',delivery:{status:'held',sendUnresolved:true}}},{retained:true})),['retry',200,true,false,true],'an ordinary held delivery keeps its progress answer when the send resolved nothing');
+ assert.deepEqual(pick(transportOutcome(PAY,{answer:{status:'payment-evidenced',delivery:{status:'held',sendUnresolved:true}}},{retained:true,recovering:true,scopedResume:true})),['indeterminate',503,false,false,false],'a delegated resume whose send answer was lost is unknown, not progress');
 });
 test('recovery refuses a request whose authenticated binding differs from its body or retained session',async t=>{
  const f=await proposalAdmissionFixture(t,{assembled:true}),agent=await f.open(),body=await f.proposal(agent),good=command(agent,'/dacs/v1/agreements/proposals',body,body.proposal.plan.agreementHash),signed=f.signed.length;
@@ -127,7 +130,7 @@ test('recovery refuses a request whose authenticated binding differs from its bo
  assert.equal(f.signed.length,signed);assert.equal(agent.durableSessionOf(JOB),null);
 });
 test('signature commitment recovery of a request with no retained attempt proves no anchor row, then runs the original early operation once',async()=>{
- const w=await agentFixture({lifecycle:true,early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
+ const w=await agentFixture({early:true}),next='01ARZ3NDEKTSV4RRFFQ69G5FAY';
  try{
   const input=await w.negotiate(next,{anchor:false}),rawBody=Buffer.from(JSON.stringify(input)),writes=w.anchors.writes.length;
   const request={method:'POST',path:'/dacs/v1/commitments/signature',jobId:next,buyer:w.buyer.claim,seller:w.seller.claim,listingPin:w.pin,agreementHash:w.agent.durableSessionOf(next).agreementHash,bodyHash:core.sha256Hex(rawBody)};
@@ -142,7 +145,7 @@ test('signature commitment recovery of a request with no retained attempt proves
  }finally{w.close();}
 });
 test('an unpaid outside buyer only has issued unknown writes inspected; a paid order recovers',async()=>{
- const w=await agentFixture({lifecycle:true});
+ const w=await agentFixture();
  try{
   const jobId=JOBS[0];await w.agent.commit({jobId});let paid=false,reads=0;
   w.config.buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:seller.claim,buyerForJob:()=>w.buyer.address,paymentObserved:()=>paid});
@@ -152,6 +155,9 @@ test('an unpaid outside buyer only has issued unknown writes inspected; a paid o
   const closed=await w.agent.reconcileTransport({request,body,rawBody});
   assert.deepEqual([closed.disposition,closed.reason],['indeterminate','buyer_access_closed; no unknown issued write, nothing was read; retained outcome unchanged']);
   assert.equal(reads,1);assert.equal(w.anchors.writes.length,writes);
+  const reader=w.config.readIssued;delete w.config.readIssued;await w.reopen();
+  assert.equal((await w.agent.reconcileTransport({request,body,rawBody})).reason,'buyer_access_closed; no reader of issued writes is configured, nothing was read; retained outcome unchanged');
+  w.config.readIssued=reader;await w.reopen();
   paid=true;const open=await w.agent.reconcileTransport({request,body,rawBody});assert.equal(open.disposition,'present',`the paid order keeps its job-scoped authority: ${open.reason} ${open.cause?.message}`);assert.equal(reads,1);
  }finally{w.close();}
 });
@@ -162,8 +168,11 @@ for(const mode of ['unknown','none','no-reader'])test('closed resume gates befor
  f.config.buyerAccess=createOperatorBuyerAccess({openBuyerAccess:false,custodyBuyer:seller.claim,buyerForJob:()=>buyer.address,paymentObserved:()=>paid});
  const unknown={status:'TEST-issued-readback'};if(mode!=='no-reader')f.config.readIssued=async(jobId,options)=>{assert.equal(jobId,JOB);assert.deepEqual(options,{unknownOnly:true});reads++;return mode==='unknown'?unknown:null;};
  const agent=await f.open();vetReads=0;broken=true;const signs=f.signed.length;
- if(mode==='unknown')assert.deepEqual(await agent.resume({jobId:JOB}),unknown);else await assert.rejects(agent.resume({jobId:JOB}),{code:'buyer_access_closed',status:409});
- assert.equal(reads,mode==='no-reader'?0:1);assert.equal(vetReads,0);assert.equal(f.signed.length,signs);
+ if(mode==='unknown')assert.deepEqual(await agent.resume({jobId:JOB}),unknown);else{
+  const refusal={code:'buyer_access_closed',status:409,message:mode==='none'?/; no unknown issued write remains to read back$/:/; no reader of issued writes is configured, so none was read back$/};
+  await assert.rejects(agent.resume({jobId:JOB}),refusal);await assert.rejects(agent.reconcile({jobId:JOB}),refusal);
+ }
+ assert.equal(reads,{unknown:1,none:2,'no-reader':0}[mode]);assert.equal(vetReads,0);assert.equal(f.signed.length,signs);
  paid=true;await assert.rejects(agent.resume({jobId:JOB}),{code:'seller_state_unverified'});assert.ok(vetReads>0);
 });
 

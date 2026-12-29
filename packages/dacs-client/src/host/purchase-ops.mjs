@@ -36,10 +36,25 @@ function checkOptions(handoffSecret, handoffTtlMs) {
   if (!Number.isSafeInteger(handoffTtlMs) || handoffTtlMs < 1) throw new TypeError('handoff_ttl_invalid');
 }
 
+/**
+ * The clock approvals expire on: the later of the service clock `now()` and the wall clock. The wall clock is read directly, as for
+ * handoff expiry, so an injected clock cannot hold an elapsed approval open.
+ */
+export const expiryClock = (now) => Math.max(now(), Date.now());
+
+/** Whether `operation` waits in an approval window that has passed; reaching the exact expiry counts as passed. */
+export const approvalWindowElapsed = (operation, now) => (operation.status === 'awaiting_approval' || operation.status === 'agreement_pending')
+  && Date.parse(operation.expiresAt) <= expiryClock(now);
+
+/** Saves the expiry of an operation whose approval window has passed and returns it; any other operation is returned as it is. */
+export const expireElapsed = (ops, operation, now) => (approvalWindowElapsed(operation, now)
+  ? ops.transition(operation.id, operation.status, 'expired', { data: { reason: 'approval window elapsed' } }) : operation);
+
 /** Create the purchase operations store the purchase service and the protocol factory take as `ops`.
  * Every write runs in `store.transaction`; a portal handoff token is HMAC(handoffSecret, id), never stored,
  * and a purchase's handoff lifetime is `handoffTtlMs` from creation, never extended.
  * @throws {TypeError} handoff_secret_required, handoff_ttl_invalid; createIdempotent throws operation_kind_unsupported.
+ * Preparing the statements throws SQLite's own error for a database without the schema's tables and columns.
  * @throws {NotWiredError} when `store` is not the package's SQLite store.
  */
 export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlMs, now = () => Date.now() }) {
@@ -58,6 +73,8 @@ export function createPurchaseOperations({ db, store, handoffSecret, handoffTtlM
   const nextSeq = db.prepare('SELECT COALESCE(MAX(seq), 0) + 1 AS seq FROM operation_events WHERE operation_id = ?');
   const insertEvent = db.prepare('INSERT INTO operation_events (operation_id, seq, at, type, data) VALUES (?, ?, ?, ?, ?)');
   const events = db.prepare('SELECT seq, at, type, data FROM operation_events WHERE operation_id = ? ORDER BY seq');
+  // The approval reader answers from this column; preparing it refuses a store that lacks it here, not at a purchase's first request.
+  db.prepare('SELECT withdrawn_at FROM operations LIMIT 0');
 
   // A bare insert for a transaction the caller already holds.
   function appendEvent(operationId, type, data = {}) {

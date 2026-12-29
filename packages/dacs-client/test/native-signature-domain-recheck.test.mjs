@@ -6,14 +6,15 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { boundedCreateWorld } from './helpers/native-create-boundary.mjs';
+import { droppedAt, sendCommitment } from './helpers/dropped-create.mjs';
 import { JOB_IDS, NOW } from './helpers/native-create-world.mjs';
 import { nativeWorld } from './helpers/native-effect-world.mjs';
-import { networkInfo } from './helpers/network-info.mjs';
+import { networkInfo, releaseNetworkInfo } from './helpers/network-info.mjs';
 
-const ONE_MINUTE_MS = 60_000;
+const ONE_MINUTE_MS = 60_000, RESEND_GAP_MS = 10 * ONE_MINUTE_MS;
 const domainForm = chainId => hash => `demos-tx:v1:${chainId}:${hash}`;
 const refusedWith = code => error => error.code === code;
-const pending = tx => ({ disposition: 'pending', hash: tx.hash, noResend: true });
+const pending = (tx, reason) => ({ disposition: 'pending', hash: tx.hash, noResend: true, reason });
 
 test('an inactive answer that arrives after an active one under the same lease does not replace it: bare-hash signatures stay refused', async t => {
   const w = nativeWorld(t);
@@ -47,32 +48,35 @@ test('an inactive answer that arrives after an active one under the same lease d
   await w.release(lease.leaseId);
 });
 
-// Sends one CREATE under an inactive domain, then recovers it. During the recovery's confirmation the clock moves
+// Sends one CREATE under an inactive domain, then recovers it one gap later. During the recovery's confirmation the clock moves
 // past the inactive answer's lifetime and the node's domain becomes `after`. When `atDispatchRecord` is given, the
 // clock moves another lifetime and the domain becomes `atDispatchRecord` while the history writes the recovery's
 // dispatch record, after the confirmation and before the resend step runs.
 async function recoverAcrossExpiry(t, after, atDispatchRecord) {
-  let at = NOW, info = networkInfo(), reads = 0;
+  let at = NOW, info = releaseNetworkInfo(), reads = 0;
   const atRecord = state => {
     if (atDispatchRecord && state === 'recovery-dispatch-started') { at += ONE_MINUTE_MS; info = atDispatchRecord; }
   };
   const wrap = journal => ({ get: key => journal.get(key), put: (key, value) => journal.put(key, value), entries: () => journal.entries(),
     withWalletLock: (key, work) => journal.withWalletLock(key, work), withOwnedOrAcquiredLane: (key, work) => journal.withOwnedOrAcquiredLane(key, work),
     appendUnderLock: async (lane, key, record) => { const written = await journal.appendUnderLock(lane, key, record); atRecord(record.state); return written; } });
-  const c = await boundedCreateWorld(t, { now: () => at, networkInfoAnswer: () => info, wrap });
-  const { tx } = await c.send(JOB_IDS[0], 1);
+  const c = await boundedCreateWorld(t, { now: () => at, wrap });
+  c.answer = droppedAt(1, () => info);
+  const tx = await sendCommitment(c, JOB_IDS[0]);
   assert.equal(c.calls.broadcastTx, 1);
+  at += RESEND_GAP_MS;
+  // Only the reads after the confirmation are counted.
   c.nodeHook = async message => {
     if (message === 'getNetworkInfo') reads++;
-    if (message === 'confirmTx') { at += ONE_MINUTE_MS; info = after; }
+    if (message === 'confirmTx') { at += ONE_MINUTE_MS; info = after; reads = 0; }
   };
   const result = await c.world.recover(tx);
   return { c, tx, result, reads };
 }
 
 test('a CREATE recovery whose domain becomes active after its confirmation refuses the resend before broadcastTx and reserves nothing', async t => {
-  const { c, tx, result, reads } = await recoverAcrossExpiry(t, networkInfo(true, 7));
-  assert.deepEqual(result, pending(tx));
+  const { c, tx, result, reads } = await recoverAcrossExpiry(t, releaseNetworkInfo(true, 7));
+  assert.deepEqual(result, pending(tx, 'not_sent_again'));
   assert.equal(c.calls.confirmTx, 2, 'the recovery confirmation was sent under the inactive answer');
   assert.equal(c.calls.broadcastTx, 1, 'nothing was resent');
   assert.equal((await c.journal.get(`devnet/native-transfer/${tx.hash}`)).storageWriteResends ?? 0, 0, 'the resend was not reserved');
@@ -80,8 +84,8 @@ test('a CREATE recovery whose domain becomes active after its confirmation refus
 });
 
 test('a CREATE recovery whose domain becomes active while its dispatch record is written refuses the resend before broadcastTx and reserves nothing', async t => {
-  const { c, tx, result, reads } = await recoverAcrossExpiry(t, networkInfo(), networkInfo(true, 7));
-  assert.deepEqual(result, pending(tx));
+  const { c, tx, result, reads } = await recoverAcrossExpiry(t, releaseNetworkInfo(), releaseNetworkInfo(true, 7));
+  assert.deepEqual(result, pending(tx, 'not_sent_again'));
   assert.equal(c.calls.confirmTx, 2, 'the recovery confirmation was sent under the inactive answer');
   assert.equal(c.calls.broadcastTx, 1, 'nothing was resent');
   assert.equal((await c.journal.get(`devnet/native-transfer/${tx.hash}`)).storageWriteResends ?? 0, 0, 'the resend was not reserved');
@@ -89,9 +93,9 @@ test('a CREATE recovery whose domain becomes active while its dispatch record is
 });
 
 test('a CREATE recovery whose domain is unchanged after its confirmation resends once', async t => {
-  const { c, tx, result, reads } = await recoverAcrossExpiry(t, networkInfo());
-  assert.deepEqual(result, pending(tx));
-  assert.equal(reads, 1, 'the expired answer was read again before the resend');
+  const { c, tx, result, reads } = await recoverAcrossExpiry(t, releaseNetworkInfo());
+  assert.deepEqual(result, pending(tx, 'sent_again'));
+  assert.equal(reads, 2, 'one refresh for the expired domain, one check of the build at dispatch');
   assert.equal(c.calls.broadcastTx, 2, 'the resend was sent once');
   assert.equal((await c.journal.get(`devnet/native-transfer/${tx.hash}`)).storageWriteResends, 1);
 });

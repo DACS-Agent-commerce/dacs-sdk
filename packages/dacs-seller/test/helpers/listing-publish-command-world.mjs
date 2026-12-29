@@ -86,7 +86,7 @@ export const chainFile = (dataDirectory) => join(dirname(dataDirectory), 'chain.
  * - `run(options)`: one `runListingPublish` over the world, `options` replacing any input; resolves its stdout text.
  * The client's purchase hold is lifted for the test.
  */
-export async function commandWorld(t, { dataDirectory: existing = null, listing: changes = {}, onKeySign } = {}) {
+export async function commandWorld(t, { dataDirectory: existing = null, listing: changes = {}, deployment, onKeySign } = {}) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   let dataDirectory = existing, parent = existing === null ? null : dirname(existing);
@@ -97,7 +97,7 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
     dataDirectory = join(parent, 'seller');
     await runInit({ dataDirectory, identity: fixtureIdentity, stdout: sink() });
     const fresh = completeConfig(dataDirectory);
-    writeConfig(dataDirectory, { ...fresh, listing: { ...fresh.listing, ...changes } });
+    writeConfig(dataDirectory, { ...fresh, ...(deployment && { rpcUrl: deployment.endpoint }), listing: { ...fresh.listing, ...changes } });
   }
   const config = JSON.parse(readFileSync(join(dataDirectory, 'seller.json'), 'utf8'));
   const node = replayNode(chainFile(dataDirectory));
@@ -113,7 +113,7 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
     return { status: 'ok', anchors: [] };
   };
   world.authorize = (shown) => { world.asked.push(shown); world.onAsk?.(shown); return world.answer; };
-  world.evidence = () => ({ railAuthority: STEWARD.railAuthority(), readDeploymentEvidence: shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => Date.now() } }) });
+  world.evidence = () => ({ railAuthority: STEWARD.railAuthority(), readDeploymentEvidence: deployment?.readDeploymentEvidence ?? shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => Date.now() } }) });
   world.run = async (options = {}) => {
     const stdout = sink();
     await runListingPublish({ dataDirectory, stdout, identity: fixtureIdentity, authorize: world.authorize, ...world.evidence(), fetchImpl: node.fetch,
@@ -127,7 +127,7 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
 export async function storeIntent(w, { version = 1, presentedAt = Date.now() } = {}) {
   const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt, sessionSeed: `dacs-seller-listing:${w.config.listing.listingId}:${version}` });
   const notBefore = presentedAt - NOT_BEFORE_MARGIN_MS;
-  return publishListingStage(w.dataDirectory, w.config.listing.listingId, 1, { listingVersion: version, terms: listingTermsFromConfig(w.config, w.claim), presentedAt, notBefore,
+  return publishListingStage(w.dataDirectory, w.config.listing.listingId, 1, { listingVersion: version, terms: listingTermsFromConfig(w.config, w.claim, version), presentedAt, notBefore,
     notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message });
 }
 

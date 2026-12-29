@@ -9,6 +9,7 @@
 // Nothing here reads a network or a store: a host brings the request it already
 // opened, its clock and its one-use ledger.
 import { canonicalize } from "../canonical/jcs.js";
+import { assertNewText } from "../canonical/combining.js";
 import { sha256Hex } from "../canonical/hash.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import type { SellerSessionDelegationPayload } from "./delegation.js";
@@ -222,7 +223,7 @@ async function claimProof(ledger: ExplicitResumeLedger, key: string, expiresAt: 
  * Verifies an `x-dacs-seller-resume` header against the request that carries it
  * and uses the proof up; returns a copy of its payload. A refused proof is not
  * used up. It checks the form of `operationId`, `lane` and `hash` but not their
- * values: the host compares them with the CREATE it retained. Order: scope, TP-1 binding, header size and encoding, admission,
+ * values: the host compares them with the CREATE it retained. Order: scope, TP-1 binding, header size and encoding, admission, combining-mark limit,
  * profile, exact members, signature, participants' authority, request match,
  * expiry, one-use claim.
  * Throws the TP-1 binding, profile and authority errors of `assertTp1Binding`,
@@ -245,6 +246,7 @@ export async function verifyExplicitCreateResume(header: unknown, scope: Explici
   const delegation = fields.delegation === null ? null : ownedConfig(fields.delegation, "wire_input_invalid") as SellerSessionDelegationPayload;
   await assertTp1Binding(binding, local);
   const received = admitHeader(header);
+  try { assertNewText(received); } catch (cause) { fail(INVALID, 401, undefined, cause); }
   const p = received.payload as JsonRecord;
   if (hasKeys(p, FIELDS)) await assertPeerProfile(p.profile, binding);
   if (!isResumePayload(p)) return fail(INVALID);

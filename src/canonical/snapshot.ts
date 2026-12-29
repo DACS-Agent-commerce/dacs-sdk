@@ -216,18 +216,23 @@ export function snapshotCanonicalJsonConfig<T>(value: T, label: string): T {
 }
 
 /**
- * Own JSON returned by a storage/callback read. A compliant adapter may return
- * the exact deeply frozen object previously handed to its write callback, so
- * property writability/configurability cannot be used as a wire discriminator
- * at this boundary. Accessors, proxies, exotic prototypes, hidden properties,
- * unsupported scalars, cycles, sparse arrays, and `undefined` remain rejected.
+ * Own JSON from a value that may legitimately be frozen. The checks and the
+ * copy are those of {@link snapshotCanonicalJson}, except that read-only
+ * (non-writable or non-configurable) properties are accepted. Accessors,
+ * proxies, exotic prototypes, hidden properties, unsupported scalars, cycles,
+ * sparse arrays, and `undefined` remain rejected.
  *
- * Keep authoring/signing inputs on {@link snapshotCanonicalJson}: accepting a
- * read-only view here is deliberately limited to values already returned from
- * an asynchronous read boundary, and to the inputs handed to the commitment
- * gate and the public agreement binding validators. The commitment gate verifies the Agreement's signatures before any submit; the
- * session and verified Listing are caller-provided, already authenticated
- * facts, not re-verified here.
+ * Use it for a value a storage, callback or other read returned (a compliant
+ * adapter may return the exact deeply frozen object previously handed to its
+ * write callback), for an artifact being hashed or verified, and for caller
+ * input that may be frozen, such as the inputs of the commitment gate and the
+ * public agreement binding validators. Use {@link snapshotCanonicalJson} for
+ * the artifact a component signer is asked to sign, and for any other input
+ * whose contract refuses read-only properties.
+ *
+ * Neither function authenticates its value. The commitment gate verifies the
+ * Agreement's signatures before any submit; the session and verified Listing
+ * are caller-provided, already authenticated facts, not re-verified here.
  */
 export function snapshotCanonicalJsonRead<T>(value: T, label: string): T {
   return snapshotCanonicalJsonInternal(value, label, false, true);
@@ -259,7 +264,10 @@ export function snapshotWireJsonRead<T>(value: T, label: string): T {
     }
     return snapshot;
   } catch (cause) {
-    throw new DacsError(`${label} is not stable wire JSON`, { cause });
+    throw new DacsError(`${label} is not stable wire JSON`, {
+      cause,
+      code: "canonical.wire_json_unstable",
+    });
   }
 }
 
@@ -293,7 +301,10 @@ function snapshotCanonicalJsonInternal<T>(
     }
     return snapshot;
   } catch (cause) {
-    throw new DacsError(`${label} is not stable canonical JSON`, { cause });
+    throw new DacsError(`${label} is not stable canonical JSON`, {
+      cause,
+      code: "canonical.json_unstable",
+    });
   }
 }
 
@@ -307,7 +318,9 @@ export function snapshotCanonicalJsonObject<
     typeof snapshot !== "object" ||
     Array.isArray(snapshot)
   ) {
-    throw new DacsError(`${label} must be a JSON object in canonical form`);
+    throw new DacsError(`${label} must be a JSON object in canonical form`, {
+      code: "canonical.object_required",
+    });
   }
   return snapshot;
 }

@@ -14,11 +14,6 @@
       "count": 2
     }
   },
-  "packages/dacs-client/src/dacs/protocol-purchases.mjs": {
-    "no-unused-vars": {
-      "count": 3
-    }
-  },
   "packages/dacs-client/src/dacs/purchase-protocol.mjs": {
     "no-unused-vars": {
       "count": 1
@@ -154,9 +149,6 @@
     }
   },
   "packages/dacs-client/test/sqlite-statement-boundary-regressions.test.mjs": {
-    "no-undef": {
-      "count": 1
-    },
     "require-yield": {
       "count": 6
     }
@@ -356,15 +348,12 @@
   },
   "packages/dacs-seller/src/dacs/seller-agent.mjs": {
     "no-unused-vars": {
-      "count": 14
+      "count": 9
     }
   },
   "packages/dacs-seller/src/dacs/seller-durable-state.mjs": {
     "no-unsafe-finally": {
       "count": 1
-    },
-    "no-unused-vars": {
-      "count": 4
     }
   },
   "packages/dacs-seller/src/dacs/seller-transport-auth.mjs": {
@@ -380,11 +369,6 @@
   "packages/dacs-seller/src/devnet-demo/agreement-context.mjs": {
     "no-unused-vars": {
       "count": 6
-    }
-  },
-  "packages/dacs-seller/src/devnet-demo/artifact-anchor.mjs": {
-    "no-unused-vars": {
-      "count": 3
     }
   },
   "packages/dacs-seller/src/devnet-demo/operator-custody.mjs": {
@@ -447,11 +431,6 @@
       "count": 1
     }
   },
-  "packages/dacs-seller/test/helpers/seller-agent-isolated-fixture.mjs": {
-    "no-unused-vars": {
-      "count": 1
-    }
-  },
   "packages/dacs-seller/test/host-lifecycle.test.mjs": {
     "no-unused-vars": {
       "count": 3
@@ -469,7 +448,7 @@
   },
   "packages/dacs-seller/test/seller-host-native-delivery.test.mjs": {
     "no-unused-vars": {
-      "count": 14
+      "count": 13
     }
   },
   "packages/dacs-seller/test/seller-lifecycle-gates.test.mjs": {
@@ -775,7 +754,7 @@
   },
   "test/agent/runDurableFulfilment.test.ts": {
     "@typescript-eslint/no-unused-vars": {
-      "count": 6
+      "count": 3
     }
   },
   "test/agent/runFulfilment.test.ts": {
@@ -993,11 +972,6 @@
     }
   },
   "test/seller/x402Spine.test.ts": {
-    "@typescript-eslint/no-unused-vars": {
-      "count": 1
-    }
-  },
-  "test/substrate/anchor-and-wait.test.ts": {
     "@typescript-eslint/no-unused-vars": {
       "count": 1
     }

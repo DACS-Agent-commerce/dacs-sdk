@@ -6,6 +6,7 @@ import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
 import { effectBoundaryBinding, effectPassRemainingMs, jobPassContext } from '../dacs/effect-boundary.mjs';
 import { isHostClosed } from '../host-effect-gate.mjs';
 import { OperationError } from '../operations.mjs';
+import { runCreateOperation } from './create-operation.mjs';
 
 // The longest session pass the client accepts, in milliseconds.
 const SESSION_PASS_MAX_MS = 10000;
@@ -65,10 +66,14 @@ export function currentAuthorizationFor({ held, revision }) {
 /**
  * Builds `{ runCreate }` over the host's kit boundary (`effectBoundary`, from createEffectBoundary), the finalized wallet
  * `session`, the host's `stopped()` check, the session pass's `feeCeilingOs` and the port's wall `clock`.
- * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume, suspensionOf }, work)`, where `approvalRef`
- * is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
+ * `runCreate({ operationId, lane, operationClass, currentAuthorization, approvalRef, k1Rev, debitOs, resume, suspensionOf, resumesAfterStop, resumesUnsigned, addsNoRow }, work)`,
+ * where `approvalRef` is the operator approval hold the artifact anchor's publish passes (approval-hold.mjs), or null for a write with no approval
  * (`resume`, an explicit resume's `{ operationId, requestHash | retainedHash, acknowledged }`, goes to jobPassContext; `suspensionOf`, other operation ids
- * whose suspension also refuses this pass, goes to the boundary's op):
+ * whose suspension also refuses this pass, `resumesAfterStop`, true for a paid order's CREATE that a stop does not suspend, and `resumesUnsigned`, true for
+ * one that no record shows as signed, whose suspension before a signature its next pass clears, go to the boundary's op; `addsNoRow` true says the pass
+ * writes no wallet journal row):
+ * 0. unless `addsNoRow`, takes the room of the pass from the session's `journalRoom` (when it has one) until the pass ends, and
+ *    rejects `seller_wallet_journal_full`, before anything is signed, when the wallet journals have none for it;
  * 1. runs the boundary's `withFence` for a 'seller-create' operation stamped with the binding's pin version (a paid write
  *    when `debitOs` is given), under the job context of `operationClass` and `currentAuthorization`;
  * 2. inside it takes the session's connection fence and, with nothing awaited in between, reads the kit pass's remaining
@@ -95,11 +100,12 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
     if (answer !== false) throw new OperationError(answer === true ? 'seller_stopped' : 'stop_check_invalid', 'the seller is stopping or its stop check did not answer false');
   };
 
-  async function inSessionPass(held, { operationId, operationClass, currentAuthorization }, work) {
+  async function inSessionPass(held, { operationId, operationClass, currentAuthorization, approvalRef = null }, work) {
     const lease = await session.acquireConnectionFence();
     try {
       const remaining = effectPassRemainingMs(held);
       if (!(remaining > 0)) throw new OperationError('effect_pass_invalid', 'the kit pass window ended before the session fence was granted; nothing was signed or sent');
+      const deadline = clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS);
       // The boundary records a stop the final check refuses with as this pass's suspension, then rethrows it; a stop the wallet
       // itself refused a request with in this pass is recorded before that request's failed answer is returned. A host that is
       // closing gracefully suspends nothing: after this pass's latest final stop refused with the host-closed reason, or when the
@@ -109,7 +115,7 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
         closedAtFinalStop = isHostClosed(refusal);
         return effectBoundary.recordFinalStop(held, refusal);
       });
-      const handle = session.effectPass({ fence: lease, deadline: clock.now() + Math.min(remaining, SESSION_PASS_MAX_MS), refreshAuthority: () => effectBoundary.refresh(held),
+      const handle = session.effectPass({ fence: lease, deadline, refreshAuthority: () => effectBoundary.refresh(held),
         finalStop: checkFinalStop, synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
         onRequestRefusal: (error) => (closedAtFinalStop || hasHostClosedCause(error) ? undefined : effectBoundary.recordClientStop(held, error)) });
       const guardedSigner = (sign) => {
@@ -117,15 +123,19 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
         return (message) => signer.sign(message);
       };
       const signPass = (innerSign) => effectBoundary.signPass(held, innerSign).then(({ bytes }) => bytes);
-      return await session.runInEffectPass(handle, () => work({ guardedSigner, signPass }));
+      // An approval asked inside the pass belongs to this operation and may wait only for what is left of the pass.
+      const operation = { operationId, operationClass, currentAuthorization, approvalRef, askWindowMs: () => deadline - clock.now() };
+      return await session.runInEffectPass(handle, () => runCreateOperation(operation, () => work({ guardedSigner, signPass })));
     } finally { lease.release(); }
   }
 
   async function runCreate(input, work) {
-    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null, resume = null, suspensionOf } = input;
+    const { operationId, lane, operationClass, currentAuthorization, approvalRef = null, k1Rev = null, debitOs = null, resume = null, suspensionOf, resumesAfterStop = false, resumesUnsigned = false, addsNoRow = false } = input;
     if (resume !== null && resume?.operationId !== operationId) throw new TypeError('an explicit resume names another operation than this pass');
-    const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion, suspensionOf };
-    return effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization, resume) });
+    const op = { operationId, lane, kind: SELLER_CREATE_KIND, paidWrite: debitOs !== null, debitOs, approvalRef, k1Rev, pinVersion: binding.profile.pinVersion, suspensionOf, resumesAfterStop, resumesUnsigned };
+    const giveBack = addsNoRow ? undefined : session.journalRoom?.takePass({ operationId, suspensionOf });
+    try { return await effectBoundary.withFence(op, (held) => inSessionPass(held, input, work), { context: jobPassContext(operationClass, currentAuthorization, resume) }); }
+    finally { giveBack?.(); }
   }
   runCreate.recordStoppedBeforePass = (stop) => effectBoundary.recordStoppedBeforePass(stop);
   return Object.freeze({ runCreate: issue(runCreate) });

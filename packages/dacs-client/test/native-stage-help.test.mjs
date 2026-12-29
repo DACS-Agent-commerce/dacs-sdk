@@ -10,6 +10,16 @@ for (const sourceBound of [true,false]) for (const stage of ['agreement-signing'
   assert.match(help,/source.pin|source-pinned/i);
 });
 
+for (const sourceBound of [true,false]) test(`a claimed Agreement CREATE is described as only read back, and the way to free the wallet is named, source binding ${sourceBound}`,()=>{
+  const helpFor=protocol=>protocolStageHelp({status:'agreement_pending',terms:{protocol:{profile:'dacs-chatgpt-plugin/sr2-wallet-agreement/v1',nativePayment:NATIVE_AGREEMENT_PAYMENT,...(sourceBound?{transportBinding:{source:'devnet-agreement-transport/v1'}}:{})}},state:{protocol:{stage:'agreement-signing',...protocol}}});
+  const claimed=helpFor({walletAnchorClaimed:true});
+  assert.doesNotMatch(claimed,/^Sign |approve its exact/);
+  assert.match(claimed,/only read back/);assert.match(claimed,/cancel this purchase and then re-check it/);assert.match(claimed,/frees your wallet once the CREATE is found on the chain/);
+  assert.match(claimed,/source-pinned/);assert.match(claimed,/Nothing is paid/);
+  for(const protocol of [{},{walletAnchorClaimed:undefined}])assert.match(helpFor(protocol),/^Sign .* approve its exact/);
+  assert.notEqual(helpFor({walletAnchorClaimed:true,stage:'agreement-anchored'}),claimed);
+});
+
 test('completed stage help describes source observations',()=>{
  assert.doesNotMatch(STAGE_HELP.completed,/fixture|simulated/i);assert.match(STAGE_HELP.completed,/source-pinned/);
 });

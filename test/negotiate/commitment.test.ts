@@ -193,6 +193,14 @@ async function agreementFixture(
   return { listing: value, agreement, verifiedListing };
 }
 
+type AgreementDraft = Parameters<typeof signFixedPriceAgreement>[0];
+
+function unsignedDraft(agreement: AgreementArtifact): AgreementDraft {
+  const draft: Partial<AgreementArtifact> = structuredClone(agreement);
+  delete draft.signatures;
+  return draft as AgreementDraft;
+}
+
 async function signAgreementDraft(
   draft: Parameters<typeof signFixedPriceAgreement>[0],
 ): Promise<AgreementArtifact> {
@@ -952,6 +960,22 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
     ).rejects.toThrow(/authoritative agreement\/Listing checks/);
   });
 
+  test("refuses a commitment whose block is after the agreement's deadline while the Listing is still valid", async () => {
+    const fixture = await agreementFixture();
+    const draft = unsignedDraft(fixture.agreement);
+    draft.terms.deadline = COMMITTED_AT + 10_000;
+    const input = commitmentInput({ ...fixture, agreement: await signAgreementDraft(draft) });
+    const record = finalityRecord(await commitFixedPriceAgreement(input, provider(), verifySignature));
+    const committedIn = (timestamp: number) =>
+      commitFixedPriceAgreement(
+        input,
+        provider({ present: anchored(record, { blockRef: { id: "block-101", height: "101", timestamp } }) }),
+        verifySignature,
+      );
+    expect((await committedIn(draft.terms.deadline)).committedAt).toBe(draft.terms.deadline);
+    await expect(committedIn(draft.terms.deadline + 1)).rejects.toThrow(/authoritative agreement\/Listing checks/);
+  });
+
   test("resumes an in-time finalized commitment after local Listing expiry", async () => {
     const fixture = await agreementFixture();
     const first = await commitFixedPriceAgreement(
@@ -1083,6 +1107,18 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
       expect(validateFixedPriceAgreementBinding(frozen)).toEqual(expected);
     },
   );
+
+  test("binds a commitment whose block is stamped before the buyer's clock made the Agreement, up to the deadline limit", async () => {
+    const fixture = await agreementFixture();
+    const draft = unsignedDraft(fixture.agreement);
+    draft.terms.deadline -= 42_000;
+    const input = { agreement: await signAgreementDraft(draft), verifiedListing: fixture.verifiedListing };
+    const committedAt = draft.generatedAt - 42_000;
+    expect(validateFixedPriceAgreementBinding({ ...input, committedAt }).agreementHash)
+      .toBe(contentHash(input.agreement as unknown as Record<string, unknown>));
+    expect(() => validateFixedPriceAgreementBinding({ ...input, committedAt: committedAt - 1 }))
+      .toThrow(/deadline exceeds the authenticated finality Listing limit/);
+  });
 
   test("rejects accessor-backed input without invoking it or external work", async () => {
     const fixture = await agreementFixture();

@@ -22,8 +22,8 @@ RPC list in §3 apply to it; the rest of this page describes this test's own har
 ## 1. Node version (required)
 
 demosdk's ESM packaging + `avsc` break on Node ≥ 25 (`buffer.SlowBuffer is not a
-constructor`). Use **Node 22 or 24** (the versions CI runs; the supported range
-is `^22.22.2 || ^24.15.0`). Select it with your version manager, then run
+constructor`). Use **Node 22 or 24** (the versions CI runs; the live run needs
+`^22.22.2 || ^24.15.0`, narrower than the package `engines`). Select it with your version manager, then run
 through the local binary:
 
 ```bash
@@ -51,7 +51,19 @@ seller ≥ 23 DEM, buyer ≥ 15 DEM (the full two-sided lifecycle anchors severa
 records per side, so budget well above the old single-sided floors). Funding is
 async — poll the balance until it clears the floor before running. The faucet is per-address rate-limited (~2400 / interval) and its
 broadcast can silently fail to land; if a wallet stays at 0, mint a fresh wallet
-rather than re-requesting the rate-limited one.
+rather than re-requesting the rate-limited one. Before signing a storage
+record, the SDK checks the balance. It needs the account number with that
+balance if any earlier write lacks saved proof that it cannot execute.
+It counts the new record and such earlier writes above that number. For each
+earlier record it adds storage, gas and the highest of the signed, reserved
+and current transaction fees. Storage counts 1 DEM per started 10,240 bytes
+of UTF-8 JSON in the record's data field. Metadata is a separate field.
+A native transfer counts at its saved maximum
+or, without a maximum, its amount plus gas and the highest known fee.
+If funds are short, wait for the account number to advance or add DEM.
+If the SDK asks for the number, wait for a complete account reply. If an
+earlier record has no readable signed fee, keep its journal entry. Wait for
+the number returned with the balance to reach the nonce shown in the refusal.
 
 **Base Sepolia USDC** — fund the buyer EVM address with test USDC from
 `faucet.circle.com`. **Pick the Base Sepolia network explicitly** — the faucet

@@ -1,8 +1,18 @@
 import { types as nodeTypes } from "node:util";
 
-import { snapshotCanonicalJsonRead } from "../canonical/snapshot.js";
+import { sha256Hex } from "../canonical/hash.js";
+import { snapshotCanonicalJsonRead, snapshotWireJsonRead } from "../canonical/snapshot.js";
+import { demosSignedBy, demosSignedMessage } from "../crypto/demosTransactionSignature.js";
+import {
+  decodeDemosCommittedInclusion,
+  decodeDemosUnknownTransactionStatus,
+  readableDemosUnknown,
+  withoutDemosFailureText,
+} from "../internal/demosTransactionStatus.js";
+import { selectedRig } from "../internal/rig-context.js";
 import { readBoundedDemosJson } from "../rails/demosRpc.js";
 import { normalizeDemosNativeAddress } from "../rails/demosAddress.js";
+import { confirmedEditDebitOs } from "../rails/demosTransferDebit.js";
 import type { DemosTransferObservation } from "./paymentIntake.js";
 
 const TX_HASH_RE = /^(?:0[xX])?([0-9a-fA-F]{64})$/;
@@ -104,6 +114,13 @@ function stableDataProperty(
   return { found: false };
 }
 
+function readableStatusEnvelope(value: unknown): value is { response: Record<string, unknown> } {
+  return isRecord(value) && value.result === 200 && isRecord(value.response) &&
+    (!Object.hasOwn(value, "extra") || value.extra === "" || value.extra === null) &&
+    (!Object.hasOwn(value, "require_reply") || value.require_reply === false) &&
+    Object.keys(value).every((key) => ["result", "response", "extra", "require_reply"].includes(key));
+}
+
 function unwrapNodeResponse(value: unknown):
   | { status: "ok"; value: unknown }
   | { status: "unavailable" } {
@@ -139,52 +156,137 @@ function recordNonce(value: unknown): number | null {
   return safeUint(value);
 }
 
-function positiveIntegerString(value: string): string | null {
-  if (!INTEGER_RE.test(value)) return null;
+// The node projects counts to text, OS amounts to numbers and the edit hash to the
+// transaction hash. A wallet can approve a sorted send before or after the
+// reference block is attached. Only an exact digest decides.
+const SEND_ORDER = ["type", "from", "to", "amount", "data", "nonce", "timestamp", "transaction_fee"];
+const APPROVED_ORDER = [...SEND_ORDER].sort();
+const APPROVED_WITH_REFERENCE = [...SEND_ORDER, "reference_block"].sort();
+const projectedOs = (value: unknown) => safeUint(value) === null ? value : String(value);
+
+function hasTransactionHash(content: Record<string, unknown>, hash: string, attrs: unknown): boolean {
+  const matches = (value: unknown) => sha256Hex(JSON.stringify(value)) === hash;
+  if (matches(content)) return true;
+
+  const { transaction_fee: fee, gcr_edits: edits } = content;
+  if (!isRecord(fee) || !Array.isArray(edits)) return false;
+  const operation: unknown = Array.isArray(content.data) ? content.data[1] : null;
+  const amount = isRecord(operation) && operation.nativeOperation === "send" && Array.isArray(operation.args)
+    ? readNativeSendAmount(content.amount, operation.args[1])
+    : null;
+  const signed: Record<string, unknown> = {
+    ...content,
+    amount: amount?.status === "readable" ? amount.amountOs : projectedOs(content.amount),
+    nonce: recordNonce(content.nonce) ?? content.nonce,
+    timestamp: recordNonce(content.timestamp) ?? content.timestamp,
+    transaction_fee: {
+      ...fee,
+      network_fee: projectedOs(fee.network_fee),
+      rpc_fee: projectedOs(fee.rpc_fee),
+      additional_fee: projectedOs(fee.additional_fee),
+    },
+    gcr_edits: edits.map((edit: unknown) =>
+      isRecord(edit) && edit.txhash === hash ? { ...edit, txhash: "" } : edit),
+  };
+  const referenceBlock = isRecord(attrs) ? safeUint(attrs.reference_block) : null;
+  const forms: Record<string, unknown>[] = referenceBlock !== null && !Object.hasOwn(signed, "reference_block")
+    ? [signed, { ...signed, reference_block: referenceBlock }] : [signed];
+  for (const form of forms) {
+    for (const order of [SEND_ORDER, APPROVED_ORDER, APPROVED_WITH_REFERENCE]) {
+      const keys = [...order, "from_ed25519_address", "gcr_edits"];
+      if (Object.hasOwn(form, "reference_block") && !keys.includes("reference_block")) keys.push("reference_block");
+      if (Object.keys(form).length !== keys.length || !keys.every((key) => Object.hasOwn(form, key))) continue;
+      const candidate = Object.fromEntries(keys.map((key) => [key, form[key]]));
+      if (matches(candidate)) return true;
+      // A numeric send can identify the parties for review but cannot establish the amount.
+      if (amount?.status === "unreadable" && safeUint(content.amount) !== null &&
+          matches({ ...candidate, amount: content.amount })) return true;
+    }
+  }
+  return false;
+}
+
+// Only the account owner's signature authenticates the debit. With another
+// signing key, the owner's Ed25519 signature travels beside the primary one.
+async function verifiedBody(
+  hash: string,
+  tx: unknown,
+  blockNumber: number,
+  readNetwork: (() => Promise<unknown>) | undefined,
+): Promise<"verified" | "hash-only" | null> {
   try {
-    const amount = BigInt(value);
-    return amount > 0n ? amount.toString() : null;
+    const requested = canonicalTxHash(hash);
+    if (!readNetwork || !requested || !isRecord(tx) || canonicalTxHash(tx.hash) !== requested ||
+        safeUint(blockNumber) === null || safeUint(tx.blockNumber) !== blockNumber) return null;
+    const { content, signature } = tx;
+    if (!isRecord(content) || !isRecord(signature)) return null;
+    const owner = typeof content.from_ed25519_address === "string"
+      ? normalizeDemosNativeAddress(content.from_ed25519_address) : null;
+    if (!owner || typeof content.from !== "string" || !content.from.trim() ||
+        typeof signature.type !== "string" || !signature.type || typeof signature.data !== "string" || !signature.data ||
+        !hasTransactionHash(content, requested, tx.attrs)) return null;
+    const direct = normalizeDemosNativeAddress(content.from) === owner;
+    if (direct !== (signature.type === "ed25519")) return null;
+    const proof = direct ? signature : { type: "ed25519", data: tx.ed25519_signature };
+
+    const rig = selectedRig();
+    const info = snapshotCanonicalJsonRead(await readNetwork(), "pay-DEM signature domain");
+    const network = unwrapNodeResponse(info);
+    if (network.status !== "ok" || !isRecord(network.value) || Object.hasOwn(network.value, "error")) return null;
+    rig?.assertNetwork(network.value);
+    if (rig && blockNumber < rig.profile.signatureDomainActivationHeight) return null;
+    const message = demosSignedMessage(network.value, requested, blockNumber);
+    if (message === null) return null;
+    if (demosSignedBy(`0x${owner}`, message, proof)) return "verified";
+    // A hash-only proof in the activation window is evidence for manual review only.
+    if (rig || message === requested || tx.status !== "confirmed") return null;
+    const forks = network.value.forks;
+    const domain = isRecord(forks) ? forks.signatureDomain : null;
+    const activation = isRecord(domain) ? safeUint(domain.activationHeight) : null;
+    if (activation === null || activation === 0 || blockNumber - activation > 50) return null;
+    return demosSignedBy(`0x${owner}`, requested, proof) ? "hash-only" : null;
   } catch {
     return null;
   }
 }
 
+/** Whether `value` is an amount as a node writes it: a safe whole number, or a whole number as text. */
+function isAmount(value: unknown): value is string | number {
+  return typeof value === "string" ? INTEGER_RE.test(value) : safeUint(value) !== null;
+}
+
 /**
- * Reconcile the transaction projection with the native-send payload without
- * guessing across the Demos denomination fork.
- *
- * The native payload is the operation the chain executed. Its historical
- * encoding disambiguates the unit: a legacy numeric payload is DEM, while the
- * post-fork canonical string payload is already integer OS. Current nodes can
- * nevertheless project post-fork `content.amount` as a JSON number. In that
- * mixed shape the number is OS and must exactly equal the string payload; it
- * must never be multiplied by OS_PER_DEM.
+ * What the two amounts of one native send say together: the amount in OS, that
+ * one of them cannot be read, or that they do not name one positive amount.
  */
-function transactionAmountToOs(
+export type NativeSendAmount =
+  | { readonly status: "readable"; readonly amountOs: string }
+  | { readonly status: "unreadable" }
+  | { readonly status: "inconsistent" };
+
+/**
+ * Read the amount a native send moved, in OS, from its transaction record.
+ *
+ * `sendAmount` is the amount in the send itself (`content.data[1].args[1]`) and
+ * decides. Only canonical decimal text is readable there, and it counts OS; a
+ * number does not say its unit, so it is unreadable. `projectedAmount` is
+ * `content.amount` and must name the same amount, as OS text, as an OS number
+ * or as a whole number of DEM. A missing or malformed amount is unreadable.
+ */
+export function readNativeSendAmount(
   projectedAmount: unknown,
-  payloadAmount: unknown,
-): string | null {
-  if (typeof payloadAmount === "string") {
-    const payloadOs = positiveIntegerString(payloadAmount);
-    if (!payloadOs) return null;
-
-    const projectedOs = typeof projectedAmount === "string"
-      ? positiveIntegerString(projectedAmount)
-      : typeof projectedAmount === "number" &&
-          Number.isSafeInteger(projectedAmount) && projectedAmount > 0
-      ? BigInt(projectedAmount).toString()
-      : null;
-    return projectedOs === payloadOs ? payloadOs : null;
+  sendAmount: unknown,
+): NativeSendAmount {
+  if (typeof sendAmount !== "string" || !isAmount(sendAmount) || !isAmount(projectedAmount)) {
+    return { status: "unreadable" };
   }
-
-  if (typeof payloadAmount !== "number" ||
-      !Number.isSafeInteger(payloadAmount) || payloadAmount <= 0 ||
-      typeof projectedAmount !== "number" ||
-      !Number.isSafeInteger(projectedAmount) || projectedAmount <= 0 ||
-      projectedAmount !== payloadAmount) {
-    return null;
-  }
-  return (BigInt(payloadAmount) * OS_PER_DEM).toString();
+  const agrees = typeof projectedAmount === "string"
+    ? projectedAmount === sendAmount
+    : String(projectedAmount) === sendAmount ||
+      String(BigInt(projectedAmount) * OS_PER_DEM) === sendAmount;
+  return agrees && sendAmount !== "0"
+    ? { status: "readable", amountOs: sendAmount }
+    : { status: "inconsistent" };
 }
 
 function blockTimestampToMilliseconds(value: unknown): number | null {
@@ -207,6 +309,8 @@ export interface PayDemObservationClient {
   getTransactionStatus(txHash: string): Promise<unknown>;
   getTxByHash(txHash: string): Promise<unknown>;
   getBlockByNumber(blockNumber: number): Promise<unknown>;
+  /** An included transaction needs the signature domain of its network. */
+  getNetworkInfo?(): Promise<unknown>;
 }
 
 export interface PayDemSellerObserver {
@@ -224,8 +328,23 @@ export interface PayDemSellerObserverConfig {
   fetchImpl?: typeof fetch;
 }
 
-function invalid(reason: string): DemosTransferObservation {
-  return { status: "invalid", reason };
+function invalid(reason: string, blockNumber?: number): DemosTransferObservation {
+  return { status: "invalid", reason, ...(blockNumber === undefined ? {} : { blockNumber }) };
+}
+
+/** A fact the node left out, or gave in a form that cannot be read, says nothing about the transfer. */
+function unreadable(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the node gives no readable ${fact} for the transfer` };
+}
+
+/** A body or block that does not show the inclusion the status reports yet says nothing against the transfer. */
+function behindStatus(fact: string): DemosTransferObservation {
+  return { status: "unavailable", reason: `the ${fact} does not show the reported inclusion yet` };
+}
+
+/** An answer about another transaction or block than the one asked for says nothing about the transfer. */
+function otherAnswer(reason: string): DemosTransferObservation {
+  return { status: "unavailable", reason };
 }
 
 /**
@@ -243,6 +362,7 @@ export async function observePayDemTransferCore(
   const requestedHash = canonicalTxHash(txHash);
   if (!requestedHash) return invalid("transaction hash is not 32-byte hex");
 
+  let getNetworkInfo: PayDemObservationClient["getNetworkInfo"];
   let getTransactionStatus: PayDemObservationClient["getTransactionStatus"];
   let getTxByHash: PayDemObservationClient["getTxByHash"];
   let getBlockByNumber: PayDemObservationClient["getBlockByNumber"];
@@ -250,6 +370,9 @@ export async function observePayDemTransferCore(
     // Capture every authority method together, before the first await. Reading
     // methods after the status response would allow a mutable client to splice
     // a fabricated transaction/body view into an otherwise trusted status read.
+    if (stableDataProperty(client, "getNetworkInfo", "pay-DEM observation getNetworkInfo").found) {
+      getNetworkInfo = stableMethod<() => Promise<unknown>>(client, "getNetworkInfo", "pay-DEM observation getNetworkInfo");
+    }
     getTransactionStatus = stableMethod(
       client,
       "getTransactionStatus",
@@ -278,6 +401,15 @@ export async function observePayDemTransferCore(
   } catch {
     return { status: "unavailable", reason: "transaction status read failed" };
   }
+  if (decodeDemosUnknownTransactionStatus(statusValue) !== null) {
+    return { status: "not-found", reason: "transaction state is unknown" };
+  }
+  const rig = selectedRig();
+  if (rig && isRecord(statusValue) && Object.hasOwn(statusValue, "response") && !rig.validStatusReply(statusValue)) {
+    return { status: "unavailable", reason: "transaction status envelope is malformed" };
+  }
+  const wrappedStatus = isRecord(statusValue) &&
+    Object.prototype.hasOwnProperty.call(statusValue, "response");
   const statusResponse = unwrapNodeResponse(statusValue);
   if (statusResponse.status === "unavailable") {
     return { status: "unavailable", reason: "transaction status read failed" };
@@ -287,24 +419,33 @@ export async function observePayDemTransferCore(
     return { status: "unavailable", reason: "transaction status response is malformed" };
   }
   const state = status.state.toLowerCase();
-  if (FAILED_STATES.has(state)) {
-    return { status: "failed", reason: `transaction state is ${state}` };
+  if (wrappedStatus && (NOT_FOUND_STATES.has(state) || !readableStatusEnvelope(statusValue))) {
+    return { status: "unavailable", reason: "transaction status response is malformed" };
   }
+  const reportedFailure = FAILED_STATES.has(state);
   if (NOT_FOUND_STATES.has(state)) {
+    if (!readableDemosUnknown({ ...status, state: "unknown" })) return unreadable("transaction status");
     return { status: "not-found", reason: `transaction state is ${state}` };
   }
   if (PENDING_STATES.has(state)) {
     return { status: "pending", reason: `transaction state is ${state}` };
   }
-  if (state !== INCLUDED_STATE) {
+  if (state !== INCLUDED_STATE && !reportedFailure) {
     return { status: "unavailable", reason: `unsupported transaction state ${state}` };
   }
-  const statusBlockNumber = safeUint(status.blockNumber);
-  if (statusBlockNumber === null) {
-    return {
-      status: "unavailable",
-      reason: "included transaction status has no valid block number",
-    };
+  // Both outcomes need the same block height and commitment fields.
+  const inclusionStatus = { ...withoutDemosFailureText(status), state: INCLUDED_STATE };
+  const inclusion = decodeDemosCommittedInclusion(inclusionStatus);
+  if (inclusion === null) {
+    return { status: "unavailable", reason: "included transaction status cannot be read" };
+  }
+  if (inclusion.state === "pending") {
+    return { status: "pending", reason: "the result of the including block is not recorded yet" };
+  }
+  const statusBlockNumber = inclusion.blockNumber;
+
+  if (rig && !rig.committedInclusion(reportedFailure ? inclusionStatus : status, statusBlockNumber)) {
+    return { status: "pending", reason: "transaction execution commitment is unverified" };
   }
 
   let transactionValue: unknown;
@@ -314,7 +455,7 @@ export async function observePayDemTransferCore(
       getTxByHash(requestedHash),
       getBlockByNumber(statusBlockNumber),
     ]);
-    transactionValue = snapshotCanonicalJsonRead(
+    transactionValue = snapshotWireJsonRead(
       rawTransaction,
       "pay-DEM transaction body",
     );
@@ -338,91 +479,144 @@ export async function observePayDemTransferCore(
     return { status: "unavailable", reason: "included transaction facts are unavailable" };
   }
   if (!isRecord(transaction) || !isRecord(transaction.content)) {
-    return invalid("included transaction body is malformed");
+    return unreadable("transaction body");
   }
   if (!isRecord(block) || !isRecord(block.content)) {
-    return invalid("inclusion block is malformed");
+    return unreadable("inclusion block");
   }
 
-  if (canonicalTxHash(transaction.hash) !== requestedHash) {
-    return invalid("transaction hash does not match the requested hash");
+  const transactionHash = canonicalTxHash(transaction.hash);
+  if (transactionHash === null) return unreadable("transaction hash");
+  if (transactionHash !== requestedHash) {
+    return otherAnswer("transaction hash does not match the requested hash");
   }
-  if (typeof transaction.status !== "string" ||
-      !INCLUDED_TRANSACTION_BODY_STATES.has(transaction.status.toLowerCase())) {
-    return invalid("transaction body does not represent included finality");
-  }
+  if (typeof transaction.status !== "string") return unreadable("transaction state");
+  const bodyState = transaction.status.toLowerCase();
+  const bodyFailed = FAILED_STATES.has(bodyState);
+  if (!bodyFailed && (reportedFailure || !INCLUDED_TRANSACTION_BODY_STATES.has(bodyState))) return behindStatus("transaction body");
   const transactionBlockNumber = safeUint(transaction.blockNumber);
+  if (transactionBlockNumber === null) return unreadable("transaction block number");
   if (transactionBlockNumber !== statusBlockNumber) {
-    return invalid("transaction and status block numbers do not match");
+    return otherAnswer("transaction and status block numbers do not match");
   }
   const blockNumber = safeUint(block.number);
-  if (blockNumber !== statusBlockNumber || block.status !== "confirmed") {
-    return invalid("transaction is not present in the expected confirmed block");
+  if (blockNumber === null || typeof block.status !== "string") return unreadable("inclusion block");
+  if (blockNumber > statusBlockNumber) {
+    return otherAnswer("block number does not match the requested block");
   }
-  if (!Array.isArray(block.content.ordered_transactions) ||
-      !block.content.ordered_transactions.some(
-        (value) => canonicalTxHash(value) === requestedHash,
-      )) {
-    return invalid("confirmed block does not contain the transaction hash");
+  if (blockNumber < statusBlockNumber || block.status !== "confirmed") return behindStatus("inclusion block");
+  if (!Array.isArray(block.content.ordered_transactions)) return unreadable("block transaction list");
+  if (!block.content.ordered_transactions.some(
+    (value) => canonicalTxHash(value) === requestedHash,
+  )) {
+    return behindStatus("block transaction list");
+  }
+  const proof = await verifiedBody(requestedHash, transaction, blockNumber, getNetworkInfo);
+  if (proof === "hash-only") {
+    const { content } = transaction;
+    const send = Array.isArray(content.data) && content.data.length === 2 && content.data[0] === "native"
+      ? content.data[1] : null;
+    const payer = typeof content.from_ed25519_address === "string"
+      ? normalizeDemosNativeAddress(content.from_ed25519_address) : null;
+    const payee = typeof content.to === "string" ? normalizeDemosNativeAddress(content.to) : null;
+    if (content.type !== "native" || !payer || !payee || !isRecord(send) || send.nativeOperation !== "send" ||
+        !Array.isArray(send.args) || (send.args.length !== 1 && send.args.length !== 2) || typeof send.args[0] !== "string" ||
+        normalizeDemosNativeAddress(send.args[0]) !== payee) return unreadable("signed transaction");
+    return { status: "unavailable", code: "hash-only-signature", payer, payee,
+      reason: "the payment signature covers only the hash after domain activation" };
+  }
+  if (!proof) {
+    return unreadable("signed transaction");
+  }
+  // A failure needs the signed record in the confirmed block that lists it.
+  if (bodyFailed) {
+    if (reportedFailure) return { status: "failed", reason: `transaction state is ${state}` };
+    return invalid("transaction body does not represent included finality");
   }
 
   const content = transaction.content;
-  if (content.type !== "native" || !Array.isArray(content.data) ||
-      content.data.length !== 2 || content.data[0] !== "native" ||
-      !isRecord(content.data[1])) {
-    return invalid("transaction is not a native DEM transfer");
+  if (typeof content.type !== "string") return unreadable("transaction type");
+  if (content.type !== "native") {
+    return invalid("transaction is not a native DEM transfer", statusBlockNumber);
+  }
+  if (!Array.isArray(content.data) || content.data.length !== 2 ||
+      content.data[0] !== "native" || !isRecord(content.data[1]) ||
+      typeof content.data[1].nativeOperation !== "string") {
+    return unreadable("native operation");
   }
   const native = content.data[1];
-  if (native.nativeOperation !== "send" || !Array.isArray(native.args) ||
-      native.args.length !== 2) {
-    return invalid("native transaction is not a send operation");
+  if (native.nativeOperation !== "send") {
+    return invalid("native transaction is not a send operation", statusBlockNumber);
+  }
+  // A send without its second argument states no amount, which the amount rule below answers.
+  if (!Array.isArray(native.args) || (native.args.length !== 1 && native.args.length !== 2)) {
+    return unreadable("native operation");
   }
 
   // Demos applies the account nonce, native debit and gas edits to the
   // ed25519 owner address. `content.from` is the active signing key and can
-  // legitimately differ under alternate/dual-signing modes. Prefer the owner
-  // field whenever it is present; a malformed present owner fails closed
-  // instead of silently falling back to a different signer identity.
-  const payerSource = content.from_ed25519_address === undefined
-    ? content.from
-    : content.from_ed25519_address;
-  const payer = typeof payerSource === "string"
-    ? normalizeDemosNativeAddress(payerSource)
+  // legitimately differ under alternate/dual-signing modes, so it never
+  // stands in for the owner field. Without a readable owner the answer says
+  // nothing about who paid, so the transfer stays unknown.
+  const payer = typeof content.from_ed25519_address === "string"
+    ? normalizeDemosNativeAddress(content.from_ed25519_address)
     : null;
+  if (payer === null) {
+    return unreadable("payer account");
+  }
   const payee = typeof content.to === "string"
     ? normalizeDemosNativeAddress(content.to)
     : null;
   const payloadPayee = typeof native.args[0] === "string"
     ? normalizeDemosNativeAddress(native.args[0])
     : null;
-  if (!payer || !payee || !payloadPayee || payloadPayee !== payee) {
-    return invalid("native transfer parties are malformed or inconsistent");
+  if (!payee || !payloadPayee) return unreadable("payee account");
+  if (payloadPayee !== payee) {
+    return invalid("native transfer parties are inconsistent", statusBlockNumber);
   }
 
-  const amountOs = transactionAmountToOs(content.amount, native.args[1]);
-  if (!amountOs) {
-    return invalid("native transfer amounts are malformed or inconsistent");
+  const amount = readNativeSendAmount(content.amount, native.args[1]);
+  if (amount.status === "unreadable") {
+    return {
+      status: "unavailable",
+      reason: "the node gives no readable amount for the transfer",
+      code: "amount-unreadable",
+      payer,
+      payee,
+    };
+  }
+  if (amount.status === "inconsistent") {
+    return invalid("native transfer amounts are inconsistent", statusBlockNumber);
   }
   const includedAt = blockTimestampToMilliseconds(block.content.timestamp);
   if (includedAt === null) {
-    return invalid("confirmed block timestamp is malformed");
+    return unreadable("block timestamp");
   }
 
   const nonce = recordNonce(content.nonce);
   if (transaction.status === "confirmed" && nonce === null) {
-    return invalid("confirmed transaction has no valid signed nonce");
+    return unreadable("signed nonce");
   }
 
+  // Only the confirmed transaction record proves execution. The other
+  // accepted inclusion labels retain their legacy observation shape.
+  const executed = transaction.status === "confirmed" && nonce !== null;
+  const totalDebitOs = executed
+    ? confirmedEditDebitOs(transaction, {
+      payer,
+      payee,
+      amountOs: BigInt(amount.amountOs),
+      postFork: true,
+    })
+    : null;
   return {
     status: "included",
-    // Only the confirmed transaction record proves execution. The other
-    // accepted inclusion labels retain their legacy observation shape.
-    ...(transaction.status === "confirmed" && nonce !== null
-      ? { execution: "executed" as const, nonce } : {}),
+    ...(executed ? { execution: "executed" as const, nonce } : {}),
+    ...(totalDebitOs === null ? {} : { totalDebitOs: totalDebitOs.toString() }),
     txHash: requestedHash,
     payer,
     payee,
-    amountOs,
+    amountOs: amount.amountOs,
     blockNumber: statusBlockNumber,
     includedAt,
   };
@@ -494,6 +688,10 @@ export function createPayDemSellerObserver(
   }
 
   const nodeCall = async (message: string, data: Record<string, unknown>) => {
+    const listed = selectedRig()?.profile.rpcOrigins;
+    if (listed && !listed.some((origin) => rpc === origin || rpc === `${origin}/`)) {
+      throw new Error("pay-DEM seller observer rpc is not an RPC origin of the selected profile");
+    }
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout>;
     const timedOut = new Promise<never>((_resolve, reject) => {
@@ -522,6 +720,15 @@ export function createPayDemSellerObserver(
             maxResponseBytes,
             controller.signal,
           );
+          if (message === "getTransactionStatus") {
+            if (decodeDemosUnknownTransactionStatus(payload) !== null) {
+              return { state: "unknown" };
+            }
+            if (!readableStatusEnvelope(payload) ||
+                typeof payload.response.state !== "string" || NOT_FOUND_STATES.has(payload.response.state.toLowerCase())) {
+              throw new Error("Demos RPC returned a malformed response");
+            }
+          }
           if (!isRecord(payload) || payload.result !== 200 ||
               !Object.prototype.hasOwnProperty.call(payload, "response")) {
             throw new Error("Demos RPC returned a malformed response");
@@ -538,6 +745,7 @@ export function createPayDemSellerObserver(
   };
 
   const client: PayDemObservationClient = {
+    getNetworkInfo: () => nodeCall("getNetworkInfo", {}),
     getTransactionStatus: (hash) =>
       nodeCall("getTransactionStatus", { hash }),
     getTxByHash: (hash) => nodeCall("getTxByHash", { hash }),

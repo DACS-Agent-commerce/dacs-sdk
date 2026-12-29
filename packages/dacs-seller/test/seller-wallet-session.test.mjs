@@ -11,10 +11,11 @@ import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { agreementRequest } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { showDrop } from './helpers/dropped-create.mjs';
 import { shippedBuildEvidence } from './helpers/shipped-build-evidence.mjs';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, api, evidenceInput, finalization, jsonResponse, keyRecordBytes, ok, privateDataDirectory, replayNode, replyTo,
   sellerPublications, setPurchaseAdmission, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
-import { allZero, createSellerWalletSession, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
+import { PASS_WINDOW_MS, allZero, createSellerWalletSession, inSessionPass, jobCreate, passOver, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { heldOperator, manualSellerApproval, PAYMENT_EVIDENCE_JOURNAL } from './helpers/payment-evidence-test-journals.mjs';
 
 const guard = await import('../src/kit-operation-guard.mjs');
@@ -36,9 +37,8 @@ const { default: Database } = await import('better-sqlite3');
 
 const PORT_MEMBERS = ['authority', 'connectionAuthority', 'sessionAdmission', 'readCommitmentReceipt', 'observePayment', 'artifactAnchor', 'runCreate', 'finalize', 'close'];
 const SESSION_MEMBERS = ['effectPass', 'runInEffectPass', 'walletFactory', 'transport', 'acquireConnectionFence', 'address', 'observer', 'artifactJournal',
-  'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
+  'journalRoom', 'paymentEvidence', 'nativePaymentEvidence', 'endApprovalWaits', 'readBalance', 'close'];
 const ANCHOR_METHODS = ['publish', 'read', 'readRetained', 'retainedSignedCreate', 'hasIntent', 'verifyReceipt'];
-const PASS_WINDOW_MS = 10_000;
 const AUTHORITY_DEADLINE_MS = 10_000;
 const JOB_ID = '01M5YKPJG0248H248H248H248H';
 const OTHER_CHAIN = 'd'.repeat(64);
@@ -55,19 +55,8 @@ const otherChain = (row) => (row.body?.params[0].message === 'getBlockByNumber'
   ? jsonResponse(ok({ number: row.body.params[0].data.blockNumber, status: 'confirmed', hash: OTHER_CHAIN, content: { previousHash: OTHER_CHAIN } })) : undefined);
 const flush = async () => { for (let turn = 0; turn < 50; turn++) await new Promise((resolve) => setImmediate(resolve)); };
 const staticsOf = ({ source, authority, writer, vetMode }) => ({ source, authority, writer, vetMode });
-const jobCreate = () => api.passContext({ operationClass: 'job-create', currentAuthorization: () => true });
 // The error code of a failed wallet answer envelope, or null for any other answer.
 const refusalCode = (answer) => (answer?.success === false ? answer.error?.code : null);
-
-// A pass of `session` over `fence`, opened as the host's effect boundary opens one.
-const passOver = (session, fence) => session.effectPass({ fence, deadline: T0 + PASS_WINDOW_MS, refreshAuthority() {}, finalStop() {}, synchronousChecks: [],
-  feeCeilingOs: finalization.feeCeilingOs, context: jobCreate() });
-
-// Sends `request` through `wallet` in one pass of `session` on a fence the session leased.
-async function inSessionPass(session, wallet, request) {
-  const lease = await session.acquireConnectionFence();
-  try { return await session.runInEffectPass(passOver(session, lease), () => wallet.request(request)); } finally { lease.release(); }
-}
 
 // A kit effect boundary over `binding`, with its history in `directory`.
 const boundaryOver = (binding, directory) => createEffectBoundary({ assertLocalEffectAdmission: () => {}, stopped: () => false, binding, currentLocal: () => binding.local, feeCeilingOs: finalization.feeCeilingOs,
@@ -685,6 +674,9 @@ test('a signed CREATE kept unsent is not sent once the approval waits have ended
     world.node.reply = null;
     const kept = await keptOf(session);
     assert.ok(kept, 'the refused send left the signed CREATE kept');
+    // Both arms have identical positive drop evidence for these bytes.
+    // Only the control can still obtain approval for the resend.
+    showDrop(world.node, kept.hash);
     const before = transmissions(world.node);
     if (ended) session.endApprovalWaits();
     const outcome = await ensureOver(session).then((value) => value, (error) => error);
@@ -699,6 +691,25 @@ test('a signed CREATE kept unsent is not sent once the approval waits have ended
     assert.deepEqual(await keptOf(session), kept, 'the row is still the kept one');
     await session.close();
   }
+});
+
+test('the session\'s payment-evidence journal gives a readback time for all of its node reads: when two of them take 6 s each, the executed CREATE is read back as applied and is not sent again', async (t) => {
+  const world = await walletSessionWorld(t);
+  const { session } = await world.finalize();
+  const { status, txHash } = await ensureOver(session), before = transmissions(world.node);
+  assert.equal(status, 'submitted');
+  // The client's own read deadlines are computed from performance.now(); held still, only the mocked timers move time.
+  const frozenNow = performance.now();
+  const heldClock = t.mock.method(performance, 'now', () => frozenNow);
+  mock.timers.enable({ apis: ['setTimeout'] });
+  t.after(() => { mock.timers.reset(); heldClock.mock.restore(); });
+  world.node.reply = (row) => (['getTransactionStatus', 'getTxByHash'].includes(row.body?.params[0].message) ? new Promise((resolve) => { setTimeout(resolve, 6_000); }) : undefined);
+  let outcome = null, waitedMs = 0;
+  ensureOver(session).then((value) => { outcome = value; }, (error) => { outcome = error; });
+  for (; outcome === null && waitedMs < 120_000; waitedMs += 1_000) { await flush(); mock.timers.tick(1_000); }
+  assert.deepEqual(outcome, { status: 'applied', txHash });
+  assert.ok(waitedMs > 10_000, `the two reads took ${waitedMs} ms together`);
+  assert.equal(transmissions(world.node), before, 'nothing more was confirmed or broadcast');
 });
 
 // A CREATE through `session`'s walletFactory in one pass whose steps record their order in `order`; resolves the wallet's answer.
@@ -801,6 +812,13 @@ function transactionStates(directory) {
   return [...byOperation.values()];
 }
 
+// The direct Agreement gate records a key call separately from the transaction
+// history. Even an empty history cannot authorize reuse of a closed or called key.
+function agreementCall(session, request) {
+  const { network, chainIdentity, from, to } = request.params[0].transaction.content;
+  return session.artifactJournal.get(JSON.stringify([network, chainIdentity, from, to]));
+}
+
 test('the real seller wallet refuses signatures and transmissions when the host gate closes', async (t) => {
   let current = null;
   const signatures = await spyTransactionSignatures(t.mock, undefined, { onInnerSign: () => current?.log.push('sign') });
@@ -817,7 +835,7 @@ test('the real seller wallet refuses signatures and transmissions when the host 
   const controlRequest = await control.request();
   control.hook.log.length = 0;
   // What the client's history holds at each admission of the pass, in order: the closed runs below repeat the control up to their own close.
-  const heldAtAdmission = [], seenLabels = new Set();
+  const heldAtAdmission = [], seenLabels = new Set(), retryStages = new Set();
   control.hook.onAdmit = () => heldAtAdmission.push(transactionStates(control.world.directory).flat());
   assert.equal((await inSessionPass(control.session, control.wallet, controlRequest)).success, true, 'the control signs and sends');
   assert.deepEqual(transactionStates(control.world.directory), [CREATE_STATES], 'the control records the confirm stage and the dispatch stage, each signed and acknowledged');
@@ -866,22 +884,27 @@ test('the real seller wallet refuses signatures and transmissions when the host 
     await flush();
     assert.deepEqual([closed.world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0], `closed at admission ${n}: the restart signs and sends nothing`);
     assert.deepEqual(transactionStates(closed.world.directory), history, `closed at admission ${n}: the restart adds nothing to the transaction's history`);
-    // The same request through the reopened wallet. Where a stage reached the node it is refused, with no second signature and no second
-    // send. Otherwise nothing had gone out, and it completes: the CREATE is broadcast once in all.
+    // Replay the exact request. Only an unsigned request-taken row can be
+    // replaced. The first call above still reports every sent stage as unknown.
     const wallet = reopened.session.walletFactory({ anchorJournal: reopened.session.artifactJournal });
-    const retry = await agreementRequest({ session: { wallet }, node: closed.world.node });
+    const saved = await agreementCall(reopened.session, request);
+    retryStages.add(saved.stage);
+    if (sentStage || states.length) assert.equal(saved.stage, 'key-called');
     const beforeRetry = { stages: closed.world.executeStages(), signatures: signatures.length };
-    const retried = await inSessionPass(reopened.session, wallet, retry).then((answer) => answer, (error) => error);
+    const retried = await inSessionPass(reopened.session, wallet, request);
     const deltas = [closed.world.executeStages() - beforeRetry.stages, signatures.length - beforeRetry.signatures];
-    if (sentStage) {
-      assert.equal(retried?.error?.code, 'outcome_unknown', `closed at admission ${n}: the retry is refused as unknown`);
-      assert.deepEqual([deltas, transactionStates(closed.world.directory)], [[0, 0], history], `closed at admission ${n}: the refused retry signs, sends and records nothing`);
+    if (saved.stage === 'request-taken') {
+      assert.equal(retried.success, true, `closed at admission ${n}: the unsigned request completes`);
+      assert.deepEqual(deltas, [2, 1], `closed at admission ${n}: one signature, confirmation and broadcast`);
+      assert.deepEqual(transactionStates(closed.world.directory), [CREATE_STATES]);
     } else {
-      assert.equal(retried?.success, true, `closed at admission ${n}: nothing had gone out, so the retry completes`);
-      assert.deepEqual(deltas, [2, 1], `closed at admission ${n}: the retry signs once and sends the confirm and the broadcast once`);
+      assert.deepEqual([retried.success, retried.error?.code], [false, 'paid_approval_used'], `closed at admission ${n}`);
+      assert.deepEqual([deltas, transactionStates(closed.world.directory)], [[0, 0], history], `closed at admission ${n}: the refused retry signs, sends and records nothing`);
+      assert.deepEqual(await agreementCall(reopened.session, request), saved);
     }
     assert.ok(closed.world.node.reads.filter((read) => read === 'broadcastTx').length <= 1, `closed at admission ${n}: the CREATE is broadcast at most once in all`);
   }
+  assert.deepEqual([...retryStages].sort(), ['key-called', 'key-closed', 'request-taken']);
   // Every kind of close point showed up: before any record, a confirm stage and a dispatch stage each withheld by the refusal, and a
   // stage the node had already seen.
   assert.deepEqual([...seenLabels].sort(), ['confirm-withheld', 'dispatch-withheld', 'none', 'sent'], 'the close points leave each of the labels the wallet writes');
@@ -943,7 +966,7 @@ async function hostOver(t, gate) {
   return { host, phases };
 }
 
-test('the real seller wallet, closed by the host while its transaction signature completes, sends nothing, and after one restart the same request signs and broadcasts once', async (t) => {
+test('the real seller wallet, closed by the host while its transaction signature completes, keeps the key call and refuses the same request after restart', async (t) => {
   let closing = null;
   const signatures = await spyTransactionSignatures(t.mock, () => closing?.());
   const world = await walletSessionWorld(t), hook = await admissionLog(world);
@@ -977,15 +1000,17 @@ test('the real seller wallet, closed by the host while its transaction signature
   await flush();
   assert.deepEqual([world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0], 'the restart signs and sends nothing');
   assert.deepEqual(transactionStates(world.directory), history, 'the restart adds nothing to the history');
-  // The same request through the reopened wallet completes once: the confirm stage and the broadcast, one CREATE in all.
+  // The wallet saved the key call before signing, even though no signed bytes
+  // reached the boundary. The unsigned restart path is exercised above.
   const reopenedWallet = reopened.session.walletFactory({ anchorJournal: reopened.session.artifactJournal });
-  const retry = await agreementRequest({ session: { wallet: reopenedWallet }, node: world.node });
-  const retried = await inSessionPass(reopened.session, reopenedWallet, retry).then((answer) => answer, (error) => error);
-  assert.equal(retried?.success, true, 'the retry completes');
-  assert.equal(world.executeStages() - before.stages, 2, 'the retry sends the confirm stage and the broadcast');
-  assert.ok(signatures.length - before.signatures <= 1, 'the retry makes at most one signature');
-  assert.equal(world.node.reads.filter((read) => read === 'broadcastTx').length, 1, 'the CREATE is broadcast once in all');
-  assert.deepEqual(transactionStates(world.directory), [CREATE_STATES], 'the history ends with one confirmed and dispatched CREATE');
+  const saved = await agreementCall(reopened.session, request);
+  assert.equal(saved.stage, 'key-called');
+  const retried = await inSessionPass(reopened.session, reopenedWallet, request);
+  assert.deepEqual([retried.success, retried.error?.code], [false, 'paid_approval_used']);
+  assert.deepEqual(await agreementCall(reopened.session, request), saved);
+  assert.deepEqual([world.executeStages() - before.stages, signatures.length - before.signatures], [0, 0]);
+  assert.equal(world.node.reads.filter((read) => read === 'broadcastTx').length, 0);
+  assert.deepEqual([transactionStates(world.directory), signedTransactionRows(world.directory)], [[], []]);
 });
 
 // The states of the general message signatures in the client's own history, which the seller wallet keeps in its composition journal.

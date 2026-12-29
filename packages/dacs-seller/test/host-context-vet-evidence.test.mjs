@@ -10,6 +10,9 @@ import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { contentHash } from '@kynesyslabs/dacs';
 import { deadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import '../../dacs-client/test/helpers/effect-boundary-fixture.mjs';
+import { NEVER_DISPATCHED } from '../src/devnet-demo/withheld-vet.mjs';
+import { keepVetCleanupReads } from '../src/devnet-demo/vet-cleanup-read.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
 import { ADDRESS, VET, vetHostProcess, vetProvider } from './helpers/host-context-vet-fixture.mjs';
 import { signAnchorWrite } from './helpers/local-anchor-fixture.mjs';
@@ -36,8 +39,8 @@ function storeState(directory) {
   const db = new Database(join(directory, 'transport', 'transport.sqlite'), { readonly: true });
   try {
     const row = db.prepare('SELECT state, record FROM kit_context_admissions WHERE jobId = ?').get(JOB);
-    const allocation = db.prepare('SELECT state FROM kit_allocations WHERE jobId = ?').get(JOB);
-    return { row: row?.state ?? null, record: row ? JSON.parse(row.record) : null, allocation: allocation?.state ?? null };
+    const allocation = db.prepare('SELECT state, rev FROM kit_allocations WHERE jobId = ?').get(JOB);
+    return { row: row?.state ?? null, record: row ? JSON.parse(row.record) : null, revision: allocation?.rev, allocation: allocation?.state ?? null };
   } finally { db.close(); }
 }
 const held = (directory) => { const { row, allocation } = storeState(directory); return [row, allocation]; };
@@ -229,6 +232,25 @@ for (const { name, writes } of KEPT) {
   });
 }
 
+// The kit's anchor proves by itself (`unsignedProof`) whether nothing was signed for an address, its approval ledger included. The readback's
+// proof that no intent was kept reads no ledger, so beside that proof it ends no row.
+for (const [name, proof, ends] of [
+  ['answers null', null, ['compensating', 'live']],
+  ['proves both addresses', provenUnsignedAbsence('TEST nothing was signed for this address'), ['aborted', 'released']],
+]) {
+  test(`provider failure before any Vet write, the anchor's own unsigned proof ${name}: the readback's proof that no intent was kept does not decide the row`, async (t) => {
+    const w = await vetWorld(t, {}, { stall: false });
+    w.vet.anchor.unsignedProof = async () => proof;
+    const buyer = await w.f.buyerFor(await w.start()), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    const answer = await buyer.context(JOB, issued.body.sessionNonce);
+    assert.equal(answer.status, 503, answer.text);
+    assert.deepEqual([held(w.f.dataDirectory), w.vet.published], [ends, []], 'after the failed start');
+    await w.sweeps.sweep();
+    assert.deepEqual(held(w.f.dataDirectory), ends, 'after a periodic sweep');
+  });
+}
+
 // A Vet CREATE the node refused may be published again (`mayPublishAgain`), and a Vet that landed has already been written, so a row ended
 // on either must leave nothing on the host that could publish another: no retry of the buyer's presentation (the request that resumes an
 // unfinished context step), no new challenge, no later sweep and no restart may reach the provider or the anchor for that job again. A
@@ -245,13 +267,12 @@ for (const { name, writes, ends, contextOutcome } of CLOSED) for (const [path, e
     const calls = () => ({ ...w.provider.seen, published: [...w.vet.published] });
     const before = calls();
     assert.deepEqual(before, { resolves: 1, recovers: 0, resumes: 0, published: [ADDRESS.seller] });
-    // The host reads its authority from its own job rows, so a job whose row was aborted is refused as a profile mismatch.
-    const refused = ends === 'aborted';
+    // An ended row answers its own buyer the same signed refusals, aborted or settled.
     const retry = async () => {
       const same = await w.buyer.context(JOB, w.issued.body.sessionNonce);
-      assert.deepEqual([same.status, same.body.error], refused ? [500, 'tp1_participant_profile_mismatch'] : [409, 'context_admission_closed'], same.text);
+      assert.deepEqual([same.status, same.body.error, same.signed], [409, 'context_admission_closed', true], same.text);
       const again = await w.buyer.challenge();
-      assert.deepEqual([again.status, again.body.error], refused ? [500, 'tp1_participant_profile_mismatch'] : [409, 'context_job_closed'], again.text);
+      assert.deepEqual([again.status, again.body.error, again.signed], [409, 'context_job_closed', true], again.text);
     };
     await retry();
     await w.sweeps.sweep();
@@ -263,5 +284,53 @@ for (const { name, writes, ends, contextOutcome } of CLOSED) for (const [path, e
     await w.sweeps.sweep();
     assert.deepEqual(calls(), before, 'the provider and the anchor were not reached for this job again');
     assert.deepEqual(held(w.f.dataDirectory), [ends, 'released']);
+  });
+}
+
+for (const restart of [false, true]) {
+  test(`a saved withheld Vet releases the allocation once on the ${restart ? 'startup' : 'periodic'} sweep`, async t => {
+    const { withheldVet } = await import('./helpers/withheld-vet.mjs');
+    const w = await vetWorld(t, { seller: 'unreadable' }, { stall: false });
+    const v = await withheldVet({ writer: seller.claim, logicalAddress: ADDRESS.seller });
+    let buyerClear = false;
+    v.register(w.vet.anchor, undefined, async (_, { logicalAddress }) =>
+      buyerClear && logicalAddress === ADDRESS.buyer ? provenUnsignedAbsence('TEST no buyer Vet') : null);
+    const counts = () => [v.history().filter(r => r.state === 'signed').length,
+      v.history().filter(r => r.state === 'dispatch-started').length, v.sent.broadcasts.length];
+    assert.deepEqual(counts(), [1, 0, 0]);
+    const host = await w.start(), buyer = await w.f.buyerFor(host), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    assert.equal((await buyer.context(JOB, issued.body.sessionNonce)).status, 503);
+    assert.deepEqual(held(w.f.dataDirectory), ['compensating', 'live']);
+    assert.equal(v.source.rows.get(v.transfer)?.vetClose?.hash, v.hash);
+    const revision = storeState(w.f.dataDirectory).revision;
+    if (restart) await host.close();
+    buyerClear = true;
+    if (restart) await w.start();
+    else await w.sweeps.sweep();
+    for (let pass = 0; pass < 2; pass++) {
+      assert.deepEqual(held(w.f.dataDirectory), ['aborted', 'released']);
+      assert.equal(storeState(w.f.dataDirectory).revision, revision + 1);
+      assert.deepEqual(counts(), [1, 0, 0]);
+      assert.deepEqual(w.vet.published, [ADDRESS.seller]);
+      await w.sweeps.sweep();
+    }
+  });
+}
+
+for (const [name, reply, kit] of [
+  ['another anchor', NEVER_DISPATCHED, false],
+  ['a copy', { ...NEVER_DISPATCHED }, true],
+  ['a similar status', { status: 'withheld' }, true],
+]) {
+  test(`the host keeps the Vet slot on ${name}`, async t => {
+    const w = await vetWorld(t, {}, { stall: false });
+    if (kit) keepVetCleanupReads(w.vet.anchor, () => ({ writer: seller.claim, unsignedProof: async () => null, readRetained: async () => reply }));
+    else w.vet.anchor.readRetained = async () => reply;
+    const buyer = await w.f.buyerFor(await w.start()), issued = await buyer.challenge();
+    assert.equal(issued.status, 200, issued.text);
+    assert.equal((await buyer.context(JOB, issued.body.sessionNonce)).status, 503);
+    await w.sweeps.sweep();
+    assert.deepEqual(held(w.f.dataDirectory), ['compensating', 'live']);
   });
 }

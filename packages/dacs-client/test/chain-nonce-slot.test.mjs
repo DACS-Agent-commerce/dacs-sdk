@@ -181,6 +181,37 @@ test('nonce slot: own rows not newest first by nonce make the slot unknown', asy
   for (const history of [[tx(6), tx(7), tx(9)], [tx(9), tx(6), tx(7)], [tx(8), tx(9), tx(7)]]) assert.deepEqual(await read(history), unknown, JSON.stringify(history.map((row) => row.content.nonce)));
 });
 
+// A node that serves `history` page by page, at most `cut` rows each; `arrive(page)` may add newer rows before that page.
+async function paged(history, { nonce = 7, cut = Infinity, arrive = () => [], ...options }) {
+  const rows = [...history], starts = [];
+  const slot = createDemosChainReader({ rpcUrl: 'https://rpc.invalid', network: 'test', fetchImpl: async (input, init) => {
+    const { start, limit } = JSON.parse(init.body).params[0].data;
+    starts.push(start);
+    rows.unshift(...arrive(starts.length));
+    return json({ result: 200, response: rows.slice(start, start + Math.min(limit, cut)) });
+  } });
+  return { answer: await slot.findTransferAtNonce(WALLET, nonce, options), starts };
+}
+
+test('a paged search finds the slot behind other rows and ends honestly', async () => {
+  const incoming = Array.from({ length: 45 }, (_, index) => inbound(index)), history = [...incoming, tx(9), tx(8), tx(7), tx(6)];
+  assert.deepEqual(await paged(history, { limit: 20, pages: 25 }), { answer: found(tx(7)), starts: [0, 20, 40] }, 'the slot is on the third page');
+  assert.deepEqual(await paged(history, { limit: 20, pages: 25, cut: 15 }), { answer: found(tx(7)), starts: [0, 15, 30, 45] }, 'a short page is not the end');
+  assert.deepEqual(await paged(history, { limit: 20, pages: 2 }), { answer: unknown, starts: [0, 20] }, 'the page limit is reached');
+  assert.deepEqual(await paged([tx(9), tx(8)], { limit: 1, pages: 25 }), { answer: unknown, starts: [0, 1, 2] }, 'an empty page ends the search');
+  assert.deepEqual(await paged([tx(9), tx(6), tx(5), tx(4)], { limit: 1, pages: 25 }), { answer: unknown, starts: [0, 1] }, 'an own row below the slot ends the search');
+  assert.deepEqual(await paged([tx(7), { ...tx(7), hash: 'b'.repeat(64) }], { limit: 2, pages: 25 }), { answer: unknown, starts: [0] }, 'two own rows at the slot');
+  // Newer rows push the rows already read into the next page: one repeated own row is in order, two are not.
+  const own = [tx(10), tx(9), tx(8), tx(7)], during = (count) => (page) => (page === 2 ? Array.from({ length: count }, () => inbound(1)) : []);
+  assert.deepEqual(await paged(own, { limit: 2, pages: 25, arrive: during(1) }), { answer: found(tx(7)), starts: [0, 2, 4] });
+  assert.deepEqual(await paged(own, { limit: 2, pages: 25, arrive: during(2) }), { answer: unknown, starts: [0, 2] });
+
+  const requests = [], slot = reader([], { requests });
+  for (const pages of [0, 26, 1.5, '2', null, NaN]) await assert.rejects(slot.findTransferAtNonce(WALLET, 7, { pages }), (error) => error.kind === 'invalid', String(pages));
+  assert.deepEqual(requests, [], 'a page count out of range is refused before any request');
+  assert.deepEqual((await paged(history, {})).starts, [0], 'one page by default');
+});
+
 test('nonce slot: two confirmed own rows at the slot make it unknown', async () => {
   assert.deepEqual(await read([tx(9), tx(7), { ...tx(7), hash: 'b'.repeat(64) }, tx(6)]), unknown);
 });

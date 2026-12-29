@@ -1,8 +1,9 @@
 // The seller's Listing publication record: up to five stage files under <dataDirectory>/listing/<listingId>/, each published
 // once and never replaced. Stages 1 to 4 keep a publication in progress (intent, presentation signature, draft, Listing
-// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address and its CREATE's reference.
+// signature); stage 5 keeps the published Listing's exact signed bytes, its logical address, its signed CREATE and that CREATE's reference.
 import { dirname, join } from 'node:path';
 import { admitRawJson, canonicalize, contentHash, isListingDraft } from '@kynesyslabs/dacs';
+import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { initHistory } from '../dacs/effect-history.mjs';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle, logicalListingAddress } from '../dacs/listing.mjs';
@@ -49,7 +50,9 @@ export const isListingBody = (value) => isPlainRecord(value) && isListingDraft(w
 // Stage 1's message must be the presentation message the kit builds for its bundle; a bundle the kit would not build throws.
 function intentValid(record) {
   const bundle = record.unsignedIdentityBundle;
-  if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !hasKeys(record.terms, TERMS_KEYS) || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
+  const knownTerms = hasKeys(record.terms, TERMS_KEYS)
+    || (hasKeys(record.terms, [...TERMS_KEYS, 'expectedSizeBytes']) && Number.isSafeInteger(record.terms.expectedSizeBytes) && record.terms.expectedSizeBytes > 0);
+  if (!Number.isSafeInteger(record.listingVersion) || record.listingVersion < 1 || !knownTerms || !isPlainRecord(bundle) || !HASH.test(record.bundleHash)
       || ![record.presentedAt, record.notBefore, record.notAfter].every(Number.isSafeInteger) || bundle.presentedAt !== record.presentedAt) return false;
   const rebuilt = buildUnsignedIdentityBundle({ address: addressForClaim(bundle.presentedBy), presentedAt: bundle.presentedAt, sessionNonce: bundle.sessionNonce });
   return canonicalize(rebuilt.bundle) === canonicalize(bundle) && rebuilt.bundleHash === record.bundleHash && rebuilt.message === record.message;
@@ -62,7 +65,7 @@ const referenceValid = (reference) => hasKeys(reference, ['nativeAddress', 'tran
 // readback refuses before any chain answer counts.
 const publishedValid = (record) => ['adopted', 'local-stages'].includes(record.origin) && isListingBody(record.listing)
   && record.logicalAddress === logicalListingAddress(record.listing) && record.listingVersion === record.listing.listingVersion
-  && referenceValid(record.reference) && (record.origin === 'adopted' ? record.signedProjection === null : isPlainRecord(record.signedProjection))
+  && referenceValid(record.reference) && isPlainRecord(record.signedProjection)
   && record.contentHash === contentHash(record.listing) && Number.isSafeInteger(record.observedAt) && record.observedAt >= 0;
 
 const STAGE_CHECKS = Object.freeze({
@@ -101,7 +104,7 @@ async function readStage(dataDirectory, listingId, stage) {
     throw listingRefusal('seller_data_directory_unavailable', { cause });
   }
   try {
-    const record = validateListingStageRecord(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES }));
+    const record = validateListingStageRecord(readEvidence(admitRawJson(bytes, { maxBytes: LISTING_STAGE_MAX_BYTES })));
     if (record.stage !== stage || record.listingId !== listingId) throw new TypeError(`${STAGE_FILES[stage]} holds another stage or Listing`);
     return Object.freeze(record);
   } catch (cause) { throw disagree(cause); }
@@ -154,6 +157,7 @@ export async function readListingPublication(dataDirectory, listingId) {
  * it is), and `listing_durability_failed` (with the cause) when a directory, the file or a sync fails.
  */
 export async function publishListingStage(dataDirectory, listingId, stage, fields) {
+  assertRigWrite();
   const record = { format: STAGE_FORMAT, stage, listingId, ...fields };
   try { validateListingStageRecord(record); } catch (cause) { throw disagree(cause); }
   const directory = stagesDirectory(dataDirectory, listingId);
@@ -161,7 +165,7 @@ export async function publishListingStage(dataDirectory, listingId, stage, field
   try {
     await initHistory(join(dataDirectory, LISTING_DIRECTORY));
     await initHistory(directory);
-    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(record)}\n`);
+    published = await publishFileExclusive(join(directory, STAGE_FILES[stage]), `${JSON.stringify(stampEvidence(record))}\n`);
   } catch (cause) { throw listingRefusal('listing_durability_failed', { cause }); }
   if (published) return Object.freeze(record);
   const stored = await readStage(dataDirectory, listingId, stage);

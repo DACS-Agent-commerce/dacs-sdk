@@ -1,4 +1,4 @@
-// The seller's Node wallet, built through the client's held Node composition (`@kynesyslabs/dacs-client/node-wallet`).
+// The seller's Node wallet, built through the client's Node composition (`@kynesyslabs/dacs-client/node-wallet`), held while purchase actions are held.
 // The kit has no wallet of its own: the composition signs and sends through the client's effect gate, under the kit's
 // operation guard and the client's purchase hold. This module adds the seller state directory's ownership proof, the
 // recovery of lock rows a dead holder left in the client journals it opens, the custody claim check, the approval
@@ -7,8 +7,10 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { realpathSync } from 'node:fs';
 import { join } from 'node:path';
+import { createEffectHistoryReader } from '@kynesyslabs/dacs-client/wallet/effect-history';
+import { expiredCommitment } from './wallet-lane-hold.mjs';
+import { guardCommitmentPasses } from './commitment-window.mjs';
 import { createNodeSellerComposition, releaseAbandonedJournalLocks } from '@kynesyslabs/dacs-client/node-wallet';
-import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { validateMnemonic } from '../cli/node-identity.mjs';
 import { claimForAddress } from '../dacs/demos-claims.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
@@ -17,9 +19,15 @@ import { sellerDiagnostic } from '../seller-diagnostics.mjs';
 import { parseSellerKeyRecord, runtimeSupported, SellerKeyError } from '../seller-key.mjs';
 import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { assertNotStoppedNow, createApprovalHold, endApprovalHold, takeApprovalHold } from './approval-hold.mjs';
-import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS } from './operator-approval.mjs';
-import { assertQualifiedDeployment } from './deployment-qualification.mjs';
+import { OPERATOR_CLOSING, SELLER_ISSUANCE_JOURNALS, SELLER_POLICY_WINDOW_MS } from './operator-approval.mjs';
+import { runAheadApproval } from './create-operation.mjs';
+import { FATE_UNPROVEN, QUALIFIED_LEGACY_ROOM1_COMMIT } from '@kynesyslabs/dacs/substrate';
+import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { assertQualifiedDeployment, readQualificationObservation } from './deployment-qualification.mjs';
 import { SELLER_STATE_LOCK_FILE } from './seller-state-lock.mjs';
+import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
+import { provenWithheldVet } from './withheld-vet.mjs';
+import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
 // The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
 const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
@@ -66,8 +74,9 @@ async function closeAll(opened) {
   if (failure) throw failure;
 }
 
-// Opens a client durable journal in the data directory; a first start creates it, every later one opens it, so a lost journal is never made anew.
-function openJournal(dataDirectory, name, journalMode, opened) {
+// Opens a client durable journal in the data directory with the client's `openDurableWalletJournal`; a first start creates
+// it, every later one opens it, so a lost journal is never made anew.
+function openJournal(openDurableWalletJournal, dataDirectory, name, journalMode, opened) {
   const journal = openDurableWalletJournal({ path: join(dataDirectory, name), mode: journalMode });
   opened.push(() => journal.close());
   return journal;
@@ -105,8 +114,9 @@ function checkRequest(attempt, when) {
   throw withCause(new OperationError('not-authorized', `the write was withdrawn ${when}; nothing was signed`), cause);
 }
 
-const refused = (code, message) => ({ success: false, data: null, error: { code, message } });
-const closingAnswer = () => refused(OPERATOR_CLOSING, 'the operator is closing: the approval was not decided and nothing was signed');
+const refused = (code, message, fields = {}) => ({ success: false, data: null, error: { code, message, ...fields } });
+// `detail`, when the approver gave one, says why the approval ended undecided (the ask expired, the seller stopped, the operation closed).
+const closingAnswer = (detail) => refused(OPERATOR_CLOSING, 'the operator is closing: the approval was not decided and nothing was signed', detail === undefined ? {} : { detail });
 const withdrawnAnswer = attempt => refused('not-authorized', `the write was withdrawn ${attempt.withdrawn}; nothing was signed or sent`);
 const CAPTURE = 'capture', HOLD = 'hold';
 
@@ -114,7 +124,7 @@ const CAPTURE = 'capture', HOLD = 'hold';
 // withdrew it, a policy refusal because another write holds an open sign line on the wallet nonce (contention the caller asks
 // again, never an operator denial), any other thrown error with its own code, or a refusal.
 function decisionAnswer(attempt, failure) {
-  if (attempt.closing) return closingAnswer();
+  if (attempt.closing) return closingAnswer(failure?.detail);
   if (attempt.withdrawn) return withdrawnAnswer(attempt);
   if (failure?.code === 'approval_refused' && failure.reason === 'sign-authorization-open') return refused('sign-authorization-open', failure.message);
   if (failure !== undefined) return refused(typeof failure?.code === 'string' ? failure.code : 'internal_error', String(failure?.message ?? failure));
@@ -126,30 +136,61 @@ function decisionAnswer(attempt, failure) {
 // write still counts as sent. When the request ends, each recorded request is settled: released if nothing was sent; spent if
 // the transport itself proved inclusion or the node refused the broadcast; otherwise unknown, which keeps the hold. A 200 reply
 // alone proves nothing. A shutdown that ended the approval answers the request with OPERATOR_CLOSING, which the caller keeps
-// askable. `signingCheck` asks the current request's check again at every gate phase before transmission.
+// askable. `signingCheck` asks the current request's check again at every gate phase before transmission, and then has the ledger
+// save each of the attempt's approved requests as asked of the key, with the account number and the reference block of the transaction
+// the gate names, right before the key signs; when that fails, or the ledger has no line to save as asked for a write that needs one,
+// nothing is signed. A payment-evidence signature runs in no attempt: its own journal keeps it. Once a line is saved as asked, a
+// confirmation request that reaches the gate counts as sent too, since the node then has the signed bytes. A request ends only after its
+// key and node calls.
 // Before a pass, `capture` runs the request up to its approval ask (the hook records it and answers false, so nothing is
 // signed) and `decide` asks `approve` about it, turning acceptance into a hold (approval-hold.mjs); `run` with that hold answers
 // the hook once, only for the same bytes while the hold is current. The hold's `release()` settles an attempt it never used.
-function createApprovalAttempt(approve, diagnostics, stopped) {
+function createApprovalAttempt(approve, diagnostics, stopped, clock) {
   const scope = new AsyncLocalStorage();
-  const outcomeOf = (attempt, result) => !attempt.sent ? 'released'
+  // The approval that keeps sign lines (composeSellerApproval in policy mode) is the one that reconciles them. It decides every write
+  // by such a line but a Listing.
+  const needsSignLine = (request) => typeof approve.reconcile === 'function' && request?.content?.artifactKind !== 'Listing';
+  // The key was asked for a Vet write that no node was given: whether it signed is not known, so its line stays open.
+  const vetKeyAsked = (attempt, request) => attempt.signing && attempt.asked && request.content.artifactKind === 'CompositeVerificationRecord';
+  const outcomeOf = (attempt, result, request) => !attempt.sent
+    ? (attempt.left || vetKeyAsked(attempt, request) ? 'unknown' : 'released')
     : result?.data?.writeProof?.disposition === 'included' || result?.error?.code === 'broadcast_rejected' ? 'spent' : 'unknown';
-  const newAttempt = (authorize, mode = null) => ({ sent: false, closing: false, requests: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
+  const newAttempt = (authorize, mode = null) => ({ sent: false, asked: false, left: false, closing: false, requests: [], approved: [], authorize, withdrawn: null, mode, capture: null, hold: null, holdUsed: false });
   async function settleAttempt(attempt, result) {
     for (const request of attempt.requests.splice(0)) {
-      try { await approve.settle(request, outcomeOf(attempt, result)); } catch (error) { reportDiagnostic(diagnostics, error); }
+      try { await approve.settle(request, outcomeOf(attempt, result, request)); } catch (error) { reportDiagnostic(diagnostics, error); }
+      // Hand every transaction given to a node for confirmation to readback, along with unsent Vet writes that reached the key.
+      if (attempt.left || (vetKeyAsked(attempt, request) && !attempt.sent)) announceWalletAsk(request);
     }
   }
   // An attempt whose pass sent by a path that never took its hold (a withheld broadcast's reopen), settled from that pass's result.
   const settleSentAttempt = (attempt, result) => { attempt.sent = true; return settleAttempt(attempt, result); };
   async function ask(request) {
+    const current = scope.getStore();
     let accepted;
+    if (current) announceWalletAsk(request);
     try { accepted = await approve(request); } catch (error) {
-      if (error?.code === OPERATOR_CLOSING) { const attempt = scope.getStore(); if (attempt) attempt.closing = true; }
+      if (error?.code === OPERATOR_CLOSING && current) current.closing = true;
       throw error;
     }
-    if (accepted && approve.settle) scope.getStore()?.requests.push(request);
-    if (accepted === true) checkRequest(scope.getStore(), 'after its approval');
+    if (accepted) current?.approved.push(request);
+    if (accepted && approve.settle) current?.requests.push(request);
+    if (accepted === true && current) {
+      const now = () => clock === undefined ? Date.now() : clock.now();
+      const steady = performance.now();
+      let start, ended = false;
+      try { start = now(); } catch { ended = true; }
+      current.expired = () => {
+        if (ended || current.signing) return ended;
+        try {
+          const at = now();
+          ended = approve.expired?.(request) === true || !Number.isSafeInteger(start) || !Number.isSafeInteger(at) ||
+            at < start || at - start >= SELLER_POLICY_WINDOW_MS || performance.now() - steady >= SELLER_POLICY_WINDOW_MS;
+        } catch { ended = true; }
+        return ended;
+      };
+    }
+    if (accepted === true) checkRequest(current, 'after its approval');
     return accepted;
   }
   // The hook's answer in a pass that holds an approval: the ahead decision already recorded the request, so nothing is asked
@@ -170,7 +211,25 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       if (attempt?.mode === HOLD) return answerFromHold(attempt, request);
       return ask(request);
     },
-    signingCheck: ({ phase }) => { if (!TRANSMISSION_STAGES.includes(phase)) checkRequest(scope.getStore(), 'before it was signed'); },
+    signingCheck: ({ phase, nonce, referenceBlock }) => {
+      const attempt = scope.getStore();
+      if (phase === 'confirmTx' && attempt?.asked) attempt.left = true;
+      if (TRANSMISSION_STAGES.includes(phase)) return;
+      checkRequest(attempt, 'before it was signed');
+      for (const request of attempt?.approved ?? []) {
+        if (recordWalletAsk(request, { nonce, referenceBlock })) attempt.asked = true;
+        else if (needsSignLine(request)) {
+          attempt.withdrawn = 'because the approval ledger has no line that says its key is asked';
+          throw new OperationError('not-authorized', `the write was withdrawn ${attempt.withdrawn}; nothing was signed`);
+        }
+      }
+      // A synced wallet-asked line can take time. Check again at the key, then leave signed work to readback.
+      if (attempt?.expired?.()) {
+        attempt.withdrawn = 'because its approval expired';
+        throw new OperationError('approval_ask_expired', 'the approval expired before signing');
+      }
+      if (attempt && phase === 'sign') attempt.signing = true;
+    },
     issuing(value) {
       if (value?.stage === 'broadcast-started') { const attempt = scope.getStore(); if (attempt) attempt.sent = true; }
     },
@@ -200,13 +259,19 @@ function createApprovalAttempt(approve, diagnostics, stopped) {
       const answer = await scope.run(attempt, work);
       return attempt.capture ?? { answer };
     },
+    // Releases what a request's earlier decision left held and unsent.
+    async releaseUnsent(request) {
+      if (provenWithheldVet(request)) await approve.releaseUnsent?.(request, 'never-executed');
+      else await approve.releaseUnsent?.(request);
+    },
     // Decides a request again after releasing what its earlier decision left held.
-    async redecide(request) { await approve.releaseUnsent?.(request); return this.decide(request, JSON.stringify(request)); },
+    async redecide(request) { await this.releaseUnsent(request); return this.decide(request, JSON.stringify(request)); },
     // Resolves { approval } (a hold) for an accepted decision, else { answer } with the attempt settled released.
     async decide(request, requestText, authorize) {
       const attempt = newAttempt(authorize);
       let accepted, failure;
-      try { accepted = await scope.run(attempt, () => ask(request)); } catch (error) { failure = error; }
+      // The ask ends when the approval cell's end signal aborts or the request's own check stops answering true.
+      try { accepted = await runAheadApproval({ signal: approve.endSignal, authorize }, () => scope.run(attempt, () => ask(request))); } catch (error) { failure = error; }
       if (accepted === true && failure === undefined) return { approval: createApprovalHold({ requestText, attempt, stopped, settle: settleAttempt, settleSent: settleSentAttempt }) };
       await settleAttempt(attempt, undefined);
       return { answer: decisionAnswer(attempt, failure) };
@@ -233,8 +298,10 @@ function soleOption(options, approval) {
 // transaction signature passes the effect gate, where the check runs right before the key signs. The guarded request is
 // passed on as { method, params }, so the method the check was accepted for is the one the session runs.
 // It may instead be exactly { approval }, a hold approveAhead gave: the request then runs once on it, only for those bytes.
-function guardedRequest(wallet, approvalAttempt) {
+function guardedRequest(wallet, approvalAttempt, network) {
   return async (input, options) => {
+    if (input?.method === SEND) network.assertWrite();
+    else network.assertSame();
     if (options === undefined) return approvalAttempt.run(() => wallet.request(input));
     const { authorize, approval } = soleOption(options, true);
     const { method, params } = input ?? {};
@@ -245,12 +312,12 @@ function guardedRequest(wallet, approvalAttempt) {
 
 // The approval of a sendTransaction before its effect pass: the kit guard and a synchronous stop read, the capture of the exact
 // request the wallet presents, the same checks again, then the decision on that request.
-function aheadApproval(wallet, approvalAttempt, stopped) {
+function aheadApproval(wallet, approvalAttempt, stopped, network) {
   return async (input, options) => {
     const { authorize } = options === undefined ? {} : soleOption(options, false);
     const { method, params } = input ?? {};
     if (method !== SEND) return { answer: refused('not-authorized', 'only a sendTransaction can be approved before its pass; nothing was asked, signed or sent') };
-    const beforeAsking = () => { assertKitOperationAdmitted('approveAhead'); assertNotStoppedNow(stopped); };
+    const beforeAsking = () => { network.assertWrite(); assertKitOperationAdmitted('approveAhead'); assertNotStoppedNow(stopped); };
     beforeAsking();
     const captured = await approvalAttempt.capture(() => wallet.request({ method, params }));
     if (captured.answer !== undefined) return { answer: captured.answer };
@@ -262,41 +329,99 @@ function aheadApproval(wallet, approvalAttempt, stopped) {
 // The composition's walletFactory with every request run as an approval attempt, carrying its own signing check, and the
 // selected journal marking issuance. Each view says it runs that check (guardsSigning), and takes approvals before a pass
 // (approveAhead).
-function approvedWalletFactory(walletFactory, approvalAttempt, stopped) {
+function approvedWalletFactory(walletFactory, approvalAttempt, stopped, network) {
   return (options = {}) => {
     const selected = options.anchorJournal;
     if (selected !== undefined && typeof selected?.put !== 'function') throw new TypeError('the wallet factory needs an anchor journal');
-    const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: issuingJournal(selected, approvalAttempt) });
-    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt), approveAhead: aheadApproval(wallet, approvalAttempt, stopped),
-      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact request, resolved as approveAhead resolves it.
-      approveRecorded: async (request) => { assertKitOperationAdmitted('approveRecorded'); assertNotStoppedNow(stopped); return approvalAttempt.redecide(request); } });
+    const wallet = walletFactory(selected === undefined ? options : { ...options, anchorJournal: {
+      ...issuingJournal(selected, approvalAttempt),
+      async get(key) {
+        const row = await selected.get(key);
+        return row?.stage === 'expired' && expiredCommitment(row) ? undefined : row;
+      },
+    } });
+    return Object.freeze({ ...wallet, guardsSigning: true, request: guardedRequest(wallet, approvalAttempt, network), approveAhead: aheadApproval(wallet, approvalAttempt, stopped, network),
+      // The approval, before a resume's pass, of a request the ledger recorded as approved earlier: a new decision on that exact
+      // request, resolved as approveAhead resolves it. With preReleased the caller has checked unused lines under lock.
+      approveRecorded: async (request, { preReleased = false } = {}) => {
+        network.assertWrite();
+        assertKitOperationAdmitted('approveRecorded');
+        assertNotStoppedNow(stopped);
+        return preReleased ? approvalAttempt.decide(request, JSON.stringify(request)) : approvalAttempt.redecide(request);
+      },
+      // Releases unused lines, or an asked line during its proven Vet cleanup.
+      releaseRecordedUnsent: async (request) => { network.assertWrite(); assertKitOperationAdmitted('releaseRecordedUnsent'); return approvalAttempt.releaseUnsent(request); } });
   };
 }
 
-// Every pass made through this wallet carries the request's own signing check as its last synchronous check, on a copy of
-// the caller's options. A list that is not an array is passed on unchanged, and the client refuses it.
-const passWithRequestCheck = (effectPass, check) => options => {
+// Append the network guard and the request's signing check to each array of synchronous checks.
+// The client refuses other values unchanged.
+const passWithRequestCheck = (effectPass, check, network) => options => {
   const copy = { ...options };
-  if (Array.isArray(copy.synchronousChecks)) copy.synchronousChecks = [...copy.synchronousChecks, check];
+  if (Array.isArray(copy.synchronousChecks)) copy.synchronousChecks = [...copy.synchronousChecks, () => { network.assertWrite(); return true; }, check];
   return effectPass(copy);
 };
 
-// The client's payment-evidence adapter with the kit operation guard checked at each effect call; its two reads are passive.
-function kitGuardedAdapter(adapter) {
+// The client's payment-evidence adapter with the kit operation guard and network guard checked at each effect call; its two reads are passive.
+function kitGuardedAdapter({ paymentEvidenceAdapter: adapter, internalCauseOf }, network) {
+  let reported, held;
+  // Only the proof's own build and transaction identify this hold. Keep node replies out of diagnostics.
+  function buildHold(error, hash) {
+    if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) return;
+    const proof = error?.cause?.cause;
+    if (proof?.code !== FATE_UNPROVEN || proof.cause?.message !== `the node build ${QUALIFIED_LEGACY_ROOM1_COMMIT} has no last block for a signed write, so ${hash} stays held there`) return;
+    const message = `Build e6af8f4 has no last block for a signed write. Keep the data directory. Check hash ${hash} until it runs or a qualified build proves its end.`;
+    if (reported !== hash) {
+      process.stderr.write(`Seller wallet held. ${message}\n`);
+      reported = hash;
+    }
+    if (proof.unsentHash !== hash && proof.closedHash !== hash) return new OperationError(FATE_UNPROVEN, message);
+    // A refusal of the retained bytes, never sent or closed after a send, still reports the build and the exact hash.
+    held = { hash, message, closed: proof.closedHash === hash };
+    return undefined;
+  }
+  // The caller keeps its code and the refusal as the cause; only the text names the build.
+  function withBuildReason(error, hash) {
+    const codes = ['confirm_rejected', 'outcome_unknown', ...(held?.closed ? ['retained_transaction_invalid'] : [])];
+    if (held === undefined || held.hash !== hash || !codes.includes(error.code)) return error;
+    return Object.defineProperty(new OperationError(error.code, held.message, error.details), 'cause', { value: error });
+  }
   return Object.freeze({ ...adapter,
-    approveAhead: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead'); return adapter.approveAhead(...args); },
-    signCreate: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.signCreate'); return adapter.signCreate(...args); },
-    approveSendAhead: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead'); return adapter.approveSendAhead(...args); },
-    broadcast: async (...args) => { assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast'); return adapter.broadcast(...args); } });
+    async readTransactionState(...args) {
+      const answer = await adapter.readTransactionState(...args);
+      held = undefined;
+      const cause = answer.state === 'pending' && buildHold(internalCauseOf(answer), args[0]?.txHash);
+      if (held) Object.defineProperty(answer, 'confirmationWaitReason', { value: held.message });
+      return cause ? Object.defineProperty(answer, 'cause', { value: cause }) : answer;
+    },
+    async approveAhead(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.approveAhead');
+      try { return await adapter.approveAhead(...args); } catch (error) {
+        if (error?.code === 'signer_lane_busy') buildHold(error.cause, error.details?.hash);
+        throw error;
+      }
+    },
+    signCreate: async (...args) => { network.assertWrite(); assertKitOperationAdmitted('paymentEvidenceAdapter.signCreate'); return adapter.signCreate(...args); },
+    async approveSendAhead(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.approveSendAhead');
+      try { return await adapter.approveSendAhead(...args); } catch (error) { throw withBuildReason(error, args[0]?.txHash); }
+    },
+    async broadcast(...args) {
+      network.assertWrite();
+      assertKitOperationAdmitted('paymentEvidenceAdapter.broadcast');
+      try { return await adapter.broadcast(...args); } catch (error) { throw withBuildReason(error, args[0]?.txHash); }
+    } });
 }
 
 // The composition's withheld-broadcast reopen with the kit operation guard checked at `register`, `registerListingSignedHeld` and
 // `reopen`; `eligibility` is a read.
-function kitGuardedReopen(withheldReopen) {
+function kitGuardedReopen(withheldReopen, network) {
   return Object.freeze({ eligibility: withheldReopen.eligibility,
-    register: (scope) => { assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
-    registerListingSignedHeld: (scope) => { assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
-    reopen: async (request) => { assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
+    register: (scope) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.register'); return withheldReopen.register(scope); },
+    registerListingSignedHeld: (scope) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.registerListingSignedHeld'); return withheldReopen.registerListingSignedHeld(scope); },
+    reopen: async (request) => { network.assertWrite(); assertKitOperationAdmitted('withheldReopen.reopen'); return withheldReopen.reopen(request); } });
 }
 
 // The effect gate's first step in every pass, over the composition's observer and transport (a call before it exists refuses).
@@ -309,31 +434,51 @@ function qualificationStep({ admission, readDeploymentEvidence, clock = { now: (
   };
 }
 
+// Verified deployment observation of the serving connection for the payment-evidence fate proof on legacy builds.
+function qualifiedBuildReader({ admission, readDeploymentEvidence, clock = { now: () => Date.now() } }, compositionOf) {
+  return async ({ signal } = {}) => {
+    const composition = compositionOf();
+    if (composition === undefined) throw new OperationError('deployment_unqualified', 'the seller composition is not built yet', 'node_build_unavailable');
+    return readQualificationObservation({ binding: admission.binding, currentLocal: admission.currentLocal, observer: composition.observer,
+      source: composition.transport, readDeploymentEvidence, clock, signal });
+  };
+}
+
 async function composeWallet(options, opened) {
+  // The journal module needs node:sqlite, so it loads here, after the guard, the Node floor and the ownership checks, and
+  // never when the package root is imported.
+  const { openDurableWalletJournal } = await import('@kynesyslabs/dacs-client/wallet/durable-journal');
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
-  const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped);
-  const compositionJournal = openJournal(dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
-  const artifactJournal = openJournal(dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
+  const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped, clock);
+  const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
+  const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
   let composition;
   const qualify = qualificationStep(options, () => composition);
-  composition = await createNodeSellerComposition({ admission, owner, journal: issuingJournal(compositionJournal, approvalAttempt), key: mnemonicCopy(keyRecord),
-    approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify,
+  const readQualifiedBuild = qualifiedBuildReader(options, () => composition);
+  const commitments = guardCommitmentPasses(issuingJournal(compositionJournal, approvalAttempt), artifactJournal, createEffectHistoryReader(compositionJournal));
+  composition = await createNodeSellerComposition({ admission, owner, journal: commitments.journal, key: mnemonicCopy(keyRecord),
+    approve: approvalAttempt.approve, clock, stopped, assertLocalEffectAdmission, feeCeilingOs, qualify, readQualifiedBuild,
     publications, approveConfirmedWrite: approvalMode === 'policy' ? approve.confirm : null, stateOwnership, paymentEvidenceApproval: approve.retained });
   opened.push(() => composition.close());
   const address = composition.wallet.getPublicAccount().address;
   if (claimForAddress(address) !== signer.claim) throw new SellerKeyError('seller_key_claim_mismatch');
+  const network = rememberNetwork();
   return Object.freeze({
     address,
-    walletFactory: approvedWalletFactory(composition.walletFactory, approvalAttempt, stopped),
+    walletFactory: approvedWalletFactory(composition.walletFactory, approvalAttempt, stopped, network),
     sourceCapability: composition.transport,
     observer: composition.observer,
-    effectPass: passWithRequestCheck(composition.effectPass, approvalAttempt.signingCheck),
-    runInEffectPass: composition.runInEffectPass,
+    effectPass: passWithRequestCheck(composition.effectPass, (gate) => {
+      commitments.check();
+      return approvalAttempt.signingCheck(gate);
+    }, network),
+    runInEffectPass: (handle, work) => commitments.run(() => composition.runInEffectPass(handle, work)),
     artifactJournal,
-    paymentEvidenceAdapter: kitGuardedAdapter(composition.paymentEvidenceAdapter),
-    withheldReopen: kitGuardedReopen(composition.withheldReopen),
+    journalRoom: createWalletJournalRoom({ transportJournal: compositionJournal, artifactJournal, dataDirectory, artifactKinds: publications?.demoArtifactPublication?.artifactKinds ?? [] }),
+    paymentEvidenceAdapter: kitGuardedAdapter(composition, network),
+    withheldReopen: kitGuardedReopen(composition.withheldReopen, network),
     qualify,
     readBalance: () => readBalanceOf(composition.transport, address),
     close: () => closeAll(opened),
@@ -341,7 +486,7 @@ async function composeWallet(options, opened) {
 }
 
 /**
- * Builds the seller's Node wallet through the client's held Node composition. Checks, in order and before anything in
+ * Builds the seller's Node wallet through the client's Node composition, held while purchase actions are held. Checks, in order and before anything in
  * `dataDirectory` is opened: the kit operation guard, the Node floor, and `stateLock` (the `acquireSellerStateLock(dataDirectory)`
  * result, still held). It then opens the composition and artifact journals (`journalMode` 'create' on the first start, 'open'
  * after), removes the artifact journal's lock rows of dead holders with the same ownership proof (the composition does the same
@@ -350,8 +495,9 @@ async function composeWallet(options, opened) {
  * approval: its `retained` member is the payment-evidence ledger, and its `confirm` is the confirmed-write policy in
  * `approvalMode` 'policy' (none in 'manual'). Every request of `walletFactory` runs as one approval attempt: the requests `approve`
  * accepts are settled in its ledger when the request ends, released if nothing was written to the transport journal or to the
- * journal selected for the factory as a broadcast-started record, spent if the transport proved inclusion or the node refused the
- * broadcast, and unknown (the hold stays) otherwise. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
+ * journal selected for the factory as a broadcast-started record and no line saved as asked had its confirmation requested, spent if the
+ * transport proved inclusion or the node refused the broadcast, and unknown (the hold stays) otherwise. Before the key signs an approved
+ * request, a ledger that keeps sign lines saves it as asked (wallet-asks.mjs), in the same synchronous run; when it cannot, nothing is signed. `keyRecord` is zero-filled on every outcome. Each failure's code, and each
  * settlement failure's, goes to `diagnostics` only as `sellerDiagnostic(code)`, and whatever it opened is closed.
  * Each `walletFactory` view says `guardsSigning: true`. Its `request(input, { authorize })` asks `authorize()` (never awaited)
  * as the approval answer `true` returns, and again right before each transaction signature of that request; it is not asked
@@ -369,8 +515,8 @@ async function composeWallet(options, opened) {
  * call it last before each signer and transport call (see createNodeSellerComposition).
  * `readDeploymentEvidence({signal})` (required; a TypeError before anything opens) feeds `qualify({phase, signal})`, assertQualifiedDeployment
  * over the composition's observer and transport, which the effect gate awaits first before each signature and confirmTx and broadcastTx.
- * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, paymentEvidenceAdapter,
- * withheldReopen, qualify, readBalance(), close()}`; `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
+ * Resolves `{address, walletFactory, sourceCapability, observer, effectPass, runInEffectPass, artifactJournal, journalRoom, paymentEvidenceAdapter,
+ * withheldReopen, qualify, readBalance(), close()}`; `journalRoom` is the room of the two journals (createWalletJournalRoom); `effectPass` adds the current request's signing check last to every pass's `synchronousChecks`.
  * `paymentEvidenceAdapter` is the composition's payment-evidence adapter, whose four effect members check the kit operation guard
  * (kit_operation_guard_off) at each call. `withheldReopen` is the composition's `{register, registerListingSignedHeld, reopen, eligibility}`
  * for the artifact anchor and the Listing command's retained send only: `register`, `registerListingSignedHeld` and `reopen` check the

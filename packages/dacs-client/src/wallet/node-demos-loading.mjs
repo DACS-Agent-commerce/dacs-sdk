@@ -10,7 +10,7 @@
 // Host rule: build the composition (call `loadNodeDemos`) first, before any other import of `@kynesyslabs/demosdk/websdk`
 // in the process. A module imported earlier never passes through the hook, so the load refuses
 // `node_wallet_sdk_preloaded` rather than run with SDK output on.
-import { register } from 'node:module';
+import { createRequire, register } from 'node:module';
 import { MessageChannel } from 'node:worker_threads';
 import { OperationError } from '../client-errors.mjs';
 
@@ -38,10 +38,16 @@ async function importWebsdk() {
 
 async function loadReviewedDemos() {
   await import('@kynesyslabs/dacs-node/demos-loader');
-  const targets = QUIET_TARGET_FILES.map(name => new URL(name, import.meta.resolve('@kynesyslabs/demosdk/websdk')).href);
+  const websdk = import.meta.resolve('@kynesyslabs/demosdk/websdk');
+  const targets = QUIET_TARGET_FILES.map(name => new URL(name, websdk).href);
   const { port1, port2 } = new MessageChannel();
   try {
     register('./demos-quiet-hooks.mjs', { parentURL: import.meta.url, data: { port: port2, targets }, transferList: [port2] });
+    // When a hook supplies CommonJS source, Node's ESM loader can run a nested require(esm)
+    // before its imports are linked. Load Axios's form-data through native require first so
+    // get-intrinsic's module-sync helpers finish linking before websdk imports that same copy.
+    const axios = createRequire(websdk).resolve('axios');
+    createRequire(axios)('form-data');
     const { Demos } = await importWebsdk();
     const [{ validateMnemonic }, { wordlist }] = await Promise.all([import('@scure/bip39'), import('@scure/bip39/wordlists/english.js')]);
     const transformed = await askTransformedTargets(port1);

@@ -111,6 +111,10 @@ test('accepted signed CREATE publishes, reopens, verifies receipts and preserves
   const changed=structuredClone(retained);changed.content.data[1].metadata.artifactBinding.jobId=JOB.slice(0,-1)+'B';changed.hash=sha256Hex(JSON.stringify(changed.content));changed.signature.data=`0x${seller.signBytes(Buffer.from(changed.hash)).toString('hex')}`;
   assert.equal(await reopened.verifyReceipt({...input,receipt:{...result.receipt,transactionRef:{...result.receipt.transactionRef,value:changed.hash}},signedProjection:changed,fresh:true}),'invalid');
   assert.equal((await reopened.publish(input)).status,'present');assert.equal(f.captured.length,1);assert.equal(contentHash(backend.native.data),result.receipt.contentHash);
+  // With the signed CREATE given, the receipt is verified although the journals cannot be read.
+  f.sourceJournal.entries=async()=>{throw new Error('TEST journal unreadable');};
+  assert.equal(await reopened.verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');
+  await assert.rejects(reopened.verifyReceipt({...input,receipt:result.receipt,fresh:true}),/TEST journal unreadable/,'without it the seller\'s own copy is needed');
 });
 
 test('a changed record for an address whose CREATE was signed is a conflict and signs nothing more',async()=>{
@@ -166,8 +170,9 @@ test('publication snapshots each journal a constant number of times as unsigned 
       journal.entries = async () => { scans++; return entries(); };
     }
     await f.publish(f.open(), JOB);
-    // Phase 2, after the approval, determines the nonce again: a fixed number of scans more, whatever the history.
-    assert.ok(scans <= 16, `${count} historical rows caused ${scans} scans`);
+    // The check for a kept unsent number reads both journals once before the approval. Phase 2, after the approval, determines the
+    // nonce again: a fixed number of scans more, whatever the history.
+    assert.ok(scans <= 18, `${count} historical rows caused ${scans} scans`);
   }
 });
 

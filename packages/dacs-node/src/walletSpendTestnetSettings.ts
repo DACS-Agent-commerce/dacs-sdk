@@ -124,13 +124,17 @@ function parsedUrl(value: string, reasonCode: string, setting: string): URL {
 /** Plain http on a loopback host with an explicit port and nothing after the root path. */
 function listenAddress(value: string): Readonly<{ hostname: string; port: number }> {
   const url = parsedUrl(value, "url-refused", "DACS_WALLET_AUTHORITY_URL");
-  if (url.protocol !== "http:" || !isLoopbackHost(url.hostname) || url.port === "" ||
+  // URL normalizes an explicit :80 away. Recover it only from the raw authority.
+  const authority = /^http:\/\/([^/\\?#]*)/i.exec(value.trim())?.[1] ?? "";
+  const port = Number(url.port || /:([0-9]+)$/.exec(authority)?.[1]);
+  if (url.protocol !== "http:" || !isLoopbackHost(url.hostname) ||
+      !Number.isInteger(port) ||
       url.pathname !== "/" || url.search !== "" || url.hash !== "" ||
       url.username !== "" || url.password !== "") {
     refuse("url-refused", "DACS_WALLET_AUTHORITY_URL");
   }
   const hostname = url.hostname === "[::1]" ? "::1" : url.hostname;
-  return Object.freeze({ hostname, port: Number(url.port) });
+  return Object.freeze({ hostname, port });
 }
 
 /** An https node address, or plain http on a loopback host, without a user or password. */
@@ -139,6 +143,18 @@ function rpcUrl(value: string, reasonCode: string, setting: string): string {
   if (!(url.protocol === "https:" || (url.protocol === "http:" && isLoopbackHost(url.hostname))) ||
       url.username !== "" || url.password !== "") {
     refuse(reasonCode, setting);
+  }
+  return value;
+}
+
+/**
+ * The Demos node address under the start check's endpoint rule: https, and nothing after the origin but
+ * the root path, so no user, password, path, query or fragment, not even an empty `?` or `#`.
+ */
+function demosRpcUrl(value: string): string {
+  const url = parsedUrl(value, "demos-rpc-url-refused", DEMOS_RPC_SETTING);
+  if (url.protocol !== "https:" || url.href !== `${url.origin}/`) {
+    refuse("demos-rpc-url-refused", DEMOS_RPC_SETTING);
   }
   return value;
 }
@@ -281,9 +297,11 @@ async function loadPayDemLane(
       (isWithin(x402DataDirectory, dataDirectory) || isWithin(dataDirectory, x402DataDirectory))) {
     refuse("setting-invalid", DEM_DATA_SETTING);
   }
-  const demosRpcUrl = rpcUrl(required(environment, DEMOS_RPC_SETTING), "demos-rpc-url-refused", DEMOS_RPC_SETTING);
+  const nodeUrl = demosRpcUrl(required(environment, DEMOS_RPC_SETTING));
   const policy = await loadPolicy(required(environment, DEM_POLICY_SETTING), DEM_POLICY_SETTING, DEM_POLICY_RULE);
-  return Object.freeze({ dataDirectory, demosRpcUrl, policy, policyHash: dacsWalletSpendPolicyHashV1(policy) });
+  return Object.freeze({
+    dataDirectory, demosRpcUrl: nodeUrl, policy, policyHash: dacsWalletSpendPolicyHashV1(policy),
+  });
 }
 
 /** Derives the witness public key and zeroes the seed when it differs from the pinned key. */

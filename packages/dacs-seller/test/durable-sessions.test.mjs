@@ -10,6 +10,51 @@ import { JOB, buyer, seller } from './helpers/protocol-fixture.mjs';
 const otherJob = JOB.slice(0, -1) + 'B';
 const connect = path => { const db = new DatabaseSync(path); db.exec('PRAGMA busy_timeout=0'); return db; };
 
+test('a report notice reaches the operator during a store outage and a retry keeps it across restart', async t => {
+  const f = await durableFixture(t);
+  const session = { jobId: JOB, TEST: 'held' };
+  await f.store.withJob(JOB, () => f.store.saveSession(session));
+  const first = 'report:producer-failed:', second = 'report:report-invalid:';
+  const { prepare } = DatabaseSync.prototype;
+  const outage = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.startsWith('INSERT INTO seller_meta')) throw new Error('TEST receipt store unavailable');
+    return prepare.call(this, sql);
+  });
+  assert.equal(f.store.firstDiagnostic(JOB, first), true);
+  assert.equal(f.store.firstDiagnostic(JOB, first), false);
+  assert.equal(f.store.firstDiagnostic(JOB, second), true);
+  assert.equal(f.store.firstDiagnostic(JOB, first), false);
+  outage.mock.restore();
+
+  for (const reason of [first, second]) assert.equal(f.store.firstDiagnostic(JOB, reason), false);
+  assert.deepEqual(f.store.loadSession(JOB), session);
+  f.store.close();
+  const reopened = await f.reopen();
+  for (const reason of [first, second]) assert.equal(reopened.firstDiagnostic(JOB, reason), false);
+  assert.deepEqual(reopened.loadSession(JOB), session);
+  reopened.close();
+});
+
+test('unsaved notices keep their place until the log can record them', async t => {
+  const f = await durableFixture(t, { maxJobs: 1 });
+  t.after(() => f.store.close());
+  const first = 'no payment work is retained', second = 'report:producer-failed:';
+  const { prepare } = DatabaseSync.prototype;
+  const outage = t.mock.method(DatabaseSync.prototype, 'prepare', function (sql) {
+    if (sql.startsWith('INSERT INTO seller_meta')) throw new Error('TEST receipt store unavailable');
+    return prepare.call(this, sql);
+  });
+  assert.equal(f.store.firstDiagnostic(JOB, first), true);
+  assert.equal(f.store.firstDiagnostic(otherJob, first), false);
+  assert.equal(f.store.firstDiagnostic(JOB, first), false);
+  assert.equal(f.store.firstDiagnostic(JOB, second), true);
+  outage.mock.restore();
+  assert.equal(f.store.firstDiagnostic(otherJob, first), true);
+  assert.equal(f.store.firstDiagnostic(otherJob, first), false);
+  for (const reason of [first, second]) assert.equal(f.store.firstDiagnostic(JOB, reason), false);
+  assert.equal(f.store.firstDiagnostic(JOB, '\ud800'), false);
+});
+
 test('authenticated context and sessions survive close/reopen with independent copies', async t => {
   const f = await durableFixture(t); await f.store.withJob(JOB, () => { f.store.saveSession({ jobId: JOB, TEST: 'saved' }); }); f.store.close();
   const reopened = await f.reopen(); assert.equal(reopened.loadSession(JOB).TEST, 'saved');

@@ -16,15 +16,18 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createDeliverableWalletJournal, createPaymentEvidenceWalletJournal } from '../src/index.mjs';
 import { deliverableJournalFor } from '../src/dacs/deliverable-wallet-journal.mjs';
 import { createNativeDemDeliveryCapability, submitNativeDemDelivery } from '../src/dacs/native-dem-delivery-consumer.mjs';
+import { withDirectPaymentCreate } from '../src/dacs/seller-payment-resume.mjs';
 import { deliverableInput, keepUncheckedCreate, walletChain } from './helpers/payment-evidence-wallet-chain.mjs';
 import { sdkSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 import { readInactiveForkNetworkInfo } from './helpers/network-info.mjs';
 
 // The journal's two operations as the agent calls them: for the journal it
-// recorded for the order, with an authorization (by default, one that holds).
+// recorded for the order, under its direct payment admission of the job, with an
+// authorization (by default, one that holds).
 const allow = () => true;
-const submit = (journal, input, authorize = allow) => journal.submitAuthorized({ ...input, expectedJournalId: journal.journalId }, authorize);
-const resume = (journal, input, authorize = allow) => journal.resume({ ...input, expectedJournalId: journal.journalId }, authorize);
+const admitted = (input, call) => withDirectPaymentCreate({ jobId: input.jobId }, call);
+const submit = (journal, input, authorize = allow) => admitted(input, () => journal.submitAuthorized({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize));
+const resume = (journal, input, authorize = allow) => admitted(input, () => journal.resume({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize));
 
 // A wallet over one account on a chain with the node's nonce rule. `calls.sign`
 // counts signatures, `calls.broadcast` lists the bytes of each broadcast. The
@@ -50,7 +53,7 @@ function wallet(t) {
       if (fault !== 'drop') node.land(txHash);
     },
     readAccountNonce: async () => { hooks.duringNonce?.(); return { nonce: node.accountNonce(), blockHeight: node.accountNonce() }; },
-    readTransactionState: async ({ txHash }) => ({ state: node.transactionState(txHash), checkedThroughBlock: node.accountNonce() }),
+    readTransactionState: async ({ txHash }) => node.readState(txHash),
     readNetworkInfo: readInactiveForkNetworkInfo });
   return { dir, path, node, calls, faults, hooks, open, input: (extra) => deliverableInput(node.claim, extra) };
 }
@@ -142,15 +145,44 @@ test('a broadcast that never answers leaves the CREATE live: reconcile answers p
   assert.equal(w.calls.sign, 1);
 });
 
-test('a CREATE another write of the account overtook is superseded: the address is unsigned again and one new CREATE is signed', async (t) => {
+// A Deliverable signed over the hash alone that is in no block when the fork activates at block 5 is neither sent again nor signed
+// anew, however far past that block the wallet's reads reach.
+test('a Deliverable signed before the fork activates and in no block is held: nothing is signed or sent again', async (t) => {
+  const w = wallet(t), activationHeight = 5;
+  let networkInfo = null, height = 4;
+  const open = () => w.open(w.path, options => createDeliverableWalletJournal({ ...options,
+    readAccountNonce: async () => (height === null ? w.node.accountNonce() : { nonce: w.node.accountNonce(), blockHeight: height }),
+    readTransactionState: async ({ txHash }) => ({ state: w.node.transactionState(txHash), ...(height === null ? {} : { checkedThroughBlock: height }) }),
+    readNetworkInfo: async () => networkInfo ?? readInactiveForkNetworkInfo() }));
+  let journal = open();
+  t.after(() => journal.close());
+  w.faults.broadcast.push('drop');
+  const { reconciliationId: txHash } = await submit(journal, w.input());
+  networkInfo = { forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight } }, chainId: 7 };
+  for (const restart of [false, true]) {
+    if (restart) { journal.close(); journal = open(); }
+    for (height of [null, activationHeight, activationHeight + 49, activationHeight + 50, activationHeight + 500]) {
+      await assert.rejects(resume(journal, w.input()), { code: 'wallet_journal_conflict' }, `resume at ${height}`);
+      await assert.rejects(submit(journal, w.input()), { code: 'wallet_journal_conflict' }, `submit at ${height}`);
+      assert.equal((await journal.readSignedProjection(w.input())).hash, txHash, 'the signed CREATE stays kept');
+    }
+  }
+  assert.equal(w.calls.sign, 1, 'nothing is signed again');
+  assert.equal(w.calls.broadcast.length, 1, 'nothing is sent again');
+});
+
+test('a CREATE whose number another write of the account used is held, and once the chain proves it over the address is unsigned again and one new CREATE is signed', async (t) => {
   const w = wallet(t);
   const journal = w.open();
   t.after(() => journal.close());
   w.faults.broadcast.push('drop');
   const { reconciliationId: first } = await submit(journal, w.input());
   w.node.other();
+  for (const ask of [resume, submit]) await assert.rejects(ask(journal, w.input()), { code: 'wallet_journal_conflict', message: new RegExp(`${first} stays held, nothing is signed again`) });
+  assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [1, 1], 'nothing is signed or sent while it is held');
+  w.node.proveOver(first);
   const answer = await resume(journal, w.input());
-  assert.deepEqual([answer.status, answer.txHash], ['unsigned', first], 'it can no longer be executed');
+  assert.deepEqual([answer.status, answer.txHash], ['unsigned', first], 'it can never be executed');
   const replayed = await resume(journal, w.input());
   assert.deepEqual([replayed.status, replayed.txHash], ['unsigned', first], 'the supersession is replayed, naming the same CREATE');
   assert.equal(w.calls.broadcast.length, 1, 'the superseded CREATE is never sent again');
@@ -224,7 +256,7 @@ for (const [label, nodeFee, debitOs] of [
   await assert.rejects(submit(journal, asked), held, 'submit');
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [0, 0]);
 });
-// clearHeldWrite clears a held Deliverable CREATE only on proof from the chain: applied, or overtaken and absent.
+// clearHeldWrite clears a held Deliverable CREATE only on proof from the chain: applied, or never to be executed.
 async function keepHeldDeliverable(w) {
   const asked = w.input(), input = { ...asked, artifact: asked.report, artifactKind: 'Deliverable' };
   const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: { networkFee: 20, rpcFee: 31 } });
@@ -237,6 +269,8 @@ test('clearHeldWrite supersedes a held Deliverable CREATE the chain can no longe
   t.after(() => journal.close());
   const { asked, kept, ask } = await keepHeldDeliverable(w);
   w.node.other();
+  await assert.rejects(journal.clearHeldWrite(ask), { code: 'held_write_still_live' }, 'a used number clears nothing');
+  w.node.proveOver(kept.hash);
   const cleared = await journal.clearHeldWrite(ask);
   assert.deepEqual([cleared.status, cleared.txHash], ['superseded', kept.hash]);
   assert.equal((await resume(journal, asked)).status, 'unsigned');
@@ -279,6 +313,9 @@ test('a kept Deliverable CREATE whose whole debit is exactly the ceiling is not 
   const asked = w.input(), input = { ...asked, artifact: asked.report, artifactKind: 'Deliverable' };
   const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee: CEILING_FEE });
   keepUncheckedCreate(w.path, 'deliverable_creates', input, kept);
+  const db = new DatabaseSync(w.path);
+  try { db.prepare('INSERT INTO journal_meta VALUES (?, ?)').run('payment-admission:' + input.logicalAddress, 'direct:' + kept.hash); }
+  finally { db.close(); }
   assert.equal((await submit(journal, asked)).reconciliationId, kept.hash);
   assert.equal(w.calls.broadcast.length, 1);
 });
@@ -404,7 +441,8 @@ test('the journal\'s capability called with an authorization that answers false 
   t.after(() => journal.close());
   const capability = createNativeDemDeliveryCapability({ authority: 'TEST-journal', submitAuthorized: journal.submitAuthorized, reconcile: async () => ({}), read: async () => ({}), verifyReceipt: async () => 'valid' });
   for (const [label, authorize] of [['false', () => false], ['a throw', () => { throw new Error('TEST credit withdrawn'); }], ['a promise of true', async () => true], ['a promise that rejects', async () => { throw new Error('TEST credit withdrawn'); }], ['a truthy value', () => 1]]) {
-    await assert.rejects(submitNativeDemDelivery(capability, { ...w.input(), expectedJournalId: journal.journalId }, authorize), { code: 'wallet_not_authorized' }, label);
+    await assert.rejects(admitted(w.input(), () => submitNativeDemDelivery(capability, { ...w.input(), paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, authorize)),
+      { code: 'wallet_not_authorized' }, label);
     // A rejection nobody handles surfaces on the next turn of the event loop.
     await new Promise((resolve) => setImmediate(resolve));
   }

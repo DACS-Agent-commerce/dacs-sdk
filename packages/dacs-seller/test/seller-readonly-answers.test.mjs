@@ -8,7 +8,8 @@ import { JOBS } from './helpers/bilateral-vet-fixture.mjs';
 import { fetchAsHost } from './helpers/listener-host.mjs';
 import { countedKeyRoles } from './helpers/counted-key-roles.mjs';
 import { proposalWireWorld } from './helpers/proposal-wire-world.mjs';
-import { PATHS } from './helpers/wire-routes-world.mjs';
+import { PATHS, continuingWorld } from './helpers/wire-routes-world.mjs';
+import { refuseResume, resumeRequired } from '../src/dacs/explicit-resume.mjs';
 import { challengeWorld } from './helpers/challenge-route-fixture.mjs';
 import { contextWireWorld } from './helpers/context-wire-world.mjs';
 import { contextHostFixture } from './helpers/host-context-client.mjs';
@@ -61,7 +62,7 @@ test('open custody and start the composed host while admitted, then re-hold it: 
   // Readback through the agent the custody roles sign for: the commitment's anchor is written and read back while admitted; after the
   // re-hold the same readback authenticates it again and records its completion with the integrity role alone, and that record verifies.
   const records = await countedKeyRoles(t);
-  const a = await agentFixture({ lifecycle: true, roles: { effectSigner: records.effectSigner, integritySigner: records.integritySigner } });
+  const a = await agentFixture({ roles: { effectSigner: records.effectSigner, integritySigner: records.integritySigner } });
   t.after(() => a.close());
   await a.agent.commit({ jobId: JOBS[0] });
   guard.setKitOperationGuardForTest('off');
@@ -139,4 +140,21 @@ test('a refusal whose error has a cause answers it inside message, on the wire r
   assert.match(again.body.message, / \(cause: peer_context_mismatch\)$/, 'the cause is inside the message');
   assert.equal(typeof again.signature, 'string', 'the context-route refusal is signed');
   assert.deepEqual([contextRoles.counts.readOnly - before.readOnly, contextRoles.counts.effect - before.effect], [1, 0], 'by the read-only role');
+});
+
+test('the direct commitment refusal carries the complete withheld notice on either route', async t => {
+  for (const route of [PATHS.commitments, PATHS.commitmentSignature]) {
+    const w = await continuingWorld(t);
+    const notice = resumeRequired();
+    w.agent.answer = () => { throw notice; };
+    const held = await w.request(route);
+    assert.deepEqual([held.status, held.body, held.signed], [503, { error: 'seller_stopped',
+      message: notice.message + ' (cause: explicit_resume_required)' }, true]);
+    await w.verified(held);
+
+    const other = await continuingWorld(t);
+    other.agent.answer = () => { throw refuseResume({ code: 'explicit_resume_required', message: 'another decision' }); };
+    const answer = await other.request(route);
+    assert.deepEqual([answer.status, answer.body.error], [503, 'operation_uncertain']);
+  }
 });
