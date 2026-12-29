@@ -64,12 +64,12 @@ const HOLD_ENDINGS = Object.freeze(['broadcast', 'refusal']);
 const CLAIM_PREFIX = 'did:demos:agent:';
 
 // The seller's signed Listing over `signer` (`{ claim, signBytes }`), sized for the report `produce` makes.
-function sellerListing(signer, produce, deadlineSecAfterCommit) {
+function sellerListing(signer, produce, deadlineSecAfterCommit, priceDem = PRICE_DEM) {
   const signWallet = (message) => `0x${signer.signBytes(Buffer.from(message)).toString('hex')}`;
   const unsigned = buildUnsignedIdentityBundle({ address: addressForClaim(signer.claim), presentedAt: T0 - PRESENTATION_LEAD_MS, sessionSeed: 'seller-session-host-world' });
   const draft = buildListingDraft({ identityBundle: attachIdentityPresentation(unsigned, signWallet(unsigned.message)), displayName: 'Session host seller',
     publicEndpoint: FIXTURE_ENDPOINT, listingId: 'seller-session-host-world', listingVersion: 1, title: 'Session host report',
-    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem: PRICE_DEM, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });
+    description: 'A paid report from the seller session host world.', category: 'services.market-report', tags: ['session'], priceDem, deadlineSecAfterCommit, notBefore: T0 - LISTING_LEAD_MS });
   delete draft.offering.deliverable.schemaUrl;
   const listingRef = { listingId: draft.listingId, version: draft.listingVersion, contentHash: contentHash(draft) };
   const sample = produce({ agreement: { jobId: '0'.repeat(26), listingRef }, listing: draft, settlementId: `demos:${'0'.repeat(64)}` });
@@ -675,7 +675,7 @@ export async function createSellerSessionHostWorld(t, settings = {}) {
   const { signer } = options;
   const sign = publishTrace.wrapSigner(signer.sign), effectRole = { claim: signer.claim, sign }, integritySigner = integrityRoleOf(effectRole);
   const deliverableProducer = createDevnetPurchasedReportProducer({ producer: signer.claim, produce: () => producedText() });
-  const listing = sellerListing(signer, deliverableProducer, deadlineSecAfterCommit);
+  const listing = sellerListing(signer, deliverableProducer, deadlineSecAfterCommit, settings.priceDem);
   // Runs once the host holds the state lock. The port and the Vet store open here and are registered with the lease. Until the
   // factory returns the port, the registered fallback closes it; from the return on the host owns it, and the fallback does nothing.
   const buildCapabilities = async (lease) => {

@@ -3242,6 +3242,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const session = sessionView(durable.loadSession(jobId));
       return session && { ...session, settlementBound: durable.settlementBoundTo(jobId) };
     } : undefined,
+    // The durable owner of this exact settlement, absent while contested.
+    settlementJob: durable ? (settlementId) => durable.settlementJob(settlementId) : undefined,
     // Whether this seller retains payment work for exactly this claim (its
     // transaction and payer): the transport then never releases the claim's
     // effect as one that started nothing. Synchronous and read only. Throws

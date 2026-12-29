@@ -35,14 +35,14 @@ const paidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash,
   GROUP BY r.job`);
 
 // A first late report is kept in the durable session after verification, without a wire reservation.
-function verifiedReport(db, session, payment) {
+function verifiedReport(db, agent, session, payment) {
   const { jobId, nativeEvidenceWork: { txHash, payerPayingKey, intake }, latePaymentReport: late } = session;
   const { settlementIdentity: identity } = intake;
   check(hash(txHash) && intake.disposition === 'verified' && ['claim', 'already-claimed'].includes(intake.fulfilment)
     && identity.txHash.toLowerCase() === txHash);
   const claim = db.prepare('SELECT jobId FROM kit_payment_transactions WHERE tx = ?').get(txHash);
   if (claim) {
-    check(claim.jobId === jobId);
+    check(claim.jobId === jobId || (intake.settlementId === 'demos:' + txHash && agent.settlementJob(intake.settlementId) === jobId));
     return txHash;
   }
   check(payment.delivered === true && late.jobId === jobId && late.txHash === txHash
@@ -66,7 +66,7 @@ export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds
   check(committed.state === 'completed' && committed.outcome.status === 200
     && ['none', 'completed'].includes(view(paths.commitmentSignature).state)
     && (payment.state === 'completed' || payment.delivered === true));
-  if (tx !== session.nativeEvidenceWork.txHash) tx = verifiedReport(db, session, payment);
+  if (tx !== session.nativeEvidenceWork.txHash) tx = verifiedReport(db, agent, session, payment);
   check(hash(tx) && session.jobId === job && session.agreementHash === agreementHash && session.nativeEvidenceWork.txHash === tx
     && session.settlementBound === true && session.settlementCredit !== 'indeterminate');
   const expected = new Map([[commitment, session.commitment.anchorReceipt.transactionRef.value],

@@ -101,7 +101,7 @@ const proofKey = (payload) => sha256Hex(canonicalize({ buyer: payload.buyer, sel
  * 1.0.0-rc.33 with the referenceBlockRoom10 fork from its start; without it the node reports the recorded testnet version.
  */
 export async function resumeHostWorld(t, { approval = 'manual', operator = async () => true, files: given = null, stateFile = undefined, kept = null, vetResume = false, prePaymentOpen = true,
-  deadlineSecAfterCommit, deadlineBlock = null, startHost = undefined, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined, deployment = null } = {}) {
+  priceDem, deadlineSecAfterCommit, deadlineBlock = null, startHost = undefined, afterFinalize = null, manualAuthorize = null, contextSessionState = undefined, newOrdersUntil = undefined, producedText = undefined, keyed = undefined, deployment = null } = {}) {
   // `r` is the world returned below; a reopened host may read an Agreement back while it starts, before `r` is made.
   let world = null, at = kept?.at ?? T0, r = null;
   t.after(() => world?.close());
@@ -125,7 +125,7 @@ export async function resumeHostWorld(t, { approval = 'manual', operator = async
   let renewedAt = at;
   const paid = paidState(kept?.paid);
   const start = async (journalMode) => {
-    world = await createSellerSessionHostWorld(t, { startHost, node, endpoint, now: clock.now, movingPortClock: true, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
+    world = await createSellerSessionHostWorld(t, { startHost, node, endpoint, now: clock.now, movingPortClock: true, priceDem, deadlineSecAfterCommit, files: { ...files, journalMode }, approval: chosen, anchored, readDeploymentEvidence, railAuthority, paid, vetResume, afterFinalize, producedText, contextSessionState, keyed, ...(newOrdersUntil === undefined ? {} : { newOrdersUntil }) });
     renewedAt = clock.now();
   };
   // `jobs`: each driven job's Agreement hash and transport identity, kept across restarts for its later requests.

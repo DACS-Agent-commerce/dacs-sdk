@@ -1,11 +1,12 @@
-// One buyer transfer and two orders at the same price, over the production seller host. The transfer pays the order whose
+// One buyer transfer and two orders, over the production seller host. The transfer pays the order whose
 // settlement it is; only while that order keeps it can the other order be proven unpaid.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { join } from 'node:path';
+import { copyFileSync } from 'node:fs';
 import Database from 'better-sqlite3';
 import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { nativePaymentContent, nodeTransactionAnswer, signedCreateContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { resumeHostWorld, resumeJob } from './helpers/seller-resume-host-world.mjs';
 import { jsonResponse, ok } from './helpers/seller-node-wallet-world.mjs';
@@ -23,19 +24,20 @@ const sign = text => '0x' + buyer.signBytes(Buffer.from(text)).toString('hex');
 const response = value => jsonResponse(ok(value));
 
 // The buyer's account in full: an Agreement CREATE for each order, then the transfer.
-async function twoOrders(t) {
+async function twoOrders(t, { priceDem, startHost } = {}) {
   const agreements = new Map(), wallet = [];
-  let artifacts, journal, pins, tick, paidAt, markTime, sellerAt;
+  let artifacts, journal, room, pins, tick, paidAt, markTime, sellerAt;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
     if (ms === 60_000) tick = callback;
     return every(callback, ms, ...args);
   });
   const r = await resumeHostWorld(t, {
-    deadlineSecAfterCommit: 1800,
+    priceDem, startHost, deadlineSecAfterCommit: 1800,
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
       journal = session.transport.journal;
+      room = session.journalRoom;
       pins = session.transport.pins;
       const anchor = members.agreementAnchor;
       return { ...members, agreementAnchor: { ...anchor, async readAgreement(query) {
@@ -77,7 +79,8 @@ async function twoOrders(t) {
   // number edit, so the orders report the complete signed send below instead.
   await r.world.payShared([{ jobId: paid }, { jobId: other }]);
   paidAt = r.clock.now();
-  const send = signedTransaction(nativePaymentContent({ from: buyer.address, to: terms.payee, amount: terms.price.amountOs,
+  const amount = priceDem === '1' ? String(2n * BigInt(terms.price.amountOs)) : terms.price.amountOs;
+  const send = signedTransaction(nativePaymentContent({ from: buyer.address, to: terms.payee, amount,
     nonce: wallet.length + 1, timestamp: paidAt }), sign);
   wallet.push(nodeTransactionAnswer(send, { blockNumber: PAID }));
 
@@ -114,7 +117,7 @@ async function twoOrders(t) {
   return {
     r, paid, other, txHash: send.hash, reads, proof,
     get journal() { return journal; },
-    commitment,
+    commitment, db, markTime, file: () => room.report(),
     retired: job => db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(job) ?? 0,
     live: job => db.prepare("SELECT count(*) FROM kit_allocations WHERE jobId = ? AND state = 'live'").pluck().get(job),
     delivered: job => r.broadcasts(job, deliverableAddress(job)).length,
@@ -208,4 +211,86 @@ test('a wrong block hash in the observed commitment is repaired and the paid ord
     assert.deepEqual((await f.journal.get(key)).receipt, row.receipt);
     assert.equal(f.delivered(paid), 1);
   }
+});
+
+// A host pins one fixed-price listing. Carry the exact signed transfer and its refused report between
+// the two listing fixtures. Each host checks its own Agreement binding and keeps its original claim.
+test('a late amount mismatch holds until the exact transfer pays the second order', async t => {
+  const { seamedSellerHost } = await import('./helpers/delegated-custody-fixture.mjs');
+  const { seedSettlement } = await import('./helpers/settlement-contest.mjs');
+  const { startLateReport, recordLateRefusal } = await import('../src/dacs/refused-payment-reports.mjs');
+  const begin = ({ r, db, other: jobId, txHash }) => {
+    const seller = r.world.signer.claim, path = paths.payments, report = { jobId, txHash };
+    const binding = wireOperationBinding({ profile: r.world.driver.wire.binding.profile, buyer: buyer.claim,
+      agreementHash: r.world.driver.state(jobId).agreementHash });
+    assert.ok(startLateReport(db, report, binding));
+    db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, jobId, wireOperationId({ jobId, seller, path }));
+    return report;
+  };
+  const claims = f => f.db.prepare('SELECT * FROM kit_payment_transactions').all();
+  let refused, original;
+  await t.test('price 1, no settlement and then a settlement before verification', async t => {
+    let agent;
+    const host = await seamedSellerHost(t, { handlerOptions(current, options) { agent = current; return options; } });
+    const f = await twoOrders(t, { priceDem: '1', startHost: host.startSellerHost });
+    let remove = f.reads(true);
+    await f.mark();
+    remove();
+    remove = f.reads(false);
+    const input = { jobId: f.other, txHash: f.txHash };
+    await assert.rejects(agent.submitLatePayment({ ...input, payerPayingKey: buyer.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE,
+      includedBefore: f.markTime, claimable: () => true, startReport: () => begin(f) }), error => {
+      refused = error.cause;
+      return refused?.reason === 'payment-amount-mismatch';
+    });
+    remove();
+    recordLateRefusal(f.db, input, refused);
+    original = claims(f);
+    assert.deepEqual(original.map(row => [row.tx, row.jobId]), [[f.txHash, f.other]]);
+    f.reads(true);
+    await f.afterHour();
+    assert.equal((await f.proof(f.other)).digest, undefined);
+    assert.deepEqual([f.retired(f.other), f.live(f.other)], [0, 1]);
+    seedSettlement(f.r, f.paid, f.txHash);
+    assert.equal(agent.settlementJob('demos:' + f.txHash), f.paid);
+    await f.sweep();
+    assert.equal((await f.proof(f.other)).digest, undefined);
+    assert.deepEqual([f.retired(f.other), f.live(f.other)], [0, 1]);
+    assert.deepEqual(claims(f), original);
+  });
+
+  await t.test('price 2, verified delivery, retirement and filing', async t => {
+    const { APPROVAL_LEDGER } = await import('./helpers/seller-wallet-session-world.mjs');
+    const { SELLER_APPROVAL_LEDGER_FILE } = await import('../src/cli/config.mjs');
+    const { orderRows, checkFiledRows } = await import('./helpers/filed-order-rows.mjs');
+    const { fetchAsHost } = await import('./helpers/listener-host.mjs');
+    const f = await twoOrders(t, { priceDem: '2' }), { r, paid, other } = f;
+    const { dataDirectory } = r.files;
+    recordLateRefusal(f.db, begin(f), refused);
+    assert.deepEqual(claims(f), original);
+    let remove = f.reads(true);
+    await f.mark();
+    remove();
+    remove = f.reads(false);
+    const answer = await f.report(paid);
+    assert.equal(answer.body.delivery?.status, 'delivered', JSON.stringify(answer.body));
+    assert.equal(answer.body.settlementId, 'demos:' + f.txHash);
+    remove();
+    const saved = orderRows(dataDirectory, [paid]);
+    assert.ok(saved.length > 0 && saved.every(row => !row.archived));
+    copyFileSync(join(dataDirectory, APPROVAL_LEDGER), join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE));
+    await r.restart();
+    f.reads(true);
+    await f.afterHour();
+    assert.ok((await f.proof(other)).digest);
+    assert.deepEqual([f.retired(other), f.live(other)], [1, 0]);
+    r.clock.advance(HOUR);
+    const ready = await fetchAsHost()(r.world.url + '/ready');
+    await ready.text();
+    assert.equal(ready.status, 200);
+    f.file();
+    checkFiledRows(dataDirectory, [paid], saved);
+    assert.deepEqual(claims(f), original);
+    assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
+  });
 });

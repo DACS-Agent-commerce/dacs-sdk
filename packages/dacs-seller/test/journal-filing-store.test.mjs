@@ -22,7 +22,7 @@ const TABLES = `CREATE TABLE kit_slot_retirements(job, job_retired, context_reti
   CREATE TABLE kit_job_holds(jobId, seller); CREATE TABLE kit_reservation_results(key, result);
   CREATE TABLE kit_reservations(jobId, state, key, rev, route, operationId, requestHash)`;
 
-async function world(t, { maxRecords } = {}) {
+async function world(t, { maxRecords, reporter } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-filing-')), f = finishedOrder(), records = orderRecords(f), db = new DatabaseSync(':memory:');
   const open = mode => SELLER_ISSUANCE_JOURNALS.slice(0, 2).map(name => openDurableWalletJournal({ path: join(directory, name), mode, maxRecords }));
   const w = { directory, f, records, db, jobs: [f.jobId], held: true, journals: open('create') };
@@ -37,7 +37,7 @@ async function world(t, { maxRecords } = {}) {
   add('kit_terminal_closures', f.jobId, 'finalised');
   add('kit_job_owners', f.jobId, seller, 1, row.agreement_hash);
   add('kit_allocations', f.jobId, 'released', row.record);
-  add('kit_payment_transactions', row.tx, f.jobId);
+  add('kit_payment_transactions', row.tx, reporter ?? f.jobId);
   add('kit_job_holds', f.jobId, seller);
   add('kit_reservations', f.jobId, 'completed', 'ordinary', 1, paths.commitments, null, null);
   for (const { key, facts } of f.transport) await w.journals[0].put(key, facts);
@@ -209,4 +209,29 @@ test('an unused optional commitment files only with the reconciled revision and 
   w.file();
   w.restart();
   checkFiledRows(w.directory, w.jobs, before);
+});
+
+test('another reporter keeps the claim while only the verified settlement owner can file', async t => {
+  const reporter = '01JKZHGB5Z01FM7HGPW9C1ZJTM', w = await world(t, { reporter });
+  const { row: { tx }, session, source } = w.records, before = w.rows();
+  const claim = () => w.db.prepare('SELECT * FROM kit_payment_transactions').all();
+  const original = claim();
+  assert.notEqual(w.f.jobId, reporter);
+  verifiedIntake(w);
+  const intake = session.nativeEvidenceWork.intake;
+  intake.settlementId = 'demos:' + tx;
+  for (const owner of [null, reporter, () => { throw new Error('unreadable'); }]) {
+    source.agent.settlementJob = typeof owner === 'function' ? owner : () => owner;
+    w.file();
+    assert.deepEqual(w.rows(), before);
+  }
+  source.agent.settlementJob = id => id === 'demos:' + tx ? w.f.jobId : null;
+  intake.disposition = 'indeterminate';
+  w.file();
+  assert.deepEqual(w.rows(), before);
+  intake.disposition = 'verified';
+  w.file();
+  w.restart();
+  checkFiledRows(w.directory, w.jobs, before);
+  assert.deepEqual(claim(), original);
 });

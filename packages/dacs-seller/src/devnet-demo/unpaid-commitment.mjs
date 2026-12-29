@@ -42,30 +42,32 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   const attempted = new Set();
   const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
   function assignmentsKept(assignments) {
-    for (const [hash, claim] of assignments) {
-      if (!isDeepStrictEqual(claimOf(hash), claim)) return false;
+    for (const [hash, { settledJob, ...claim }] of assignments) {
+      if (!isDeepStrictEqual(claimOf(hash), claim) || agent.settlementJob('demos:' + hash) !== (settledJob ?? claim.jobId)) return false;
     }
     return true;
   }
 
-  // The accounting claim locates an order. Only its completed, authenticated answer proves payment.
+  // The first reporter can be a different order. Check its claim, then follow the settlement to the paying order.
   function paymentFor({ hash: txHash, blockNumber }, buyer, assignments) {
-    const claim = claimOf(txHash);
-    if (!claim) return null;
-    const { jobId } = claim, path = paths.payments, target = { jobId, seller, path };
-    if (claim.operationId !== wireOperationId(target)) return null;
+    const claim = claimOf(txHash), path = paths.payments;
+    if (!claim || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })) return null;
+    const jobId = agent.settlementJob('demos:' + txHash), target = { jobId, seller, path };
+    if (!jobId) return null;
     const session = agent.durableSessionOf(jobId);
     if (session?.jobId !== jobId || session.settlementBound !== true || session.settlementCredit === 'indeterminate'
       || !agent.retainsPaymentClaim(jobId, { txHash, payerPayingKey: buyer })) return null;
     const terms = agreementTerms(session.agreement), work = session.nativeEvidenceWork ?? session.paymentWork;
     const answer = inspectOperation(target);
     if (terms.seller !== seller || terms.buyer !== buyer || terms.jobId !== jobId || terms.price.currency !== 'DEM'
-      || work?.intake?.settlementIdentity?.blockNumber !== blockNumber || contentHash(session.agreement) !== session.agreementHash
+      || work?.intake?.disposition !== 'verified' || !['claim', 'already-claimed'].includes(work.intake.fulfilment)
+      || work.intake.settlementIdentity?.txHash?.toLowerCase() !== txHash || work.intake.settlementIdentity.blockNumber !== blockNumber
+      || contentHash(session.agreement) !== session.agreementHash
       || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash: session.agreementHash })) return null;
     return { jobId, txHash: work.txHash, amountOs: terms.price.amountOs, answer, settlementId: work.intake.settlementId,
       verify: async () => {
         await agent.revalidateCompletedAnswer({ jobId, path, outcome: answer.outcome });
-        assignments.set(txHash, claim);
+        assignments.set(txHash, claim.jobId === jobId ? claim : { ...claim, settledJob: jobId });
       } };
   }
 

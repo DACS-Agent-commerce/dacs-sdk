@@ -1,9 +1,9 @@
-// At the same price, require the other order's exclusive settlement for this exact transfer.
+// Every excluded transfer needs the other order's verified settlement, whatever the price.
 async function paidElsewhere(unpaid, used) {
   const payment = unpaid.paymentFor?.(used);
   if (!payment || payment.jobId === unpaid.jobId || payment.txHash !== used.hash
     || payment.answer.state !== 'completed' || payment.answer.outcome.status !== 200) return false;
-  if (payment.amountOs === unpaid.amountOs && payment.settlementId !== 'demos:' + used.hash) return false;
+  if (payment.settlementId !== 'demos:' + used.hash) return false;
   await payment.verify();
   return true;
 }

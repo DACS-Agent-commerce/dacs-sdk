@@ -164,7 +164,9 @@ test('only an exact verified completed payment of another price and order passes
   input.unpaid.paymentFor = () => record;
   assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
   input.unpaid.amountOs = '2';
-  for (const payment of [null, { ...record, answer: { state: 'pending' } },
+  assert.deepEqual(await checkUnpaidHistory(input), { historyMissing: false });
+  record.settlementId = 'demos:' + tx;
+  for (const payment of [null, { ...record, settlementId: 'demos:' + hash }, { ...record, answer: { state: 'pending' } },
     { ...record, answer: { state: 'completed', outcome: { status: 409 } } },
     { ...record, txHash: hash }, { ...record, jobId: 'A' }]) {
     input.unpaid.paymentFor = () => payment;

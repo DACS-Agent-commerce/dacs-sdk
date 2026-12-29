@@ -22,6 +22,7 @@ const { buildStorageProgramCreatePayload, deriveStorageAddress } = await import(
 const { agreementTerms, deliverableAddress, deliveryEvidenceAddress } = await import('../src/dacs/purchase-protocol.mjs');
 const { addressForClaim } = await import('../src/dacs/demos-claims.mjs');
 const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
+const { seedSettlement } = await import('./helpers/settlement-contest.mjs');
 const { sweepCommitments } = await import('../src/devnet-demo/commitment-close.mjs');
 const { NATIVE_PAYMENT_EVIDENCE } = await import('../src/dacs/native-payment-evidence-consumer.mjs');
 
@@ -1246,7 +1247,9 @@ for (const [answer, returnsPlace, verifies] of [
     f.transfer(payee, price.amountOs);
     const { hash: txHash, blockNumber } = f.wallet.at(-1);
     const paid = { jobId: paidJob, agreement, agreementHash: contentHash(agreement), settlementBound: true,
-      nativeEvidenceWork: { txHash, payerPayingKey: buyer.claim, intake: { settlementIdentity: { blockNumber } } } };
+      nativeEvidenceWork: { txHash, payerPayingKey: buyer.claim, intake: { disposition: 'verified', fulfilment: 'claim',
+        settlementId: answer === 'completed at the same price' ? undefined : 'demos:' + txHash, settlementIdentity: { txHash, blockNumber } } } };
+    seedSettlement(r, paidJob, txHash, job);
     const target = { jobId: paidJob, seller, path: paths.payments };
     db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?, ?)').run(txHash, paidJob, wireOperationId(target));
     const journal = openWireRequestJournal(join(r.files.dataDirectory, 'wire-journal'), { clock: r.clock.now });
@@ -1258,6 +1261,7 @@ for (const [answer, returnsPlace, verifies] of [
 
     const claims = [], checked = [];
     const agent = {
+      settlementJob: id => id === 'demos:' + txHash ? paidJob : null,
       durableSessionOf: id => id === job ? unpaid : id === paidJob ? paid : null,
       holdsRecordedPayment: id => id === paidJob, retainsPaymentWork: id => id === paidJob,
       retainsPaymentClaim(id, claim) {
