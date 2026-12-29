@@ -414,8 +414,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   const terminalForReclamation = jobId => sessionEnded(jobId) && !awaitsFinalCheck(jobId) && deliveredOrUnpaid(jobId);
   // An unpaid order has no payment step and no recorded payment. A completed, open, ended or unreadable one is no such proof.
   const neverPaid = (jobId, seller) => {
-    const payment = wireOperationView({ jobId, seller, path: PAYMENT });
-    return payment?.state === 'none' && payment.delivered !== true && holdsPayment(jobId) === false;
+    let payment;
+    try { payment = wireOperationView({ jobId, seller, path: PAYMENT }); } catch { /* Still read the seller record. */ }
+    return holdsPayment(jobId) === false && payment?.state === 'none' && payment.delivered !== true;
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {

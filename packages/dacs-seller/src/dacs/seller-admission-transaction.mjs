@@ -504,9 +504,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   }
   // A transition to a closed state, with the allocation's cleanup in the same transaction.
   function closeWithin(row, patch) {
-    // A Vet refusal can precede the payment check. Read both payment records here, after the last await,
-    // on every failed-start end. A successful context keeps the order open for the later stages.
-    if (row.compensation?.cause?.code === TRIGGER_CODES.a && patch.contextOutcome !== 'success'
+    // Every fence needs fresh payment evidence here, after the last await. A successful context keeps the order open.
+    if (row.state === 'compensating' && patch.contextOutcome !== 'success'
       && !neverPaid(row.jobId, row.seller)) fail('context_compensation_undetermined', 503);
     const closed = update(row, patch);
     cleanAllocationWithin(closed);
