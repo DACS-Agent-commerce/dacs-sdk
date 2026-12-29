@@ -78,7 +78,7 @@ async function canBeCancelled(w, p, why) {
 // The wallet signs, the node confirms the bytes, and the host stops just before the broadcast.
 async function confirmedThenWithheld(t, { cutLane = false } = {}) {
   const { w, p } = await issued(t);
-  let stopping = true, stop = false;
+  let stopping = true, stop = false, laneAtFailedIntent;
   const grants = createReopenGrants(), request = await signPayment(w, p);
   const journal = cutLane ? { ...w.durable, put(key, row) {
     if (key === laneOf(w) && row.stage === 'failed') throw new Error('TEST-lane-save');
@@ -92,9 +92,14 @@ async function confirmedThenWithheld(t, { cutLane = false } = {}) {
     await w.durable.putPaymentPair(lane, key, row, expected);
   } } : w.durable;
   const relay = openPaymentRelay(journal, { nonce: () => w.chainNonce, stopped: () => stop, reopenGrants: { consume: grants.consume },
-    onWrite: (key, row) => { if (stopping && isIntent(key) && row.stage === 'broadcast-started') stop = true; } });
+    onWrite: (key, row) => {
+      if (!isIntent(key)) return;
+      if (stopping && row.stage === 'broadcast-started') stop = true;
+      if (!cutLane && row.stage === 'failed') laneAtFailedIntent ??= w.durable.get(laneOf(w));
+    } });
   t.after(() => relay.transport.close());
   await assert.rejects(sendPayment(relay, request), code('writes_stopped'));
+  if (!cutLane) assert.equal((await laneAtFailedIntent).stage, 'failed');
   assert.deepEqual([relay.confirms, relay.broadcasts], [[request.hash], []]);
   w.node.set(p, { ...request.tx, mode: 'not-found' });
   return { w, p, relay, request, grants, resume: () => { stopping = stop = false; } };
