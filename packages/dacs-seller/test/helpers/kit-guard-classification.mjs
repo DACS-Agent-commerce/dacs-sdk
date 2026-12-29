@@ -124,8 +124,9 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-attempts.mjs': { effect: {}, pure: ['bindPaymentAttempts', 'endExitedPaymentAttempt', 'recordPaymentAttempt'] },
   'src/dacs/payment-evidence-signed-create.mjs': { effect: {}, pure: ['heldDebitOs', 'nonceOf', 'object', 'signedCreateProblem'] },
   'src/dacs/payment-evidence-wallet-journal.mjs': { effect: { createPaymentEvidenceWalletJournal: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence'], createSignedCreateJournal: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence', 'guardedCreate'] }, pure: ['evidenceResendCheck', 'isPaymentEvidenceWalletJournalPair', 'paymentEvidenceWalletJournalOf'] },
+  // The first paid report is kept in the seller's own session record; nothing is signed or sent.
+  'src/dacs/paid-report.mjs': { effect: {}, pure: ['paidReport', 'rejectDraft'] },
   // The admission check and the marker of a kept Deliverable CREATE read and write journal rows; they sign and send nothing.
-  'src/dacs/paid-report.mjs': { effect: {}, localWrite: ['paidReport', 'rejectDraft'], pure: [] },
   'src/dacs/payment-create-admission.mjs': { effect: {}, pure: ['createPaymentAdmissions'] },
   'src/dacs/payment-create-markers.mjs': { effect: {}, pure: ['admittedScope', 'assertMarkerBound', 'createPaymentCreateMarkers', 'unresolvedSend'] },
   // The operator's records of payments to check are private files; they sign and send nothing.
