@@ -199,7 +199,7 @@ const HELD_TEXT = 'paid. This program verified the payment on the chain. Its blo
 /** Asserts that purchase `p` shows that text and no other, in `next` and in its last attempt. */
 export function assertHeldText(b, p, label) {
   const { next, lastAttempt, layers } = viewOf(b, p);
-  assert.deepEqual([next, lastAttempt.reason, layers.service], [HELD_TEXT, HELD_TEXT, 'not-confirmed'], label);
+  assert.deepEqual([next, lastAttempt.reason, layers.service], [HELD_TEXT, HELD_TEXT, 'not-delivered'], label);
   assert.doesNotMatch(next, /fail|pay again|refund|minute|hour|soon/i, label);
 }
 export { effectsOf, ONE_OF_EACH, protocolOf };

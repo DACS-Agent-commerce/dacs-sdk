@@ -23,7 +23,7 @@ const lastCode = (b, p) => b.events(p.id).filter(({ type }) => type === 'protoco
 function assertPaidAndOpen(b, p, label) {
   const { next, layers } = viewOf(b, p);
   assert.match(next, PAID_AND_OPEN, label);
-  assert.equal(layers.service, 'not-confirmed', label);
+  assert.equal(layers.service, 'not-delivered', label);
 }
 
 for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (const asked of [false, true]) {
