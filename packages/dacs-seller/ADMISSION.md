@@ -123,7 +123,12 @@ The commitment pass restores saved decisions. Each proven unpaid order returns i
 started by cleanup or the capacity check. That transaction releases the units, retires the place and replaces the
 `kit_reservations` rows and matching `kit_reservation_results` with one line in `kit_unpaid_order_lines`. Its final
 check covers the complete unpaid proof for this order, the saved answers, the released allocation, completed cleanup
-and that the rows have stopped counting. A payment, payment report, open write or unfinished attempt fails the check.
+and that the rows have stopped counting. A payment, open write or unfinished attempt fails the check.
+So does a payment report, unless its saved rejection proves that the transfer cannot pay this order: a confirmed block shows
+another payee (`demos-transfer-payee-mismatch`) or another amount (`payment-amount-mismatch`), or the payment belongs to another
+order (`payment_belongs_to_another_order`). Every other reason, a missing or unreadable answer and a report without a rejection
+hold the order. A transfer of another amount must first be in the operator's payments to check. The transaction reads the
+reports and their rejections again, so a report that came after the proof holds the order.
 During the history check, a transfer at the same price can count toward another order only with its exact settlement
 ID and a revalidated completed payment answer for that order. Before ending a fenced start for any reason, the
 closing transaction checks both the payment operation and the seller's payment record. The order keeps its place
@@ -132,7 +137,8 @@ If the check does not pass or an error stops it, the whole transaction is rolled
 units and rows. Other orders are not affected. Later passes leave orders whose places were already returned in their
 existing form, including orders retired by earlier versions.
 
-The line keeps the proof digest and each request's nonce key, operation, request hash and state. A completed answer
+The line keeps the proof digest and each request's nonce key, operation, request hash and state. `kit_unpaid_reports` keeps the
+transaction hash and the rejection's reason of each report the order ended with. A completed answer
 still replays. A nonce stays spent even if another order has a later refusal under the same key. The closure, purchase
 profile and context admission stay. The line uses no unit of maxRecords.
 

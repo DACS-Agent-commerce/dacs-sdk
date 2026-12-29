@@ -2692,6 +2692,18 @@ The seller checks a signed Deliverable once more right before it is sent. A chec
 the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
 sending begins, only the chain decides, also after a restart.
 
+The seller also lists a reported transfer that it refuses for one of these reasons, because the money may have reached it:
+
+| Code | What the chain showed |
+| --- | --- |
+| `payment-amount-mismatch` | Another amount than the order's price, paid to this seller |
+| `payment-after-deadline` | Included after the Agreement deadline |
+| `payment-before-finalized-commitment` | Included before the order's commitment was final |
+| `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
+| `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
+
+Of these, only a transfer of another amount lets the unpaid order end later. The others keep the order open until a person settles it.
+
 `dacs-seller status` lists these payments in its `payments-to-check` section, oldest first:
 
 ```text
@@ -2701,7 +2713,8 @@ payments-to-check: ok
 
 A listed payment is not proof that this seller was paid. A person must look the transfer up on the
 chain by its hash, check its payer, payee and amount, and settle the order with the buyer. The
-records decide nothing: the seller accepts and refuses payments without reading them.
+seller accepts and refuses payments without reading the records. They decide one thing: an unpaid order
+with a transfer of another amount ends only while its record lists that transfer.
 
 - An order's rows go away only when a payment of that order is verified.
 - Each transfer is kept once per order, and `last-seen` moves at most once an hour. An order keeps
@@ -2978,7 +2991,7 @@ The seller can finish missing payment evidence and delivery work.
 
 Two cases need operator review.
 
-- For `late_payment_after_end`, look up the transfer by the buyer's saved hash.
+- For `late_payment_after_end`, look up the transfer by its hash in `payments-to-check`.
   Check the order with the buyer before settling it. The agent's `submitPayment`
   does not apply the delegation expiry check.
 - For `late_payment_withheld`, check the retained order and its delivery.
