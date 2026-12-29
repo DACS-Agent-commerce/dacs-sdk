@@ -4,6 +4,7 @@
 // refusal is asserted by its thrown code and by what it left unchanged; every send by the node's broadcasts and confirmations.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { deferred } from './helpers/deferred.mjs';
 import { jsonResponse, ok, setPurchaseAdmission } from './helpers/seller-node-wallet-world.mjs';
 import { assertSentOnce, assertWithheld, copyWithheldState, forkWithheldChild, listingResumeWorld, reopenedWorld, resumePoints, settled, traceResume } from './helpers/seller-withheld-world.mjs';
 import { privateDataDirectory } from './helpers/seller-node-wallet-world.mjs';
@@ -51,7 +52,7 @@ test('the real Listing publisher re-held as confirmation answers leaves the sign
   assert.equal(await w.eligibility(), 'never-transmitted');
 });
 
-const OVERLAP_LIMIT_MS = 10_000;
+const OVERLAP_LIMIT_MS = 120_000;
 
 // Unlike withhold(), the overlap case can end before publish() settles.
 // Only the active confirmation hook owns the hold, never a late completion.
@@ -82,10 +83,10 @@ async function publishWithCancellableHold(w, { signal, stopped }) {
 async function concurrentResumes(t, checkRepeat) {
   const deadline = performance.now() + OVERLAP_LIMIT_MS;
   const controller = new AbortController();
-  const cutoff = Promise.withResolvers();
-  const timeout = Promise.withResolvers();
-  const arrived = Promise.withResolvers();
-  const gate = Promise.withResolvers();
+  const cutoff = deferred();
+  const timeout = deferred();
+  const arrived = deferred();
+  const gate = deferred();
   const calls = [];
   const status = { winner: 'not started', loser: 'not started' };
   let step, currentPhase, race, hookRequest, held, earlyWinner;

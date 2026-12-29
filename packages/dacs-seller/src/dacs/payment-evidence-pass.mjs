@@ -51,10 +51,10 @@ export function createPaymentEvidencePass({ runCreate, adapter }) {
   const askedAhead = (signal, authorize, ask, askWindowMs) => runAheadOperation({ operationId: null, operationClass: OPERATION_CLASS, currentAuthorization: authorize, askWindowMs },
     () => runAheadApproval({ signal }, ask));
   return Object.freeze({
-    async approveAhead(input, { signal, authorize } = {}) {
+    async approveAhead(input, { signal, authorize, connectionId } = {}) {
       assertKitOperationAdmitted('paymentEvidence.approveAhead');
       assertAuthorization(authorize);
-      return askInTurn(() => askedAhead(signal, authorize, () => adapter.approveAhead(input, { signal })));
+      return askInTurn(() => askedAhead(signal, authorize, () => adapter.approveAhead(input, { signal, connectionId })));
     },
     async signCreate(input, { signal, approval, authorize, attempt = 1 } = {}) {
       assertKitOperationAdmitted('paymentEvidence.signCreate');

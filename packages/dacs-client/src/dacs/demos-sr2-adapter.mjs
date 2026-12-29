@@ -140,12 +140,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
 
   const readOptions = () => (signal === undefined ? undefined
     : { signal: AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]), maxBytes: SIGNALLED_REPLY_MAX_BYTES });
-  async function call(path, body) {
+  async function call(path, body, lookup) {
     network.assertSame();
     const options = readOptions();
     try {
       options?.signal.throwIfAborted();
-      return await sourceCapability.readRpc(path, body, options);
+      return await sourceCapability.readRpc(path, body, lookup === undefined ? options : { ...options, ...lookup });
     } catch (error) {
       if (error instanceof DemosSr2Error) throw error;
       if (error?.code === RESPONSE_BYTE_LIMIT) lookupFailure('source-read-over-limit', 'SR-2 observation exceeds its byte limit', error);
@@ -153,9 +153,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       lookupFailure('indeterminate', `SR-2 observation unavailable: ${error?.kind ?? 'transport'}`, error);
     }
   }
-  const rawCall = (message, data) => call('/', { method: 'nodeCall', params: [{ message, data }] });
-  async function nodeCall(message, data) {
-    const answer = await rawCall(message, data);
+  const rawCall = (message, data, lookup) => call('/', { method: 'nodeCall', params: [{ message, data }] }, lookup);
+  async function nodeCall(message, data, lookup) {
+    const answer = await rawCall(message, data, lookup);
     if (message === 'getTransactionStatus' && decodeDemosUnknownTransactionStatus(answer) !== null) return { state: 'unknown' };
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
@@ -191,9 +191,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return binding;
   }
 
-  async function rawNativeRead(address) {
+  async function rawNativeRead(address, lookup) {
     if (!NATIVE_ADDRESS.test(address)) reject('invalid', 'malformed native address');
-    return call(`/storage-program/${address}`);
+    return call(`/storage-program/${address}`, undefined, lookup);
   }
 
   function validateOwnArtifactSize(value) {
@@ -212,7 +212,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return value;
   }
 
-  const { resolve, assertNoneListed } = createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCall, readProgram: rawNativeRead,
+  const { resolve, assertNoneListed } = createSr2ProgramLookup({ signal, chainBinding, retained, nodeCall, readProgram: rawNativeRead,
     validateOwnProgram: validateOwnArtifactSize });
 
   // pinned: the caller named txHash (a projection, a retained embedded plan, a
@@ -371,11 +371,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
-    const native = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
+    const { program: native, lookup } = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
       known = authenticateListed(own);
       await known.catch(() => {});
     });
-    if (!native) return { status: 'absent', evidenceMode: mode };
+    if (!native) return { status: 'absent', evidenceMode: mode, connectionId: lookup.connectionId };
     return known ?? authenticateListed(native);
   }
 
@@ -392,7 +392,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     if (proof.chainIdentity !== expectedIdentity || (projected && signedProjection?.hash !== txHash)) reject('invalid', 'receipt binds another chain or projection');
     const receiptAddr = typeof receipt.nativeAddress === 'string' && NATIVE_ADDRESS.test(receipt.nativeAddress) ? receipt.nativeAddress : undefined;
     const projectedTo = typeof signedProjection?.content?.to === 'string' && NATIVE_ADDRESS.test(signedProjection.content.to) ? signedProjection.content.to : undefined;
-    const native = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
+    const { program: native } = await resolve(receipt.logicalAddress, expectedWriter, [receiptAddr, projectedTo]);
     if (!native) return { status: 'absent', evidenceMode: mode };
     if (native.storageAddress !== receipt.nativeAddress
       || exactHash(native.data) !== proof.nativeRead.valueHash || exactHash(native.metadata) !== proof.nativeRead.metadataHash
@@ -421,7 +421,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       const [holder] = await holders(requested.writer);
       if (holder) reject('wallet-fenced', `another unresolved wallet handoff owns the nonce lane; ${holder.authorizedTransaction ? `its transaction is ${holder.authorizedTransaction.hash}` : 'the hash of its transaction is unknown'}`);
-      const current = await nodeCall('getAddressNonce', { address: requested.owner });
+      const current = await nodeCall('getAddressNonce', { address: requested.owner }, { connectionId: existing.connectionId });
       if (!integer(current) || !Number.isSafeInteger(current + 1)) reject('indeterminate', 'account nonce is unavailable or exhausted');
       const nonce = current + 1;
       const nativeAddress = deriveStorageAddress(requested.owner, requested.programName, nonce, '');
@@ -737,9 +737,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       const row = await keyCallRow?.read(current);
       if ((requireRow && row !== 'never-called') || ['called', 'unknown'].includes(row)) reject('authorization-required', 'the key may have been called for this handoff');
-      await chainIdentity();
-      await assertNoneListed(current);
-      const nonce = await nodeCall('getAddressNonce', { address: current.owner });
+      const lookup = { connectionId: (await chainBinding()).connectionId };
+      await assertNoneListed(current, lookup);
+      const nonce = await nodeCall('getAddressNonce', { address: current.owner }, lookup);
       if (!integer(nonce) || nonce + 1 !== current.nonce) reject('indeterminate', 'account nonce does not prove the handoff unconsumed');
       // Closed only after the node's answers. A used nonce or a present program is a sign that the CREATE was sent, and where there was no row,
       // a closed one would then free this plan after the purchase ended.

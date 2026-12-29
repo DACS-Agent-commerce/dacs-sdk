@@ -90,6 +90,7 @@ export interface DemosWriteJournalRecord {
     number: number;
     hash: string;
     listed: number | null;
+    listedHash?: string;
     head: number;
     build: string;
     binding: string;

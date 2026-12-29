@@ -4,8 +4,6 @@
 import assert from 'node:assert/strict';
 import { ARTIFACT_SEPARATORS, sha256Hex, signedBytes } from '@kynesyslabs/dacs';
 
-const { jsonResponse } = await import('./seller-node-wallet-world.mjs');
-const { recordedReads } = await import('../../../dacs-client/test/helpers/tp1-node-fixture.mjs');
 const { deliverableAddress, deliveryEvidenceAddress } = await import('../../src/dacs/purchase-protocol.mjs');
 
 /** Past the kit host's five-minute attempt lease, in whole seconds as block times are. */
@@ -36,28 +34,6 @@ function placeOf(events) {
   return `${claim.some(isPaymentRead) ? 'claim' : 'start'}: ${claim.filter(isStep).length} steps, ${read}`;
 }
 
-// The world's node includes every CREATE in block 1, at the world's start time. This reply gives each CREATE applied after the clock
-// moved a block of its own at the clock's time, so a delivery made after a lease ended is not older than its order.
-function laterBlocks(r) {
-  const start = r.clock.now(), blocks = new Map();
-  return (row) => {
-    for (const hash of r.node.applied.keys()) {
-      if (!blocks.has(hash)) blocks.set(hash, r.clock.now() === start ? null : { number: FIRST_LATER_BLOCK + blocks.size, seconds: Math.floor(r.clock.now() / 1000) });
-    }
-    const { message, data } = row.body?.params?.[0] ?? {}, answer = (response) => jsonResponse({ result: 200, response, require_reply: false, extra: null });
-    const own = blocks.get(data?.hash), newest = [...blocks.values()].findLast((block) => block !== null);
-    if (newest && message === 'getLastBlockNumber') return answer(newest.number);
-    if (own && message === 'getTransactionStatus') return answer({ state: 'included', blockNumber: own.number });
-    if (own && message === 'getTxByHash') return answer({ ...structuredClone(r.node.applied.get(data.hash)), status: 'confirmed', blockNumber: own.number });
-    const [hash, block] = [...blocks].find(([, entry]) => message === 'getBlockByNumber' && entry?.number === data.blockNumber) ?? [];
-    if (!block) return undefined;
-    const { response } = JSON.parse(recordedReads.reads.find((read) => read.message === message).rawAnswer);
-    Object.assign(response, { number: block.number, hash: r.node.blockHash(block.number) });
-    Object.assign(response.content, { timestamp: block.seconds, previousHash: r.node.blockHash(block.number - 1), ordered_transactions: [hash] });
-    return answer(response);
-  };
-}
-
 /**
  * The moments of the world `r`'s claims:
  * - `restart()`: restarts the host as `r.restart()` does;
@@ -73,8 +49,8 @@ function laterBlocks(r) {
  *   once, and no CREATE was signed twice.
  */
 export function claimMoments(r) {
-  const places = new Map(), blocks = laterBlocks(r);
-  r.world.addReply(blocks);
+  const places = new Map(), start = r.clock.now();
+  r.node.laterBlock = count => r.clock.now() === start ? null : { number: FIRST_LATER_BLOCK + count, seconds: Math.floor(r.clock.now() / 1000) };
   let ended = [];
   const log = () => {
     const details = r.world.trace.eventDetails();
@@ -93,7 +69,7 @@ export function claimMoments(r) {
   return {
     log, measureAnswer,
     // A closed host's trace still sees the next host's signatures, so its events are taken while it runs.
-    async restart() { ended = log(); await r.restart(); r.world.addReply(blocks); },
+    async restart() { ended = log(); await r.restart(); },
     async measure(jobId) {
       const from = log().length, { status, body } = await r.pay(jobId), entries = log().slice(from);
       assert.equal(body?.delivery?.status, 'delivered', `the measured order is delivered: ${brief({ status, body })}`);

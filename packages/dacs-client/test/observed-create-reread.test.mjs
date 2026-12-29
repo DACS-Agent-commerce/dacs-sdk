@@ -19,13 +19,13 @@ const BLOCK = 7;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 
 async function createReader(journal, blockHash, { fromLane = false } = {}) {
-  let tx, next = [], reads = 0;
+  let tx, next = [], reads = 0, blockNumber = BLOCK;
   const answer = (message, call) => {
-    if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber: BLOCK });
-    if (message === 'getTxByHash') return ok(nodeTransactionAnswer(tx, { blockNumber: BLOCK }));
-    if (message === 'getBlockByNumber' && call.data?.blockNumber === BLOCK) {
+    if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber });
+    if (message === 'getTxByHash') return ok(nodeTransactionAnswer(tx, { blockNumber }));
+    if (message === 'getBlockByNumber' && call.data?.blockNumber === blockNumber) {
       reads++;
-      const block = { number: BLOCK, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [tx.hash] } };
+      const block = { number: blockNumber, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [tx.hash] } };
       if (next.length) blockHash = next.shift();
       return typeof block.hash === 'function' ? block.hash(block) : ok(block);
     }
@@ -38,7 +38,8 @@ async function createReader(journal, blockHash, { fromLane = false } = {}) {
   const connect = (store = journal) => createWorld({ journal: store, answer, storageProgram });
   const first = connect(), key = () => 'devnet/native-transfer/' + tx.hash;
   tx = fromLane ? (await journal.get(first.laneKey)).signedTransaction : await first.makeCreate(JOB_IDS[0], 1);
-  return { connect, first, tx, key, reads: () => reads, setHash(value, ...rest) { blockHash = value; next = rest; reads = 0; } };
+  return { connect, first, tx, key, reads: () => reads, setHeight(height) { blockNumber = height; },
+    setHash(value, ...rest) { blockHash = value; next = rest; reads = 0; } };
 }
 
 async function observedCreate(journal, blockHash) {
@@ -101,6 +102,34 @@ test('an active CREATE gains the verified block hash and refuses a different one
   setHash('c'.repeat(64), present);
   await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
   assert.deepEqual(await rows(), updated);
+  assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+});
+
+for (const [label, hash] of [['no hash', undefined], ['a different hash', 'b'.repeat(64)]]) {
+  test('an observed CREATE at another height with ' + label + ' leaves both rows unchanged', async t => {
+    const journal = memoryJournal();
+    const { connect, tx, key, saved, setHeight, setHash, reads } = await observedCreate(journal, 'a'.repeat(64));
+    const second = connect();
+    t.after(() => second.capability.close());
+    setHeight(BLOCK + 1);
+    setHash(hash);
+    await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+    assert.equal(reads(), 1);
+    assert.deepEqual([await journal.get(key()), await journal.get(second.laneKey)], saved);
+    assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+  });
+}
+
+test('two matching reads at the saved CREATE height replace only the block hash in both receipts', async t => {
+  const journal = memoryJournal(), hash = 'b'.repeat(64);
+  const { connect, tx, key, saved, setHash, reads } = await observedCreate(journal, 'a'.repeat(64));
+  const second = connect();
+  t.after(() => second.capability.close());
+  setHash(hash);
+  const receipt = { ...saved[0].receipt, blockHash: hash };
+  assert.deepEqual((await second.readback(tx.hash)).receipt, receipt);
+  assert.equal(reads(), 2);
+  assert.deepEqual([await journal.get(key()), await journal.get(second.laneKey)].map(row => row.receipt), [receipt, receipt]);
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
 });
 

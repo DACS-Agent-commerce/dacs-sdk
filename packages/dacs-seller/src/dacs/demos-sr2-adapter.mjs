@@ -16,7 +16,7 @@ import {
 } from '@kynesyslabs/dacs';
 import { activeRig, networkIdentityDigests } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES } from '@kynesyslabs/dacs/wire';
-import { fetchBoundedJson } from '../util/http.mjs';
+import { fetchBoundedJson, OutboundError } from '../util/http.mjs';
 import { addressForClaim, verifyDemosSignature } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, inSignatureDomainPoolGrace, signatureDomainFromNetworkInfo, transactionSignatureMessage } from './signature-domain.mjs';
 import { liveExpectedIdentity, sameSharedTuple } from './sr2-live-identity.mjs';
@@ -29,7 +29,7 @@ import { deriveStorageAddress } from './wallet-transactions.mjs';
 // the shared owner-first storage lookup from the substrate subpath.
 import { decodeDemosCommittedInclusion, demosTransactionContentMatches, rebuildDemosSignedTransaction, withSignedReferenceBlock } from '@kynesyslabs/dacs';
 import { resolveOwnedStorageProgram } from '@kynesyslabs/dacs/substrate';
-import { isDevnetAgreementTransport } from './devnet-source.mjs';
+import { isDevnetAgreementTransport, readOwnerPrograms } from './devnet-source.mjs';
 
 export const DEMOS_SR2_EVIDENCE_MODE = 'simulated-fixture';
 /** Labels on every receipt a marked loopback fixture issues: simulated inclusion only, never Demos BFT finality. */
@@ -272,12 +272,12 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     return budget ? Math.min(timeoutMs, Math.max(1, Math.ceil(budget.endsAt - performance.now()))) : timeoutMs;
   };
 
-  async function call(path, body, maxBytes = DEMOS_SR2_REPLY_BYTES) {
+  async function call(path, body, maxBytes = DEMOS_SR2_REPLY_BYTES, { onBytes, excluded } = {}) {
     try {
       const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
-      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs(),chainCheck:chainCheck()});
+      if(sourceCapability) return await sourceCapability.readRpc(path,body,{signal,maxBytes,timeoutMs:remainingMs(),chainCheck:chainCheck(),connectionId:readBudget.getStore()?.connectionId,excluded});
       return await fetchBoundedJson(`${base}${path}`, {
-        method: body === undefined ? 'GET' : 'POST', body, timeoutMs, maxBytes, expectedOrigin: base,
+        method: body === undefined ? 'GET' : 'POST', body, timeoutMs, maxBytes, expectedOrigin: base, onBytes,
         fetchImpl: async (url, options) => {
           const signal = readBudget.getStore()?.signal; signal?.throwIfAborted();
           const response = await fetchImpl(url, { ...options, signal: signal ? AbortSignal.any([signal, options.signal]) : options.signal });
@@ -296,8 +296,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       reject('indeterminate', `SR-2 observation unavailable: ${error.message ?? error.kind ?? 'transport'}`, { cause: error, status: error.status });
     }
   }
-  async function nodeCall(message, data, maxBytes) {
-    const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] }, maxBytes);
+  async function nodeCall(message, data, maxBytes, options) {
+    const answer = await call('/', { method: 'nodeCall', params: [{ message, data }] }, maxBytes, options);
     if (!object(answer) || answer.result !== 200 || !Object.hasOwn(answer, 'response')) reject('indeterminate', 'malformed nodeCall result');
     return answer.response;
   }
@@ -335,6 +335,8 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       const declaration=sourceCapability.transportBinding;
       if(['bindingVersion','bindingId','network','chainIdentity','pinVersion','endpoint','transportAuthority'].some((key)=>binding[key]!==declaration[key])
         ||binding.chainIdentity!==expectedIdentity) reject('invalid-chain','source-bound chain identity differs');
+      const budget = readBudget.getStore();
+      if (budget) budget.connectionId ??= binding.connectionId;
       await observedIdentityMatches(signal, binding.connectionId);
       return binding.chainIdentity;
     }
@@ -346,10 +348,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (genesis?.number !== 0 || genesis.status !== 'confirmed' || genesis.hash !== expectedIdentity) reject('invalid-chain', 'source-bound chain identity differs');
     return genesis.hash;
   }
-  async function rawNativeRead(address) {
+  // Only a reply from the program itself can leave an unclear namesake. The source checks this after binding.
+  const programReply = ({ cause }) => sourceCapability ? cause?.storageProgramReply === true
+    : cause instanceof OutboundError && (cause.status === 404 || cause.status === 500 || (cause.kind === 'invalid' && cause.status === undefined));
+  async function rawNativeRead(address, known = true) {
     if (!NATIVE_ADDRESS.test(address)) reject('invalid', 'malformed native address');
     try { return await call(`/storage-program/${address}`); } catch (error) {
-      if (error?.status === 404) error.observation = 'native-address-miss';
+      if (known && error?.status === 404 && programReply(error)) error.observation = 'native-address-miss';
       throw error;
     }
   }
@@ -361,6 +366,18 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
       reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata');
     }
     return value;
+  }
+
+  // The pinned source aggregates under its connection checks. The loopback fixture uses the same pager.
+  async function ownerList(owner, excluded) {
+    if (sourceCapability) return nodeCall('getStorageProgramsByOwner', { owner }, DEMOS_SR2_REPLY_BYTES, { excluded });
+    const result = await readOwnerPrograms(owner, DEMOS_SR2_REPLY_BYTES, async (data, remaining) => {
+      let bytes;
+      const body = { method: 'nodeCall', params: [{ message: 'getStorageProgramsByOwner', data }] };
+      const answer = await call('/', body, remaining, { onBytes: size => { bytes = size; } });
+      return { answer, bytes };
+    }, [], excluded);
+    return result.response;
   }
 
   // Read known addresses first, check each candidate's exact owner before its
@@ -375,18 +392,22 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     }
     const saved = await retained(logicalAddress, expectedWriter);
     const budget = readBudget.getStore();
+    const addresses = [...known, saved?.nativeAddress];
     const outcome = await resolveOwnedStorageProgram({
       logicalAddress,
       programName,
       expectedOwner: owner,
-      knownAddresses: [...known, saved?.nativeAddress],
+      knownAddresses: addresses,
       cancelSignal: budget?.callerSignal,
       isDeadlineReached: () => Boolean(budget?.isDeadlinePassed()),
       pageSize: 50,
       maxPages: 8,
       maxIndexedCandidates: MAX_FOREIGN_NATIVE_READS,
       readListPage: (offset, limit) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } }),
-      readProgram: rawNativeRead,
+      readProgram: address => rawNativeRead(address, addresses.includes(address)),
+      isProgramReply: programReply,
+      // Passive endpoints do not supply a connection fence.
+      readOwnerList: passive ? undefined : excluded => ownerList(owner, excluded),
       afterKnownFound: afterKnownFound === undefined ? undefined : async (native, runListCheck) => {
         await afterKnownFound(native);
         if (budget) await budget.runPostKnownList(runListCheck);
@@ -396,7 +417,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (outcome.status === 'present') return outcome.program;
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
-      // A `name-index-miss` lets a caller write, so a listed program that was not read is no miss.
+      // A `name-index-miss` lets a caller write, so an unresolved listed address is no miss.
       if (!outcome.complete) reject('indeterminate', 'the name index does not prove the program absent');
       return null;
     }
@@ -565,7 +586,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     const native = await resolve(logicalAddress, expectedWriter, [nativeAddress, projection?.content?.to], async (knownNative) => {
       authenticated = await finishOwn(knownNative);
     });
-    if (!native) throw Object.assign(new DemosSr2Error('indeterminate', 'name-index visibility does not establish authenticated absence'), { observation: 'name-index-miss' });
+    if (!native) throw Object.assign(new DemosSr2Error('indeterminate', 'name-index visibility does not establish authenticated absence'), { observation: 'name-index-miss', connectionId: readBudget.getStore()?.connectionId });
     return authenticated ?? finishOwn(native);
   }
 

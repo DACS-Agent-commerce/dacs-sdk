@@ -1,6 +1,7 @@
 // Included payments whose amount or signature form needs a manual check, kept so that an operator
-// can check each transfer on the chain and settle it with the buyer. The records decide nothing: no payment, delivery or hold
-// reads them. Each order has one file, named by the SHA-256 of its job id, `{ jobId, payments }` with each payment
+// can check each transfer on the chain and settle it with the buyer. The seller ends an unpaid order for
+// payment-amount-mismatch only if the record lists that transfer.
+// Each order has one file, named by the SHA-256 of its job id, `{ jobId, payments }` with each payment
 // `{ txHash, code, firstSeenAt, lastSeenAt }` in the order first seen. Only the holder of the order's job lock writes it.
 import { createHash } from 'node:crypto';
 import { unlink } from 'node:fs/promises';

@@ -142,6 +142,37 @@ describe("filesystem Demos write journal", () => {
     await next.release();
   });
 
+  it("checks a listed block hash on write and after reopening the journal", async () => {
+    const dir = await temporaryDirectory();
+    const key = { chainIdentity: "genesis-listed", wallet: "0xabc" };
+    const open = async () => (await createFsDemosWriteJournal({ dir })).acquire(key);
+    const first = await open();
+    const digest = "ab".repeat(32);
+    const progress = { head: 216, number: 119, hash: digest, listed: 105, build: "build", binding: digest };
+    const write: DemosWriteJournalRecord = {
+      ...record(first.generation),
+      closingBlock: { number: 200, hash: digest },
+      proofProgress: { ...progress, listedHash: "cd".repeat(32) },
+    };
+    for (const listedHash of ["short", "A".repeat(64), "z".repeat(64), null, 105]) {
+      await expect(first.put({ ...write, proofProgress: { ...progress, listedHash } } as DemosWriteJournalRecord))
+        .rejects.toThrow(/invalid fields/);
+    }
+    await first.put(write);
+    await first.release();
+    const next = await open();
+    expect(next.snapshot.records).toEqual([write]);
+    await next.release();
+
+    const walletsDir = join(dir, "wallets");
+    const [file] = await readdir(walletsDir);
+    const path = join(walletsDir, file!);
+    const state = JSON.parse(await readFile(path, "utf8")) as { records: DemosWriteJournalRecord[] };
+    state.records[0]!.proofProgress!.listedHash = "short";
+    await writeFile(path, JSON.stringify(state));
+    await expect(open()).rejects.toThrow(/record 0.*invalid fields/);
+  });
+
   it("retains closed aggregate fee reservations and rejects malformed ones", async () => {
     const dir = await temporaryDirectory();
     const key = { chainIdentity: "genesis-budget", wallet: "0xabc" };

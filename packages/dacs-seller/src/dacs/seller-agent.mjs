@@ -2846,7 +2846,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const reason = saveAnchorError(work, error), jobId = work.evidence.jobId;
     if (reason) tellOnce(jobId, reason, `seller-payment: ${jobId} ${reason}`);
   }
-  async function ensureNativePaymentEvidence(session,work) {
+  async function ensureNativePaymentEvidence(session,work,connectionId) {
     durable.assertHeld(session.jobId);assertSettlementCredit(session.jobId);
     // Bind only an older checkpoint that demonstrably predates its first call.
     if(!work.walletJournal&&work.evidenceSigning===undefined&&work.anchorOutcome==='not-sent'&&!work.anchorAttempts&&!work.anchorAnswer){work.walletJournal=walletJournal.journalId;persist(session);}
@@ -2862,7 +2862,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     persist(session);
     try {
       // The transfer is read again after the wallet's own reads and signing, right before the evidence is sent.
-      const answer=await walletJournal.ensureEvidence({expectedJournalId:work.walletJournal,recheck:()=>assertPaymentStillVerifies(session,work),
+      const answer=await walletJournal.ensureEvidence({connectionId,expectedJournalId:work.walletJournal,recheck:()=>assertPaymentStillVerifies(session,work),
         beforeSignature: () => {
           if (work.evidenceSigning === undefined) { work.evidenceSigning = true; persist(session); }
         },
@@ -2915,7 +2915,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
            work.anchorOutcome !== 'not-sent' || work.anchorAnswer || work.walletJournal !== walletJournal.journalId)) {
         return heldNativeEvidence(work, read);
       }
-      try {await ensureNativePaymentEvidence(session,work);}
+      try {await ensureNativePaymentEvidence(session,work,read.connectionId);}
       catch(error){recordAnchorError(work, error);persist(session);}
       read=await reduceNativeEvidenceWork(session,work,{jobId,txHash:hash,payerPayingKey});
     }

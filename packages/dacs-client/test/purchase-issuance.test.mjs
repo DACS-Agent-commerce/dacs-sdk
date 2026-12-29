@@ -95,7 +95,7 @@ test('a changing or unreadable snapshot and an unconfirmed source cannot answer 
   assert.deepEqual(w.writes, []);
 });
 
-test('an anchored Agreement before seller commitment is readable for S1 alone', async t => {
+test('before seller commitment the issuance check can read the anchored Agreement while payment stays blocked', async t => {
   const w = await issuanceWorld(t), p = w.operation.state.protocol;
   w.operation.status = 'agreement_pending';
   p.stage = 'agreement-anchored';
@@ -169,7 +169,7 @@ async function readable(w, status = 'never-issued') {
   assert.equal(w.node.broadcasts, 0);
 }
 
-test('S1 still proves an unpaid CREATE during the last minutes, after approval expiry and without a seller receipt', async t => {
+test('the issuance check still proves an unpaid CREATE during the last minutes, after approval expiry and without a seller receipt', async t => {
   const w = await issuanceWorld(t, { restored: true });
   const end = Date.parse(w.operation.expiresAt);
   for (const approved of [false, true]) {

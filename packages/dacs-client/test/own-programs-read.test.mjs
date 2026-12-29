@@ -30,7 +30,7 @@ test('the programs of one wallet are read page by page until an empty page, and 
     const answer = await w.read({ owner: OWNER, known: programs.slice(0, 2).map(({ storageAddress }) => storageAddress) });
     assert.equal(answer.result, 200);
     assert.deepEqual(answer.response, programs);
-    const offsets = [...Array.from({ length: Math.ceil(count / PAGE) }, (_, page) => page * PAGE), count];
+    const offsets = count ? [...Array.from({ length: Math.max(1, Math.ceil((count - 1) / (PAGE - 1))) }, (_, page) => page * (PAGE - 1)), count - 1, count] : [0];
     assert.deepEqual(w.asked, offsets.map(offset => ({ owner: OWNER, limit: PAGE, offset })));
   }
 });
@@ -38,7 +38,7 @@ test('the programs of one wallet are read page by page until an empty page, and 
 test('a node that gives shorter pages than asked is read to its end', async t => {
   const programs = list(45), w = world(t, programs, rows => jsonResponse(JSON.stringify(ok(rows.slice(0, 20)))));
   assert.deepEqual((await w.read()).response, programs);
-  assert.deepEqual(w.asked.map(({ offset }) => offset), [0, 20, 40, 45]);
+  assert.deepEqual(w.asked.map(({ offset }) => offset), [0, 19, 38, 44, 45]);
 });
 
 test('a wallet with as many programs as are read is answered, and one with more is undecided', async t => {
@@ -94,7 +94,50 @@ test('the byte budget counts the original JSON of every owner page', async t => 
   const programs = list(1);
   const encode = rows => JSON.stringify(ok(rows)) + ' '.repeat(128);
   const w = world(t, programs, rows => jsonResponse(encode(rows)));
-  const size = Buffer.byteLength(encode(programs)) + Buffer.byteLength(encode([]));
+  const size = 2 * Buffer.byteLength(encode(programs)) + Buffer.byteLength(encode([]));
   await assert.rejects(w.read({ owner: OWNER }, { maxBytes: size - 1 }), UNDECIDED);
   assert.deepEqual((await w.read({ owner: OWNER }, { maxBytes: size })).response, programs);
 });
+
+function deferred() {
+  let resolve;
+  const promise = new Promise(done => { resolve = done; });
+  return { promise, resolve };
+}
+
+test('a second order reads the name index during a 21-page scan on the real source lock', async t => {
+  const w = sourceReadWorld(t), programs = list(MOST), first = deferred(), requests = [];
+  w.node.intercept = async row => {
+    const { message, data } = row.body?.params[0] ?? {};
+    if (message === 'searchStoragePrograms') {
+      requests.push(data.query);
+      return Response.json(ok([]));
+    }
+    if (message !== MESSAGE) return;
+    requests.push(data.offset);
+    first.resolve();
+    await new Promise(resolve => setTimeout(resolve, 105));
+    return Response.json(ok(programs.slice(data.offset, data.offset + data.limit)));
+  };
+  const read = (message, data) => w.transport.readRpc('/', { method: 'nodeCall', params: [{ message, data }] });
+  const scan = read(MESSAGE, { owner: OWNER });
+  await first.promise;
+  assert.ok(w.journal.inspectLocks().some(lock => lock.key === w.lockKey));
+  const start = performance.now();
+  const next = await read('searchStoragePrograms', { query: 'second-order', options: { exactMatch: true, offset: 0, limit: 50 } });
+  assert.deepEqual(next.response, []);
+  assert.ok(performance.now() - start < 2000);
+  assert.ok(requests.length < 22);
+  assert.equal((await scan).response.length, MOST);
+  assert.deepEqual(requests.filter(Number.isInteger), [...Array.from({ length: 21 }, (_, i) => i * (PAGE - 1)), MOST - 1, MOST]);
+  assert.equal(requests.filter(value => value === 'second-order').length, 1);
+  assert.ok(performance.now() - start > 2000);
+});
+
+for (const extra of [{ more: true }, { next: 1 }, { extra: 'partial' }, { require_reply: true }]) {
+  test('unexpected owner page metadata holds ' + JSON.stringify(extra), async t => {
+    const w = world(t, [], () => Response.json({ ...ok([]), ...extra }));
+    await assert.rejects(w.read(), UNDECIDED);
+    assert.equal(w.asked.length, 1);
+  });
+}

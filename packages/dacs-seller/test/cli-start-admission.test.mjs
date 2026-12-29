@@ -428,7 +428,7 @@ test('on testnet, an unavailable revocation result whose reason is not `name-ind
     const marker = await serveRevokedMarker(world, (await child.recorded('sourceBinding')).binding);
     await child.host();
     const answers = [
-      ['native-address-miss', ({ path }) => (path === `/storage-program/${marker}` ? new Response('{}', { status: 404 }) : undefined)],
+      ['indeterminate', ({ path }) => (path === `/storage-program/${marker}` ? new Response('{}', { status: 404 }) : undefined)],
       ['indeterminate', ({ message }) => (message === 'searchStoragePrograms' ? nodeAnswer({ result: 200, response: 'TEST not a page' }) : undefined)],
     ];
     for (const [index, [reason, answer]] of answers.entries()) {
@@ -457,5 +457,21 @@ test('on testnet, changing only the query\'s full Listing pin keeps the unavaila
     'with no revocation read and no admission record');
   const control = await contextOutcome(world, child, CHILD_JOBS[1]);
   assert.deepEqual({ status: control.status, admissions: control.admissions.length }, { status: 'admitted', admissions: 1 }, 'the unchanged pin admits');
+  await stopChild(child);
+});
+
+test('on testnet, a listed marker address that answers 404 holds admission, and the same address answering for another wallet opens it without a restart (through the bin)', CHILD_TEST, async (t) => {
+  const world = await startChildWorld(t), child = runStartChild(world);
+  const path = `/storage-program/${await serveRevokedMarker(world, (await child.recorded('sourceBinding')).binding)}`;
+  await child.host();
+  const markerAnswers = (reply) => { world.https.answer = (request) => (request.path === path ? reply() : undefined); };
+  markerAnswers(() => new Response('{}', { status: 404 }));
+  const held = await contextOutcome(world, child, CHILD_JOBS[0]);
+  assert.deepEqual({ status: held.status, readbacks: held.readbacks, admissions: held.admissions, reason: held.surfaces[0][0].readFailureReason },
+    { status: 503, readbacks: 0, admissions: [], reason: 'indeterminate' });
+  const program = await (await world.node.fetch(new URL(path, world.https.endpoint), { method: 'GET' })).json();
+  markerAnswers(() => nodeAnswer({ ...program, owner: `0x${'2'.repeat(64)}` }));
+  const opened = await contextOutcome(world, child, CHILD_JOBS[1]);
+  assert.deepEqual({ status: opened.status, admissions: opened.admissions.length, surfaces: opened.surfaces[0] }, { status: 'admitted', admissions: 1, surfaces: missAnswer() });
   await stopChild(child);
 });

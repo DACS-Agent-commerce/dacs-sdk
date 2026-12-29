@@ -207,8 +207,8 @@ export function createNodeChainReaders(inputs) {
     return adapter;
   }
   // The SR-2 adapter's authenticated present read of the marker, with its `artifact` and its `demosEvidence.nativeAddress`.
-  async function readMarker(session, logicalAddress) {
-    const read = await markerAdapter(session).read(logicalAddress, { expectedWriter: claim() });
+  async function readMarker(session, logicalAddress, signal) {
+    const read = await markerAdapter(session).read(logicalAddress, { expectedWriter: claim(), signal });
     if (read?.status !== 'present') throw new OperationError('revocation_marker_unverified', 'the revocation marker does not read back');
     return read;
   }
@@ -231,7 +231,7 @@ export function createNodeChainReaders(inputs) {
   async function revocationSurfaces({ listingPin }, session, ends, signal) {
     const seller = claim(), logicalAddress = revocationAddress(seller, listingPin);
     let read;
-    try { read = await untilAborted(() => readMarker(session, logicalAddress), ends); } catch (error) {
+    try { read = await untilAborted(() => readMarker(session, logicalAddress, ends), ends); } catch (error) {
       if (ends.aborted && error === ends.reason) throw error;
       return [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: failureReason(error) }];
     }
@@ -245,10 +245,15 @@ export function createNodeChainReaders(inputs) {
   }
 
   // One admission method: the session first, then its own input check, then the read within the caller's deadline and byte limit.
-  const admissionMethod = (requires, read) => async (query, { signal, timeoutMs, maxBytes } = {}) => {
+  const admissionMethod = (requires, read, stopOnExit = false) => async (query, { signal, timeoutMs, maxBytes } = {}) => {
     const session = bound();
     requires?.();
-    return withinBytes(await withinDeadline(() => read(query, session, signal), { signal, timeoutMs }), maxBytes, admissionTooLarge);
+    // The direct marker read also needs to stop its pages when boundedCall times out.
+    const stop = stopOnExit ? new AbortController() : null;
+    const ends = stop && signal ? AbortSignal.any([signal, stop.signal]) : stop?.signal ?? signal;
+    try {
+      return withinBytes(await withinDeadline(() => read(query, session, ends), { signal, timeoutMs }), maxBytes, admissionTooLarge);
+    } finally { stop?.abort(); }
   };
   const requireEnrollment = () => { if (typeof participantImplementations?.entriesFor !== 'function') throw readerInputMissing('participantImplementations'); };
   const sessionAdmission = Object.freeze({
@@ -275,12 +280,12 @@ export function createNodeChainReaders(inputs) {
         return withinBytes(await revocationSurfaces(query, session, ends, signal), maxBytes, admissionTooLarge);
       } finally { surface.clear(); }
     },
-    readRevocationMarker: admissionMethod(null, async (markerAnchor, session) => {
+    readRevocationMarker: admissionMethod(null, async (markerAnchor, session, signal) => {
       if (typeof markerAnchor?.locator !== 'string' || !markerAnchor.locator.startsWith(`dacs1-revoked:${encodeAddressSegment(claim())}:`)) {
         throw new OperationError('revocation_marker_unverified', 'the marker anchor is not one of this seller\'s revocation addresses');
       }
-      return (await readMarker(session, markerAnchor.locator)).artifact;
-    }),
+      return (await readMarker(session, markerAnchor.locator, signal)).artifact;
+    }, true),
   });
 
   // The payment reading for `query` from the retained session and a fresh observation of its payment transfer.

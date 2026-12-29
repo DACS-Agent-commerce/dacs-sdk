@@ -519,14 +519,14 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
 
   // The signature for `input` when nothing is live: the bytes the adapter already holds (`ahead.answer`), or signCreate's,
   // with the approval taken ahead when the journal approves ahead.
-  function signatureFor(input, permit, ahead, attempt, beforeSignature) {
+  function signatureFor(input, permit, ahead, attempt, beforeSignature, connectionId) {
     network.assertWrite();
     if (ahead?.answer !== undefined) { permit(); beforeSignature(); return ahead.answer; }
-    const options = (signal) => ({ signal, ...(ahead ? { approval: ahead.approval, authorize: authorizationOf(permit) } : {}), ...(attempt > 1 ? { attempt } : {}) });
+    const options = (signal) => ({ signal, ...(connectionId ? { connectionId } : {}), ...(ahead ? { approval: ahead.approval, authorize: authorizationOf(permit) } : {}), ...(attempt > 1 ? { attempt } : {}) });
     return withDeadline((signal) => { network.assertWrite(); permit(); beforeSignature(); return signCreate(structuredClone(input), options(signal)); },
       () => Object.assign(new Error(`signCreate did not settle in ${readTimeoutMs} ms; nothing was kept`), { code: 'wallet_sign_timeout' }));
   }
-  async function prepareAnchor(input, observed, permit = allow, ahead = null, beforeSignature = () => {}, found) {
+  async function prepareAnchor(input, observed, permit = allow, ahead = null, beforeSignature = () => {}, found, connectionId) {
     let { live: signed, highestNonce, applied, pending } = found ?? await liveFor(input, observed);
     if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
@@ -537,7 +537,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       const attempt = replacements.nextAttempt(input.logicalAddress);
       // Rolls this round back: the operator is asked with no lock held, and the next round decides again.
       if (approvesAhead && ahead === null) throw new ApprovalNeeded();
-      const answer = await signatureFor(input, permit, ahead, attempt, beforeSignature);
+      const answer = await signatureFor(input, permit, ahead, attempt, beforeSignature, connectionId);
       if (!object(answer) || typeof answer.signedTransaction !== 'string' || answer.signedTransaction.length === 0 || Buffer.byteLength(answer.signedTransaction, 'utf8') > MAX_SIGNED_TRANSACTION_BYTES
           || typeof answer.txHash !== 'string' || !TX_HASH.test(answer.txHash) || nonceOf(answer.nonce, 1) === null) throw Object.assign(new Error('signCreate answered no signed transaction, hash and nonce'), { code: 'wallet_sign_invalid' });
       const problem = signedCreateProblem(answer, input, observed.signatureDomain);
@@ -553,12 +553,12 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   }
   // Runs `change(observed, ahead)` under the writer lock. When it needs a new signature the journal approves ahead for, that
   // round is rolled back, the approval is asked with no lock held, and a second round runs with it; an unused hold is released.
-  async function keptWithApproval(input, permit, change) {
+  async function keptWithApproval(input, permit, change, connectionId) {
     try { return await lockedAfterObserving(input, (observed) => change(observed, null), !approvesAhead); }
     catch (error) { if (!(error instanceof ApprovalNeeded)) throw error; }
     approvalWait.throwIfAborted();
     permit();
-    const ahead = await approveAhead(structuredClone(input), { signal: approvalWait, authorize: authorizationOf(permit) });
+    const ahead = await approveAhead(structuredClone(input), { signal: approvalWait, ...(connectionId ? { connectionId } : {}), authorize: authorizationOf(permit) });
     try { return await lockedAfterObserving(input, (observed) => change(observed, ahead)); }
     finally { await ahead.approval?.release(); }
   }
@@ -604,7 +604,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // wallet's own reads and signing, outside the lease, and a throw sends nothing
   // (the kept row stays). The broadcast follows it with no wallet wait in between.
   // beforeSignature() is the caller's own record that the wallet is asked to sign; an approval that is refused never reaches it.
-  async function ensureEvidence({expectedJournalId,attempt,authorize,recheck,beforeSignature,...input}) {
+  async function ensureEvidence({expectedJournalId,attempt,authorize,recheck,beforeSignature,connectionId,...input}) {
     assertKitOperationAdmitted('ensureEvidence');
     if(authorize!==undefined&&typeof authorize!=='function')throw new TypeError('evidence authorization must be a function');
     if(recheck!==undefined&&typeof recheck!=='function')throw new TypeError('evidence re-check must be a function');
@@ -620,8 +620,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       // a lost broadcast answer cannot leave the caller naming a stale row.
       inspectAttempt(input,attempt,true,accepted?.value===binding);
       db.prepare('INSERT OR IGNORE INTO journal_meta VALUES (?, ?)').run(key,binding);
-      return prepareAnchor(input,observed,permit,ahead,beforeSignature);
-    });
+      return prepareAnchor(input,observed,permit,ahead,beforeSignature,undefined,connectionId);
+    },connectionId);
     if(!signed.applied)await sendSigned(signed,permit,input,recheck);
     return {status:signed.applied?'applied':'submitted',txHash:signed.txHash};
   }

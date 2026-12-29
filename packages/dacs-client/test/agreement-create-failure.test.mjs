@@ -793,3 +793,94 @@ test('the absence check stays on the connection that confirmed the failed CREATE
   assert.deepEqual(reads, ['getTxByHash', 'getNetworkInfo', 'searchStoragePrograms']);
   assert.deepEqual(await journal.get(intent), row);
 });
+
+// Keep the same name answer across the initial plan, a failed block and a restart.
+function persistentNamesakes(t, count) {
+  const w = agreementCreateWorld(t), fetch = w.node.fetch;
+  const rows = Array.from({ length: count }, (_, n) => 'stor-' + n.toString(16).padStart(40, '0'));
+  const seen = { pages: [], searches: [], gets: 0, programs: [] };
+  const page = response => Response.json({ result: 200, response, require_reply: false, extra: null });
+  w.node.fetch = async (url, options) => {
+    const call = options.body && JSON.parse(options.body).params[0];
+    if (call?.message === 'searchStoragePrograms') {
+      const { query, options: { offset, limit } } = call.data;
+      seen.searches.push(offset);
+      return page(rows.slice(offset, offset + limit).map(storageAddress => ({ storageAddress, programName: query })));
+    }
+    if (call?.message === 'getStorageProgramsByOwner') {
+      const { offset, limit } = call.data;
+      seen.pages.push(offset);
+      return page(seen.programs.slice(offset, offset + limit));
+    }
+    if (!call && rows.includes(new URL(url).pathname.split('/').at(-1))) {
+      seen.gets++;
+      if (seen.lost) throw new Error('connection lost');
+      return Response.json({}, { status: 500 });
+    }
+    return fetch(url, options);
+  };
+  w.reopen();
+  return { w, seen };
+}
+
+for (const count of [1, 400]) test('the complete lookup also closes a failed CREATE past ' + count + ' namesakes', async t => {
+  const { w, seen } = persistentNamesakes(t, count);
+  const { id, intent, lane, tx } = await failedOrder(t, { w });
+  assert.ok(seen.pages.length);
+  seen.pages.length = seen.searches.length = seen.gets = 0;
+  let image;
+  w.onPut = (key, row) => { if (key === lane && row.stage === 'failed' && !image) image = w.image(); };
+  await w.recheck(id);
+  assert.equal((await w.journal.get(intent)).stage, 'failed');
+  assert.ok(image);
+  assert.ok(seen.pages.length);
+  assert.equal(seen.gets > 0, count === 1);
+  if (count === 400) assert.deepEqual(seen.searches.slice(-8), [0, 50, 100, 150, 200, 250, 300, 350]);
+
+  w.reopen(image);
+  seen.programs = [{ storageAddress: tx.content.to, programName: 'other' }];
+  await w.recheck(id);
+  assert.equal(w.events(id, event).length, 0);
+  seen.programs = [];
+  await w.recheck(id);
+  await w.recheck(id);
+  assert.equal(w.events(id, event).length, 1);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+});
+
+for (const [when, change] of [['after the first page', 1], ['before the second page', 2]]) {
+  test('a connection change ' + when + ' holds the failed CREATE even if the original connection returns', async t => {
+    const { w, seen } = persistentNamesakes(t, 1);
+    const { id, intent, lane } = await failedOrder(t, { w });
+    const held = await w.journal.get(lane);
+    seen.pages.length = 0;
+    seen.programs = Array.from({ length: 51 }, (_, n) => ({ storageAddress: 'stor-' + (n + 1).toString(16).padStart(40, '0'), programName: 'other' }));
+    // The world uses its original connection except for one context read between pages.
+    let checks = 0;
+    Object.defineProperty(w, 'connectionId', { get() {
+      return seen.pages.length === 1 && ++checks === change ? 'TEST-second-connection' : undefined;
+    } });
+    await w.recheck(id);
+    assert.ok(checks >= change);
+    assert.deepEqual(seen.pages, [0]);
+    assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
+    assert.deepEqual(await w.journal.get(lane), held);
+    assert.deepEqual(w.events(id, event), []);
+    await w.recheck(id);
+    assert.equal((await w.journal.get(intent)).stage, 'failed');
+    assert.equal(w.events(id, event).length, 1);
+    assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+  });
+}
+
+test('a lost GET cannot close a failed CREATE through an empty owner list', async t => {
+  const { w, seen } = persistentNamesakes(t, 1);
+  const { id, intent } = await failedOrder(t, { w });
+  seen.pages.length = 0;
+  seen.lost = true;
+  await w.recheck(id);
+  assert.deepEqual(seen.pages, []);
+  assert.equal((await w.journal.get(intent)).stage, 'broadcast-started');
+  assert.equal(w.events(id, event).length, 0);
+  assert.deepEqual([w.wallet.requests, w.node.broadcasts], [1, 1]);
+});

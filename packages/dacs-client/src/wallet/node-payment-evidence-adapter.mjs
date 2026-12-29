@@ -149,10 +149,16 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     if (kept) throw keptNumber(kept);
   }
   async function connected() { if (demos.rpc_url !== rpcUrl) await demos.connect(rpcUrl); }
-  async function readChainNonce({ signal }) {
+  async function readChainNonce({ signal }, connectionId) {
     await connected();
-    return observeWithDeadline(({ signal: stop }) => settleOnAbort(demos.nodeCall('getAddressNonce', { address: signer }), stop),
+    const check = async () => {
+      if (connectionId !== undefined && (await owner.getContext()).connectionId !== connectionId) throw refuse('connection_changed');
+    };
+    await check();
+    const nonce = await observeWithDeadline(({ signal: stop }) => settleOnAbort(demos.nodeCall('getAddressNonce', { address: signer }), stop),
       { timeoutMs: AUTHORITY_READ_DEADLINE_MS, signal });
+    await check();
+    return nonce;
   }
   // The approved fees and signature domain and the node's height rule come from the pinned chain.
   async function readDebitInputs(signal) {
@@ -603,10 +609,10 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // Claims the signer for the input: `{answer}` (its stored bytes) or `{reservation, nonce}`. A stored request without bytes is
   // uncertain, or busy while this adapter's own ahead approval for it is in progress.
-  async function claimFor(request, signal) {
+  async function claimFor(request, signal, connectionId) {
     await checkOwnForm(request.logicalAddress, signal);
     // The lane is checked under the signer's lock, the lock the native transport holds to issue a write, so no write is issued between this check and the claim.
-    const reserve = () => reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, readChainNonce, signal, beforeClaim: () => assertNativeLaneIdle(signal) });
+    const reserve = () => reservations.reserve({ signer, operation: OPERATION, operationKey: request.logicalAddress, readChainNonce: options => readChainNonce(options, connectionId), signal, beforeClaim: () => assertNativeLaneIdle(signal) });
     const { reservation, nonce } = await claimEvidenceLane(reserve, transport, signer, signal, txHash => endOnProof({ txHash }, signal));
     const { signed, approvalIntent, attemptId } = reservation.active;
     if (signed !== null) {
@@ -650,11 +656,11 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
     }
   }
   // Claims and plans in the queue, then asks outside it, right after the checks run again with no await in between.
-  async function approveClaim(request, signal) {
+  async function approveClaim(request, signal, connectionId) {
     const claim = await inQueue(signal, async () => {
-      const claimed = await claimFor(request, signal);
+      const claimed = await claimFor(request, signal, connectionId);
       if (claimed.answer) return claimed;
-      const attempt = { kind: 'sign', request, held: claimed.reservation, nonce: claimed.nonce, binding: null };
+      const attempt = { kind: 'sign', request, connectionId, held: claimed.reservation, nonce: claimed.nonce, binding: null };
       liveAttempts.add(attempt);
       try { Object.assign(attempt, await planFresh(request, attempt.held, attempt.nonce, signal)); }
       catch (error) { await retireAttempt(attempt, error); throw error; }
@@ -688,7 +694,7 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
   // The chain's next nonce, fees and signature domain must still match the approved plan. Returns the node's height rule as it is now.
   async function assertPlannedInputs(attempt, current, signal) {
-    const chain = await readChainNonce({ signal });
+    const chain = await readChainNonce({ signal }, attempt.connectionId);
     if (!Number.isSafeInteger(chain) || chain < 0) throw refuse('invalid_nonce');
     if (Math.max(chain + 1, current.floor) !== attempt.nonce) throw refuse('approval_mismatch');
     const { signatureDomain, networkFeeDem, rpcFeeDem, window } = await readDebitInputs(signal), planned = attempt.debitInputs;
@@ -757,20 +763,20 @@ export function createPaymentEvidenceCreateAdapter({ reservations, approval, dem
   }
 
   return Object.freeze({
-    async approveAhead(input, { signal = new AbortController().signal } = {}) {
+    async approveAhead(input, { signal = new AbortController().signal, connectionId } = {}) {
       assertReadyToAsk();
       const request = checkedInput(input, signer);
       signal.throwIfAborted();
-      return approveClaim(request, signal);
+      return approveClaim(request, signal, connectionId);
     },
-    async signCreate(input, { signal = new AbortController().signal, approval: hold } = {}) {
+    async signCreate(input, { signal = new AbortController().signal, approval: hold, connectionId } = {}) {
       network.assertWrite();
       assertUnlocked();
       const request = checkedInput(input, signer);
       signal.throwIfAborted();
       if (hold !== undefined) return signWithHold(request, hold, signal);
       return inQueue(signal, async () => {
-        const claim = await claimFor(request, signal);
+        const claim = await claimFor(request, signal, connectionId);
         return claim.answer ?? signFresh(request, claim.reservation, claim.nonce, signal);
       });
     },

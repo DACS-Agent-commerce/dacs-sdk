@@ -2,9 +2,11 @@
 // It owns no key and no journal, and it only reads.
 import { logicalToStorageProgramName } from '@kynesyslabs/dacs';
 import { resolveOwnedStorageProgram } from '@kynesyslabs/dacs/substrate';
+import { isStorageProgramReply } from '../util/http.mjs';
 import { addressForClaim } from '../signatures.mjs';
 
 const NOT_PROVEN_ABSENT = 'the name index does not prove the program absent';
+const NAME_PAGES = { pageSize: 50, maxPages: 8 };
 const MAX_OTHERS_TO_END_HOLD = 32; // The most programs the name index may list when a denied hold ends.
 
 /** An SR-2 refusal with its `code`; `cause`, when given, is the error that caused it. */
@@ -25,15 +27,15 @@ export const lookupFailure = (code, message, cause) => {
 export const demosSr2LookupCause = (error) => (lookupFailures.has(error) ? error.cause : undefined);
 
 /**
- * The searches of one adapter. `signal` is the caller's, `chainIdentity()` checks the source binding, `retained(logicalAddress, writer)`
+ * The searches of one adapter. `signal` is the caller's, `chainBinding()` checks the source binding, `retained(logicalAddress, writer)`
  * gives the saved plan, `nodeCall(message, data)` and `readProgram(address)` are the adapter's bounded reads, and
  * `validateOwnProgram(program)` refuses an own program that is too large.
  */
-export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCall, readProgram, validateOwnProgram }) {
+export function createSr2ProgramLookup({ signal, chainBinding, retained, nodeCall, readProgram, validateOwnProgram, failedOwnerList }) {
   // Whether `signal` ended at a deadline: AbortSignal.timeout's reason, or one of the two deadline errors this package aborts with.
   const deadlinePassed = () => signal?.aborted === true
     && (signal.reason?.name === 'TimeoutError' || signal.reason?.kind === 'timeout' || signal.reason?.code === 'source-read-timeout');
-  const listPage = (programName, offset, limit) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } });
+  const listPage = (programName, offset, limit, lookup) => nodeCall('searchStoragePrograms', { query: programName, options: { exactMatch: true, limit, offset } }, lookup);
 
   // Read known addresses first, check each candidate's exact owner before its
   // payload, then scan bounded name-index pages to detect duplicate owned programs.
@@ -41,7 +43,7 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
   async function resolve(logicalAddress, expectedWriter, known = [], afterKnownFound = async () => {}) {
     const owner = addressForClaim(expectedWriter);
     const programName = logicalToStorageProgramName(logicalAddress);
-    await chainIdentity();
+    const lookup = { connectionId: (await chainBinding()).connectionId };
     const saved = await retained(logicalAddress, expectedWriter);
     let outcome;
     try {
@@ -52,10 +54,11 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
         knownAddresses: [...known, saved?.nativeAddress],
         cancelSignal: signal,
         isDeadlineReached: deadlinePassed,
-        pageSize: 50,
-        maxPages: 8,
-        readListPage: (offset, limit) => listPage(programName, offset, limit),
-        readProgram,
+        ...NAME_PAGES,
+        readListPage: (offset, limit) => listPage(programName, offset, limit, lookup),
+        readProgram: address => readProgram(address, lookup),
+        isProgramReply: error => demosSr2LookupCause(error)?.storageProgramReply === true,
+        readOwnerList: excluded => nodeCall('getStorageProgramsByOwner', { owner }, { ...lookup, excluded }),
         validateOwnProgram,
         afterKnownFound: async (native, runListCheck) => { await afterKnownFound(native); await runListCheck(); },
       });
@@ -64,12 +67,12 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
       if (signal?.aborted) lookupFailure('source-read-timeout', 'SR-2 observation passed its deadline', error);
       throw error;
     }
-    if (outcome.status === 'present') return outcome.program;
+    if (outcome.status === 'present') return { program: outcome.program, lookup };
     if (outcome.status === 'absent') {
       if (saved) reject('indeterminate', 'retained handoff has no authenticated native readback');
-      // `planWrite` plans a CREATE on this answer, so a listed program that was not read leaves it undecided, however many are listed.
+      // `planWrite` plans a CREATE on this answer, so every listed address needs settled ownership.
       if (!outcome.complete) reject('indeterminate', NOT_PROVEN_ABSENT);
-      return null;
+      return { lookup };
     }
     if (outcome.status === 'multiple-owned') reject('indeterminate', 'multiple programs belong to this logical address and writer');
     if (outcome.status === 'invalid') {
@@ -86,30 +89,32 @@ export function createSr2ProgramLookup({ signal, chainIdentity, retained, nodeCa
     reject('indeterminate', 'native readback lacks an exact address, owner, data or metadata', { cause: outcome.cause });
   }
 
-  // The one page of the name index for the retained `plan`, with every program it names read. The index names no owner. A page that
-  // lists the plan's own address counts as no page, so it never proves the program absent.
-  async function searchIndex(plan) {
+  // A denied unsigned handoff still needs one page of readable foreign programs. Only a
+  // confirmed failure can also use the wallet list. Neither list may contain the plan itself.
+  async function searchIndex(plan, lookup) {
     return resolveOwnedStorageProgram({
       logicalAddress: plan.logicalAddress,
       programName: plan.programName,
       expectedOwner: plan.owner,
       knownAddresses: [],
       cancelSignal: signal,
-      pageSize: 50,
-      maxPages: 1,
+      ...(failedOwnerList ? {
+        ...NAME_PAGES,
+        isProgramReply: isStorageProgramReply,
+        readOwnerList: excluded => failedOwnerList(plan.owner, new Set([...excluded, plan.nativeAddress])),
+      } : { pageSize: 50, maxPages: 1 }),
       readListPage: async (offset, limit) => {
-        const rows = await listPage(plan.programName, offset, limit);
+        const rows = await listPage(plan.programName, offset, limit, lookup);
         const listsPlan = Array.isArray(rows) && rows.some((row) => row?.storageAddress === plan.nativeAddress);
         return listsPlan ? null : rows;
       },
-      readProgram,
+      readProgram: address => readProgram(address, lookup),
     });
   }
 
-  // Passes only when every listed program was read, at most 32 are listed and none is this owner's or at the plan's address.
-  async function assertNoneListed(plan) {
-    const lookup = await searchIndex(plan);
-    if (lookup.status === 'absent' && lookup.complete && lookup.others <= MAX_OTHERS_TO_END_HOLD) return;
+  async function assertNoneListed(plan, binding) {
+    const lookup = await searchIndex(plan, binding);
+    if (lookup.status === 'absent' && lookup.complete && (failedOwnerList || lookup.others <= MAX_OTHERS_TO_END_HOLD)) return;
     const sourceError = demosSr2LookupCause(lookup.cause);
     // A failed source read stays marked as one, with the error it threw.
     if (sourceError !== undefined) lookupFailure('indeterminate', NOT_PROVEN_ABSENT, sourceError);

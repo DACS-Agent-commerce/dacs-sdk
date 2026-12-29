@@ -222,7 +222,7 @@ test('an indexed 404 or foreign candidate and a duplicate owner issue no proof r
     world.answer = (path) => (path === `/storage-program/${OTHER_ADDRESS}` ? { ...structuredClone(world.fixture.native), storageAddress: OTHER_ADDRESS, ...(owner === null ? {} : { owner }) } : undefined);
     return world;
   };
-  const cases = [['native-address-miss', () => markerWorld(t, { storageMiss: true })], ['name-index-miss', () => withCandidate(`0x${'2'.repeat(64)}`)],
+  const cases = [['indeterminate', () => markerWorld(t, { storageMiss: true })], ['name-index-miss', () => withCandidate(`0x${'2'.repeat(64)}`)],
     ['indeterminate', () => withCandidate(null)]];
   for (const [reason, build] of cases) {
     const world = await build(), readers = world.readers({ trustedFinality: TRUSTED_FINALITY });
@@ -398,7 +398,7 @@ test('a marker that does not read back is never admitted, whatever the node says
     world.answer = (path, body) => (PROOF_MESSAGES.includes(messageOf(body)) ? ok(messageOf(body) === 'getStorageProof' ? ABSENT.reply : ABSENT_HEAD) : otherPath(path));
   };
   const duplicateOwner = (f) => { f.state.rows = [...f.state.rows, { programName: f.native.programName, storageAddress: OTHER_ADDRESS }]; };
-  const misses = [['name-index-miss', { change: (f) => { f.state.rows = []; } }], ['native-address-miss', { storageMiss: true }], ['indeterminate', { change: duplicateOwner }]];
+  const misses = [['name-index-miss', { change: (f) => { f.state.rows = []; } }], ['indeterminate', { storageMiss: true }], ['indeterminate', { change: duplicateOwner }]];
   for (const [reason, options] of misses) {
     const world = await vectorWorld(t, options), sink = recordingSink();
     nodeSays(world, (path) => (path === `/storage-program/${OTHER_ADDRESS}` ? { ...structuredClone(world.fixture.native), storageAddress: OTHER_ADDRESS } : undefined));

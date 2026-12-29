@@ -287,3 +287,65 @@ for (const [label, value] of malformedPaymentTxRefs.slice(0, 6)) test(`a signed 
   assert.equal(result.disposition, 'rejected', JSON.stringify(result)); assert.equal(result.authenticated, true);
   assert.equal(result.reason, 'native-payment-evidence-scope-mismatch');
 });
+
+test('a retained signed CREATE with a destination 404 needs only the clear name answer', async () => {
+  const calls = [];
+  const f = await consumerFixture({ respond(url, init) {
+    if (!init.body) {
+      calls.push(new URL(url).pathname.split('/').at(-1));
+      return new Response(null, { status: 404, headers: { 'x-dacs-simulation': 'fixture' } });
+    }
+    const { message } = JSON.parse(init.body).params[0];
+    calls.push(message);
+    if (message === 'searchStoragePrograms') return json({ result: 200, response: [] });
+  } });
+  let retained = 0;
+  const consumer = createNativePaymentEvidenceConsumer({ rpcUrl: 'http://127.0.0.1:9922/', fetchImpl: f.fetchImpl, now: () => NOW,
+    readSignedProjection: async () => { retained++; return f.signed; } });
+  const result = await consumer.readEvidence({ ...f.input, answerProjectionOnly: false, signedProjection: undefined });
+  assert.equal(result.disposition, 'indeterminate');
+  assert.equal(result.nativeObservation, 'native-address-miss');
+  assert.equal(retained, 1);
+  assert.deepEqual(calls, ['getBlockByNumber', f.signed.content.to, 'searchStoragePrograms']);
+});
+
+for (const mode of ['empty', 'found', 'own unreadable', 'foreign', 'index refused', 'claimed own', 'owner refused', 'own 404']) {
+  test('an unreadable evidence namesake beside ' + mode, async () => {
+    const foreign = 'stor-' + '01'.repeat(20), gets = [], pages = [], names = [];
+    const f = await consumerFixture({ respond(url, init, state) {
+      if (!init.body) {
+        const address = new URL(url).pathname.split('/').at(-1);
+        gets.push(address);
+        if (address === foreign || mode === 'own 404') return new Response(null, { status: address === foreign ? 500 : 404, headers: { 'x-dacs-simulation': 'fixture' } });
+        if (mode === 'foreign') return json({ ...state.native, owner: buyer.address });
+        return;
+      }
+      const { message, data } = JSON.parse(init.body).params[0];
+      const row = { ...state.rows[0], storageAddress: foreign };
+      if (message === 'searchStoragePrograms') {
+        names.push(data.options.offset);
+        if (mode === 'index refused') return json({ result: 500, response: null });
+        if (mode === 'claimed own') row.owner = seller.address;
+        return json({ result: 200, response: [row] });
+      }
+      if (message === 'getStorageProgramsByOwner') {
+        pages.push(data.offset);
+        if (mode === 'owner refused') return json({ result: 500, response: null });
+        const rows = mode === 'own unreadable' ? [row] : state.rows;
+        return json({ result: 200, response: data.offset || mode === 'empty' ? [] : rows });
+      }
+    } });
+    if (mode === 'found') {
+      const result = await f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, expectedArtifactKind: 'SettlementEvidence' });
+      assert.equal(result.receipt.nativeAddress, f.native.storageAddress);
+    } else {
+      const result = await f.consumer.readEvidence({ ...f.input, answerProjectionOnly: false, signedProjection: undefined });
+      assert.equal(result.disposition, 'indeterminate');
+      assert.equal(result.nativeObservation, mode === 'empty' ? 'name-index-miss' : undefined);
+    }
+    const skip = ['index refused', 'claimed own'].includes(mode);
+    assert.deepEqual(names, [0]);
+    assert.deepEqual(pages, skip ? [] : ['empty', 'owner refused', 'own unreadable'].includes(mode) ? [0] : [0, 0, 1]);
+    assert.deepEqual(gets, mode === 'index refused' ? [] : ['found', 'foreign', 'own 404'].includes(mode) ? [foreign, f.native.storageAddress] : [foreign]);
+  });
+}

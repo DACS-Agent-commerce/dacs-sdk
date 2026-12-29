@@ -96,7 +96,7 @@ test('L4 release names one exact hold and leaves other reservations counted',asy
  assert.deepEqual(await releaseSellerContextHolds({evidencePath:path,jobId:JOBS[0],holdId:'a',now:()=>T0}),['a']);
  assert.equal(heldPolicyBudget(withContextHolds(parsePolicyLedger(await readFile(path,'utf8')).rows),T0).writes,2);
 });
-test('S1 seller records require manual prepayment approval and retain held-evidence visibility',async()=>{
+test('seller purchase records require manual prepayment approval and retain held-evidence visibility',async()=>{
  const draft={parties:[{role:'buyer',primaryClaim:buyer},{role:'seller',primaryClaim:seller}],listingRef:pin,generatedAt:T0,terms:{price:{amount:'1',currency:'DEM'},deadline:T0+1000}};
  const session={jobId:JOBS[0],buyerBundle:{presentedBy:buyer},proposal:{plan:{draft}},proposalAdmission:{observedAt:T0}};
  const resolver=sellerRecordsPurchaseResolver({sessionOf:()=>session,buyerAccess:()=>({allowsWallet:()=>true}),now:()=>T0});
