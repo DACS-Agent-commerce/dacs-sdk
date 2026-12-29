@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { paymentPairWriter } from './helpers/payment-pair-writer.mjs';
 import assert from 'node:assert/strict';
 import { cpSync, existsSync, readFileSync } from 'node:fs';
 import { join, relative, resolve } from 'node:path';
@@ -130,7 +131,8 @@ test('in a fresh child in the consumer directory, the packed node-wallet entry c
       }
       rows.set(key, structuredClone(value));
     };
-    const journal={get:async k=>rows.get(k)??null,put,entries:async()=>[...rows],withWalletLock:async(k,work)=>work(),
+    const journal={putPaymentPair:(${paymentPairWriter})(rows,nativeWalletLaneKey,null),
+      get:async k=>rows.get(k)??null,put,entries:async()=>[...rows],withWalletLock:async(k,work)=>work(),
       withOwnedOrAcquiredLane:async(k,work)=>work(),appendUnderLock:async(k,key,v)=>{if(rows.has(key))throw Object.assign(new Error('exists'),{code:'journal-key-exists'});rows.set(key,structuredClone(v));}};
     const key=new TextEncoder().encode(entropyToMnemonic(randomBytes(32),wordlist));
     const options={admission:{binding,currentLocal:owner.currentLocal},owner,journal,approve:async()=>true,clock:{now:()=>T0},stopped:async()=>false,feeCeilingOs:'50000000000'};

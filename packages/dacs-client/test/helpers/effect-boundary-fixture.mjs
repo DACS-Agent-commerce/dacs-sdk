@@ -11,7 +11,6 @@ import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-ad
 installPurchaseAdmissionHook();
 export const { setPurchaseAdmission } = await loadAdmissionDouble();
 const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
-const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 export const { createEffectBoundary } = await import('../../src/wallet/effect-boundary.mjs');
 export const flush = () => new Promise(resolve => setImmediate(resolve));
 export const settleUntil = async condition => { for (let tries = 0; tries < 50 && !condition(); tries++) await flush(); assert.ok(condition(), 'the expected state was not reached'); };
@@ -26,6 +25,7 @@ export function controlledClock() {
 }
 /** With `own` (see own-network.mjs) the boundary is bound to that network's node; call it under that network. */
 export async function boundaryWorld(t, own = null) {
+  const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
   setPurchaseAdmission('testnet-tp1');
   const local = own && { endpoint: own.endpoint, transportAuthority: 'vector-authority', connectionId: 'vector-conn-1' };
   const bound = await bindFixture(own ? { record: own.rig.record, local, readAuthority: own.authority } : {});

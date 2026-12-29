@@ -27,6 +27,7 @@ import { checkPublishedListing } from './doctor-listing-check.mjs';
 import { MAX_REPORT_BYTES, MAX_REPORT_ROWS, readAdmissionCleanupReport, readOpenOrders, readSellerCapacityReport } from './doctor-reports.mjs';
 import { CERT_RENEWAL_MARGIN_DAYS, RECORD_NOTICE_DAYS, certificateDaysLeft, checkResult as result } from './doctor-result.mjs';
 import { checkRunningSeller } from './doctor-running.mjs';
+import { paymentReviewLines } from './status.mjs';
 
 export { CERT_RENEWAL_MARGIN_DAYS };
 const TLS_FILE_MAX_BYTES = 65_536;
@@ -397,7 +398,7 @@ async function checkWalletJournals(dataDirectory) {
  * Returns true when every check is PASS or NOT-APPLICABLE-YET; FAIL, NOT-RUN and any other status make it false. Only the checks'
  * fixed codes and bounded values are written.
  */
-export function renderDoctorReport(checks, stdout) {
+export function renderDoctorReport(checks, stdout, payments = []) {
   const allPassed = checks.every(({ status }) => status === 'PASS' || status === 'NOT-APPLICABLE-YET');
   const pairs = (entries) => entries.map(([key, value]) => ` ${key}=${value}`).join('');
   const line = ({ name, status, code, detail, evidence }) => {
@@ -405,7 +406,8 @@ export function renderDoctorReport(checks, stdout) {
     return `${name}: ${[status, code].filter(Boolean).join(' ')}${detail === undefined ? '' : `{${detail}}`}${pairs(entries.filter(([, value]) => !Array.isArray(value)))}\n`
       + lists.flatMap(([key, items]) => items.map((item) => `  ${key}:${pairs(Object.entries(item))}\n`)).join('');
   };
-  stdout.write(`${checks.map(line).join('')}doctor: ${allPassed ? 'passed' : 'failed'}\n`);
+  const review = payments.length && payments[1] !== '  none' ? payments.join('\n') + '\n' : '';
+  stdout.write(`${checks.map(line).join('')}${review}doctor: ${allPassed ? 'passed' : 'failed'}\n`);
   return allPassed;
 }
 
@@ -447,5 +449,6 @@ export async function runDoctor({ dataDirectory, stdout, identity, running = fal
     }
   }
   Object.freeze(context.checks);
-  return { passed: renderDoctorReport(context.checks, stdout), context: Object.freeze(context) };
+  const payments = context.config && isPrivateDirectory(dataDirectory) ? await paymentReviewLines(dataDirectory, Date.now()) : [];
+  return { passed: renderDoctorReport(context.checks, stdout, payments), context: Object.freeze(context) };
 }

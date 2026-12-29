@@ -24,11 +24,11 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { closingVersion, readOwnerPrograms, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
-import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
+import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
-import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
-import { wasNotSent, saveBroadcastRows } from './not-sent-refusal.mjs';
+import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
+import { wasNotSent, requirePaymentPair, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
 import { FATE_UNPROVEN, includedInBlock, noteHeld, proveNeverExecuted, writeAtAddress } from './storage-write-fate.mjs';
 import { storageFailureAnswer } from './storage-failure-answer.mjs';
@@ -273,7 +273,7 @@ const isIsoTime = (v) => isText(v) && !Number.isNaN(Date.parse(v)) && new Date(v
 // A row of one of the payer's three lists exactly as this source writes it: the transfer's normalized terms and digest, then `rest`.
 const isTransferRow = (row, rest) => hasKeys(row, ['nonce', 'to', 'amountOs', 'payloadDigest', ...rest]) && Number.isSafeInteger(row.nonce) && row.nonce >= 0
   && isText(row.to) && nativeAddress(row.to) === row.to && decimalOs(row.amountOs) !== null && isText(row.payloadDigest) && HASH.test(row.payloadDigest);
-const isClaimRow = (row) => isTransferRow(row, ['leaseId', 'expiresAt', ...(Object.hasOwn(row ?? {}, 'confirmTxAt') ? ['confirmTxAt'] : [])])
+export const isClaimRow = (row) => isTransferRow(row, ['leaseId', 'expiresAt', ...(Object.hasOwn(row ?? {}, 'confirmTxAt') ? ['confirmTxAt'] : [])])
   && isText(row.leaseId) && isIsoTime(row.expiresAt) && (row.confirmTxAt === undefined || isIsoTime(row.confirmTxAt));
 const isRefusalRow = (row) => isTransferRow(row, ['gate', 'refusedAt']) && CANCEL_GATES.includes(row.gate) && isIsoTime(row.refusedAt);
 const isCancelledRow = (row) => isTransferRow(row, ['operationId', 'cancelledAt']) && isText(row.operationId) && isIsoTime(row.cancelledAt);
@@ -547,12 +547,13 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   };
   // All four requests hold the wallet lane through the reply. Under the CREATE lock, both rows are read before final, which runs the
   // boundary's last checks and invokes the request in the same synchronous turn.
-  const transmit = async (body, headers, { final, pass, tx }) => {
+  const transmit = async (body, headers, { final, pass, tx, started }) => {
     return withOpenCreate(journal, pinned, tx, async () => {
       await context();
       const row=await journal.get(lane(tx.content.from)), kept=await journal.get(intent(tx.hash));
       if(kept?.closing!==undefined || (row?.hash===tx.hash && row.closing!==undefined)) fail('outcome_unknown','the signed write is closed');
       if(body.params[0].extra==='broadcastTx' && ![row,kept].every(r=>r?.hash===tx.hash && JSON.stringify(r.signedTransaction)===JSON.stringify(tx))) fail('journal_error','both rows must retain the signed write');
+      if(started && ![row,kept].every(r=>JSON.stringify(r)===started)) fail('journal_error','the started payment rows changed before dispatch');
       const send = (request) => final(() => assertCurrentAuthorization(pass), () => post(body, headers, undefined, request));
       if (!demo || tx.content.data?.[1]?.metadata?.artifactKind !== 'FinalityCommitmentRecord') return send();
       return sendCommitment(journal, tx.hash, fetchImpl, send);
@@ -821,6 +822,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // One row at broadcast-started and the other finished as withheld conflict: a reopen keeps rows at broadcast-started as they
       // are, so the withheld row would still say nothing was sent while the bytes are on the wire.
       if(row.stage !== retained.stage) return unavailable('the lane and intent rows are at different stages');
+      if(tx.content.type==='native' && row.stage==='broadcast-started' &&
+          (!matchesPaymentPair(laneKey,intent(hash),row) || JSON.stringify(row)!==JSON.stringify(retained)))
+        return unavailable('the payment needs two matching starts bound to its wallet lane');
     } else if(unfinished(row)) return unavailable('the lane holds another unfinished transfer');
     const history=classifyDispatchHistory(records);
     if(history.status==='never-transmitted' && retained && sellerArtifactCreate(tx.content)) {
@@ -1640,7 +1644,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if(latest?.hash===hash)await retain(lane(address),failed);
     return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:true,...(end.usedByFailure?end:{neverExecuted:true}),...(user===undefined?{}:{consumedByHash:user})};
   }
-  const interruptsReadback = error => isPurchaseStoreFailure(error) || isHostStopRefusal(error) || error?.code === 'profile_not_admitted';
+  const interruptsReadback = error => isPurchaseStoreFailure(error) || isHostStopRefusal(error) || error?.code === 'profile_not_admitted' || error?.code === 'journal_error';
   // The signed write `hash` of `address` when the lane's whole dispatch history shows no possible send of it, or passes `unsentBy`; else null.
   // The native-only capability knows payments alone. The lane is one chain's, so bytes signed under an earlier pin version count too.
   async function unissuedWrite(address,hash,unsentBy=(records) => isSignedHeldSendHistory(records,0) || classifyDispatchHistory(records).status==='never-transmitted' || stoppedAtItsRows(records)) {
@@ -1669,14 +1673,26 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const { tx }=found;
     return tx.content.type==='native' || (agreement && tx.content.type==='storageProgram') ? { hash,nonce:tx.content.nonce,signedTransaction:tx,storageWriteReferenceBlock:highestConfirmation(history) } : null;
   }
-  // Only a matching complete history supplies the broadcast payment's confirmation height.
-  async function broadcastPayment(r,latest) {
+  // Older writers could save the answer on the intent before updating the lane.
+  const splitAnswer=(r,latest) => latest?.stage==='broadcast-started' && ['broadcast-accepted','broadcast-answered'].includes(r.stage);
+  // Only a matching history supplies the broadcast payment's confirmation height.
+  async function broadcastPayment(r,latest,stage=r.stage) {
     const tx=r.signedTransaction, hash=r.hash;
-    if(latest?.hash!==hash || latest.stage!==r.stage || latest.nonce!==r.nonce || tx.content.nonce!==r.nonce || tx.signature?.type!=='ed25519' || !tx.signature.data
+    if(latest?.hash!==hash || (latest.stage!==r.stage && !splitAnswer(r,latest)) || latest.nonce!==r.nonce || tx.content.nonce!==r.nonce || tx.signature?.type!=='ed25519' || !tx.signature.data
       || JSON.stringify(latest.signedTransaction)!==JSON.stringify(tx) || latest.networkBinding?.chainIdentity!==pinned.chainIdentity
       || latest.networkBinding?.network!==pinned.network || latest.networkBinding.pinVersion!==r.networkBinding.pinVersion || (latest.closing?.block && canonicalize(latest.closing)!==canonicalize(r.closing))) return false;
-    const signed=await unissuedWrite(tx.content.from,hash,records=>completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),r.stage));
-    return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? signed : null;
+    let refused=false,paired=false;
+    const signed=await unissuedWrite(tx.content.from,hash,records=>{
+      const last=records.at(-1)?.state;
+      refused=last==='dispatch-withheld';
+      paired=refused || splitAnswer(r,latest) || last==='dispatch-started' || (stage!=='broadcast-started' && last==='dispatch-unknown');
+      if(paired && JSON.stringify({ ...latest,stage:r.stage })!==JSON.stringify(r)) {
+        if(last!=='dispatch-started' || latest.stage!==r.stage || !interruptedClose(latest,r,pinned,r.nonce)
+          || (r.storageWriteReferenceBlock ?? null)!==highestConfirmation(records)) return false;
+      }
+      return completePaymentPasses(records,answer=>acceptsConfirmation(answer,tx),stage,{ forWindowProof:true });
+    });
+    return JSON.stringify(signed?.signedTransaction)===JSON.stringify(tx) ? { ...signed,refused,paired } : null;
   }
   const finalEnd=(r,proof=closedEnd(r)) => ({ disposition:'failed',hash:r.hash,nonce:r.nonce,noResend:true,resolved:proof!==null,...proof });
   // A verified closing block. Only bytes proven never sent may close at the end of their own execution window.
@@ -1703,12 +1719,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const unsentRow=(r) => r.stage==='failed' && (withheldRow(r) || r.failure?.unsent===true);
   const supersededRow=(r) => r.stage==='failed' && r.failure?.supersededByHash!==undefined;
   // Save the closing mark first. A CREATE needs its signed window and a clear address. Record any missing evidence in why.error.
-  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,verify,retirement,why={} }={}) {
+  async function closeUnrun(address,r,latest,binding,{ changes={},failedBody=null,broadcast=false,fresh=false,replacing,verify,retirement,why={} }={}) {
     let row=r,saved=null;
     const { content }=row.signedTransaction,native=content.type==='native',reproved=supersededRow(row) || (native && row.stage==='failed' && !unsentRow(row));
     // A row at `failed` frees its lane, so without its own proof it is saved there only when the lane already says so.
     const opens=() => r.stage==='failed' && !unsentRow(r) && latest?.stage!=='failed' && closedEnd(row)===null;
-    const save=async(more) => { row={ ...row,...more }; await retain(intent(row.hash),row,retirement?.checkDelivery); if(latest?.hash===row.hash && !(verify && row.stage==='failed') && !opens()) await retain(lane(address),row,retirement?.checkDelivery); saved=row; };
     const mark=block=>({ block,...(broadcast ? { stage:r.stage } : {}) });
     const unproven=(message) => Object.assign(new Error(message),{ code:FATE_UNPROVEN,cause:new Error(message) });
     try {
@@ -1716,8 +1731,22 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const unsent=changes.failure?.unsent || unsentRow(row);
       if(unsent && !native && !changes.failure?.unsent && JSON.stringify((await unissuedWrite(address,r.hash))?.signedTransaction)!==JSON.stringify(r.signedTransaction)) return null;
       if((unsent || reproved) && (row.nonce!==content.nonce || row.hash!==row.signedTransaction.hash || sha(JSON.stringify(content))!==row.hash)) return null;
-      const proofRow=broadcast ? await broadcastPayment(row,latest) : row;
+      // A replacement checks the saved pair and original dispatch stage before proving the candidate block.
+      const proofRow=broadcast ? await broadcastPayment(replacing ?? row,latest,replacing?.closing.stage) : row;
       if(!proofRow || (broadcast && content.data?.[1]?.nativeOperation!=='send')) return null;
+      const save=async(more) => {
+        const before=saved ? row : replacing ?? row;
+        row={ ...row,...more };
+        if(broadcast && proofRow.paired) {
+          // Compare the interrupted pair first, then both copies of each closing mark.
+          if(retirement?.checkDelivery) await retirement.checkDelivery();
+          await paymentJournalCall(() => saveBroadcastRows(journal,intent(row.hash),lane(address),row,JSON.stringify({ lane:saved ?? latest,intent:before })));
+        } else {
+          await retain(intent(row.hash),row,retirement?.checkDelivery);
+          if(latest?.hash===row.hash && !(verify && row.stage==='failed') && !opens()) await retain(lane(address),row,retirement?.checkDelivery);
+        }
+        saved=row;
+      };
       const referenceBlock=reproved || unsent || !native
         ? await highestConfirmedForHash(paymentJournalReader({ journal }).journal,lane(address),row.hash,proofRow.storageWriteReferenceBlock)
         : proofRow.storageWriteReferenceBlock;
@@ -1725,6 +1754,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const last=lastRunBlock(content.reference_block,referenceBlock);
       if(last===null) throw unproven(`the signed write ${row.hash} names no reference block, so it stays held`);
       if(!row.closing?.block || row.closing.block.number<last) {
+        if(broadcast && replacing) return null;
         if(!binding.connectionId || (await context()).connectionId!==binding.connectionId) return null;
         const info=await node('getNetworkInfo',{});
         if(!namesReferenceBlockRule(info)) throw unproven(`the node build ${referenceBlockWindow(info).version ?? 'is unknown and'} names no last block for a signed write, so ${row.hash} stays held there`);
@@ -1740,14 +1770,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           await save({ ...ref,closing:{ ...mark(block),build } });
         return saved;
       }
-      if(broadcast && !latest.closing?.block) await retain(lane(address),row);
-      await proveNeverExecuted({ sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
+      if(broadcast && !latest.closing?.block) {
+        if(proofRow.paired) await save({});
+        else await retain(lane(address),row);
+      }
+      await proveNeverExecuted({ fresh,sellerWrite:sellerArtifactCreate(content),buyerPayment:broadcast,hash:row.hash,nonce:row.nonce,signedReference:content.reference_block,referenceBlock,closingBlock:row.closing.block,
         address,pins:pinned,reads:fateReads(failedBody,row.closing.build),signal:closing.signal });
       const other=native ? null : await writeAtAddress(() => readProgram(content.to),{ hash:row.hash,storageAddress:content.to });
       if(other?.sameLogicalAddress) throw unproven(`the storage address of the signed write ${row.hash} has the program of ${other.numberUsedBy ?? 'another write'}, so it stays held`);
       // The connection still answers for the same chain after the last read of the proof.
       if((await binder.recover(binding)).connectionId!==binding.connectionId) throw unproven('the connection changed during the proof');
-      await save({ ...changes,...ref,networkBinding:binding,stage:'failed',failure:verify ? await verify() : { blockNumber:row.closing.block.number,nonceFence:row.nonce-1 } });
+      // The refusal never proves a broadcast. Only after the full scan can it
+      // retain the same never-transmitted end as a completed withheld pair.
+      const withheldEnd=broadcast && proofRow.refused ? { closing:{ block:row.closing.block,build:row.closing.build } } : {};
+      await save({ ...changes,...ref,...withheldEnd,networkBinding:binding,stage:'failed',failure:verify ? await verify() : { blockNumber:row.closing.block.number,nonceFence:row.nonce-1 } });
     } catch(error) { if(interruptsReadback(error)) throw error; if(interruptsReadback(error?.cause)) throw error.cause; if(error?.code?.startsWith('journal')) throw error; why.error=error; }
     return saved;
   }
@@ -1809,10 +1845,30 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
+        // A conflicting unsent mark cannot release a broadcast lane. The chain can still prove inclusion.
+        const nativeUnsent=unsentRow(r) && r.signedTransaction.content.type==='native';
+        let inclusionOnly=nativeUnsent && sameLane && RESENDABLE_STAGES.has(latest.stage);
+        if(nativeUnsent && withheldRow(r) && latest?.stage==='broadcast-started') {
+          const matches=sameLane && latest.failure===undefined && latest.closing===undefined && buyerPayment(latest)
+            && canonicalize(r)===canonicalize({ ...latest,stage:'failed',failure:{ withheld:true } })
+            && JSON.stringify(r.signedTransaction)===JSON.stringify(latest.signedTransaction);
+          let singleRefusal=false;
+          const signed=matches && await unissuedWrite(address,hash,records=>{
+            singleRefusal=records.at(-1)?.state==='dispatch-withheld' && records.filter(record=>record.state==='dispatch-started').length===1;
+            return interruptedWithholdHistory(records,pinned.pinVersion);
+          });
+          inclusionOnly=JSON.stringify(signed?.signedTransaction)!==JSON.stringify(r.signedTransaction);
+          // Only a single durable refusal can repair the failed lane before the window proof.
+          if(!inclusionOnly && !singleRefusal) {
+            await paymentJournalCall(() => saveBroadcastRows(journal,intent(hash),lane(address),latest,JSON.stringify({ lane:latest,intent:r })));
+            r=latest;
+          }
+        }
         const status=await readStatus(hash,undefined,lostArtifact || (kept && buyerPayment(r) && !closedEnd(r)) ? r : undefined);
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
+        if(inclusionOnly && !verifiedInclusion(status)) return pending(r);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
           latest.nonce!==r.nonce || JSON.stringify(latest.signedTransaction)!==JSON.stringify(r.signedTransaction));
@@ -1845,7 +1901,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const stopped=r.stage==='broadcast-started' && !r.closing?.stage && (!kept || r.closing!==undefined) && await unissuedWrite(address,hash,stoppedAtItsRows);
           const broadcast=!storageWrite && !stopped && RESENDABLE_STAGES.has(r.stage);
           if(broadcast) {
-            if(!kept || latest?.stage!==r.stage || latest.hash!==hash || (r.closing?.stage && r.closing.stage!==r.stage)) return pending(r);
+            if(!kept || latest?.hash!==hash || (latest.stage!==r.stage && !splitAnswer(r,latest)) || (r.closing?.stage && r.closing.stage!==r.stage)) return pending(r);
           } else if(!storageWrite && !ended && !reprove && latest?.hash===hash && latest.stage==='broadcast-accepted') return pending(r);
           else if(!(unsent || ended || ownRecord || stopped || reprove)) return pending(r);
           if (ended && lostArtifact && status?.state!=='unknown') return pending(r);
@@ -1862,6 +1918,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Do not copy an unproven unsent mark onto an open lane with a different send time.
           if (conflictingTimes && unsent && latest.stage!=='failed') return pending(r);
           if ((unsent || ended) && latest?.hash === hash && (latest.stage !== 'failed' || (ended && !closedEnd(latest)))) await retain(lane(address),r,retirement?.checkDelivery);
+          // A replacement is only a candidate. Re-run the wallet proof against it before saving anything.
+          const replacement=closingPair?.replacement;
+          if(replacement && status?.state==='unknown' && !storageWrite && (ended || r.failure?.unsent===true)
+            && r.failure.usedByFailure===undefined && replacement.number===r.closing?.block?.number && replacement.hash!==r.closing.block.hash) {
+            const closing={ ...r.closing,block:{ number:replacement.number,hash:replacement.hash } };
+            const sent=closing.stage!==undefined;
+            if(sent && (!RESENDABLE_STAGES.has(closing.stage) || !latest?.closing?.block)) return pending(r);
+            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ fresh:true,broadcast:sent,replacing:r,why });
+            return pending(r);
+          }
           if (ended) return finalEnd(r);
           const row=(status?.state === 'unknown' ? await closeUnrun(address,r,latest,binding,{ broadcast,retirement,why }) : null) ?? r;
           return closedEnd(row) || withheldBroadcast(row) ? finalEnd(row) : pending(row);
@@ -1870,6 +1936,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         writeProofs.delete(hash);
         const reused=cached && writeProof && canonicalize(writeProof)===canonicalize({disposition:'included',receipt:cached.receipt,noResend:true}) && sameContext(cached.context,await context()) && cached.signed===JSON.stringify(r.signedTransaction) && cached.receipt.blockNumber===status.blockNumber;
         const tx=reused?null:await node('getTxByHash',{hash});
+        if(inclusionOnly && tx?.status==='failed') return pending(r);
         if(storageWrite && tx?.status==='failed') return failedCreate(tx);
         if(failedTransfer && tx?.status!=='failed') return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
@@ -1918,6 +1985,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const held=kind === LISTING_SIGNED_HELD ? await requireHeldListingUnsent(named,HELD_SEND_RECORDS.start,message) : null;
     const scope=held ? Object.freeze({ ...named,heldPass:held.heldPass }) : named;
     const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;
+    if(tx.content.type==='native') requirePaymentPair(journal);
     const authenticate=async () => {
       const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
       return { identity,timestamp,signature:await signRpc(sha(`${identity}:${timestamp}`)) };
@@ -2110,6 +2178,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       if (phase === 'signature') {
         const reopen=reopening.getStore();
         const transfer=declaredTransfer(request.transfer);
+        if(transfer || !agreement) requirePaymentPair(journal);
         // A seller job's pass names the job's own operation id; any other lease is its own operation.
         const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId;
         const { fence, prior } = await connectionWait(address,phase,signal,wallet,async stop => {
@@ -2191,6 +2260,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       try {
       await verifyTransactionSignature(tx);
       const create=tx.content.type === 'storageProgram';
+      if(!create) requirePaymentPair(journal);
       if(call.extra === 'confirmTx') {
         l.confirmed=null;l.readyHash=null;l.confirmedAgain=false;
         // Read before the issued intent, so uncertain bytes refuse with this code even when an intent exists too.
@@ -2209,7 +2279,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // cancelled, otherwise claimed (a lease that named none) and marked as
         // having reached confirmTx, so a cancellation in any process sees it
         // while the lease runs. confirmAsStage looks again: the lease can end first.
-        const refuseIfCancelled=async()=>{ if(await cancelledTransfer(tx.content.from,transfer))await refuseCancelled(tx.content.from,transfer,'confirmTx'); };
+        const refuseIfCancelled=async()=>{
+          if(await cancelledTransfer(tx.content.from,transfer))await refuseCancelled(tx.content.from,transfer,'confirmTx');
+          if((await journal.get(intent(tx.hash)))?.closing!==undefined) fail('outcome_unknown','the signed write is closed');
+        };
         if(transfer)await journal.withWalletLock(lane(tx.content.from),async()=>{
           await refuseIfCancelled();
           await claimTransfer(l,transfer,true);
@@ -2281,6 +2354,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             await refuseWhileReserved(tx.content.from,tx.hash);
             const previous=await journal.get(lane(tx.content.from));
             const issuedBefore=await journal.get(intent(tx.hash));
+            const before=create ? undefined : JSON.stringify({ lane:previous,intent:issuedBefore });
             if(previous?.closing!==undefined && previous.hash!==tx.hash && (await journal.get(intent(previous.hash)))?.closing===undefined) fail('outcome_unknown','the closing wallet row needs its own intent');
             const rowsIssued=(previous && (unfinished(previous) || (previous.hash === tx.hash && !withheldBroadcast(previous)))) || (issuedBefore && !withheldBroadcast(issuedBefore));
             if(rowsIssued) { refuseRetiredPin(previous); refuseRetiredPin(issuedBefore); }
@@ -2315,16 +2389,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const count=reopen?.hash===tx.hash ? issuedBefore?.storageWriteTries?.count ?? 0 : 0;
             if(marked) issued.storageWriteTries={ count,lastAt:now() };
             if(reopen?.hash===tx.hash && sellerArtifactCreate(tx.content)) issued.storageWriteReopened=true;
+            const paymentStart=create ? undefined : JSON.stringify(issued);
+            let finishWithheld;
             // The one transmission, with the lane's intent retained just before it.
             const dispatch=async(bytes,final)=>{
               // Before the rows: in the send of a signed-held Listing CREATE they would be the first sign of a dispatch.
               await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.transmit,final);
-              // Finish the intent first so readback can repair an interrupted lane save.
               const finishUnsent=() => {
                 const finished={ ...issued,stage:'failed',failure:{ withheld:true } };
+                if(!create) return saveBroadcastRows(journal,intent(tx.hash),lane(tx.content.from),finished,JSON.stringify({lane:issued,intent:issued}));
                 return retain(intent(tx.hash),finished).then(() => retain(lane(tx.content.from),finished)).catch(() => {});
               };
-              if(!rowsKept || marked || referenceUpdated || issued.storageWriteReopened) await withOpenCreate(journal, pinned, tx, () => saveBroadcastRows(journal,intent(tx.hash),lane(tx.content.from),issued));
+              if(!rowsKept || marked || referenceUpdated || issued.storageWriteReopened) await withOpenCreate(journal, pinned, tx, () => saveBroadcastRows(journal,intent(tx.hash),lane(tx.content.from),issued,before));
               const started=monotonicNow();
               let answer,sending=false,withheld=false;
               // Notes a refusal by the last check, which comes before the request, or by the host's local admission in the wallet's gate before its transport ran:
@@ -2332,9 +2408,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
               const last=async(check,effect)=>{
                 try { return await final(check,() => { sending=true; return effect(); }); } catch(error) { withheld=!sending || wasNotSent(error); throw error; }
               };
-              try { answer=await transmitWithoutWriteProof(body,headers,{ final:last,pass,tx }); } // one call, never retry on unknown; the inclusion poll below is the only source of a writeProof
+              try { answer=await transmitWithoutWriteProof(body,headers,{ final:last,pass,tx,started:paymentStart }); } // one call, never retry on unknown; the inclusion poll below is the only source of a writeProof
               catch(error){
-                if(withheld) await finishUnsent();
+                if(withheld && !create) finishWithheld=finishUnsent;
+                else if(withheld) await finishUnsent();
                 else step(tx,'broadcast','unknown',started);
                 throw error;
               }
@@ -2344,7 +2421,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 answered.storageWriteSubmission=classifyStorageWriteSubmission(answer,tx.hash);
                 answered.storageWriteSubmissionProfile=STORAGE_WRITE_SUBMISSION_PROFILE;
               }
-              await retain(intent(tx.hash),answered); await retain(lane(tx.content.from),answered);
+              if(!create) await paymentJournalCall(() => saveBroadcastRows(journal,intent(tx.hash),lane(tx.content.from),answered));
+              else { await retain(intent(tx.hash),answered); await retain(lane(tx.content.from),answered); }
               return answer;
             };
             // The wallet's broadcast is a fresh request of its own: a dispatch an earlier lease withheld before its send goes on.
@@ -2355,7 +2433,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
             const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
             dispatched=l.fence;
-            return dispatched.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
+            return dispatched.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),afterWithheld:() => finishWithheld?.(),postAcknowledgedStop }));
           });
         });
         if (accepted?.result === 200) {
@@ -2673,7 +2751,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       // however it was re-signed. The payload must carry its own time, as the
       // one the wallet names does. With `closing`, unissued({ payloadDigest,
       // ownEntry }) also closes the payment first (cancelClosed).
-      cancelNativeTransfer:({address,operationId,payload,unissued,closing=false})=>trackedWrite(async()=>{
+      cancelNativeTransfer:({address,operationId,payload,unissued,closing=false,expiredClaim})=>trackedWrite(async()=>{
         const transfer=await identityOf(payload?.content);
         if(!transfer?.readable || !Number.isSafeInteger(payload.content.timestamp) || payload.content.timestamp<=0 || !ADDRESS.test(address ?? '') || payload.content.from!==address
           || typeof operationId!=='string' || !operationId || typeof unissued!=='function' || typeof closing!=='boolean') fail('invalid_params','an exact prepared native transfer by this payer is required');
@@ -2687,6 +2765,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(!held.some((t)=>t.operationId===operationId && samePayload(t,transfer))) {
             await retain(cancelledKey(address),{ cancelledPayments:CANCELLED_PAYMENTS,transfers:[...held,{ ...termsOf(transfer),operationId,cancelledAt:new Date(now()).toISOString() }] });
           }
+          // Keep the durable refusal first. A stop before either remaining save leaves the purchase counted.
+          if(expiredClaim) await journal.withWalletLock(claimsKey(address),async()=>{
+            const list=await paymentRow(claimsKey(address));
+            const claims=wholeList(list,'transferClaims','dacs-chatgpt-plugin/native-transfer-claims/v1','claims',isClaimRow);
+            if(claims.length!==1 || live(claims[0]) || !samePayload(transfer,claims[0]) || canonicalize(claims[0])!==canonicalize(expiredClaim))
+              fail('journal_error','the expired payment claim changed');
+            await retain(claimsKey(address),{ ...list,claims:[] });
+          });
           return { cancelled:true,claimed:null };
         });
       }),

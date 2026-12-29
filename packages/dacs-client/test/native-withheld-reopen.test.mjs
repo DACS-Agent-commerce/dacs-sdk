@@ -66,8 +66,9 @@ async function plant(w, tx, passId, state, extra = {}) {
   const { operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash } = await signedRecord(w, tx);
   await w.history.append({ operationId, lane, kind, paidWrite, debitOs, pinVersion, artifactHash, passId, state, ...extra });
 }
-const plantRows = async (w, tx, stage = 'broadcast-started') => {
-  const row = { stage, hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx };
+const plantRows = async (w, tx, bound = true) => {
+  const row = { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx };
+  if (bound) row.networkBinding = await w.bind();
   await w.plant(laneKey(w), row);
   await w.plant(intentKey(tx), row);
 };
@@ -89,7 +90,7 @@ async function withholdBroadcast(w, tx, { change, cause }) {
 }
 
 // A retained transaction whose history and rows are written directly: confirmed, then a withheld dispatch.
-async function seeded(t, { confirmed = true, withheld = true, rows = true } = {}) {
+async function seeded(t, { confirmed = true, withheld = true, rows = true, bound = true } = {}) {
   const w = await start(t), tx = w.signedTransfer(1);
   if (confirmed) {
     const lease = await w.lease();
@@ -101,9 +102,23 @@ async function seeded(t, { confirmed = true, withheld = true, rows = true } = {}
   }
   await plant(w, tx, 'p1', 'dispatch-started');
   if (withheld) await plant(w, tx, 'p1', 'dispatch-withheld', { cause: { code: 'writes_stopped' } });
-  if (rows) await plantRows(w, tx);
+  if (rows) await plantRows(w, tx, bound);
   return { w: await restart(w), tx };
 }
+
+test('two matching starts without a network binding survive restart but cannot authorize a reopen', async t => {
+  const { w, tx } = await seeded(t, { bound: false });
+  const scope = { operationId: (await signedRecord(w, tx)).operationId, lane: laneKey(w), hash: tx.hash };
+  const row = { stage: 'broadcast-started', hash: tx.hash, nonce: tx.content.nonce, signedTransaction: tx };
+  for (const key of [scope.lane, intentKey(tx)]) assert.deepEqual(await w.journal().get(key), row);
+  const before = await w.journalEntries(), confirms = w.node.confirms;
+  assert.equal((await w.transport().reopenEligibility(scope)).status, 'unavailable');
+  let signatures = 0;
+  await assert.rejects(w.transport().reopenWithheldBroadcast({ capability: w.grants.register(scope),
+    signRpc: message => { signatures++; return w.signRpc(message); } }), code('outcome_unknown'));
+  assert.deepEqual([signatures, w.node.confirms, w.node.broadcasts], [0, confirms, []]);
+  assert.deepEqual(await w.journalEntries(), before);
+});
 
 test('with the real transport, history adapter and durable journal, the first native broadcast withheld by a stop and, separately, by a re-hold, then reopened in another process: clearing the stop or re-enabling sends nothing automatically; a new explicit request broadcasts the identical retained transaction once; a repeat and two concurrent explicit requests make no second broadcast; an earlier possible dispatch followed by a withheld pass stays readback-only; a crash before the withheld record commits stays unknown; the public resume and every transport guard are exercised', async t => {
   for (const [name, withheld] of [['a stop', STOP], ['a re-hold', REHOLD]]) {

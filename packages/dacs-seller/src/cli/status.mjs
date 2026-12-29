@@ -117,19 +117,22 @@ async function paymentsSection(dataDirectory, now) {
   if (listed.state === 'missing') return listSection(name, []);
   if (listed.state !== 'ok') return boundedFailure(name, listed);
   const payments = [];
+  let failure;
   for (const entry of listed.entries) {
     if (entry.kind === 'file' && PAYMENT_TEMPORARY_NAME.test(entry.name)) continue;
     const read = await readBoundedFile(join(directory, entry.name));
     // Removed since the listing: the order's payment is verified.
     if (read.state === 'missing') continue;
-    if (read.state !== 'ok') return boundedFailure(name, read);
+    if (read.state !== 'ok') { failure ??= boundedFailure(name, read); continue; }
     const record = parsePaymentsToCheck(read.bytes, entry.name);
-    if (record === null) return [header(name, unreadable('record-invalid'))];
+    if (record === null) { failure ??= [header(name, unreadable('record-invalid'))]; continue; }
     payments.push(...record.payments.map((payment) => ({ ...payment, jobId: record.jobId, orderFull: record.payments.length === PAYMENTS_PER_ORDER })));
   }
   payments.sort((left, right) => left.firstSeenAt - right.firstSeenAt);
-  return listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
+  const lines = listSection(name, payments.slice(0, STATUS_ROW_LIMIT).map((payment) => paymentRow(payment, now)), payments.length);
+  return failure ? failure.concat(payments.length ? lines.slice(1) : []) : lines;
 }
+export const paymentReviewLines = (dataDirectory, now) => section('payments-to-check', () => paymentsSection(dataDirectory, now));
 
 async function walletSection(dataDirectory, now) {
   const { state, write, paymentWait, orderReviews } = await readHeldWrite(dataDirectory);
@@ -174,7 +177,7 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('lock', () => lockSection(dataDirectory, now)),
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
-    section('payments-to-check', () => paymentsSection(dataDirectory, now)),
+    paymentReviewLines(dataDirectory, now),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

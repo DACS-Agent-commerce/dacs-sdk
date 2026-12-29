@@ -42,6 +42,16 @@ export const canonicalChainIdentity = (chainIdentity) => (typeof chainIdentity =
 /** Returns the journal key of the native write lane for `address` on the pinned network and chain. The chain identity is keyed in its bare lower-case form, with or without a 0x prefix. */
 export const nativeWalletLaneKey = ({ network, chainIdentity }, address) => `${NATIVE_WALLET_LANE_PREFIX}${JSON.stringify([network, canonicalChainIdentity(chainIdentity), address])}`;
 
+// The same payment must name the locked lane and its intent, including on
+// a reopen that keeps the original starts instead of writing new ones.
+export function matchesPaymentPair(lane, key, value) {
+  const tx = value?.signedTransaction;
+  return tx?.content?.type === 'native' && !!tx.content.from && !!tx.hash && tx.hash === value.hash
+    && tx.content.nonce !== undefined && tx.content.nonce === value.nonce && !!value.networkBinding
+    && key === `devnet/native-transfer/${tx.hash}` && lane === nativeWalletLaneKey(value.networkBinding, tx.content.from);
+}
+
+
 /** isNativeWalletLaneKey(lane) returns true only for a string nativeWalletLaneKey returns for three non-empty strings, in that exact spelling. It never throws. */
 export function isNativeWalletLaneKey(lane) {
   if (typeof lane !== 'string' || !lane.startsWith(NATIVE_WALLET_LANE_PREFIX)) return false;

@@ -44,7 +44,11 @@ export async function boundedCreateWorld(t, { pins, feeCeilingOs = '50000000000'
     w.history = createEffectHistory({ journal });
     w.boundary = createEffectBoundary({ binding: bound.binding, currentLocal: bound.currentLocal, stopped: async () => w.stopped, feeCeilingOs, history: w.history, fence, clock });
     const faulty = { get: (key) => journal.get(key), entries: () => journal.entries(), withWalletLock: (key, work) => journal.withWalletLock(key, work),
-      put: (key, value) => { if (w.putFault?.(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); } };
+      put: (key, value) => { if (w.putFault?.(key, value)) throw new Error('TEST-journal-cut'); return journal.put(key, value); },
+      putPaymentPair: (lane, key, value, expected) => {
+        if (w.putFault?.(key, value) || w.putFault?.(lane, value)) throw new Error('TEST-journal-cut');
+        return journal.putPaymentPair(lane, key, value, expected);
+      } };
     w.transportJournal = faulty;
     w.owner = owner;
     w.world = createWorld({ journal: faulty, pins, owner, boundary: w.boundary, pinVersion: bound.binding.profile.pinVersion, gas, networkInfoAnswer, readReservedWrite, reopenGrants, stamps,

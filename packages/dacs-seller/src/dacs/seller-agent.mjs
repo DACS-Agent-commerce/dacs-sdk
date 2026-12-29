@@ -3350,9 +3350,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
         throw new SellerAgentError('buyer_access_closed',closedAccessMessage,409);
       }
     })) : undefined,
-
     close: () => {if(!closed){durable?.close();closed=true;}},
     // Test/ops visibility only: never a signing capability.
+    hasRestoredDelivery: (jobId) => Boolean(sessions.get(jobId)?.deliveryReady),
     finalityCommitmentAddress,
   };
   for(const [name,operation]of Object.entries(api))if(typeof operation==='function'&&name!=='close')api[name]=(...args)=>{requireOpen();return operation.apply(api,args);};

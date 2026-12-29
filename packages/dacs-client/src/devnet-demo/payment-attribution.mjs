@@ -1,6 +1,6 @@
 // Journal rows for the buyer's one saved payment. Only passive reads take part in selecting a transfer.
 import { isDeepStrictEqual } from 'node:util';
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, decodeDemosAnchorReceiptProof, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
 import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
@@ -8,6 +8,7 @@ import { attachSource } from '../dacs/purchase-completion.mjs';
 import { isRecord } from '../dacs/chain.mjs';
 import { purchaseCommitment, sellerCommitmentWitness } from '../dacs/retained-native-lane-proof.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
+import { claimForAddress } from '../signatures.mjs';
 import { provenEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { interruptedWithhold, withheldPayments } from './payment-dispatch-proof.mjs';
@@ -80,6 +81,25 @@ const sameBytes = (a, b) => a.nonce === b.nonce && isRecord(a.networkBinding) &&
   && isDeepStrictEqual(a.closing, b.closing) && isDeepStrictEqual(a.failure, b.failure)
   && JSON.stringify(a.signedTransaction) === JSON.stringify(b.signedTransaction);
 
+// The verified Agreement CREATE bounds the previous lane. It proves no other write ended.
+export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash, operation) {
+  const { signedTransaction: tx, nonce } = lane, c = tx.content, terms = nativeTransferTerms(c);
+  const { anchorReceipt: receipt, signedProjection: create, hash: agreementHash } = operation.state.protocol.agreement ?? {};
+  let proof;
+  try { proof = decodeDemosAnchorReceiptProof(receipt); } catch { return false; }
+  const number = create?.content?.nonce, saved = rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1];
+  if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
+    || (c.from_ed25519_address !== undefined && c.from_ed25519_address !== from)
+    || (c.type !== 'storageProgram' && (c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs))
+    || tx.signature?.type !== 'ed25519' || typeof tx.signature.data !== 'string' || !tx.signature.data
+    || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
+    || !isDeepStrictEqual(saved, lane) || JSON.stringify(saved) !== JSON.stringify(lane)) return false;
+  return proof.operation === 'create' && proof.chainIdentity === pins.chainIdentity && receipt.writer === claimForAddress(from)
+    && receipt.contentHash === agreementHash && Number.isSafeInteger(number) && number < expectedNonce && receipt.nonce === String(number)
+    && create.content.from === from && create.hash === receipt.transactionRef.value && sha256Hex(JSON.stringify(create.content)) === create.hash
+    && (nonce < number || (nonce === number && tx.hash === create.hash));
+}
+
 function relevantLane({ intents, laneMatches, laneRow }, coords) {
   return laneRow && (laneMatches || intents.some(([, row]) => row.hash === laneRow.hash)
     || (intents.length > 0 && !(laneRow.nonce > coords.expectedNonce)));
@@ -105,6 +125,8 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     if (intent && sameBytes(intent, laneRow)) return;
     // A later handoff can occupy the lane while a cancelled payment is confirmed. Both intents must still agree.
     const [key, own] = rows.intents[0] ?? [];
+    if (!intent && rows.intents.length === 1 && own.closing && own.closing.stage === undefined
+      && (!coords.reportedTxHash || own.hash === coords.reportedTxHash) && earlierPayment(rows.rows, laneRow, coords, pins, own.hash, operation)) return;
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)
@@ -277,7 +299,7 @@ async function verifyIssuedRows(source, operation, coords, events, rows, fail, c
   if (!rows.intents.length) return rows;
   try {
     const candidates = retainedIntents(source, coords, rows, fail);
-    checkLane(rows, coords, fail);
+    checkLane(rows, coords, fail, operation, source.pins);
     const digest = await nativePayloadDigest(coords.payload.content);
     for (const [hash, row] of candidates) {
       if (await nativePayloadDigest(row.signedTransaction.content) !== digest) candidates.delete(hash);

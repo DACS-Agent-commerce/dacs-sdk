@@ -1860,6 +1860,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       });
     // External journal reconciliation happens only after the current pointer's
     // decision commits. A stale read never enters these native followups.
+    if (cancelling && decided.verification.outcome === 'never_executed') return { ...decided, closing: proof.closing };
     if (decided.verification.outcome === 'verified') {
       await finishNativeSupersessions(decided.operation);
       return withNativeNonceResolution(decided);
@@ -2136,6 +2137,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
     const found = await protocol.readIssuedPaymentForHandoff(operation, { recoverWithheld: !saved });
     operation = current();
+    if (found.journalStage === 'confirm-acknowledged' && !retainedRows(operation.accountId, operation.id).proof)
+      throw recoveryUncertain('the confirmed transfer needs its approved handoff');
     if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
@@ -2302,7 +2305,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           if (checked.ended) return endFailed(checked.operation, coords.reportedTxHash, CANCELLED_FAILED, checked.ended);
           if (checked.held) return stillHeld(checked.operation, checked.message ?? failureUnproven(coords.reportedTxHash));
           if (checked.verification.outcome === 'verified') return continueProtocol({ ...checked, cancelled: false });
-          if (checked.verification.outcome === 'never_executed') return await broadcastWindow.cancel(checked.operation, coords.reportedTxHash) ?? stillHeld(checked.operation);
+          if (checked.verification.outcome === 'never_executed') {
+            const result = await broadcastWindow.cancel(checked.operation, coords.reportedTxHash, checked.closing);
+            if (result?.included) return continueProtocol({ ...await verifySettlement(checked.operation, true), cancelled: false });
+            return result ?? stillHeld(checked.operation);
+          }
         }
         // Cancellation needs proof before and under the payer's lane lock. A claim keeps the payment readback-only.
         // Ask about the claim before a network read because the signature lease holds the connection.

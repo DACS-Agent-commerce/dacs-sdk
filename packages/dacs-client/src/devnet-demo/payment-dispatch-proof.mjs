@@ -3,7 +3,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { decodeSignedTransaction } from '../wallet/devnet-native-transport.mjs';
 import { createEffectHistory, nativeWalletLaneKey, operationMetadata } from '../wallet/effect-history.mjs';
-import { classifyDispatchHistory, closedEnd, completePaymentPasses, highestConfirmation, provenEnd, referenceBlockOf, stoppedAtItsRows, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { classifyDispatchHistory, closedEnd, completePaymentPasses, highestConfirmation, interruptedWithholdHistory, provenEnd, referenceBlockOf, stoppedAtItsRows, withheldRow } from '../wallet/native-dispatch-history.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '../wallet/storage-write-fate.mjs';
 
@@ -35,6 +35,7 @@ export function laneArtifacts(records, address) {
       if (hashes.has(tx.hash) && hashes.get(tx.hash) !== artifactHash) return null;
       hashes.set(tx.hash, artifactHash);
       if (artifact.passes.has(passId)) return null;
+      artifact.transaction = tx;
       artifact.passes.set(passId, operationMetadata(record));
     } else if (!isDeepStrictEqual(artifact.passes.get(passId), operationMetadata(record))) return null;
     artifact.records.push(record);
@@ -42,7 +43,7 @@ export function laneArtifacts(records, address) {
   return artifacts;
 }
 
-async function paymentArtifacts(rows, pins, address) {
+export async function paymentArtifacts(rows, pins, address) {
   const lane = nativeWalletLaneKey(pins, address);
   const history = createEffectHistory({ journal: { entries: () => rows } });
   return laneArtifacts(await history.readLane({ lane }), address);
@@ -59,9 +60,7 @@ export async function interruptedWithhold({ rows, intents, laneRow, laneMatches 
     || sha256Hex(JSON.stringify(intent.signedTransaction.content)) !== intent.hash) return null;
   const artifacts = await paymentArtifacts(rows, pins, address);
   const records = artifacts?.get(sha256Hex(JSON.stringify(intent.signedTransaction)))?.records;
-  if (records?.at(-1)?.state !== 'dispatch-withheld' || records.filter(record => record.state === 'dispatch-started').length !== 1
-    || !pins.pinVersion
-    || records.some(record => record.pinVersion !== pins.pinVersion) || !stoppedAtItsRows(records)) return null;
+  if (!interruptedWithholdHistory(records, pins.pinVersion)) return null;
   return { laneRow, intent };
 }
 

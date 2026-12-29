@@ -1,7 +1,8 @@
 // The purchase can act only on the wallet's proof for its own approved handoff.
 // The source keeps both closed rows. Cancellation never authorizes another handoff of this purchase.
+import { settleOnAbort } from '../util/http.mjs';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
+import { confirmedOnly, findIssuedNativeTransfer, isNonPayingConsumer, observeTransferReadOnly, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
 import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
@@ -25,10 +26,18 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return retainedRows(accountId, id).proof;
   }
 
-  async function reached(height) {
-    if (!Number.isSafeInteger(height)) return false;
-    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
-    return reply.result === 200 && Number.isSafeInteger(reply.response) && reply.response >= height;
+  async function node(message, data, signal = AbortSignal.timeout(10_000)) {
+    const reply = await settleOnAbort(source.readRpc('/', { method: 'nodeCall', params: [{ message, data }] }, { signal }), signal);
+    return reply.result === 200 ? reply.response : null;
+  }
+  async function reached(height, signal) {
+    const head = await node('getLastBlockNumber', {}, signal);
+    return Number.isSafeInteger(height) && Number.isSafeInteger(head) && head >= height;
+  }
+  async function confirmed(number, signal) {
+    const block = await node('getBlockByNumber', { blockNumber: number }, signal);
+    if (block?.number !== number || block.status !== 'confirmed' || !/^[a-f0-9]{64}$/.test(block.hash)) throw new Error('unconfirmed closing block');
+    return { number, hash: block.hash };
   }
 
   async function read(operation, coords, status) {
@@ -38,13 +47,20 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const snapshot = current(operation, hash);
     if (!snapshot) return null;
     const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
+    // The inclusion read came first. Without a dispatch the wallet starts
+    // closing by writing just the intent. That first mark cannot end a payment.
+    if (!intent && status === 'not-found' && await confirmedOnly(source, operation, coords)) {
+      const result = await source.binding({ phase: 'readback', address, hash });
+      return result.disposition === 'included' ? { included: true } : { pending: true };
+    }
     const content = intent?.signedTransaction?.content;
     if (!Number.isSafeInteger(content?.reference_block) || content.type !== 'native' || content.from !== address
         || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)) return null;
     const terms = nativeTransferTerms(content);
     if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
     if (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined) {
-      if (!withheldRow(intent) || intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      if (intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      if (!withheldRow(intent) && !(intent.failure?.unsent === true && intent.closing && await confirmedOnly(source, operation, coords, intent))) return null;
       // Repair may have just saved the withheld lane. Read it back again only once the wallet can start closing it.
       if (!intent.closing && !await reached(lastRunBlock(content.reference_block, intent.storageWriteReferenceBlock))) return null;
     }
@@ -62,17 +78,25 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const found = await findIssuedNativeTransfer({ sourceCapability: source, operation, coordinates: coords, resumeClosing });
     if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
     if (status !== 'not-found') return pending;
+    const block = intent.closing?.block;
+    if (!resumed && block && intent.stage === 'failed' && (closedEnd(intent) || intent.failure?.unsent)
+        && intent.failure.usedByFailure === undefined) {
+      const replacement = await confirmed(block.number);
+      if (replacement.hash !== block.hash) {
+        const laneRow = await source.journal.get(nativeWalletLaneKey(source.pins, address));
+        await source.binding({ phase: 'readback', address, hash, closingPair: { intent, laneRow, replacement } });
+        return pending;
+      }
+    }
     const result = resumed ?? await source.binding({ phase: 'readback', address, hash });
     if (result.disposition === 'included') return { included: true };
     // Only the proof of this payment's own signed bytes ends it. The account number is not read.
     if (result.hash !== hash || result.nonce !== coords.expectedNonce || result.disposition !== 'failed' || result.resolved !== true
         || result.neverExecuted !== true) return { ...pending, reason: heldReason(result) };
-    const block = await closingBlock(source, coords);
-    if (!block) return pending;
-    const last = block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
-    if (!await reached(last)) return pending;
+    const closing = await closingBlock(source, operation, coords);
+    if (!closing || !await reached(closing.last)) return pending;
     if (!othersEnded) return pending;
-    return { snapshot };
+    return { snapshot, closing };
   }
 
   async function observe(operation, coords, readTransfer, readStore = run => run()) {
@@ -109,24 +133,46 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return { operation: next, verification: { outcome: complete ? 'never_executed' : 'awaiting_inclusion', ...result } };
   }
 
-  async function cancel(operation, hash) {
+  async function cancel(operation, hash, closing) {
     const { id, accountId } = operation, coords = coordinates.get(id);
     const snapshot = current(operation, hash);
     const unchanged = () => current(operation, hash) === snapshot;
-    if (!snapshot || operation.status !== 'payment_uncertain' || !unchanged()) return null;
-    return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
-      const result = await source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload,
-        unissued: async () => await closingBlock(source, coords)
-          && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true })
-          && unchanged() });
-      if (!result.cancelled) return null;
+    if (!snapshot || !closing || operation.status !== 'payment_uncertain' || !unchanged()) return null;
+    const signal = AbortSignal.timeout(10_000);
+    const observe = () => settleOnAbort(observeTransferReadOnly({ sourceCapability: source, hash, signal }), signal);
+    try {
+      if (closing.single) {
+        const seen = await observe();
+        if (seen.status === 'included') return { included: true };
+        if (seen.status !== 'not-found') return null;
+      }
+      if (!await reached(closing.last, signal) || (await confirmed(closing.block.number, signal)).hash !== closing.block.hash) return null;
+    } catch { return null; }
+    const locked = work => nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, work));
+    const result = await locked(async () => {
+      const unissued = async () => {
+        const checked = await closingBlock(source, operation, coords);
+        return checked?.intent === closing.intent && checked.single === closing.single
+          && await unissuedAfterPaymentEnd(source, operation, coords, { neverExecuted: true, single: closing.single }) && unchanged();
+      };
+      return source.cancelNativeTransfer({ address: coords.from, operationId: id, payload: coords.payload, unissued, expiredClaim: closing.expiredClaim });
+    });
+    if (!result.cancelled) return null;
+    // The durable refusal stops late wallet calls. Check for an inclusion reported
+    // during the lock wait before ending the purchase, with all locks released.
+    if (closing.single) {
+      const seen = await observe().catch(() => null);
+      if (seen?.status === 'included') return { included: true };
+      if (seen?.status !== 'not-found') return null;
+    }
+    return locked(() => {
       return atomic(() => {
         if (!unchanged() || ops.get(accountId, id).status !== 'payment_uncertain') return null;
         const checked = { txHash: hash, nonceFence: coords.nonceFence };
         ops.record(id, 'payment_failure_checked', checked);
         return { operation: ops.transition(id, 'payment_uncertain', 'cancelled', { data: { ...checked, reason: 'payment proven never executed' } }), cancelled: true };
       });
-    }));
+    });
   }
   function guidance(operation, coords, payment) {
     if (!coords || coords.verifiedAt || !['payment_uncertain', 'broadcast_reported'].includes(operation.status)
@@ -141,11 +187,19 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
   return { observe, decide, cancel, guidance };
 }
 
-async function closingBlock(source, { from, expectedNonce, reportedTxHash: hash, nonceFence }) {
+async function closingBlock(source, operation, coords) {
+  const { from, expectedNonce, reportedTxHash: hash, nonceFence } = coords;
   const lane = await source.journal.get(nativeWalletLaneKey(source.pins, from));
   const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
   const end = closedEnd(intent), block = intent?.closing?.block;
-  if (!end || lane?.hash !== hash || intent.hash !== hash || intent.nonce !== expectedNonce || !fullWindow(intent, intent.signedTransaction)
-      || !Number.isSafeInteger(block?.number) || block.number < 0 || !/^[a-f0-9]{64}$/.test(block.hash) || canonicalize(lane) !== canonicalize(intent)) return null;
-  return intent.failure.nonceFence === nonceFence ? block : null;
+  if (!end || intent.hash !== hash || intent.nonce !== expectedNonce || !fullWindow(intent, intent.signedTransaction)
+      || !Number.isSafeInteger(block?.number) || block.number < 0 || !/^[a-f0-9]{64}$/.test(block.hash)
+      || intent.failure.nonceFence !== nonceFence) return null;
+  const single = lane?.hash !== hash, proof = {};
+  if (single) {
+    if (canonicalize(intent.failure) !== canonicalize({ blockNumber: block.number, nonceFence })
+        || !await confirmedOnly(source, operation, coords, intent, undefined, proof)) return null;
+  } else if (lane?.hash !== hash || canonicalize(lane) !== canonicalize(intent)) return null;
+  return { single, intent: canonicalize([intent, lane ?? null, proof]), expiredClaim: proof.claims?.claims[0],
+    block, last: block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS };
 }

@@ -51,7 +51,7 @@ test('a normal buyer payment keeps its read, signature and send counts', async t
   w.chainNonce = p.expectedNonce;
   assert.equal((await w.reportPortal(p, request.hash)).operation.status, 'settled_verified');
   // Include all SQLite reads from approval through settlement, including the wallet journal and the link check before a report is saved.
-  assert.deepEqual(reads.map(read => read.mock.callCount()), [1809, 614]);
+  assert.deepEqual(reads.map(read => read.mock.callCount()), [1816, 616]);
   const { identityReads, sellerLookups, journalGets, entries } = w.counters;
   assert.deepEqual({ identityReads, sellerLookups, journalGets, entries, node: w.native.calls.length },
     { identityReads: 4, sellerLookups: 2, journalGets: 3, entries: 5, node: 11 });

@@ -30,9 +30,9 @@ async function cutSend(t, fails, sign = w => w.payment(1)) {
 
 test('one journal write commits both broadcast rows before the request', async t => {
   const w = await unsentWriteWorld(t), starts = [];
-  const journal = w.journal(), put = journal.put;
-  journal.put = async (key, value) => {
-    await put(key, value);
+  const journal = w.journal(), put = journal.putPaymentPair;
+  journal.putPaymentPair = async (lane, key, value, expected) => {
+    await put(lane, key, value, expected);
     if (value.stage === 'broadcast-started') starts.push(await w.rows());
   };
   const lease = await w.lease(), tx = await w.payment(1), confirmation = await w.confirm(tx);
@@ -311,9 +311,9 @@ for (const [name, change] of [
 
 test('the first send requires both rows to read back even when the journal stores only the intent', async t => {
   const w = await unsentWriteWorld(t);
-  const journal = w.faultyJournal(() => false), rows = new Map(), get = journal.get, put = journal.put;
+  const journal = w.faultyJournal(() => false), rows = new Map(), get = journal.get, put = journal.putPaymentPair;
   journal.get = key => rows.has(key) ? rows.get(key) : get(key);
-  journal.put = (key, value) => intentSave(key, value) ? rows.set(key, value) : put(key, value);
+  journal.putPaymentPair = (lane, key, value, expected) => intentSave(key, value) ? rows.set(key, value) : put(lane, key, value, expected);
   await w.restart({ journal });
   const lease = await w.lease(), tx = await w.payment(1), confirmation = await w.confirm(tx);
   await w.prepareBroadcast(lease.leaseId, tx.hash);
@@ -360,7 +360,27 @@ test('an accepted payment without a reference block stays held at a used number'
   assert.ok((await w.rows()).every(([, row]) => row.closing === undefined));
 });
 
-for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'dispatch answer', 'intent', 'lane']) {
+test('an accepted payment without its dispatch answer ends after restart on the full proof for its hash', async t => {
+  const { w, tx } = await acceptedPayment(t);
+  w.chain.later(11);
+  assert.deepEqual(await w.read(tx), PENDING(tx));
+  w.chain.later(16);
+  const journal = w.faultyJournal(() => false), entries = journal.entries;
+  assert.equal((await states(w, tx)).at(-1), 'dispatch-acknowledged');
+  journal.entries = async () => (await entries()).filter(([, row]) => row.state !== 'dispatch-acknowledged');
+  await w.restart({ journal });
+  const blocks = new Set(), { reply } = w.chain;
+  w.chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    return reply(message, data);
+  };
+  assert.deepEqual(await w.read(tx), RELEASED(tx));
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height));
+  assert.deepEqual(await stages(w), ['failed', 'failed']);
+  assert.deepEqual([w.chain.confirms.length, w.chain.broadcasts.length], [1, 1]);
+});
+
+for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'intent', 'lane']) {
   test(`an accepted payment stays held across restart without its ${missing}`, async t => {
     const { w, tx } = await acceptedPayment(t);
     w.chain.later(11);
@@ -378,7 +398,6 @@ for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'disp
     journal.entries = async () => (await entries()).filter(([, row]) => {
       if (missing === 'dispatch signature') return row.passId !== dispatch.passId || row.state !== 'signed';
       if (missing === 'confirmation') return row.state !== 'confirm-acknowledged';
-      if (missing === 'dispatch answer') return row.state !== 'dispatch-acknowledged';
       return true;
     });
     await w.restart({ journal });
@@ -441,10 +460,10 @@ for (const [name, number] of [['its own number', 1], ['a number that changes', n
 for (const remains of ['intent', 'lane', 'unreadable']) {
   test(`an uncertain broadcast save keeps the pass unknown (${remains})`, async t => {
     const w = await unsentWriteWorld(t);
-    const journal = w.journal(), get = journal.get, put = journal.put;
+    const journal = w.journal(), get = journal.get, put = journal.putPaymentPair;
     let issued;
-    journal.put = async (key, value) => {
-      if (!intentSave(key, value)) return put(key, value);
+    journal.putPaymentPair = async (lane, key, value, expected) => {
+      if (!intentSave(key, value)) return put(lane, key, value, expected);
       issued = value;
       throw new Error('TEST-journal-cut');
     };

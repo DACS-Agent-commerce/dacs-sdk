@@ -72,9 +72,9 @@ function agreementCreate(w, wallet, nonce, { artifactKind = 'Agreement', network
     transaction_fee: { ...SIGNED_FEE }, network: network ?? networkBinding.network, chainIdentity: networkBinding.chainIdentity };
 }
 
-// A journal that forwards each of its six methods, with `hooks[name]` (when set) run first.
+// The sending view also forwards the paired write. Run each hook before its write.
 function hookedJournal(w, hooks = {}) {
-  return Object.fromEntries(JOURNAL_METHODS.map(name => [name, async (...args) => { await hooks[name]?.(...args); return w.journal()[name](...args); }]));
+  return Object.fromEntries([...JOURNAL_METHODS, 'putPaymentPair'].map(name => [name, async (...args) => { await hooks[name]?.(...args); return w.journal()[name](...args); }]));
 }
 
 // The owner's and journal's members, each logging its name before it runs, so a test can assert none was called.
@@ -178,6 +178,19 @@ test('a keyless signed relay rejects every secret-bearing option and exposes no 
   for (const name of ['key', 'sign', 'signer', 'signRpc', 'boundary', 'journal', 'owner', 'pins', 'profile', 'recoverStorageWrite', 'reopenWithheldBroadcast', 'cancelNativeTransfer', 'withWalletNonceLock']) {
     assert.equal(relay[name], undefined, name);
   }
+});
+
+test('a six-method relay can read but cannot claim a payment or confirm one under an unnamed lease', async t => {
+  const { w, wallet, open, nonce } = await relayWorld(t);
+  const journal = watched(w).journal, flow = walletFlow(await open({ journal }), wallet);
+  const content = wallet.transferContent(nonce()), before = await journalRows(w);
+  await assert.rejects(flow.readback('a'.repeat(64)), isCode('not_issued'));
+  await assert.rejects(flow.lease(await declared(content)), isCode('journal_error'));
+  const lease = await flow.lease();
+  await assert.rejects(flow.confirm(wallet.signed(content)), isCode('journal_error'));
+  await flow.release(lease.leaseId);
+  assert.equal(await journalRows(w), before);
+  assert.deepEqual(posts(w), [0, 0]);
 });
 
 test('binding admission stop and network fee ceiling each refuse before a keyless relay send', async t => {
@@ -390,13 +403,14 @@ test('an uncertain keyless relay outcome is durable and readback only after rest
 
   // The cut leaves either no rows or a legacy lane alone. Neither permits a second send.
   const cutKey = { on: false, ended: false, legacy: false };
-  const cutHistory = hookedJournal(w, { put: async (key, value) => {
+  const cutStart = async (key, value) => {
     if (cutKey.ended) throw new Error('TEST-journal-cut');
     if (!cutKey.on || !key.startsWith('devnet/native-transfer/') || value?.stage !== 'broadcast-started') return;
     Object.assign(cutKey, { on: false, ended: true });
     if (cutKey.legacy) await w.journal().put(laneOf(w, value.signedTransaction.content.from), value);
     throw new Error('TEST-journal-cut');
-  } });
+  };
+  const cutHistory = hookedJournal(w, { put: cutStart, putPaymentPair: (_lane, key, value) => cutStart(key, value) });
   const cutRelay = await rw.open({ owner: restarted.owner, admission: restarted.admission, journal: cutHistory });
   const brokenAt = async (name, arm, expectedAfter) => {
     const cutWallet = buyerWallet(), cutFlow = walletFlow(cutRelay, cutWallet), otherFlow = walletFlow(relay, cutWallet);
@@ -405,6 +419,8 @@ test('an uncertain keyless relay outcome is durable and readback only after rest
     const before = posts(w);
     arm();
     await assert.rejects(cutFlow.broadcast(confirmation), error => /TEST-journal-cut/.test(`${error.message} ${error.cause?.message}`), `${name}: the cut`);
+    assert.equal(await w.journal().get('devnet/native-transfer/' + tx.hash), undefined);
+    assert.equal((await w.journal().get(laneOf(w, cutWallet.address)))?.stage, cutKey.legacy ? 'broadcast-started' : undefined);
     cutKey.ended = false;
     await assert.rejects(cutFlow.broadcast(confirmation), `${name}: a repeat in the same lease`);
     assert.deepEqual(posts(w), before, `${name}: nothing was sent`);
@@ -515,6 +531,7 @@ test('a keyless relay rechecks authorization after waits at every execute byte',
       if (hooks.appendGate && key.endsWith(`/${hooks.appendState}`)) { const gate = hooks.appendGate; hooks.appendGate = null; await gate.pass(); }
     },
     put: async key => { if (key.startsWith('devnet/native-transfer/')) await hooks.putGate?.pass(); },
+    putPaymentPair: async (_lane, key) => { if (key.startsWith('devnet/native-transfer/')) await hooks.putGate?.pass(); },
   });
   const relay = await rw.open({ owner, journal, admission: { binding: w.admission.binding, currentLocal: () => owner.currentLocal() } });
   const flow = walletFlow(relay, wallet);
