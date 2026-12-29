@@ -118,7 +118,7 @@ async function finish(source, purchases, payload, attempt, causeCode) {
   });
 }
 
-async function take(source, purchases, payload) {
+async function take(source, purchases, payload, takeRefusal) {
   const { journal } = source, where = paymentLane(source, payload.content);
   if (!where) return null;
   const { key } = where;
@@ -134,7 +134,7 @@ async function take(source, purchases, payload) {
     const own = await owner(source, purchases, payload);
     const previous = await journal.get(key);
     if (previous?.stage === 'key-closed') {
-      return { replay: await readClosed(source, payload, key, own, previous) };
+      return { refusal: await readClosed(source, payload, key, own, previous) };
     }
     if (!same(previous, { ...own, stage: 'prepared' })) held();
     if (checkPaymentEvents(journal, own).shared) {
@@ -144,6 +144,8 @@ async function take(source, purchases, payload) {
     }
     const call = { stage: 'request-taken', requestId: randomUUID(), requestHash: own.requestHash, nonce: own.nonce };
     const taken = { ...own, call };
+    const refusal = takeRefusal?.();
+    if (refusal) return { refusal };
     await save(journal, key, taken);
     return { ...where, own, taken };
   });
@@ -160,7 +162,7 @@ function holdError(error) {
 }
 
 // Only a verified key closure supplies REFUSED. Other provider codes can reach the caller without that proof.
-export async function duringPayment(source, purchases, request, send, recordCause) {
+export async function duringPayment(source, purchases, request, send, recordCause, takeRefusal) {
   const payload = request?.params?.[0];
   if (request?.method !== 'sendTransaction' || payload?.content?.type !== 'native') return send();
   try { requirePaymentPair(source.journal); }
@@ -168,14 +170,14 @@ export async function duringPayment(source, purchases, request, send, recordCaus
   let attempt, requestHash;
   try {
     requestHash = requestHashOf(payload);
-    attempt = await take(source, purchases, payload);
+    attempt = await take(source, purchases, payload, takeRefusal);
   } catch (error) {
     const answer = { success: false, data: null, error: holdError(error) };
     // This journal read can fail before the SDK session records the private cause.
     if (error?.code === 'journal-integrity') recordCause?.(answer, error);
     return answer;
   }
-  if (attempt?.replay) return { success: false, data: null, error: attempt.replay };
+  if (attempt?.refusal) return { success: false, data: null, error: attempt.refusal };
   let answer = await active.run({ attempt, payload, requestHash }, send);
   if (answer?.error?.code === REFUSED) return { success: false, data: null, error: { code: 'sdk_error', message: 'Check the original payment.' } };
   if (answer?.success !== false) return answer;

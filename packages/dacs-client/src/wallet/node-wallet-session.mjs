@@ -323,6 +323,11 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     const current = passes.get(scope.getStore());
     return current && liveFence(current.fence) ? current.onRequestRefusal : null;
   };
+  // Admission and journal waits can consume a live pass before either paid request is taken.
+  const takeRefusal = () => {
+    const current = passes.get(scope.getStore());
+    if (current && !(clock.now() < current.deadline)) return { code: 'tp1_authority_timeout', message: 'the effect pass deadline passed' };
+  };
   const runInEffectPass = (handle, work) => {
     if (typeof work !== 'function') fail('invalid_params');
     const pass = passes.get(handle);
@@ -398,7 +403,7 @@ function createEffectGate({ owner, expectedLocal, clock, qualify, passRequired, 
     } catch (error) { throw gateRefusal(error); }
     return trackNetworkWrite(network, rigSelection, () => inner());
   }
-  return { effectPass, runInEffectPass, pass, currentPassRequestRefusal, admitLocal, admitWrite: network.assertWrite };
+  return { effectPass, runInEffectPass, pass, takeRefusal, currentPassRequestRefusal, admitLocal, admitWrite: network.assertWrite };
 }
 
 // Each wrapper `guardedCrypto` made, mapped to the SDK crypto it wraps.
@@ -738,12 +743,12 @@ async function buildNodeComposition(options, seller, requirePass = false) {
     // Routing identity outlives signing custody, which passive wallet.lock() clears.
     const walletAddress = session.getPublicAccount().address;
     if (seller) sellerAddress = walletAddress;
-    paidApproval = requirePass ? createPaidApproval({ session, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, clock, journal: anchorJournal, projectPaidWrite, EmbeddedWalletError }) : null;
+    paidApproval = requirePass ? createPaidApproval({ session, gate, transport, transactionTransport, relayOrigin: NODE_WALLET_RELAY_ORIGIN, feeCeilingOs, clock, journal: anchorJournal, projectPaidWrite, EmbeddedWalletError }) : null;
     const walletFactory = ({ anchorJournal: selected = journal } = {}) => admitPublicFactory(() => {
       // A failed answer's original error goes to the current pass's request-refusal callback, which is awaited before the answer is returned.
       const send = async request => {
         network.assertSame();
-        const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)), recordCause);
+        const answer = await duringPayment(transport, options.purchases, request, () => selectedJournal.run(selected, () => session.request(request)), recordCause, requirePass ? gate.takeRefusal : undefined);
         const cause = internalCauseOf(answer), onRefusal = cause === undefined ? null : gate.currentPassRequestRefusal();
         if (onRefusal !== null) await onRefusal(cause);
         return answer;

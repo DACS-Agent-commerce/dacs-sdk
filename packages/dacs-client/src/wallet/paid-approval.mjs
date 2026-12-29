@@ -174,7 +174,7 @@ function refuseUnreadableSend(transaction) {
 }
 
 /**
- * createPaidApproval({session, transport, transactionTransport, relayOrigin, feeCeilingOs, projectPaidWrite, EmbeddedWalletError}) binds the keystore
+ * createPaidApproval({session, gate, transport, transactionTransport, relayOrigin, feeCeilingOs, projectPaidWrite, EmbeddedWalletError}) binds the keystore
  * composition's paid-write approval over its SDK wallet session, its raw Agreement transport, the wallet's transport descriptor and relay origin, the
  * session fee ceiling, and the wallet provider's `projectPaidWrite` planner and error class (which only the reviewed session module imports): the
  * provider passes on only its own errors' codes. `clock` is the session's, `journal` its anchor journal that follows the current request. Returns `{viewFor, approvalCheck, paidSigning, refuseForm, keyCallStarts}`.
@@ -207,7 +207,7 @@ function refuseUnreadableSend(transaction) {
  * turns exactly that row into `key-called` before the key, and `abandon()` turns it into `key-closed` when a refusal came between. No row is ever deleted.
  * `keyCallStarts()` and then the session's own `keyCallStarts(content)` run in the same synchronous run, right before the key.
  */
-export function createPaidApproval({ session, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, clock, journal, projectPaidWrite, EmbeddedWalletError }) {
+export function createPaidApproval({ session, gate, transport, transactionTransport, relayOrigin, feeCeilingOs: sessionCeilingOs, clock, journal, projectPaidWrite, EmbeddedWalletError }) {
   // The records a later one-use approval checks against, keyed by the handle; this composition's own maps and each view's token bind them.
   // A record moves prepared → checking → authorized → inFlight → consumed → signed → closed, and never back; `permits` maps each minted permit to its record.
   const preparedRecords = new WeakMap(), permits = new WeakMap(), requestScope = new AsyncLocalStorage();
@@ -260,6 +260,11 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
     return { callbackCanonical: strictPaidJson(approvalContent(callback, feeCeilingOs)), signedContent, signedCanonical: withoutHeight(signedContent), window, referenceBlock, signatureDomain };
   }
+  async function preflight(record) {
+    try {
+      if (!await beforeTake(transport, record)) return refusePaid('paid_approval_mismatch');
+    } catch (error) { return inactiveFork(error) ? error : refusePaid('paid_approval_not_taken', error); }
+  }
   async function authorize(viewToken, prepared, approvedContent) {
     network.assertWrite();
     const record = preparedRecords.get(prepared);
@@ -273,6 +278,12 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     if (callbackCanonical !== record.callbackCanonical || signedCanonical !== record.signedCanonical) throw refusePaid('paid_approval_stale');
     refuseExpired(record);
     network.assertWrite();
+    // The host opens the pass after authorization. Keep only a refusal for the one request, never read values.
+    if (gate) {
+      record.earlyRefusal = await preflight(record);
+      refuseExpired(record);
+      network.assertWrite();
+    }
     record.window = window;
     record.state = 'authorized';
     const permit = Object.freeze({});
@@ -317,13 +328,13 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   }
   async function runEntered(record, native, anchorJournal, send) {
     try {
-      try {
-        if (!await beforeTake(transport, record)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
-      } catch (error) { return refusalEnvelope(inactiveFork(error) ? error : refusePaid('paid_approval_not_taken', error), native); }
+      // Without a pass boundary the reads can still run immediately before the take.
+      const refused = gate ? record.earlyRefusal ?? gate.takeRefusal() : await preflight(record);
+      if (refused) return refusalEnvelope(refused, native);
       try { refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
       const content = JSON.parse(record.signedCanonical);
       if (content.type === 'storageProgram') {
-        try { await takeRow(record, anchorJournal, content); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }
+        try { await takeRow(record, anchorJournal, content, gate?.takeRefusal); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }
       }
       let current;
       // A domain that cannot be read cannot be the approved one. Nothing was signed yet, which the row of a CREATE already says.

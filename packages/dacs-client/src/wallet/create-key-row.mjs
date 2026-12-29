@@ -23,7 +23,7 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     }
   }
   // A new request id gives only its holder the right to record the key call.
-  async function takeRow(record, store, { from, to, nonce }) {
+  async function takeRow(record, store, { from, to, nonce }, takeRefusal) {
     const row = { stage: 'request-taken', requestHash: agreementRequestHash(record.copy.params[0]), nonce, requestId: randomUUID() };
     // Only the selected journal holds this request. Both histories can hold the number.
     record.rowStore = keyCallLane.store(store, transport.journal);
@@ -37,6 +37,8 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
       if (admitted.has(previous?.requestId)) throw refuse('busy');
       await checkNonce(record, { from, to, nonce }, previous);
       if (!previous && store !== record.rowStore) await saveEarlierEnds(record, transport.pins, lane, row, to, saveRow);
+      const error = takeRefusal?.();
+      if (error) throw error;
       await saveRow(store, lane, row);
     };
     await store.withWalletLock(walletLane({ network: laneNetwork, chainIdentity, address: from }), () =>
