@@ -1916,6 +1916,14 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // Do not copy an unproven unsent mark onto an open lane with a different send time.
           if (conflictingTimes && unsent && latest.stage!=='failed') return pending(r);
           if ((unsent || ended) && latest?.hash === hash && (latest.stage !== 'failed' || (ended && !closedEnd(latest)))) await retain(lane(address),r,retirement?.checkDelivery);
+          // A replacement is only a candidate. Re-run the wallet proof against it before saving anything.
+          const replacement=closingPair?.replacement;
+          if(replacement && status?.state==='unknown' && !storageWrite && (ended || r.failure?.unsent===true)
+            && r.failure.usedByFailure===undefined && replacement.number===r.closing?.block?.number && replacement.hash!==r.closing.block.hash) {
+            const closing={ ...r.closing,block:{ number:replacement.number,hash:replacement.hash } };
+            await closeUnrun(address,{ ...r,closing,failure:ended ? {} : r.failure },latest,binding,{ why });
+            return pending(r);
+          }
           if (ended) return finalEnd(r);
           const row=(status?.state === 'unknown' ? await closeUnrun(address,r,latest,binding,{ broadcast,retirement,why }) : null) ?? r;
           return closedEnd(row) || withheldBroadcast(row) ? finalEnd(row) : pending(row);

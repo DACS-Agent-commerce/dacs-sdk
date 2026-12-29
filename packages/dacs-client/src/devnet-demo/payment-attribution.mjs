@@ -8,6 +8,7 @@ import { attachSource } from '../dacs/purchase-completion.mjs';
 import { isRecord } from '../dacs/chain.mjs';
 import { purchaseCommitment, sellerCommitmentWitness } from '../dacs/retained-native-lane-proof.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
+import { fullWindow } from '../wallet/create-end.mjs';
 import { provenEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
 import { interruptedWithhold, withheldPayments } from './payment-dispatch-proof.mjs';
@@ -80,6 +81,19 @@ const sameBytes = (a, b) => a.nonce === b.nonce && isRecord(a.networkBinding) &&
   && isDeepStrictEqual(a.closing, b.closing) && isDeepStrictEqual(a.failure, b.failure)
   && JSON.stringify(a.signedTransaction) === JSON.stringify(b.signedTransaction);
 
+// A confirmation without a dispatch leaves the previous transfer in the lane.
+export function earlierPayment(rows, lane, { from, expectedNonce }, pins, hash) {
+  const { signedTransaction: tx, nonce, receipt: r } = lane, c = tx.content, terms = nativeTransferTerms(c);
+  if (!Number.isSafeInteger(nonce) || nonce < 1 || nonce >= expectedNonce || c.nonce !== nonce || c.from !== from
+    || c.type !== 'native' || c.data?.[1]?.nativeOperation !== 'send' || terms?.payer !== from || !terms.to || !terms.amountOs
+    || !samePins(lane.networkBinding, pins) || lane.hash === hash || lane.hash !== tx.hash || sha256Hex(JSON.stringify(c)) !== tx.hash
+    || !isDeepStrictEqual(rows.find(([key]) => key === INTENT_PREFIX + tx.hash)?.[1], lane)) return false;
+  if (lane.stage === 'failed') return !r && provenEnd(lane, tx, pins, nonce) && fullWindow(lane, tx);
+  return lane.stage === 'observed' && r?.hash === tx.hash && r.nonce === nonce && r.payer === from && r.payee === c.to
+    && r.amount === c.amount && r.network === pins.network && r.chainIdentity === pins.chainIdentity
+    && nonnegative(r.blockNumber) && hashText(r.blockHash);
+}
+
 function relevantLane({ intents, laneMatches, laneRow }, coords) {
   return laneRow && (laneMatches || intents.some(([, row]) => row.hash === laneRow.hash)
     || (intents.length > 0 && !(laneRow.nonce > coords.expectedNonce)));
@@ -105,6 +119,8 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
     if (intent && sameBytes(intent, laneRow)) return;
     // A later handoff can occupy the lane while a cancelled payment is confirmed. Both intents must still agree.
     const [key, own] = rows.intents[0] ?? [];
+    if (!intent && rows.intents.length === 1 && own.closing && own.closing.stage === undefined
+      && own.hash === coords.reportedTxHash && earlierPayment(rows.rows, laneRow, coords, pins, own.hash)) return;
     if (!intent && !rows.laneMatches && operation?.status === 'cancelled' && rows.intents.length === 1
       && coords.reportedTxHash === own.hash && key === INTENT_PREFIX + own.hash && laneRow.nonce === coords.expectedNonce
       && (provenEnd(own, own.signedTransaction, pins, coords.expectedNonce)
@@ -277,7 +293,7 @@ async function verifyIssuedRows(source, operation, coords, events, rows, fail, c
   if (!rows.intents.length) return rows;
   try {
     const candidates = retainedIntents(source, coords, rows, fail);
-    checkLane(rows, coords, fail);
+    checkLane(rows, coords, fail, operation, source.pins);
     const digest = await nativePayloadDigest(coords.payload.content);
     for (const [hash, row] of candidates) {
       if (await nativePayloadDigest(row.signedTransaction.content) !== digest) candidates.delete(hash);

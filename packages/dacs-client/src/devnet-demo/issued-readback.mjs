@@ -21,7 +21,7 @@ import { provenUsedNumberContent } from '../wallet/used-number-proof.mjs';
 import { signedTransfersEnded } from './ended-payment-history.mjs';
 import { createDispatch } from './issued-create-history.mjs';
 import { confirmedOtherReport } from './rejected-payment-report.mjs';
-import { isTransaction, paysHandoff, readIssuedRows, readTransferRows, samePins } from './payment-attribution.mjs';
+import { earlierPayment, isTransaction, paysHandoff, readIssuedRows, readTransferRows, samePins } from './payment-attribution.mjs';
 import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { agreementRequestHash } from '../dacs/agreement-create-delivery.mjs';
 import { isWalletLaneKey, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
@@ -366,11 +366,11 @@ async function hasNativePayment({ journal, pins }, hash) {
 }
 
 // An issued payment uses the source's passive reader. No observation here runs the persisting binding readback.
-export async function observeTransferReadOnly({sourceCapability,hash}) {
+export async function observeTransferReadOnly({sourceCapability,hash,signal}) {
   if (sourceCapability.chainReader && await hasNativePayment(sourceCapability, hash)) {
     const reader = sourceCapability.chainReader();
     if (reader.observePassiveTransfer) {
-      const observation = { ...await reader.observePassiveTransfer(hash) };
+      const observation = { ...await reader.observePassiveTransfer(hash, { signal }) };
       delete observation.sourceDisposition;
       return observation;
     }
@@ -418,7 +418,7 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot)
   const { from, expectedNonce, reportedTxHash, payload } = coords, { pins } = source;
   const fail = uncertainty(operation);
   const { rows, laneRow, intents } = snapshot ?? await readTransferRows({ sourceCapability: source, coordinates: coords, fail });
-  if (laneRow !== undefined || intents.length !== (intent ? 1 : 0) || !pins.pinVersion
+  if (intents.length !== (intent ? 1 : 0) || !pins.pinVersion
       || !operation.state.protocol.nativePaymentLaneIssued || payerWriteUnread(rows, from, expectedNonce)
       || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
   const artifacts = await paymentArtifacts(rows, pins, from);
@@ -426,6 +426,7 @@ export async function confirmedOnly(source, operation, coords, intent, snapshot)
   const matches = [...artifacts.values()].filter(({ transaction }) => transaction.content.nonce === expectedNonce);
   if (matches.length !== 1) return null;
   const [{ records, transaction: tx }] = matches, { hash, content } = tx;
+  if (laneRow !== undefined && !earlierPayment(rows, laneRow, coords, pins, hash)) return null;
   if (!isDeepStrictEqual(records.map(r => r.state), ['signed', 'confirm-started', 'confirm-acknowledged'])
       || records.some(r => r.pinVersion !== pins.pinVersion || r.kind !== 'native' || r.paidWrite !== true)
       || (reportedTxHash && reportedTxHash !== hash) || sha256Hex(JSON.stringify(content)) !== hash
@@ -498,7 +499,8 @@ export async function findIssuedNativeTransfer({ sourceCapability, signedLane, o
     const laneEnded = intents.some((entry) => isProvenCopy(entry) && entry[1].hash === laneRow.hash
       && provenEnd(laneRow, laneRow.signedTransaction, pins, coordinates.expectedNonce)
       && agrees(entry[1]));
-    if (!laneEnded) throw fail('the payer lane names another transfer at or below this nonce');
+    if (!laneEnded && !(hash === coordinates.reportedTxHash && intent.closing
+      && await confirmedOnly(sourceCapability, operation, coordinates, intent, snapshot))) throw fail('the payer lane names another transfer at or below this nonce');
   }
   return { status: 'issued', hash, signedTransaction: intent.signedTransaction, journalStage: intent.stage };
 }
