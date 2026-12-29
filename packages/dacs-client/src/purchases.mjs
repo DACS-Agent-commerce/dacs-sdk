@@ -44,7 +44,7 @@ import { walletPurposes } from './seams/wallet-actions-not-wired.mjs';
 import { generateCanonicalJobId, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError, requestHashOf } from './client-errors.mjs';
-import { buildNativeTransferPayload } from './dacs/wallet-transactions.mjs';
+import { buildNativeTransferPayload, payloadHash } from './dacs/wallet-transactions.mjs';
 import { purchaseStore } from './seams/purchase-store-not-wired.mjs';
 import { newId } from './util/ids.mjs';
 import { OutboundError } from './util/http.mjs';
@@ -329,9 +329,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     SELECT 1 FROM named LEFT JOIN write_coordinates other ON other.operation_id = named.id LEFT JOIN write_coordinates own ON own.operation_id = @id
     WHERE named.id != @id AND (other.operation_id IS NULL OR own.operation_id IS NULL OR (other.network = own.network AND other.expected_nonce = own.expected_nonce
       AND lower(other.from_address) = lower(own.from_address) AND lower(other.target) = lower(own.target) AND other.amount_os IS own.amount_os)) LIMIT 1`);
-  // Whether another operation of this store may own the transfer of this one: it saved the same transfer, or it was handed out with the same
-  // price, payee and number and its saved coordinates are gone. An entry of the wallet's journal that carries that transfer could belong to either.
-  const sameTransferElsewhere = db.prepare(`SELECT 1 FROM write_coordinates own JOIN operations mine ON mine.id = own.operation_id
+  // Any match holds the payment window open. Journal recovery checks each candidate's handoff below.
+  const sameTransferElsewhere = db.prepare(`SELECT others.id, other.operation_id AS saved FROM write_coordinates own JOIN operations mine ON mine.id = own.operation_id
     JOIN operations others ON others.id != mine.id LEFT JOIN write_coordinates other ON other.operation_id = others.id
     WHERE own.operation_id = ? AND CASE WHEN other.operation_id IS NOT NULL THEN other.network = own.network AND other.expected_nonce = own.expected_nonce
         AND replace(lower(other.from_address), '0x', '') = replace(lower(own.from_address), '0x', '')
@@ -340,7 +339,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
           AND coalesce(json_extract(data, '$.expectedNonce'), own.expected_nonce) = own.expected_nonce)
         AND replace(lower(json_extract(others.terms, '$.buyer.wallet')), '0x', '') = replace(lower(json_extract(mine.terms, '$.buyer.wallet')), '0x', '')
         AND replace(lower(json_extract(others.terms, '$.seller.payee')), '0x', '') = replace(lower(json_extract(mine.terms, '$.seller.payee')), '0x', '')
-        AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END LIMIT 1`);
+        AND json_extract(others.terms, '$.price.amountOs') IS json_extract(mine.terms, '$.price.amountOs') END`);
   const starts = db.prepare("SELECT count(*) AS n FROM operations WHERE kind = 'purchase' AND account_id = ? AND created_at > ?");
 
   function assertPurchaseLimits(accountId, wallet, exceptId = '', starting = false) {
@@ -1101,15 +1100,19 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     return hash;
   }
 
+  const getRow = (accountId, id) => ops.get(accountId, id);
+  const getForCancel = (accountId, id) => storeCall(() => getRow(accountId, id));
+  const coordsForCancel = id => storeCall(() => coordinates.get(id));
+
   // CAS transition that tolerates a concurrent caller having already moved
   // the operation (returns the current state instead of throwing).
-  function move(operation, toStatus, data) {
-    if (operation.status === toStatus) return ops.get(operation.accountId, operation.id);
+  function move(operation, toStatus, data, get = getRow) {
+    if (operation.status === toStatus) return get(operation.accountId, operation.id);
     if (toStatus === 'terms_changed') assertPurchaseOpen();
     try {
       return ops.transition(operation.id, operation.status, toStatus, { data });
     } catch (error) {
-      if (error instanceof OperationError && error.code === 'invalid_state') return ops.get(operation.accountId, operation.id);
+      if (error instanceof OperationError && error.code === 'invalid_state') return get(operation.accountId, operation.id);
       throw error;
     }
   }
@@ -1427,14 +1430,15 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // A failed transaction is a purchase's own only when it sends the approved price to the seller's payee and no other operation names
   // its hash. A failed one uses no nonce, so payer and nonce fit the wallet's next payment too. null for content that cannot be read.
-  function failedAsOwn({ id, terms }, hash, content) {
+  function failedAsOwn({ id, terms }, hash, content, readStore) {
     const [label, call] = Array.isArray(content.data) ? content.data : [], { nativeOperation: name, args } = call ?? {};
     if (typeof content.type !== 'string') return null;
     if (content.type !== 'native') return false;
     if (label !== 'native' || typeof name !== 'string') return null;
     if (name !== 'send') return false;
     if (!Array.isArray(args) || args.length !== 2 || ![content.to, args[0]].every(readableAddress) || readNativeSendAmount(content.amount, args[1]).status !== 'readable') return null;
-    return same(content.to, terms.seller.payee) && same(args[0], terms.seller.payee) && slotBodyAmountAgrees(content, terms.price.amountOs) && !namedElsewhere.get({ hash, id });
+    return same(content.to, terms.seller.payee) && same(args[0], terms.seller.payee) && slotBodyAmountAgrees(content, terms.price.amountOs)
+      && !readStore(() => namedElsewhere.get({ hash, id }));
   }
 
   // The included transfer `hash`, read passively or given as `observation`, when its canonical body is the wallet's confirmed
@@ -1577,12 +1581,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   async function verifySettlement(operation, cancelling = false) {
     if (diagnostic()) return diagnosticReadback(operation);
+    const readStore = cancelling ? storeCall : (run) => run();
+    const get = cancelling ? getForCancel : getRow;
+    const currentRow = () => get(operation.accountId, operation.id);
+    const savedCoords = () => cancelling ? coordsForCancel(operation.id) : coordinates.get(operation.id);
+    const ownerOf = hash => cancelling ? storeCall(() => coordinates.verifiedOwnerOf(hash)) : coordinates.verifiedOwnerOf(hash);
     // Unverified readback cannot undo a nonce-proven cancellation.
-    const moveUnverified = (toStatus, data) => operation.status === 'cancelled' ? ops.get(operation.accountId, operation.id) : move(operation, toStatus, data);
+    const moveUnverified = (toStatus, data) => operation.status === 'cancelled' ? currentRow() : move(operation, toStatus, data, get);
     // Keep source reconciliation and proven slot consumption with its signer on an unverified read.
     // The carried pointer stays attached. A detached mismatch cannot displace the approved payment.
     const recordUnverified = (observation) => {
-      const stored = coordinates.get(operation.id)?.observation;
+      const stored = savedCoords()?.observation;
       const reconciled = usesNativeAgreementPayment(operation) && stored?.nativeNonceResolved === true && stored.txHash === observation.txHash;
       const consumed = observation.slotConsumed !== true && stored?.slotConsumed === true && stored.txHash === observation.txHash && !stored.mismatches?.length;
       // Remember the deadline in the same transaction as the pointer check and observation.
@@ -1598,7 +1607,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       }, false);
       if (payment) observation.unconfirmedPayment = payment;
     };
-    const coords = coordinates.get(operation.id);
+    const coords = savedCoords();
     // A recorded settlement is kept: return the stored evidence; never re-observe it away.
     if (operation.status === 'settled_verified' && coords?.verifiedAt) {
       await finishNativeSupersessions(operation);
@@ -1622,10 +1631,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     // observed when this check fails, so the stored observation (including
     // whether the nonce slot was already shown consumed) is left as it was.
     try {
-      await assertBoundDomain(operation);
+      await assertBoundDomain(operation, undefined, cancelling);
     } catch (error) {
+      if (cancelling && isPurchaseStoreFailure(error)) throw error;
       return transaction(db, () => {
-        const current = ops.get(operation.accountId, operation.id), stale = overtaken(current, coordinates.get(operation.id));
+        const current = currentRow(), stale = overtaken(current, savedCoords());
         if (stale) return stale;
         const refused = { txHash: hash, observedAt: new Date(now()).toISOString(), chainMode: chain.evidenceMode, ...scope };
         if (!(error instanceof OperationError)) return { operation: current, verification: { outcome: 'chain_unavailable', reason: errorText(error), ...refused } };
@@ -1633,17 +1643,17 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return { operation: current, verification: { outcome: 'network_identity_mismatch', reason: error.code, mismatches: [error.message], ...refused } };
       });
     }
-    const { observation, body, proof, bodyFailed, bodyReason, historyUnavailable } = await broadcastWindow.observe(operation, coords, readTransfer);
+    const { observation, body, proof, bodyFailed, bodyReason, historyUnavailable } = await broadcastWindow.observe(operation, coords, readTransfer, readStore);
     // Another purchase's transaction, or one with other terms, ends this purchase only with the proof for its own payment.
-    const holder = coordinates.verifiedOwnerOf(hash), foreign = body && observation.status === 'included' && ((holder && holder !== operation.id)
+    const holder = ownerOf(hash), foreign = body && observation.status === 'included' && ((holder && holder !== operation.id)
       || !same(observation.payer, t.buyer.wallet) || !same(observation.payee, t.seller.payee) || observation.amountOs !== t.price.amountOs);
     const ownEnded = foreign && usesNativeAgreementPayment(operation) && await keptPaymentsEnded(operation, coords, { txHash: hash }).catch((error) => { if (admissionRefused(error)) throw error; return false; });
     const recordOwnNumber = () => coordinates.recordWalletNonceConsumption({ from: coords.from, network: coords.network, nonce: coords.expectedNonce, txHash: hash, operationId: operation.id });
     const decided = transaction(db, () => {
       // BEGIN IMMEDIATE serializes the pointer check with nonce consumption,
       // observation/status changes and every other purchase's lane update.
-      const current = ops.get(operation.accountId, operation.id);
-      const retained = coordinates.get(operation.id);
+      const current = currentRow();
+      const retained = savedCoords();
       const stale = overtaken(current, retained);
       if (stale) {
         // A confirmed transaction the wallet itself signed used its number whichever hash the purchase has now. After the checks a
@@ -1714,7 +1724,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         return { operation, verification: { outcome: 'invalid_observation', ...result } };
       }
       const samePayer = same(txPayer, t.buyer.wallet), sameNonce = result.txNonce === coords.expectedNonce;
-      const failedOwn = !samePayer || !sameNonce || body?.status !== 'failed' || failedAsOwn(operation, hash, content);
+      const failedOwn = !samePayer || !sameNonce || body?.status !== 'failed' || failedAsOwn(operation, hash, content, readStore);
       if (failedOwn === null) {
         result.rejectedReason = 'canonical transaction content is missing or unreadable';
         recordUnverified(result);
@@ -1736,7 +1746,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         recordUnverified(result);
         if (body?.status === 'failed') {
           if (usesNativeAgreementPayment(operation)) result.nextStep = 'Call cancel_wallet_handoff to resolve this failed payment. It ends only on proof that this exact transaction failed in a confirmed block and is never applied again; otherwise keep reading back the same hash.';
-          const next = TERMINAL.has(operation.status) ? operation : move(operation, 'payment_uncertain', { reason: result.rejectedReason });
+          const next = TERMINAL.has(operation.status) ? operation : move(operation, 'payment_uncertain', { reason: result.rejectedReason }, get);
           return { operation: next, verification: { outcome: 'execution_failed', ...result } };
         }
         return { operation, verification: { outcome: body?.status === 'pending' ? 'awaiting_inclusion' : 'transaction_unconfirmed', ...result } };
@@ -1759,7 +1769,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       // (e.g. a cancelled purchase's payload landed late). This purchase ends
       // once its own kept payment is proven over; until then it is an unproven
       // mismatch below, and the purchase stays open.
-      const owner = coordinates.verifiedOwnerOf(hash), owned = Boolean(owner) && owner !== operation.id;
+      const owner = ownerOf(hash), owned = Boolean(owner) && owner !== operation.id;
       if (owned && ownEnded) {
         recordUnverified({ ...result, supersededBy: owner });
         coordinates.clearRejectedPointer(operation.id, hash);
@@ -1778,8 +1788,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             // Serialize evidence and status with cancellation. A cancelled
             // current state still accepts this confirmed transfer's late landing.
             const verified = transaction(db, () => {
-              const current = ops.get(operation.accountId, operation.id);
-              const saved = coordinates.get(operation.id);
+              const current = currentRow();
+              const saved = savedCoords();
               if (current.status === 'settled_verified' && saved?.verifiedAt) {
                 return { operation: current, verification: { outcome: 'verified', ...saved.observation, verifiedAt: saved.verifiedAt } };
               }
@@ -1788,7 +1798,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               // Another operation at the same number stays open: what settled here
               // shows nothing about its own transaction. A native purchase ends in
               // resolveNativeNonceConsumption once its own payment is proven over.
-              const settled = coordinates.get(operation.id);
+              const settled = savedCoords();
               return { operation: next, verification: { outcome: 'verified', ...settled.observation, verifiedAt: settled.verifiedAt } };
             });
             // SQLite commits the retry proof before touching the independent source journal.
@@ -2028,14 +2038,49 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     }
   }
 
+  // A handoff identifies the unsigned payload. When its coordinates remain, require the stored bytes and hash to
+  // agree with the event and the native payload built for these terms. Wallet-added fields are outside this comparison.
+  function handoffPayloadHash(own, saved, events) {
+    const [handoff, ...more] = events.filter(event => event.type === 'payment_handoff');
+    const data = handoff?.data, hash = data?.payloadHash;
+    if (more.length || typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)
+      || data.expectedNonce !== own.expectedNonce || data.nonceFence !== own.expectedNonce - 1) return null;
+    if (!saved) return hash;
+    const timestamp = saved.payload?.content?.timestamp;
+    if (saved.kind !== 'dem-transfer' || saved.nonceFence !== data.nonceFence || saved.payloadHash !== hash
+      || !Number.isSafeInteger(timestamp) || timestamp < 0 || payloadHash(saved.payload) !== hash) return null;
+    const expected = buildNativeTransferPayload({ from: own.from, to: own.target, amountOs: own.amountOs,
+      nonce: own.expectedNonce, timestamp, encoding: config.demAmountEncoding });
+    return payloadHash(expected) === hash ? hash : null;
+  }
+
+  function anotherPossibleOwner(own, history, hash) {
+    const candidates = sameTransferElsewhere.all(own.operationId);
+    if (!candidates.length) return false;
+    try {
+      const current = handoffPayloadHash(own, own, history);
+      if (!current) return true;
+      return candidates.some(({ id, saved }) => {
+        const other = coordinates.get(id), events = ops.history(id);
+        if (Boolean(saved) !== Boolean(other) || namedHash(other?.reportedTxHash) === hash
+          || events.some(event => namedHash(event.data?.txHash) === hash)) return true;
+        const candidate = handoffPayloadHash(own, other, events);
+        return !candidate || candidate === current;
+      });
+    } catch (error) {
+      if (isPurchaseStoreFailure(error)) throw error;
+      return true;
+    }
+  }
+
   // A saved pointer with a stored source event is verified as it is. Otherwise the wallet's journal decides: with no saved
   // pointer its issued transfer is attached only where no pointer is recorded (a pointer saved meanwhile wins and is the one
   // verified); a hash the readback already rejected, or a transfer another purchase saved too, is never attached.
   async function recoverFromRecords(operation, coords) {
     const history = ops.history(operation.id), saved = coords.reportedTxHash;
     if (saved && attachSource(history, saved) !== null) return verifySettlement(operation);
-    const found = await protocol.readIssuedPaymentForHandoff(operation);
-    if (found.status !== 'none' && sameTransferElsewhere.get(operation.id)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
+    const found = await protocol.readIssuedPaymentForHandoff(operation, { recoverWithheld: !saved });
+    if (found.status !== 'none' && anotherPossibleOwner(coords, history, found.hash)) throw recoveryUncertain('another purchase of this wallet may own the same transfer, so the journal does not show whose payment it holds');
     if (saved) return completeSavedPointer(operation, saved, found);
     if (found.status === 'none') return { operation, verification: { outcome: 'no_transaction_reported' } };
     if (history.some((event) => event.type === 'pointer_rejected' && event.data?.txHash === found.hash)) throw recoveryUncertain('the readback already rejected the transfer the journal holds');
@@ -2081,7 +2126,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     const by = refused && (used ? refused.consumer : 'pending');
     if (held && by !== 'pending' && !by?.hash) {
       record('payment_nonce_used', { nonce });
-      return stillHeld(operation, undefined, true);
+      return stillHeld(operation);
     }
     if (!refused) return null;
     if (by?.hash && by.sameTerms) {
@@ -2120,10 +2165,13 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // Whether that number is on record, so that an older answer of the node ends nothing.
   const usedOnRecord = ({ nonceFence }, events) => events.some(({ data }) => data?.usedNonce > nonceFence);
 
+  // Mark the store reads alone. Ownership and host checks keep their own refusals.
+  const purchaseForCancel = (accountId, id) => ownedPurchase(accountId, id, undefined, getForCancel);
+
   // The answer of a cancel that could not close the payment its host's relay began. It writes nothing; a cancel that another process
   // finished meanwhile is told as it is stored.
-  function stillHeld({ accountId, id }, message = 'This payment is still unresolved. The wallet remains held.', markStore = false) {
-    const operation = ownedPurchase(accountId, id, undefined, markStore ? (account, operationId) => storeCall(() => ops.get(account, operationId)) : ops.get);
+  function stillHeld({ accountId, id }, message = 'This payment is still unresolved. The wallet remains held.') {
+    const operation = purchaseForCancel(accountId, id);
     if (operation.status === 'cancelled') return { operation, cancelled: true };
     return { operation, cancelled: false, message };
   }
@@ -2135,8 +2183,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // cancelNativePayment). One transaction reads its rows again, has that confirmed on them, and saves the `closed` check and the status, or nothing.
   function endClosed({ accountId, id }, held, data, closed = null) {
     return storeTransaction(transaction, db, (check) => {
-      const operation = check(() => ownedPurchase(accountId, id, undefined, (account, operationId) => storeCall(() => ops.get(account, operationId))));
-      const saved = storeCall(() => coordinates.get(id)), events = storeCall(() => ops.history(id));
+      const operation = check(() => purchaseForCancel(accountId, id));
+      const saved = coordsForCancel(id), events = storeCall(() => ops.history(id));
       if (operation.status === 'cancelled') return { operation, cancelled: true }; // another cancel ended it meanwhile
       check(() => {
         if ((!closed && purchaseShowsPayment(saved, events)) || (held.usedNonce === undefined && usedOnRecord(saved, events))) {
@@ -2154,8 +2202,8 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // rows again and, only while they still hold that failed observation, saves that check and the status, or nothing.
   function endFailed({ accountId, id }, txHash, reason, snapshot) {
     return transaction(db, () => {
-      const operation = ownedPurchase(accountId, id), saved = coordinates.get(id), { reportedTxHash, observation, verifiedAt, nonceFence } = saved;
-      if (canonicalize(saved) !== snapshot || operation.status !== 'payment_uncertain' || verifiedAt || reportedTxHash !== txHash || observation?.txHash !== txHash || observation.txStatus !== 'failed' || namedElsewhere.get({ hash: txHash, id })) return stillHeld(operation);
+      const operation = purchaseForCancel(accountId, id), saved = coordsForCancel(id), { reportedTxHash, observation, verifiedAt, nonceFence } = saved;
+      if (canonicalize(saved) !== snapshot || operation.status !== 'payment_uncertain' || verifiedAt || reportedTxHash !== txHash || observation?.txHash !== txHash || observation.txStatus !== 'failed' || storeCall(() => namedElsewhere.get({ hash: txHash, id }))) return stillHeld(operation);
       if (closesPayments(protocol)) ops.record(id, 'payment_failure_checked', { txHash, nonceFence });
       return { operation: ops.transition(id, operation.status, 'cancelled', { data: { reason, txHash, nonceFence } }), cancelled: true };
     });
@@ -2177,18 +2225,20 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   // late landing of the old payload is still recorded by verify_deal.
   async function cancel({ accountId, operationId }) {
     if (diagnostic()) assertPurchaseActionsAdmitted();
-    const found = ownedPurchase(accountId, operationId);
+    const closing = closesPayments(protocol);
+    const found = purchaseForCancel(accountId, operationId);
     protocol?.assertBuyerAccess?.(found.terms.buyer.wallet, found);
     const operation = expireIfNeeded(found);
     await protocol?.retryRejectedAgreement?.(operation);
     if (!CANCELLABLE.has(operation.status)) throw new OperationError('invalid_state', `purchase is ${operation.status} and cannot be cancelled`);
-    const coords = coordinates.get(operation.id);
+    const coords = coordsForCancel(operation.id);
+    const moveOnCancel = (status, data) => move(operation, status, data, getForCancel);
     if (coords) {
       if (usesNativeAgreementPayment(operation)) {
         // Re-read the bound hash and nonce before releasing either wallet lane.
         if (operation.status === 'payment_uncertain' && coords.reportedTxHash) {
           let checked;
-          try { checked = await readPaymentForCancel(operation, coords, { protocol, coordinates, namedElsewhere, assertBoundDomain, verifySettlement }); }
+          try { checked = await readPaymentForCancel(operation, coords, { protocol, closing, coordinates, namedElsewhere, assertBoundDomain, verifySettlement }); }
           catch (error) {
             if (error?.code !== 'payment_recovery_uncertain' || coords.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) throw error;
             return stillHeld(operation, failureUnproven(coords.reportedTxHash));
@@ -2204,12 +2254,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
         // live claim is decided the same way; one with a saved hash is not.
         // Over a host that closes payments its relay began, any doubt but one about a payment that relay never took keeps the purchase.
         if (typeof protocol?.cancelNativePayment === 'function' && !coords.reportedTxHash) {
-          const closing = closesPayments(protocol);
           let claimed, nonce, held;
           try {
             claimed = await duringPaymentClose(closing, () => protocol.nativePaymentClaimed(operation, coords));
             if (!claimed) {
-              await assertBoundDomain(operation, undefined, closing);
+              await assertBoundDomain(operation, undefined, true);
               const read = await readHandoffNonce(chain, operation.terms.buyer.wallet, coords);
               if (read.reason) return stillHeld(operation, closing ? undefined : read.reason);
               nonce = read.nonce;
@@ -2220,18 +2269,18 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
               if (held.usedNonce !== undefined) return await refusedHandoff(operation, coords, held.usedNonce, held);
               if (closing && held.cancelled) return endClosed(operation, held, { reason: CANCELLED_UNISSUED, nonceFence });
             }
-            if (closing && (claimed || held.unresolved)) return stillHeld(operation, undefined, true);
+            if (closing && (claimed || held.unresolved)) return stillHeld(operation);
           } catch (error) {
             if (!closing || admissionRefused(error) || isHostStopRefusal(error) || isPurchaseStoreFailure(error)) throw error;
             logger?.warn('payment_close_unresolved', { operationId: operation.id, errorCode: error?.code ?? null });
-            return stillHeld(operation, undefined, closing);
+            return stillHeld(operation);
           }
           if (!claimed) {
             if (held.cancelled) {
               // A hash reported, or a used number saved, while the source decided keeps the purchase open; the source refuses its own send of it either way.
-              const kept = () => [purchaseShowsPayment, usedOnRecord].some((shows) => shows(coordinates.get(operation.id), ops.history(operation.id)));
-              const ended = transaction(db, () => (kept() ? ops.get(operation.accountId, operation.id)
-                : move(operation, 'cancelled', { reason: CANCELLED_UNISSUED, nonceFence: coords.nonceFence })));
+              const kept = () => [purchaseShowsPayment, usedOnRecord].some((shows) => shows(coordsForCancel(operation.id), storeCall(() => ops.history(operation.id))));
+              const ended = transaction(db, () => (kept() ? getForCancel(operation.accountId, operation.id)
+                : moveOnCancel('cancelled', { reason: CANCELLED_UNISSUED, nonceFence: coords.nonceFence })));
               return { operation: ended, cancelled: ended.status === 'cancelled' };
             }
             claimed = held.claimed;
@@ -2241,20 +2290,20 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             }
           }
           if (claimed) {
-            return { operation: move(operation, 'payment_uncertain', { reason: 'cancel refused: the operator source already claimed this native transfer; readback only', claimed }), cancelled: false,
+            return { operation: moveOnCancel('payment_uncertain', { reason: 'cancel refused: the operator source already claimed this native transfer; readback only', claimed }), cancelled: false,
               message: `Not cancelled: the wallet had already started sending this payment, so it may be on its way. ${operation.id} is read back only (get_purchase_status, verify_deal); nothing is ever resent.` };
           }
         }
-        return { operation: move(operation, 'payment_uncertain', { reason: 'issued native delivery cannot be cancelled/reissued; readback only' }), cancelled: false,
+        return { operation: moveOnCancel('payment_uncertain', { reason: 'issued native delivery cannot be cancelled/reissued; readback only' }), cancelled: false,
           message: `Not cancelled: nothing shows that this payment was never sent. ${operation.id} is read back only (get_purchase_status, verify_deal); nothing is ever resent.` };
       }
       // Only a matching payment can settle this handoff. Otherwise it stays open.
-      await assertBoundDomain(operation);
+      await assertBoundDomain(operation, undefined, true);
       const wallet = operation.terms.buyer.wallet;
       // The smallest transaction that takes this nonce is a 1 DEM self-transfer. When the wallet's
       // own other transaction already holds the slot (slotTx) a release would be refused, so the answer names that transaction instead.
       const open = (reason, slotTx = null) => ({
-        operation: move(operation, 'payment_uncertain', { reason, nonceFence: coords.nonceFence }), cancelled: false,
+        operation: moveOnCancel('payment_uncertain', { reason, nonceFence: coords.nonceFence }), cancelled: false,
         ...(slotTx ? { slotTxHash: slotTx } : { release: buildNativeTransferPayload({ from: wallet, to: wallet, amountOs: RELEASE_AMOUNT_OS, nonce: coords.expectedNonce, timestamp: now(), encoding: config.demAmountEncoding }) }),
         message: slotTx ? `Not cancelled: ${operation.id} stays open and blocks this wallet's next purchase. Wallet transaction number ${coords.expectedNonce} is already ${slotTx}, so no release can be sent. On this network that transaction does not end the purchase; if the payment landed, call verify_deal with the payment's hash.`
           : `Not cancelled: nothing proves the payment was never sent, so ${operation.id} stays open and blocks this wallet's next purchase. Send the release transfer (wallet transaction number ${coords.expectedNonce}). Report its hash only after it has landed: on this network the landed release does not end the purchase by itself. If the payment landed instead, call verify_deal with the payment's hash.`,
@@ -2290,7 +2339,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
       return open('cancel pending: on this network another transaction at the nonce slot does not prove the payment can never land', slot.hash);
     }
     if (!coords && ['payment_handoff', 'payment_uncertain'].includes(operation.status) && usesNativeAgreementPayment(operation) && closesPayments(protocol)) return stillHeld(operation);
-    const next = move(operation, 'cancelled', { reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null });
+    const next = moveOnCancel('cancelled', { reason: 'cancelled by account owner', nonceFence: coords?.nonceFence ?? null });
     return { operation: next, cancelled: next.status === 'cancelled' };
   }
 

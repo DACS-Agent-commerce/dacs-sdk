@@ -2,13 +2,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
+import { isHostStopRefusal } from '../host-stop.mjs';
+import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
 import { attachSource } from '../dacs/purchase-completion.mjs';
 import { isRecord } from '../dacs/chain.mjs';
 import { purchaseCommitment, sellerCommitmentWitness } from '../dacs/retained-native-lane-proof.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { provenEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
 import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
-import { withheldPayments } from './payment-dispatch-proof.mjs';
+import { interruptedWithhold, withheldPayments } from './payment-dispatch-proof.mjs';
 
 const INTENT_PREFIX = 'devnet/native-transfer/';
 const hashText = (hash) => typeof hash === 'string' && /^[0-9a-f]{64}$/.test(hash);
@@ -115,7 +117,7 @@ function checkLane(rows, coords, fail, operation, pins, confirmed = false) {
   throw fail(reason);
 }
 
-function retainedCandidates(source, coords, rows, fail) {
+function retainedIntents(source, coords, rows, fail) {
   const { intents } = rows;
   const candidates = new Map();
   for (const [key, row] of intents) {
@@ -129,7 +131,6 @@ function retainedCandidates(source, coords, rows, fail) {
     if (intents.length > 1 && sha256Hex(JSON.stringify(content)) !== hash) throw fail('the signed hash needs confirmation');
     candidates.set(hash, row);
   }
-  checkLane(rows, coords, fail);
   return candidates;
 }
 
@@ -231,6 +232,33 @@ export async function readIssuedRows(source, operation, coords, events) {
     throw fail('the retained transactions changed during readback');
   };
   const verify = () => verifyIssuedRows(source, operation, coords, events, rows, fail, checkRows);
+  // A passive handoff lookup can identify held bytes without changing the
+  // wallet. Only recheck can repair them and proceed to attach a hash.
+  const forHandoff = async (recoverWithheld) => {
+    if (coords.reportedTxHash) return verify();
+    try {
+      const pair = await interruptedWithhold(rows, source.pins, coords.from);
+      if (!pair) return verify();
+      const { hash, signedTransaction, stage: journalStage } = pair.intent;
+      retainedIntents(source, coords, rows, fail);
+      if (await nativePayloadDigest(signedTransaction.content) !== await nativePayloadDigest(coords.payload.content))
+        throw fail('the complete saved payload needs confirmation');
+      if (!recoverWithheld) return { match: { issued: { status: 'issued', hash, signedTransaction, journalStage } } };
+
+      // The wallet compares both rows under the lane lock. Its reply is not
+      // payment evidence. Reload once and apply the ordinary checks.
+      await source.binding({ phase: 'readback', address: coords.from, hash, closingPair: pair });
+      const current = await read();
+      if (current.intents.length !== 1 || current.laneRow?.hash !== hash || current.intents[0][1].hash !== hash
+        || JSON.stringify(current.intents[0][1].signedTransaction) !== JSON.stringify(signedTransaction))
+        throw fail('the retained transactions changed during readback');
+      return verifyIssuedRows(source, operation, coords, events, current, fail, checkRows);
+    } catch (cause) {
+      if (isHostStopRefusal(cause) || isPurchaseStoreFailure(cause) || cause?.code === 'profile_not_admitted'
+        || cause?.code === 'payment_recovery_uncertain') throw cause;
+      throw fail('the withheld payment could not be read back', cause);
+    }
+  };
   const reportedMatch = async (transfer) => {
     if (rows.intents.length > 1) return (await verify()).match;
     if (rows.intents.length === 1) {
@@ -242,13 +270,14 @@ export async function readIssuedRows(source, operation, coords, events) {
     await checkRows(transfer);
     return null;
   };
-  return { verify, reportedMatch };
+  return { verify, forHandoff, reportedMatch };
 }
 
 async function verifyIssuedRows(source, operation, coords, events, rows, fail, checkRows) {
   if (!rows.intents.length) return rows;
   try {
-    const candidates = retainedCandidates(source, coords, rows, fail);
+    const candidates = retainedIntents(source, coords, rows, fail);
+    checkLane(rows, coords, fail);
     const digest = await nativePayloadDigest(coords.payload.content);
     for (const [hash, row] of candidates) {
       if (await nativePayloadDigest(row.signedTransaction.content) !== digest) candidates.delete(hash);

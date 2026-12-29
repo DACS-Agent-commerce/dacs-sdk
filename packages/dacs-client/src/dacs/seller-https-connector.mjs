@@ -11,8 +11,11 @@ import http from 'node:http';
 import https from 'node:https';
 import { isIP } from 'node:net';
 import { isDacsPublicAddressV1, resolveDacsPublicHostV1 } from '@kynesyslabs/dacs';
+import { SellerHttpsConnectorError } from '../client-errors.mjs';
 import { activeRig } from '../util/network-selection.mjs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS, findDacsSellerHttpRoute, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
+
+export { SellerHttpsConnectorError };
 
 /** The most DNS answers one lookup may return; the list is checked before it is processed. */
 const MAX_SELLER_DNS_ANSWERS = 64;
@@ -28,27 +31,9 @@ const ALLOWED_REQUEST_HEADERS = new Set(['accept', 'content-type', 'x-dacs-selle
 const EXPLICIT_RESUME_SCOPE_HEADER = 'x-dacs-explicit-resume-scope';
 // The header that makes a payment command a read-only lookup: the value `1`, on the session commands path only.
 const REPLAY_ONLY_HEADER = 'x-dacs-replay-only';
-// Before `transmit` nothing has been written, so a failure there proves nothing was sent.
-const PHASES_BEFORE_TRANSMIT = new Set(['resolve', 'admit', 'connect', 'tls', 'prepare']);
 const DEFAULT_DEPENDENCIES = Object.freeze({ resolveHost: resolveDacsPublicHostV1, request: https.request });
 const ignoreLateError = () => {};
 
-/**
- * A failed connector call. `causeCode` is a seller failure cause, `phase` is where the
- * attempt stood, `dispatched` is false when nothing was written and 'unknown' from the
- * first write on, and `cause` is the underlying error. `code` is seller_tls_unusable
- * for a TLS failure before any request byte and seller_https_failed otherwise.
- */
-export class SellerHttpsConnectorError extends Error {
-  constructor(phase, causeCode, message, cause) {
-    super(message, cause === undefined ? undefined : { cause });
-    this.name = 'SellerHttpsConnectorError';
-    this.code = causeCode === 'tls' ? 'seller_tls_unusable' : 'seller_https_failed';
-    this.causeCode = causeCode;
-    this.phase = phase;
-    this.dispatched = PHASES_BEFORE_TRANSMIT.has(phase) ? false : 'unknown';
-  }
-}
 const invalidRequest = (message) => new SellerHttpsConnectorError('admit', 'other', message);
 
 // The authority to act: once it is dead nothing is connected, written or settled again.

@@ -8,6 +8,8 @@ import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
 import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
+import { networkIdentityRecord } from '../src/util/network-selection.mjs';
+import { proveOtherTransaction } from '../src/wallet/create-end.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
 
@@ -109,6 +111,27 @@ for (const [place, blockNumber] of [['before activation', 499], ['at activation'
     assert.deepEqual(await check(other), { content: null, reads: 1 });
   });
 }
+
+test('a kept consumer needs the held signature too, and a node cannot supply a missing profile pin', async () => {
+  const { address, signHex } = createEphemeralWallet();
+  const pins = networkIdentityRecord(), info = activeFrom(500);
+  const payment = (amount, form, reference_block) => signedTransaction({
+    ...nativePaymentContent({ from: address, to: SENT.content.from, amount, nonce: 1, timestamp: 1_793_102_400_000 }),
+    reference_block,
+  }, signHex, form);
+  const bare = payment('2', '', 499), current = payment('1', signatureDomainPrefix(info.chainId), 500);
+  for (const [held, transaction, blockNumber] of [[bare, current, 500], [current, bare, 499]]) {
+    const row = { hash: transaction.hash, signedTransaction: transaction, networkBinding: pins };
+    for (const rows of [[], [row]]) {
+      const why = {};
+      assert.equal(await provenUsedNumberContent({
+        transaction, hash: transaction.hash, held, blockNumber, address, pins, rows, why, readNetworkInfo: async () => info,
+      }), null);
+      if (held === bare) assert.match(why.reason, /profile is missing a pinned signature chain id/);
+    }
+  }
+  assert.equal(await proveOtherTransaction(), null, 'a different transaction cannot retire a CREATE');
+});
 
 test('a recorded answer that differs from the signed transaction in one member proves nothing', async () => {
   const changes = {

@@ -40,14 +40,35 @@ export function laneArtifacts(records, address) {
   return artifacts;
 }
 
+async function paymentArtifacts(rows, pins, address) {
+  const lane = nativeWalletLaneKey(pins, address);
+  const history = createEffectHistory({ journal: { entries: () => rows } });
+  return laneArtifacts(await history.readLane({ lane }), address);
+}
+
+// finishUnsent saved the intent but stopped before updating the lane. A later
+// attempt can leave an older withheld intent next to a new started lane.
+export async function interruptedWithhold({ rows, intents, laneRow, laneMatches }, pins, address) {
+  if (!laneMatches || intents.length !== 1 || laneRow.stage !== 'broadcast-started'
+    || laneRow.failure !== undefined || laneRow.closing !== undefined) return null;
+  const intent = intents[0][1];
+  if (!isDeepStrictEqual(intent, { ...laneRow, stage: 'failed', failure: { withheld: true } })
+    || JSON.stringify(intent.signedTransaction) !== JSON.stringify(laneRow.signedTransaction)
+    || sha256Hex(JSON.stringify(intent.signedTransaction.content)) !== intent.hash) return null;
+  const artifacts = await paymentArtifacts(rows, pins, address);
+  const records = artifacts?.get(sha256Hex(JSON.stringify(intent.signedTransaction)))?.records;
+  if (records?.at(-1)?.state !== 'dispatch-withheld' || records.filter(record => record.state === 'dispatch-started').length !== 1
+    || !pins.pinVersion
+    || records.some(record => record.pinVersion !== pins.pinVersion) || !stoppedAtItsRows(records)) return null;
+  return { laneRow, intent };
+}
+
 export async function withheldPayments({ rows, intents, laneRow }, pins, address) {
   const proofs = new Map();
   const broadcastEnded = row => row.hash === laneRow?.hash && ['broadcast-started', 'broadcast-answered'].includes(row.closing?.stage)
     && provenEnd(row, row.signedTransaction, pins, row.nonce) && provenEnd(laneRow, row.signedTransaction, pins, row.nonce);
   if (!intents.some(([, row]) => withheld(row) || broadcastEnded(row))) return proofs;
-  const lane = nativeWalletLaneKey(pins, address);
-  const history = createEffectHistory({ journal: { entries: () => rows } });
-  const artifacts = laneArtifacts(await history.readLane({ lane }), address);
+  const artifacts = await paymentArtifacts(rows, pins, address);
   if (!artifacts) return proofs;
   for (const [, row] of intents) {
     const ended = broadcastEnded(row);

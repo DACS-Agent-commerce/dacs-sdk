@@ -8,6 +8,7 @@ import { createReferenceBlockNode } from '../../../test/helpers/reference-block-
 import { createReopenGrants } from '../src/wallet/withheld-reopen-grants.mjs';
 import { createEffectHistory, nativeWalletLaneKey } from '../src/wallet/effect-history.mjs';
 import { checkEndedPayment, checkEndedPaymentCopyTable } from './helpers/ended-payment-cancel.mjs';
+import { createEphemeralWallet } from './fixtures/wallet.mjs';
 
 const standIns = installRetainedReadbackStandIns();
 const { retainedLaneWorld } = await import('./helpers/retained-native-lane-world.mjs');
@@ -15,8 +16,7 @@ const { readIssuedRows } = await import('../src/devnet-demo/payment-attribution.
 const { sellerCommitmentWitness } = await import('../src/dacs/retained-native-lane-proof.mjs');
 
 let connections = 0;
-// `before({ w, p, relay })` runs right before the wallet sends the payment.
-async function issued(t, stage, options = {}, before = async () => {}) {
+async function preparePayment(t, options) {
   const w = await retainedLaneWorld(t, standIns, { fileBacked: true, pinVersion: BOUND_PIN_VERSION, ...options });
   // Each reference chain has its own confirmed block history, shared across restarts.
   const connectionId = `TEST-reference-${++connections}`, restart = w.restart;
@@ -30,6 +30,21 @@ async function issued(t, stage, options = {}, before = async () => {}) {
   const chain = createReferenceBlockNode({ address: w.wallet.address, signHex: w.wallet.signHex, notFoundMode: '404' });
   chain.number = 1;
   const request = await signPayment(w, p, { change: { reference_block: 100 } });
+  return { w, p, chain, request };
+}
+
+function readReferenceChain(w, chain) {
+  w.readNode = async (message, data) => {
+    if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
+    const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
+    if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
+    return Response.json(answer);
+  };
+}
+
+// `before({ w, p, relay })` runs right before the wallet sends the payment.
+async function issued(t, stage, options = {}, before = async () => {}) {
+  const { w, p, chain, request } = await preparePayment(t, options);
   const { address, hash } = request;
   const relay = openPaymentRelay(w.durable, { nonce: () => 1, broadcastReply() {
     if (stage === 'broadcast-started') throw new Error('TEST-no-reply');
@@ -41,12 +56,7 @@ async function issued(t, stage, options = {}, before = async () => {}) {
     else await sendPayment(relay, request);
     assert.deepEqual(relay.broadcasts, [hash]);
   } finally { await relay.transport.close(); }
-  w.readNode = async (message, data) => {
-    if (message === 'getBlockByNumber' && data.blockNumber === 0) return;
-    const answer = await chain.handle({ method: 'nodeCall', params: [{ message, data }] });
-    if (message === 'getBlockByNumber' && answer.response) answer.response.content.timestamp = NOW / 1000 + data.blockNumber;
-    return Response.json(answer);
-  };
+  readReferenceChain(w, chain);
   const lane = nativeWalletLaneKey(w.native.source.pins, address), intent = `devnet/native-transfer/${hash}`;
   const rows = () => Promise.all([w.durable.get(lane), w.durable.get(intent)]);
   assert.deepEqual((await rows()).map(row => row.stage), [stage, stage]);
@@ -56,6 +66,88 @@ async function issued(t, stage, options = {}, before = async () => {}) {
   return { w, p, request, chain, rows, scope, intent, read: () => w.native.source.binding({ phase: 'readback', address, hash }),
     cancel: () => w.service.cancel({ accountId: w.accountId, operationId: p.operationId }) };
 }
+
+async function recheckWorld(t, interrupt, readback = (source, req) => source.binding(req)) {
+  const wallet = createEphemeralWallet(), readbacks = [];
+  let signs = 0, stopped = false;
+  const { w, p, chain, request } = await preparePayment(t, {
+    buyerWallet: { ...wallet, signHex(message) { signs++; return wallet.signHex(message); } },
+    ownRpc: false, sourceMembers: source => ({ binding(req) {
+      if (req.phase !== 'readback') return source.binding(req);
+      readbacks.push(req.hash);
+      return readback(source, req);
+    } }),
+  });
+  const { address, hash } = request;
+  const lane = nativeWalletLaneKey(w.native.source.pins, address), intent = `devnet/native-transfer/${hash}`;
+  const relay = openPaymentRelay({ ...w.durable, async put(key, value) {
+    if (stopped && key === lane && value.stage === 'failed') throw new Error('TEST-interrupted-lane-save');
+    await w.durable.put(key, value);
+  } }, { nonce: () => 1, stopped: () => stopped, onWrite(key, value) {
+    if (interrupt && key === intent && value.stage === 'broadcast-started') stopped = true;
+  } });
+  try {
+    if (interrupt) await assert.rejects(sendPayment(relay, request), { code: 'writes_stopped' });
+    else await sendPayment(relay, request);
+  } finally { await relay.transport.close(); }
+  readReferenceChain(w, chain);
+  chain.later(10);
+  const counts = () => ({ signs, confirms: relay.confirms.length, sends: relay.broadcasts.length + w.counters.broadcasts });
+  const stages = async () => [(await w.durable.get(lane)).stage, (await w.durable.get(intent)).stage];
+  return { w, p, hash, lane, stages, counts, readbacks };
+}
+
+test('a normal accepted payment keeps the same read, signature and send counts through recheck', async t => {
+  const { w, p, hash, counts, readbacks } = await recheckWorld(t, false);
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+  assert.deepEqual(readbacks, [hash]);
+  assert.deepEqual([w.native.calls.length, w.counters.entries], [6, 7]);
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 1 });
+});
+
+for (const restart of [false, true]) {
+  test(`recheck reads back an interrupted withheld payment once ${restart ? 'after restart' : 'in place'} without sending`, async t => {
+    const { w, p, hash, counts, readbacks, stages } = await recheckWorld(t, true);
+    assert.deepEqual(await stages(), ['broadcast-started', 'failed']);
+    if (restart) await w.restart();
+    assert.deepEqual(readbacks, []);
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    assert.deepEqual(await stages(), ['failed', 'failed']);
+    assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+    assert.deepEqual(readbacks, [hash]);
+    assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+    assert.deepEqual(readbacks, [hash]);
+    assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  });
+}
+
+test('one readback without a saved repair leaves the payment on hold', async t => {
+  const { w, p, hash, counts, readbacks, stages } = await recheckWorld(t, true,
+    async (_, req) => ({ hash: req.hash, disposition: 'failed', resolved: true, neverExecuted: true }));
+  await assert.rejects(w.recheck(p), { code: 'payment_recovery_uncertain' });
+  assert.deepEqual(readbacks, [hash]);
+  assert.deepEqual(await stages(), ['broadcast-started', 'failed']);
+  assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null);
+  assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+});
+
+test('recheck leaves a different lane or an uncertain dispatch history on hold', async t => {
+  const { w, p, lane, counts, readbacks } = await recheckWorld(t, true);
+  const original = await w.durable.get(lane);
+  const held = async () => {
+    await assert.rejects(w.recheck(p), { code: 'payment_recovery_uncertain' });
+    assert.deepEqual(readbacks, []);
+    assert.equal(w.coordinates.get(p.operationId).reportedTxHash, null);
+    assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 0 });
+  };
+  await w.durable.put(lane, { ...original, nonce: original.nonce + 1 });
+  await held();
+  await w.durable.put(lane, original);
+  const [key, record] = (await w.durable.entries()).find(([key, row]) => key.startsWith('eb/') && row.state === 'dispatch-withheld');
+  await w.durable.put(key, { ...record, state: 'dispatch-unknown' });
+  await held();
+});
 
 async function staysLocal({ w, scope, request }) {
   const grants = createReopenGrants();

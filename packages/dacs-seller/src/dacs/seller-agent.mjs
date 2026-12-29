@@ -2103,9 +2103,14 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // A continuation holds the same fulfilment revision and the lease as read here. A later heartbeat never extends it.
     const resumeWithheldDeliverable = async (fulfilmentId, fence, read) => {
       if (!read && (!unusedResumeFor(PAYMENT_PATHS) || !(await withheldKind(session.jobId, 'Deliverable')))) return null;
-      const until = await fulfilmentFenceUntil(fence, session.jobId), binding = deliveryBinding(fulfilmentId, currentReport());
+      const until = await fulfilmentFenceUntil(fence, session.jobId), report = currentReport(), binding = deliveryBinding(fulfilmentId, report);
       const pass = jobCreatePass(session.jobId, canonicalize(binding), (current) => current.deliveryAdapter && canonicalize(current.deliveryAdapter.deliveryBinding)).currentAuthorization;
+      const confirmationHash = ownFinish.getStore()?.confirmationHash;
       const currentAuthorization = () => { if (!(now() < until)) throw new SellerAgentError('fulfilment_fence_expired', 'the fulfilment lease this resume was admitted under has ended', 503); return pass(); };
+      if (confirmationHash) return preparedDelivery.confirm(confirmationHash, read, {
+        jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
+        receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: binding,
+      }, currentAuthorization);
       if (read) return continueJobCreate(read, currentAuthorization, { expectedAgreementHash: binding.agreementHash });
       try {
         await resumeWithheldCreate({ paths: PAYMENT_PATHS, logicalAddress: deliverableAddress(session.jobId), artifactKind: 'Deliverable', currentAuthorization,
@@ -2298,7 +2303,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
           if (!isDeliverableMiss(error)) return { status: 'indeterminate', reason: `native delivery readback is unavailable: ${String(error?.code ?? 'unknown').slice(0, 64)}: ${String(error?.message ?? error).slice(0, 180)}` };
           read = { status: 'absent' };
         }
-        if (!ownFinish.getStore() && canContinueCreate(read)) read = await resumeWithheldDeliverable(input.fulfilmentId, input.fence, read);
+        const own = ownFinish.getStore();
+        if ((!own || own.confirmationHash) && canContinueCreate(read)) read = await resumeWithheldDeliverable(input.fulfilmentId, input.fence, read);
         if (mayPublishAgain(read)) return { status: 'absent', reason: read.reason || 'the reader proved nothing signed for the Deliverable can still land' };
         if (read?.status === 'absent' && deliverableJournal) {
           const asked = await resumeDeliverableJournal(session, work, input.fulfilmentId);
@@ -2618,6 +2624,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const report = deliveryReport(session, work.intake.settlementId), receiptContentHash = sha256Hex(canonicalize(report));
       const query = { jobId, logicalAddress: deliverableAddress(jobId), report, receiptContentHash, deliveryBinding: nativeDeliveryBinding(session, report, fulfilmentId) };
       const { read, open } = await preparedDelivery.inspect(deliverableJournal, session, query, afterSession, {
+        nativeReader: hasDevnetPurchasedReportReader(nativeDelivery),
         readDelivery: () => readNativeDemDelivery(nativeDelivery, query, PASSIVE_RETAINED_READ), isMiss: isDeliverableMiss,
         released: jobSlotReleased, evidenceReady: () => !deliveryEvidenceEnabled || unsignedCreate(address, 'SettlementEvidence'),
       });

@@ -15,7 +15,8 @@ const { vetCleanupReader } = await import('../src/devnet-demo/vet-cleanup-read.m
 const { readHeldWrite } = await import('../src/cli/held-write-report.mjs');
 const { continuingPayment } = await import('../src/devnet-demo/job-create-continuation.mjs');
 const { deliverySweep } = await import('../src/devnet-demo/delivery-sweep.mjs');
-const { contentHash } = await import('@kynesyslabs/dacs');
+const { canonicalize, contentHash } = await import('@kynesyslabs/dacs');
+const { preparedDelivery } = await import('../src/dacs/prepared-delivery.mjs');
 const { sellerWithheldReopen } = await import('../src/devnet-demo/seller-wallet-session.mjs');
 const lost = () => { throw new Error('TEST no confirmation answer'); };
 const refused = ({ body }) => jsonResponse(ok({ data: { valid: false, message: 'TEST refused', gas_operation: null, transaction: body.params[0].data } }));
@@ -44,6 +45,55 @@ test('ordinary seller purchase keeps the START counts for signatures, confirmati
 
 const attempts = (seller) => [seller.node.confirms.length, journalRows(seller.world.directory).history.length,
   signLines(seller.world.directory).signed.length];
+
+test('the seller admits an approved Deliverable awaiting its first broadcast after the session ends', limited, async t => {
+  const signatures = await spyTransactionSignatures(t.mock), jobId = JOBS[0];
+  let at = T0, decisions = 0, ended = false;
+  const seller = await openSeller(t, sellerFiles(t), { now: () => at, decided: () => { decisions++; } });
+  const reply = seller.node.reply;
+  replyTo(seller.node, 'confirmTx', lost);
+  try { assert.equal((await writeKind(seller, 'delivery')).status, 'indeterminate'); }
+  finally { seller.node.reply = reply; }
+  const [signed] = seller.node.confirms;
+  const { delivery } = await seller.records(jobId);
+  const { logicalAddress, artifact: report, deliveryBinding } = delivery;
+  const { settlementId } = report, { fulfilmentId } = deliveryBinding;
+  const query = { jobId, logicalAddress, report, receiptContentHash: contentHash(report), deliveryBinding };
+  const session = {
+    jobId, stage: 'native-payment-evidenced', deliverySubmitted: [fulfilmentId], deliveryAdapter: { fulfilmentId, deliveryBinding },
+    deliverySentReport: { settlementId, canonical: canonicalize(report) },
+    nativeEvidenceWork: { nativeReceipt: {}, intake: { settlementId }, deliveryEvidenceRecord: 1 },
+  };
+  const readDelivery = () => seller.world.port.artifactAnchor.read(delivery);
+  const inspect = afterSession => preparedDelivery.inspect(null, session, query, afterSession, {
+    nativeReader: true, readDelivery, released: () => false, evidenceReady: async () => true,
+  });
+  const effects = () => [signatures.length, decisions, seller.node.confirms.length, seller.sent()];
+  await preparedDelivery.run(jobId, () => ended, () => deliverySweep.run(session, () => false, async () => {
+    assert.equal((await inspect(false)).open, undefined);
+    at += gap;
+    assert.equal((await inspect(false)).open?.problem, preparedDelivery.waiting);
+    ended = true;
+    const { open } = await inspect(true);
+    assert.equal(open?.first, true);
+    assert.equal(open.confirmationHash, signed.hash);
+    const read = await readDelivery();
+    const confirm = (answer, authorize = () => true) => preparedDelivery.confirm(open.confirmationHash, answer, query, authorize);
+    await assert.rejects(confirm(structuredClone(read)), { code: 'wallet_journal_conflict' });
+    await assert.rejects(preparedDelivery.confirm('0'.repeat(64), read, query, () => true), { code: 'wallet_journal_conflict' });
+    ended = false;
+    await assert.rejects(confirm(read), { code: 'wallet_journal_conflict' });
+    ended = true;
+    await confirm(read, () => false);
+    assert.deepEqual(effects(), [1, 1, 1, []]);
+    const answer = await confirm(await readDelivery());
+    assert.equal(answer.status, 'present', answer.reason);
+    assert.deepEqual(effects(), [1, 2, 2, ['Deliverable']]);
+    assert.deepEqual(seller.node.broadcasts, [signed]);
+    assert.equal((await inspect(true)).open, undefined);
+    assert.deepEqual(effects(), [1, 2, 2, ['Deliverable']]);
+  }));
+});
 
 for (const [outcome, answer] of [
   ['lost', lost], ['late', null], ['unavailable', () => new Response('unavailable', { status: 503 })], ['refused', refused],
