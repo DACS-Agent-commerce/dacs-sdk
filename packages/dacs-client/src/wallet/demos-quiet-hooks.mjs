@@ -1,5 +1,7 @@
-// Module-loader hooks that silence demosdk's own diagnostic output while the Node wallet session
-// signs. node-demos-loading.mjs registers them once per process; nothing else should.
+// Module-loader hooks that remove the reviewed demosdk diagnostic statements listed below, which
+// the Node wallet session would otherwise print while it signs. Every other demosdk statement still
+// prints, such as "Unknown native operation" for an unsupported nativeOperation.
+// node-demos-loading.mjs registers the hooks once per process; nothing else should.
 //
 // For exactly the target files it names (demosdk's GCRGeneration.js and demosclass.js) the load
 // hook looks the source's SHA-256 up in the reviewed table below, checks that each listed line is

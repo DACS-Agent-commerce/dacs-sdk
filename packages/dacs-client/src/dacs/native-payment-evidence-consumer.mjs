@@ -104,13 +104,13 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
         // scoped journal where available; never rewrite content or its hash.
         const projection = signedProjection;
         if (!projection) return { disposition: 'indeterminate', nativeReadStatus: 'public-projection-missing', reason: 'original-public-signed-create-projection-unavailable' };
-        const record = await adapter.read(address, { expectedWriter: writer, expectedArtifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
+        const record = await adapter.read(address, { expectedWriter: writer, expectedArtifactKind: 'SettlementEvidence', signedProjection: projection });
         const incomplete = nativeEvidenceReadOutcome(record);
         if (incomplete) return incomplete.disposition === 'absent' ? { ...incomplete, disposition: 'indeterminate' } : incomplete;
         // Receipt and artifact contradictions concern authenticated bytes.
         // A separate fresh transfer response still has one-node authority only.
         const decided = (result) => result.disposition === 'rejected' ? { ...result, authenticated: true } : result;
-        const { verdict: validity, cause } = await verifyReceiptWithCause(adapter, { receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', ...(projection ? { signedProjection: projection } : {}) });
+        const { verdict: validity, cause } = await verifyReceiptWithCause(adapter, { receipt: record.receipt, logicalAddress: address, artifact: record.artifact, expectedWriter: writer, artifactKind: 'SettlementEvidence', signedProjection: projection });
         if (validity !== 'valid') return decided(diagnosed({ disposition: validity === 'invalid' ? 'rejected' : 'indeterminate', nativeReadStatus: `receipt-${validity}`, reason: `native-payment-evidence-receipt-${validity}` }, cause));
         const check = await checkNativePaymentEvidence({ artifact: record.artifact, agreement, writer, txHash, blockNumber });
         if (check.decision !== 'pass') return decided({ disposition: 'rejected', reason: check.reasons.join('; ') });
@@ -121,7 +121,6 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
             || observed.payer !== raw(terms.buyer) || observed.payee !== raw(terms.payee) || observed.amountOs !== terms.price.amountOs
             || observed.includedAt < committedAt || observed.includedAt > terms.deadline || record.artifact.observedAt !== observed.includedAt
             || record.artifact.settlementFinality.finalityObservedAt !== observed.includedAt) return { disposition: 'indeterminate', nativeReadStatus: 'payment-tuple-unconfirmed', reason: 'native-evidence-observed-tuple-time-or-commitment-mismatch' };
-        if (!projection) return { disposition:'indeterminate',nativeReadStatus:'public-projection-missing',reason:'original-public-signed-create-projection-unavailable' };
         return { disposition: 'present', artifact: record.artifact, ref: { anchor: { kind: 'storage-program', locator: address }, contentHash: contentHash(record.artifact) }, receipt: record.receipt,
           signedProjection: JSON.parse(JSON.stringify(projection)),
           evidenceMode: 'explicit-pinned-source; one-node-included-view; not-independent-finality' };
