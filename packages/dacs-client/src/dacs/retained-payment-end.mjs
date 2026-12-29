@@ -1,7 +1,7 @@
 // The purchase can act only on the wallet's proof for its own approved handoff.
 // The source keeps both closed rows. Cancellation never authorizes another handoff of this purchase.
 import { canonicalize } from '@kynesyslabs/dacs';
-import { findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
+import { confirmedOnly, findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
 import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
@@ -38,13 +38,20 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const snapshot = current(operation, hash);
     if (!snapshot) return null;
     const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
+    // The inclusion read came first. Without a dispatch the wallet starts
+    // closing by writing just the intent. That first mark cannot end a payment.
+    if (!intent && status === 'not-found' && await confirmedOnly(source, operation, coords)) {
+      const result = await source.binding({ phase: 'readback', address, hash });
+      return result.disposition === 'included' ? { included: true } : { pending: true };
+    }
     const content = intent?.signedTransaction?.content;
     if (!Number.isSafeInteger(content?.reference_block) || content.type !== 'native' || content.from !== address
         || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)) return null;
     const terms = nativeTransferTerms(content);
     if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
     if (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined) {
-      if (!withheldRow(intent) || intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      if (intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      if (!withheldRow(intent) && !(intent.failure?.unsent === true && intent.closing && await confirmedOnly(source, operation, coords, intent))) return null;
       // Repair may have just saved the withheld lane. Read it back again only once the wallet can start closing it.
       if (!intent.closing && !await reached(lastRunBlock(content.reference_block, intent.storageWriteReferenceBlock))) return null;
     }

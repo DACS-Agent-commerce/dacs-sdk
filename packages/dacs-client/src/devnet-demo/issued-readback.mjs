@@ -9,7 +9,9 @@ import { cancelledAtNumber } from '../wallet/cancelled-at-number.mjs';
 import { endedWrite, provedCreateEnd, provedFailure, unprovenCreate } from '../wallet/create-end.mjs';
 import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { SDK_GAS_OS, signedFeeOs, storageFeeOs } from '../wallet/signed-write-fees.mjs';
-import { closedEnd, provenEnd, interruptedClose } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, provenEnd, interruptedClose, referenceBlockOf } from '../wallet/native-dispatch-history.mjs';
+import { nativePayloadDigest } from '../wallet/payload-helpers.mjs';
+import { paymentArtifacts } from './payment-dispatch-proof.mjs';
 import { createEffectHistory } from '../wallet/effect-history.mjs';
 import { paymentKeyState, paymentLane } from '../wallet/payment-key-end.mjs';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
@@ -410,6 +412,38 @@ export async function noPaymentCopy(sourceCapability, coordinates) {
     && !signed.some(({ transaction }) => uncertain(transaction) || paysHandoff(transaction.content, coordinates));
 }
 
+// A confirmation can identify the payment to look up, never its outcome. An older
+// copy of the wallet from before a broadcast would show this same history.
+export async function confirmedOnly(source, operation, coords, intent, snapshot) {
+  const { from, expectedNonce, reportedTxHash, payload } = coords, { pins } = source;
+  const fail = uncertainty(operation);
+  const { rows, laneRow, intents } = snapshot ?? await readTransferRows({ sourceCapability: source, coordinates: coords, fail });
+  if (laneRow !== undefined || intents.length !== (intent ? 1 : 0) || !pins.pinVersion
+      || !operation.state.protocol.nativePaymentLaneIssued || payerWriteUnread(rows, from, expectedNonce)
+      || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
+  const claims = rows.find(([key]) => key === 'devnet/transfer-claims/' + walletLane({ ...pins, address: from }))?.[1];
+  if (claims !== undefined && !isDeepStrictEqual(claims, { transferClaims: 'dacs-chatgpt-plugin/native-transfer-claims/v1', claims: [] })) return null;
+  const artifacts = await paymentArtifacts(rows, pins, from);
+  if (!artifacts) return null;
+  const matches = [...artifacts.values()].filter(({ transaction }) => transaction.content.nonce === expectedNonce);
+  if (matches.length !== 1) return null;
+  const [{ records, transaction: tx }] = matches, { hash, content } = tx;
+  if (!isDeepStrictEqual(records.map(r => r.state), ['signed', 'confirm-started', 'confirm-acknowledged'])
+      || records.some(r => r.pinVersion !== pins.pinVersion || r.kind !== 'native' || r.paidWrite !== true)
+      || (reportedTxHash && reportedTxHash !== hash) || sha256Hex(JSON.stringify(content)) !== hash
+      || tx.signature?.type !== 'ed25519' || !tx.signature.data || content.type !== 'native' || content.data?.[1]?.nativeOperation !== 'send'
+      || !paysHandoff(content, coords) || await nativePayloadDigest(content) !== await nativePayloadDigest(payload.content)) return null;
+  const reply = records[2].confirmation, reference = referenceBlockOf(reply);
+  if (reference === null || reply.result !== 200 || reply.response.data.valid !== true
+      || JSON.stringify(reply.response.data.transaction) !== JSON.stringify(tx)) return null;
+  if (intent && (intents[0][0] !== INTENT_PREFIX + hash || !isDeepStrictEqual(intents[0][1], intent)
+      || intent.hash !== hash || intent.nonce !== expectedNonce || !samePins(intent.networkBinding, pins)
+      || JSON.stringify(intent.signedTransaction) !== JSON.stringify(tx) || intent.storageWriteReferenceBlock !== reference
+      || intent.closing?.stage !== undefined)) return null;
+  await assertUnclaimed({ sourceCapability: source, coordinates: coords, fail });
+  return tx;
+}
+
 /**
  * findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events }) reads whether the
  * wallet issued the transfer a payment handoff saved. Resolves `{ status: 'issued', hash, signedTransaction, journalStage }` with
@@ -423,9 +457,10 @@ export async function noPaymentCopy(sourceCapability, coordinates) {
 export async function findIssuedNativeTransfer({ sourceCapability, signedLane, operation, coordinates, events, resumeClosing, recoverWithheld }) {
   const fail = uncertainty(operation), { pins } = sourceCapability;
   // A read of an already reported hash for its end cannot select a payment for settlement.
-  const { laneRow, intents, laneMatches, match } = coordinates.reportedTxHash && events === undefined
+  const snapshot = coordinates.reportedTxHash && events === undefined
     ? await readTransferRows({ sourceCapability, coordinates, fail })
     : await (await readIssuedRows(sourceCapability, operation, coordinates, events)).forHandoff(recoverWithheld);
+  const { laneRow, intents, laneMatches, match } = snapshot;
   if (match) return match.issued;
   if ([...intents.map(([, value]) => value), ...(laneMatches ? [laneRow] : [])].some((value) => !samePins(value.networkBinding, pins))) {
     throw fail('a row of this transfer was issued under another network or pin version; it is read back only');
@@ -437,6 +472,10 @@ export async function findIssuedNativeTransfer({ sourceCapability, signedLane, o
   if (live.length > 1) throw fail('more than one issued transfer names this nonce');
   if (live.length === 0) {
     if (laneMatches) throw fail('the payer lane names this transfer with no intent row');
+    if (recoverWithheld && !coordinates.reportedTxHash) {
+      const signedTransaction = await confirmedOnly(sourceCapability, operation, coordinates, undefined, snapshot);
+      if (signedTransaction) return { status: 'issued', hash: signedTransaction.hash, signedTransaction, journalStage: 'confirm-acknowledged' };
+    }
     await decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events });
     return { status: 'none' };
   }

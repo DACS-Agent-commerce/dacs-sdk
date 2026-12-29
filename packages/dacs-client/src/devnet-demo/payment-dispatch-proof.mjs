@@ -35,6 +35,7 @@ export function laneArtifacts(records, address) {
       if (hashes.has(tx.hash) && hashes.get(tx.hash) !== artifactHash) return null;
       hashes.set(tx.hash, artifactHash);
       if (artifact.passes.has(passId)) return null;
+      artifact.transaction = tx;
       artifact.passes.set(passId, operationMetadata(record));
     } else if (!isDeepStrictEqual(artifact.passes.get(passId), operationMetadata(record))) return null;
     artifact.records.push(record);
@@ -42,7 +43,7 @@ export function laneArtifacts(records, address) {
   return artifacts;
 }
 
-async function paymentArtifacts(rows, pins, address) {
+export async function paymentArtifacts(rows, pins, address) {
   const lane = nativeWalletLaneKey(pins, address);
   const history = createEffectHistory({ journal: { entries: () => rows } });
   return laneArtifacts(await history.readLane({ lane }), address);
