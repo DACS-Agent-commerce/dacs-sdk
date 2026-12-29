@@ -10,6 +10,7 @@ import { LANE_PREFIX, nativeWorld as world } from './helpers/native-effect-world
 
 // Loaded after the admission hook, which the world above installs.
 const { findIssuedNativeTransfer } = await import('../src/devnet-demo/issued-readback.mjs');
+const { nativePayloadDigest } = await import('../src/wallet/payload-helpers.mjs');
 const { createReopenGrants } = await import('../src/wallet/withheld-reopen-grants.mjs');
 
 const states = records => records.map(record => record.state);
@@ -98,15 +99,28 @@ test('a withheld transfer is found by the payment lookup, and one the source kee
 
 test('the payment lookup holds an interrupted lane update until readback repairs it', async t => {
   const { w, tx } = await withheldWorld(t, (key, value) => value.stage === 'failed' && key.startsWith(LANE_PREFIX));
+  const { nonce, to, amount } = tx.content;
+  const transfer = { nonce, to, amountOs: amount, payloadDigest: await nativePayloadDigest(tx.content) };
+  const sign = t.mock.method(w, 'signedTransfer'), signRpc = t.mock.method(w, 'signRpc');
+  const snapshot = async () => JSON.stringify(await w.journalEntries());
+  const before = await snapshot();
+  w.stopped = false;
   const split = async () => {
     assert.deepEqual((await nativeRows(w)).map(([stage]) => stage).sort(), ['broadcast-started', 'failed']);
-    await assert.rejects(lookup(w, tx), { code: 'payment_recovery_uncertain' });
+    assert.equal(await snapshot(), before);
+    // The lookup reports the failed intent. The lane still holds the interrupted broadcast.
+    assert.deepEqual(await lookup(w, tx), { status: 'issued', hash: tx.hash, signedTransaction: tx, journalStage: 'failed' });
+    assert.equal(await snapshot(), before);
+    const { binding, pending } = await w.transport().binding({ phase: 'bind', address: w.address });
+    assert.deepEqual(pending, { hash: tx.hash, nonce, stage: 'broadcast-started' });
+    await assert.rejects(w.signature(binding, w.address, transfer), { code: 'outcome_unknown' });
+    assert.equal(await snapshot(), before);
+    assert.deepEqual([sign.mock.callCount(), signRpc.mock.callCount(), w.node.confirms], [0, 0, 1]);
     assert.deepEqual(w.node.broadcasts, []);
   };
   await split();
   await w.restart({});
   await split();
-  w.stopped = false;
   const read = await w.transport().binding({ phase: 'readback', address: w.address, hash: tx.hash });
   assert.equal(read.disposition, 'failed');
   assert.equal(read.resolved, false);
