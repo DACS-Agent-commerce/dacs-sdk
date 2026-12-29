@@ -22,7 +22,7 @@ export async function releasedAgreementPlan(plan, journal, source) {
   const expected = planRequestHash(pins.network, request);
   const closed = retirement?.reason === 'host-closed-unused';
   if (closed && (!matchesRequest(retirement.mark, plan, expected, pins) || retirement.markHash !== sha256Hex(canonicalize(retirement.mark))
-    || (Object.hasOwn(plan, 'closing') && plan.closing?.requestHash !== expected) || !await unsignedRequest(plan, journal, source))) return false;
+    || (Object.hasOwn(plan, 'closing') && plan.closing?.requestHash !== expected) || !await unsignedRequest(plan, journal, source, expected))) return false;
   if (retirement?.reason === 'purchase-ended-before-handoff' || (closed && !('authorizationProfile' in plan))) {
     if ('authorizationProfile' in plan || await savedCreateCall(plan, journal, source)) return false;
     const unsigned = buildStorageProgramCreatePayload({ from: owner, storageAddress: plan.nativeAddress, programName: plan.programName,

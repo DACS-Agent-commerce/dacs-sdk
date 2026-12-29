@@ -513,7 +513,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         if (copy) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
       }
       const open = () => holders(writer);
-      if (checked && !await unsignedRequest(current, journal.wallet, sourceCapability)) reject('agreement_signed_record_present', 'the wallet holds a signed copy of this request');
+      if (checked && !await unsignedRequest(current, journal.wallet, sourceCapability, checked.mark.requestHash)) {
+        reject('agreement_signed_record_present', 'the wallet cannot exclude a signature for this request');
+      }
       if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
       const own = local ? current : uncalled?.();
       if (checked && (own || neverCalled)) reject('agreement_handoff_unproven', 'a key request appeared during the storage read');

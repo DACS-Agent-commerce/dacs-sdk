@@ -1,5 +1,6 @@
 // The host may close one fetched Agreement request without ever granting permission to sign.
 import { namesAddress, signedCreateRecords, signedTransactionOf } from './sr2-signed-history.mjs';
+import { savedCreateCall } from './create-call-journal.mjs';
 
 const CLAIM = ['planId', 'nonce', 'nativeAddress', 'logicalAddress', 'agreementHash', 'requestHash'];
 const text = value => typeof value === 'string' && value.length > 0;
@@ -17,15 +18,21 @@ export function matchesRequest(mark, plan, requestHash, pins) {
 }
 
 // Even an ended signed copy contradicts a statement that the signer was never used.
-export async function unsignedRequest(plan, journal, sourceCapability) {
+export async function unsignedRequest(plan, journal, sourceCapability, requestHash) {
   if ('transactionHash' in plan || 'authorizedTransaction' in plan || 'signedTransaction' in plan
     || plan.payload.signature !== null || plan.payload.hash !== '') return false;
-  for await (const record of signedCreateRecords({ journal, sourceCapability }, plan.owner)) {
-    if (namesAddress(signedTransactionOf(record), plan)) return false;
-  }
-  for (const store of new Set([journal, sourceCapability.journal])) for (const [, row] of await store.entries()) {
-    const signed = row?.signedTransaction ?? row?.authorizedTransaction;
-    if (signed && (namesAddress(signed, plan) || row.approved?.logicalAddress === plan.logicalAddress)) return false;
+  const call = await savedCreateCall(plan, journal, sourceCapability);
+  if (call && (call.direct || call.store !== journal || call.row.stage !== 'key-closed' || call.row.requestHash !== requestHash)) return false;
+  for (const store of new Set([journal, sourceCapability.journal])) {
+    // Both the live journal and the wallet's saved Map of rows use one snapshot for the two checks.
+    const rows = [...await store.entries()], snapshot = { entries: () => rows };
+    for await (const record of signedCreateRecords({ journal: snapshot, sourceCapability: { journal: snapshot } }, plan.owner)) {
+      if (namesAddress(signedTransactionOf(record), plan)) return false;
+    }
+    for (const [, row] of rows) {
+      const signed = row?.signedTransaction ?? row?.authorizedTransaction;
+      if (signed && (namesAddress(signed, plan) || row.approved?.logicalAddress === plan.logicalAddress)) return false;
+    }
   }
   return true;
 }
