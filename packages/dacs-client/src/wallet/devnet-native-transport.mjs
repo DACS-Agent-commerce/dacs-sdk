@@ -1855,6 +1855,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
         const observed={ ...r,stage:'observed',receipt,networkBinding:binding };
+        // A confirmed execution of these exact bytes supersedes the earlier
+        // unsent mark. Keeping it would block the next evidence claim forever.
+        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));

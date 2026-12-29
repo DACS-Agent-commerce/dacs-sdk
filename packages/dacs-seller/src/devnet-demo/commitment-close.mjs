@@ -12,6 +12,7 @@ import { commitmentKey, commitmentWindow } from './commitment-window.mjs';
 import { commitmentSweep } from './commitment-sweep.mjs';
 import { longWindow } from './commitment-blocks.mjs';
 import { closedCommitmentProof } from './never-signed-line.mjs';
+import { takeWindow } from './locked-window.mjs';
 import { operationOf, replacementIdOf } from './retained-create-recovery.mjs';
 
 const closers = new WeakMap();
@@ -238,8 +239,38 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     // Older confirmation-only closes may have saved reference + 11 before recording their send status.
     const stale = () => kept.confirmationAsked && kept.historyStatus === 'never-transmitted'
       && row.commitmentClose.closingBlock && row.commitmentClose.sent !== true;
-    const proof = (sent, record, checkpoint) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
+    const shortClose = () => !stale() && row.commitmentClose.closingBlock &&
+      !longWindow(tx.content.reference_block, row.commitmentClose.closingBlock);
+    const direct = () => shortClose() && row.commitmentClose.lockNext?.hash === tx.hash;
+    // Scheduling only. This may run after the timer, but cannot change a
+    // decision or transfer any observations from preflight to the proof.
+    const schedule = async fresh => {
+      requireOwnership();
+      if (!shortClose() || !isDeepStrictEqual(row, await journal.get(key))) return;
+      const lockNext = { hash: tx.hash, fresh };
+      if (!isDeepStrictEqual(row.commitmentClose.lockNext, lockNext)) {
+        await journal.put(key, { ...row, commitmentClose: { ...row.commitmentClose, lockNext } });
+      }
+      turn.progress();
+    };
+    let listing;
+    const preflight = async (work, onTimeout) => {
+      try { return await turn.read(work, onTimeout); }
+      finally {
+        // A preflight has no writer. Its caller can carry only a veto into
+        // a separate locked turn, including if the rest of the batch failed.
+        if (listing) await locked(key, async () => {
+          requireOwnership();
+          const claim = await takeWindow(journal, 'commitment', tx.hash, row.commitmentClose.closingBlock,
+            tx.content.reference_block, turn.turnDeadline);
+          await claim.remember(listing);
+        });
+      }
+    };
+    const proof = (sent, record, checkpoint, timeoutJournal) => closedCommitmentProof({ chain, pins, address: owner, tx, referenceBlock, sent,
+      onListing: checkpoint && (point => { listing ??= point; }),
       closingBlock: stale() ? undefined : row.commitmentClose.closingBlock,
+      timeoutJournal, turnDeadline: turn.turnDeadline, resetWindow: direct() && row.commitmentClose.lockNext.fresh,
       checked: row.commitmentClose.checked, save: record, checkpoint }, turn.signal);
     const checkpoint = status => checked => recheck(async () => {
       await save({ checked });
@@ -248,7 +279,8 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     // The signed bytes and the complete window must still agree under both publication locks.
     // A restart between saves repeats this check before completing the remaining rows.
     const finish = async (sent, change) => {
-      const fresh = await proof(sent, invalid);
+      const fresh = await proof(sent, invalid, undefined, journal);
+      if (change && (turn.turnDeadline.aborted || fresh.timedOut)) return schedule(false);
       turn.check();
       if (!fresh.proven || row.commitmentClose.nonce !== tx.content.nonce
         || !isDeepStrictEqual(kept, await retained(key, row)) || !(await currentOrder())) return;
@@ -257,7 +289,7 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
       if (change) {
         const archive = [kept.transfer, kept.current].some(value => value?.hash === tx.hash && isSupersededRow(value));
         const completed = kept.neverRuns && !archive ? { resolved: true, neverRuns: true } : {};
-        await save({ ...change, ...completed, head: fresh.head, needed: fresh.needed });
+        await save({ ...change, ...completed, proven: fresh.proven, head: fresh.head, needed: fresh.needed });
         turn.progress();
         if (completed.resolved) return confirmOrder();
       }
@@ -267,11 +299,10 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
     if (row.commitmentClose?.proven) {
       if (!turn) return;
       const { sent } = row.commitmentClose;
-      return turn.read(async () => {
-        if (longWindow(tx.content.reference_block, row.commitmentClose.closingBlock)
-          && !(await proof(sent, invalid, checkpoint())).proven) return;
-        return recheck(() => finish(sent));
-      });
+      const ready = await preflight(async () => !longWindow(tx.content.reference_block, row.commitmentClose.closingBlock)
+        || (await proof(sent, invalid, checkpoint())).proven);
+      if (ready) return recheck(() => finish(sent));
+      return;
     }
     const { status } = await withheldReopen.eligibility(scope);
     if (status !== 'never-transmitted' && status !== 'earlier-possible') return;
@@ -286,14 +317,20 @@ export function trackCommitments({ session, claim, chain, stateLock, withheldReo
 
     // The durable mark fences every send throughout these unlocked reads.
     const sent = kept.confirmationAsked || status === 'earlier-possible';
-    const result = await turn.read(() => proof(sent, (closingBlock, needed) => {
+    if (direct()) {
+      turn.charge();
+      return recheck(() => finish(sent, { sent, reason: 'proof recorded' }), status);
+    }
+    const handoff = () => shortClose() && locked(key, () => schedule(true));
+    const result = await preflight(() => proof(sent, (closingBlock, needed) => {
       turn.check();
       return recheck(async () => {
         if (stale()) needed ??= closingBlock.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS + 1;
         await save(needed === undefined ? { closingBlock, sent } : { closingBlock, needed, head: closingBlock.number, sent });
         turn.progress();
       }, status);
-    }, checkpoint(status)));
+    }, checkpoint(status)), handoff);
+    if (result.timedOut && shortClose()) return handoff();
     turn.check();
     // Never relabel a saved pre-upgrade block when a read failed before recording the new head.
     if (stale()) return;

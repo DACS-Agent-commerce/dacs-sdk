@@ -18,6 +18,7 @@ import { listingPin } from '../dacs/purchase-protocol.mjs';
 import { railAuthorityConfig } from '../dacs/rail-authority.mjs';
 import { SELLER_WALLET_LANE } from '../devnet-demo/artifact-anchor.mjs';
 import { MAX_LISTING_CREATES, replacementIdOf } from '../devnet-demo/retained-create-recovery.mjs';
+import { savedSignatureDomainEntries } from '../devnet-demo/artifact-projection-check.mjs';
 import { NOT_KNOWN, WALLET_MAY_BE_ASKED, isWalletMessage, judgeSigned, signedContent } from '../devnet-demo/signed-judge.mjs';
 import { isReleasedRow } from '../devnet-demo/wallet-lane-hold.mjs';
 import { createOperatorBuyerAccess } from '../devnet-demo/buyer-access.mjs';
@@ -290,19 +291,25 @@ function submissionOf(rows, lane, tx) {
 }
 
 /**
- * Resolves the Listing CREATE history of `address` at `logicalAddress` from one `transport.journal.entries()` read:
+ * Resolves the Listing CREATE history of `address` at `logicalAddress` from dispatch history and saved signature domains. It returns
  * `{ signed: null, records: [], submission: null }` when no signed Listing CREATE is retained but released ones (proven over, or
  * already replaced by an earlier version), otherwise
  * `{ signed: { tx, lane, artifactHash, operationId }, records, submission }` (with `suspensionOf: [publication]` for the
  * replacement of a released CREATE), where `records` are every dispatch record of that
  * artifact in commit order, checked by the client's history reader, and `submission` is 'not-accepted', 'accepted' or null
- * from the transaction's lane and intent rows. Reads nothing else and writes nothing. Rejects
+ * from the transaction's lane and intent rows. Writes nothing. Rejects
  * listing_publication_unresolved{history-unavailable} (cause kept) for an unreadable journal, an unverifiable Listing CREATE,
  * a record the client's reader refuses, a gap in the wallet's history where no signed Listing CREATE is found, two Listing CREATEs, records naming two operations, or lane and intent rows that do not name the transaction.
  */
-export async function readListingCreateHistory({ transport, address, logicalAddress }) {
-  let rows;
-  try { rows = await transport.journal.entries(); } catch (cause) { throw historyUnavailable(cause); }
+export async function readListingCreateHistory({ transport, artifactJournal, address, logicalAddress }) {
+  let rows, history;
+  try {
+    rows = await transport.journal.entries();
+    // An intent can carry the only domain when signing preceded the transport
+    // save. Dispatch, submission and release still come only from transport.
+    const artifacts = artifactJournal === undefined ? [] : await artifactJournal.entries();
+    history = [...rows, ...artifacts.filter(([key, row]) => key.startsWith('demo/') && savedSignatureDomainEntries(row).length)];
+  } catch (cause) { throw historyUnavailable(cause); }
   const lanes = new Map(), kept = new Map(), signatures = [];
   for (const row of rows) {
     const [key, record] = row;
@@ -337,13 +344,13 @@ export async function readListingCreateHistory({ transport, address, logicalAddr
     const tx = bytes && signedTransactionOf(bytes);
     if (tx === null) throw historyUnavailable(new TypeError('a signed history record cannot be decoded'));
     if (!isListingCreateOf(tx, address, logicalAddress)) continue;
-    try { signedContent(record, rows); } catch (cause) { throw historyUnavailable(cause); }
+    try { signedContent(record, history); } catch (cause) { throw historyUnavailable(cause); }
     if (released(tx)) publications.set(replacementIdOf(tx.hash), record.operationId);
     else signed.set(`${record.lane}\n${record.artifactHash}`, { tx, lane: record.lane, artifactHash: record.artifactHash });
   }
   if (signed.size === 0) {
     // A signature that a gap hides could be this Listing's. A whole history without one leaves the end to the publication row, which publish reads.
-    const judged = await judgeSigned(rows, { address });
+    const judged = await judgeSigned(history, { address });
     if (judged.verdict === NOT_KNOWN && judged.reason !== WALLET_MAY_BE_ASKED) throw historyUnavailable(judged.cause);
     return Object.freeze({ signed: null, records: [], submission: null });
   }

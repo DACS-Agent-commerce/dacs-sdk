@@ -35,7 +35,7 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
     const look = async (key, row, turn) => {
       const { jobId, agreementHash } = row.input.artifact ?? {};
       let ends = false;
-      await visit(key, row, { signal, check, ...turn, end(current, contradicted) {
+      await visit(key, row, { signal, turnDeadline: deadline.signal, check, ...turn, end(current, contradicted) {
         check();
         ends = true;
         confirmed.set(key, { row: structuredClone(current), contradicted });
@@ -129,10 +129,13 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
         if (waiting && (row.stage === 'verified' || !row.commitmentClose)) continue;
 
         let asked = false, progressed = false, failed = false;
-        const read = async (work, onTimeout) => {
+        const charge = () => {
           check();
           asked = true;
           if (!filing) orders++;
+        };
+        const read = async (work, onTimeout) => {
+          charge();
           // A reader may ignore cancellation. Late callbacks still have to
           // pass check() under their save lock before changing any state.
           let abort;
@@ -140,13 +143,13 @@ export function commitmentSweep(journal, visit, ended, retryNow = () => performa
           signal.addEventListener('abort', abort, { once: true });
           try { return await Promise.race([interrupted, work()]); }
           catch (error) {
-            if (deadline.signal.aborted) onTimeout?.();
+            if (deadline.signal.aborted && signal.reason === deadline.signal.reason) await onTimeout?.();
             throw error;
           }
           finally { signal.removeEventListener('abort', abort); }
         };
         try {
-          await look(key, row, { read: waiting ? undefined : read, progress() { progressed = true; },
+          await look(key, row, { charge, read: waiting ? undefined : read, progress() { progressed = true; },
             afterOrders(work) { filings.push(work); } });
         } catch { failed = !signal.aborted; /* A busy lock or incomplete proof leaves this order held. */ }
         if (progressed) retries.delete(key);

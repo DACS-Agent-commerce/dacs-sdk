@@ -1,5 +1,5 @@
 // The proof, read again from the chain, that one kept signed CREATE can never run. A replacement is prepared and signed only right after
-// it. It is about that exact hash; the account number is no part of it. It reads through the wallet's source, and saves and sends nothing.
+// it. It is about that exact hash; the account number is no part of it. It reads through the wallet's source, and saves only checked blocks. It sends nothing.
 import { canonicalize, demosTransactionContentMatches, sha256Hex } from '@kynesyslabs/dacs';
 import { deliverySweep } from './delivery-sweep.mjs';
 import { resolveWithDeadline } from '../util/bounded-resolution.mjs';
@@ -45,7 +45,7 @@ export async function proveCreateEnded({ source, row, signed, address }) {
     // Both binding reads and the full window share one deadline under the publication locks.
     await resolveWithDeadline(({ signal }) => proveNeverExecuted({
       hash, nonce: content.nonce, signedReference: content.reference_block ?? null, referenceBlock: row.storageWriteReferenceBlock,
-      closingBlock: row.closing.block, address, pins, reads: reads(signal), signal,
+      closingBlock: row.closing.block, address, pins, reads: reads(signal), signal, progressJournal: source.journal,
     }), { timeoutMs: 30_000 });
   } catch (cause) {
     if (String(cause?.code).startsWith('journal')) throw cause;

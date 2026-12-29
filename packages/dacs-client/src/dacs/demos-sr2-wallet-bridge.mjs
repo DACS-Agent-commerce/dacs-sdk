@@ -216,7 +216,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
     async retireSigned(plan, checkDelivery) {
       const call = await savedCreateCall(plan, journal, sourceCapability);
       const { row, key, store = journal } = call ?? {};
-      if (checkDelivery && (row?.stage !== 'key-called' || !ownWalletCall(row, KEY_CALL_ROWS['key-called'], true, true))) return null;
+      if (checkDelivery && (row?.stage !== 'key-called' || !retirementCall(row, true))) return null;
       if (row && (row.stage !== 'key-called' || await keyCallRow.read(plan, true, row) !== 'called')) return null;
       return retireSignedCreate({ source: sourceCapability, journal: store, plan, walletKey: call?.direct ? lane(plan.owner) : laneKey(plan.owner), row, key,
         direct: call?.direct && { calls: call.calls, scoped: () => journal.get(laneKey(plan.owner)) },

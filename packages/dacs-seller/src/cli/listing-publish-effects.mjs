@@ -184,7 +184,7 @@ export async function openListingPublication({ dataDirectory, config, expectedCl
     return Object.freeze({
       publisher,
       signPresentation: (intent) => signStoredPresentation({ runCreate: port.runCreate, dataDirectory, listingId, key, intent, currentAuthorization: publicationRunning, network }),
-      readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, address: session.address, logicalAddress }),
+      readCreateHistory: (logicalAddress) => readListingCreateHistory({ transport: session.transport, artifactJournal: session.artifactJournal, address: session.address, logicalAddress }),
       dispatchRetained: (history, { signedHeldListingCreate = false } = {}) => dispatchRetainedListingCreate({ session, runCreate: port.runCreate, history, approve, signer: key,
         currentAuthorization: publicationRunning, signedHeldListingCreate }),
       sendAgainIfDue: (logicalAddress) => port.artifactAnchor.readRetained({ logicalAddress, artifactKind: 'Listing' }, { resend: true, authorizeResend: publicationRunning }),

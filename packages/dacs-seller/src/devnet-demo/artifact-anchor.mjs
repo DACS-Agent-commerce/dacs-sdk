@@ -236,6 +236,19 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     if(!await recovery.resendIfEligible(hash,projection,observed,{resend,authorizeResend,currentAuthorization})) return observed;
     return recovery.readBack(owner,hash);
   }
+  // Only an active claim repairs the clock. Read the current row under
+  // its artifact lock so an adopted projection or a newer wait is kept.
+  async function confirmationReady(address,{prior=false}={}) {
+    const key=keyFor(address), current=await journal.get(key);
+    // A prior source projection may have no artifact clock. Recovery still
+    // checks the retained approval and exact bytes before any resend.
+    if(prior && current==null) return true;
+    if(!current) return false;
+    let repaired;
+    const due=confirmationDue(current,now(),mark=>{repaired=mark;});
+    if(repaired) await journal.put(key,{...current,confirmationTries:repaired});
+    return due;
+  }
   // The one place a retained CREATE is sent again: its exact stored bytes, only from an active read, when the transport says it is due.
   const recovery=createRetainedCreateRecovery({journal,sourceCapability,runCreate,stopped,qualify,signRpc,claim,keyFor,lane:SELLER_WALLET_LANE,now,
     canResend:async(retained,projection,payment)=>{
@@ -275,7 +288,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
       // another job's lost write after access closed.
       // It adds no transaction signature, approval or nonce; refusing it would
       // fence this lane. The source reports it (operator.mjs logs it).
-      const hash=[...hashes][0],projection=await publicProjection(hash),observed=await observeSource(hash,projection,undefined,{...laneResend,resend:mayResend(projection)});
+      const hash=[...hashes][0],projection=await publicProjection(hash),observed=await observeSource(hash,projection,undefined,{...laneResend,resend:await mayResend(projection)});
       await requireLaneReadback('source transaction',hash,projection,observed);
     }
   }
@@ -296,7 +309,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
         if(!retained.signedTransaction) await journal.put(keyFor(address),{...retained,hash:value.hash,signedTransaction:projection});
       });
       if(!isBlockingWalletLaneRow(key,value)||value.stage!=='broadcast-started') continue;
-      const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend:mayResend(projection)});
+      const observed=await observeSource(value.hash,projection,undefined,skipped?{release:true}:{...laneResend,resend:await mayResend(projection)});
       await requireLaneReadback('wallet CREATE',value.hash,projection,observed);
       await journal.withWalletLock(key,async()=>{
         const current=await journal.get(key);
@@ -342,6 +355,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     const cacheable=cachedKinds.has(input.artifactKind),cacheKey=cacheScope(input,projection,retained.receipt ?? null);
     const cached=cacheable&&!fresh?immutable.get(cacheKey):null;
     if(cached){await sourceCapability.observeBinding({chainCheck:requestChainCheck()});return cached;}
+    if(resend&&retained.confirmationTries!==undefined) resend=await confirmationReady(input.logicalAddress);
     let included=await observeSource(hash,projection,writeProof,{resend,release,authorizeResend,currentAuthorization});
     if(watch) included=await watch(included,hash,projection,()=>observeSource(hash,projection,writeProof,{resend:false}));
     const refused=onRefusal&&retained.supersedes===undefined;
@@ -455,10 +469,18 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
     let input={logicalAddress,artifact:value,artifactKind,writer,receiptContentHash,...(verifier!==writer?{verifier}:{}),...(deliveryBinding?{deliveryBinding:clone(deliveryBinding)}:{})};
     const requested=resend;
     if(deliverySweep.active()) resend=false;
-    const mayResendPrior=projection=>{
-      if(!requested||!deliverySweep.active()) return requested;
-      const prior=createBinding(projection).jobId;
-      return artifactKind==='Deliverable'&&isCanonicalJobId(prior)&&prior!==jobId&&projection.content.data[1].data?.jobId===prior;
+    const mayResendPrior=async projection=>{
+      if(!requested) return false;
+      if(deliverySweep.active()) {
+        const prior=createBinding(projection).jobId;
+        if(!(artifactKind==='Deliverable'&&isCanonicalJobId(prior)&&prior!==jobId&&projection.content.data[1].data?.jobId===prior)) return false;
+      }
+      const metadata=projection?.content?.data?.[1]?.metadata;
+      if(!metadata?.artifactBinding) return true;
+      const address=metadata.logicalAddress;
+      if(address===logicalAddress) return confirmationReady(address,{prior:true});
+      if((await journal.get(keyFor(address)))?.confirmationTries===undefined) return true;
+      return journal.withWalletLock(keyFor(address),()=>confirmationReady(address,{prior:true}));
     };
     const resendOptions={resend:resend&&authorize!==undefined,authorizeResend:authorize,currentAuthorization};
     // The wallet's request for the prepared CREATE: a new copy for the approval and for the pass.
@@ -499,7 +521,7 @@ function assembleArtifactAnchor({sourceCapability,journal,walletFactory,network,
           const watching=awaitInclusion&&retained.stage==='issued'&&lateWriteWatchOpen(retained.issuedAt,now());
           const answer=await observe(retained.input,retained,undefined,{...(watching?{watch:lateWriteWatch(retained.issuedAt,authorize)}:sameInput?resendOptions:{}),release:true});
           if(!isDeadRefusedCreate(answer)) return sameInput?{answer}:scopeConflict(logicalAddress,retained,input);
-          if(!confirmationDue(retained,now())) return {answer:{status:'indeterminate',reason:'the next confirmation is not due',noResend:true}};
+          if(!await confirmationReady(logicalAddress)) return {answer:{status:'indeterminate',reason:'the next confirmation is not due',noResend:true}};
           supersedes={hash:await retainedHash(input,retained),transaction:clone(retained.transaction),earlier:supersedes?[...supersedes.earlier,supersedes.hash]:[]};
         }
         if(askedOf(retained,supersedes)!==NEVER_ASKED) unaskedStage='intent';
