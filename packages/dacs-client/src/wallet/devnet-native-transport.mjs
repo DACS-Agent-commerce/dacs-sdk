@@ -574,7 +574,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return signal ? settleOnAbort(locked, signal) : locked;
   };
   const requestChecks = createRequestChainChecks({ context, now, monotonicNow });
-  const observe = async (path,body,{signal,maxBytes=SOURCE_READ_MAX_BYTES,chainCheck,connectionId}={}) => {
+  const observe = async (path,body,{signal,maxBytes=SOURCE_READ_MAX_BYTES,chainCheck,connectionId,excluded}={}) => {
     network.assertSame();
     if(!Number.isSafeInteger(maxBytes) || maxBytes<1 || maxBytes>SOURCE_READ_MAX_BYTES) fail('invalid_params','a read byte limit is an integer from 1 to 4 MiB');
     const message = body?.params?.[0]?.message;
@@ -609,7 +609,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           signal?.throwIfAborted();
           const answer = await read({ method:'nodeCall', params:[{ message:OWN_PROGRAMS_MESSAGE, data }] },remaining);
           return { answer, bytes:responseBytesOf(answer) };
-        },known);
+        },known,excluded);
       } catch(cause) {
         signal?.throwIfAborted();
         throw Object.assign(new Error("the wallet's programs could not be read", { cause }), { code:'indeterminate' });
