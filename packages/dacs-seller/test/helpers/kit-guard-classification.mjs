@@ -339,7 +339,7 @@ export const OTHER_GUARDS = Object.freeze({
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'if (error instanceof ConfirmationHeld) await locked(() => {\n        network.assertWrite();\n        replacementStatus(error.hash);'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'const { due, conflict } = replacementStatus(txHash);\n        if (!due) throw new ConfirmationHeld(txHash, conflict);'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'network.assertWrite();\n    if (immediate && queue) throw journalBusy();'],
-    ['src/dacs/payment-evidence-wallet-journal.mjs', 'return locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'return await locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'await replacements.landedAfterAll(input.logicalAddress, live, checked,'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'replacements.supersede(input.logicalAddress, live.txHash,'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'return locked(() => {\n      const { outcome: recorded } = heldRowToClear(request);'],
