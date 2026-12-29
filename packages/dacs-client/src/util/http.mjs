@@ -20,6 +20,10 @@ export class OutboundError extends Error {
   }
 }
 
+// A program GET received a reply. A lost connection or a timeout cannot be settled by listing.
+export const isStorageProgramReply = error => error instanceof OutboundError && (error.status === 404 || error.status === 500 ||
+  (error.kind === 'invalid' && error.status === undefined));
+
 /** The `code` of the OutboundError for a reply whose declared or streamed size passes the request's byte limit. */
 export const RESPONSE_BYTE_LIMIT = 'response_byte_limit';
 const overByteLimit = () => new OutboundError('invalid', 'response exceeds byte limit', { code: RESPONSE_BYTE_LIMIT });

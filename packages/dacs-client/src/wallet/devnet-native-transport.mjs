@@ -17,7 +17,7 @@ import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
 import { chainIdentityRead } from './chain-identity-read.mjs';
-import { fetchBoundedJson, observeWithDeadline, OutboundError, settleOnAbort, responseBytesOf } from '../util/http.mjs';
+import { fetchBoundedJson, observeWithDeadline, isStorageProgramReply, settleOnAbort, responseBytesOf } from '../util/http.mjs';
 import { withSourceReadLock } from './read-queue.mjs';
 import { createRequestChainChecks } from './request-chain-check.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
@@ -590,8 +590,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return checkedRead(body, await fetchBoundedJson(path==='/'?pinned.endpoint:`${new URL(pinned.endpoint).origin}${path}`,{method:body===undefined?'GET':'POST',body,fetchImpl,timeoutMs,signal,maxBytes:limit,expectedOrigin:new URL(pinned.endpoint).origin}));
       } catch(error) {
         // Only a reply to the program GET can be settled by listing. Binding and connection faults stay failures.
-        if(path !== '/' && error instanceof OutboundError && (error.status === 404 || error.status === 500 ||
-          (error.kind === 'invalid' && error.status === undefined))) error.storageProgramReply = true;
+        if(path !== '/' && isStorageProgramReply(error)) error.storageProgramReply = true;
         throw error;
       } finally {
         if(connectionId !== undefined && (await context()).connectionId !== connectionId) fail('connection_changed','the storage lookup connection changed');
@@ -620,6 +619,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const answer = await raw({ method:'nodeCall', params:[{ message, data }] }, {}, options);
     if (answer?.result !== 200) fail('upstream_unavailable', 'the pinned node did not return a usable observation');
     return answer.response;
+  };
+  // Failure recovery already holds the journal lock and connection fence. Do not reacquire them via observe.
+  const failedOwnerList = async (owner, excluded) => {
+    const result = await readOwnerPrograms(owner,SOURCE_READ_MAX_BYTES,async (data,remaining)=>{
+      const body = { method:'nodeCall', params:[{ message:OWN_PROGRAMS_MESSAGE, data }] };
+      await context();
+      const answer = checkedRead(body,await fetchBoundedJson(pinned.endpoint,{ method:'POST', body, fetchImpl,
+        timeoutMs, maxBytes:remaining, expectedOrigin:new URL(pinned.endpoint).origin }));
+      return { answer, bytes:responseBytesOf(answer) };
+    },[],excluded);
+    return result.response;
   };
   const buyerPayment = row => row.signedTransaction?.content?.type === 'native' && row.signedTransaction.hash === row.hash
     && row.signedTransaction.content.data?.[1]?.nativeOperation === 'send' && (RESENDABLE_STAGES.has(row.stage) || closedEnd(row) !== null);
@@ -1787,7 +1797,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       }
         const binding=await binder.recover(r.networkBinding);
         const reads={pins:pinned,binding,context,node,readStatus,failedInBlock,verifiedInclusion,failedStorageWrite,kept};
-        if(order) return releaseFailedAgreement(order,{ ...reads,journal,row:r,latest,closeUnrun,fetchImpl,timeoutMs,recover:()=>binder.recover(r.networkBinding),
+        if(order) return releaseFailedAgreement(order,{ ...reads,journal,row:r,latest,closeUnrun,fetchImpl,timeoutMs,failedOwnerList,recover:()=>binder.recover(r.networkBinding),
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);

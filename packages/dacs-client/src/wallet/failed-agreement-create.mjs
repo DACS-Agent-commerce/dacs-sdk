@@ -76,9 +76,8 @@ async function matchingCalls(stores, source, signed, requestHash, decided) {
   return { calls, unnumberedHeld };
 }
 
-// The retained address must be absent. The bounded index must then establish a readable
-// foreign owner for every other program on the same connection.
-async function absent(plan, node, { endpoint, fetchImpl, timeoutMs }) {
+// Require the retained address's own 404 before using the same evidence as a fresh plan.
+async function absent(plan, node, { endpoint, fetchImpl, timeoutMs, failedOwnerList }) {
   const origin = new URL(endpoint).origin;
   const readProgram = address => fetchBoundedJson(origin + '/storage-program/' + address,
     { fetchImpl, timeoutMs, maxBytes: 1024 * 1024, expectedOrigin: origin });
@@ -88,7 +87,7 @@ async function absent(plan, node, { endpoint, fetchImpl, timeoutMs }) {
   } catch (error) {
     if (error?.kind !== 'not-found') throw error;
   }
-  await createSr2ProgramLookup({ nodeCall: node, readProgram }).assertNoneListed(plan);
+  await createSr2ProgramLookup({ nodeCall: node, readProgram, failedOwnerList }).assertNoneListed(plan);
   return true;
 }
 
@@ -122,7 +121,7 @@ export async function readFailedAgreement(row, reads) {
 // saves the mark and obtains the shared window proof.
 export async function releaseFailedAgreement({ plan, journal: wallet, requestHash }, {
   journal, pins, row, latest, binding, context, recover, node, readStatus, failedInBlock, verifiedInclusion,
-  failedStorageWrite, closeUnrun, saveIntent, saveLane, fetchImpl, timeoutMs,
+  failedStorageWrite, closeUnrun, saveIntent, saveLane, fetchImpl, timeoutMs, failedOwnerList,
 }) {
   const signed = plan.authorizedTransaction, { hash, content } = signed, { from, nonce } = content;
   const { stores, withLock } = createJournals(wallet, journal);
@@ -140,7 +139,7 @@ export async function releaseFailedAgreement({ plan, journal: wallet, requestHas
   return withLock(nonceLock(pins, content), async () => {
     const { calls, unnumberedHeld } = await matchingCalls(stores, { journal, pins }, signed, requestHash, decided);
     const connection = async () => requireProof(binding.connectionId && (await context()).connectionId === binding.connectionId);
-    const missing = () => absent(plan, node, { endpoint: pins.endpoint, fetchImpl, timeoutMs });
+    const missing = () => absent(plan, node, { endpoint: pins.endpoint, fetchImpl, timeoutMs, failedOwnerList });
     const readFailure = () => readFailedBlock(row, { pins, binding, context, node, readStatus, failedInBlock, verifiedInclusion, failedStorageWrite });
     let failed = row;
     if (row.stage !== 'failed') {
