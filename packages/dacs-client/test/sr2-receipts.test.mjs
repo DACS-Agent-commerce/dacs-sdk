@@ -165,6 +165,40 @@ test('a CREATE reads back when the node returns its reference block in attrs, an
   assert.deepEqual(w.state.tx, nodeTransactionAnswer(signed, { blockNumber: 7 }), 'the answer is not changed');
 });
 
+test('a later block signature changes the portable proof checked by each buyer receipt entry', async () => {
+  const w = world(), block = w.state.block;
+  const options = { expectedWriter: w.writer, signedProjection: w.projection };
+  const initial = { ...block.validation_data, round: 2, signatures: { a: 'one', b: 'two' } };
+  block.validation_data = clone(initial);
+  const { receipt } = await w.adapter().read(f.logical, options);
+  const saved = JSON.stringify(receipt);
+  const check = async (value, verdict) => {
+    const input = { receipt: value, logicalAddress: f.logical, artifact: clone(f.artifact), ...options };
+    const reader = w.adapter();
+    assert.equal(await reader.verifyReceipt(input), verdict);
+    assert.equal((await reader.verifyReceiptDiagnostic(input)).verdict, verdict);
+    assert.equal((await reader.verifyOfferedCommitment(input)).verdict, verdict);
+    assert.equal(await w.reader().verifyReceipt(input), verdict);
+  };
+  await check(receipt, 'valid');
+  block.validation_data.signatures.c = 'three';
+  await check(receipt, 'indeterminate');
+  const fresh = await w.adapter().read(f.logical, options);
+  assert.deepEqual(fresh.receipt.blockRef, receipt.blockRef);
+  assert.notEqual(fresh.receipt.evidence.value, receipt.evidence.value);
+  await check(fresh.receipt, 'valid');
+  for (const proof of [
+    { ...initial, signatures: { a: 'one' } }, { ...initial, signatures: { a: 'other', b: 'two' } },
+    { ...initial, round: 3 }, { ...initial, chainIdentity: 'different' }, { ...initial, extra: true }, {}, null,
+  ]) {
+    block.validation_data = proof;
+    await check(receipt, 'indeterminate');
+  }
+  block.validation_data = initial;
+  await check(receipt, 'valid');
+  assert.equal(JSON.stringify(receipt), saved);
+});
+
 test('the public receipt verifier preserves valid invalid and indeterminate verdicts', async () => {
   const cases = [
     ['a valid receipt', 'valid', () => {}],
