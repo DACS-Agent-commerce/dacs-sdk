@@ -1227,6 +1227,75 @@ test('a second process retires a cancelled direct request and the first cannot u
   assert.deepEqual([await keyRow(p), countsOf(p)], [closedRow(requestHashOf(request)), NONE]);
 });
 
+// The wallet approves 1 and the SDK finalizes with 2. Leave the node at the fee the SDK just cached.
+function raiseNetworkFee({ w, reads }) {
+  let fee = 0;
+  const reset = insteadOf(w, 'getNetworkParameters', () => reply(ok({ networkFee: ++fee, rpcFee: 0, additionalFee: 0 })));
+  return () => { reset(); reads.networkFee = fee; };
+}
+
+for (const code of ['upstream_unavailable', 'stale_plan', 'payload_mismatch', 'network_binding_required', 'network_binding_unavailable']) {
+  test(`a purchase retries the unsigned proof after ${code} and only its successor sends`, async t => {
+    const world = await walletWorld(t), { w } = world;
+    let restore, answer;
+    function refuse() {
+      if (code.startsWith('network_binding_')) {
+        const fence = t.mock.method(w.owner, 'acquireConnectionFence', async () => { throw Object.assign(new Error('TEST binding'), { code }); });
+        return () => fence.mock.restore();
+      }
+      if (code === 'stale_plan') return insteadOf(w, 'getAddressNonce', () => reply(ok(1)));
+      if (code === 'payload_mismatch') return raiseNetworkFee(world);
+      return insteadOf(w, 'getNetworkParameters', noAnswer);
+    }
+    const p = await endablePurchase(t, world, { unpaid: true, sending: { respond: async send => {
+      const reset = refuse();
+      try { answer = await send(); } finally { reset(); }
+      restore = insteadOf(w, 'searchStoragePrograms', noAnswer);
+      return answer;
+    } } });
+    await p.submit();
+    assert.equal(answer.error.code, code);
+    const hash = requestHashOf(p.operation.requests[0]);
+    assert.deepEqual([p.purchase.get().status, (await p.plan()).stage, (await keyRow(p)).stage, countsOf(p)],
+      ['agreement_pending', 'handoff-issued', 'request-taken', NONE]);
+    restore();
+    await p.submit();
+    assert.deepEqual([p.purchase.get().status, (await p.plan()).retirement?.reason, await keyRow(p), p.operation.requests.length, countsOf(p)],
+      ['agreement_rejected', 'refused-before-signature', closedRow(hash), 1, NONE]);
+    const next = await endablePurchase(t, world, { jobId: SECOND_JOB, unpaid: true, store: p.purchase.share });
+    await next.submit();
+    assert.deepEqual([next.operation.requests.length, countsOf(next)], [1, ONE_SEND]);
+  });
+}
+
+test('when the fee falls back the wallet refuses another purchase until the SDK refreshes its fee', async t => {
+  const world = await walletWorld(t);
+  let now = Date.now(), answer;
+  t.mock.method(Date, 'now', () => now);
+  const p = await endablePurchase(t, world, { unpaid: true, sending: { respond: async send => {
+    const reset = raiseNetworkFee(world);
+    try { return await send(); } finally { reset(); }
+  } } });
+  await p.submit();
+  assert.match(attemptReason(p), /payload_mismatch/);
+  const store = p.purchase.share;
+  world.reads.networkFee = 1;
+  // The SDK reuses the signing fee for 30 seconds from its read, even across purchases.
+  now += 29_999;
+  const next = await endablePurchase(t, world, { jobId: SECOND_JOB, unpaid: true, store,
+    sending: { respond: async send => { answer = await send(); return answer; } } });
+  await next.submit();
+  assert.equal(answer.error.code, 'payload_mismatch');
+  assert.match(attemptReason(next), /payload_mismatch/);
+  assert.deepEqual([next.purchase.get().status, await keyRow(next), countsOf(next)],
+    ['agreement_rejected', closedRow(requestHashOf(next.operation.requests[0])), NONE]);
+  now++;
+  await assert.rejects(next.submit(), { code: 'invalid_state' });
+  const fresh = await endablePurchase(t, world, { jobId: THIRD_JOB, unpaid: true, store });
+  await fresh.submit();
+  assert.deepEqual([p.operation.requests.length, next.operation.requests.length, fresh.operation.requests.length, countsOf(fresh)], [1, 1, 1, ONE_SEND]);
+});
+
 test('a purchase whose refused CREATE the node could not prove ends, and frees its wallet, once the node answers', async t => {
   const refusal = REFUSALS[3], world = await refusingWallet(t, refusal);
   let restore;
