@@ -6,6 +6,7 @@ import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
 import { closedEnd } from '../wallet/native-dispatch-history.mjs';
+import { fullWindow } from '../wallet/create-end.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
 const waiting = 'The payment is unresolved. Retry is blocked because it may have been sent. Use verify_deal to check the original payment.';
@@ -36,7 +37,8 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
     // Check an earlier payment reference before readback can replace the failure row.
     const other = intent.failure?.supersededByHash;
-    if (other !== undefined && (status !== 'not-found' || !await isNonPayingConsumer(source, coords, other))) return { pending: true };
+    const pending = { pending: true };
+    if (other !== undefined && (status !== 'not-found' || !await isNonPayingConsumer(source, coords, other, { original: intent, why: pending }))) return pending;
     // Before the look-up, which waits for every open row at this number.
     const othersEnded = status === 'not-found' && await readBackOtherSigned(source, operation, coords);
     let resumed;
@@ -46,7 +48,6 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     } : undefined;
     const found = await findIssuedNativeTransfer({ sourceCapability: source, operation, coordinates: coords, resumeClosing });
     if (found.hash !== hash || canonicalize(found.signedTransaction) !== canonicalize(intent.signedTransaction)) return null;
-    const pending = { pending: true };
     if (status !== 'not-found') return pending;
     const result = resumed ?? await source.binding({ phase: 'readback', address, hash });
     if (result.disposition === 'included') return { included: true };
@@ -132,7 +133,7 @@ async function closingBlock(source, { from, expectedNonce, reportedTxHash: hash,
   const lane = await source.journal.get(nativeWalletLaneKey(source.pins, from));
   const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
   const end = closedEnd(intent), block = intent?.closing?.block;
-  if (!end || lane?.hash !== hash || intent.hash !== hash || intent.nonce !== expectedNonce
+  if (!end || lane?.hash !== hash || intent.hash !== hash || intent.nonce !== expectedNonce || !fullWindow(intent, intent.signedTransaction)
       || !Number.isSafeInteger(block?.number) || block.number < 0 || !/^[a-f0-9]{64}$/.test(block.hash) || canonicalize(lane) !== canonicalize(intent)) return null;
   return intent.failure.nonceFence === nonceFence ? block : null;
 }

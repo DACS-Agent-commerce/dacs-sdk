@@ -21,7 +21,12 @@ export async function readPaymentForCancel(operation, coords, { protocol, closin
     && !storeCall(() => namedElsewhere.get({ id, hash }));
   if (!own) return { ...checked, held: true };
   const snapshot = canonicalize(saved);
-  const failed = await duringPaymentClose(closing, () => protocol?.nativePaymentFailed?.(checked.operation, saved));
-  if (failed !== true) return { ...checked, held: true };
+  const why = {};
+  const failed = await duringPaymentClose(closing, () => protocol?.nativePaymentFailed?.(checked.operation, saved, why));
+  if (failed !== true) {
+    if (!why.reason) return { ...checked, held: true };
+    const message = `Not cancelled: this payment, transaction ${hash}, stays held because ${why.reason}. No second payment is sent for this purchase.`;
+    return { ...checked, held: true, message };
+  }
   return { operation: checked.operation, ended: snapshot };
 }

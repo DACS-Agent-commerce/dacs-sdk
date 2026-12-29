@@ -4,7 +4,7 @@ import { assertPurchaseActionsAdmitted } from './action-admission.mjs';
 import { purchaseActionsAdmitted, assertWithinFeeCeiling, assertWriteWithinFeeCeiling, expectedPurchaseChargeOs, retainedCreateChargeOs, CREATE_STORAGE_RESERVE_OS } from '../public-admission.mjs';
 import { bindHostStop, createHostStop, isHostStopRefusal, stopRefuses } from '../host-stop.mjs';
 import { commitOnSignatureConfig } from './commit-on-signature.mjs';
-import { CLOSE_REQUIRED, decideWalletRelease, endedKeptPayments, findIssuedNativeTransfer, isNonPayingConsumer, noPaymentCopy, observeTransferReadOnly, paymentToClose, readIssuedArtifacts, readIssuedWallet, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
+import { CLOSE_REQUIRED, decideWalletRelease, endedKeptPayments, findIssuedNativeTransfer, noPaymentCopy, observeTransferReadOnly, paymentToClose, readFailedPaymentEnd, readIssuedArtifacts, readIssuedWallet, unissuedAfterPaymentEnd } from '../devnet-demo/issued-readback.mjs';
 import { deliveryDeadlineView, DELIVERY_TIME_SOURCE, verifiedDelivery } from './delivery-deadline-watch.mjs';
 import { purchaseStore } from '../seams/purchase-store-not-wired.mjs';
 import { projectDiagnostic } from '../diagnostic-projection.mjs';
@@ -3630,17 +3630,13 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     // transfer meanwhile (a signature lease naming it, in any process) is not
     // cancelled. The payer nonce is no part of it, and without a source nothing proves the
     // failure, so the answer is false.
-    nativePaymentFailed: (operation, coords) => {
+    nativePaymentFailed: (operation, coords, why) => {
       if (!nativePayment || !usesNativeAgreementPayment(operation) || coords?.observation?.txStatus !== 'failed' || coords.observation.txHash !== coords.reportedTxHash) return false;
       return nativePayment.withWorkflow(operation, () => nativePayment.withPaymentLane(operation, async () => {
         if (!sourceCapability) return false;
         const payer = operation.terms.buyer.wallet;
-        const result = await sourceCapability.binding({ phase: 'readback', address: payer, hash: coords.reportedTxHash, failedNonceFence: coords.nonceFence });
-        if (result?.disposition !== 'failed' || result.hash !== coords.reportedTxHash || result.resolved !== true) return false;
-        if (result.usedByFailure !== true && result.neverExecuted !== true) return false;
-        const consumer = result.consumedByHash;
-        if (consumer !== undefined && !(await isNonPayingConsumer(sourceCapability, coords, consumer))) return false;
-        const proof = consumer === undefined ? result : { ...result, provenConsumer: consumer };
+        const proof = await readFailedPaymentEnd(sourceCapability, payer, coords, why);
+        if (!proof) return false;
         const cancelled = await sourceCapability.cancelNativeTransfer({ address: payer, operationId: operation.id, payload: coords.payload,
           unissued: () => unissuedAfterPaymentEnd(sourceCapability, operation, coords, proof) });
         return cancelled.cancelled === true;

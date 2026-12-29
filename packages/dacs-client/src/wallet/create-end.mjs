@@ -29,7 +29,7 @@ function matchesStorageWrite(row, pins, signed) {
     && sha256Hex(JSON.stringify(content)) === hash && JSON.stringify(row.signedTransaction) === JSON.stringify(signed);
 }
 
-function fullWindow(row, signed) {
+export function fullWindow(row, signed) {
   if (Object.hasOwn(row, 'storageWriteReferenceBlock') && !height(row.storageWriteReferenceBlock)) return false;
   const last = lastRunBlock(signed.content.reference_block, row.storageWriteReferenceBlock);
   return height(last) && windowVersion(row.closing?.build) && confirmed(row.closing?.block) && row.closing.block.number >= last;
@@ -86,4 +86,10 @@ const retired = (row, pins, signed = row?.signedTransaction) => matchesStorageWr
 export function unprovenCreate(row, pins = row?.networkBinding, signed = row?.signedTransaction) {
   return row?.stage === 'failed' && agreement(signed)
     && row.failure?.withheld !== true && row.failure?.unsent !== true && !retired(row, pins, signed) && !provedCreateEnd(row, pins, signed);
+}
+
+// A different transaction cannot retire a CREATE, even with a storage absence
+// proof. The signed CREATE must be excluded over its own execution window.
+export async function proveOtherTransaction() {
+  return null;
 }

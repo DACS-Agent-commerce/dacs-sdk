@@ -10,7 +10,8 @@ import { closedEnd, provenEnd, validClosing } from '../wallet/native-dispatch-hi
 import { createEffectHistory } from '../wallet/effect-history.mjs';
 import { paymentKeyState, paymentLane } from '../wallet/payment-key-end.mjs';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
-import { includedInBlock } from '../wallet/storage-write-fate.mjs';
+import { includedInBlock, usedAccountNumber } from '../wallet/storage-write-fate.mjs';
+import { activeRig, committedRigInclusion } from '../util/network-selection.mjs';
 import { provenUsedNumberContent } from '../wallet/used-number-proof.mjs';
 import { signedTransfersEnded } from './ended-payment-history.mjs';
 import { confirmedOtherReport } from './rejected-payment-report.mjs';
@@ -412,7 +413,7 @@ async function assertUnclaimed({ sourceCapability, coordinates, fail }) {
  * and is not a payment of `coordinates` (same recipient and amount by its signed content). Any missing, unreadable,
  * unconfirmed, unproven or possibly matching transaction answers false.
  */
-export async function isNonPayingConsumer(sourceCapability, coordinates, hash) {
+export async function isNonPayingConsumer(sourceCapability, coordinates, hash, { original, why } = {}) {
   const { from, expectedNonce, reportedTxHash, target, amountOs } = coordinates ?? {};
   if (typeof hash !== 'string' || !TRANSFER_HASH.test(hash) || hash === reportedTxHash) return false;
   const { pins, journal } = sourceCapability;
@@ -424,25 +425,46 @@ export async function isNonPayingConsumer(sourceCapability, coordinates, hash) {
       journal.get(INTENT_PREFIX + hash),
     ]);
     const held = heldIntent?.signedTransaction ?? (laneRow?.hash === reportedTxHash ? laneRow.signedTransaction : undefined);
-    if (!isTransaction(held)) return false;
+    if (!isTransaction(held) || held.hash !== reportedTxHash || held.content.nonce !== expectedNonce) return false;
+    if (original && (!isDeepStrictEqual(heldIntent, original) || original.hash !== reportedTxHash
+      || original.nonce !== expectedNonce || !samePins(original.networkBinding, pins)
+      || original.failure?.supersededByHash !== hash || (laneRow?.hash === reportedTxHash
+        && (!samePins(laneRow.networkBinding, pins) || !isDeepStrictEqual(laneRow.signedTransaction, held))))) return false;
     const node = sourceNode(sourceCapability);
-    const committed = decodeDemosCommittedInclusion(await node('getTransactionStatus', { hash }));
-    if (committed?.state !== 'committed') return false;
+    const status = await node('getTransactionStatus', { hash });
+    const committed = decodeDemosCommittedInclusion(status);
+    if (committed?.state !== 'committed' || (activeRig() && !committedRigInclusion(status, committed.blockNumber))) return false;
     const tx = await node('getTxByHash', { hash });
     if (tx?.hash !== hash || tx.status !== 'confirmed' || tx.blockNumber !== committed.blockNumber) return false;
     const block = await node('getBlockByNumber', { blockNumber: committed.blockNumber });
     if (!includedInBlock(block, hash, committed.blockNumber) || includedInBlock(block, reportedTxHash, committed.blockNumber)) return false;
     const used = await provenUsedNumberContent({
       transaction: tx, hash, blockNumber: block.number, held, address: from, pins,
+      // Both readers require the original payment's own proof before cancellation.
+      historical: Boolean(original && status.resultCommittedInBlock === block.number + 1), why,
       rows: [otherIntent, laneRow?.hash === hash ? laneRow : undefined],
       readNetworkInfo: () => node('getNetworkInfo', {}),
     });
-    if (!used) return false;
+    if (!used || (activeRig() && !usedAccountNumber({ hash, status, body: { ...tx, content: used }, address: from, nonce: expectedNonce, pins }))) return false;
     const paid = nativeTransferTerms(used);
     const payer = paid ? paid.payer : used.from;
     if (payer !== from || nodeProjectedNonce(used.nonce) !== expectedNonce) return false;
     return !(paid && (!paid.to || !paid.amountOs || !target || !amountOs || (paid.to === target && paid.amountOs === amountOs)));
   } catch { return false; }
+}
+
+// Read the exact failure first. Readback can update the intent that names the consumer.
+export async function readFailedPaymentEnd(source, address, coords, why) {
+  const { reportedTxHash: hash, nonceFence: failedNonceFence } = coords;
+  const result = await source.binding({ phase: 'readback', address, hash, failedNonceFence });
+  if (result?.disposition !== 'failed' || result.hash !== hash || result.resolved !== true) return null;
+  if (result.usedByFailure !== true && result.neverExecuted !== true) return null;
+  const consumer = result.consumedByHash;
+  if (consumer === undefined) return result;
+  let original;
+  try { original = await source.journal.get(INTENT_PREFIX + hash); } catch { return null; }
+  if (!original || !await isNonPayingConsumer(source, coords, consumer, { original, why })) return null;
+  return { ...result, provenConsumer: consumer };
 }
 
 // Called by cancelNativeTransfer under the payer's lane lock after readback proves the reported transfer ended.

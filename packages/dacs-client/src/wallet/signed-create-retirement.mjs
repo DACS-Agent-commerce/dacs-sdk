@@ -3,7 +3,9 @@
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { rpcEnvelope } from '@kynesyslabs/dacs/substrate';
 import { DemosSr2Error } from '../dacs/sr2-program-lookup.mjs';
-import { signatureDomainFromNetworkInfo, verifyTransactionSignature } from '../dacs/transaction-signature-domain.mjs';
+import { signatureDomainFromNetworkInfo } from '../dacs/transaction-signature-domain.mjs';
+import { retainedWriteSignature } from './used-number-proof.mjs';
+import { fullWindow } from './create-end.mjs';
 import { nativeWalletLaneKey } from './effect-history.mjs';
 import { nonceLock } from './key-calls.mjs';
 import { closedEnd } from './native-dispatch-history.mjs';
@@ -145,7 +147,10 @@ export async function retireSignedCreate(config) {
     const info = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] });
     requireProof(rpcEnvelope(info, 200, extra => extra === null || extra === ''));
     const domain = signatureDomainFromNetworkInfo(info.response);
-    requireProof(verifyTransactionSignature({ address, hash, signature: signed.signature.data, domain }));
+    const signatureCheck = {};
+    if (!retainedWriteSignature({ address, held: signed, pins: source.pins, domain, historical: true, why: signatureCheck })) {
+      throw pending(undefined, signatureCheck.reason ? `${hash}: ${signatureCheck.reason}. ` : '');
+    }
     requireProof((await source.observeBinding()).connectionId === binding.connectionId);
     const writeProof = {};
     const record = { hash, nonce, signedTransaction: signed, networkBinding: binding, stage: 'broadcast-started' };
@@ -164,7 +169,7 @@ export async function retireSignedCreate(config) {
     requireProof(result.disposition === 'failed' && result.resolved === true && result.hash === hash && result.nonce === nonce && result.neverExecuted === true);
     const intent = await source.journal.get(intentKey(hash)), end = closedEnd(intent);
     requireProof(end && intent.hash === hash && intent.nonce === nonce && bound(intent.networkBinding, source.pins)
-      && same(intent.signedTransaction, signed) && end.neverExecuted === true);
+      && same(intent.signedTransaction, signed) && end.neverExecuted === true && fullWindow(intent, signed));
     const latest = await source.journal.get(lane);
     if (latest?.hash === hash) requireProof(canonicalize(latest) === canonicalize(intent));
     return {
