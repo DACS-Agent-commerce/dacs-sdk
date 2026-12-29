@@ -76,7 +76,7 @@ const paidState = (b, p) => {
 // Only the seller's read is inconclusive. The front supplies the unsigned reply to the report after the lookup.
 async function checkReport(b, p, answer, text) {
   const before = paymentHeaders(b).length, effects = effectsOf(b, p), actions = buyerActions(b);
-  b.native.node.script.transferRead = () => null;
+  b.beforeConnect(() => { b.native.node.script.transferRead = () => null; });
   b.changeNext(PAYMENTS, () => { b.changeNext(PAYMENTS, () => answer); return reply({ error: 'unknown' }, 404); });
   await p.call('protocolRecheck');
   b.native.node.script.transferRead = null;
