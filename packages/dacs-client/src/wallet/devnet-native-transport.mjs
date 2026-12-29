@@ -1874,12 +1874,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
-        // Only the connection of an observed seller CREATE can differ on a later read. Its row stays as saved, because it can be filed.
-        const read={ ...r,stage:'observed',receipt,networkBinding:binding };
+        // A fresh connection can omit or supply the block hash. Keep the filed bytes, but return the fresh proof.
+        let observed={ ...r,stage:'observed',receipt,networkBinding:binding };
         // A confirmed execution of these exact bytes supersedes the earlier
         // unsent mark. Keeping it would block the next evidence claim forever.
-        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete read.failure;
-        const observed=lostArtifact && kept?.stage==='observed' && canonicalize({ ...read,networkBinding:kept.networkBinding })===canonicalize(kept) ? kept : read;
+        if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
+        if(lostArtifact && kept?.stage==='observed' && kept.receipt) {
+          const previous=kept.receipt.blockHash;
+          if(previous!=null && receipt.blockHash!=null && previous!==receipt.blockHash) fail('readback_unverified','the observed CREATE has a different block hash');
+          const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
+          if(canonicalize(observed)===canonicalize(comparable))observed=kept;
+        }
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));

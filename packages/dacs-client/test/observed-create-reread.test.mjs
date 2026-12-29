@@ -1,8 +1,14 @@
 // A seller can file the rows of an observed CREATE, so another read over a new connection leaves them as they are saved.
-// The journal is in memory. No network, chain or funds.
+// No network, chain or funds.
 import { BOUND_PIN_VERSION } from './helpers/transport-boundary.mjs'; // first: it installs the purchase-admission hook
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
+import { DatabaseSync } from 'node:sqlite';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { memoryJournal } from './helpers/evidence-write-chain.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
@@ -10,10 +16,7 @@ import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
 const BLOCK = 7;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 
-test('another read of an observed seller CREATE over a new connection changes neither of its saved rows', async () => {
-  assert.ok(BOUND_PIN_VERSION);
-  const journal = memoryJournal();
-  const blockHash = 'b'.repeat(64);
+async function observedCreate(journal, blockHash) {
   let tx;
   const answer = (message, call) => {
     if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber: BLOCK });
@@ -35,6 +38,14 @@ test('another read of an observed seller CREATE over a new connection changes ne
   assert.deepEqual(saved.map(row => row.stage), ['observed', 'observed']);
   await first.capability.close();
 
+  return { connect, first, tx, key, saved, setHash(value) { blockHash = value; } };
+}
+
+test('another read of an observed seller CREATE over a new connection changes neither of its saved rows', async () => {
+  assert.ok(BOUND_PIN_VERSION);
+  const journal = memoryJournal();
+  const blockHash = 'b'.repeat(64);
+  const { connect, first, tx, key, saved } = await observedCreate(journal, blockHash);
   const second = connect();
   assert.notEqual(second.owner.getContext().connectionId, first.owner.getContext().connectionId);
   const again = await second.readback(tx.hash);
@@ -42,5 +53,34 @@ test('another read of an observed seller CREATE over a new connection changes ne
   assert.equal(again.receipt.hash, tx.hash);
   assert.deepEqual([await journal.get(key()), await journal.get(first.laneKey)], saved);
   assert.deepEqual([first.sent, second.sent], [{ confirms: [], broadcasts: [] }, { confirms: [], broadcasts: [] }]);
+  await second.capability.close();
+});
+
+for (const missing of ['first', 'second']) test('filed CREATE keeps its original bytes when the ' + missing + ' block omits its hash', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
+  const journal = openDurableWalletJournal({ path: join(directory, 'node2-transport.sqlite'), mode: 'create' });
+  t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
+  const present = 'b'.repeat(64), initial = missing === 'first' ? undefined : present;
+  const { connect, tx, key, saved, setHash } = await observedCreate(journal, initial);
+  assert.equal(saved[0].receipt.blockHash, initial ?? null);
+  const db = new DatabaseSync(journal.path);
+  try {
+    const { digest } = db.prepare('SELECT digest FROM records WHERE key = ?').get(key());
+    const pair = [[journal.journalId, JSON.stringify([digest])], ['other', JSON.stringify([sha256Hex('artifact')])]];
+    const batch = sha256Hex(JSON.stringify(pair.sort()));
+    for (const [id, value] of pair) db.prepare('INSERT INTO meta VALUES (?, ?)').run('archive/' + id + '/batch/' + batch, value);
+  } finally { db.close(); }
+  assert.equal(journal.usage(() => null).rows.find(row => row.key === key()).archived, true);
+  const second = connect(), next = missing === 'first' ? present : undefined;
+  setHash(next);
+  const again = await second.readback(tx.hash);
+  assert.equal(again.disposition, 'included');
+  assert.equal(again.receipt.blockHash, next ?? null);
+  if (initial) {
+    setHash('c'.repeat(64));
+    await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+  }
+  assert.equal(JSON.stringify([await journal.get(key()), await journal.get(second.laneKey)]), JSON.stringify(saved));
+  assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
   await second.capability.close();
 });
