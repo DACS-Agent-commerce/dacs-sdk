@@ -18,3 +18,13 @@ export function sha256Hex(input) {
 export function nowIso(now = Date.now) {
   return new Date(now()).toISOString();
 }
+
+// Whether `value` is a plain object (no class instance) whose own members, hidden and symbol-keyed ones included, are exactly `keys`, each a data member.
+export function hasOnlyDataMembers(value, keys) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return false;
+  const prototype = Object.getPrototypeOf(value);
+  if (prototype !== Object.prototype && prototype !== null) return false;
+  const own = Reflect.ownKeys(value);
+  return own.length === keys.length && keys.every(name => own.includes(name))
+    && Object.values(Object.getOwnPropertyDescriptors(value)).every(descriptor => descriptor.enumerable && Object.hasOwn(descriptor, 'value'));
+}

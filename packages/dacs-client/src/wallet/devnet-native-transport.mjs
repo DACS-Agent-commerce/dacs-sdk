@@ -8,7 +8,8 @@ import { activeRig, committedRigInclusion, matchesRigDomain, rememberNetwork, se
 import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
-import { broadcastTaken, confirmationTransaction, hasKeys, hasOnlyDataMembers, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
+import { hasOnlyDataMembers } from '../util/ids.mjs';
+import { broadcastTaken, confirmationTransaction, hasKeys, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
