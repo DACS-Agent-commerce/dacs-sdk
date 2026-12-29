@@ -1135,6 +1135,31 @@ export class DemosAdapter implements SubstrateAdapter {
     await lease.put(next);
   }
 
+  /** Read the lease again after the last wait before a signature or a proxy start. */
+  private async signingFence(ctx: AnchorContext, lease: DemosWriteJournalLease): Promise<void> {
+    try {
+      await this.waitFor(ctx, () => lease.assertCurrent(), "signing fence");
+    } catch (error) {
+      if (error instanceof AnchorWaitError) throw error;
+      throw this.fail(ctx, "prepare-failed", "Nothing was signed: the Demos wallet lease is no longer current", error);
+    }
+  }
+
+  /** Call this in the same synchronous step as the signer, with no wait in between. */
+  private assertMaySign(
+    ctx: AnchorContext, lease: DemosWriteJournalLease, client: Demos, owner: string,
+  ): void {
+    if (ctx.signal?.aborted) throw this.fail(ctx, "cancelled", "cancelled before signing");
+    if (this.remaining(ctx) <= 0) throw this.fail(ctx, "timeout", "timed out before signing");
+    const { snapshot, key } = lease;
+    if (this.activeWriteLease !== lease || !this.connected || this.#requireDemos() !== client ||
+        !sameDemosWallet(client.getAddress(), owner) || !sameDemosWallet(key.wallet, owner) ||
+        snapshot.generation !== lease.generation || snapshot.wallet !== key.wallet ||
+        snapshot.chainIdentity !== key.chainIdentity) {
+      throw this.fail(ctx, "prepare-failed", "Nothing was signed: the Demos wallet or its lease changed");
+    }
+  }
+
   private async withWriteLease<T>(
     start: () => Promise<QueuedWrite<T>>,
   ): Promise<QueuedWrite<T>> {
@@ -3493,14 +3518,14 @@ export class DemosAdapter implements SubstrateAdapter {
 
     let signed: Awaited<ReturnType<Demos["storagePrograms"]["sign"]>>;
     try {
-      signed = await this.waitFor(
-        ctx,
-        this.#requireDemos().storagePrograms.sign(
-          prepared.payload,
-          { nonce: prepared.nonce },
-        ),
-        "signing",
-      );
+      const lease = this.activeWriteLease!;
+      const client = this.#requireDemos();
+      const { owner } = this.activeWriteRecord!;
+      await this.signingFence(ctx, lease);
+      signed = await this.waitFor(ctx, () => {
+        this.assertMaySign(ctx, lease, client, owner);
+        return client.storagePrograms.sign(prepared.payload, { nonce: prepared.nonce });
+      }, "signing");
     } catch (error) {
       if (error instanceof AnchorWaitError) throw error;
       throw this.fail(
@@ -4251,11 +4276,12 @@ export class DemosAdapter implements SubstrateAdapter {
       };
       // Saved only once it is signed: a saved row says the write may have been sent.
       this.activeWriteRecord = preparedRecord;
-      const signed = await this.waitFor(
-        ctx,
-        this.#requireDemos().storagePrograms.sign(payload, { nonce }),
-        "immutable signing",
-      );
+      const client = this.#requireDemos();
+      await this.signingFence(ctx, lease);
+      const signed = await this.waitFor(ctx, () => {
+        this.assertMaySign(ctx, lease, client, owner);
+        return client.storagePrograms.sign(payload, { nonce });
+      }, "immutable signing");
       const signedRecord = signed as unknown as {
         hash?: string;
         content?: { nonce?: unknown };
@@ -4756,13 +4782,16 @@ export class DemosAdapter implements SubstrateAdapter {
     if (!this.connected) {
       throw new Error("DemosAdapter not connected — call connect() first");
     }
+    const ctx = this.newContext("proxyFetch", DAHR_INCLUSION_TIMEOUT_MS, DAHR_INCLUSION_POLL_MS);
     const key = this.walletQueueKey();
     return queueWalletWrite(
       key,
       (turn) => turn,
       () => this.withWriteLease<ProxyFetchResult>(async () => {
+        const lease = this.activeWriteLease!;
+        const client = this.#requireDemos();
         const result = (async (): Promise<ProxyFetchResult> => {
-          const dahr = await (this.#requireDemos() as any).web2.createDahr();
+          const dahr = await (client as any).web2.createDahr();
           try {
             // The Demos node's production DAHR layer overwrites Authorization
             // with `Bearer ${options.authorization}`. Passing the secret in raw
@@ -4770,6 +4799,8 @@ export class DemosAdapter implements SubstrateAdapter {
             // anchored request. Split it into the SDK's transient authorization
             // channel instead.
             const requestOptions = dahrRequestOptions(req.headers);
+            await this.signingFence(ctx, lease);
+            this.assertMaySign(ctx, lease, client, lease.key.wallet);
             const response = await dahr.startProxy({
               url: req.url,
               method: req.method ?? "GET",
