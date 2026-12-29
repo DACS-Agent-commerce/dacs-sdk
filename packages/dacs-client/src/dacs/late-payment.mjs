@@ -65,7 +65,8 @@ export function assertLatePaymentDue(p, payload, time) {
 export function mayUseReadyAnswer(protocol, error) {
   if (protocol.delivery) return false;
   if (error instanceof SellerHttpsConnectorError) return ['network', 'timeout', 'tls'].includes(error.causeCode);
-  if (!(error instanceof OperationError)) return false;
+  // Keep the review hint even when a lookup offered an unfinished delivery for readback.
+  if (!(error instanceof OperationError) || error.retryLateReport === 'seller-review') return false;
   const { status, unsignedStatus, withheldLookup } = error.details ?? {};
   if (status !== undefined) return status === 503 && error.code === 'operation_uncertain';
   return error.code === 'seller_command_answer_invalid' && Number.isFinite(unsignedStatus)
