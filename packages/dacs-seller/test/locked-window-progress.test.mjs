@@ -562,7 +562,9 @@ for (const close of [210, 600]) test('preflight keeps a late sibling after a fai
   node.head = close;
   await s.open()();
   node.head += 17;
-  node.unreadable = 89;
+  // The short scan reads 95–97 together. The long scan reads 89–108 together.
+  const failed = close === 210 ? 95 : 89;
+  node.unreadable = failed;
   node.listedAt = 96;
   node.onRead = async (locked, options) => {
     if (!locked && options.body && JSON.parse(options.body).params[0].data.blockNumber === 96) {
@@ -571,8 +573,8 @@ for (const close of [210, 600]) test('preflight keeps a late sibling after a fai
   };
   await s.open()();
   const key = 'dacs/locked-window/v1/commitment/' + first.hash;
-  assert.deepEqual(node.blocks.filter(b => b.number === 89 || b.number === 96),
-    [{ number: 89, locked: false }, { number: 96, locked: false }]);
+  assert.deepEqual(node.blocks.filter(b => b.number === failed || b.number === 96),
+    [{ number: failed, locked: false }, { number: 96, locked: false }]);
   assert.equal(artifacts.get(key).witness.prefix.listed.number, 96);
   assert.equal(artifacts.get(key).prefix, undefined);
   assert.equal(s.released(), false);
