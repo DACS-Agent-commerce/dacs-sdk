@@ -259,6 +259,36 @@ test('a permanently dropped payment waits through restart and every window block
   } finally { await relay.transport.close(); }
 });
 
+test('a dropped payment keeps both journal rows through a slow search and closes on faster reads', async t => {
+  const world = await issued(t, 'broadcast-answered'), { w, p, chain, rows, request } = world;
+  const blocks = reportDrop(world), read = w.readNode, saved = await rows();
+  chain.later(11);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  let drops = 0, expired = 0;
+  w.readNode = async (message, data, signal) => {
+    t.mock.timers.tick(2_100);
+    if (signal.aborted) expired++;
+    signal.throwIfAborted();
+    if (message === 'getTransactionStatus' && data.hash === request.hash) drops++;
+    return read(message, data, signal);
+  };
+  await w.recheck(p);
+  assert.ok(drops > 0 && expired > 0);
+  assert.deepEqual(await rows(), saved);
+  assert.equal(w.sends(), 0);
+  w.readNode = read;
+  t.mock.timers.reset();
+  await w.restart();
+  assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
+  assert.deepEqual((await rows()).map(row => row.closing.block.number), [111, 111]);
+  chain.later(16);
+  blocks.clear();
+  assert.equal((await w.recheck(p)).verification.outcome, 'never_executed');
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height));
+  assert.deepEqual((await rows()).map(row => [row.hash, row.stage]), [[request.hash, 'failed'], [request.hash, 'failed']]);
+  assert.equal(w.sends(), 0);
+});
+
 // The node keeps reporting the drop. `node.version` is its build now, and `node.failing` lists the reads it refuses.
 async function dropAcrossBuilds(world) {
   reportDrop(world);
