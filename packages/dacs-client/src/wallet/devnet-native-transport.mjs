@@ -1843,20 +1843,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           saveIntent:row=>retain(intent(hash),row),saveLane:row=>retain(lane(address),row) });
         if(r.stage==='failed' && r.signedTransaction.content.data?.[1]?.metadata?.artifactKind==='Agreement'
           && typeof r.failure?.usedByFailure==='boolean') return readFailedAgreement(r,reads);
-        if(withheldRow(r) && latest?.stage==='broadcast-started' && r.signedTransaction.content.type==='native') {
-          // A withheld intent alone cannot release the started lane. Check the
-          // same split under lock and keep an open dispatch on the broadcast path.
-          const pending={ disposition:'pending',hash,nonce:r.nonce,noResend:true };
-          if(!sameLane || latest.failure!==undefined || latest.closing!==undefined || !buyerPayment(latest)
-            || canonicalize(r)!==canonicalize({ ...latest,stage:'failed',failure:{ withheld:true } })
-            || JSON.stringify(r.signedTransaction)!==JSON.stringify(latest.signedTransaction)) return pending;
+        // A conflicting unsent mark cannot release a broadcast lane. The chain can still prove inclusion.
+        const nativeUnsent=unsentRow(r) && r.signedTransaction.content.type==='native';
+        let inclusionOnly=nativeUnsent && sameLane && RESENDABLE_STAGES.has(latest.stage);
+        if(nativeUnsent && withheldRow(r) && latest?.stage==='broadcast-started') {
+          const matches=sameLane && latest.failure===undefined && latest.closing===undefined && buyerPayment(latest)
+            && canonicalize(r)===canonicalize({ ...latest,stage:'failed',failure:{ withheld:true } })
+            && JSON.stringify(r.signedTransaction)===JSON.stringify(latest.signedTransaction);
           let open=false;
-          const signed=await unissuedWrite(address,hash,records=>{
+          const signed=matches && await unissuedWrite(address,hash,records=>{
             open=records.at(-1)?.state==='dispatch-started';
             return interruptedWithholdHistory(records,pinned.pinVersion);
           });
-          if(JSON.stringify(signed?.signedTransaction)!==JSON.stringify(r.signedTransaction)) return pending;
-          if(open) {
+          inclusionOnly=JSON.stringify(signed?.signedTransaction)!==JSON.stringify(r.signedTransaction);
+          if(!inclusionOnly && open) {
             await paymentJournalCall(() => saveBroadcastRows(journal,intent(hash),lane(address),latest,JSON.stringify({ lane:latest,intent:r })));
             r=latest;
           }
@@ -1865,6 +1865,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
+        if(inclusionOnly && !verifiedInclusion(status)) return pending(r);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
           latest.nonce!==r.nonce || JSON.stringify(latest.signedTransaction)!==JSON.stringify(r.signedTransaction));
@@ -1922,6 +1923,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         writeProofs.delete(hash);
         const reused=cached && writeProof && canonicalize(writeProof)===canonicalize({disposition:'included',receipt:cached.receipt,noResend:true}) && sameContext(cached.context,await context()) && cached.signed===JSON.stringify(r.signedTransaction) && cached.receipt.blockNumber===status.blockNumber;
         const tx=reused?null:await node('getTxByHash',{hash});
+        if(inclusionOnly && tx?.status==='failed') return pending(r);
         if(storageWrite && tx?.status==='failed') return failedCreate(tx);
         if(failedTransfer && tx?.status!=='failed') return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
