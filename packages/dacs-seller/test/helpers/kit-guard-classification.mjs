@@ -336,6 +336,8 @@ export const OTHER_GUARDS = Object.freeze({
   // The journal checks the network before entering the SQLite writer. Its private helpers run inside that transaction.
   // Operator clearance uses the same writer after reading the held CREATE's fate.
   'signedCreate.locked': [
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'if (error instanceof ConfirmationHeld) await locked(() => {\n        network.assertWrite();\n        replacementStatus(error.hash);'],
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'const { due, conflict } = replacementStatus(txHash);\n        if (!due) throw new ConfirmationHeld(txHash, conflict);'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'network.assertWrite();\n    if (immediate && queue) throw journalBusy();'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'return locked(() => change({ signatureDomain, observedFate, progress, preliminary: !signs }), undefined, progress);'],
     ['src/dacs/payment-evidence-wallet-journal.mjs', 'await replacements.landedAfterAll(input.logicalAddress, live, checked,'],
@@ -345,6 +347,7 @@ export const OTHER_GUARDS = Object.freeze({
   ],
   // markedSend returns the sender. It checks the network and permit again at dispatch.
   'paymentCreate.markedSend': [
+    ['src/dacs/payment-evidence-wallet-journal.mjs', 'withDeadline: (call, timeout) => confirmation.run(() => withDeadline(call, timeout), Boolean(beforeSend), () => invoked)'],
     ['src/dacs/payment-create-markers.mjs', 'const check = () => {\n            network.assertWrite();\n            permit();'],
     ['src/dacs/payment-create-markers.mjs', "await locked(() => { check(); moveMarker(input.logicalAddress, marker, 'sending'); }"],
     ['src/dacs/payment-create-markers.mjs', 'try { check(); } catch (error) {\n            if (sending) await recordStop('],
@@ -575,6 +578,10 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/payment-evidence-replacements.mjs#createReplacements': { role: [],
     effect: { landedAfterAll: JOURNAL_WRITE, prepareSave: ['replacements.prepareSave'], supersede: JOURNAL_WRITE, takeProjected: ['replacements.prepareSave'] },
     pure: ['bytesToReadBack', 'ended', 'finished', 'isEnded', 'live', 'nextAttempt', 'readBack'] },
+  // replacementStatus can repair a wait inside the caller's lock. run wraps the marked sender's request.
+  'src/dacs/confirmation-wait.mjs#evidenceConfirmation': { role: [],
+    effect: { finish: JOURNAL_WRITE, replacementStatus: JOURNAL_WRITE, reserve: JOURNAL_WRITE, run: ['paymentCreate.markedSend', ...JOURNAL_WRITE] },
+    pure: ['check'] },
   // guardedCreate records the admission and moves the Deliverable marker under the journal lock.
   'src/dacs/payment-create-admission.mjs#createPaymentAdmissions': { role: [], effect: { keep: ['guardedCreate', ...JOURNAL_WRITE] }, pure: ['read'] },
   'src/dacs/payment-create-markers.mjs#createPaymentCreateMarkers': { role: [],
@@ -688,7 +695,7 @@ export const NO_CAPABILITY = Object.freeze({
 
 // Exports outside the constructor name rule that return a function or an object with function members, read from each
 // `export function`'s return in src/. Each has a row.
-export const ALSO_CONSTRUCTORS = Object.freeze(['resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
+export const ALSO_CONSTRUCTORS = Object.freeze(['evidenceConfirmation', 'resumeContext', 'demDeliveryContextHost', 'wireAuthenticator', 'commitmentReader', 'currentAuthorizationFor',
   'sellerRecordsPurchaseResolver', 'signatureCommitmentAnchor', 'storageWriteRpcSigner', 'startSellerHost', 'contextOperationView', 'completedContextOutcome',
   'sellerStoreInternals', 'admissionTransactionInternals', 'admissionRecordReader', 'loadKeyFile', 'deliverableJournalFor', 'paymentEvidenceWalletJournalOf', 'acquireSellerStateLock', 'wireJournalState',
   'buildSessionCapabilities', 'loadServiceProducer', 'currentCreateOperation', 'copyDelegatedKey', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe',
