@@ -340,6 +340,15 @@ export async function checkStorageWriteFate({
 
   let cache: Awaited<ReturnType<typeof blockProgress>> | undefined;
   let completedWindow: ReturnType<typeof timeoutWindow> | undefined;
+  async function discardEmptyListing() {
+    blocks.discard();
+    if (!cache) return;
+    signal.throwIfAborted();
+    try { await cache.reset(); }
+    catch (cause) { throw unproven("the saved block range contradicts the transaction", cause); }
+    cache = undefined;
+  }
+
   async function ownReplies(listing: readonly StorageWriteClosingBlock[], end: number, head?: number) {
     // Check each reply as it arrives, even if the next read is interrupted.
     async function reply(message: string, field: "state" | "status") {
@@ -350,14 +359,8 @@ export async function checkStorageWriteFate({
         if (isNonNegativeBlockNumber(blockNumber) && blockNumber <= end &&
             !listing.some((entry) => entry.number === blockNumber) &&
             (state === "included" || state === "confirmed" || state === BODY_FAILED)) {
-          blocks.discard();
-          // A retry must also reread a cached absence contradicted by this reply.
-          if (cache && listing.length === 0) {
-            signal.throwIfAborted();
-            try { await cache.reset(); }
-            catch (cause) { throw unproven("the saved block range contradicts the transaction", cause); }
-            cache = undefined;
-          }
+          if (listing.length === 0) await discardEmptyListing();
+          else blocks.discard();
         }
       }
       return answer;
@@ -670,6 +673,7 @@ export async function checkStorageWriteFate({
         Array.isArray(reply.response) &&
         reply.response.some((row) => isRecord(row) && typeof row.hash === "string" &&
           historyHash(row.hash) === historyHash(hash) && (unknown || row.status !== BODY_FAILED))) {
+      if (listing.length === 0) await discardEmptyListing();
       throw unproven(`the node contradicts itself: its history names ${hash}, but its status, body and blocks do not show that it ran`);
     }
     // The buyer still holds the lane. A pending or included payment during the history read defeats absence.

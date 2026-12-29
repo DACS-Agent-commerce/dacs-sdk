@@ -589,6 +589,38 @@ it("holds when an overlong history page names the write beyond the requested lim
   });
 });
 
+for (const cache of ["memory", "journal"]) {
+  for (const corrected of [true, false]) {
+    it(`rereads an empty listing contradicted by history (${cache}, corrected=${corrected})`, async () => {
+      let row: unknown;
+      const options: Asked = cache === "journal" ? {
+        progressJournal: {
+          async get() { return row; },
+          async put(_key, value) { row = value; },
+        },
+      } : {};
+      const source = {
+        connections: [{}],
+        replies: { getTransactionHistory: () => envelope(200, [{ hash: HASH, status: "failed" }]) },
+      };
+      const held = { code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) } };
+      const first = scriptedNode(source);
+      await expect(proveOwn(first, options)).rejects.toMatchObject(held);
+      if (cache === "journal") expect(row).toEqual({});
+
+      const retry = scriptedNode({ ...source, ...(corrected ? failedAt(REFERENCE + 2) : {}) });
+      if (corrected) {
+        await expect(proveOwn(retry, options)).resolves.toEqual(NEVER);
+      } else {
+        await expect(proveOwn(retry, options)).rejects.toMatchObject(held);
+        if (cache === "journal") expect(row).toEqual({});
+      }
+      expect(retry.blocksRead.slice(0, END - REFERENCE + 1)).toEqual(through(REFERENCE, END));
+      expect([...first.asked, ...retry.asked].every(message => message.startsWith("get"))).toBe(true);
+    });
+  }
+}
+
 it("checks a contradictory history again with a new prover after restart", async () => {
   const node = scriptedNode({ replies: { getTransactionHistory: () => envelope(200, [{ hash: HASH }]) } });
   const held = { code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) } };

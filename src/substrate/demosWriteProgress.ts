@@ -19,6 +19,7 @@ function checkedPrefix(value: unknown, closing: number): value is Progress {
   return isRecord(value) && block(value) && value.number < closing &&
     isNonNegativeBlockNumber(value.head) && value.head >= closing &&
     (value.listed === null || (isNonNegativeBlockNumber(value.listed) && value.listed <= value.number)) &&
+    (!("listedHash" in value) || digestText(value.listedHash)) &&
     typeof value.build === "string" && value.build.length > 0 && digestText(value.binding);
 }
 
