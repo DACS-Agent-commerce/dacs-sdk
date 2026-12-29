@@ -323,8 +323,8 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
     const outcome = await runEntered(record, native, anchorJournal, send).then(value => () => value, error => () => { throw error; });
-    // A take whose key call never began ends here, whatever the request gave. If that cannot be saved, the caller learns only that.
-    if (record.row && record.readFailed && !record.keyCallBegun) {
+    // The permit is closed. Only its own take and the flag set before saving key-called prove the key never ran.
+    if (record.row && !record.keyCallBegun) {
       try { await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)); } catch { return refusalEnvelope(refusePaid('paid_approval_used')); }
     }
     return outcome();
@@ -345,7 +345,6 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       let current;
       // A domain that cannot be read cannot be the approved one. Nothing was signed yet, which the row of a CREATE already says.
       try { current = await readActiveSignatureDomain(transport); } catch (error) {
-        record.readFailed = true;
         return refusalEnvelope(error.code === OS_DENOMINATION_REQUIRED ? error : refusePaid('paid_approval_mismatch', error), native);
       }
       if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
