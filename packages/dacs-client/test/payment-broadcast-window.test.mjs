@@ -398,7 +398,7 @@ test('a dropped payment later found in a window block settles the original hando
 });
 
 test('a drop for the reported handoff cannot clear another signature that may have been sent', async t => {
-  const world = await signedTwice(t, 'held'), { w, p, first, chain, outcome, cancel } = world;
+  const world = await signedTwice(t, 'held'), { w, first, chain, outcome, cancel } = world;
   reportDrop(world);
   await w.recordPasses(first.tx, [['p9', 'signed'], ['p9', 'dispatch-started'], ['p9', 'dispatch-unknown']], { operationId: 'TEST-sent' });
   for (const blocks of [11, 16, 40]) {
