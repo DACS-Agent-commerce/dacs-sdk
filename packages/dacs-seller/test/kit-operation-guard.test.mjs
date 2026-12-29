@@ -6,7 +6,7 @@
 // with neither.
 // The client's purchase-admission hook is installed first, before any kit or client module links, so the returned-capability
 // worlds that lift the client's purchase hold reach the test double rather than the shipped hold constant.
-import '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
+import { setPurchaseAdmission } from '../../dacs-client/test/helpers/tp1-node-fixture.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
@@ -14,7 +14,7 @@ import { chmodSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathS
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, RETURNED_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
+import { ALSO_CONSTRUCTORS, EXPORT_CLASSIFICATION, NO_CAPABILITY, OTHER_GUARDS, RETURNED_CLASSIFICATION, SIGNED_RELAY_CLASSIFICATION } from './helpers/kit-guard-classification.mjs';
 import { GUARD_SITES, SEPARATELY_PROBED_GUARD_ENTRIES, probeNodeOptions, runProbe } from './helpers/kit-guard-sites.mjs';
 
 const packageDirectory = fileURLToPath(new URL('../', import.meta.url));
@@ -227,6 +227,39 @@ test('every capability a shipped constructor returns, whatever its export class,
     'both constructors are pure exports');
   assert.ok(rowOf(ROUTE).effect.handleContext.includes('agreementContextProvider.resolveBuyer') && !rowOf(ROUTE).pure.includes('handleContext'), 'the context route\'s handleContext is an effect member');
   assert.ok(rowOf(ANSWERS).effect.signAnswer.includes('effectBoundary') && !rowOf(ANSWERS).pure.includes('signAnswer'), 'signAnswer is an effect member');
+});
+
+test('every method of the client-only signed relay is classified by whether it runs the purchase hold', async (t) => {
+  const { relayFixture } = await import('../../dacs-client/test/helpers/lease-relay.mjs');
+  const { relay, node } = await relayFixture(t);
+  const row = SIGNED_RELAY_CLASSIFICATION;
+  assert.deepEqual(capabilityDrift(relay, row), { unclassified: [], stale: [] }, 'signed relay returned-member classification drifted');
+  assert.deepEqual(capabilityDrift({ ...relay, giveBackLease: undefined, injected() {} }, row), { unclassified: ['injected'], stale: ['giveBackLease'] });
+
+  const hold = ['clientPurchaseHold'];
+  assert.ok(Object.hasOwn(OTHER_GUARDS, 'clientPurchaseHold'));
+  assert.deepEqual(row.effect, { walletBinding: hold, giveBackLease: hold, rpc: hold });
+  assert.deepEqual(row.role, []);
+  assert.deepEqual([...row.pure].sort(), ['binding', 'close']);
+
+  const address = '0x' + '1'.repeat(64), hash = '2'.repeat(64);
+  const lease = { address, leaseHash: hash }, bind = { phase: 'bind', address }, readback = { phase: 'readback', address, hash };
+  // An admitted call sees the missing lease. A held call cannot establish whether it ended.
+  assert.deepEqual(await relay.giveBackLease(lease), { ended: false, reason: 'unknown-lease' });
+  setPurchaseAdmission('held');
+  const before = node.calls.length;
+  await assert.rejects(relay.walletBinding(bind, {}), { code: 'profile_not_admitted' });
+  await assert.rejects(relay.rpc({ method: 'nodeCall', params: [{ message: 'getNetworkInfo', data: {} }] }, {}), { code: 'profile_not_admitted' });
+  assert.deepEqual(await relay.giveBackLease(lease), { ended: false, reason: 'unreadable' });
+  assert.equal(node.calls.length, before, 'no node request while held');
+
+  // Only readback can reach the empty journal through binding. Close still takes effect while held.
+  for (const request of [bind, { phase: 'signature', address, binding: {} }, { phase: 'broadcast', address, leaseId: 'unused', hash }, { phase: 'release', address, leaseId: 'unused' }]) {
+    await assert.rejects(relay.binding(request), { code: 'keyless_relay_write_refused' }, request.phase);
+  }
+  await assert.rejects(relay.binding(readback), { code: 'not_issued' });
+  await relay.close();
+  await assert.rejects(relay.binding(readback), { code: 'transport_closed' });
 });
 
 test('an environment variable, a CLI argument or a host option naming the guard changes nothing', () => {
