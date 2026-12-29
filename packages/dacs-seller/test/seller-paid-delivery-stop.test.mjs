@@ -97,7 +97,7 @@ else {
   const { runDoctorWith } = await import('./helpers/doctor-world.mjs');
   const { SELLER_EFFECT_ROUTES } = await import('../src/dacs/seller-effect-routes.mjs');
   const { NO_EFFECT_ERRORS, SellerAgentError, transportOutcome } = await import('../src/dacs/seller-agent.mjs');
-  const { PAYMENT_REVIEW_CODES } = await import('../src/dacs/payments-to-check.mjs');
+  const { PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, reviewMissingDeliveries } = await import('../src/dacs/payments-to-check.mjs');
   const { DACS_SELLER_HTTP_PATHS: PATHS } = await import('@kynesyslabs/dacs/wire');
 
   const cleanups = [];
@@ -202,6 +202,7 @@ else {
       assert.ok(!completed || recorded, 'the operation is completed and no delivery is recorded');
       const seen = await startAgain(t);
       assert.equal(seen.refused, null);
+      assert.ok(!(await statusText()).includes('delivery-record-missing'), cut);
       if (!recorded) assert.equal(seen.placeAfterStart, 'live', 'a paid order without a recorded delivery keeps its place over the start');
       const answer = await seen.retry();
       t.diagnostic(JSON.stringify({ cut, placeAfterStart: seen.placeAfterStart, answers: seen.answers, deliveries: seen.deliveries(), place: placeOf(live, jobId) }));
@@ -252,6 +253,12 @@ else {
       t.diagnostic(JSON.stringify({ cut, name, placeAfterStart: seen.placeAfterStart, answers: seen.answers, deliveries: seen.deliveries(), place, recorded, told, next,
         payments: status.split('\n').filter((line) => /payments-to-check/.test(line)) }));
       assert.ok(seen.deliveries() <= 1, 'the order is not delivered twice');
+      if (cut === 'delivery-sent') assert.equal(told.status, false);
+      else {
+        assert.ok(status.includes(`order ${jobId} tx=${hash} code=delivery-record-missing`), status);
+        assert.ok(doctor.output.includes(`order ${jobId} tx=${hash} code=delivery-record-missing`), doctor.output);
+        assert.equal(answer.status, replacement.directory ? 409 : 503);
+      }
       if (recorded) assert.equal(answer.body.delivery.status, 'delivery-ready');
       else assert.ok(place === 'live' || told.status, `the paid order ${jobId} lost its place, and the operator's list does not name ${hash}`);
     });
@@ -274,9 +281,99 @@ else {
       assert.equal(answer.body?.delivery?.status, 'delivery-ready', seen.answers.join(' | '));
       assert.equal(seen.deliveries(), 1);
       assert.equal(placeOf(live, seen.jobId), 'released');
+      assert.ok(!(await statusText()).includes('delivery-record-missing'));
       await seen.close();
     });
   }
+
+  test('a second start keeps one row, and restoring only the database leaves it even after a read-only replay', async (t) => {
+    await stoppedAt('answered');
+    replaceJournal({ older: 'committed' });
+    const { job: { jobId }, hash, transfer } = JSON.parse(fs.readFileSync(join(dirname(live), 'order.json'), 'utf8'));
+    const directory = join(live, 'seller', PAYMENTS_TO_CHECK_DIRECTORY);
+    await recordPaymentToCheck({ directory, jobId, txHash: hash, at: Date.now() });
+    for (let i = 0; i < 2; i++) {
+      const world = await purchaseWorld(t, { dataDirectory: live, stewardTag: STEWARD });
+      assert.equal(world.transfers.include(transfer), hash);
+      const started = await world.start();
+      await started.close();
+      const rows = (await statusText()).split('\n').filter(line => line.includes(hash));
+      assert.equal(rows.length, 1);
+      assert.match(rows[0], /code=delivery-record-missing/);
+    }
+    replaceJournal({ older: 'answered' });
+    const seen = await startAgain(t);
+    assert.equal((await seen.retry()).body.delivery.status, 'delivery-ready');
+    assert.equal(seen.deliveries(), 1);
+    assert.ok((await statusText()).includes(hash));
+    await seen.close();
+  });
+
+  test('a bad review file names the order on stderr and leaves other payments visible in status and doctor', async (t) => {
+    await stoppedAt('answered');
+    replaceJournal({ older: 'committed' });
+    const { job: { jobId }, hash } = JSON.parse(fs.readFileSync(join(dirname(live), 'order.json'), 'utf8'));
+    const directory = join(live, 'seller', PAYMENTS_TO_CHECK_DIRECTORY);
+    await recordPaymentToCheck({ directory, jobId, txHash: hash, at: 1 });
+    const path = join(directory, fs.readdirSync(directory)[0]);
+    fs.writeFileSync(path, '{');
+    const { generateCanonicalJobId } = await import('@kynesyslabs/dacs');
+    const other = 'a'.repeat(64);
+    await recordPaymentToCheck({ directory, jobId: generateCanonicalJobId(), txHash: other, at: 2 });
+    const seen = await startAgain(t);
+    assert.equal(seen.refused, null);
+    assert.ok(seen.stderr().includes(jobId) && seen.stderr().includes(hash) && seen.stderr().includes('payments-to-check'));
+    await seen.close();
+    assert.equal(fs.readFileSync(path, 'utf8'), '{');
+    const doctor = await runDoctorWith({ dataDirectory: live, identity: fixtureIdentity, runDoctor });
+    for (const text of [await statusText(), doctor.output]) {
+      assert.match(text, /payments-to-check: unreadable/);
+      assert.ok(text.includes(other));
+    }
+  });
+
+  test('the startup pass skips finished sessions, isolates unreadable rows and only lists completed payments', async (t) => {
+    const db = new Database(':memory:');
+    t.after(() => db.close());
+    db.exec('CREATE TABLE kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT)');
+    const orders = ['delivered', 'bad-session', 'bad-wire', 'bad-list', 'full', 'pending', 'ended', 'none', 'missing'];
+    const add = db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?)');
+    for (const job of orders) add.run(job.padStart(64, '0'), job);
+    const listed = [], inspected = [], lines = [];
+    t.mock.method(process.stderr, 'write', line => { lines.push(line); return true; });
+    await reviewMissingDeliveries({ db, stopped: () => false, agent: {
+      hasRestoredDelivery(job) {
+        if (job === 'bad-session') throw new Error('unreadable');
+        return job === 'delivered';
+      },
+      keepPaymentToCheck(record) {
+        if (record.jobId === 'bad-list') throw new Error('unreadable');
+        if (record.jobId === 'full') return false;
+        listed.push(record);
+        return true;
+      },
+    }, inspectPayment(job) {
+      inspected.push(job);
+      if (job === 'bad-wire') throw new Error('unreadable');
+      return { state: ['none', 'pending', 'ended'].includes(job) ? job : 'completed' };
+    } });
+    assert.deepEqual(inspected, orders.slice(2));
+    assert.deepEqual(listed, [{ jobId: 'missing', txHash: 'missing'.padStart(64, '0'), code: 'delivery-record-missing' }]);
+    for (const job of orders.slice(1, 5)) assert.ok(lines.some(line => line.includes(job)));
+  });
+
+  test('the startup pass yields to a stop request during a long run of delivered orders', async (t) => {
+    const db = new Database(':memory:');
+    t.after(() => db.close());
+    db.exec('CREATE TABLE kit_payment_transactions (tx TEXT PRIMARY KEY, jobId TEXT)');
+    const add = db.prepare('INSERT INTO kit_payment_transactions VALUES (?, ?)');
+    for (let i = 0; i < 1000; i++) add.run(String(i), String(i));
+    let read = 0, stopped = false;
+    setImmediate(() => { stopped = true; });
+    await reviewMissingDeliveries({ db, stopped: () => stopped, agent: { hasRestoredDelivery() { read++; return true; } } });
+    assert.ok(read > 0 && read < 1000);
+    assert.equal(db.inTransaction, false);
+  });
 
   test('on the payments route only a finished delivery is stored as completed, whatever payment work is retained', () => {
     const { endAfter } = SELLER_EFFECT_ROUTES[PATHS.payments];
@@ -312,5 +409,30 @@ else {
     assert.deepEqual(attempts(w), [{ status: 200 }]);
     assert.deepEqual(w.effects(), ONE_OF_EACH);
     assert.equal(placeOf(w.native.dataDirectory, w.s.jobId), 'released');
+    await w.restart();
+    assert.equal(fs.existsSync(join(w.native.dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY)), false);
+    assert.deepEqual(w.effects(), ONE_OF_EACH);
+  });
+
+  test('the earlier payment checkpoint without deliveryEvidenceRecord still has its delivery on restart', async (t) => {
+    const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+    const w = await nativePaymentWorld(t), p = await w.purchase();
+    assert.equal((await p.send(p.pay())).body.status, 'payment-evidenced');
+    await w.workWithout(p, 'deliveryEvidenceRecord');
+    assert.ok(sessionOf(w.dataDirectory, p.jobId).deliveryReady);
+    assert.equal(w.wireState(p).state, 'completed');
+    assert.equal(fs.existsSync(join(w.dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY)), false);
+  });
+
+  test('an order that ended without payment has no review entry on restart', async (t) => {
+    const { nativePaymentWorld } = await import('./helpers/native-payment-wire-fixture.mjs');
+    const ended = new Set(), w = await nativePaymentWorld(t, { contextSessionState: ({ jobId }) => ended.has(jobId) ? 'settle-failed' : null });
+    const p = await w.purchase({ commit: false });
+    ended.add(p.jobId);
+    w.advance(7_200_000);
+    await w.restart();
+    assert.equal(w.closure(p), 'settle-failed');
+    assert.equal(w.snapshot(p).releases, 1);
+    assert.equal(fs.existsSync(join(w.dataDirectory, 'seller', PAYMENTS_TO_CHECK_DIRECTORY)), false);
   });
 }

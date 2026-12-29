@@ -374,6 +374,7 @@ export const WEIGHTS = {
     "seller-delegated-replay.test.mjs": 20,
     "seller-deliverable-pointer.test.mjs": 44,
     "seller-delivery-evidence-retry.test.mjs": 53,
+    "seller-delivery-filing.test.mjs": 2.5,
     "seller-durable-signatures.test.mjs": 2.5,
     "seller-effect-paths.test.mjs": 247,
     "seller-explicit-resume.test.mjs": 4.7,
