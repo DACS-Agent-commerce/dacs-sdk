@@ -105,8 +105,8 @@ function createLease(db) {
         // Keep the iterator private; only package code may finish this statement.
         const statement = db.prepare(`UPDATE ${marker} SET present = present RETURNING present`);
         const iterator = statement.iterate();
-        // Node 22.13.0 and 23.4.0 let a collection finalize a statement that only
-        // its iterator uses, which fails or crashes the next step.
+        // Node 22.13 to 22.15, and Node 23 from 23.4, let a collection finalize a
+        // statement that only its iterator uses, which fails or crashes the next step.
         iteratorStatements.set(iterator, statement);
         if (iterator.next().done) throw new OperationError('purchase_store_transaction_ended', 'purchase transaction ended');
         return iterator;

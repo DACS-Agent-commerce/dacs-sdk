@@ -586,7 +586,7 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
   }
 
   function ownedPurchase(accountId, operationId, token, get = ops.get) {
-    if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId) {
+    if (typeof accountId !== 'string' || !accountId || typeof operationId !== 'string' || !operationId || !operationId.isWellFormed()) {
       throw new OperationError('not_found', 'purchase not found for this account');
     }
     // Public account labels do not authenticate a reader. Reuse the stored,

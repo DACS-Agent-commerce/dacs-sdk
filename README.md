@@ -1065,7 +1065,7 @@ wallet balance, wallet nonce, StorageProgram binding resolution, read-visible
 anchor completion, and cost estimate. Each one's remediation says why, or which
 API to use instead (for example `anchorAndWait` for anchor completion).
 
-With an RPC URL (`--rpc`, `--rpc-file` or `--rpc-env`), the `node.build` check reads the node's `GET /version` (4 KiB
+In online mode, with an RPC URL (`--rpc`, `--rpc-file` or `--rpc-env`), the `node.build` check reads the node's `GET /version` (4 KiB
 limit, 5 second deadline, redirects not followed) and compares its commit with
 the build the SDK's recorded node replies were captured against (the pin ships
 inside the package). It only runs when the RPC URL has no path,

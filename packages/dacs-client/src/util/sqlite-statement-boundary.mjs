@@ -130,8 +130,8 @@ function execute(fn, db, sql) {
     }
   }
 }
-// Node 22.13.0 and 23.4.0 give each iterator its own `next`, which shadows the
-// shared prototype method patched in install(). Wrap that own method, or the
+// Node 22.13 to 22.15, and Node 23 from 23.4, give each iterator its own `next`,
+// which shadows the shared prototype method patched in install(). Wrap that own method, or the
 // step would run without the liveness check and without the writable fence.
 // An own `next` that is not a function cannot be wrapped, so it is refused.
 function guardIteratorSteps(iterator, db, sql) {
@@ -279,8 +279,8 @@ function install(db) {
  * Entry requires query_only=OFF. Nested guards inherit the parent's ON fence.
  * Predicate SQL bypasses recursive checks. Accessor/proxy bindings, SQL callbacks,
  * virtual tables, EXPLAIN and statements prepared before installation are refused.
- * On Node 22.13.0/23.4.0 only iterators created after installation have own next
- * wrapped. The patches stay installed: an own next that cannot be wrapped is
+ * On Node 22.13 to 22.15, and Node 23 from 23.4, iterators have an own next; it
+ * is wrapped only on iterators created after installation. The patches stay installed: an own next that cannot be wrapped is
  * refused when its iterator is created, inside or outside a guard. The other
  * limits above apply only while a guard is active. Captured native writers fail
  * between grants; deliberately clearing the native flag requires a native
