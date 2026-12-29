@@ -786,6 +786,7 @@ for (const reopen of [false, true]) for (const late of LATE_READS) {
 
 for (const [label, late, before] of [
   ['an included status', 'getTxByHash', node => { node.states = ['unknown', 'included']; }],
+  ['a dropped status', 'getTxByHash', node => { node.states = ['unknown', 'dropped']; }],
   ['a refused program of that name', 'program 3', node => { node.others = ['1', '2'].map(n => 'stor-' + n.repeat(40)); }],
   ['a listing in the successor', 'program 1', (node, first) => {
     let reads = 0;
@@ -803,6 +804,38 @@ for (const [label, late, before] of [
   assert.equal(saved().prefix, undefined);
   assert.deepEqual((await turn(s.open())).slice(0, 3), [210, 211, 89]);
 });
+
+for (const listed of [false, true]) {
+  test('a dropped commitment interrupted at the final body read ' + (listed ? 'stays held after a listing' : 'ends once after restart'), async t => {
+    const { s, node, turn, saved, start } = lateDeadline(t, 'getTxByHash');
+    node.states = ['dropped'];
+    await start();
+    node.states = ['dropped', 'dropped'];
+    const full = [210, 211, ...heights(89, 227)];
+    assert.deepEqual(await turn(s.open()), full);
+    assert.deepEqual(node.states, []);
+    assert.equal(s.released(), false);
+    assert.equal(saved().prefix, undefined);
+
+    if (listed) node.listedAt = 110;
+    node.states = ['dropped', 'dropped'];
+    node.calls = [];
+    const blocks = await turn(s.open(), 'none');
+    if (listed) {
+      assert.equal(saved().witness.prefix.listed.number, 110);
+      delete node.listedAt;
+    } else {
+      assert.deepEqual(blocks, full);
+      assert.deepEqual(node.calls.filter(m => m === 'getTransactionStatus' || m === 'getTxByHash'),
+        ['getTransactionStatus', 'getTxByHash', 'getTransactionStatus', 'getTxByHash']);
+    }
+    assert.equal(s.released(), !listed);
+    node.states = ['dropped', 'dropped'];
+    await turn(s.open(), 'none');
+    assert.equal(s.held().state, listed ? 'held' : 'free');
+    assert.equal(s.saved.filter(name => name === 'approval').length, listed ? 0 : 1);
+  });
+}
 
 // The locked proof reads the close and its successor before the scan. Only that first read lists the hash here.
 for (const [size, close] of [['short', 210], ['long', 600]]) for (const [read, at, prefix] of [['successor', close + 1, ''], ['close', close, '0x']]) {
