@@ -43,3 +43,17 @@ for(const postFork of [false,true])test('full byte-budget Deliverable authentica
  const deliveryBinding={version:'1',profile:'dacs-native-delivery-publication/v1',jobId:report.jobId,phase:'deliver-storage-program',phaseIndex:3,listing:report.listing,agreementHash:report.agreementHash,fulfilmentId:'TEST-fulfilment',purchaseAmount:{amount:'1',currency:'DEM'},payloadHash:contentHash(report)};
  const input={logicalAddress:`dacs4:deliverable:${JOB}`,artifact:report,artifactKind:'Deliverable',deliveryBinding};const result=await f.open().publish(input);assert.equal(result.status,'present');assert.equal(await f.open().verifyReceipt({...input,receipt:result.receipt,signedProjection:result.signedProjection,fresh:true}),'valid');
 });
+for(const code of ['journal-key-exists','journal-capacity'])test('only the filed commitment can keep its receipt after '+code,async()=>{
+ const f=await world('FinalityCommitmentRecord');
+ assert.equal((await f.publish(f.open(),JOB)).status,'present');
+ const [key,row]=[...f.journal.rows].find(([,r])=>r.input),saved=structuredClone(row);
+ let filed=false;
+ f.journal.usage=()=>({rows:[{key:'another',archived:true},{key,archived:filed}]});
+ f.journal.put=async target=>{assert.equal(target,key);throw Object.assign(new Error(code),{code});};
+ const read=()=>f.open().read({...row.input,fresh:true});
+ await assert.rejects(read(),{code});
+ filed=true;
+ assert.equal((await read()).status,'present');
+ assert.deepEqual(await f.journal.get(key),saved);
+ assert.equal(f.captured.length,1);
+});
