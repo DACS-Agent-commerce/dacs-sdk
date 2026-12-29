@@ -721,8 +721,9 @@ async function confirmedDelivery(t, afterSave) {
   return { c, tx, rows, scope, grants, interrupt };
 }
 
-async function countedDelivery(t, afterSave) {
-  const { c, tx, rows, scope, grants, interrupt } = await confirmedDelivery(t, afterSave);
+async function countedDelivery(t) {
+  const delivery = await confirmedDelivery(t);
+  const { c, tx, rows, interrupt } = delivery;
   // A saved dispatch-withheld rules out timed recovery. Restart at the cut before that record commits.
   cutAppend(c, 'dispatch-withheld');
   await interrupt();
@@ -737,6 +738,32 @@ async function countedDelivery(t, afterSave) {
   };
   assert.equal(await reasonOf(c.world, tx), 'not_sent_again');
   c.stopped = false;
+  return restartCountedDelivery(delivery, history);
+}
+
+// The saved journal of a seller before 94819b6ed. Recovery used to count before noticing that dispatch
+// was withheld while it waited. Today's seller rechecks history under the lane lock before counting.
+async function savedWithheldDelivery(t, afterSave) {
+  const delivery = await confirmedDelivery(t, afterSave);
+  const { c, tx, rows, scope, interrupt } = delivery;
+  await interrupt();
+  const records = await c.records(tx), history = records.map(record => record.state);
+  assert.deepEqual(history, ['signed', 'confirm-started', 'confirm-acknowledged', 'signed', 'dispatch-started', 'dispatch-withheld']);
+  assert.deepEqual(records.at(-1), { ...records.at(-2), state: 'dispatch-withheld', cause: { code: 'writes_stopped' } });
+  const [intent, lane] = await rows();
+  assert.deepEqual(intent, lane);
+  assert.deepEqual([intent.stage, intent.storageWriteTries], ['broadcast-started', { count: 0, lastAt: NOW }]);
+  const counted = { ...intent, storageWriteTries: { count: intent.storageWriteTries.count + 1, lastAt: NOW + c.elapsedMs } };
+  await c.journal.withWalletLock(scope.lane, async () => {
+    await c.journal.put(intentKey(tx), counted);
+    await c.journal.put(scope.lane, counted);
+  });
+  const restarted = await restartCountedDelivery(delivery, history);
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
+  return restarted;
+}
+
+async function restartCountedDelivery({ c, tx, rows, scope, grants }, history) {
   c.restart();
   c.elapsedMs += GAP;
   c.answer = message => message === 'getNetworkInfo' ? envelope(200, releaseNetworkInfo(), null) : undefined;
@@ -745,7 +772,6 @@ async function countedDelivery(t, afterSave) {
   assert.deepEqual([intent.stage, intent.storageWriteTries], ['broadcast-started', { count: 1, lastAt: NOW + GAP }]);
   assert.deepEqual(await c.states(tx), history);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
-  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'never-transmitted');
   const reopen = () => c.world.capability.reopenWithheldBroadcast({
     capability: grants.register({ ...scope, operationClass: 'job-create', currentAuthorization: () => true }),
     signRpc: async message => c.world.wallet.signHex(message),
@@ -756,7 +782,7 @@ async function countedDelivery(t, afterSave) {
 for (const stop of [false, true]) {
   test('a counted Deliverable saves both rows and sends its retained bytes once' + (stop ? ' after a stop at the save and restart' : ''), async t => {
     const saves = [], sent = [];
-    const { c, tx, rows, scope, reopen } = await countedDelivery(t, async (current, key, row) => {
+    const { c, tx, rows, scope, reopen } = await savedWithheldDelivery(t, async (current, key, row) => {
       saves.push({ key, row, pair: await rows() });
       if (stop && saves.length === 1) current.stopped = true;
     });
@@ -792,7 +818,7 @@ for (const stop of [false, true]) {
 }
 
 test('a counted Deliverable with no dispatch answer after the paired save stays held across restart', async t => {
-  const { c, tx, rows, scope, reopen } = await countedDelivery(t, () => { throw new Error('TEST-stop-after-save'); });
+  const { c, tx, rows, scope, reopen } = await savedWithheldDelivery(t, () => { throw new Error('TEST-stop-after-save'); });
   await assert.rejects(reopen(), /TEST-stop-after-save/);
   c.restart();
   c.elapsedMs += DAY;
@@ -806,7 +832,7 @@ test('a counted Deliverable with no dispatch answer after the paired save stays 
 });
 
 test('a single-key save of a counted row keeps its order and a split count holds the Deliverable', async t => {
-  const { c, tx, rows, scope, reopen } = await countedDelivery(t);
+  const { c, tx, rows, scope, reopen } = await savedWithheldDelivery(t);
   const [intent, lane] = await rows();
   const changed = { ...intent, storageWriteTries: { ...intent.storageWriteTries, count: 2 } };
   for (const value of [{ ...changed, storageWriteReopened: true }, changed]) {
@@ -815,6 +841,18 @@ test('a single-key save of a counted row keeps its order and a split count holds
   }
   assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'unavailable');
   await assert.rejects(reopen(), { code: 'outcome_unknown' });
+  assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
+});
+
+test('a counted Deliverable with an interrupted dispatch-withheld record stays held across restart inside the gap', async t => {
+  const { c, tx, rows, scope, reopen } = await countedDelivery(t);
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'earlier-possible');
+  const before = await rows();
+  c.restart();
+  assert.equal((await c.world.capability.reopenEligibility(scope)).status, 'earlier-possible');
+  await assert.rejects(reopen(), { code: 'outcome_unknown' });
+  assert.equal(await reasonOf(c.world, tx), 'resend_not_due');
+  assert.deepEqual(await rows(), before);
   assert.deepEqual(c.calls, { confirmTx: 1, broadcastTx: 0 });
 });
 
