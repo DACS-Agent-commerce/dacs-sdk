@@ -11,15 +11,14 @@ export async function readPaymentForCancel(operation, coords, { protocol, closin
   if (outcome === 'history_unavailable') return { ...checked, held: true,
     message: 'The payment history could not be read. The wallet remains held. Retry cancellation when the history is available. Do not pay again.' };
   if (!['execution_failed', 'failure_proof_required'].includes(outcome) || checked.operation.status !== 'payment_uncertain') return checked;
-  await assertBoundDomain(checked.operation, undefined, closing);
-  const readStore = closing ? storeCall : (run) => run();
-  const { id, terms } = operation, hash = coords.reportedTxHash, saved = readStore(() => coordinates.get(id));
+  await assertBoundDomain(checked.operation, undefined, true);
+  const { id, terms } = operation, hash = coords.reportedTxHash, saved = storeCall(() => coordinates.get(id));
   const own = saved?.reportedTxHash === hash && !saved.verifiedAt && saved.payloadHash === coords.payloadHash
     && saved.observation?.txHash === hash && saved.observation.txStatus === 'failed'
     && saved.observation.txNonce === saved.expectedNonce && saved.observation.slotConsumed === false
     && saved.from === terms.buyer.wallet && saved.target === terms.seller.payee
     && saved.amountOs === terms.price.amountOs && saved.network === terms.network
-    && !readStore(() => namedElsewhere.get({ id, hash }));
+    && !storeCall(() => namedElsewhere.get({ id, hash }));
   if (!own) return { ...checked, held: true };
   const snapshot = canonicalize(saved);
   const failed = await duringPaymentClose(closing, () => protocol?.nativePaymentFailed?.(checked.operation, saved));
