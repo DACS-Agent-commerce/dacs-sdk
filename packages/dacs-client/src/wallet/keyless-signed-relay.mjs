@@ -66,6 +66,10 @@ function assertNotStopped(stopped) {
  * rejects `not_issued` for a confirmation alone; to try again when no broadcast was issued, have the wallet sign new bytes. `close()` drains
  * calls in flight; later calls reject `transport_closed`.
  *
+ * A broadcast may also supply `onConnectionReleased({ operationId, leaseId, address, hash, connection })` beside `currentAuthorization`.
+ * After an exact mempool acknowledgement it runs once when the last user has released the owner fence. Match the lease and the
+ * connection generation (`connection.connectionId`) to this call's holder. Inclusion and readback may still be pending.
+ *
  * Rejects at construction with TypeError(admission_required | admission_input_untrusted | keyless_relay_options_invalid |
  * keyless_relay_fee_ceiling_invalid | keyless_relay_stop_invalid | keyless_relay_owner_invalid | keyless_relay_journal_invalid) and
  * OperationError(runtime_unsupported | profile_not_admitted (cause kept) | tp1_local_binding_changed). A call rejects
@@ -84,8 +88,11 @@ export async function createKeylessSignedRelayTransport(options) {
     async rpc(body, headers, ...relay) {
       if (isPreparationRead(body, relay)) return held.rpc(body, headers);
       const [authorization] = relay;
-      relayPassContext(authorization);
-      return held.rpc(body, headers, { currentAuthorization: () => { assertNotStopped(stopped); return authorization.currentAuthorization(); } });
+      const { onConnectionReleased } = relayPassContext(authorization);
+      return held.rpc(body, headers, {
+        currentAuthorization: () => { assertNotStopped(stopped); return authorization.currentAuthorization(); },
+        ...(onConnectionReleased && { onConnectionReleased }),
+      });
     },
     async close() { await inner.close(); },
   });

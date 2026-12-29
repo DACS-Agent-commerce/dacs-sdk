@@ -26,7 +26,7 @@ import { closingVersion } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
 import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, nativeWalletLaneKey } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
-import { assertCurrentAuthorization, currentPassContext, insideEffectPass, runInPassContext } from './pass-context.mjs';
+import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
 import { wasNotSent, saveBroadcastRows } from './not-sent-refusal.mjs';
 import { signerReservationKey } from './signer-reservation.mjs';
@@ -959,7 +959,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     clearTimeout(lease.expiryTimer);
     try { if (released && lease.transfer) await writeClaims(lease.address,(claims) => claims.filter((c) => c.leaseId !== lease.id)); }
     catch { /* fail closed: the claim stays */ }
-    finally { await lease.fence.release(); }
+    finally {
+      // Only the last user reaches here, even if a different call finishes after the broadcast.
+      const { fence } = lease;
+      await fence.release();
+      fence.notifyReleased?.();
+    }
   };
   // A wallet's explicit release, or the end of its broadcast, never frees the
   // fence under another running confirm or broadcast: the lease refuses new
@@ -1216,8 +1221,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const hold = await boundary.holdFence({ operationId, lane:lane(address), kind:'native', paidWrite:true, debitOs:'0', pinVersion:pinned.pinVersion });
     try {
       signal?.throwIfAborted();
-      const saved = await (signal ? settleOnAbort(context(),signal) : context());
-      return { hold, context:saved, release:() => hold.release() };
+      const current = await (signal ? settleOnAbort(context(),signal) : context());
+      const saved = Object.freeze(Object.fromEntries(CONTEXT.map(key => [key, current[key]])));
+      return { hold, context:saved, release:() => hold.release(), notifyReleased:null };
     }
     catch (error) { await hold.release().catch(() => {}); throw error; }
   };
@@ -2210,7 +2216,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const artifact={ ...operationOf(l,tx),artifactHash:sha(JSON.stringify(tx)) };
       const retained=await retainedConfirmation(artifact);
       if(JSON.stringify(call.data) !== JSON.stringify(retained?.confirmation)) fail('native_confirmation_required','the retained node confirmation, gas included, is required');
-      let accepted;
+      let accepted, dispatched;
       try {
         // A node fee view other than the signed fees is refused before any lane or dispatch record; the lease ends.
         if(!feeViewIsSigned(retained.gasOperation,tx.content.transaction_fee)) fail('fee_view_mismatch',TRANSFER_REFUSALS.fee_view_mismatch);
@@ -2293,7 +2299,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // the run before readback; the acknowledgement stays recorded and the bytes are never sent again.
             const listingCreate=create && tx.content.data?.[1]?.metadata?.artifactKind==='Listing';
             const postAcknowledgedStop=listingCreate ? (answer) => answer?.result === 200 : undefined;
-            return l.fence.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
+            dispatched=l.fence;
+            return dispatched.hold.run(() => boundary.dispatchPass(artifact,dispatch,{ explicit:true,stage:'dispatch',confirmedDebitOs,authorize:() => assertCurrentAuthorization(pass),postAcknowledgedStop }));
           });
         });
         if (accepted?.result === 200) {
@@ -2301,6 +2308,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             settle=() => { settling.delete(l.address); resolve(); };
           });
           settling.set(l.address,{ done, hash:tx.hash, nonce:tx.content.nonce });
+        }
+        if (Object.hasOwn(pass,'onConnectionReleased') && pass.onConnectionReleased && broadcastTaken(accepted,tx.hash)) {
+          const event=Object.freeze({ operationId:artifact.operationId, leaseId:l.id, address:l.address, hash:tx.hash, connection:dispatched.context });
+          dispatched.notifyReleased=() => notifyConnectionReleased(pass,event);
         }
       } finally { l.broadcastEnded=l.releaseRequested=true; await release(); } // the lane journal holds whatever was sent
       // The connection is free from here on, or once the last other call under this lease ends: the wait for the block only reads, each
@@ -2310,7 +2321,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           for (let polls = Math.ceil(inclusionWaitMs / inclusionPollMs); !closed && polls > 0 && monotonicNow()<deadline; polls--) {
             let status;
             try {
-              if (!sameContext(await context(),l.fence.context)) break;
+              if (!sameContext(await context(),dispatched.context)) break;
               status = await readStatus(tx.hash);
             } catch { break; }
             if (verifiedInclusion(status)) {
@@ -2319,8 +2330,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
                 // Bind the proof to the connection it is read on: capture the
                 // context before the reads (still the one of the lease) and
                 // keep the proof only if that connection is current after them.
-                const observedContext=await context();
-                if(!sameContext(observedContext,l.fence.context)) fail('connection_changed','the fenced connection changed before the inclusion proof');
+                const observedContext=dispatched.context;
+                if(!sameContext(await context(),observedContext)) fail('connection_changed','the fenced connection changed before the inclusion proof');
                 const proofStarted=monotonicNow(),issued=await journal.get(intent(tx.hash));
                 const binding=await makeBinder().recover(issued.networkBinding);
                 const receipt=await inclusionReceipt(tx.content.from,tx.hash,issued,binding,status);

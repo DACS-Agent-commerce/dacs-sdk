@@ -36,13 +36,24 @@ export function passContext({ operationClass = null, operationId, currentAuthori
 /**
  * Creates the context of a relayed send from `{ currentAuthorization }`, a synchronous function that returns `true`
  * while the relay's authority is current and throws its cause otherwise. It has no operation id, so a lease keeps its own.
- * Throws `TypeError('relay_authorization_invalid')` unless `options` is a plain object whose only member is that function.
+ * The optional `onConnectionReleased` observes this call's broadcast fence. Both must be own data functions.
+ * Throws `TypeError('relay_authorization_invalid')` on any other shape.
  */
 export function relayPassContext(options) {
   const plain = options !== null && typeof options === 'object' && Object.getPrototypeOf(options) === Object.prototype;
   const own = plain ? Reflect.ownKeys(options) : [];
-  if (own.length !== 1 || own[0] !== 'currentAuthorization' || typeof Object.getOwnPropertyDescriptor(options, 'currentAuthorization').value !== 'function') throw new TypeError('relay_authorization_invalid');
-  return brand({ operationClass: RELAY_CLASS, currentAuthorization: options.currentAuthorization });
+  const check = own.includes('currentAuthorization') && Object.getOwnPropertyDescriptor(options, 'currentAuthorization')?.value;
+  const observe = own.includes('onConnectionReleased');
+  const notify = observe ? Object.getOwnPropertyDescriptor(options, 'onConnectionReleased')?.value : undefined;
+  if (own.length !== (observe ? 2 : 1) || typeof check !== 'function' || (observe && typeof notify !== 'function')) throw new TypeError('relay_authorization_invalid');
+  return brand({ operationClass: RELAY_CLASS, currentAuthorization: check, onConnectionReleased: notify });
+}
+
+// A host observing release runs outside the sending pass. Its answer cannot change the broadcast.
+export function notifyConnectionReleased(pass, event) {
+  const notify = pass.onConnectionReleased;
+  try { stored.exit(() => Promise.resolve(notify(event)).catch(() => {})); }
+  catch { /* a synchronous observer failure is immaterial too */ }
 }
 
 /** Returns true for a context `passContext` made, false for anything else. */

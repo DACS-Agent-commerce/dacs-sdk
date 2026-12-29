@@ -22,6 +22,7 @@ const READBACK_PHASE = 'readback';
  * `rpc(body, headers, { currentAuthorization }?)` takes an optional relay check: a synchronous function that returns `true` while the relay's authority
  * is current and throws its cause otherwise. The transport runs it as the last check before each node send of that call, after every wait, and sends
  * only when it answered `true`; a throw refuses with the thrown error and any other answer with `context_authorization_refused`. A refusal sends nothing.
+ * The optional `onConnectionReleased` function observes release of this broadcast's fence after a matching mempool acknowledgement.
  * `rpc` rejects `relay_authorization_invalid` (TypeError) for any other option and `relay_authorization_nested` inside another pass. The check is not run for
  * preparation reads or for a confirmation the retained record answers, and it can run twice for one broadcast. Without the option `rpc` runs no relay check,
  * and the other members (`walletBinding`, `recoverStorageWrite`, `cancelNativeTransfer`) never take one.
