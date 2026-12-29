@@ -7,11 +7,17 @@ import { test } from 'node:test';
 import { rebuildDemosSignedTransaction } from '@kynesyslabs/dacs';
 import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { signatureDomainPrefix } from '../src/dacs/transaction-signature-domain.mjs';
-import { provenUsedNumberContent } from '../src/wallet/used-number-proof.mjs';
+import * as proofs from '../src/wallet/used-number-proof.mjs';
 import { networkIdentityRecord } from '../src/util/network-selection.mjs';
 import { proveOtherTransaction } from '../src/wallet/create-end.mjs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
+
+const { provenUsedNumberContent } = proofs;
+
+test('the account number reader has no alternative transaction end proof', () => {
+  assert.equal(Object.hasOwn(proofs, 'proveOtherTransaction'), false);
+});
 
 const fixture = (path) => JSON.parse(readFileSync(new URL(`../../../test/${path}`, import.meta.url), 'utf8'));
 const recorded = (name) => fixture(`substrate/fixtures/demos-node-replies/transactions/${name}.json`);

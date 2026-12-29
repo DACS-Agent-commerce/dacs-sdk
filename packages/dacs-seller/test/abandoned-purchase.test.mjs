@@ -33,6 +33,20 @@ function reader({ states = {}, deadline = AGREEMENT_DEADLINE, readDeadline = () 
 }
 const read = (options) => reader(options).state({ jobId: JOB });
 
+test('a paid order committed on signature can retire with no ordinary commitment attempt', () => {
+  const states = { [proposals]: 'completed', [commitmentSignature]: 'completed', [payments]: 'completed' };
+  const paid = { states, row: { contextOutcome: 'success' }, retainsCommitmentWork: true, holdsPayment: true };
+  assert.equal(read(paid), 'finalised');
+  assert.equal(read({ ...paid, holdsPayment: false }), null);
+  assert.equal(read({ ...paid, clock: ADMITTED_AT + ABANDONED_PURCHASE_MS - 1 }), null);
+  for (const path of [proposals, commitments, commitmentSignature, payments]) {
+    for (const state of ['pending', 'ended', 'closed', 'unknown']) {
+      assert.equal(read({ ...paid, states: { ...states, [path]: state } }), null);
+    }
+  }
+  assert.equal(read({ ...paid, states: { ...states, [commitments]: 'completed' } }), 'finalised');
+});
+
 test('the default reader waits for a successful admission, a retained order and a final payment step', () => {
   const states = { [proposals]: 'completed', [commitments]: 'completed', [payments]: 'completed' };
   const paid = { states, row: { contextOutcome: 'success' }, retainsCommitmentWork: true, holdsPayment: true, clock: LONG_AFTER };
