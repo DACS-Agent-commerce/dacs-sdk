@@ -543,6 +543,42 @@ for (const late of [false, true]) {
   });
 }
 
+test('a late buyer sees the host save error after a ready lookup and can recheck without paying again', async t => {
+  let publish = false;
+  const capabilities = built => ({ ...built, artifactAnchor: { ...built.artifactAnchor, publish(input) {
+    if (!publish && input.artifactKind === 'SettlementEvidence') throw new Error('TEST awaiting publication');
+    return built.artifactAnchor.publish(input);
+  } } });
+  const { b, p, minute } = await committedPurchase(t, { world: { paidHost: { capabilities } } });
+  minute(3);
+  await b.handOff(p);
+  const txHash = b.buyerPays(p);
+  b.gate(PAYMENTS, 'lose-answer');
+  await p.call('reportWalletResult', { txHash });
+  const held = { ...ONE_OF_EACH, deliveryEvidence: 0 };
+  assert.deepEqual(effectsOf(b, p), held);
+  assert.ok(!protocolOf(b, p).delivery);
+
+  minute(31);
+  const signatures = b.signatures(), before = paymentHeaders(b).length;
+  const cause = Object.assign(new Error('TEST host refused the save'), { name: 'SellerHttpsConnectorError', causeCode: 'network' });
+  b.failWrites(({ event }) => { if (event === 'protocol_payment_progress') throw cause; });
+  try { await p.call('protocolRecheck'); } finally { b.failWrites(null); }
+  assert.deepEqual(paymentHeaders(b).slice(before).map(headers => headers['x-dacs-replay-only']), ['1', undefined]);
+  const lookup = b.relayed(PAYMENTS).at(-2).answer;
+  assert.equal(JSON.parse(lookup.body).result.answer.delivery.evidencePublication, 'held-readback-only');
+  assert.match(protocolOf(b, p).attempts.at(-1).reason, /TEST host refused the save/);
+  assert.ok(!protocolOf(b, p).delivery);
+  assert.deepEqual(effectsOf(b, p), held);
+
+  publish = true;
+  b.advanceBoth(REASK_GAP_MS);
+  await recheck(b, p);
+  assertReceiptHeld(b, p);
+  assert.equal(payloadOf(savedReport(b)).txHash, txHash);
+  assert.equal(b.signatures(), signatures);
+});
+
 test('a late lookup supplies the ready delivery for readback when the report is refused', async () => {
   const { reportLate } = await import('../src/dacs/late-payment.mjs');
   const payload = { jobId: 'job', txHash: 'ab'.repeat(32) }, requestId = 'report', calls = [];
