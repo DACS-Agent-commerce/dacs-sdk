@@ -26,7 +26,7 @@ export async function unsignedRequest(plan, journal, sourceCapability, requestHa
   for (const store of new Set([journal, sourceCapability.journal])) {
     // Both the live journal and the wallet's saved Map of rows use one snapshot for the two checks.
     const rows = [...await store.entries()], snapshot = { entries: () => rows };
-    for await (const record of signedCreateRecords({ journal: snapshot, sourceCapability: { journal: snapshot } }, plan.owner)) {
+    for await (const record of signedCreateRecords({ journal: snapshot, sourceCapability: { journal: snapshot, pins: sourceCapability.pins } }, plan.owner)) {
       if (namesAddress(signedTransactionOf(record), plan)) return false;
     }
     for (const [, row] of rows) {
