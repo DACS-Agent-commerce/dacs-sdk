@@ -5,7 +5,8 @@ import { findIssuedNativeTransfer, isNonPayingConsumer, readBackOtherSigned, uni
 import { readIssuedRows } from '../devnet-demo/payment-attribution.mjs';
 import { nativeTransferTerms, nativeWalletLaneKey } from '../wallet/devnet-native-transport.mjs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS, heldReason } from '../wallet/storage-write-fate.mjs';
-import { closedEnd } from '../wallet/native-dispatch-history.mjs';
+import { closedEnd, withheldRow } from '../wallet/native-dispatch-history.mjs';
+import { lastRunBlock } from '../wallet/reference-block-window.mjs';
 import { fullWindow } from '../wallet/create-end.mjs';
 import { usesNativeAgreementPayment } from './native-agreement-payment-consumer.mjs';
 
@@ -24,6 +25,12 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     return retainedRows(accountId, id).proof;
   }
 
+  async function reached(height) {
+    if (!Number.isSafeInteger(height)) return false;
+    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
+    return reply.result === 200 && Number.isSafeInteger(reply.response) && reply.response >= height;
+  }
+
   async function read(operation, coords, status) {
     if (!source || !nativePayment || !usesNativeAgreementPayment(operation) || !operation.state.protocol.nativePaymentLaneIssued
         || canonicalize(operation.terms.protocol.transportBinding) !== canonicalize(source.transportBinding)) return null;
@@ -33,10 +40,14 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
     const intent = await source.journal.get(`devnet/native-transfer/${hash}`);
     const content = intent?.signedTransaction?.content;
     if (!Number.isSafeInteger(content?.reference_block) || content.type !== 'native' || content.from !== address
-        || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)
-        || (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined)) return null;
+        || content.nonce !== coords.expectedNonce || !['broadcast-started', 'broadcast-answered', 'broadcast-accepted', 'failed'].includes(intent.stage)) return null;
     const terms = nativeTransferTerms(content);
     if (terms.payer !== address || terms.to !== coords.target || terms.amountOs !== coords.amountOs) return null;
+    if (intent.stage === 'failed' && !closedEnd(intent) && intent.failure?.supersededByHash === undefined) {
+      if (!withheldRow(intent) || intent.hash !== hash || intent.signedTransaction.hash !== hash || status !== 'not-found') return null;
+      // Repair may have just saved the withheld lane. Read it back again only once the wallet can start closing it.
+      if (!intent.closing && !await reached(lastRunBlock(content.reference_block, intent.storageWriteReferenceBlock))) return null;
+    }
     // Check an earlier payment reference before readback can replace the failure row.
     const other = intent.failure?.supersededByHash;
     const pending = { pending: true };
@@ -58,9 +69,8 @@ export function paymentWindow(context, { retainedRows, coordinates, ops, namedEl
         || result.neverExecuted !== true) return { ...pending, reason: heldReason(result) };
     const block = await closingBlock(source, coords);
     if (!block) return pending;
-    const reply = await source.readRpc('/', { method: 'nodeCall', params: [{ message: 'getLastBlockNumber', data: {} }] });
     const last = block.number + EXECUTION_WINDOW_BLOCKS + SAFETY_MARGIN_BLOCKS;
-    if (!Number.isSafeInteger(last) || reply.result !== 200 || !Number.isSafeInteger(reply.response) || reply.response < last) return pending;
+    if (!await reached(last)) return pending;
     if (!othersEnded) return pending;
     return { snapshot };
   }
