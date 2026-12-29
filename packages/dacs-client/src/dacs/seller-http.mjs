@@ -121,7 +121,7 @@ function localRefusalOf(error) {
 const SELLER_OPERATOR_MESSAGE = 'the seller reports this operation is unresolved and needs the seller operator; it is not retried automatically';
 const UNAVAILABLE_ANSWER_MESSAGE = 'seller agent response is unavailable or unauthenticated; the operation outcome may be unknown';
 const { RESULT, PROGRESS, DEFINITE, FAILED_BOOTSTRAP, SUSPENDED } = SELLER_ANSWER_CLASS;
-const statusCause = (status) => (status >= 500 && status <= 599 ? 'status-5xx' : status >= 400 && status < 500 ? 'status-4xx' : 'other');
+export const statusCause = (status) => (status >= 500 && status <= 599 ? 'status-5xx' : status >= 400 && status < 500 ? 'status-4xx' : 'other');
 /** The suspension cause of a seller CREATE the seller withheld: only an explicit resume with a scoped proof continues it. */
 export const EXPLICIT_RESUME_REQUIRED = 'explicit_resume_required';
 /** The error of a delegated payment the seller withheld with its signed 503 `seller_stopped`, classified as `answerOrError` classifies it. */
