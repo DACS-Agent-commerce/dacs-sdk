@@ -13,7 +13,7 @@ import { canonicalize, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, isWirePayload, wireEnvelopeSigningBytes } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { addressForClaim, claimForAddress, decodeSignature } from './demos-claims.mjs';
-import { deepFreeze } from './seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash, sellerStoreInternals } from './seller-transport-auth.mjs';
 
 const ENCRYPTION_KEY_BYTES = 32;

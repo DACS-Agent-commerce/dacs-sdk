@@ -11,7 +11,7 @@ import { AGREEMENT_CONTEXT_SOURCE } from './agreement-context-consumer.mjs';
 import { DEM_RAIL, canonicalize, purchaseSupport, verifyComponent } from './listing.mjs';
 import { inlineDeliverySizeProblem } from './inline-delivery.mjs';
 import { listingPin } from './purchase-protocol.mjs';
-import { deepFreeze } from './seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { refusalMessage } from './seller-http.mjs';
 import { openWireRequest } from './seller-wire-requests.mjs';

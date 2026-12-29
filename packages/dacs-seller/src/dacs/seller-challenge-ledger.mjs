@@ -8,6 +8,7 @@ import { canonicalize, identityBundleHash, isCanonicalClaimReference, isCanonica
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS, sessionAdmissionProblem } from './session-admission.mjs';
 import { SellerTransportError, TERMINAL_CONTEXT_STATES } from './seller-transport-auth.mjs';
+import { deepFreeze, isRecord } from '../util/plain-values.mjs';
 
 const CHALLENGE_WINDOW_MS = 3_600_000;
 /** The ledger's limits and their defaults; `limits` may override any of these names. */
@@ -21,7 +22,6 @@ const HASH = /^[0-9a-f]{64}$/;
 
 const isHash = (value) => typeof value === 'string' && HASH.test(value);
 const isUint = (value) => Number.isSafeInteger(value) && value >= 0;
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const hasExactKeys = (value, sortedKeys) => isRecord(value) && Object.keys(value).sort().join() === sortedKeys.join();
 const fail = (code, status = 409) => { throw new SellerTransportError(code, status); };
 const refused = (code, status = 409, cause) => Object.freeze({ kind: 'refused', code, status, ...(cause === undefined ? {} : { cause }) });
@@ -30,11 +30,6 @@ const ownerText = (owner) => (isRecord(owner) && typeof owner.generation === 'st
   ? JSON.stringify({ generation: owner.generation, attemptId: owner.attemptId }) : null);
 // A stored column that cannot be read back never matches or answers anything.
 const parseColumn = (text) => { try { return text === null ? null : JSON.parse(text); } catch { return null; } };
-
-export function deepFreeze(value) {
-  if (value !== null && typeof value === 'object') Object.values(value).forEach(deepFreeze);
-  return Object.freeze(value);
-}
 
 // No asynchronous work may run inside SQLite: a promise is refused, and a rejected one is handled.
 function requireSynchronous(value, name) {

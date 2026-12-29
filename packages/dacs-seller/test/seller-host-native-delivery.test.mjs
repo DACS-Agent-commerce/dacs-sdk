@@ -46,6 +46,7 @@ import { SELLER_REQUIREMENT } from '../src/devnet-demo/agreement-context.mjs';
 import { createNodeChainReaders } from '../src/devnet-demo/node-chain-readers.mjs';
 import { sdkRegeneratesSignedCreate } from './helpers/payment-evidence-wallet-sdk.mjs';
 import { hostJobCapacityTests } from './helpers/host-job-capacity-cases.mjs';
+import { demToOs, identityFor } from './helpers/party-identity.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
 
 // A paid order that has healed reaches delivery: the seller prepares and sends
@@ -59,13 +60,8 @@ const NATIVE_FLOW_TIMEOUT_MS=60_000;
 const NATIVE_RECOVERY_TIMEOUT_MS=120_000;
 const RPC = 'http://127.0.0.1:9/';
 const clone = (value) => structuredClone(value);
-const demToOs = (amount) => { const [whole, fraction = ''] = amount.split('.'); return (BigInt(whole) * 10n ** 9n + BigInt(fraction.padEnd(9, '0'))).toString(); };
 
 function key(tag){const wallet=testWallet(tag);return{...wallet,sign:wallet.signBytes,signWallet:message=>'0x'+wallet.signBytes(Buffer.from(message)).toString('hex')};}
-const identityFor = (party, presentedAt, sessionSeed = 'host-native-delivery') => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed });
-  return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
-};
 
 // One Demos node: confirmed blocks bound to the fixture chain identity, native
 // DEM transfers, signed storage CREATEs and the name index over them.
@@ -263,7 +259,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const clock = () => Math.max(wallTime, node.latestBlockMs());
   const advance = (milliseconds) => { wallTime = clock() + milliseconds; advancedMs += milliseconds; };
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey,now:clock });
-  const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, now - 1000), displayName: 'Native host seller', publicEndpoint: 'https://seller.invalid',
+  const draft = seller.buildListingDraft({ identityBundle: identityFor(sellerKey, now - 1000, 'host-native-delivery'), displayName: 'Native host seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'host-native-delivery', listingVersion: 1, title: 'Native host report', description: 'Payment evidence to delivery through the standalone host.',
     category: 'services.market-report', tags: ['native'], priceDem: '2.5', notBefore: now - 60000, ...(deadlineSecAfterCommit === undefined ? {} : { deadlineSecAfterCommit }) });
   if (buyerRequirement) draft.buyerRequirement = clone(buyerRequirement);
@@ -1365,7 +1361,8 @@ test('a transfer that stops verifying while the wallet reads the account nonce s
   w.faults.readAccountNonce.push(async () => { stopped = true; w.node.faults.transactionDown = (hash) => plain(hash) === plain(tx); });
   const answer = await p.claim(tx);
   assert.ok(stopped, 'the wallet read the account nonce after the transfer was verified');
-  assert.notEqual(answer.status, 'payment-evidenced', shown(answer));
+  assert.equal(answer.status, 'held', shown(answer));
+  assert.equal(answer.anchorError?.code, 'outcome_unknown', shown(answer));
   assert.equal(w.effects.broadcast.length, 1, `no payment evidence is sent once the transfer no longer verifies; the claim answered ${shown(answer)}`);
   assert.equal(w.createsAt(address), 0, 'no payment evidence CREATE lands once the transfer no longer verifies');
 });
@@ -3209,14 +3206,13 @@ const resumeWithPendingCommitment = async (t, beforeResendCheck) => {
 };
 
 test('a pending commitment CREATE is sent again once, through the seller-state check asked right before the resend', async t => {
-  let sentBeforeCheck = null;
-  const { w, p } = await resumeWithPendingCommitment(t, (world, purchase) => { sentBeforeCheck = commitmentResends(world, purchase); });
-  assert.equal(sentBeforeCheck, 0, 'nothing was sent before the check');
+  const { w, p } = await resumeWithPendingCommitment(t, () => {});
   assert.equal(commitmentResends(w, p), 1);
+  assert.equal(w.createsAt(core.finalityCommitmentAddress(p.jobId)), 1, 'the node holds one commitment CREATE');
 });
 
 test('a pending commitment CREATE is not sent again once the seller-state check, asked right before the resend, fails', async t => {
-  const { w, p } = await resumeWithPendingCommitment(t, (world, purchase) => world.loseJobLock(purchase.jobId));
+  const { w, p } = await resumeWithPendingCommitment(t, (current, purchase) => current.loseJobLock(purchase.jobId));
   assert.equal(commitmentResends(w, p), 0, 'a failed check sends nothing');
 });
 

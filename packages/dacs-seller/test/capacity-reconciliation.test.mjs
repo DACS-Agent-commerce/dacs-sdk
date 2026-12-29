@@ -1,7 +1,7 @@
 // Startup reconciliation of the accounting store with the real wire journal: a charge cut before, inside or after its journal steps,
 // a slot whose operation completed before its return, a terminal purchase, and a journal whose nonce keys do not match the rows.
 // The store, the purchase capacity, the reservation coordinator and the journal are real; a request is cut by failing its reserve step.
-// The purchase is the card fixture: `maxRecords` 100, one allocation of four routes (68 units), the context slot already returned.
+// The purchase holds one allocation of four routes (68 units) under `maxRecords` 100, with its context slot already returned.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -30,7 +30,7 @@ const cutError = new Error('TEST cut');
 const hash = text => sha256Hex(String(text));
 const labelOf = result => (result === null ? 'unclassified' : result.kind === 'not-published' ? 'not-published' : result.attempt === null ? result.effectState : `${result.effectState}/${result.attempt}`);
 
-// The card fixture on real storage. `restart()` closes and reopens the store, builds the capacity on it (with a new `maxRecords` when
+// That purchase on real storage. `restart()` closes and reopens the store, builds the capacity on it (with a new `maxRecords` when
 // given) and runs the reconciliation, as host startup does. `fillers` are completed accounting rows of other work that still count.
 async function purchase(t, { maxRecords = 100, fillers = 33, commitOnSignature = false } = {}) {
   const control = { state: () => null }, f = await accountingFixture(t, { leaveCapacityToTest: true, contextSessionState: input => control.state(input) });

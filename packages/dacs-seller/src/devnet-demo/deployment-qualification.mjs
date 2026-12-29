@@ -8,7 +8,7 @@ import { activeRig } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork, selectedNodeEndpoint, selectedRig, TP1_APPROVED_IDENTITY_RECORD } from '@kynesyslabs/dacs/wire';
 import { tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
 import { isDevnetDemoTransport, isQualificationObserverSource } from '../dacs/devnet-source.mjs';
-import { deepFreeze } from '../dacs/seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { OperationError } from '../operations.mjs';
 import { boundedResolutionValue, isResolverDeadline, resolveWithDeadline } from '../util/bounded-resolution.mjs';
 import { deploymentEvidenceProblem, verifyDeploymentRecord } from './deployment-record-verifier.mjs';
