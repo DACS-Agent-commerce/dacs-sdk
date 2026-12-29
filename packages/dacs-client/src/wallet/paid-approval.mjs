@@ -3,6 +3,7 @@
 // `wallet.request` inside the pass spends: the wallet's approval callback and its final signature check compare against the prepared copies.
 // A keystore send without a valid permit is refused before anything is signed or sent. Internal: `node-wallet-session.mjs` binds it.
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { setTimeout as delay } from 'node:timers/promises';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
 import { OperationError } from '../client-errors.mjs';
@@ -28,6 +29,7 @@ const REFUSALS = Object.freeze({
   'write-fee-cap': 'the finalized CREATE fee is unreadable or the debit is above the session ceiling',
   create_number_held: 'An earlier CREATE holds this wallet number. Check its status or use retireUnsentAgreementPlan on the ended purchase before approving another write.',
   paid_approval_required: 'a keystore paid write needs a one-use approval of its prepared content; nothing was signed or sent',
+  paid_approval_not_taken: 'A node read failed. The wallet did not take this request and the permit never reached the transaction key. Prepare a new approval.',
   paid_approval_used: 'This approval was already used. The outcome is open. Check the original purchase before any further action.',
   paid_approval_stale: 'a value of this write changed since the preview, prepare and approve a new preview',
   paid_approval_expired: 'the time for this approval is over, nothing was signed; prepare and approve a new preview',
@@ -110,6 +112,29 @@ async function refuseUncertainLanes({ transport, anchorJournal, address, create 
 }
 
 const isHeight = value => Number.isSafeInteger(value) && value >= 0;
+const readNonce = (transport, address) => nodeValue(transport, 'getAddressNonce', { address }, isHeight);
+const readFees = transport => nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
+const readHeight = transport => nodeValue(transport, 'getLastBlockNumber', {}, isHeight);
+const inactiveFork = error => error?.code === OS_DENOMINATION_REQUIRED && error.cause === undefined;
+
+// One retry for the whole entry, of the failed read only. No answer supplies a value to the provider or the key gate.
+async function beforeTake(transport, record) {
+  let retried = false;
+  const read = async work => {
+    try { return await work(); } catch (error) {
+      if (retried || inactiveFork(error)) throw error;
+      retried = true;
+      await delay(50);
+      return work();
+    }
+  };
+  const current = await read(() => readActiveSignatureDomain(transport));
+  if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return false;
+  await read(() => readNonce(transport, record.address));
+  await read(() => readFees(transport));
+  await read(() => readHeight(transport));
+  return true;
+}
 
 /** readSigningHead(transport) resolves the block height from one `getLastBlockNumber` over `transport.rpc`, the call and path Demos signs with; else upstream_unavailable. */
 export async function readSigningHead(transport) {
@@ -211,7 +236,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   // the preview's `approvedDomain`, has changed.
   async function readForm(approvedDomain) {
     const form = await readActiveSignatureDomain(transport).catch(error => {
-      throw approvedDomain && error.code === OS_DENOMINATION_REQUIRED && error.cause === undefined ? refusePaid('paid_approval_stale', error) : error;
+      throw approvedDomain && inactiveFork(error) ? refusePaid('paid_approval_stale', error) : error;
     });
     if (approvedDomain && !sameSignatureDomain(form.signatureDomain, approvedDomain)) throw refusePaid('paid_approval_stale');
     return form;
@@ -219,8 +244,8 @@ export function createPaidApproval({ session, transport, transactionTransport, r
   // Reads the node and builds both contents, at the preview and again before the permit, which keeps the preview's own height and signature form.
   async function project({ copy, address, feeCeilingOs, referenceBlock: givenHeight, signatureDomain: approvedDomain }) {
     const binding = await transport.observeBinding();
-    const chainNonce = await nodeValue(transport, 'getAddressNonce', { address }, value => Number.isSafeInteger(value) && value >= 0) + 1;
-    const fee = await nodeValue(transport, 'getNetworkParameters', {}, value => typeof value?.networkFee === 'number' && typeof value?.rpcFee === 'number');
+    const chainNonce = await readNonce(transport, address) + 1;
+    const fee = await readFees(transport);
     const { info, signatureDomain } = await readForm(approvedDomain), window = referenceBlockWindow(info);
     if (window.rule === 'unknown') {
       // The node's own text is shown bounded and quoted, never raw.
@@ -228,7 +253,7 @@ export function createPaidApproval({ session, transport, transactionTransport, r
       throw new EmbeddedWalletError('node_window_unknown', `this wallet does not know the block height rule of node version ${version}, nothing was signed`);
     }
     // The SDK reads the head again at signing; `checkContent` judges the height it chose.
-    const referenceBlock = givenHeight ?? await nodeValue(transport, 'getLastBlockNumber', {}, isHeight);
+    const referenceBlock = givenHeight ?? await readHeight(transport);
     const planned = projectPaidWrite({ request: copy, transaction: copy.params[0], address, binding, fee, postFork: true, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
     // What the planner accepted at the preview and refuses now has changed.
     const { callback, signedContent } = await (givenHeight === undefined ? planned : planned.catch(cause => { throw refusePaid('paid_approval_stale', cause); }));
@@ -284,6 +309,10 @@ export function createPaidApproval({ session, transport, transactionTransport, r
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
     try {
+      try {
+        if (!await beforeTake(transport, record)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
+      } catch (error) { return refusalEnvelope(inactiveFork(error) ? error : refusePaid('paid_approval_not_taken', error), native); }
+      try { refuseExpired(record); } catch (error) { return refusalEnvelope(error, native); }
       const content = JSON.parse(record.signedCanonical);
       if (content.type === 'storageProgram') {
         try { await takeRow(record, anchorJournal, content); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }

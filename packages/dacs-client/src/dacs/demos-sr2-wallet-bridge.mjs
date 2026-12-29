@@ -66,7 +66,7 @@ const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_
   'node_window_unknown', 'paid_approval_stale', 'stale_plan', 'unsupported', 'not_configured', 'wrong_wallet', 'held_for_review']);
 // A direct request needs its own saved key record for answers that can also come after signing.
 const needsRequestProof = code => typeof code === 'string' && (code === 'upstream_unavailable' || code === 'payload_mismatch' || code.startsWith('network_binding_'));
-const needsPermitProof = code => typeof code === 'string' && (code === 'create_number_held' || /^journal[-_]/.test(code));
+const needsPermitProof = code => typeof code === 'string' && (code === 'paid_approval_not_taken' || code === 'create_number_held' || /^journal[-_]/.test(code));
 
 // The refused CREATEs whose proof did not pass in the call that saw the refusal, by journal: plan id -> the call that asks for the whole
 // proof again. Later bridge calls can retry it in this process. After restart the next purchase can retire an ended purchase
