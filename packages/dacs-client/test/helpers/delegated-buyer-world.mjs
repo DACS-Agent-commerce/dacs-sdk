@@ -56,7 +56,7 @@ const { REPLAY_ONLY_HEADER } = await import('../../../dacs-seller/src/dacs/selle
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../../src/dacs/dem-delivery-context-consumer.mjs');
 
 // What a stand-in wallet tells the purchase's claim about the CREATE it is about to send.
-const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
+const claimedCreate = (wanted, pins, { planId, nonce, nativeAddress, feeCeilingOs }) => ({ planId, nonce, nativeAddress, feeCeilingOs, request: { planId, nonce, nativeAddress }, requestHash: sha256Hex(canonicalize({ planId, nonce, nativeAddress })),
   scope: { jobId: wanted.jobId, writer: wanted.writer, logicalAddress: wanted.logicalAddress, agreementHash: wanted.receiptContentHash, envelopeHash: sha256Hex(canonicalize(wanted.artifact)),
     network: pins.network, chainIdentity: pins.chainIdentity } });
 
