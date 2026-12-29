@@ -92,14 +92,15 @@ export const blockAfterPayments = (tx) => (WRITTEN_AFTER_PAYMENT.has(tx.content.
  */
 export function replayNode(stateFile) {
   const saved = stateFile && existsSync(stateFile) ? JSON.parse(readFileSync(stateFile, 'utf8')) : null;
-  // Blocks of the last process, read until this start installs its own rule. A later block stays with its write under any rule.
+  // Blocks of the last process. The worlds' standard rule places new writes only. A rule a test sets places every write,
+  // except one with a later block of its own.
   const node = scriptedNode(), kept = new Map(saved?.blocks), timed = new Map(saved?.timed);
   const laterOf = tx => [...timed].find(([, { hash }]) => hash === tx.hash)?.[0];
   const ownBlock = node.blockOf;
   let blockOf = tx => laterOf(tx) ?? kept.get(tx.hash) ?? ownBlock(tx);
   Object.defineProperty(node, 'blockOf', {
     get: () => blockOf,
-    set: choose => { blockOf = tx => laterOf(tx) ?? choose(tx); },
+    set: choose => { blockOf = tx => laterOf(tx) ?? (choose === blockAfterPayments ? kept.get(tx.hash) : undefined) ?? choose(tx); },
   });
   node.applied = new class extends Map {
     set(hash, tx) {
