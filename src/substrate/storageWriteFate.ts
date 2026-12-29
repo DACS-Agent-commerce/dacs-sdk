@@ -550,15 +550,15 @@ export async function checkStorageWriteFate({
     let parentHash: string | undefined;
     const from = saved?.number ?? first;
     const finalWindow = from === closing.number - 1;
-    // The first 20 links require 21 reads including the starting block. Split them for a serial seller
-    // reader with room for only 20. The wallet lease keeps its original checkpoint spacing of 20 blocks.
+    // The first 20 links take 21 reads. Keep two full batches available to a short wallet retry.
+    const split = !finalWindow && (cache || last - from >= 2 * BLOCKS_AT_ONCE);
     const firstBatch = cache ? BLOCKS_AT_ONCE / 2 + 1 : 1;
     for (let start = from; start <= last;) {
       // Split at closing so a serial reader can save its predecessor even
       // when the remaining window does not fit in this attempt.
       const through = cache && !finalWindow && start <= closing.number ? closing.number : last;
       let count = BLOCKS_AT_ONCE;
-      if (!finalWindow && start - from < BLOCKS_AT_ONCE) {
+      if (split && start - from < BLOCKS_AT_ONCE) {
         count = start === from ? firstBatch : BLOCKS_AT_ONCE + 1 - firstBatch;
       }
       const numbers = Array.from({ length: Math.min(count, through - start + 1) }, (_, index) => start + index);
@@ -725,7 +725,7 @@ export async function checkStorageWriteFate({
     signal.throwIfAborted();
     const historyHash = (value: string) => value.replace(/^0x/i, "").toLowerCase();
     if (rpcEnvelope(reply, 200, (extra: unknown) => extra === null || extra === "") &&
-        Array.isArray(reply.response) && reply.response.length <= limit &&
+        Array.isArray(reply.response) &&
         reply.response.some((row) => isRecord(row) && typeof row.hash === "string" &&
           historyHash(row.hash) === historyHash(hash) && (unknown || row.status !== BODY_FAILED))) {
       throw unproven(`the node contradicts itself: its history names ${hash}, but its status, body and blocks do not show that it ran`);

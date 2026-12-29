@@ -44,7 +44,7 @@ async function setup() {
     version: "1.0.0-rc.33", head: 111, status: { state: "unknown" } as unknown, row: null as unknown,
     proofStatus: undefined as unknown, proofBody: undefined as unknown,
     blocks: [] as number[], listed: -1, posts: 0, changed: -1, gap: -1,
-    onRead: () => {},
+    onRead: (_message: string) => {},
   };
   const noPost = async () => { node.posts++; throw new Error("read only"); };
   Object.assign(adapter.raw, {
@@ -66,8 +66,8 @@ async function setup() {
     getChainIdentityDetails: async () => ({ genesisHash: key.chainIdentity }),
     readGenesisHash: async () => key.chainIdentity,
     requestBoundedJson: async (_url: string, init: RequestInit) => {
-      node.onRead();
       const { message, data } = JSON.parse(String(init.body)).params[0];
+      node.onRead(message);
       if (message === "getNetworkInfo") return ok({ nodeVersion: { version: node.version }, forks: {
         referenceBlockRoom10: { activated: true }, nonceEnforcement: { activated: true, activationHeight: 0 },
       } });
@@ -163,6 +163,30 @@ it("requires the canonical signed envelope and its digest before saving a closin
   assert.deepEqual(node.blocks, []);
   assert.equal(node.posts, 0);
   await lease.release();
+});
+
+it("finishes a short wallet retry in two parallel rounds of block reads", async () => {
+  const { adapter, lease, node, recover } = await setup();
+  await lease.put({ ...record(lease.generation), confirmedReference: 100 });
+  await assert.rejects(recover(), { ...held, message: /after closing block 111/ });
+  node.head = 127;
+  node.blocks = [];
+  let now = 0;
+  const clock = vi.spyOn(performance, "now").mockImplementation(() => now);
+  try {
+    node.onRead = (message) => {
+      const finish = now + (message === "getBlockByNumber" ? 1_000 : 10);
+      queueMicrotask(() => { now = Math.max(now, finish); });
+    };
+    await adapter.reconcileWalletJournal(lease, 2_500, { pollMs: 1 });
+    assert.ok(now >= 2_000 && now < 2_500);
+    assert.deepEqual(node.blocks, Array.from({ length: 28 }, (_, i) => 100 + i));
+    assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "never-executed");
+    assert.equal(node.posts, 0);
+  } finally {
+    clock.mockRestore();
+    await lease.release();
+  }
 });
 
 it("resumes a failed write within the default budget with one second per node read", async () => {

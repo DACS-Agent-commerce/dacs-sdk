@@ -581,6 +581,14 @@ describe("confirmed window inputs", () => {
   });
 });
 
+it("holds when an overlong history page names the write beyond the requested limit", async () => {
+  const page = [...Array(10).fill({}), { hash: HASH }];
+  const node = scriptedNode({ replies: { getTransactionHistory: () => envelope(200, page) } });
+  await expect(proveOwn(node)).rejects.toMatchObject({
+    code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) },
+  });
+});
+
 it("checks a contradictory history again with a new prover after restart", async () => {
   const node = scriptedNode({ replies: { getTransactionHistory: () => envelope(200, [{ hash: HASH }]) } });
   const held = { code: substrate.FATE_UNPROVEN, cause: { message: expect.stringContaining("its history names " + HASH) } };
