@@ -38,17 +38,17 @@ function barrier() {
 async function lateCall({ path, request, lane, pins, kind, afterNext }, notify, go, resume) {
   const db = openDurableWalletJournal({ path, mode: 'open', lockTimeoutMs: 30_000 });
   let clock = CLOCK, waiting = false, expiresAt;
-  const acquire = async (key, work) => {
-    if (!waiting || key !== lane) return db.withWalletLock(key, work);
+  const acquire = lock => async (key, work, options) => {
+    if (!waiting || key !== lane) return lock(key, work, options);
     waiting = false;
     assert.ok(clock < expiresAt);
     // For the long stop, pause the queued acquisition itself until a later order has paid.
-    const queued = afterNext ? resume.then(() => db.withWalletLock(key, work)) : db.withWalletLock(key, work);
+    const queued = afterNext ? resume.then(() => lock(key, work, options)) : lock(key, work, options);
     clock = expiresAt;
     notify('waiting');
     return queued;
   };
-  const relay = openPaymentRelay({ ...db, withWalletLock: acquire, withOwnedOrAcquiredLane: acquire },
+  const relay = openPaymentRelay({ ...db, withWalletLock: acquire(db.withWalletLock), withOwnedOrAcquiredLane: acquire(db.withOwnedOrAcquiredLane) },
     { now: () => clock, nonce: () => request.transfer.nonce - 1 });
   const { address, transfer, hash } = request, { transport } = relay;
   try {
@@ -282,10 +282,23 @@ function registerCases() {
       await x.end(row);
       assert.deepEqual(await x.w.durable.get(x.lane), before);
       x.effects([old.hash, row.hash], [old.hash]);
-      const paid = await x.pay(await x.order(5));
+      const paid = await x.pay(await x.order(5, how === 'included' ? old.p : undefined));
       x.effects([old.hash, row.hash, paid.hash], [old.hash, paid.hash]);
     });
   }
+
+  test('a previous paid lane also allows discovery after the wallet saved the first mark on its own', async t => {
+    const x = await world(t), old = await previous(x, 'included');
+    const row = await x.stopped('expired', true, 3, old.p);
+    x.chain.later(11);
+    assert.equal((await x.read(row.hash)).disposition, 'pending');
+    assert.equal(x.coords(row.p).reportedTxHash, null);
+    await x.restart();
+    x.chain.later(16);
+    assert.equal(await x.outcome(row.p), 'never_executed');
+    await x.end(row);
+    x.effects([old.hash, row.hash], [old.hash]);
+  });
 
   for (const [why, change] of [
     ['open', r => { r.stage = 'broadcast-started'; delete r.receipt; }],
@@ -466,6 +479,9 @@ function registerCases() {
     assert.deepEqual(await x.w.durable.get(intent(row.hash)), old);
     assert.notEqual(x.chain.blockHash(111), old.closing.block.hash);
     x.held(row.p);
+    // The scanner first detects the contradiction with its retained block and drops that window.
+    assert.notEqual(await x.outcome(row.p), 'never_executed');
+    x.held(row.p);
     x.reads.length = 0;
     await x.restart();
     assert.notEqual(await x.outcome(row.p), 'never_executed');
@@ -498,15 +514,39 @@ function registerCases() {
 
   test('readback and cancel share the real connection owner without a payer lock timeout', async t => {
     const hooks = {}, x = await world(t, hooks), row = await x.stopped('expired');
-    await x.full(row);
     const owner = createNodeTransportOwner({ endpoint: x.pins.endpoint, transportAuthority: x.pins.transportAuthority,
       chainIdentity: x.pins.chainIdentity, fetchImpl: async (url, options) => {
         const { message, data } = JSON.parse(options.body).params[0];
-        return await x.w.readNode(message, data) ?? Response.json({ result: 200, require_reply: false, extra: null,
-          response: { number: 0, hash: x.pins.chainIdentity, status: 'confirmed', content: {} } });
+        if (message === 'getBlockByNumber' && data.blockNumber === 0)
+          return Response.json({ result: 200, require_reply: false, extra: null,
+            response: { number: 0, hash: x.pins.chainIdentity, status: 'confirmed' } });
+        return x.w.readNode(message, data);
       } });
-    hooks.source = createDevnetAgreementTransport({ expected: x.pins, journal: x.w.durable, now: () => NOW,
-      boundary: writingBoundary({ owner, journal: x.w.durable }), transportOwner: owner, fetchImpl: owner.fetchImpl });
+    x.w.native.context.connectionId = owner.currentLocal().connectionId;
+    const journal = x.w.native.source.journal;
+    const transport = createDevnetAgreementTransport({ expected: x.pins, journal, now: () => NOW,
+      boundary: writingBoundary({ owner, journal }), transportOwner: owner, fetchImpl: owner.fetchImpl });
+    const trace = [];
+    async function checked(name, run) {
+      try {
+        const result = await run();
+        trace.push([name, result.status ?? result.disposition ?? result.cancelled ?? result.result]);
+        return result;
+      } catch (e) { trace.push([name, e.code, e.message]); throw e; }
+    }
+    hooks.source = {
+      ...transport,
+      readRpc: (...args) => checked(args[1].params[0].message, () => transport.readRpc(...args)),
+      binding: req => checked(req.phase, () => transport.binding(req)),
+      chainReader: () => {
+        const reader = transport.chainReader();
+        return { ...reader, observePassiveTransfer: (...args) => checked('observation', () => reader.observePassiveTransfer(...args)) };
+      },
+      cancelNativeTransfer: input => checked('refusal', () => transport.cancelNativeTransfer(input)),
+    };
+    t.after(async () => { await transport.close(); owner.close(); });
+    try { await x.full(row); }
+    catch (error) { throw new Error(JSON.stringify(trace), { cause: error }); }
     let overlapping;
     hooks.beforeRead = async () => {
       delete hooks.beforeRead;
@@ -516,11 +556,13 @@ function registerCases() {
       await new Promise(resolve => setImmediate(resolve));
       fence.release();
     };
-    try {
-      await x.end(row);
-      assert.equal((await overlapping).neverExecuted, true);
-      assert.deepEqual(x.w.durable.inspectLocks(), []);
-    } finally { await hooks.source.close(); owner.close(); }
+    const result = await x.cancel(row.p);
+    assert.ok(overlapping, JSON.stringify(trace));
+    assert.equal((await overlapping).neverExecuted, true, JSON.stringify(trace));
+    assert.equal(result.cancelled, true, JSON.stringify(trace));
+    assert.equal(x.w.operation(row.p).status, 'cancelled');
+    assert.deepEqual(x.w.history(row.p).filter(e => e.type === 'cancelled').map(e => e.data.txHash), [row.hash]);
+    assert.deepEqual(x.w.durable.inspectLocks(), []);
     x.effects([row.hash]);
   });
 
