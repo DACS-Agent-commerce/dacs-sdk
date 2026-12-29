@@ -184,6 +184,28 @@ test('regression coverage: verifyReceipt and readCommitment keep their existing 
   });
 });
 
+test('a later signature leaves the seller offer indeterminate across buyer reader reconstruction', async () => {
+  const node = await commitmentFixtureNode();
+  Object.assign(node.facts.block.validation_data, { round: 2, signatures: { a: 'one', b: 'two' } });
+  const { reader, offered } = await readerWorld({ node });
+  const saved = JSON.stringify(offered), projection = JSON.stringify(node.projection);
+  assert.equal(await reader(offered, CHAIN), 'valid');
+  node.facts.block.validation_data.signatures.c = 'three';
+  assert.equal(await reader(offered, CHAIN), 'indeterminate');
+  const now = () => FIRST_OBSERVATION_MS + ONE_DAY_MS;
+  const { sourceCapability } = node;
+  const rebuilt = createCommitmentReceiptReader({ sourceCapability, now,
+    chainReadback: createBuyerChainReadback({ sourceCapability, now }), purchase: retainedPurchase(JSON.parse(projection)) });
+  node.trace.length = 0;
+  assert.equal(await rebuilt(JSON.parse(saved), CHAIN), 'indeterminate');
+  assert.deepEqual(node.sites(), FULL_CHECK);
+  const fresh = await node.offer();
+  assert.deepEqual(fresh.anchorReceipt.blockRef, offered.anchorReceipt.blockRef);
+  assert.notEqual(fresh.anchorReceipt.evidence.value, offered.anchorReceipt.evidence.value);
+  assert.equal(await rebuilt(fresh, CHAIN), 'valid');
+  assert.equal(JSON.stringify(offered), saved);
+});
+
 test('chain evidence that changes after a valid read makes the next call fail, because no verdict is cached', async () => {
   const r = await readerWorld();
   assert.equal(await r.reader(r.offered, CHAIN), 'valid');
