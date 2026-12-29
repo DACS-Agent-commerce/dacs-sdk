@@ -360,7 +360,27 @@ test('an accepted payment without a reference block stays held at a used number'
   assert.ok((await w.rows()).every(([, row]) => row.closing === undefined));
 });
 
-for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'dispatch answer', 'intent', 'lane']) {
+test('an accepted payment without its dispatch answer ends after restart on the full proof for its hash', async t => {
+  const { w, tx } = await acceptedPayment(t);
+  w.chain.later(11);
+  assert.deepEqual(await w.read(tx), PENDING(tx));
+  w.chain.later(16);
+  const journal = w.faultyJournal(() => false), entries = journal.entries;
+  assert.equal((await states(w, tx)).at(-1), 'dispatch-acknowledged');
+  journal.entries = async () => (await entries()).filter(([, row]) => row.state !== 'dispatch-acknowledged');
+  await w.restart({ journal });
+  const blocks = new Set(), { reply } = w.chain;
+  w.chain.reply = (message, data) => {
+    if (message === 'getBlockByNumber') blocks.add(data.blockNumber);
+    return reply(message, data);
+  };
+  assert.deepEqual(await w.read(tx), RELEASED(tx));
+  for (let height = 100; height <= 127; height++) assert.ok(blocks.has(height));
+  assert.deepEqual(await stages(w), ['failed', 'failed']);
+  assert.deepEqual([w.chain.confirms.length, w.chain.broadcasts.length], [1, 1]);
+});
+
+for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'intent', 'lane']) {
   test(`an accepted payment stays held across restart without its ${missing}`, async t => {
     const { w, tx } = await acceptedPayment(t);
     w.chain.later(11);
@@ -378,7 +398,6 @@ for (const missing of ['lane bytes', 'dispatch signature', 'confirmation', 'disp
     journal.entries = async () => (await entries()).filter(([, row]) => {
       if (missing === 'dispatch signature') return row.passId !== dispatch.passId || row.state !== 'signed';
       if (missing === 'confirmation') return row.state !== 'confirm-acknowledged';
-      if (missing === 'dispatch answer') return row.state !== 'dispatch-acknowledged';
       return true;
     });
     await w.restart({ journal });
