@@ -22,6 +22,7 @@ import { isTransaction, paysHandoff, readIssuedRows, readTransferRows, samePins 
 import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { agreementRequestHash } from '../dacs/agreement-create-delivery.mjs';
 import { isWalletLaneKey, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
+import { createJournals } from '../wallet/journal-identity.mjs';
 import { ownWalletCall } from '../dacs/own-wallet-delivery.mjs';
 import { normalizeDemosAddress } from '../dacs/read-only-address.mjs';
 import { uncalledRequest } from '../wallet/key-calls.mjs';
@@ -168,6 +169,11 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
       if (closedKey) required.push(closedKey.key);
     }
     for (const key of required) if (!entries.get(key) || !isDeepStrictEqual(await journal.get(key), entries.get(key))) return null;
+    if (journal !== sourceCapability.journal && createJournals(sourceCapability.journal, journal).stores.length === 1) {
+      // Both handles must agree, but the transport already counted this file's rows.
+      if (!isDeepStrictEqual(entries, intents)) return null;
+      continue;
+    }
     for (const [key, row] of rows) {
       if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))
         || (isWalletLaneKey(key) && ['request-taken', 'key-called', 'key-closed'].includes(row?.stage))) {

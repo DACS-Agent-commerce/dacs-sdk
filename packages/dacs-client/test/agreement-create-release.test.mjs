@@ -864,6 +864,7 @@ test('an ended signed CREATE stays held beside a committed replacement, and its 
 });
 
 const { issuanceWorld } = await import('./helpers/purchase-issuance-world.mjs');
+const { openDurableWalletJournal } = await import('../src/wallet/durable-journal.mjs');
 
 async function saveOtherOrder(t, w) {
   const b = await issuanceWorld(t, { restored: true, jobId: '01M5YKPJG0248H248H248H248J' });
@@ -873,7 +874,16 @@ async function saveOtherOrder(t, w) {
   return b;
 }
 
-test('a retired signed CREATE leaves another wallet readable for issuance and Pay across restart', async t => {
+async function readWithTwoHandles(w, b, walletPath = w.journal.path) {
+  const open = path => openDurableWalletJournal({ path, mode: 'open', expectedJournalId: w.journalId });
+  const journal = open(w.journal.path);
+  try {
+    const wallet = open(walletPath);
+    try { return await b.readFrom(journal, wallet); } finally { wallet.close(); }
+  } finally { journal.close(); }
+}
+
+test('a retired signed CREATE leaves another wallet readable for issuance and Pay across restart and two handles', async t => {
   const stopped = await signedStop(t, 'wallet'), { w, id, key, wallet, hash, plan } = stopped;
   await passOwnWindow(stopped);
   assert.deepEqual(await w.retire(id), { retired: true });
@@ -884,8 +894,30 @@ test('a retired signed CREATE leaves another wallet readable for issuance and Pa
   assert.deepEqual(await b.readFrom(w.journal), [b.proof, b.gate]);
   w.reopen();
   assert.deepEqual(await b.readFrom(w.journal), [b.proof, b.gate]);
+  assert.deepEqual(await readWithTwoHandles(w, b), [b.proof, b.gate]);
   assert.deepEqual(await w.journal.entries(), saved);
   assert.deepEqual([w.wallet.requests, w.node.broadcasts, b.node.broadcasts], [1, 0, 0]);
+});
+
+test('one closed call counts once through peer handles and twice in a copy with the same journal ID', async t => {
+  const { join } = await import('node:path');
+  const w = agreementCreateWorld(t), b = await saveOtherOrder(t, w), a = await issuanceWorld(t);
+  const { requestHash } = a.rows.get(a.callKey);
+  await w.journal.put(a.callKey, { stage: 'key-closed', requestHash });
+  assert.deepEqual(await b.readFrom(w.journal), [b.proof, b.gate]);
+  assert.deepEqual(await readWithTwoHandles(w, b), [b.proof, b.gate]);
+  assert.deepEqual(await readWithTwoHandles(w, b, join(w.image(), 'journal.sqlite')), [null, null]);
+});
+
+test('a peer view must still agree on the order and return the required wallet lane', async t => {
+  const w = agreementCreateWorld(t), b = await saveOtherOrder(t, w);
+  const journal = openDurableWalletJournal({ path: w.journal.path, mode: 'open', expectedJournalId: w.journalId });
+  try {
+    const rows = await journal.entries();
+    assert.deepEqual(await b.readFrom(journal, { ...journal }), [b.proof, b.gate]);
+    assert.deepEqual(await b.readFrom(journal, { ...journal, entries: async () => rows.filter(([key]) => key !== b.intentKey) }), [null, null]);
+    assert.deepEqual(await b.readFrom(journal, { ...journal, get: key => key === b.walletKey ? null : journal.get(key) }), [null, null]);
+  } finally { journal.close(); }
 });
 
 test('a wallet copy alone closes at an unused number only after the full window across restart', async t => {
