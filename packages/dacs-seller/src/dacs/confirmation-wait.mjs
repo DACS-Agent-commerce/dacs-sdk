@@ -27,13 +27,15 @@ class UnreadableWait extends Error {
   }
 }
 
+class MalformedWait extends UnreadableWait {}
+
 export function confirmationWait(db, hash) {
   let row;
   try { row = db.prepare('SELECT value FROM journal_meta WHERE key = ?').get(key(hash)); }
   catch (error) { throw journalError(error); }
   if (!row) return null;
   let mark;
-  try { mark = JSON.parse(row.value); } catch { throw new UnreadableWait(hash); }
+  try { mark = JSON.parse(row.value); } catch { throw new MalformedWait(hash); }
   if (!valid(mark?.count) || !valid(mark.lastAt) || !['confirm_rejected', 'outcome_unknown', null].includes(mark.code)
       || (mark.waiting !== undefined && (mark.waiting !== true || mark.code !== null))
       || Object.keys(mark).some(name => !['count', 'lastAt', 'code', 'waiting'].includes(name))) throw new UnreadableWait(hash);
@@ -97,8 +99,10 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
     return timing === 'reset' ? next : { due: next };
   }
 
-  function replacementDue() {
-    return schedule(true) === true;
+  function replacementStatus() {
+    const result = schedule(true);
+    // Repair the clock, but still report a row that was not JSON as a journal conflict.
+    return { due: result === true, conflict: result?.repaired instanceof MalformedWait ? result.repaired : undefined };
   }
 
   // Commit a due retry under the journal writer lock before asking for approval. A stop costs one gap.
@@ -192,5 +196,5 @@ export function evidenceConfirmation({ db, locked, now }, { txHash: hash, waitRe
     return result.answer;
   }
 
-  return { reserve, check, finish, run, replacementDue };
+  return { reserve, check, finish, run, replacementStatus };
 }

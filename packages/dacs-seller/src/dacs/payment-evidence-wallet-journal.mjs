@@ -159,9 +159,9 @@ const keptUnsent = (txHash, cause) => Object.assign(new Error(KEPT_UNSENT, { cau
 // A round under the writer lock that needs a new signature the journal must first ask the approval for. It never leaves the journal.
 class ApprovalNeeded extends Error {}
 class ConfirmationHeld extends Error {
-  constructor(hash) {
-    super('the previous CREATE is waiting for its next confirmation');
-    this.code = 'outcome_unknown';
+  constructor(hash, conflict) {
+    super(conflict?.message ?? 'the previous CREATE is waiting for its next confirmation');
+    this.code = conflict?.code ?? 'outcome_unknown';
     this.hash = hash;
   }
 }
@@ -368,8 +368,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   const sendOptions = { activeRig, network, locked, assertLiveRow, authorizationOf, approvalWait, keptUnsent,
     approvesAhead, approveSendAhead, readSignatureDomain, readTimeoutMs, withDeadline, broadcast };
   const sendCreate = markers.markedSend(sendOptions);
-  function confirmationDue(hash) {
-    return evidenceConfirmation({ db, locked, now }, { txHash: hash }).replacementDue();
+  function replacementStatus(hash) {
+    return evidenceConfirmation({ db, locked, now }, { txHash: hash }).replacementStatus();
   }
   // Another publication can encounter this record while reconciling its wallet lane.
   // Leave a paused attempt to the evidence journal, which reserves its next interval.
@@ -486,7 +486,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
       // repair. Re-read under a fresh writer lock before saving only the repair.
       if (error instanceof ConfirmationHeld) await locked(() => {
         network.assertWrite();
-        confirmationDue(error.hash);
+        replacementStatus(error.hash);
       });
       throw error;
     }
@@ -531,7 +531,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     if (pending) throw Object.assign(new Error(pending), { code: 'wallet_journal_conflict' });
     if (!signed) {
       for (const { txHash } of replacements.ended(input.logicalAddress)) {
-        if (!confirmationDue(txHash)) throw new ConfirmationHeld(txHash);
+        const { due, conflict } = replacementStatus(txHash);
+        if (!due) throw new ConfirmationHeld(txHash, conflict);
       }
       const attempt = replacements.nextAttempt(input.logicalAddress);
       // Rolls this round back: the operator is asked with no lock held, and the next round decides again.
