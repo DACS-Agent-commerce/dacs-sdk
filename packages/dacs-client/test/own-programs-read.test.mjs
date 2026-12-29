@@ -98,3 +98,40 @@ test('the byte budget counts the original JSON of every owner page', async t => 
   await assert.rejects(w.read({ owner: OWNER }, { maxBytes: size - 1 }), UNDECIDED);
   assert.deepEqual((await w.read({ owner: OWNER }, { maxBytes: size })).response, programs);
 });
+
+test('a second order reads the name index during a 21-page scan on the real source lock', async t => {
+  const w = sourceReadWorld(t), programs = list(MOST), first = Promise.withResolvers(), requests = [];
+  w.node.intercept = async row => {
+    const { message, data } = row.body?.params[0] ?? {};
+    if (message === 'searchStoragePrograms') {
+      requests.push(data.query);
+      return Response.json(ok([]));
+    }
+    if (message !== MESSAGE) return;
+    requests.push(data.offset);
+    first.resolve();
+    await new Promise(resolve => setTimeout(resolve, 105));
+    return Response.json(ok(programs.slice(data.offset, data.offset + data.limit)));
+  };
+  const read = (message, data) => w.transport.readRpc('/', { method: 'nodeCall', params: [{ message, data }] });
+  const scan = read(MESSAGE, { owner: OWNER });
+  await first.promise;
+  assert.ok(w.journal.inspectLocks().some(lock => lock.key === w.lockKey));
+  const start = performance.now();
+  const next = await read('searchStoragePrograms', { query: 'second-order', options: { exactMatch: true, offset: 0, limit: 50 } });
+  assert.deepEqual(next.response, []);
+  assert.ok(performance.now() - start < 2000);
+  assert.ok(requests.length < 22);
+  assert.equal((await scan).response.length, MOST);
+  assert.deepEqual(requests.filter(Number.isInteger), Array.from({ length: 21 }, (_, i) => i * PAGE));
+  assert.equal(requests.filter(value => value === 'second-order').length, 1);
+  assert.ok(performance.now() - start > 2000);
+});
+
+for (const extra of [{ more: true }, { next: 1 }, { extra: 'partial' }, { require_reply: true }]) {
+  test('unexpected owner page metadata holds ' + JSON.stringify(extra), async t => {
+    const w = world(t, [], () => Response.json({ ...ok([]), ...extra }));
+    await assert.rejects(w.read(), UNDECIDED);
+    assert.equal(w.asked.length, 1);
+  });
+}

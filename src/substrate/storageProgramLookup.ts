@@ -124,6 +124,43 @@ function inspectProgram(
   return { kind: "owned", program: value };
 }
 
+/** One wallet's programs, through the empty page. Short pages are not final.
+ * A duplicate (including one across pages) can have displaced another program.
+ * The byte budget counts the original JSON of all pages together.
+ */
+export async function readOwnerPrograms(
+  owner: string,
+  maxBytes: number,
+  read: (data: { owner: string; limit: number; offset: number }, remaining: number) =>
+    Promise<{ answer: unknown; bytes: number }>,
+  known: readonly string[] = [],
+): Promise<Record<string, unknown>> {
+  const programs = new Map<string, Record<string, unknown>>();
+  for (let page = 0; page <= 20 && maxBytes > 0; page += 1) {
+    const { answer, bytes } = await read({ owner, limit: DEFAULT_PAGE_SIZE, offset: programs.size }, maxBytes);
+    if (!Number.isSafeInteger(bytes) || bytes <= 0 || bytes > maxBytes ||
+        !isRecord(answer) || answer.result !== 200 || !Array.isArray(answer.response) ||
+        answer.response.length > DEFAULT_PAGE_SIZE ||
+        Object.keys(answer).some((key) => !["result", "response", "require_reply", "extra"].includes(key)) ||
+        ("require_reply" in answer && answer.require_reply !== false) ||
+        ("extra" in answer && answer.extra !== null && answer.extra !== "")) {
+      throw new Error("invalid wallet program page");
+    }
+    if (answer.response.length === 0) {
+      if (known.some((address) => !programs.has(address))) throw new Error("missing known program");
+      return { ...answer, response: [...programs.values()] };
+    }
+    for (const row of answer.response) {
+      if (!isRecord(row) || typeof row.storageAddress !== "string" || !NATIVE_ADDRESS.test(row.storageAddress) ||
+          typeof row.programName !== "string" || !row.programName || ("owner" in row && row.owner !== owner) ||
+          programs.has(row.storageAddress)) throw new Error("invalid or repeated wallet program");
+      programs.set(row.storageAddress, row);
+    }
+    maxBytes -= bytes;
+  }
+  throw new Error("incomplete wallet program list");
+}
+
 /**
  * Resolves a logical address to the expected writer's storage program.
  *

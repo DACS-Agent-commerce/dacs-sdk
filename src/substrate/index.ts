@@ -84,7 +84,7 @@ export type {
   OwnedAnchorScanOptions,
 } from "./anchorResolution.js";
 export { classifyAnchorResolution } from "./anchorResolution.js";
-export { resolveOwnedStorageProgram } from "./storageProgramLookup.js";
+export { readOwnerPrograms, resolveOwnedStorageProgram } from "./storageProgramLookup.js";
 
 export { DemosChainIdentityError, type DemosChainIdentity } from "./demosChainIdentity.js";
 export { onStorageWriteChain } from "./storageWriteFateBlocks.js";

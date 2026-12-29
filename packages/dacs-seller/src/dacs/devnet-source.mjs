@@ -13,3 +13,4 @@ export {
   isDevnetSettlementTransport,
   isQualificationObserverSource,
 } from '@kynesyslabs/dacs-client/node-wallet';
+export { readOwnerPrograms } from '@kynesyslabs/dacs/substrate';
