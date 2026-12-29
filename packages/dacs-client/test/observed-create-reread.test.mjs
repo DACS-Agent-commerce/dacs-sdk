@@ -17,11 +17,16 @@ const BLOCK = 7;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 
 async function observedCreate(journal, blockHash) {
-  let tx;
+  let tx, next = [], reads = 0;
   const answer = (message, call) => {
     if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber: BLOCK });
     if (message === 'getTxByHash') return ok(nodeTransactionAnswer(tx, { blockNumber: BLOCK }));
-    if (message === 'getBlockByNumber' && call.data?.blockNumber === BLOCK) return ok({ number: BLOCK, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [tx.hash] } });
+    if (message === 'getBlockByNumber' && call.data?.blockNumber === BLOCK) {
+      reads++;
+      const block = { number: BLOCK, status: 'confirmed', hash: blockHash, content: { ordered_transactions: [tx.hash] } };
+      if (next.length) blockHash = next.shift();
+      return typeof block.hash === 'function' ? block.hash(block) : ok(block);
+    }
     return undefined;
   };
   const storageProgram = () => {
@@ -38,7 +43,7 @@ async function observedCreate(journal, blockHash) {
   assert.deepEqual(saved.map(row => row.stage), ['observed', 'observed']);
   await first.capability.close();
 
-  return { connect, first, tx, key, saved, setHash(value) { blockHash = value; } };
+  return { connect, first, tx, key, saved, reads: () => reads, setHash(value, ...rest) { blockHash = value; next = rest; reads = 0; } };
 }
 
 test('another read of an observed seller CREATE over a new connection changes neither of its saved rows', async () => {
@@ -69,7 +74,7 @@ test('an active CREATE gains the verified block hash and refuses a different one
   assert.deepEqual(updated.map(row => row.receipt), [again.receipt, again.receipt]);
   setHash(undefined);
   assert.equal((await second.readback(tx.hash)).receipt.blockHash, null);
-  setHash('c'.repeat(64));
+  setHash('c'.repeat(64), present);
   await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
   assert.deepEqual(await rows(), updated);
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
@@ -140,10 +145,51 @@ for (const missing of ['first', 'second']) test('filed CREATE keeps its original
   assert.equal(again.disposition, 'included');
   assert.equal(again.receipt.blockHash, next ?? null);
   if (initial) {
-    setHash('c'.repeat(64));
+    setHash('c'.repeat(64), present);
     await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+    setHash('c'.repeat(64));
+    const fresh = await second.readback(tx.hash);
+    assert.equal(fresh.receipt.blockHash, 'c'.repeat(64));
   }
   assert.equal(JSON.stringify([await journal.get(key()), await journal.get(second.laneKey)]), JSON.stringify(saved));
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
   await second.capability.close();
 });
+
+for (const fault of ['disagree', 'missing transaction', 'failed read', 'changed connection']) {
+  test('an observed CREATE needs two matching blocks on one connection: ' + fault, async t => {
+    const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
+    const path = join(directory, 'node2-transport.sqlite');
+    let journal = openDurableWalletJournal({ path, mode: 'create' });
+    t.after(() => { journal.close(); rmSync(directory, { recursive: true, force: true }); });
+    const first = 'a'.repeat(64), fresh = 'b'.repeat(64);
+    const { connect, tx, key, saved, setHash, reads } = await observedCreate(journal, first);
+    const second = connect(), rows = async () => [await journal.get(key()), await journal.get(second.laneKey)];
+    setHash(fresh, block => {
+      if (fault === 'failed read') return { result: 500, response: null };
+      if (fault === 'missing transaction') block.content.ordered_transactions = [first];
+      if (fault === 'changed connection') {
+        const original = second.owner.getContext;
+        second.owner.getContext = () => ({ ...original(), connectionId: 'other-connection' });
+      }
+      return ok({ ...block, hash: fault === 'disagree' ? 'c'.repeat(64) : fresh });
+    });
+    await assert.rejects(second.readback(tx.hash), { code: 'readback_unverified' });
+    assert.equal(reads(), 2);
+    assert.deepEqual(await rows(), saved);
+    assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+    await second.capability.close();
+
+    const retry = connect();
+    setHash(fresh);
+    const answer = await retry.readback(tx.hash);
+    assert.equal(reads(), 2);
+    assert.equal(answer.receipt.blockHash, fresh);
+    assert.deepEqual((await rows()).map(row => row.receipt), [answer.receipt, answer.receipt]);
+    assert.deepEqual(retry.sent, { confirms: [], broadcasts: [] });
+    await retry.capability.close();
+    journal.close();
+    journal = openDurableWalletJournal({ path, mode: 'open' });
+    assert.deepEqual((await rows()).map(row => row.receipt), [answer.receipt, answer.receipt]);
+  });
+}

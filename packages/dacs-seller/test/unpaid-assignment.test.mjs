@@ -25,7 +25,7 @@ const response = value => jsonResponse(ok(value));
 // The buyer's account in full: an Agreement CREATE for each order, then the transfer.
 async function twoOrders(t) {
   const agreements = new Map(), wallet = [];
-  let artifacts, pins, tick, paidAt, markTime, sellerAt;
+  let artifacts, journal, pins, tick, paidAt, markTime, sellerAt;
   const every = globalThis.setInterval;
   t.mock.method(globalThis, 'setInterval', (callback, ms, ...args) => {
     if (ms === 60_000) tick = callback;
@@ -35,6 +35,7 @@ async function twoOrders(t) {
     deadlineSecAfterCommit: 1800,
     afterFinalize({ session }, members) {
       artifacts = session.artifactJournal;
+      journal = session.transport.journal;
       pins = session.transport.pins;
       const anchor = members.agreementAnchor;
       return { ...members, agreementAnchor: { ...anchor, async readAgreement(query) {
@@ -106,11 +107,14 @@ async function twoOrders(t) {
     return response({ number, status: 'confirmed', hash: r.node.blockHash(number), validation_data: { simulated: true }, content: {
       timestamp: Math.floor(time / 1000), previousHash: number === 1 ? pins.chainIdentity : r.node.blockHash(number - 1), ordered_transactions: listed } });
   });
-  const proof = async job => (await artifacts.entries()).find(([key, row]) => key.startsWith('demo/artifact/')
-    && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === job)[1].unpaidClose;
+  const commitment = async job => (await artifacts.entries()).find(([key, row]) => key.startsWith('demo/artifact/')
+    && row.input?.artifactKind === 'FinalityCommitmentRecord' && row.input.artifact.jobId === job)[1];
+  const proof = async job => (await commitment(job)).unpaidClose;
   const admittedAt = job => JSON.parse(db.prepare('SELECT record FROM kit_context_admissions WHERE jobId = ?').get(job).record).admittedAt;
   return {
     r, paid, other, txHash: send.hash, reads, proof,
+    get journal() { return journal; },
+    commitment,
     retired: job => db.prepare('SELECT job_retired FROM kit_slot_retirements WHERE job = ?').pluck().get(job) ?? 0,
     live: job => db.prepare("SELECT count(*) FROM kit_allocations WHERE jobId = ? AND state = 'live'").pluck().get(job),
     delivered: job => r.broadcasts(job, deliverableAddress(job)).length,
@@ -186,4 +190,22 @@ test('a contested settlement of the other order keeps the unpaid place at the sa
   assert.deepEqual([f.retired(other), f.live(other)], [0, 1]);
   remove();
   assert.deepEqual([f.delivered(paid), f.delivered(other)], [1, 0]);
+});
+
+test('a wrong block hash in the observed commitment is repaired and the paid order delivers once across restart', async t => {
+  const f = await twoOrders(t), { r, paid } = f;
+  const key = 'devnet/native-transfer/' + (await f.commitment(paid)).hash;
+  const row = await f.journal.get(key);
+  const wrong = 'a'.repeat(64);
+  assert.notEqual(row.receipt.blockHash, wrong);
+  await f.journal.put(key, { ...row, receipt: { ...row.receipt, blockHash: wrong } });
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await r.restart();
+    const remove = f.reads(false);
+    const answer = await f.report(paid);
+    remove();
+    assert.deepEqual([answer.status, answer.body.delivery?.status], [200, 'delivered'], JSON.stringify(answer.body));
+    assert.deepEqual((await f.journal.get(key)).receipt, row.receipt);
+    assert.equal(f.delivered(paid), 1);
+  }
 });

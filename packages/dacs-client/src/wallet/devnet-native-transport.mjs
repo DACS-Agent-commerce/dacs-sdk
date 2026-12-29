@@ -1883,11 +1883,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
         if(lostArtifact && kept?.stage==='observed' && kept.receipt) {
           const previous=filingBlockHash(kept.receipt.blockHash);
-          if(previous!=null && receipt.blockHash!=null && previous!==receipt.blockHash) fail('readback_unverified','the observed CREATE has a different block hash');
+          const changesHash=receipt.blockHash!=null && previous!==receipt.blockHash;
+          if(changesHash && previous!=null) {
+            const block=sameContext(binding,await context())
+              ? await node('getBlockByNumber',{blockNumber:receipt.blockNumber}).catch(()=>null) : null;
+            if(!includedInBlock(block,hash,receipt.blockNumber) || block.hash!==receipt.blockHash || !sameContext(binding,await context()))
+              fail('readback_unverified','the observed CREATE has a different block hash');
+          }
           const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
-          const addsHash=previous==null && receipt.blockHash!=null;
-          if(canonicalize(observed)===canonicalize(comparable) &&
-            (!addsHash || journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true)))observed=kept;
+          if(canonicalize(observed)===canonicalize(comparable)) {
+            if(!changesHash)observed=kept;
+            else if(journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true))
+              return { disposition:'included',receipt,noResend:true };
+          }
         }
         await retain(intent(hash),observed);
         if(latest?.hash === hash)await retain(lane(address),observed);
