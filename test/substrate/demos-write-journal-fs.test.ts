@@ -13,6 +13,7 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -423,18 +424,19 @@ describe("filesystem Demos write journal", () => {
   it("recovers an unresolved write after a real child process is hard-killed", async () => {
     const dir = await temporaryDirectory();
     const ready = join(dir, "child-ready");
+    const repositoryRoot = fileURLToPath(new URL("../..", import.meta.url));
     const child = spawn(
       process.execPath,
       [
-        "./node_modules/vitest/vitest.mjs",
+        join(repositoryRoot, "node_modules/vitest/vitest.mjs"),
         "run",
-        "test/fixtures/demos-write-journal-child.test.ts",
+        join(repositoryRoot, "test/fixtures/demos-write-journal-child.test.ts"),
         "--pool=forks",
         "--maxWorkers=1",
         "--reporter=dot",
       ],
       {
-        cwd: process.cwd(),
+        cwd: repositoryRoot,
         detached: true,
         stdio: "ignore",
         env: {

@@ -1217,9 +1217,21 @@ describe("canonical wallet identity", () => {
   });
 
   test("a reservation may use any spelling of the policy wallet and keeps it", async () => {
-    const wallet = authority({});
+    const retained = createInMemoryWalletSpendStateStore();
+    let storedScope = "";
+    const wallet = authority({ store: {
+      async transact(scope, operation) {
+        storedScope = scope;
+        return retained.transact(scope, operation);
+      },
+    } });
     const claim = await wallet.reserve(reservation("one", { wallet: BARE }));
     expect(claim.status).toBe("reserved");
+    const stored = await retained.transact(storedScope, (state) => {
+      if (!state) throw new Error("missing state");
+      return { state, value: state };
+    });
+    expect(stored?.reservations.map((entry) => entry.reservation.wallet)).toEqual([BARE]);
     await expect(wallet.reserve(reservation("two", { wallet: `0x${"4d".repeat(20)}` })))
       .rejects.toThrow(/invalid shape or scope/);
   });

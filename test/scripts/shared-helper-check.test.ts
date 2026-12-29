@@ -31,8 +31,10 @@ describe("shared helper check", () => {
       "function outer() { function deepFreeze() {} }",
       "const hasExactKeys = ((v: object) => true) as (v: object) => boolean;",
       "const plainObject = (function (v: unknown) { return v; }) satisfies (v: unknown) => unknown;",
+      "const isPlain = <(v: unknown) => boolean>((v: unknown) => true);",
+      "const cloneValue = ((v: unknown) => v)!;",
     ].join("\n"));
-    expect(names).toEqual(["isRecord", "exactKeys", "nonEmpty", "outer", "hasExactKeys", "plainObject"]);
+    expect(names).toEqual(["isRecord", "exactKeys", "nonEmpty", "outer", "hasExactKeys", "plainObject", "isPlain", "cloneValue"]);
   });
 
   it("reports shared-helper names declared outside src/internal/ or twice inside it, and ignores other names", () => {

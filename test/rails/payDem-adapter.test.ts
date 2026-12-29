@@ -1,5 +1,6 @@
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -568,7 +569,7 @@ describe("createPayDemRail nonce coordination", () => {
   });
 
   it("persists the real rail's prepared record through the live funded journal before broadcast", async () => {
-    const directory = await mkdtemp(join(process.cwd(), ".paydem-live-guard-"));
+    const directory = await mkdtemp(join(await realpath(fileURLToPath(new URL("../..", import.meta.url))), ".paydem-live-guard-"));
     try {
       const { result } = await executePayDemFundedRun({
         directory,

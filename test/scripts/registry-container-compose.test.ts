@@ -3,6 +3,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join } from "node:path";
 import { expect, it } from "vitest";
+import { shellQuote } from "./helpers/workflow.js";
 import { liveProjectTemplates } from "../../packages/create-dacs-agent/src/liveTemplates.js";
 
 it("supplies every required generated Compose variable with inert run-local inputs", () => {
@@ -17,7 +18,7 @@ it("supplies every required generated Compose variable with inert run-local inpu
   try {
     const setup = source.slice(source.indexOf("# Inert Compose inputs"), source.indexOf("\nenv \\\n"));
     // Run this Node by absolute path; a `node` found through PATH would be the host's.
-    const node = `'${process.execPath.replaceAll("'", "'\\''")}'`;
+    const node = shellQuote(process.execPath);
     const render = block.replace(/node "\$bounded_support\/bounded-command\.mjs" "\$COMMAND_TIMEOUT_SECONDS" 1 docker compose[\s\S]*/, `${node} -e 'process.stdout.write(JSON.stringify(process.env))'`);
     // A poisoned `node` first on PATH proves no step resolves node through PATH.
     const bin = join(root, "bin");
@@ -53,7 +54,7 @@ function composeEnvironment(callerEnv: Record<string, string>): Record<string, s
   const start = source.indexOf("\nenv \\\n");
   const block = source.slice(start, source.indexOf('    > "$artifact_stage/compose.rendered.yaml"'));
   const setup = source.slice(source.indexOf("# Inert Compose inputs"), start);
-  const node = `'${process.execPath.replaceAll("'", "'\\''")}'`;
+  const node = shellQuote(process.execPath);
   const render = block.replace(/node "\$bounded_support\/bounded-command\.mjs" "\$COMMAND_TIMEOUT_SECONDS" 1 docker compose[\s\S]*/, `${node} -e 'process.stdout.write(JSON.stringify(process.env))'`);
   const root = mkdtempSync(join(tmpdir(), "dacs-compose-docker-config-"));
   try {
@@ -79,7 +80,7 @@ it("keeps a relative DOCKER_CONFIG pointing at the caller's directory after the 
   const start = source.indexOf("\nenv \\\n");
   const block = source.slice(start, source.indexOf('    > "$artifact_stage/compose.rendered.yaml"'));
   const setup = source.slice(source.indexOf("# Inert Compose inputs"), start);
-  const node = `'${process.execPath.replaceAll("'", "'\\''")}'`;
+  const node = shellQuote(process.execPath);
   const render = block.replace(/node "\$bounded_support\/bounded-command\.mjs" "\$COMMAND_TIMEOUT_SECONDS" 1 docker compose[\s\S]*/, `${node} -e 'process.stdout.write(JSON.stringify(process.env))'`);
   const root = mkdtempSync(join(tmpdir(), "dacs-compose-relative-config-"));
   try {

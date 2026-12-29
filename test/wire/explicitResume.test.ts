@@ -298,14 +298,15 @@ it("a scope missing a member is refused and leaves the proof unused", async () =
   const signed = await signWith(f, f.payload);
   const ledger = wire.createExplicitResumeLedger();
   const complete = { ...f.scope(), ledger };
-  const incomplete: Array<[string, unknown]> = [
+  const incomplete: Array<[string, unknown, string?]> = [
     ["binding", { ...complete, binding: undefined }],
+    ["local", { ...complete, local: undefined }, "tp1_local_binding_invalid"],
     ["request", { ...complete, request: undefined }],
     ["time", { ...complete, time: undefined }],
     ["ledger", { ...complete, ledger: undefined }],
     ["ledger claim", { ...complete, ledger: {} }],
   ];
-  for (const [, scope] of incomplete) await refused(() => wire.verifyExplicitCreateResume(signed, scope as wire.ExplicitResumeScope), "wire_input_invalid");
+  for (const [, scope, code = "wire_input_invalid"] of incomplete) await refused(() => wire.verifyExplicitCreateResume(signed, scope as wire.ExplicitResumeScope), code);
   expect(await wire.verifyExplicitCreateResume(signed, complete)).toEqual(f.payload);
 });
 
