@@ -13,6 +13,13 @@ import { initHistory } from './effect-history.mjs';
 export const PAYMENTS_TO_CHECK_DIRECTORY = 'payments-to-check';
 /** The payment intake's reason for an included transfer whose amount cannot be read. */
 export const AMOUNT_UNREADABLE = 'demos-amount-unreadable';
+/**
+ * The intake's reasons, and the late report's, for a transfer that can be money this seller has or will have to settle by hand: an
+ * unreadable amount or signature form, an inclusion after the deadline or the session's end or before the commitment, another amount,
+ * and another payer than the buyer (a second wallet).
+ */
+export const PAYMENT_REVIEW_CODES = new Set([AMOUNT_UNREADABLE, 'demos-hash-only-signature', 'payment-after-deadline', 'payment-before-finalized-commitment',
+  'payment-amount-mismatch', 'demos-transfer-party-or-identity-mismatch', 'late_payment_after_end']);
 /** The most payments one order's record holds; one reported after that is not kept. */
 export const PAYMENTS_PER_ORDER = 8;
 
@@ -25,7 +32,7 @@ const recordName = (jobId) => `${createHash('sha256').update(jobId).digest('hex'
 const hasFields = (value, names) => value !== null && typeof value === 'object' && !Array.isArray(value) && Object.keys(value).sort().join() === names;
 const isTime = (value) => Number.isSafeInteger(value) && value >= 0;
 const isPayment = (value) => hasFields(value, 'code,firstSeenAt,lastSeenAt,txHash') && typeof value.txHash === 'string' && TX_HASH.test(value.txHash)
-  && (value.code === AMOUNT_UNREADABLE || value.code === 'demos-hash-only-signature') && isTime(value.firstSeenAt) && isTime(value.lastSeenAt) && value.firstSeenAt <= value.lastSeenAt;
+  && PAYMENT_REVIEW_CODES.has(value.code) && isTime(value.firstSeenAt) && isTime(value.lastSeenAt) && value.firstSeenAt <= value.lastSeenAt;
 
 /** Returns the record `{ jobId, payments }` that `bytes` of the file `name` hold, or null when they are not a valid record of that file's order. */
 export function parsePaymentsToCheck(bytes, name) {
@@ -52,18 +59,19 @@ async function readPayments(path, name) {
  * Keeps in `directory` (created with its first record; its parent must exist) that the payment `txHash` (64 lowercase hex) of order
  * `jobId` was seen at `at` with the intake reason `code`. It writes for a payment not kept yet, and for a kept one at most once an
  * hour, each time in one synced step; past PAYMENTS_PER_ORDER it keeps no further payment. Throws on a filesystem error and on a
- * file that is not a valid record, which it leaves as it is.
+ * file that is not a valid record, which it leaves as it is. Resolves to whether the record names the payment.
  */
 export async function recordPaymentToCheck({ directory, jobId, txHash, at, code = AMOUNT_UNREADABLE }) {
-  if (code !== AMOUNT_UNREADABLE && code !== 'demos-hash-only-signature') throw new TypeError('unknown payment review reason');
+  if (!PAYMENT_REVIEW_CODES.has(code)) throw new TypeError('unknown payment review reason');
   const name = recordName(jobId), path = join(directory, name);
   const payments = await readPayments(path, name);
   const kept = payments.find((payment) => payment.txHash === txHash);
-  if (kept ? at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return;
+  if (kept ? at - kept.lastSeenAt < LAST_SEEN_STEP_MS : payments.length === PAYMENTS_PER_ORDER) return kept !== undefined;
   const next = kept ? payments.map((payment) => (payment === kept ? { ...kept, code, lastSeenAt: at } : payment))
     : [...payments, { txHash, code, firstSeenAt: at, lastSeenAt: at }];
   await initHistory(directory);
   await replaceFile(path, `${JSON.stringify({ jobId, payments: next })}\n`);
+  return true;
 }
 
 /** Removes the record of order `jobId` from `directory`, once its payment is verified; does nothing without one. Throws on any other filesystem error. */

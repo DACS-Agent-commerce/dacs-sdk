@@ -2,6 +2,8 @@
 // proof and, for each request, its nonce key, operation, request hash and state. So a replay stays refused, a completed answer still
 // replays, and at startup each nonce key of the wire journal still names its request. The line is not an accounting row and spends no
 // unit, as the expired rows of a retired job do not. The order's owner, hold, retirement, closure, profile and admission stay as they are.
+import { isDeepStrictEqual } from 'node:util';
+import { paymentReports } from './refused-payment-reports.mjs';
 import { DACS_SELLER_HTTP_PATHS as paths, wireOperationId } from '@kynesyslabs/dacs/wire';
 
 // Each immutable line can name several nonces. Its index stores only the binary key and the job to read.
@@ -9,6 +11,8 @@ import { DACS_SELLER_HTTP_PATHS as paths, wireOperationId } from '@kynesyslabs/d
 export const UNPAID_LINE_TABLE = `
   CREATE TABLE IF NOT EXISTS kit_unpaid_order_lines (jobId TEXT PRIMARY KEY, proof TEXT NOT NULL, requests TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS kit_unpaid_keys (key BLOB PRIMARY KEY, jobId TEXT NOT NULL REFERENCES kit_unpaid_order_lines(jobId)) WITHOUT ROWID;
+  -- Why each reported payment did not count, by the request's nonce key: the deleted rows held the saved rejection.
+  CREATE TABLE IF NOT EXISTS kit_unpaid_reports (key TEXT PRIMARY KEY, jobId TEXT NOT NULL REFERENCES kit_unpaid_order_lines(jobId), tx TEXT NOT NULL, reason TEXT NOT NULL) WITHOUT ROWID;
   CREATE TABLE IF NOT EXISTS kit_unpaid_totals (id INTEGER PRIMARY KEY CHECK (id = 1), requests INTEGER NOT NULL);
   CREATE TRIGGER IF NOT EXISTS kit_index_unpaid_line AFTER INSERT ON kit_unpaid_order_lines BEGIN
     INSERT INTO kit_unpaid_keys SELECT unhex(json_extract(value, '$[0]')), NEW.jobId FROM json_each(NEW.requests);
@@ -53,7 +57,7 @@ export function lineCompleted(db, jobId, operationId) {
 // Check the answers and proof before returning this order's place. The proof sees the allocation cleanup in this
 // transaction, which belongs to this order alone. The returned function checks the accounting again after all the caller's changes, before
 // replacing any rows. Call it in this transaction and commit only on `true`: null or any other answer rolls the whole transaction back.
-export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, proven }, release) {
+export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, proven, reports }, release) {
   if (!db.inTransaction) throw new TypeError('an unpaid order is closed in the store transaction');
   const rows = db.prepare('SELECT DISTINCT route, state FROM kit_reservations WHERE jobId = ?').all(jobId);
   const views = new Map();
@@ -78,7 +82,11 @@ export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, 
   return retained => {
     let written = false;
     try {
-      written = writeLine(db, retained, jobId, seller, proof, views);
+      if (reports) {
+        const view = inspect({ jobId, seller, path: paths.payments });
+        if (view?.state !== 'ended' || view.delivered || !isDeepStrictEqual(reports, paymentReports(db, { jobId, seller, binding: reports.binding, view }))) return false;
+      }
+      written = writeLine(db, retained, jobId, seller, proof, views, reports);
       return written;
     } finally {
       if (!written) rollback();
@@ -87,13 +95,14 @@ export function closeUnpaidOrderWithin({ db, inspect }, { jobId, seller, proof, 
   };
 }
 
-function writeLine(db, retained, jobId, seller, proof, views) {
+function writeLine(db, retained, jobId, seller, proof, views, reports) {
   const get = (sql, ...args) => db.prepare(sql).get(...args), run = (sql, ...args) => db.prepare(sql).run(...args);
   const rows = db.prepare('SELECT key, operationId, route, requestHash, state FROM kit_reservations WHERE jobId = ? ORDER BY rowid').all(jobId);
-  if (rows.length === 0 || !isHash(proof) || rows.some(row => row.route === paths.payments)
+  if (!reports && (rows.some(row => row.route === paths.payments)
     || get('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?', jobId)
     || (get("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'")
-      && get('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?', jobId, paths.payments))
+      && get('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?', jobId, paths.payments)))) return false;
+  if (rows.length === 0 || !isHash(proof)
     || !get('SELECT 1 FROM kit_job_owners WHERE job = ? AND closed = 1 AND agreement_hash IS NOT NULL', jobId)
     || !get('SELECT 1 FROM kit_purchase_profiles WHERE job = ?', jobId)
     || !get('SELECT 1 FROM kit_terminal_closures WHERE jobId = ?', jobId)
@@ -106,6 +115,7 @@ function writeLine(db, retained, jobId, seller, proof, views) {
     const target = { jobId, seller, path: route };
     if (![key, requestHash].every(isHash) || operationId !== wireOperationId(target)) return false;
     const view = views.get(route);
+    if (route === paths.payments) return Boolean(reports) && view === 'ended' && ['new', 'recover'].includes(state);
     return ANSWERED.includes(state) ? view === 'completed'
       : state === 'refused' && (view === 'completed' || (view === 'none' && rows.every((row) => row.route !== route || row.state === 'refused')));
   };
@@ -113,6 +123,7 @@ function writeLine(db, retained, jobId, seller, proof, views) {
     || get(`SELECT 1 FROM kit_reservations r JOIN kit_unpaid_keys k ON k.key = unhex(r.key) WHERE r.jobId = ?`, jobId)) return false;
   const requests = rows.map(({ key, operationId, requestHash, state }) => [key, operationId, requestHash, state]);
   run('INSERT INTO kit_unpaid_order_lines (jobId, proof, requests) VALUES (?, ?, ?)', jobId, proof, JSON.stringify(requests));
+  for (const { saved, claim, reason } of reports?.reports ?? []) run('INSERT INTO kit_unpaid_reports VALUES (?, ?, ?, ?)', saved.key, jobId, claim.tx, reason);
   run('DELETE FROM kit_reservation_results WHERE key IN (SELECT key FROM kit_reservations WHERE jobId = ?)', jobId);
   if (run('DELETE FROM kit_reservations WHERE jobId = ?', jobId).changes !== rows.length) throw new Error('the accounting rows moved while the order was closed');
   return true;

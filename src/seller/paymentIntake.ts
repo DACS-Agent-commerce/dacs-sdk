@@ -2597,8 +2597,9 @@ export async function verifySellerPaymentIntake(
             normalizeDemosNativeAddress(observed.payee) === payeeAddress
             ? indeterminate("demos-hash-only-signature") : indeterminate("demos-unavailable");
         }
-        return normalizeDemosNativeAddress(observed.payer) === payerAddress &&
-            normalizeDemosNativeAddress(observed.payee) === payeeAddress
+        const readPayee = normalizeDemosNativeAddress(observed.payee);
+        if (readPayee && readPayee !== payeeAddress) return reject("demos-transfer-payee-mismatch");
+        return normalizeDemosNativeAddress(observed.payer) === payerAddress && readPayee === payeeAddress
           ? indeterminate(`demos-${observed.code}`)
           : reject("demos-transfer-party-or-identity-mismatch");
       }
@@ -2606,6 +2607,10 @@ export async function verifySellerPaymentIntake(
     }
     const observedPayer = normalizeDemosNativeAddress(observed.payer);
     const observedPayee = normalizeDemosNativeAddress(observed.payee);
+    // Only this code says that the exact transfer paid someone else. The next one can also mean another payer who did pay this seller.
+    if (canonicalTxHash(observed.txHash) === claimedTxHash && observedPayee && observedPayee !== payeeAddress) {
+      return reject("demos-transfer-payee-mismatch");
+    }
     if (
       canonicalTxHash(observed.txHash) !== claimedTxHash ||
       !observedPayer || observedPayer !== payerAddress ||

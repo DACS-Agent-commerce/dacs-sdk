@@ -66,7 +66,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { canContinueCreate, continueJobCreate, continuingPayment } from '../devnet-demo/job-create-continuation.mjs';
-import { AMOUNT_UNREADABLE, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
+import { PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
@@ -2794,7 +2794,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       const terms = agreementTerms(session.agreement);
       step = 'payment-intake';
       const intake = await verifySellerPaymentIntake({ jobId, phaseIndex: terms.paymentPhaseIndex, railId: terms.rail, payerPayingKey, receipt: { kind: 'pay-dem', txHash: hash } }, { ...intakeDepsFor(jobId), observeDemosTransfer: observeForClaim(jobId, late) });
-      if (intake.disposition === 'indeterminate' && (intake.reason === hashOnly || intake.reason === AMOUNT_UNREADABLE)) {
+      if (intake.disposition !== 'verified' && PAYMENT_REVIEW_CODES.has(intake.reason)) {
         await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: hash, at: now(), code: intake.reason }));
       }
       if ([...settlementJobs].some(([id,kept]) => kept.jobId === jobId && !hasSettlementCredit(id,jobId))) return { answer: { status: 'indeterminate', reason: 'settlement-collision' } };
@@ -3125,7 +3125,11 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       return ownFinish.run({ ...open, lateReport: true }, submit);
     }) : await submit();
     if (answer?.status === 'indeterminate' && answer.reason === hashOnly) return answer;
-    if (!session.nativeEvidenceWork) refuseLate(late.refused ?? 'late_payment_unproven');
+    if (!session.nativeEvidenceWork) {
+      // The buyer's money can still have reached this seller, so the operator sees the transfer although the report is not taken.
+      if (late.refused === 'late_payment_after_end') await updatePaymentsToCheck(jobId, (directory) => recordPaymentToCheck({ directory, jobId, txHash: paymentTxHash(payment.txHash), at: now(), code: late.refused }));
+      refuseLate(late.refused ?? 'late_payment_unproven');
+    }
     return answer;
   }
   // An entry of the ordinary payment route or of the seller's own recovery, run under the direct admission of its job.
@@ -3266,6 +3270,9 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     // Whether this seller recorded a payment for the job, finished or not. The host's restart cleanup leaves such a job's
     // session and allocation open until its payments operation has a completed answer. Synchronous and read only.
     holdsRecordedPayment: (jobId) => recordedPayment(jobId),
+    // Keeps a transfer on the operator's list of payments to check, under the job's lock. Resolves to whether the list names it, and
+    // throws when the list cannot be read or written: the host ends no order on a wrong amount that the operator cannot see.
+    keepPaymentToCheck: durable ? ({ jobId, txHash, code }) => durable.withJob(jobId, () => recordPaymentToCheck({ directory: join(durableDirectory, PAYMENTS_TO_CHECK_DIRECTORY), jobId, txHash, at: now(), code })) : undefined,
     // The deadline, in milliseconds, of the Agreement this seller retains for the job (the committed Agreement, or the proposal's draft before
     // the commitment), or null when it retains none (a refused or never-made proposal leaves none). A retained Agreement with no deadline
     // answers undefined, so a caller can tell it from none. After the deadline a payment made late is refused. Synchronous and read only; nothing is verified.

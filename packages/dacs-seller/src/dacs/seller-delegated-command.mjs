@@ -8,7 +8,7 @@
 // A completed answer is sent again only after its route's replay checks pass on the current agent. A final refusal
 // (final-command-refusal.mjs) is stored before it is signed, and a repeat gets exactly that stored text.
 import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, inspectWireOperation, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { createRefusalDiagnostics, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { commitmentReplay } from './commitment-replay.mjs';
@@ -659,6 +659,11 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
         || scope.expiresAt !== Math.min(sessions.state(jobId).expiresAt, delegation.payload.expiresAt)) scopeRefused();
       const input = { jobId, txHash: paymentTxHash(payload.txHash), payerPayingKey: payload.payerPayingKey, nativePaymentEvidence: payload.nativePaymentEvidence,
         includedBefore: delegation.payload.expiresAt }, running = lateRuns.get(jobId);
+      // This path saves no accounting row, so the claim shows the report to the order's unpaid check, before the chain is read.
+      inStore((tx) => {
+        tx.assertLease(hostLease);
+        tx.db.prepare('INSERT OR IGNORE INTO kit_payment_transactions VALUES (?, ?, ?)').run(input.txHash, jobId, wireOperationId({ jobId, seller: gate.scope.seller, path: route }));
+      });
       if (running !== undefined && (running.givenUp || running.claim !== canonicalize(input))) refuse('late_payment_busy', 408);
       const paid = running === undefined ? await runLatePayment(ctx, input) : PAYMENT_IN_PROGRESS;
       // Manual review grants no authority for a new signed answer under an expired capability.

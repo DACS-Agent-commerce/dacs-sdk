@@ -412,11 +412,14 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     }
   };
   const terminalForReclamation = jobId => sessionEnded(jobId) && !awaitsFinalCheck(jobId) && deliveredOrUnpaid(jobId);
-  // An unpaid order has no payment step and no recorded payment. A completed, open, ended or unreadable one is no such proof.
-  const neverPaid = (jobId, seller) => {
+  // An unpaid order has no payment step and no recorded payment. An ended step needs the watcher's saved rejections, which the
+  // retirement compares again. A completed, open or unreadable step is no such proof.
+  const neverPaid = ({ jobId, seller, reports }) => {
     let payment;
     try { payment = wireOperationView({ jobId, seller, path: PAYMENT }); } catch { /* Still read the seller record. */ }
-    return holdsPayment(jobId) === false && payment?.state === 'none' && payment.delivered !== true;
+    return holdsPayment(jobId) === false
+      && (payment?.state === 'none' || (payment?.state === 'ended' && reports?.view?.state === 'ended'))
+      && payment.delivered !== true;
   };
   // A purchase's TP-1 tuple, as the canonical text kept for its job.
   const purchaseProfileText = (profile) => {
@@ -598,7 +601,7 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
   function retireUnpaidOrder(job, time) {
     return immediate(() => {
       let order, unpaid = false;
-      try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(job, order.seller); } catch { /* An unreadable order stays held. */ }
+      try { order = lineFor(job); unpaid = order?.jobId === job && neverPaid(order); } catch { /* An unreadable order stays held. */ }
       finalCheck = job;
       try { retireSlotsWithin(time, job, { capacity: true, jobs: [] }); } finally { finalCheck = null; }
       if (!reservationLedger.jobRetiredWithin(job)) return undefined;
@@ -764,7 +767,9 @@ export function createSellerTransportStore({ path, maxRecords = 10000, maxJobs =
     close: () => db.close(),
   };
   storeInternals.set(store, Object.freeze({ db, transaction, challenges, admissionCounts, keepPurchaseProfileWithin, reserveAdmissionWithin, retireSlotsWithin, retireSlots, closeUnpaidOrder, retainedReservationCount, limits: Object.freeze({ maxContextRecords, maxStartsPerHour, maxStartsPerBuyerPerHour }),
-    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations, neverPaid, delegatedKeys }));
+    terminalSession, sessionState: contextSessionState, bindTerminalCleanup, flushTerminalObservations,
+    // A failed start has no watcher proof, so only an absent payment can release it.
+    neverPaid: (jobId, seller) => neverPaid({ jobId, seller }), delegatedKeys }));
   return store;
 }
 

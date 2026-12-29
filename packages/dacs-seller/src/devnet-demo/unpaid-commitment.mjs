@@ -5,6 +5,7 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
+import { AMOUNT_MISMATCH, paymentReports } from '../dacs/refused-payment-reports.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { closedCommitmentProof, NO_UNPAID_VERSION, OTHER_BUILD } from './never-signed-line.mjs';
@@ -39,11 +40,6 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   const proven = new Map(), compacted = new Set(), missing = new Set(), timedOut = new Set();
   const withoutVersion = new Set(), otherBuild = new Set();
   const attempted = new Set();
-  const commands = () => db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get();
-  const paymentReported = job => db.prepare('SELECT 1 FROM kit_payment_transactions WHERE jobId = ?').get(job)
-    || db.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ?').get(job, paths.payments)
-    || (commands() && db.prepare('SELECT 1 FROM delegated_command_requests WHERE jobId = ? AND route = ?').get(job, paths.payments));
-
   const claimOf = hash => db.prepare('SELECT jobId, operationId FROM kit_payment_transactions WHERE tx = ?').get(hash);
   function assignmentsKept(assignments) {
     for (const [hash, claim] of assignments) {
@@ -74,7 +70,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   }
 
   function order(jobId) {
-    if (held() !== true || paymentReported(jobId)) return null;
+    if (held() !== true) return null;
     const admission = admissionRecord(jobId);
     if (admission?.state !== 'settled' || admission.contextOutcome !== 'success' || !count(admission.admittedAt)
       || admission.jobId !== jobId || admission.seller !== seller) return null;
@@ -98,15 +94,28 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     const inspect = path => inspectOperation({ jobId, seller, path });
     const answer = inspect(paths.commitments), signature = inspect(paths.commitmentSignature);
     if (answer.state !== 'completed' || answer.binding !== wireOperationBinding({ profile, buyer, agreementHash })
-      || answer.outcome.status !== 200 || inspect(paths.payments).state !== 'none'
+      || answer.outcome.status !== 200
       || !['none', 'completed'].includes(signature.state)
       || (signature.state === 'completed' && (signature.binding !== answer.binding || signature.outcome.status !== 200))) return null;
+    const reports = paymentReports(db, { jobId, seller, binding: answer.binding, view: inspect(paths.payments) });
+    if (reports === false) return null;
     const body = JSON.parse(answer.outcome.text);
     if (body.status !== 'committed' || body.address !== commitment.logicalAddress) return null;
     const scope = hashOf({ jobId, seller, buyer, agreementHash, agreementAnchor, commitment, deadline, admittedAt: admission.admittedAt });
     const assignments = new Map();
-    return { assignments, scope, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
+    return { assignments, scope, reports, buyer, agreementHash, address, payee, deadline, ref, tx, commitment, jobId, amountOs: terms.price.amountOs,
       paymentFor: used => paymentFor(used, buyer, assignments) };
+  }
+
+  // This seller has the money of another amount, so its order ends only once the operator's review list names each such transfer. That
+  // also covers a rejection saved before the list took this code, a failed write and a full list: each of them keeps the order.
+  async function listedForReview({ jobId, reports }) {
+    try {
+      for (const { claim, reason } of reports.reports) {
+        if (reason === AMOUNT_MISMATCH && await agent.keepPaymentToCheck({ jobId, txHash: claim.tx, code: reason }) !== true) return false;
+      }
+      return true;
+    } catch { return false; }
   }
 
   // These rows must survive retirement unchanged. The transaction itself closes the owner,
@@ -134,7 +143,8 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
   const describe = (key, value) => key.startsWith('demo/artifact/') ? value : null;
   function currentProof({ key, row, artifacts, scope, before, current }) {
     const { jobId } = current;
-    if (order(jobId)?.scope !== scope) return false;
+    const latest = order(jobId);
+    if (latest?.scope !== scope || !isDeepStrictEqual(latest.reports, current.reports)) return false;
     const entries = artifacts.usage(describe).rows.map(({ key, facts }) => [key, facts]);
     const saved = entries.find(([name]) => name === key)?.[1];
     const writing = openWrites(entries);
@@ -258,6 +268,8 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
     if (complete(row.unpaidClose, scope) && order(jobId)?.scope === scope) {
       missing.delete(jobId);
       timedOut.delete(jobId);
+      if (!returned && current.reports && !await listedForReview(current)) return;
+      turn.check();
       const entry = { key, row, artifacts, scope, before, current, allocation };
       if (!currentProof(entry)) return;
       if (transport && !compacted.has(key)) {
@@ -270,7 +282,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       if (returned || !isDeepStrictEqual(allocation, place(jobId))) return;
       const proof = row.unpaidClose.digest;
       const verify = () => db.inTransaction && proven.get(jobId) === entry && ended(jobId);
-      entry.line = { jobId, seller, proof, proven: verify };
+      entry.line = { jobId, seller, proof, proven: verify, reports: current.reports };
       proven.set(jobId, entry);
     }
   }
