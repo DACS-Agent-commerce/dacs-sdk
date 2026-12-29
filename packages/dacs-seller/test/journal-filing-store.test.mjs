@@ -5,7 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS as paths, openWireRequestJournal, wireOperationId } from '@kynesyslabs/dacs/wire';
+import { bindReconciledJournal } from '../src/dacs/unstarted-reservations.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
 import { buyer } from './helpers/protocol-fixture.mjs';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
@@ -18,7 +19,8 @@ import { checkFiledRows, orderRows } from './helpers/filed-order-rows.mjs';
 const TABLES = `CREATE TABLE kit_slot_retirements(job, job_retired, context_retired); CREATE TABLE kit_terminal_closures(jobId, state);
   CREATE TABLE kit_job_owners(job, seller, closed, agreement_hash); CREATE TABLE kit_allocations(jobId, state, record);
   CREATE TABLE kit_payment_transactions(tx, jobId); CREATE TABLE peer_jobs(job); CREATE TABLE kit_unpaid_order_lines(jobId);
-  CREATE TABLE kit_reservations(jobId, state)`;
+  CREATE TABLE kit_job_holds(jobId, seller); CREATE TABLE kit_reservation_results(key, result);
+  CREATE TABLE kit_reservations(jobId, state, key, rev, route, operationId, requestHash)`;
 
 async function world(t, { maxRecords } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-filing-')), f = finishedOrder(), records = orderRecords(f), db = new DatabaseSync(':memory:');
@@ -36,7 +38,8 @@ async function world(t, { maxRecords } = {}) {
   add('kit_job_owners', f.jobId, seller, 1, row.agreement_hash);
   add('kit_allocations', f.jobId, 'released', row.record);
   add('kit_payment_transactions', row.tx, f.jobId);
-  add('kit_reservations', f.jobId, 'completed');
+  add('kit_job_holds', f.jobId, seller);
+  add('kit_reservations', f.jobId, 'completed', 'ordinary', 1, paths.commitments, null, null);
   for (const { key, facts } of f.transport) await w.journals[0].put(key, facts);
   for (const { key, facts } of f.artifacts) await w.journals[1].put(key, facts);
   return Object.assign(w, {
@@ -98,7 +101,7 @@ test('a journal full of one filed order takes the writes of the next one', async
 });
 
 for (const [name, change] of Object.entries({
-  'an active reservation': w => w.add('kit_reservations', w.f.jobId, 'reserving'),
+  'an active reservation': w => w.add('kit_reservations', w.f.jobId, 'reserving', hash, 1, paths.commitmentSignature, null, null),
   'an unresolved approval': w => w.f.approvals.push({ ...w.f.approvals[0], signAuthorized: true, outcome: null }),
   'an unpaid proof': w => w.add('kit_unpaid_order_lines', w.f.jobId),
   'a second reported payment': w => w.add('kit_payment_transactions', hash, w.f.jobId),
@@ -182,5 +185,28 @@ test('with multiple wire reports only the claim matching the verified intake can
   assert.deepEqual(w.rows(), before);
   w.records.session.nativeEvidenceWork.intake.settlementIdentity.txHash = w.records.row.tx;
   w.file();
+  checkFiledRows(w.directory, w.jobs, before);
+});
+
+test('an unused optional commitment files only with the reconciled revision and a still absent operation', async t => {
+  const w = await world(t), before = w.rows(), jobId = w.f.jobId, path = paths.commitmentSignature;
+  w.db.exec(`CREATE TABLE kit_unpaid_totals(id, requests); CREATE TABLE kit_unpaid_keys(key, jobId);
+    ALTER TABLE kit_unpaid_order_lines ADD COLUMN requests`);
+  w.add('kit_reservations', jobId, 'reserving', hash, 2, path, wireOperationId({ jobId, seller, path }), 'a'.repeat(64));
+  w.add('kit_reservation_results', hash, JSON.stringify({ kind: 'not-published' }));
+  w.file();
+  assert.deepEqual(w.rows(), before, 'a label without a reconciled journal is insufficient');
+  bindReconciledJournal(w.db, openWireRequestJournal(mkdtempSync(join(w.directory, 'wire-'))));
+  w.records.views[path] = { state: 'completed' };
+  w.file();
+  assert.deepEqual(w.rows(), before, 'the operation must still be absent');
+  w.records.views[path] = { state: 'none' };
+  w.db.exec("UPDATE kit_reservations SET rev = 3 WHERE state = 'reserving'");
+  w.file();
+  assert.deepEqual(w.rows(), before, 'a later revision cannot use the proof');
+  w.db.exec("UPDATE kit_reservations SET rev = 2 WHERE state = 'reserving'");
+  w.restart();
+  w.file();
+  w.restart();
   checkFiledRows(w.directory, w.jobs, before);
 });

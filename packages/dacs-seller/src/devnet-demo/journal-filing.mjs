@@ -8,6 +8,7 @@ import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
+import { unstartedOnly } from '../dacs/unstarted-reservations.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { MAX_LISTING_CREATES, recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
 import { signedHistoryReader } from './signed-judge.mjs';
@@ -24,13 +25,13 @@ const check = ok => { if (!ok) throw new Error('incomplete seller journal group'
 
 // A single wire claim names the payment directly. Otherwise the verified intake must identify the report.
 const paidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash,
+    EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND state = 'reserving') AS reserving,
     CASE WHEN count(p.tx) = 1 THEN min(p.tx) END AS tx FROM kit_slot_retirements r
   JOIN kit_terminal_closures t ON t.jobId = r.job JOIN kit_job_owners o ON o.job = r.job
   JOIN kit_allocations a ON a.jobId = r.job LEFT JOIN kit_payment_transactions p ON p.jobId = r.job
   WHERE r.job_retired = 1 AND r.context_retired = 1 AND o.closed = 1 AND o.seller = ? AND a.state = 'released'
     AND NOT EXISTS (SELECT 1 FROM peer_jobs WHERE job = r.job)
     AND NOT EXISTS (SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = r.job)
-    AND NOT EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND state = 'reserving')
   GROUP BY r.job`);
 
 // A first late report is kept in the durable session after verification, without a wire reservation.
@@ -53,11 +54,14 @@ function verifiedReport(db, session, payment) {
 }
 
 // Read the stored payment answer and the authenticated session again. Throws unless the seller delivered this order in full.
-export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds, db }, { job, record, agreement_hash: agreementHash, tx }) {
+export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds, db }, { job, record, agreement_hash: agreementHash, tx, reserving }) {
   const allocation = JSON.parse(record), session = agent.durableSessionOf(job), view = path => wireOperationView({ seller, jobId: job, path });
   check(allocation.jobId === job && allocation.seller === seller
     && [paths.context, paths.proposals, paths.commitments, paths.payments].every(route => Object.hasOwn(allocation.slots, route))
     && Object.values(allocation.slots).every(value => value === 'returned'));
+  // Only an unused signature route can still say 'reserving'. Recheck its startup proof against the live journal as retirement does.
+  if (reserving) check(db.prepare('SELECT 1 FROM kit_job_holds WHERE jobId = ? AND seller = ?').get(job, seller)
+    && unstartedOnly(db, job, target => target.path === paths.commitmentSignature ? wireOperationView(target) : null));
   const committed = view(paths.commitments), payment = view(paths.payments);
   check(committed.state === 'completed' && committed.outcome.status === 200
     && ['none', 'completed'].includes(view(paths.commitmentSignature).state)
