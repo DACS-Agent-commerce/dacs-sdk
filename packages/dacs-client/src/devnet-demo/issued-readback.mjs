@@ -24,7 +24,7 @@ import { agreementRequestHash } from '../dacs/agreement-create-delivery.mjs';
 import { isWalletLaneKey, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { ownWalletCall } from '../dacs/own-wallet-delivery.mjs';
 
-const INTENT_PREFIX = 'devnet/native-transfer/';
+const INTENT_PREFIX = 'devnet/native-transfer/', PAYMENT_KEY_PREFIX = 'devnet/payment-key/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
 // The whole dispatch history of a signed transaction this process kept to itself: signed, and at most marked as held.
 const KEPT_HISTORIES = ['signed', 'signed,signed-held'];
@@ -102,6 +102,29 @@ function readableCall(key, row, pins, signed, claim, intents, calls) {
     && r.network === pins.network && r.chainIdentity === pins.chainIdentity && Number.isSafeInteger(r.blockNumber) && TRANSFER_HASH.test(r.blockHash);
 }
 
+// One issuance answer reads the journal several times, also under the payer
+// lock. Every scan and lookup must show the payment key rows of the first read.
+function agreeingKeyRows(journal, firstRows) {
+  const isKey = key => key.startsWith(PAYMENT_KEY_PREFIX);
+  const first = firstRows.filter(([key]) => isKey(key)), saved = new Map(first);
+  const agree = (seen, expected) => {
+    if (!isDeepStrictEqual(seen, expected)) throw new Error('the payment key rows disagree with the first read');
+  };
+  return {
+    withWalletLock: (key, work) => journal.withWalletLock(key, work),
+    async entries() {
+      const rows = await journal.entries();
+      agree(rows.filter(([key]) => isKey(key)), first);
+      return rows;
+    },
+    async get(key) {
+      const row = await journal.get(key);
+      if (isKey(key)) agree(row ?? undefined, saved.get(key));
+      return row;
+    },
+  };
+}
+
 // The wallet and transport can keep several copies of a CREATE. Each required
 // record must independently name the same signed bytes and inclusion.
 async function issuedOrder(sourceCapability, issuance, forPayment) {
@@ -124,12 +147,13 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
   const relay = () => readRelayLane({ sourceCapability, signedLane, operation, fail });
   relay();
   const prefix = lane.slice(0, -1) + ',', calls = new Set(), ended = new Map();
-  let history = false, intents;
+  let history = false, intents, keyJournal;
   for (const journal of new Set([sourceCapability.journal, walletConfig.journal])) {
     const rows = structuredClone(await journal.entries()), entries = new Map(rows);
-    if (journal === sourceCapability.journal) intents = entries;
     if (entries.size !== rows.length) return null;
-    snapshots.set(journal, rows);
+    const agreeing = agreeingKeyRows(journal, rows);
+    if (journal === sourceCapability.journal) [intents, keyJournal] = [entries, agreeing];
+    snapshots.set(agreeing, rows);
     const required = [];
     if (journal === walletConfig.journal) required.push(planKey, walletKey);
     if (journal === sourceCapability.journal) {
@@ -142,7 +166,7 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
         if (!isDeepStrictEqual(row, await journal.get(key)) || !readableCall(key, row, pins, signed, claim, intents, calls)) return null;
         continue;
       }
-      if (key.startsWith('devnet/payment-key/')) {
+      if (key.startsWith(PAYMENT_KEY_PREFIX)) {
         if (!row?.operationId) return null;
         if (key === pendingKey) {
           if (journal !== sourceCapability.journal || row.stage !== 'prepared'
@@ -212,25 +236,20 @@ async function issuedOrder(sourceCapability, issuance, forPayment) {
   // A retried guarded refusal has already supplied its exact closed row.
   // Check that same key and the wallet again, without reopening Pay.
   const payment = unclaimed ?? (recheckWallet && closedKey?.payment);
-  let decision, issuanceKey;
-  if (unclaimed) {
-    // The guard can stop after armPayment. Its exact row must agree with the
-    // scan, and the wallet still has to prove nothing was signed below.
-    const row = await sourceCapability.journal.get(pendingKey);
-    if (intents.has(pendingKey) ? !isDeepStrictEqual(row, intents.get(pendingKey)) : row != null) return null;
-  }
+  let decision;
+  // The guard can stop after armPayment. Its exact row must agree with the
+  // scan, and the wallet still has to prove nothing was signed below.
+  if (unclaimed) await keyJournal.get(pendingKey);
   if (payment) {
-    const key = closedKey?.key ?? pendingKey;
-    issuanceKey = { key, row: intents.get(key) };
     const payerNonce = nonceFromNode(await sourceNode(sourceCapability)('getAddressNonce', { address: wallet }));
-    decision = await decideWalletRelease({ sourceCapability, signedLane, operation, payerNonce, issuanceKey, ...payment });
+    decision = await decideWalletRelease({ sourceCapability, signedLane, operation, payerNonce, keyJournal, ...payment });
     if (decision.proof !== 'nothing-signed') return null;
   }
   // Keep node reads outside the payer lane. Before handoff there is no
   // transfer to check, so confirm the complete wallet snapshot and relay.
   const confirm = async () => {
     if (recheckWallet && payment) {
-      const current = await decideWalletRelease({ sourceCapability, signedLane, operation, earlier: decision, issuanceKey, ...payment });
+      const current = await decideWalletRelease({ sourceCapability, signedLane, operation, earlier: decision, keyJournal, ...payment });
       if (current.proof !== 'nothing-signed') return false;
     }
     for (const [journal, rows] of snapshots) if (!isDeepStrictEqual(rows, await journal.entries())) return false;
@@ -484,7 +503,7 @@ export async function endedKeptPayments({ sourceCapability, operation, coordinat
  * `{ proof: 'close-required', status, identity }` of paymentToClose, which frees nothing by itself: the host must close it first.
  * Both passes must get the same answer from the reader, which is asked before the payer nonce is judged.
  */
-export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier, closing, issuanceKey }) {
+export async function decideWalletRelease({ sourceCapability, signedLane, operation, coordinates, events, payerNonce, earlier, closing, keyJournal }) {
   const fail = uncertainty(operation), { from, nonceFence, expectedNonce } = coordinates;
   const reported = purchaseShowsPayment(coordinates, events);
   if (reported && !closing?.report) throw fail('the purchase\'s own records show a sign of a payment');
@@ -498,7 +517,8 @@ export async function decideWalletRelease({ sourceCapability, signedLane, operat
   if (earlier && begun !== (earlier.proof === CLOSE_REQUIRED)) throw fail('the relay reader changed its answer between the two passes');
   const toClose = begun ? paymentToClose({ sourceCapability, operation, coordinates, events, ...closing }) : null;
   await assertUnclaimed({ sourceCapability, coordinates, fail });
-  const reader = paymentJournalReader(sourceCapability);
+  // An issuance read passes the journal that also checks its payment key rows (agreeingKeyRows).
+  const journal = keyJournal ?? sourceCapability.journal, reader = paymentJournalReader({ pins: sourceCapability.pins, journal });
   const { rows, intents, laneMatches } = await readTransferRows({ sourceCapability: reader, coordinates, fail });
   if (intents.length || laneMatches) throw fail('a journal row names this transfer');
   if (payerNonce !== undefined && payerWriteUnread(rows, from, expectedNonce)) throw fail('another write of this payer is not read back yet');
@@ -507,7 +527,7 @@ export async function decideWalletRelease({ sourceCapability, signedLane, operat
   const signed = transactions.filter(({ transaction }) => paysHandoff(transaction.content, coordinates));
   if (toClose && signed.length) throw fail('a signed record carries this transfer');
   if (signed.length === 0) {
-    await assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, issuanceKey, fail });
+    await assertKeyUncalled({ sourceCapability, journal, operation, coordinates, rows, earlier, fail });
     return toClose ?? { proof: 'nothing-signed' };
   }
   const artifacts = new Set(signed.map(({ record }) => record.artifactHash)), { hash } = signed[0].transaction;
@@ -608,22 +628,13 @@ async function assertNodeNeverSaw({ sourceCapability, coordinates, hash, fail })
 
 // A called key can have signed bytes that no record names, so the payment's own key row decides. The second pass runs under the payer's
 // lane lock and reads the row under its key lock, in the order a send takes both.
-async function assertKeyUncalled({ sourceCapability, operation, coordinates, rows, earlier, issuanceKey, fail }) {
-  const { journal } = sourceCapability, { payload } = coordinates, key = paymentLane(sourceCapability, payload.content)?.key;
+async function assertKeyUncalled({ sourceCapability, journal, operation, coordinates, rows, earlier, fail }) {
+  const { payload } = coordinates, key = paymentLane(sourceCapability, payload.content)?.key;
   if (!key) throw fail('the saved payment names no readable transfer');
   let row = rows.find(([name]) => name === key)?.[1];
-  // A different uncalled state cannot substitute for the exact prepared
-  // or closed row (or absence before a guard), even under the lock.
-  if (issuanceKey) {
-    const expected = issuanceKey.row === undefined ? [] : [[key, issuanceKey.row]];
-    if (key !== issuanceKey.key || !isDeepStrictEqual(rows.filter(([name]) => name === key), expected))
-      throw fail('the payment key scan disagrees with the issuance snapshot');
-  }
   if (earlier) {
     try { row = await paymentJournalLock(journal, key, () => paymentJournalCall(() => journal.get(key))); }
     catch (cause) { throw fail('the payment key record could not be read', cause); }
-    if (issuanceKey && !isDeepStrictEqual(row ?? undefined, issuanceKey.row))
-      throw fail('the locked payment key disagrees with the issuance snapshot');
   }
   const state = paymentKeyState(row, operation, payload);
   if (state === 'called') throw fail('the payment key was called and nothing proves that its signature can never run', undefined, { keyCalled: true });
