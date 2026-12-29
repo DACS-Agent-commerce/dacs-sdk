@@ -2,7 +2,7 @@
 // A buyer's request follows ordinary nonce accounting, including on a retry.
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { inspectWireOperation } from '@kynesyslabs/dacs/wire';
+import { inspectWireOperation, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
 const prepared = new WeakMap();
@@ -26,14 +26,15 @@ export const sellerPayment = Object.freeze({
     const { get, run, ledger } = store;
     const { payload, route, operationId, paymentTx, checkCapacityWithin } = input;
     const { journal, view, commands, ready } = prepared.get(payload);
-    const row = get(`SELECT r.state, r.rev, x.result FROM kit_reservations r
+    // The first report of this hash can be another job's. The exact reservation belongs to this job.
+    const row = get(`SELECT r.state, r.rev, x.result, t.jobId, t.operationId FROM kit_reservations r
       LEFT JOIN kit_reservation_results x ON x.key = r.key
-      JOIN kit_payment_transactions t ON t.jobId = r.jobId AND t.operationId = r.operationId
+      JOIN kit_payment_transactions t ON t.tx = ?
       WHERE r.key = ? AND r.requestHash = ? AND r.jobId = ? AND r.operationId = ? AND r.route = ?
-        AND r.buyer = ? AND t.tx = ? AND r.class = 'general' AND r.allocationId IS NULL
+        AND r.buyer = ? AND r.class = 'general' AND r.allocationId IS NULL
         AND NOT EXISTS (SELECT 1 FROM kit_payment_attempts WHERE key = r.key)`,
-    key, requestHash, payload.jobId, operationId, route, payload.buyer, paymentTx);
-    if (!row) replay();
+    paymentTx, key, requestHash, payload.jobId, operationId, route, payload.buyer);
+    if (!row || row.operationId !== wireOperationId({ ...payload, jobId: row.jobId })) replay();
     const classified = row.state === 'reserving' && row.rev === 2 && row.result === unpublished;
     if (!classified && !(row.result === null && ((row.state === 'reserving' && row.rev === 1) ||
         (row.state === 'refused' && row.rev === 2)))) replay();
