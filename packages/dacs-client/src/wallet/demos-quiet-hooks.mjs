@@ -44,7 +44,6 @@ const REVIEWED_SOURCES = Object.freeze({
 });
 
 let targetUrls = new Set();
-let reviewedSources = REVIEWED_SOURCES;
 let transformedUrls = new Set();
 
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex');
@@ -52,17 +51,16 @@ const unreviewed = (url, reason) => Object.assign(new Error(`${url}: ${reason}`)
 
 /**
  * Receives the registration data: `port` (answers any message with the target URLs transformed
- * so far), `targets` (the file URLs to transform) and `reviewed` (a replacement table, used only
- * by tests; registration passes none).
+ * so far) and `targets` (the file URLs to transform).
  */
-export function initialize({ port, targets, reviewed = REVIEWED_SOURCES }) {
+export function initialize({ port, targets }) {
   targetUrls = new Set(targets);
-  reviewedSources = reviewed;
   transformedUrls = new Set();
   port.on('message', () => port.postMessage([...transformedUrls]));
 }
 
-function transformReviewedSource(url, bytes) {
+/** The source of `url` with its diagnostic statements emptied, checked against `reviewedSources`. The load hook always passes the table above. */
+export function transformReviewedSource(url, bytes, reviewedSources) {
   const name = url.slice(url.lastIndexOf('/') + 1);
   const sourceSha256 = sha256(bytes);
   const entry = (Object.hasOwn(reviewedSources, name) ? reviewedSources[name] : []).find(candidate => candidate.sourceSha256 === sourceSha256);
@@ -82,7 +80,7 @@ export async function load(url, context, nextLoad) {
   const result = await nextLoad(url, context);
   if (!targetUrls.has(url)) return result;
   if (result.source == null) throw unreviewed(url, 'no source to review');
-  const source = transformReviewedSource(url, Buffer.from(result.source));
+  const source = transformReviewedSource(url, Buffer.from(result.source), REVIEWED_SOURCES);
   transformedUrls.add(url);
   return { ...result, source };
 }
