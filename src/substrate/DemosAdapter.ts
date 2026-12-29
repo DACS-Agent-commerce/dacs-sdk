@@ -119,6 +119,7 @@ const WRITE_ONCE_VISIBILITY_TIMEOUT_MS = 120_000;
 const WRITE_ONCE_VISIBILITY_POLL_MS = 500;
 const DAHR_INCLUSION_TIMEOUT_MS = 120_000;
 const DAHR_INCLUSION_POLL_MS = 500;
+const DAHR_CLEANUP_TIMEOUT_MS = 5_000;
 /** @internal Items requested per storage-program search page; also the most one page may hold. */
 export const STORAGE_SEARCH_PAGE_SIZE = 100;
 /** @internal Wire bytes allowed for one storage-program search reply, including its RPC envelope. */
@@ -4804,6 +4805,7 @@ export class DemosAdapter implements SubstrateAdapter {
         if (signal?.aborted) throw cancelled();
         const lease = this.activeWriteLease!;
         const client = this.#requireDemos();
+        let cleanup: Promise<void> | undefined;
         const result = (async (): Promise<ProxyFetchResult> => {
           const dahr = await watch<any>((client as any).web2.createDahr(), "DAHR setup");
           try {
@@ -4835,21 +4837,22 @@ export class DemosAdapter implements SubstrateAdapter {
               fetchedAt: Number(response?.timestamp ?? Date.now()),
             };
           } finally {
-            if (typeof dahr?.stopProxy === "function") {
-              await dahr.stopProxy().catch(() => {});
-            }
+            try {
+              if (typeof dahr?.stopProxy === "function") {
+                const stopped = Promise.resolve(dahr.stopProxy()).catch(() => {});
+                cleanup = stopped;
+                await new Promise<void>(resolve => {
+                  const timer = setTimeout(resolve, DAHR_CLEANUP_TIMEOUT_MS);
+                  void stopped.then(() => { clearTimeout(timer); resolve(); });
+                });
+              }
+            } catch { /* A synchronous cleanup error cannot replace the work's outcome. */ }
           }
         })();
         return {
           result,
-          // DAHR is a wallet transaction. Retain both the in-process wallet
-          // lane and the durable cross-process lease until the canonical tx is
-          // included (or definitively fails), so the next write cannot sign the
-          // same account nonce against a stale node view.
-          safe: result.then(
-            () => undefined,
-            () => undefined,
-          ),
+          // The cleanup timer bounds only the caller. Both wallet locks wait for stopProxy.
+          safe: result.then(() => cleanup, () => cleanup),
         };
       });
 
