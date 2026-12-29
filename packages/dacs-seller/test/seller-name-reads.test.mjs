@@ -21,11 +21,12 @@ const evidence = paymentEvidenceAddress(agreement.jobId, 'demos-native:DEM', 2);
 const { network, chainIdentity, pinVersion } = TP1_APPROVED_IDENTITY_RECORD;
 const expected = { network, chainIdentity, pinVersion, endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner' };
 
-function sellerReads(t, count, namesakes = 0, onPage) {
+function sellerReads(t, count, namesakes = 0, onPage, list) {
   const programs = Array.from({ length: count }, (_, n) => ({
     owner: seller.address, storageAddress: 'stor-' + n.toString(16).padStart(40, '0'), programName: 'other-' + n,
   }));
   const calls = [], gets = [], now = () => NOW;
+  let namesake;
   const answer = response => Response.json({ result: 200, response, require_reply: false, extra: null });
   const fetchImpl = async (url, { body }) => {
     if (!body) {
@@ -35,10 +36,14 @@ function sellerReads(t, count, namesakes = 0, onPage) {
     const { message, data } = JSON.parse(body).params[0];
     calls.push({ message, data });
     if (message === 'getBlockByNumber') return answer({ number: 0, status: 'confirmed', hash: chainIdentity, content: {} });
-    if (message === 'getStorageProgramsByOwner') await onPage?.(data);
-    if (message === 'getStorageProgramsByOwner') return answer(programs.filter(r => r.owner === data.owner).slice(data.offset, data.offset + data.limit));
+    if (message === 'getStorageProgramsByOwner') {
+      await onPage?.(data);
+      if (list) return answer(list(context, namesake));
+      return answer(programs.filter(r => r.owner === data.owner).slice(data.offset, data.offset + data.limit));
+    }
     assert.equal(message, 'searchStoragePrograms');
     const foreign = Array.from({ length: namesakes }, (_, n) => ({ storageAddress: 'stor-' + (2000 + n).toString(16).padStart(40, '0'), programName: data.query }));
+    namesake = foreign[0];
     return answer(programs.filter(row => row.programName === data.query).concat(foreign).slice(data.options.offset, data.options.offset + data.options.limit));
   };
   const context = { network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
@@ -54,12 +59,17 @@ function sellerReads(t, count, namesakes = 0, onPage) {
     calls.length = gets.length = 0;
     if (logicalAddress === marker) {
       const result = await asOneRequest(() => sessionAdmission.readRevocationSurfaces({ listingPin, jobId: agreement.jobId }));
-      assert.deepEqual(result, [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: 'name-index-miss' }]);
+      assert.deepEqual(result, [{ kind: 'catalog', status: 'active', readStatus: 'unavailable', readFailureReason: list ? 'indeterminate' : 'name-index-miss' }]);
     } else {
       const result = await asOneRequest(() => consumer.readEvidence({ agreement, writer: seller.claim }));
       assert.equal(result.disposition, 'indeterminate');
-      assert.equal(result.nativeObservation, 'name-index-miss');
-      assert.equal(result.connectionId, context.connectionId);
+      if (list) {
+        assert.equal(result.nativeReadStatus, 'indeterminate');
+        assert.equal(result.nativeObservation, undefined);
+      } else {
+        assert.equal(result.nativeObservation, 'name-index-miss');
+        assert.equal(result.connectionId, context.connectionId);
+      }
     }
     const offsets = namesakes ? [...Array.from({ length: Math.ceil((count - 1) / 49) }, (_, i) => 49 * i), count - 1, count] : [];
     assert.deepEqual(calls.map(c => c.message), ['getBlockByNumber', 'searchStoragePrograms', ...offsets.map(() => 'getStorageProgramsByOwner')]);
@@ -124,3 +134,11 @@ for (const surface of [true, false]) for (const timeout of [false, true]) {
     assert.deepEqual(offsets, [0]);
   });
 }
+
+for (const [label, list] of [
+  ['an unreadable program on the owner page', (_context, namesake) => [{ ...namesake, owner: seller.address }]],
+  ['an owner page from another connection', context => { context.connectionId = 'other'; return []; }],
+]) test('revocation and evidence hold on ' + label, async t => {
+  await sellerReads(t, 0, 1, undefined, list)(marker);
+  await sellerReads(t, 0, 1, undefined, list)(evidence);
+});
