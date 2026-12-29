@@ -58,7 +58,8 @@ async function startOrder(world, key) {
     assert.equal(result.success, true);
     return result.data.signature ?? result.data;
   };
-  const { publicEndpoint, ...selection } = world.selection(buyer);
+  const selection = { ...world.selection(buyer) };
+  delete selection.publicEndpoint;
   if (key) selection.idempotencyKey = key;
   await service.prepare(selection);
   const { operationId, token } = buyer.soleRetainedPurchase(), request = { operationId, token };
