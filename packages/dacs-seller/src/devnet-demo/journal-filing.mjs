@@ -7,6 +7,7 @@ import { EXECUTION_WINDOW_BLOCKS, windowVersion } from '@kynesyslabs/dacs/substr
 import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
 import { nativeWalletLaneKey } from '@kynesyslabs/dacs-client/wallet/effect-history';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
+import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
 import { commitmentKey } from './commitment-window.mjs';
 import { MAX_LISTING_CREATES, recoveryKeyOf, replacementIdOf } from './retained-create-recovery.mjs';
 import { signedHistoryReader } from './signed-judge.mjs';
@@ -21,18 +22,38 @@ const height = n => Number.isSafeInteger(n) && n >= 0;
 const transfer = 'devnet/native-transfer/';
 const check = ok => { if (!ok) throw new Error('incomplete seller journal group'); };
 
-// The closed orders with one reported payment, no unpaid proof and no request still being reserved. The order itself is checked below.
-const paidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash, min(p.tx) AS tx FROM kit_slot_retirements r
+// A single wire claim names the payment directly. Otherwise the verified intake must identify the report.
+const paidOrders = db => db.prepare(`SELECT r.job, a.record, o.agreement_hash,
+    CASE WHEN count(p.tx) = 1 THEN min(p.tx) END AS tx FROM kit_slot_retirements r
   JOIN kit_terminal_closures t ON t.jobId = r.job JOIN kit_job_owners o ON o.job = r.job
-  JOIN kit_allocations a ON a.jobId = r.job JOIN kit_payment_transactions p ON p.jobId = r.job
+  JOIN kit_allocations a ON a.jobId = r.job LEFT JOIN kit_payment_transactions p ON p.jobId = r.job
   WHERE r.job_retired = 1 AND r.context_retired = 1 AND o.closed = 1 AND o.seller = ? AND a.state = 'released'
     AND NOT EXISTS (SELECT 1 FROM peer_jobs WHERE job = r.job)
     AND NOT EXISTS (SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = r.job)
     AND NOT EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND state = 'reserving')
-  GROUP BY r.job HAVING count(*) = 1`);
+  GROUP BY r.job`);
+
+// A first late report is kept in the durable session after verification, without a wire reservation.
+function verifiedReport(db, session, payment) {
+  const { jobId, nativeEvidenceWork: { txHash, payerPayingKey, intake }, latePaymentReport: late } = session;
+  const { settlementIdentity: identity } = intake;
+  check(hash(txHash) && intake.disposition === 'verified' && ['claim', 'already-claimed'].includes(intake.fulfilment)
+    && identity.txHash.toLowerCase() === txHash);
+  const claim = db.prepare('SELECT jobId FROM kit_payment_transactions WHERE tx = ?').get(txHash);
+  if (claim) {
+    check(claim.jobId === jobId);
+    return txHash;
+  }
+  check(payment.delivered === true && late.jobId === jobId && late.txHash === txHash
+    && late.nativePaymentEvidence === NATIVE_PAYMENT_EVIDENCE && late.payerPayingKey === payerPayingKey
+    && typeof payerPayingKey === 'string' && payerPayingKey && payerPayingKey === session.buyerBundle.presentedBy
+    && Number.isSafeInteger(identity.includedAt) && identity.includedAt >= 0
+    && Number.isSafeInteger(late.includedBefore) && identity.includedAt < late.includedBefore);
+  return late.txHash;
+}
 
 // Read the stored payment answer and the authenticated session again. Throws unless the seller delivered this order in full.
-export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds }, { job, record, agreement_hash: agreementHash, tx }) {
+export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds, db }, { job, record, agreement_hash: agreementHash, tx }) {
   const allocation = JSON.parse(record), session = agent.durableSessionOf(job), view = path => wireOperationView({ seller, jobId: job, path });
   check(allocation.jobId === job && allocation.seller === seller
     && [paths.context, paths.proposals, paths.commitments, paths.payments].every(route => Object.hasOwn(allocation.slots, route))
@@ -41,6 +62,7 @@ export function deliveredOrder({ seller, agent, wireOperationView, artifactKinds
   check(committed.state === 'completed' && committed.outcome.status === 200
     && ['none', 'completed'].includes(view(paths.commitmentSignature).state)
     && (payment.state === 'completed' || payment.delivered === true));
+  if (tx !== session.nativeEvidenceWork.txHash) tx = verifiedReport(db, session, payment);
   check(hash(tx) && session.jobId === job && session.agreementHash === agreementHash && session.nativeEvidenceWork.txHash === tx
     && session.settlementBound === true && session.settlementCredit !== 'indeterminate');
   const expected = new Map([[commitment, session.commitment.anchorReceipt.transactionRef.value],

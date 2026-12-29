@@ -5,6 +5,9 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { DACS_SELLER_HTTP_PATHS as paths } from '@kynesyslabs/dacs/wire';
+import { NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
+import { buyer } from './helpers/protocol-fixture.mjs';
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { fileDeliveredOrders } from '../src/devnet-demo/journal-filing.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
@@ -119,6 +122,65 @@ test('a locked row in either journal stops the filing until it is free', async t
     await journal.withWalletLock(key, async () => { w.file(); });
     assert.deepEqual(w.rows(), before);
   }
+  w.file();
+  checkFiledRows(w.directory, w.jobs, before);
+});
+
+function verifiedIntake(w) {
+  const { session, row: { tx } } = w.records;
+  session.buyerBundle = { presentedBy: buyer.claim };
+  Object.assign(session.nativeEvidenceWork, { payerPayingKey: buyer.claim,
+    intake: { disposition: 'verified', fulfilment: 'claim', settlementIdentity: { txHash: tx, includedAt: 100 } } });
+}
+
+function firstLateReport(w) {
+  verifiedIntake(w);
+  w.db.exec('DELETE FROM kit_payment_transactions');
+  w.records.views[paths.payments] = { state: 'none', delivered: true };
+  w.records.session.latePaymentReport = { jobId: w.f.jobId, txHash: w.records.row.tx, payerPayingKey: buyer.claim,
+    nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE, includedBefore: 101 };
+}
+
+test('a first late report files the verified delivery without an ordinary reservation and makes room for another order', async t => {
+  const w = await world(t, { maxRecords: 30 }), saved = w.rows();
+  firstLateReport(w);
+  w.restart();
+  w.file();
+  w.restart();
+  checkFiledRows(w.directory, w.jobs, saved);
+  assert.equal(w.db.prepare('SELECT count(*) AS n FROM kit_payment_transactions').get().n, 0);
+  await w.journals[0].put('eb/next/' + hash + '/p1/signed', { next: true });
+});
+
+for (const [name, change] of Object.entries({
+  'the saved report': s => { delete s.latePaymentReport; },
+  'the same payment': s => { s.latePaymentReport.txHash = hash; },
+  'the same payer': s => { s.latePaymentReport.payerPayingKey = seller; },
+  'the same job': s => { s.latePaymentReport.jobId = '01JKZHGB5Z01FM7HGPW9C1ZJTM'; },
+  'verified intake': s => { s.nativeEvidenceWork.intake.disposition = 'indeterminate'; },
+  'timely inclusion': s => { s.latePaymentReport.includedBefore = 100; },
+  'settlement credit': s => { s.settlementCredit = 'indeterminate'; },
+  'delivery': s => { delete s.deliveryReady; },
+  'delivery evidence': s => { delete s.deliveryEvidenceWork.receipt; },
+  'the delivery view': (_, w) => { delete w.records.views[paths.payments].delivered; },
+  'complete history': (_, w) => { w.f.approvals.length = 0; },
+  'a paid closure': (_, w) => w.add('kit_unpaid_order_lines', w.f.jobId),
+})) test('a late report without ' + name + ' stays charged', async t => {
+  const w = await world(t), before = w.rows();
+  firstLateReport(w);
+  change(w.records.session, w);
+  w.file();
+  assert.deepEqual(w.rows(), before);
+});
+
+test('with multiple wire reports only the claim matching the verified intake can account for delivery', async t => {
+  const w = await world(t), before = w.rows();
+  w.add('kit_payment_transactions', hash, w.f.jobId);
+  verifiedIntake(w);
+  w.records.session.nativeEvidenceWork.intake.settlementIdentity.txHash = hash;
+  w.file();
+  assert.deepEqual(w.rows(), before);
+  w.records.session.nativeEvidenceWork.intake.settlementIdentity.txHash = w.records.row.tx;
   w.file();
   checkFiledRows(w.directory, w.jobs, before);
 });
