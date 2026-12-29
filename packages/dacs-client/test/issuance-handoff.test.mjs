@@ -101,6 +101,83 @@ for (const mismatch of ['missing lookup', 'request-taken lookup', 'unexpected lo
   });
 }
 
+// Under the payer lock the journal is listed three times: for the transfer rows, the dispatch history and the final snapshot.
+async function checkEveryLockedScan(w, change) {
+  const { journal } = w.config.dacsProtocol.nativeAgreementPayment;
+  const { entries, withWalletLock } = journal;
+  for (const scan of ['transfer rows', 'dispatch history', 'final snapshot']) {
+    let changed = 0;
+    journal.withWalletLock = (name, work) => withWalletLock(name, async () => {
+      if (name !== w.nativeKey) return work();
+      let left = ['transfer rows', 'dispatch history', 'final snapshot'].indexOf(scan);
+      journal.entries = async () => {
+        const rows = await entries();
+        if (left-- !== 0) return rows;
+        changed++;
+        return change(rows);
+      };
+      try { return await work(); } finally { journal.entries = entries; }
+    });
+    try { await w.check(null); } finally { journal.withWalletLock = withWalletLock; }
+    assert.ok(changed >= 2, scan); // S1 before and after reopen. A guarded Pay stops before the lock.
+  }
+}
+
+for (const mismatch of ['omits the key', 'shows another uncalled key', 'adds an absent key', 'adds a second key of this purchase']) {
+  test('a stopped report stays held when any one locked scan ' + mismatch, async t => {
+    const w = await savedPurchase(t);
+    await w.approve();
+    await assert.rejects(w.prepareGuard(() => { w.stop = true; }), { code: 'writes_stopped' });
+    w.stop = false;
+    w.record('wallet_error', { message: 'declined', code: 'declined' });
+    const key = w.key(), prepared = w.rows.get(key), { stage, ...own } = prepared;
+    assert.equal(stage, 'prepared');
+    if (mismatch === 'adds an absent key') w.rows.delete(key);
+    await w.check(unsent);
+    const taken = { ...own, call: { stage: 'request-taken', requestId: 'test', requestHash: own.requestHash, nonce: own.nonce } };
+    await checkEveryLockedScan(w, rows => {
+      if (mismatch === 'omits the key') return rows.filter(([k]) => k !== key);
+      if (mismatch === 'shows another uncalled key') return rows.map(([k, row]) => [k, k === key ? taken : row]);
+      return [...rows, [mismatch === 'adds an absent key' ? key : key + '-other', prepared]];
+    });
+    await w.check(unsent);
+  });
+}
+
+test('a completed guarded refusal stays held when any one locked scan omits its closed key', async t => {
+  const w = await savedPurchase(t);
+  await w.approve();
+  await w.prepareGuard();
+  const code = 'payment_refused_before_signature', key = w.key();
+  w.rows.set(key, { ...w.rows.get(key), stage: 'key-closed', code, causeCode: 'sdk_error' });
+  w.record('wallet_error', { message: 'declined', code });
+  assert.equal((await w.report(code)).verification.outcome, 'no_transaction_reported');
+  await w.check(unsent, false);
+  await checkEveryLockedScan(w, rows => rows.filter(([k]) => k !== key));
+  await w.check(unsent, false);
+});
+
+test('an ordinary handoff has no answer when only its dispatch history scan omits the prepared key', async t => {
+  const w = await savedPurchase(t);
+  await w.approve();
+  await assert.rejects(w.prepareGuard(() => { w.stop = true; }), { code: 'writes_stopped' });
+  w.stop = false;
+  await w.check(unsent);
+  const { journal } = w.config.dacsProtocol.nativeAgreementPayment, { entries, get } = journal, key = w.key();
+  // The first lookup of the key separates the first scan from the transfer rows (1) and the dispatch history (2).
+  let scans = -1, changed = 0;
+  journal.get = async name => { if (name === key) scans = 0; return get(name); };
+  journal.entries = async () => {
+    const rows = await entries();
+    if (scans < 0 || ++scans !== 2) return rows;
+    scans = -1;
+    changed++;
+    return rows.filter(([k]) => k !== key);
+  };
+  try { await w.check(null); } finally { Object.assign(journal, { entries, get }); }
+  assert.equal(changed, 4); // S1 and Pay, before and after reopen.
+});
+
 test('a refused listing check followed by one complete handoff is readable', async t => {
   const w = await savedPurchase(t);
   assert.equal((await w.approve(true)).refused, listing.reason);
