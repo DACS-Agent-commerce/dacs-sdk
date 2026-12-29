@@ -3,6 +3,7 @@
 import { BOUND_PIN_VERSION } from './helpers/transport-boundary.mjs'; // first: it installs the purchase-admission hook
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
+import { spawnSync } from 'node:child_process';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -12,11 +13,12 @@ import { openDurableWalletJournal } from '../src/wallet/durable-journal.mjs';
 import { nodeTransactionAnswer } from '../../../test/helpers/node-transaction-answer.mjs';
 import { memoryJournal } from './helpers/evidence-write-chain.mjs';
 import { createWorld, JOB_IDS } from './helpers/native-create-world.mjs';
+import { inPass } from './helpers/pass-context-fixture.mjs';
 
 const BLOCK = 7;
 const ok = response => ({ result: 200, response, require_reply: false, extra: null });
 
-async function observedCreate(journal, blockHash) {
+async function createReader(journal, blockHash, { fromLane = false } = {}) {
   let tx, next = [], reads = 0;
   const answer = (message, call) => {
     if (message === 'getTransactionStatus') return ok({ state: 'included', blockNumber: BLOCK });
@@ -35,7 +37,13 @@ async function observedCreate(journal, blockHash) {
   };
   const connect = (store = journal) => createWorld({ journal: store, answer, storageProgram });
   const first = connect(), key = () => 'devnet/native-transfer/' + tx.hash;
-  tx = await first.makeCreate(JOB_IDS[0], 1);
+  tx = fromLane ? (await journal.get(first.laneKey)).signedTransaction : await first.makeCreate(JOB_IDS[0], 1);
+  return { connect, first, tx, key, reads: () => reads, setHash(value, ...rest) { blockHash = value; next = rest; reads = 0; } };
+}
+
+async function observedCreate(journal, blockHash) {
+  const reader = await createReader(journal, blockHash);
+  const { first, tx, key } = reader;
   await first.retain(tx, 'broadcast-accepted');
   const included = await first.readback(tx.hash);
   assert.equal(included.disposition, 'included');
@@ -43,7 +51,23 @@ async function observedCreate(journal, blockHash) {
   assert.deepEqual(saved.map(row => row.stage), ['observed', 'observed']);
   await first.capability.close();
 
-  return { connect, first, tx, key, saved, reads: () => reads, setHash(value, ...rest) { blockHash = value; next = rest; reads = 0; } };
+  return { ...reader, saved };
+}
+
+// Exit with the wallet lock held, after the new intent is durable but before the lane is written.
+if (process.argv[2] === '--stop-before-lane') {
+  const journal = openDurableWalletJournal({ path: process.argv[3], mode: 'create' });
+  const { first, connect, tx, setHash, reads } = await observedCreate(journal, 'a'.repeat(64));
+  const second = connect(), put = journal.put;
+  journal.put = (name, row) => {
+    if (name !== second.laneKey) return put(name, row);
+    assert.equal(reads(), 2);
+    for (const world of [first, second]) assert.deepEqual(world.sent, { confirms: [], broadcasts: [] });
+    process.exit(42);
+  };
+  setHash('b'.repeat(64));
+  await second.readback(tx.hash);
+  assert.fail('the changed block hash did not reach the lane write');
 }
 
 test('another read of an observed seller CREATE over a new connection changes neither of its saved rows', async () => {
@@ -120,6 +144,43 @@ test('unusable block hashes neither fill a missing hash nor replace a valid one'
   assert.equal((await second.readback(tx.hash)).receipt.blockHash, null);
   assert.deepEqual(await rows(), updated);
   assert.deepEqual(second.sent, { confirms: [], broadcasts: [] });
+});
+
+test('a reopened CREATE repairs the lane after a stop between the two saves and admits the next CREATE', async t => {
+  const directory = mkdtempSync(join(tmpdir(), 'dacs-observed-'));
+  const path = join(directory, 'node2-transport.sqlite');
+  let journal, retry;
+  t.after(async () => {
+    await retry?.capability.close();
+    journal?.close();
+    rmSync(directory, { recursive: true, force: true });
+  });
+  const child = spawnSync(process.execPath, [import.meta.filename, '--stop-before-lane', path], { encoding: 'utf8', timeout: 30000 });
+  assert.equal(child.status, 42, child.error?.message ?? child.stderr);
+
+  journal = openDurableWalletJournal({ path, mode: 'open' });
+  const fresh = 'b'.repeat(64), reader = await createReader(journal, fresh, { fromLane: true });
+  const { tx, key, reads } = reader;
+  retry = reader.first;
+  const intent = await journal.get(key()), lane = await journal.get(retry.laneKey);
+  assert.equal(lane.receipt.blockHash, 'a'.repeat(64));
+  assert.deepEqual(intent.receipt, { ...lane.receipt, blockHash: fresh });
+
+  const again = await retry.readback(tx.hash);
+  assert.equal(reads(), 1);
+  assert.equal(again.disposition, 'included');
+  assert.deepEqual(again.receipt, intent.receipt);
+  assert.deepEqual([await journal.get(key()), await journal.get(retry.laneKey)], [intent, intent]);
+
+  await inPass({ operationClass: 'job-create', operationId: JOB_IDS[1], currentAuthorization: () => true }, async () => {
+    const lease = await retry.lease();
+    try {
+      const next = await retry.makeCreate(JOB_IDS[1], tx.content.nonce + 1);
+      assert.equal(next.content.from, tx.content.from);
+      assert.notEqual(next.hash, tx.hash);
+    } finally { await retry.release(lease); }
+  });
+  assert.deepEqual(retry.sent, { confirms: [], broadcasts: [] });
 });
 
 test('a valid block hash repairs an empty hash saved by an earlier wallet after reopen', async t => {
