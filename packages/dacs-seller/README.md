@@ -1656,8 +1656,9 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   delivery outcome, which starts with `write-fee-cap:`.
   To clear a held write, call `clearHeldWrite({ logicalAddress, txHash })` on
   the journal (the evidence journal or the Deliverable journal) with the
-  hash the `write-fee-cap` reason names and the address of the write,
-  `dacs4:evidence:<jobId>` on the payment evidence path and
+  hash the `write-fee-cap` reason names and the address of the write: the
+  `evidenceAddress` the held answer returns next to `anchorError`
+  (`dacs4:payment:<jobId>:<rail>:<phase>`) on the payment evidence path, and
   `dacs4:deliverable:<jobId>` on the Deliverable path:
   1. Check on the chain what became of the write. It must have been applied,
      or another transaction of the writer must have used its nonce.

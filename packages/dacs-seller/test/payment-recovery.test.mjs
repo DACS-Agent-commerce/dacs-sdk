@@ -15,7 +15,7 @@ import { deliverableAddress, deliveryEvidenceAddress } from '../src/dacs/purchas
 import { EVIDENCE_SIGNATURE, OTHER_TX, PAYMENT_TX, WORK_SAVE_SIGNATURE, fixturePaymentWorld, includedTransfer } from './helpers/wire-payment-fixture.mjs';
 import { DELEGATION_MS, T0, nativePaymentWorld } from './helpers/native-payment-wire-fixture.mjs';
 import { killAndReopen } from './helpers/payment-restart-process.mjs';
-import { arrangeRecord, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
+import { arrangeRecord, fixtureReceiptsFile, nativeRecord, omit } from './helpers/completed-source-cells.mjs';
 import { contestSettlement, refusedForAnotherOrder } from './helpers/settlement-contest.mjs';
 import { countTries } from './helpers/transport-tries.mjs';
 import { recordedCreateApproval } from './helpers/recorded-create-approval.mjs';
@@ -143,13 +143,12 @@ test('an error after payment reservation keeps the attempt open until recovery',
 
 // ---- Final answers: the sources read again before the first completion ----
 
-const RECEIPTS_FILE = (w) => join(w.f.config.durableDirectory, 'sdk-receipts', 'seller-receipts.json');
-const readReceipts = (w) => JSON.parse(readFileSync(RECEIPTS_FILE(w), 'utf8'));
+const readReceipts = (w) => JSON.parse(readFileSync(fixtureReceiptsFile(w), 'utf8'));
 // Rewrites the seller's receipt state, as another writer would.
 const editReceipts = (w, change) => {
   const state = readReceipts(w);
   change(state);
-  writeFileSync(RECEIPTS_FILE(w), JSON.stringify(state));
+  writeFileSync(fixtureReceiptsFile(w), JSON.stringify(state));
 };
 const permitRecord = (state) => Object.values(state.records)[0];
 const paymentCompletions = (w) => completions(w).filter((row) => row.route === PATHS.payments);
@@ -779,7 +778,7 @@ async function checkAcceptedButUnobserved(t, { label, prefix, laterRequests, att
   for (const recovery of [1, 2]) {
     // The payment evidence is anchored, so the answer is `payment-evidenced`; the delivery is held.
     assert.notEqual((await send()).delivery?.status, 'delivered', `${label}: recovery ${recovery} holds while the node shows nothing`);
-    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the retained bytes are resent once, with one RPC authentication, however often recovery runs before the next try is due`);
+    assert.deepEqual([w.counts.resends, w.counts.rpcSignatures], [1, 1], `${label}: the kept CREATE is handed to the fixture's resend once, however often recovery runs before the next try is due`);
   }
   readback = 'shown';
   showProgram();
@@ -820,7 +819,7 @@ async function checkFixturePassiveSources(t) {
   w.agent.reconcileTransport = (input) => { recoveries++; return reconcile(input); };
   // Everything a replay of a completed payment must leave as it was: no recovery, no signature, no write, and the stored state.
   const effects = () => ({ recoveries, agentSignatures: w.counts.signed.length, publicSubmits: w.counts.publicSubmits, writes: w.f.anchors.writes.length, outcome: operationOf(w, w.jobId, PATHS.payments),
-    session: w.f.agent.durableSessionOf(w.jobId), receipts: readFileSync(RECEIPTS_FILE(w), 'utf8') });
+    session: w.f.agent.durableSessionOf(w.jobId), receipts: readFileSync(fixtureReceiptsFile(w), 'utf8') });
   const before = effects();
   for (const when of ['at once', 'after a restart']) {
     if (when === 'after a restart') await w.restart();

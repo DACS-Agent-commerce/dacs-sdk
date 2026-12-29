@@ -3,7 +3,7 @@ import { contentHash, deriveFixedPriceAgreement, isCanonicalJobId, sameCanonical
 import { admitWireArtifact } from '@kynesyslabs/dacs/wire';
 import { canonicalize } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
-import { deepFreeze } from './seller-challenge-ledger.mjs';
+import { deepFreeze } from '../util/plain-values.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
 const MS_PER_SECOND = 1_000;

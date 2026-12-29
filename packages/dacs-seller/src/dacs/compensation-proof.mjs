@@ -3,6 +3,7 @@
 // one, its retirement proof. Absence is never proof: an unread, incomplete or malformed answer leaves the address undetermined.
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 import { evidenceProof, storedCause } from './seller-admission-transaction.mjs';
+import { isRecord } from '../util/plain-values.mjs';
 
 const READ_BOUNDS = Object.freeze({ timeoutMs: 10000, maxBytes: 1048576, maxItems: 256 });
 const UNDETERMINED_CODE = 'context_compensation_undetermined';
@@ -11,7 +12,6 @@ const HASH = /^[0-9a-f]{64}$/;
 const STAGE_STATE = /^(dispatch|confirm|broadcast)-(started|withheld|unknown|acknowledged)$/;
 const OTHER_STATES = new Set(['signed', 'signed-held', 'observed']);
 
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const undetermined = (message) => Object.assign(new Error(message), { code: UNDETERMINED_CODE, status: 503 });
 // `HASH.test` turns its argument into text, so an array holding one hash would pass without the type check.
 const isHash = (value) => typeof value === 'string' && HASH.test(value);

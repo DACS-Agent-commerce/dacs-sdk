@@ -157,7 +157,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // Its returned entry calls the admission transaction's guarded compensate; see RETURNED_CLASSIFICATION.
   'src/dacs/operator-abort.mjs': { effect: {}, pure: ['createOperatorAbort'] },
   'src/dacs/seller-admission-transaction.mjs': { effect: { createContextAdmissionTransaction: ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'] }, pure: ['admissionCleanupRead', 'admissionRecordReader', 'admissionTransactionInternals', 'admissionVetRowReader', 'assertAdmissionJobLease', 'evidenceProof', 'storedCause'] },
-  'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: ['deepFreeze'] },
+  'src/dacs/seller-challenge-ledger.mjs': { effect: { createSellerChallengeLedger: ['issue'] }, pure: [] },
   'src/dacs/seller-completion-records.mjs': { effect: {  }, pure: ['createCompletionRecords'] },
   // The custody signs only through its returned handle's guarded signer.
   'src/dacs/seller-delegated-keys.mjs': { effect: {}, pure: ['copyDelegatedKey', 'openDelegatedCustody', 'sellerDelegatedKeyInternals', 'sellerDelegatedKeyProbe', 'sellerSessionStore', 'validateDelegatedSessions'] },
@@ -309,6 +309,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/util/combining.mjs': { effect: {  }, pure: ['assertCombiningMarkLimit', 'assertNewText'] },
   'src/util/http.mjs': { effect: {  }, pure: ['OutboundError', 'fetchBoundedJson'] },
   'src/util/immutable-readbacks.mjs': { effect: {  }, pure: ['createImmutableReadbacks'] },
+  'src/util/plain-values.mjs': { effect: {  }, pure: ['deepFreeze', 'isRecord'] },
   'src/util/saved-text.mjs': { effect: {  }, pure: ['assertUnsavedText', 'isSavedText', 'savedAgreementOf'] },
   'src/util/text.mjs': { effect: {  }, pure: ['cutText'] },
 });

@@ -10,6 +10,7 @@ import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from './session-admission.mjs';
+import { isRecord } from '../util/plain-values.mjs';
 
 const ACQUIRE_TIMEOUT_MS = 10_000, POLICY_HOLD_WRITES = 2;
 const LIVE_STATES = ['intent', 'admitted', 'running'], HASH = /^[0-9a-f]{64}$/;
@@ -44,7 +45,6 @@ const ALLOCATION_CLEANUP = new Map([['success', 'context-slot'], ['vet-non-pass'
 
 const isHash = (value) => typeof value === 'string' && HASH.test(value);
 const isUint = (value) => Number.isSafeInteger(value) && value >= 0;
-const isRecord = (value) => value !== null && typeof value === 'object' && !Array.isArray(value);
 const fail = (code, status = 409, cause) => { throw new SellerTransportError(code, status, cause === undefined ? undefined : { cause }); };
 // An error that names its own refusal (a seller or wire error: a code and an HTTP error status) keeps it; any other local error is an uncertain operation.
 const isRefusal = (error) => typeof error?.code === 'string' && Number.isInteger(error.status) && error.status >= 400 && error.status <= 599;

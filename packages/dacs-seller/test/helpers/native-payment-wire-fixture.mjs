@@ -29,6 +29,7 @@ import { createSellerTransportStore, sellerStoreInternals } from '../../src/dacs
 import { createPurchaseCapacity } from '../../src/dacs/seller-purchase-capacity.mjs';
 import { finalizedCommitmentReader } from './finalized-commitment-reader.mjs';
 import { createNativeRetrySeam } from './native-retry-seam.mjs';
+import { demToOs, identityFor } from './party-identity.mjs';
 import { railSteward } from './rail-authority-fixture.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';
 import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
@@ -53,20 +54,9 @@ const ACCOUNTING_TABLES = ['peer_effects', 'kit_reservations'];
 /** The world's clock starts here; a session delegation lasts `DELEGATION_MS` from it, and the Agreement deadline is later still. */
 export { T0, DELEGATION_MS };
 const clone = (value) => structuredClone(value);
-/** The amount in OS (10^9 per DEM) of a DEM amount string such as `'2.5'`. */
-export const demToOs = (amount) => { const [whole, fraction = ''] = amount.split('.'); return (BigInt(whole) * 10n ** 9n + BigInt(fraction.padEnd(9, '0'))).toString(); };
 const walletOf = (tag) => { const wallet = testWallet(tag); return { ...wallet, sign: wallet.signBytes, signWallet: (message) => `0x${wallet.signBytes(Buffer.from(message)).toString('hex')}` }; };
 // The same shape for a signer `{ claim, signBytes }` the caller holds.
 const keyOf = ({ claim, signBytes }) => ({ claim, address: addressForClaim(claim), signBytes, sign: signBytes, signWallet: (message) => `0x${Buffer.from(signBytes(Buffer.from(message))).toString('hex')}` });
-const identityFor = (party, presentedAt, metadata) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'native-payment-wire' });
-  if (metadata !== undefined) {
-    unsigned.bundle.claims[0].metadata = metadata;
-    unsigned.bundleHash = core.sha256Hex(core.canonicalize(unsigned.bundle));
-    unsigned.message = 'dacs-bundle-presentation:v1:' + unsigned.bundleHash;
-  }
-  return seller.attachIdentityPresentation(unsigned, party.signWallet(unsigned.message));
-};
 let jobSequence = 0;
 
 /**
@@ -173,7 +163,7 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
   const admission = createSessionAdmissionFixture({ seller: sellerKey, buyer: buyerKey, now: clock });
   const { storedClaimMetadata } = worldOptions;
   const build = storedClaimMetadata === undefined ? seller.buildListingDraft : seller.rebuildListingDraft;
-  const draft = build({ identityBundle: identityFor(sellerKey, startAt - 1000, storedClaimMetadata), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
+  const draft = build({ identityBundle: identityFor(sellerKey, startAt - 1000, 'native-payment-wire', storedClaimMetadata), displayName: 'Native payment seller', publicEndpoint: 'https://seller.invalid',
     listingId: 'native-payment-wire', listingVersion: 1, title: 'Native payment report', description: 'A paid report delivered through the wire handler.',
     category: 'services.market-report', tags: ['native'], priceDem, notBefore: startAt - 60000, deadlineSecAfterCommit,
     ...(listingNotAfterMs === undefined ? {} : { notAfter: startAt + listingNotAfterMs }) });
@@ -278,7 +268,8 @@ export async function nativePaymentWorld(t, worldOptions = {}) {
     verifyReceipt: (input) => finalized.verifyReceipt({ ...input, signedProjection: observedAs(input.logicalAddress, input.signedProjection) }) };
   // The shipped artifact anchor over the scripted node, with its source, binding, request and reader functions replaced by test ones. The
   // commitment record's finality comes from the test finality reader, which the test records into when the node applies its CREATE.
-  // The evidence and Deliverable CREATEs go through the shipped wallet journal below; the node applies its own copy of what the wallet signed.
+  // Only the payment evidence CREATE goes through the shipped wallet journal below; the fixture's request control signs and applies the
+  // Deliverable and delivery evidence CREATEs.
   // Over the production port the port's own anchor does all of this, and none of it is built.
   let anchors, anchorJournals = [], artifactAnchor = null;
   if (walletSession === null) {

@@ -252,8 +252,11 @@ for (const [label, nodeFee, debitOs] of [
   const kept = await sdkSignedCreate(input, { nonce: 1, timestamp: 1, nodeFee });
   keepUncheckedCreate(w.path, 'deliverable_creates', input, kept);
   const held = { code: 'write-fee-cap', message: new RegExp(`signed CREATE ${kept.hash}, whose debit of ${debitOs} OS \\(fee, storage fee and gas\\) is above the 50 DEM ceiling per write; it is held`) };
+  let reads = 0;
+  w.hooks.duringNonce = () => { reads++; };
   await assert.rejects(resume(journal, asked), held, 'resume');
   await assert.rejects(submit(journal, asked), held, 'submit');
+  assert.equal(reads, 0, 'the wallet is not read');
   assert.deepEqual([w.calls.sign, w.calls.broadcast.length], [0, 0]);
 });
 // clearHeldWrite clears a held Deliverable CREATE only on proof from the chain: applied, or never to be executed.
