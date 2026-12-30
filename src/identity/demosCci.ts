@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -188,7 +189,7 @@ export async function authenticateDemosCciRecord(
     typeof subject !== "string" ||
     subject === "" ||
     subject.trim() !== subject ||
-    subject.normalize("NFC") !== subject ||
+    !isNfc(subject) ||
     !isCanonicalClaimReference(subject)
   ) {
     return malformedAuthentication("CCI subject is malformed");

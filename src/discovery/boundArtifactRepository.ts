@@ -1,3 +1,4 @@
+import { tryNormalizeNfc } from "../canonical/combining.js";
 import {
   canonicalize,
   contentHash,
@@ -247,8 +248,8 @@ export function createBoundArtifactRepository(
 ): BoundArtifactRepository {
   return {
     async write(logicalAddress, artifact, options) {
-      const canonicalLogicalAddress = logicalAddress.trim().normalize("NFC");
-      if (canonicalLogicalAddress.length === 0) {
+      const canonicalLogicalAddress = tryNormalizeNfc(logicalAddress.trim());
+      if (canonicalLogicalAddress?.length === 0) {
         throw new DacsError("logicalAddress must not be empty", { code: "binding.logical_address_invalid" });
       }
       if (logicalAddress !== canonicalLogicalAddress) {

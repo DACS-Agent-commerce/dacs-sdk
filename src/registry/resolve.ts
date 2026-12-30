@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { DacsError, SubstrateError } from "../errors.js";
@@ -640,7 +641,7 @@ const RAIL_PHASE_BY_TYPE: Readonly<Record<RailType, string>> = Object.freeze({
 const isNonEmptyWireString = (value: unknown): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
-  value.normalize("NFC") === value &&
+  isNfc(value) &&
   isSafeJsonString(value);
 
 const isCluster = (
@@ -1270,7 +1271,7 @@ function captureRailSelector(
     if (
       selector.length === 0 ||
       selector.trim() !== selector ||
-      selector.normalize("NFC") !== selector ||
+      !isNfc(selector) ||
       !isSafeJsonString(selector)
     ) {
       throw new DacsError("rail selector must carry a canonical non-empty railId");
@@ -1282,7 +1283,7 @@ function captureRailSelector(
     typeof selector.railId !== "string" ||
     selector.railId.length === 0 ||
     selector.railId.trim() !== selector.railId ||
-    selector.railId.normalize("NFC") !== selector.railId ||
+    !isNfc(selector.railId) ||
     !isSafeJsonString(selector.railId) ||
     (selector.railVersion !== undefined &&
       !isPositiveSafeInt(selector.railVersion))

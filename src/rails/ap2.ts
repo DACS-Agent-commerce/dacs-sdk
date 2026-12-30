@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import { createHash } from "node:crypto";
 
 import {
@@ -89,7 +90,7 @@ export function deriveAp2IdempotencyKey(
     throw new DacsError("pay-ap2: phaseIndex must be a non-negative safe integer");
   }
   return sha256Hex(
-    `dacs-ap2-idem:v1:${jobId.normalize("NFC")}:${phaseIndex}`,
+    `dacs-ap2-idem:v1:${normalizeNfc(jobId)}:${phaseIndex}`,
   );
 }
 
@@ -477,7 +478,7 @@ function intentFrom(input: {
   const unsigned = {
     intentVersion: "1" as const,
     transactionId: requireString(input.verifiedPayment.transactionId, "transactionId"),
-    jobId: requireString(input.jobId, "jobId").normalize("NFC"),
+    jobId: normalizeNfc(requireString(input.jobId, "jobId")),
     phaseIndex: input.phaseIndex,
     agreementHash: input.agreementHash,
     idempotencyKey: deriveAp2IdempotencyKey(input.jobId, input.phaseIndex),

@@ -1,3 +1,4 @@
+import { tryNormalizeNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
@@ -254,7 +255,7 @@ export function captureX402BuyerPreparationAuthority(
     : null;
   if (typeof data.jobId !== "string" || data.jobId.length === 0 ||
       /[\u0000-\u001f\u007f]/.test(data.jobId) ||
-      !hasOnlyUnicodeScalars(data.jobId) ||
+      !hasOnlyUnicodeScalars(data.jobId) || tryNormalizeNfc(data.jobId) === null ||
       !Number.isSafeInteger(data.phaseIndex) || Number(data.phaseIndex) < 0 ||
       Object.is(data.phaseIndex, -0) ||
       typeof data.railId !== "string" || !/^[\x20-\x7e]+$/.test(data.railId) ||

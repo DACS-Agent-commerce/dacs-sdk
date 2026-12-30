@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { contentHash } from "../canonical/index.js";
@@ -244,7 +245,7 @@ function captureComponentSignatureOptions(
 
   return {
     algorithm,
-    signer: signer.normalize("NFC"),
+    signer: normalizeNfc(signer),
     sign: Function.prototype.bind.call(
       signCandidate,
       options,

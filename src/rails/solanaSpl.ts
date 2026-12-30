@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import {
   assertPositiveAmount,
   baseUnits,
@@ -357,9 +358,9 @@ export function solanaSplSettlementKey(input: {
     throw new DacsError("pay-solana-spl: phaseIndex must be a non-negative safe integer");
   }
   return sha256Hex(`dacs-solana-spl-settlement:v1:${canonicalize({
-    jobId: requireString(input.jobId, "jobId").normalize("NFC"),
+    jobId: normalizeNfc(requireString(input.jobId, "jobId")),
     phaseIndex: input.phaseIndex,
-    railId: requireString(input.railId, "railId").normalize("NFC"),
+    railId: normalizeNfc(requireString(input.railId, "railId")),
   })}`);
 }
 
@@ -391,7 +392,7 @@ export function createSolanaSplSettlementIntent(
   const unsigned = {
     intentVersion: "1" as const,
     settlementKey: solanaSplSettlementKey(authority),
-    jobId: requireString(authority.jobId, "jobId").normalize("NFC"),
+    jobId: normalizeNfc(requireString(authority.jobId, "jobId")),
     phaseIndex: authority.phaseIndex,
     railId: requireString(authority.railId, "railId"),
     railDescriptorHash: authority.railDescriptorHash,

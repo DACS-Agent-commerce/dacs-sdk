@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { demosAddressFromClaim, normalizeDemosNativeAddress } from "../rails/demosAddress.js";
 import type { DemosFailedRecordProof } from "../rails/settlementTypes.js";
@@ -68,7 +69,7 @@ function isBoundDemosFailure(
   if (result.ok !== false || result.errorClass !== "permanent" ||
       typeof result.chainId !== "string" || result.chainId.length === 0 ||
       result.chainId.trim() !== result.chainId ||
-      result.chainId.normalize("NFC") !== result.chainId ||
+      !isNfc(result.chainId) ||
       result.chainId !== expectedNetwork ||
       !/^[0-9a-f]{64}$/.test(result.txHash) ||
       payer === null || payee === null ||

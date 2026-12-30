@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -333,7 +334,7 @@ const isNonEmpty = (value: unknown): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
   value.trim() === value &&
-  value.normalize("NFC") === value;
+  isNfc(value);
 const clone = <T>(value: T): T => structuredClone(value);
 
 function exactKeys(

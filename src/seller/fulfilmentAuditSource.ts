@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import type {
@@ -166,7 +167,7 @@ function isCanonicalJsonString(value: string): boolean {
       return false;
     }
   }
-  return value.normalize("NFC") === value;
+  return isNfc(value);
 }
 
 /** Reject every JavaScript view that exact JSON/JCS would omit or alias. */

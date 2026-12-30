@@ -1,3 +1,4 @@
+import { normalizeNfc } from "../canonical/combining.js";
 import type { SettleRequest, SettleResult } from "./settlementTypes.js";
 import { sha256Hex } from "../canonical/index.js";
 import { types as nodeTypes } from "node:util";
@@ -642,7 +643,7 @@ export async function dacsX402AuthorizationNonce(input: {
     );
   }
   const { sha256, stringToHex } = await import("viem");
-  const preimage = `dacs-sb3:v1:${input.jobId.normalize("NFC")}:${input.phaseIndex}`;
+  const preimage = `dacs-sb3:v1:${normalizeNfc(input.jobId)}:${input.phaseIndex}`;
   return sha256(stringToHex(preimage));
 }
 
@@ -924,7 +925,7 @@ export function x402Settle(
       network,
       finality: Object.freeze({ model: "block-depth", finalityBlocks }),
       effectIdentity: `0x${sha256Hex(
-        `dacs-sb3:v1:${jobId.normalize("NFC")}:${phaseIndex}`,
+        `dacs-sb3:v1:${normalizeNfc(jobId)}:${phaseIndex}`,
       )}`,
       resource: paywallUrl,
     }) satisfies Readonly<SettlementBinding>;

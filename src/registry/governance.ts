@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { DacsError } from "../errors.js";
@@ -154,7 +155,7 @@ function isCanonicalPublicKeyDisclosure(value: unknown): value is string {
     typeof value === "string" &&
     value.length > 0 &&
     value.trim() === value &&
-    value.normalize("NFC") === value &&
+    isNfc(value) &&
     !/[\u0000-\u001f\u007f]/u.test(value)
   );
 }
