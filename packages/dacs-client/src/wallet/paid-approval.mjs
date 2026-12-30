@@ -323,10 +323,9 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     // Entered synchronously, so a concurrent or nested request cannot borrow the permit; every exit retires it.
     record.state = 'inFlight';
     const outcome = await runEntered(record, native, anchorJournal, send).then(value => () => value, error => () => { throw error; });
-    // The permit is closed. Only its own take and the flag set before saving key-called prove the key never ran.
-    if (record.row && !record.keyCallBegun) {
-      try { await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)); } catch { return refusalEnvelope(refusePaid('paid_approval_used')); }
-    }
+    // The permit is closed. Only its own take and the flag set before saving key-called prove the key never ran. A row that
+    // cannot be closed stays as it is and holds the wallet; the answer stays the request's own.
+    if (record.row && !record.keyCallBegun) await closeUnread(record, anchorJournal, JSON.parse(record.signedCanonical)).catch(() => {});
     return outcome();
   }
   async function runEntered(record, native, anchorJournal, send) {

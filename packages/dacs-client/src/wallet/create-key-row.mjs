@@ -54,17 +54,16 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     if (!own) throw refuse('paid_approval_used');
   }
   const leave = record => { admitted.delete(record.row?.requestId); };
-  // Only the live permit holds this take. Fence the wallet and number locks in the same transaction as the exact replacement.
+  // Closes this request's own row when the key was never called. A durable journal checks the row and both locks in the same
+  // transaction. Another journal compares and writes under those locks, through the view that saved the row.
   async function closeUnread(record, view, content) {
-    const { rowStore, row } = record;
-    if (!registeredJournal(rowStore) || keyCallLane.store(view) !== rowStore) throw refuse('paid_approval_used');
-    const key = name => view === rowStore ? name : walletLaneKey(name);
+    const { rowStore, row } = record, taken = rowLane(content), closed = { stage: 'key-closed', requestHash: row.requestHash };
     const lane = walletLane({ ...transport.pins, address: content.from }), number = nonceLock(transport.pins, content);
+    const key = name => view === rowStore ? name : walletLaneKey(name);
     await view.withWalletLock(lane, () => record.journals.withLock(number, async () => {
       if (record.keyCallBegun) return;
-      const closed = { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' };
-      await rowStore.compareAndPut(key(rowLane(content)), row, closed, [key(lane), number]);
-      if (canonicalOrNull(await view.get(rowLane(content))) !== canonicalize(closed)) throw new OperationError('journal_error');
+      if (registeredJournal(rowStore) && keyCallLane.store(view) === rowStore) await rowStore.compareAndPut(key(taken), row, closed, [key(lane), number]);
+      else if (canonicalOrNull(await view.get(taken)) === canonicalize(row)) await saveRow(view, taken, closed);
     }));
   }
   async function saveKeyCall(record, journal, content) {
