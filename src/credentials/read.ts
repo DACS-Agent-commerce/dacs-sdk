@@ -8,10 +8,7 @@ import {
   type DemosGcrResolution,
   type DomainClaimDiagnostic,
 } from "../identity/domainClaimVerification.js";
-import {
-  canonicalizeNativeDomainHostname,
-  isCanonicalDomainHostname,
-} from "../identity/domainHost.js";
+import { canonicalizeNativeDomainHostname, isCanonicalDomainHostname } from "../identity/domainHost.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
 import { isRecord } from "../internal/isRecord.js";
 import { readListedSocialLinks } from "./identityRecord.js";

@@ -39,7 +39,7 @@ function rfc6962Path(index: number, leaves: readonly Buffer[]): string[] {
 }
 
 function makeValidators(count: number) {
-  return Array.from({ length: count }, (_, i) => {
+  return Array.from({ length: count }, () => {
     const { publicKey, privateKey } = generateKeyPairSync("ed25519");
     const der = publicKey.export({ format: "der", type: "spki" });
     const rawPub = der.subarray(der.length - 32).toString("hex");
@@ -258,7 +258,7 @@ describe("demosSource result question over HTTP", () => {
       return realTimeout(ms === EVIDENCE_REQUEST_TIMEOUT_MS ? 50 : 500);
     });
     const received: number[] = [];
-    const server = createServer((_req, _res) => { received.push(1); /* hold open */ });
+    const server = createServer(() => { received.push(1); /* hold open */ });
     await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
     const { port } = server.address() as AddressInfo;
     try {
