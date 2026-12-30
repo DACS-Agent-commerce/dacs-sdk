@@ -165,7 +165,7 @@ test('a late payment excludes a transfer only with its bound final delivery and 
     CREATE TABLE kit_late_payment_reports (jobId TEXT, tx TEXT, binding TEXT, reason TEXT, PRIMARY KEY(jobId, tx));`);
   const jobId = 'B', buyer = 'buyer', seller = 'seller', profile = {}, txHash = 'a'.repeat(64), settlementId = 'demos:' + txHash;
   const target = { jobId, seller, path: paths.payments };
-  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+  const agreement = { jobId, listingRef: { listingId: 'TEST-listing', version: 1, contentHash: 'c'.repeat(64) }, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: seller }], price: { amount: '1', currency: 'DEM' } } };
   const agreementHash = contentHash(agreement), binding = wireOperationBinding({ profile, buyer, agreementHash });
   const latePaymentReport = { jobId, txHash, payerPayingKey: buyer, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE, includedBefore: 100 };

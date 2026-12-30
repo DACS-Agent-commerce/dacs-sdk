@@ -375,6 +375,8 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
       try { bytes = canonicalize(artifact); snapshot = JSON.parse(bytes); hash = contentHash(snapshot); } catch (error) { fail('seller_anchor_artifact_invalid', error); }
       if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) fail('seller_anchor_artifact_invalid');
       if (Buffer.byteLength(bytes) > SELLER_ANCHOR_ARTIFACT_BYTES) fail('seller_anchor_artifact_too_large');
+      // The saved record holds the artifact two levels deeper (`payload.body.artifact`), which the canonical depth limit counts.
+      try { canonicalize({ body: { artifact: snapshot } }); } catch (error) { fail('seller_anchor_artifact_invalid', error); }
       return { snapshot, hash };
     }
     // The writer authorization, checked before anything is kept: a throw, a
@@ -447,8 +449,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return row ? verified(row.value, 'context', 'context') : null;
       },
       retainContext(context) {
-        // The stored form is the JSON copy, so the comparison uses that copy too.
-        const snapshot = clone(context);
+        // The stored form is the JSON copy, so the comparison uses that copy too. A stored null means no context yet.
+        let snapshot;
+        try { snapshot = clone(context); } catch (error) { fail('seller_state_context_invalid', error); }
+        if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) fail('seller_state_context_invalid');
         transaction(() => {
           const row = get('SELECT value FROM seller_meta WHERE key=?', 'context');
           if (!row) fail('seller_state_corrupt');
@@ -696,13 +700,14 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
         return { disposition: 'present', value: prior.signature };
       },
       // Every check comes before anything is kept or sent: the job fence, the
-      // address, the artifact size and the writer authorization. A kept intent
+      // address, the anchors adapter, the artifact and the writer authorization. A kept intent
       // is never sent again: after it, any failure (a write refused before it
       // left this process included) holds the anchor, and recovery only reads.
       async anchor(request) {
         assertKitOperationAdmitted('anchor');
         const { jobId, logicalAddress, artifact, anchors, authorize } = request;
         if (!isCanonicalJobId(jobId) || typeof logicalAddress !== 'string' || logicalAddress.length < 1 || logicalAddress.length > MAX_ANCHOR_ADDRESS_LENGTH) fail('seller_state_binding_invalid');
+        if (typeof anchors?.write !== 'function' || typeof anchors.read !== 'function') fail('seller_anchor_adapter_invalid');
         const id = `anchor:${logicalAddress}`;
         const prior = transaction(() => { fence(jobId); return anchorRow(logicalAddress); });
         const { snapshot, hash } = anchorArtifact(artifact);

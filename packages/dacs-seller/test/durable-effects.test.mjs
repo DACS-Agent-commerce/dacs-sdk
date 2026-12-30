@@ -206,6 +206,28 @@ for (const [label, extra] of [['an empty address', { logicalAddress: '' }], ['an
   await assert.rejects(f.store.withJob(JOB, () => f.store.anchor(scope(f, anchors, { ...extra, authorize: () => assert.fail('TEST not authorized') }))), e => e.code === 'seller_state_binding_invalid');
   assert.equal(anchors.writes.length, 0); f.store.close();
 });
+test('an artifact too deep for its saved record is refused before authorization, and the deepest that fits is kept', async t => {
+  const f = await durableFixture(t), anchors = localAnchor({ now: () => NOW }), address = `TEST-deep-${JOB}`;
+  const nested = levels => { let value = { TEST: 'leaf' }; for (let level = 1; level < levels; level++) value = { TEST: value }; return value; };
+  const canonical = value => { try { canonicalize(value); return true; } catch { return false; } };
+  let deepest = 1;
+  while (canonical(nested(deepest + 1))) deepest++;
+  for (const levels of [deepest + 1, deepest, deepest - 1]) {
+    await assert.rejects(f.store.withJob(JOB, () => f.store.anchor(scope(f, anchors, { artifact: nested(levels), authorize: () => assert.fail('TEST not authorized') }))),
+      e => e.code === 'seller_anchor_artifact_invalid' && e.cause !== undefined, `${levels} levels`);
+  }
+  assert.equal(anchors.writes.length, 0); assert.equal(f.store.hasAnchor(logicalAddress), false);
+  const value = nested(deepest - 2);
+  assert.equal((await f.store.withJob(JOB, () => f.store.anchor(scope(f, anchors, { logicalAddress: address, artifact: value, authorize: sellerAuthorization(address, value) })))).state, 'finalized');
+  f.store.close();
+});
+for (const [label, broken] of [['missing', () => undefined], ['null', () => null], ['without write', ({ read }) => ({ read })], ['without read', ({ write }) => ({ write })]]) test(`an anchors adapter that is ${label} keeps no intent, and a corrected retry writes once`, async t => {
+  const f = await durableFixture(t), anchors = localAnchor({ now: () => NOW });
+  await assert.rejects(f.store.withJob(JOB, () => f.store.anchor(scope(f, broken(anchors), { authorize: () => assert.fail('TEST not authorized') }))), e => e.code === 'seller_anchor_adapter_invalid');
+  assert.equal(f.store.hasAnchor(logicalAddress), false); assert.equal(anchors.writes.length, 0);
+  assert.equal((await f.store.withJob(JOB, () => f.store.anchor(scope(f, anchors)))).state, 'finalized');
+  assert.equal(anchors.writes.length, 1); f.store.close();
+});
 test('the caller changing its artifact during or after anchoring changes no retained or sent byte', async t => {
   const f = await durableFixture(t), anchors = localAnchor({ now: () => NOW }), input = structuredClone(artifact);
   const authorize = () => { const signature = sellerAuthorization(logicalAddress, artifact)(); input.TEST = 'TEST changed'; return signature; };

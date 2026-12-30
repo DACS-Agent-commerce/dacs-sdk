@@ -38,12 +38,20 @@ export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SE
   return kind==='Deliverable' && isDevnetPurchasedReport(value,{producer:writer});
 }
 
+const exactKeys=(value,keys)=>value!==null && typeof value==='object' && !Array.isArray(value)
+  && Object.keys(value).length===keys.length && keys.every((key)=>Object.hasOwn(value,key));
+const BINDING_KEYS=['version','profile','jobId','phase','phaseIndex','listing','agreementHash','fulfilmentId','purchaseAmount','payloadHash'];
+// A canonical positive DEM amount: at most 9 decimals, no leading or trailing zeros.
+const DEM_AMOUNT=/^(?!0$)(?:0|[1-9][0-9]*)(?:\.[0-9]{0,8}[1-9])?$/;
+
+// True only for a binding of exactly the known members, with a canonical DEM amount, that names this Deliverable.
 export function deliveryBindingValid(value,artifact,logicalAddress,hash) {
-  return value?.version==='1' && value.profile==='dacs-native-delivery-publication/v1' && value.jobId===artifact.jobId
+  return exactKeys(value,BINDING_KEYS) && exactKeys(value.listing,['listingId','version','contentHash'])
+    && exactKeys(value.purchaseAmount,['amount','currency']) && value.version==='1' && value.profile==='dacs-native-delivery-publication/v1' && value.jobId===artifact.jobId
     && value.phase==='deliver-storage-program' && Number.isSafeInteger(value.phaseIndex) && value.phaseIndex>=0
-    && value.listing?.listingId===artifact.listing?.listingId && value.listing?.version===artifact.listing?.version
-    && value.listing?.contentHash===artifact.listing?.contentHash && value.agreementHash===artifact.agreementHash
+    && value.listing.listingId===artifact.listing?.listingId && value.listing.version===artifact.listing?.version
+    && value.listing.contentHash===artifact.listing?.contentHash && value.agreementHash===artifact.agreementHash
     && typeof value.fulfilmentId==='string' && value.fulfilmentId.length>0 && value.fulfilmentId.length<=128
-    && value.purchaseAmount?.currency==='DEM' && typeof value.purchaseAmount.amount==='string'
+    && value.purchaseAmount.currency==='DEM' && typeof value.purchaseAmount.amount==='string' && DEM_AMOUNT.test(value.purchaseAmount.amount)
     && value.payloadHash===hash && logicalAddress===`dacs4:deliverable:${artifact.jobId}`;
 }

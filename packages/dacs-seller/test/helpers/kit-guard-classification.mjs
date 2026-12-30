@@ -108,7 +108,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/resume-proof-ledger.mjs': { effect: {}, pure: ['createResumeProofLedger'] },
   'src/dacs/enrollment-proof.mjs': { effect: {}, pure: ['parseTrustedNodePin', 'verifyEnrollmentAnswer'] },
   'src/dacs/final-command-refusal.mjs': { effect: {}, pure: ['commandNonce', 'isFinalRefusal', 'isFinalRefusalText'] },
-  'src/dacs/fixture-anchors.mjs':{ effect: { signAnchorWrite: ['signAnchorWrite'] }, pure: ['anchorWriteMessage', 'canonicalSignature', 'fixtureRef', 'fixtureTxRef', 'fixtureWriteHash', 'verifyFixtureReceipt', 'verifyFixtureRecord'] },
+  'src/dacs/fixture-anchors.mjs':{ effect: { signAnchorWrite: ['signAnchorWrite'] }, pure: ['anchorWriteMessage', 'canonicalSignature', 'fixtureRef', 'fixtureTxRef', 'fixtureWriteHash', 'verifyFixtureReceipt', 'verifyFixtureRecord', 'writeFixtureAnchor'] },
   'src/dacs/fixture-settlement.mjs': { effect: {  }, pure: ['createFixtureSettlement'] },
   'src/dacs/host-ownership.mjs': { effect: {}, pure: ['createHostOwnership', 'hostStartUnsettled'] },
   'src/dacs/host-start-options.mjs': { effect: {}, pure: ['admitCapabilityNames', 'admitFinalizedCapabilities', 'admitStartOptions', 'connectionIdentityObserver', 'newOrdersUntilOption', 'productionPaymentPairOptionError'] },

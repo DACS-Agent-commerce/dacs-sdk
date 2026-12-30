@@ -464,7 +464,7 @@ async function watchOrder(t, source) {
   const { commitmentKey } = await import('../src/devnet-demo/commitment-window.mjs');
   const { watchUnpaidCommitments } = await import('../src/devnet-demo/unpaid-commitment.mjs');
   const buyer = payer.claim, seller = shop.claim, profile = source ? FIXTURE_PROFILE : {}, deadline = 100_000;
-  const agreement = { jobId, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
+  const agreement = { jobId, listingRef: listingPin, parties: [{ role: 'buyer', primaryClaim: buyer }, { role: 'seller', primaryClaim: seller }],
     terms: { payoutBindings: [{ payeeAddress: shop.address }], price: { amount: '1', currency: 'DEM' }, deadline } };
   const agreementHash = contentHash(agreement), record = { jobId, agreementHash }, logicalAddress = 'TEST-commitment';
   const agreementAnchor = { nativeAddress: 'TEST-agreement', txRef: { kind: 'storage-program', address: 'TEST-agreement', writeTxHash: sha256Hex('agreement') } };

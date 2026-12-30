@@ -145,9 +145,10 @@ export function agreementTerms(agreement) {
   const buyer = agreement.parties.find((p) => p.role === 'buyer');
   const seller = agreement.parties.find((p) => p.role === 'seller');
   const payout = agreement.terms.payoutBindings[0];
+  const { listingId, version, contentHash: listingHash } = agreement.listingRef;
   return {
     jobId: agreement.jobId,
-    listing: { ...agreement.listingRef },
+    listing: { listingId, version, contentHash: listingHash },
     buyer: buyer.primaryClaim,
     seller: seller.primaryClaim,
     payee: payout.payeeAddress,

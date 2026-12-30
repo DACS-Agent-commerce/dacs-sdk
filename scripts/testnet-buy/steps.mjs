@@ -10,15 +10,12 @@ import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mj
 import { classifyStepError } from './limits.mjs';
 import { CONTINUE_SAME_COMMAND_ACTION, UNKNOWN_OUTCOME_ACTION } from './result-record.mjs';
 import { HOST_STOP_SUSPENSION_CAUSES, PAID_PURCHASE_STATUSES, hasNonHostSuspension, paymentPending, resumableHostSuspensionId } from './resume.mjs';
+import { COMMIT_WAIT_DEADLINE_MS, TOKEN_WINDOW_MS } from './windows.mjs';
+
+export { COMMIT_WAIT_DEADLINE_MS, TOKEN_WINDOW_MS };
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
-
-/** TOKEN_WINDOW_MS bounds every token-authenticated call: 14 minutes from the monotonic reading before `prepare`. */
-export const TOKEN_WINDOW_MS = 840_000;
-
-/** COMMIT_WAIT_DEADLINE_MS bounds waiting for the seller's commitment: 5 minutes, capped by the token window. */
-export const COMMIT_WAIT_DEADLINE_MS = 300_000;
 
 /** COMMIT_WAIT_INTERVAL_MS spaces commitment rechecks by the delegated reask gap (5 seconds). */
 export const COMMIT_WAIT_INTERVAL_MS = 5_000;

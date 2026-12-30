@@ -128,6 +128,41 @@ When `networkProfile` is absent, the seller stays on the public TP-1 network and
 - Signing, sending, and runtime guards: transaction signing binds to the active profile's `signatureChainId` (refusing bare-hash signing, chain id `1`, inactive domain forks, and wrong activation heights), `getAddressNonce` accepts `extra: ""` in addition to `extra: null`, and signing, sending, journal, receipt, and operator-approval boundaries re-check the active network before each action.
 - Network-stamped seller records: the kit data-format marker, listing publication stages, effect history, operation suspensions, operator approval ledger, issuance journal binding and ledger headers, transport store config, durable state envelopes, payment-evidence journal metadata (`network_profile`), party vet store metadata (`network_profile`), testnet admission log, and backup manifest and summary carry the active rig stamp and refuse records from the public network or a different profile without modifying them.
 
+## Offline readiness for the first test purchase
+
+After `npm run build`, pass one public JSON object on standard input.
+
+```bash
+node scripts/first-purchase/readiness.mjs < capture.json
+```
+
+The check compares independent `approved` values with a witnessed `observed` capture. It contacts no service and opens no wallet. It cannot verify the capture itself or authorize a purchase. Keep private keys, credentials and wallet files out of the input. See `example()` in `test/rig/readiness.test.mjs` for the full input shape.
+
+- Exit 0 means every check answered `yes`. A separate decision is still required.
+- Exit 1 means `no` for a contradiction or `not confirmed` for missing evidence. The `checks` and `gates` fields use `unknown` for missing evidence. A known contradiction takes precedence.
+- Exit 2 means the command received arguments, malformed input or more than 256 Ki characters.
+
+Use run `A` for the normal order and `B` for the failed payment. Run B requires a separate `approvedFault` witness. Record the bare private origin in both `rpc` fields and include the trailing slash in `observed.deployment.endpoint`. Provide clock offsets and uncertainties in milliseconds for the same instant. The capture must be at most one minute old and the clock spread at most two seconds.
+
+Record installed archive versions and integrity strings for each consumer. For a consumer running from a checkout, use `approved.checkout` and record the clean commit in its observed row. The `install7` witness covers the actual installation and builds. A clean checkout alone cannot confirm the source of ignored build outputs. Record each witness decision explicitly, including the rig driver and readback checks. Leave unobserved values out.
+
+### Budget
+
+Record `networkFee`, `rpcFee` and `additionalFee` in `observed.networkParameters` as nonnegative whole DEM numbers. Use zero for an omitted additional fee only when a witnessed node response establishes that default. The checker supports zero additional fee. Use decimal OS strings for all other amounts. One DEM equals 1,000,000,000 OS.
+
+- `observed.transactionFeeOs` is one full client quote, including 1 DEM of gas.
+- The positive `approved.ceilingOs` may be at most 18 DEM. It must cover the price plus node fees and, separately, two full quotes plus the 3 DEM CREATE reserve. `observed.availableOs` must cover the price, both quotes and the reserve together.
+- Copy both positive seller settings, `payFeeCeilingOs` and `anchorFeeCeilingOs`, into `observed.sellerReceiptFeeCeilings`. The seller reserves the price plus both amounts. This must cover the price plus one full quote and stay within the price plus twice the approved ceiling.
+
+### Timing
+
+Plan one invocation in `approved.stepLimitsMs`. Use positive milliseconds for `prepare`, `agreement` through signatures, the whole `commitment` wait, `approval` through handoff and `payment` through key use. The plan does not configure the driver.
+
+- Leave room before the seller's inclusive new-order cutoff for preparation, the two-second clock margin and at least one millisecond for the first session begin. The cutoff is the deployment observation plus 30 days, less 26 hours and the listing deadline.
+- From the start of preparation, allow at most five minutes through signatures, six to start the first CREATE, seven through payment handoff and twelve through payment key use.
+- The first CREATE may occur on a recheck. Count the entire wait toward its start unless `beforeCreate` bounds that part of `commitment`. Count the whole wait once for handoff and key use. Plan at most 299,999 ms for the wait. The driver discards an answer at five minutes and may stop earlier after 12 rechecks.
+- The last four steps must leave at least two minutes of `deadlineSecAfterCommit` at key use. The Agreement clock starts at the challenge after preparation. A recheck does not restart it.
+
 ## Purchase driver (scripts/testnet-buy/)
 
 The modules in `scripts/testnet-buy/` follow the active profile of the scope they are called in. The command `scripts/testnet-buy.mjs` opens no such scope and always uses the public testnet.

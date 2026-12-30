@@ -226,7 +226,10 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
         catch(cause){throw Object.assign(new AggregateError([error,cause],'party Vet failure could not be durably retained',{cause}),{code:'indeterminate'});}
         throw replayFailure(failure,error);
       }
-      await finish({state:'complete',value});return done(clone(value));
+      // The step ran, so a result that cannot be kept is uncertain, whatever the store reports about its own write.
+      try{await finish({state:'complete',value});}
+      catch(cause){throw Object.assign(new Error('party Vet result could not be durably retained',{cause}),{code:'indeterminate'});}
+      return done(clone(value));
     }));
   };
   const signingScope=()=>{
@@ -307,7 +310,7 @@ function durableOperationStore(state,job,role,{now,clock,wait={pending:false},re
 // made in its pass, right after the effect boundary's final checks, and the
 // presentation is retained in the job's effect history. resolveBuyer,
 // recoverBuyer and resolveSeller check the kit operation guard at each call.
-export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,runCreate,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),monotonicNow=()=>performance.now(),log=(line)=>process.stderr.write(line)}) {
+export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,store,runCreate,buyerAccess=null,retainedScope=null,counterparty=null,vetMode:vetModeOption,now=()=>Date.now(),monotonicNow=()=>performance.now(),sleep=(ms)=>new Promise((resolve)=>setTimeout(resolve,ms)),log=(line)=>process.stderr.write(line)}) {
   assertKitOperationAdmitted('createDevnetDemoAgreementContextProvider');
   if(!isSellerCreatePass(runCreate))throw new TypeError('runCreate must be a pass that createSellerCreatePass or the wallet-session port issued');
   const vetMode=sellerFulfilmentVetModeOf(vetModeOption);
@@ -503,13 +506,15 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // authoritative read for the counterparty's whole permitted evaluation
   // interval; a winning evaluation may hold its record signature until that
   // deadline. Any record it returns is still strictly verified by the caller.
+  // A purchase that closes meanwhile is not read again: it rejects not-pending.
   const READ_POLL_MS=25;
-  async function readRecordSettled(request) {
+  async function readRecordSettled(job,request) {
     const deadline=monotonicNow()+COUNTERPARTY_TIMEOUT_MS;
     for(;;){
       const read=await callCounterparty('readRecord',request);
       if(read?.status!=='indeterminate'||monotonicNow()>=deadline)return read;
-      await new Promise((resolve)=>setTimeout(resolve,READ_POLL_MS));
+      await sleep(READ_POLL_MS);
+      guard(job,'further Vet record read');
     }
   }
   // The issuance intent: stored in the job row before the verifier is asked and sent as its
@@ -547,7 +552,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     if(kept&&!usableChallenge(kept.challenge)&&!retained?.counterpartyRecord
       &&(kept.bundle.presentation||kept.signing?.state==='prepared')){
       const request={jobId:job.jobId,buyer:job.binding.buyerIdentityBundle.presentedBy,seller:wallet.claim,identityBundle:kept.bundle,requirement:SELLER_REQUIREMENT};
-      const read=await readRecordSettled(request);
+      const read=await readRecordSettled(job,request);
       // An expired presentation cannot be evaluated, signed or not. A result
       // already retained for it is still reused as-is (produceSeller reads and
       // verifies it); an exact unused outcome lets a fresh challenge replace
@@ -607,10 +612,10 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // failed evaluate the buyer is asked again; only a retained record is taken,
   // and it is verified like any other. A nonce still consumed with no record
   // after the whole evaluation interval is in progress, not terminally lost.
-  async function evaluateOrReadRetained(request) {
+  async function evaluateOrReadRetained(job,request) {
     try{return await callCounterparty('evaluate',request);}
     catch(error){
-      const retained=await readRecordSettled(request).catch(()=>null);
+      const retained=await readRecordSettled(job,request).catch(()=>null);
       if(retained?.status==='present')return retained.record;
       if(retained?.status==='indeterminate')fail('indeterminate','the counterparty evaluation has no authoritative outcome yet',error);
       throw error;
@@ -630,7 +635,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       // Buyer retains its result before answering evaluate. A lost seller save
       // reads that result; only an exact, authoritative unattempted nonce may
       // start evaluation. Absence/unknown never authorizes another consumption.
-      const retained=await readRecordSettled(request);
+      const retained=await readRecordSettled(job,request);
       if(retained?.status==='present')record=retained.record;
       else if(unattempted(retained,request)){
         await authorizeEffect(job);
@@ -640,7 +645,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
         // evaluation: its one-use challenge would otherwise be consumed and a
         // record signed after the purchase closed.
         guard(job,'counterparty Vet');
-        record=await evaluateOrReadRetained(request);
+        record=await evaluateOrReadRetained(job,request);
       }
       else fail('seller_vet_reconciliation_required','the buyer nonce ledger has no authoritative outcome');
       const strict=await strictRecord(record,{jobId:job.jobId,bundle:identityBundle,requirement:SELLER_REQUIREMENT,authority});
