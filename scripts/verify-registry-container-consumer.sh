@@ -139,7 +139,8 @@ cleanup() {
   fi
   if [ "$evidence_exported" -eq 0 ]; then echo "could not completely export evidence; retained at $acceptance_root" >&2; fi
   if [ "$registry_started" -eq 1 ]; then
-    docker rm --force "$registry_container" >/dev/null 2>&1 || true
+    # The registry image declares a storage volume; without --volumes each run would leave an anonymous one behind.
+    docker rm --force --volumes "$registry_container" >/dev/null 2>&1 || true
   fi
   if [ "$image_started" -eq 1 ]; then
     docker image rm --force "$runtime_image" >/dev/null 2>&1 || true

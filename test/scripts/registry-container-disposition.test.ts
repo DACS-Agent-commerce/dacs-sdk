@@ -3,7 +3,7 @@ import { projectTemplates } from "../../packages/create-dacs-agent/src/templates
 import { createRequire } from "node:module";
 import { createHash } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -19,7 +19,7 @@ const { registryContainerDisposition, registryAuditDriftDisposition, classifyReg
 const inventoryModulePath = "../../scripts/runtime-image-inventory.mjs";
 const { runtimeImageInventory } = await import(inventoryModulePath);
 const archiveModulePath = "../../scripts/installation-closure.mjs";
-const { npmToolchain, runNpmNode } = await import(archiveModulePath);
+const { ARCHIVE_LIMITS, npmToolchain, runNpmNode } = await import(archiveModulePath);
 // Reference replay invokes the real npm toolchain for each policy scenario.
 vi.setConfig({ testTimeout: 60_000 });
 const repoRoot = resolve(import.meta.dirname, "../..");
@@ -638,7 +638,7 @@ async function runToConsumerStage(complete = false, failStart = false, hooks: Co
   // The fake measure phase emits the checker's output; real-npm and bundle tests exercise the checker itself.
   const measured: Record<string, string> = { "dependency-policy.exit-code": "0\n",
     "dependency-policy.json": JSON.stringify({ schema: "dacs-registry-dependency-policy/v1", passed: true, violations: [] }),
-    "npm-audit.exit-code": "0\n", "npm-audit.json": JSON.stringify({ metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }),
+    "npm-audit.exit-code": "0\n", "npm-audit.json": JSON.stringify({ auditReportVersion: 2, metadata: { vulnerabilities: { info: 0, low: 0, moderate: 0, high: 0, critical: 0, total: 0 } }, vulnerabilities: {} }),
     "engine-strict.exit-code": "0\n", "engine-strict.log": "", "engine-versions.json": JSON.stringify({ node: "20.19.1", npm: "11.19.0" }) };
   for (const kind of ["lock", "physical"]) { measured[`consumer-${kind}.cdx.json`] = "{}"; measured[`consumer-${kind}-sbom.err`] = ""; measured[`consumer-${kind}-sbom.exit-code`] = "0\n"; }
   const executed: Record<string, string> = { "generated-tests.exit-code": "0\n", "doctor.exit-code": "5\n", "doctor.log": "blocked without credentials\n",
@@ -728,7 +728,7 @@ function dependencyPolicyHarness(candidateFields: Record<string, unknown> = {}, 
     const archive = packTarball(files);
     cacheArchive(cache, archive);
     contents[location] = files;
-    packages[location] = { version: JSON.parse(files["package.json"] ?? "{}").version ?? "1.0.0",
+    packages[location] = { version: JSON.parse((files["package.json"] ?? "{}").replace(/^\uFEFF/, "")).version ?? "1.0.0",
       resolved: `${CANDIDATE_REGISTRY}/${location.replace(/^.*node_modules\//, "")}.tgz`, integrity: sri(archive), ...fields };
     return archive;
   };
@@ -1283,6 +1283,33 @@ describe("registry/container evidence", () => {
     const result = fixture.run();
     expect(result.status).not.toBe(0);
     expect(result.stderr).toMatch(/node_modules\/@kynesyslabs\/dacs: cannot read npm's cached archive .*\(ENOENT\)/);
+  });
+
+  it("refuses a release tarball over the archive limit by its size, before it reads it", () => {
+    const fixture = dependencyPolicyHarness(), tarball = join(fixture.directory, releaseFile("@kynesyslabs/dacs"));
+    // A sparse file: its size is over the limit, and it takes no disk space.
+    const result = fixture.run(() => truncateSync(tarball, ARCHIVE_LIMITS.archiveBytes + 1));
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toContain(`release tarball is larger than ${ARCHIVE_LIMITS.archiveBytes} bytes: ${tarball}`);
+  });
+
+  it("accepts a dependency package.json that starts with a byte-order mark, as Node and npm do", () => {
+    const fixture = dependencyPolicyHarness();
+    fixture.lockPackage("node_modules/with-bom", { "package.json": "\uFEFF" + packageJson("with-bom", "1.0.0", { main: "index.js" }),
+      "dist/package.json": '\uFEFF{"type":"commonjs"}', "index.js": "module.exports = 'with-bom';" }, { version: "1.0.0" });
+    const result = fixture.run(project => {
+      expect(createRequire(join(project, "index.js"))("with-bom")).toBe("with-bom");
+    });
+    expect(result.status, result.stderr).toBe(0);
+  });
+
+  it("names the read error of an ordinary package.json it cannot parse", () => {
+    const fixture = dependencyPolicyHarness();
+    fixture.lockPackage("node_modules/plugin", { "package.json": packageJson("plugin", "1.0.0"), "dist/package.json": "{ malformed" });
+    const result = fixture.run();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/cannot read package\.json carried in the archive of node_modules\/plugin: node_modules\/plugin\/dist\/package\.json: .*JSON/);
+    expect(result.stderr).not.toContain("cannot authenticate a candidate copy");
   });
 
   it("rejects an unknown policy mode", () => {
@@ -2668,7 +2695,7 @@ describe("candidate copies hidden in the installed tree", () => {
     lockPlugin(fixture, { "dist/node_modules/fixture/package.json": '{"name": "fixture",' });
     const result = fixture.run();
     expect(result.status).not.toBe(0);
-    expect(result.stderr).toContain(carried(plugin, `${plugin}/dist/node_modules/fixture`));
+    expect(result.stderr).toContain(`cannot read package.json carried in the archive of ${plugin}: ${plugin}/dist/node_modules/fixture/package.json: `);
   });
 
   it.each([["dacs", "dist/node_modules"], ["dacs-node", "lib/inner/node_modules"]])(
@@ -3543,6 +3570,14 @@ describe("acceptance failure class", () => {
     expect(run("--record", summaryPath).stderr).toContain("(network failure)");
   });
 
+  it.each(["1", "3", "4", "5"])("annotates a stage that failed with exit status %s", exitCode => {
+    const stage = mkdtempSync(join(tmpdir(), "dacs-registry-annotation-"));
+    scratch.push(stage);
+    const result = failureSummaryCli(stage, "consumer", exitCode);
+    expect(result.status).toBe(0);
+    expect(result.stdout).toContain(`failure::stopped at stage consumer with exit ${exitCode}`);
+  });
+
   // Review D-11 and cold F4: an exit status that is not a failed shell status is refused before anything is removed.
   it.each([["0"], ["256"], ["1.5"], ["abc"], [""], ["01"], ["-1"], []])("refuses exit status %j and keeps the earlier summary", (...exit) => {
     const stage = mkdtempSync(join(tmpdir(), "dacs-registry-exit-"));
@@ -3663,6 +3698,6 @@ describe("run-local cleanup ownership", () => {
   });
   it("removes the unique registry name even when Docker fails during start", async () => {
     const { result, commands } = await runToConsumerStage(false, true);
-    expect(result.status, result.stderr).toBe(17); expect(readFileSync(commands, "utf8")).toMatch(/^rm --force dacs-registry-/m);
+    expect(result.status, result.stderr).toBe(17); expect(readFileSync(commands, "utf8")).toMatch(/^rm --force --volumes dacs-registry-/m);
   }, 30000);
 });
