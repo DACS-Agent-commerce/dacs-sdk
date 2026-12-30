@@ -15,7 +15,7 @@ import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 
 const causes = new Set(['payload_mismatch', 'upstream_unavailable', 'sdk_error', ...HOST_STOP_CODES]);
 const retryable = new Set(['user_rejected', 'busy', 'locked', 'stale_plan', 'network_binding_unavailable',
-  'paid_approval_height', 'tp1_authority_timeout', 'effect_pass_required']);
+  'paid_approval_height', 'paid_approval_mismatch', 'tp1_authority_timeout', 'effect_pass_required']);
 // The saved order statuses that prove how a payment ended.
 const ENDED = new Set(['settled_verified', 'cancelled']);
 const active = new AsyncLocalStorage();
