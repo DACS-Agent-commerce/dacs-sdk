@@ -1,6 +1,6 @@
 {
   "name": "@kynesyslabs/dacs-client",
-  "version": "0.1.0-alpha.3",
+  "version": "0.1.0-alpha.4",
   "description": "Buyer purchase services, protocol readers and host integration seams for DACS clients, admitting purchases on the DACS TP-1 testnet only.",
   "exports": {
     ".": "./src/index.mjs",
@@ -85,12 +85,12 @@
     "url": "https://github.com/DACS-Agent-commerce/dacs-sdk/issues"
   },
   "dependencies": {
-    "@kynesyslabs/dacs-node": "0.1.0-alpha.3",
+    "@kynesyslabs/dacs-node": "0.1.0-alpha.4",
     "@kynesyslabs/demosdk": "4.0.35",
     "@scure/bip39": "2.2.0"
   },
   "peerDependencies": {
-    "@kynesyslabs/dacs": "0.1.0-alpha.3"
+    "@kynesyslabs/dacs": "0.1.0-alpha.4"
   },
   "publishConfig": {
     "access": "public",
