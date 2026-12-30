@@ -1,3 +1,4 @@
+import { expectedRevision, phaseOneWire, vectorPath as VECTORS } from "./revisionCases.js";
 // The built package as a consumer installs it. src/ is compiled with
 // tsconfig.build.json into a scratch node_modules/@kynesyslabs/dacs, and a
 // consumer script runs against it in its own Node process. The consumer
@@ -24,7 +25,6 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { signedAgreement, tp1Listing } from "./commitmentFixture.js";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
-const VECTORS = join(root, "vectors/dacs-seller-http-v1.json");
 const PUBLIC_ENDPOINT = "https://seller.built-package.invalid";
 // An Agreement for the vectors' job and pin with placeholder parties; the consumer names its own and signs it.
 const PLACEHOLDER = { buyer: `did:demos:agent:${"1".repeat(64)}`, seller: `did:demos:agent:${"2".repeat(64)}` };
@@ -83,6 +83,7 @@ const sha = (v) => createHash("sha256").update(v).digest("hex");
 const code = async (fn) => { try { await fn(); return "ok"; } catch (error) { return error instanceof wire.WireError ? error.code : error.name; } };
 const record = file.identity.record;
 const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+if (${phaseOneWire}) profile.modules = wire.TESTNET_PROFILE_TP1.tuple;
 const sellerLocal = file.localBindings.seller, buyerLocal = file.localBindings.buyer;
 const { privateKey, publicKey } = generateKeyPairSync("ed25519");
 const signer = { claim: "did:demos:agent:" + publicKey.export({ format: "der", type: "spki" }).subarray(-32).toString("hex"), calls: 0,
@@ -304,7 +305,8 @@ function consume(dir: string, ...args: string[]): Record<string, any> {
   writeFileSync(join(dir, "consumer.mjs"), CONSUMER);
   writeFileSync(join(dir, "agreement-template.json"), AGREEMENT_TEMPLATE);
   writeFileSync(join(dir, "listing-template.json"), LISTING_TEMPLATE);
-  const run = spawnSync(process.execPath, ["consumer.mjs", VECTORS, args[0] ?? "", JSON.stringify(PLACEHOLDER), ...args.slice(1)], { cwd: dir, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
+  const preload = phaseOneWire ? ["--import", "./node_modules/@kynesyslabs/dacs/test/wire/privateProfile.mjs"] : [];
+  const run = spawnSync(process.execPath, [...preload, "consumer.mjs", VECTORS, args[0] ?? "", JSON.stringify(PLACEHOLDER), ...args.slice(1)], { cwd: dir, encoding: "utf8", timeout: 60_000, killSignal: "SIGKILL" });
   if (run.status !== 0) throw new Error(`consumer failed (status ${run.status}, signal ${run.signal})\n${run.stderr}`);
   return JSON.parse(run.stdout);
 }
@@ -317,6 +319,11 @@ beforeAll(() => {
   const build = spawnSync(join(root, "node_modules/.bin/tsc"), ["-p", join(root, "tsconfig.build.json"), "--outDir", join(pkg, "dist")], { cwd: root, encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL" });
   if (build.status !== 0) throw new Error(`build failed (status ${build.status}, signal ${build.signal})\n${build.stdout}${build.stderr}`);
   copyFileSync(join(root, "package.json"), join(pkg, "package.json"));
+  if (phaseOneWire) {
+    // Match privateProfile's relative selector to each isolated build, including the approved copy.
+    mkdirSync(join(pkg, "test/wire"), { recursive: true });
+    copyFileSync(new URL("./privateProfile.mjs", import.meta.url), join(pkg, "test/wire/privateProfile.mjs"));
+  }
   shipped = consume(shippedDir);
   // The same compiled files; only approval.js names the SYNTHETIC vector record.
   const approvedPkg = join(approvedDir, "node_modules/@kynesyslabs/dacs");
@@ -360,7 +367,7 @@ describe("built @kynesyslabs/dacs/wire, as a consumer installs it", () => {
 
   it("the shipped 2026-10-20 approval binding carries the tuple (identifier, revision, base) and refuses a missing or other revision and a pre-revision kept tuple", () => {
     expect(shipped.approvedIdentityTuple).toEqual({
-      tuple: ["dacs-testnet-tp1", "TP-1", "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20"],
+      tuple: ["dacs-testnet-tp1", expectedRevision, "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20"],
       revisionMissing: "tp1_profile_revision_missing", revisionUnknown: "tp1_profile_revision_unknown", keptPreRevision: "tp1_purchase_profile_mismatch",
     });
   });

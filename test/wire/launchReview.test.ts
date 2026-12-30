@@ -464,6 +464,9 @@ describe("wallet signatures on the delegation path", () => {
     const x = (await world()), wallet = party(58);
     const payload = { ...delegationFor(x, wallet, NOW - 1000 - 492), sessionPublicKey: party(59).key };
     const raw = wallet.sign(Buffer.from(wire.DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload)));
+    // Keep the private lower-case prefix decoder case alongside the public signature.
+    const lower = "0x7-4qkai9fDDypOwawt_5abfpYP3joldQLjjoVxfMCp9nLTJ4HhUGlpeDGdSNPXzB5HL3Zq3IW3Ho6SZLHeCw";
+    expect(walletSignatureBytes(lower)).toEqual(Buffer.from(lower, "base64url"));
     expect(raw.toString("base64url")).toBe("0X4En-D_dSJOc3K-DUrVZTKRQ_sOlAtIvaMiqJM-ZrWibKcJOyDGP79_GTeJmuAzjzFuO0PZnW9t6bN47lUsBQ");
     expect(walletSignatureBytes(raw.toString("base64url"))).toEqual(raw);
     const delegation = await wire.signSellerSessionDelegation(payload, { claim: wallet.claim, sign: () => raw.toString("base64url") }, x.context.binding, LOCAL);

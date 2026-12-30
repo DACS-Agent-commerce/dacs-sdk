@@ -1,3 +1,4 @@
+import { phaseOneWire } from "./revisionCases.js";
 import { createHash } from "node:crypto";
 import { describe, expect, it } from "vitest";
 import { canonicalize } from "../../src/canonical/index.js";
@@ -20,8 +21,12 @@ const CHALLENGE_LIFETIME_MS = 600_000;
 const REQUEST_LIFETIME_MS = 20_000;
 const MAX_HEADER_LENGTH = 4096;
 // K2-PRE-3 and K1-S2.
-const SIGNING_BYTES_SHA256 = "502ef2d39ef3d639b5f44c5857fef4f0775dfca83abb32408241b8369fde8521";
-const REQUEST_HASH = "e71970e3ebee24cef8f45eea8cb165ce541bb0bf63bb1c1c426c9525982d9caa";
+const SIGNING_BYTES_SHA256 = phaseOneWire
+  ? "3b8a5b9ce9ea14078d4511948a86c1f62285e2d57506e7066b9ccbe99b57f434"
+  : "502ef2d39ef3d639b5f44c5857fef4f0775dfca83abb32408241b8369fde8521";
+const REQUEST_HASH = phaseOneWire
+  ? "14b2df5e46be53c5050dd3a2d0ce0bb9f5d5885325365176ec82a94b6cd0398a"
+  : "e71970e3ebee24cef8f45eea8cb165ce541bb0bf63bb1c1c426c9525982d9caa";
 const SCOPE_HASH = "8c4ebffd96aefd253af196f2ca782863951c19f7edd08baa27f8248455027a5f";
 const REQUEST_NONCE = Buffer.alloc(16, 0x63).toString("base64url");
 
@@ -98,7 +103,8 @@ describe("A22 the context challenge route", () => {
     expect(w.DACS_SELLER_HTTP_ROUTES.filter((r) => w.isReadRoute(r.path)).map((r) => r.path)).toEqual(["/dacs/v1/agreements/state", "/dacs/v1/bundles/buyer-copy"]);
   });
 
-  it("A22 the challenge request's signing bytes and request hash equal K2-PRE-3's target", async () => {
+  it(phaseOneWire ? "the challenge request has the declared signing bytes and request hash"
+    : "A22 the challenge request's signing bytes and request hash equal K2-PRE-3's target", async () => {
     const binding = await bindTp1Fixture({ record: w.TP1_APPROVED_IDENTITY_RECORD, local: LOCAL });
     const payload = requestPayload(binding, CHALLENGE, challengeBody, SCOPE_HASH);
     expect(sha256(canonicalize(challengeScope))).toBe(SCOPE_HASH);
