@@ -4,7 +4,7 @@ import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; /
 import { createHash, randomUUID } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import { dirname, join } from 'node:path';
-import { signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, signedTransaction } from '../../../../test/helpers/node-transaction-answer.mjs';
 import * as client from '../../src/index.mjs';
 import { createDevnetNativeCommitmentCapability } from '../../src/devnet-demo/commitment-consumer.mjs';
 import { nativePayloadDigest } from '../../src/public/portal/embedded-wallet/sdk-provider.mjs';
@@ -137,7 +137,7 @@ export async function overtakenWorld(t, standIns) {
       w.ops.transition(operationId, 'approved', 'payment_handoff', { data: { nonceFence: nonce - 1, expectedNonce: nonce } });
       if (status !== 'payment_handoff') w.ops.transition(operationId, 'payment_handoff', status);
       const content = { ...transferContent({ from, target, amountOs, expectedNonce: nonce }), reference_block: BLOCK };
-      content.gcr_edits = [{ type: 'nonce', operation: 'add', account: from, amount: 1, txhash: '', isRollback: false }];
+      content.gcr_edits = nativeSendEdits({ payer: from, payee: target, amount: amountOs });
       return { operationId, token, payload, ...signedTransaction(content, w.wallet.signHex) };
     },
     // The signed transfer's own row, and the wallet's lane row unless `lane` is null.

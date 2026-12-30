@@ -16,7 +16,7 @@ async function lostCreate(t) {
 
 // Each change of the other transaction's content is signed again, with its true hash. A content that no wallet signs is signed in the
 // order the node returns it, and `naming` lets the node return the network and chain identity the content names.
-const edits = (node, change) => { node.content.gcr_edits = change(node.content.gcr_edits[0]); };
+const edits = (node, change) => { node.content.gcr_edits = node.content.gcr_edits.flatMap(edit => edit.type === 'nonce' ? change(edit) : [edit]); };
 const naming = (node, names) => { node.content = { ...servedOrder(node.content), ...names }; node.serve = (answer) => ({ ...answer, content: { ...answer.content, ...names } }); };
 const storageWrite = (node, operation, to = node.content.to) => { Object.assign(node.content, { type: 'storageProgram', to, data: ['storageProgram', ...operation] }); };
 // What the node may show of the other transaction and of the account number. None of it ends the write.

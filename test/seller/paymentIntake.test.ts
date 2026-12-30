@@ -30,6 +30,7 @@ import {
   type SellerSupportedRailDefinition,
   type X402TransferObservation,
 } from "../../src/seller/index.js";
+import { nativeSendEdits } from "../support/payDemEdits.js";
 import { getNetworkInfo, payDemSigner } from "../support/payDemSigner.js";
 
 const BUYER_DEMOS = `did:demos:agent:${"aa".repeat(32)}`;
@@ -1069,16 +1070,17 @@ describe("verifySellerPaymentIntake", () => {
   const buyer = payDemSigner();
   const observeTransferOf = (
     ctx: Context, sendAmount: unknown, projectedAmount: unknown,
-    readNetwork: () => Promise<unknown> = getNetworkInfo,
+    readNetwork: () => Promise<unknown> = getNetworkInfo, payee = "bb".repeat(32),
   ) => {
     const payment = buyer.payment({
       type: "native",
       nonce: 7,
       from: buyer.address,
       from_ed25519_address: buyer.address,
-      to: "bb".repeat(32),
+      to: payee,
       amount: projectedAmount,
-      data: ["native", { nativeOperation: "send", args: ["bb".repeat(32), sendAmount] }],
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee, amount: String(sendAmount) }),
+      data: ["native", { nativeOperation: "send", args: [payee, sendAmount] }],
     });
     ctx.input.receipt = { kind: "pay-dem", txHash: `0x${payment.hash}` };
     ctx.deps.observeDemosTransfer = (txHash) => observePayDemTransferCore(txHash, {
@@ -1093,6 +1095,20 @@ describe("verifySellerPaymentIntake", () => {
     });
     return payment.hash;
   };
+
+  it("never accepts the buyer's transfer to its own account as the payment of an order", async () => {
+    const store = createInMemorySellerReceiptStore();
+    const claim = vi.fn(store.claim.bind(store));
+    const ctx = makeContext("pay-dem", { ...store, claim }, "2", `did:demos:agent:${buyer.address}`);
+    const hash = observeTransferOf(ctx, "2000000000", "2000000000", getNetworkInfo, buyer.address);
+    const observed = await ctx.deps.observeDemosTransfer!(hash);
+    expect(observed).toMatchObject({ status: "included", execution: "executed", nonce: 7, payer: buyer.address, payee: buyer.address });
+    expect(observed).not.toHaveProperty("totalDebitOs");
+    await expect(verifySellerPaymentIntake(ctx.input, ctx.deps)).resolves.toMatchObject({
+      disposition: "rejected", fulfilment: "none", reason: "demos-transfer-payee-mismatch",
+    });
+    expect(claim).not.toHaveBeenCalled();
+  });
 
   it("keeps a hash-only payment open at activation without claiming the receipt", async () => {
     const store = createInMemorySellerReceiptStore();

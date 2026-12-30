@@ -55,7 +55,11 @@ async function canBeCancelled(w, p, why) {
   await assert.rejects(w.handOff(nextKey(), { createNonce: p.createNonce }), code('unresolved_payment'), why);
   const ended = await cancel(w, p);
   assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled'], why);
-  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce }, p);
+  const { payloadHash, nonceFence } = w.coordinates.get(p.operationId);
+  assert.deepEqual(w.history(p).slice(-2).map(({ type, data }) => [type, data.nonceFence, data.payloadHash]), [
+    ['payment_close_checked', nonceFence, payloadHash], ['cancelled', nonceFence, undefined],
+  ], why);
+  const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
   assert.equal(w.operation(next).status, 'payment_handoff', why);
   const nextRequest = await signPayment(w, next), relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
   try { await sendPayment(relay, nextRequest); } finally { await relay.transport.close(); }
@@ -281,6 +285,18 @@ for (const [name, start] of [
 }
 
 // ---- a source that does not send ----
+
+for (const restart of [false, true]) {
+  test(`a declined payment can be cancelled and the same Listing bought without review, restart: ${restart}`, async t => {
+    const { w, p } = await issued(t);
+    await w.reportWalletError(p);
+    assert.equal((await cancel(w, p)).cancelled, true);
+    if (restart) await w.restart();
+    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce });
+    assert.equal(w.operation(next).state.acknowledgedPaidOrders, undefined);
+    assert.equal(w.sends(), 0);
+  });
+}
 
 const NEVER_SIGNED = async () => {};
 const SIGNED_ONLY = async (w, p) => { const request = await signPayment(w, p); await w.recordPasses(request.tx, SIGNED); w.node.set(p, { hash: request.hash, mode: 'not-found' }); };

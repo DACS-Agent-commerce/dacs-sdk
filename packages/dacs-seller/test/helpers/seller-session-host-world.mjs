@@ -8,6 +8,7 @@
 // anchored it. The Listing revocation check is the port's own, except that its answer for a missing marker reads as an active
 // Listing: the port's check answers only revoked or unavailable, because the scripted node proves no marker absent. And the
 // port's demo artifact publication also declares SettlementEvidence, so the seller publishes its delivery evidence.
+import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import assert from 'node:assert/strict';
 import { createPublicKey, verify } from 'node:crypto';
 import { join } from 'node:path';
@@ -156,7 +157,8 @@ function paymentFixture(saved = null) {
   const include = ({ payee, amountOs, includedAt }) => {
     const blockNumber = FIRST_PAYMENT_BLOCK + blocks.size;
     const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: payee, amount: amountOs,
-      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt };
+      data: ['native', { nativeOperation: 'send', args: [payee, amountOs] }], nonce: transfers.size + 1, timestamp: includedAt,
+      gcr_edits: nativeSendEdits({ payer: buyer.address, payee, amount: amountOs }) };
     const txHash = sha256Hex(JSON.stringify(content));
     transfers.set(txHash, { hash: txHash, content, signature: { type: 'ed25519', data: buyer.signBytes(Buffer.from(txHash)).toString('hex') }, status: 'confirmed', blockNumber });
     blocks.set(blockNumber, { number: blockNumber, includedAt, txHash });

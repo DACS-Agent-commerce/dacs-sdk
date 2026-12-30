@@ -8,6 +8,8 @@
 // proposes, commits, pays and claims over the authenticated HTTP transport.
 // Commitment, payment evidence and the Deliverable are signed storage CREATEs
 // on that node, each read back through the package's SR-2 adapter.
+import { unprovedNativeSends } from '../../../test/helpers/unproved-native-sends.mjs';
+import { nativeSendEdits } from '../../../test/helpers/node-transaction-answer.mjs';
 import test from 'node:test';
 import { Readable } from 'node:stream';
 import assert from 'node:assert/strict';
@@ -125,15 +127,19 @@ function demosNode(now = () => NOW, payer = key(12)) {
       }
       if(call.message==='getTxByHash'&&faults.transactionDown?.(call.data.hash))return answer(503,{error:'TEST transaction read unavailable'});
       const response = nodeCall(call.message, call.data ?? {});
+      if (call.message === 'getTxByHash' && response?.content?.type === 'native') faults.paymentReply?.(response.content);
       return answer(200, response === undefined ? { result: 400, response: 'unknown method' }
         : { result: 200, response, ...(call.message === 'getTransactionStatus' ? { require_reply: false, extra: null } : {}) });
     }
     return answer(404, { error: 'not found' });
   };
   // The buyer's native DEM transfer.
-  const pay = ({ from, to, amountOs }) => {
+  const pay = ({ from, to, amountOs }, change) => {
     const nonce=(nonces.get(from)??0)+1;nonces.set(from,nonce);
-    const content = { type: 'native', from, from_ed25519_address: from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: NOW };
+    const content = { type: 'native', from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: NOW,
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: from,
+      gcr_edits: nativeSendEdits({ payer: from, payee: to, amount: amountOs }) };
+    change?.(content);
     const hash = core.sha256Hex(JSON.stringify(content));
     const tx = { hash, content, signature: { type: 'ed25519', data: payer.signWallet(hash) } };
     include(tx);accountNonces.set(from,nonce);
@@ -690,7 +696,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
     if (commit) assert.equal((await client().commit(jobId)).status, 'committed');
     const payout = agreement.terms.payoutBindings[0], amountOs = demToOs(agreement.terms.price.amount);
     return { jobId, agreement, anchor, agreementHash: plan.agreementHash, transportIdentity, payout, amountOs, client, proposalRequest, proposalAnswer: answer,
-      pay: () => node.pay({ from: buyerKey.address, to: payout.payeeAddress, amountOs }),
+      pay: change => node.pay({ from: buyerKey.address, to: payout.payeeAddress, amountOs }, change),
       // A claim sent while an earlier attempt of the same payment is open first waits out that attempt's lease.
       claim: async (txHash) => { retrySeam.beforeRetry(); try { return await client().submitPayment({ jobId, txHash, payerPayingKey: buyerKey.claim, nativePaymentEvidence: NATIVE_PAYMENT_EVIDENCE }); }
         catch (error) { return { error: error.code, status: error.status, causeCode:error.causeCode }; } } };
@@ -823,6 +829,41 @@ for (const placement of ['required', 'oneOf']) {
       assert.equal(w.effects.broadcast.length, 0);
       await w.restart();
     }
+  });
+}
+
+for (const [label, change] of unprovedNativeSends) {
+  test(`a signed transfer with ${label} leaves the claim open without evidence or delivery`, async t => {
+    const w = await world(t), p = await w.purchase(), tx = p.pay(change);
+    for (const restart of [false, true]) {
+      if (restart) await w.restart();
+      const answer = await p.claim(tx);
+      assert.equal(answer.status, 'indeterminate', shown(answer));
+      assert.deepEqual(signedEvidence(w), []);
+      assert.equal(w.createsAt(paymentAddress(p)), 0);
+      assert.deepEqual(w.effects.deliverySubmit, []);
+    }
+  });
+
+  // Changing signed edits changes the hash. A bad reply about a real payment
+  // can heal at the same hash only when the node returns the original body.
+  for (const restart of [false, true]) test(`a reply with ${label} heals at the same hash (restart=${restart})`, async t => {
+    const w = await world(t), p = await w.purchase(), tx = p.pay();
+    w.node.faults.paymentReply = change;
+    const open = await p.claim(tx);
+    assert.equal(open.status, 'indeterminate', shown(open));
+    assert.deepEqual(signedEvidence(w), []);
+    assert.equal(w.createsAt(paymentAddress(p)), 0);
+    assert.deepEqual(w.effects.deliverySubmit, []);
+    if (restart) await w.restart();
+    w.node.faults.paymentReply = null;
+    const done = await p.claim(tx);
+    assert.equal(done.status, 'payment-evidenced', shown(done));
+    assertDeliveryStage(done, w);
+    assert.equal((await p.claim(tx)).status, 'payment-evidenced');
+    assert.equal(w.createsAt(paymentAddress(p)), 1);
+    assert.equal(w.effects.deliverySubmit.length, 1);
+    assert.equal(w.node.accountNonce(w.buyerKey.address), 1);
   });
 }
 

@@ -25,6 +25,8 @@ import { verifyIssuedAgreement } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { isWalletLaneKey, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { createJournals } from '../wallet/journal-identity.mjs';
 import { normalizeDemosAddress } from '../dacs/read-only-address.mjs';
+import { purchaseShowsPayment, usedOnRecord } from '../dacs/payment-history.mjs';
+export { purchaseShowsPayment };
 
 const INTENT_PREFIX = 'devnet/native-transfer/', PAYMENT_KEY_PREFIX = 'devnet/payment-key/';
 const TRANSFER_HASH = /^[0-9a-f]{64}$/;
@@ -489,7 +491,7 @@ export async function decideWalletRelease({ sourceCapability, signedLane, operat
   const reported = purchaseShowsPayment(coordinates, events);
   if (reported && !closing?.report) throw fail('the purchase\'s own records show a sign of a payment');
   // The caller keeps a used number it could not decide about as `usedNonce`: an older answer of the node, or none, decides nothing after it.
-  if (!(payerNonce > nonceFence) && events.some(({ data }) => data?.usedNonce > nonceFence)) throw fail('the payer nonce was read as used before');
+  if (!(payerNonce > nonceFence) && usedOnRecord(coordinates, events)) throw fail('the payer nonce was read as used before');
   const judgeNonce = () => { if (payerNonce !== undefined) assertNonceUnused(payerNonce, nonceFence, fail); };
   if (!closing) judgeNonce();
   const begun = readRelayLane({ sourceCapability, signedLane, operation, fail, closing }) === 'signed';
@@ -549,15 +551,6 @@ export function paymentToClose({ sourceCapability, operation, coordinates, event
     && canonicalize(terms.protocol.transportBinding) === canonicalize(transportBinding), 'it is bound to another network or source');
   need(report || !purchaseShowsPayment(coordinates, events), 'the payment history needs confirmation');
   return { proof: CLOSE_REQUIRED, status, ...(report && { report }), identity: { operationId, accountId, payer, network, chainIdentity, payloadHash, nonceFence } };
-}
-
-/**
- * Whether the purchase's own rows hold any sign of a payment since its handoff: a hash saved, observed, reported or named, also one
- * detached since, or a payer nonce once seen above the saved one, whatever the node answers later. `events` is its history.
- */
-export function purchaseShowsPayment({ reportedTxHash, observation, nonceFence }, events) {
-  const sinceHandoff = events.slice(events.findIndex((event) => event.type === 'payment_handoff') + 1);
-  return Boolean(reportedTxHash || observation) || sinceHandoff.some(({ data }) => Boolean(data?.txHash) || data?.hashNamed === true || data?.nonce > nonceFence);
 }
 
 // An observed payment at this number can accompany a failed payment with its own saved end.

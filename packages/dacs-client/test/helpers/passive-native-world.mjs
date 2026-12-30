@@ -1,3 +1,4 @@
+import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { releaseNetworkInfo } from './network-info.mjs';
 import { readOnlyBoundary } from './read-only-boundary.mjs';
@@ -6,10 +7,12 @@ import { sender, signedTransfer } from './signed-transfer.mjs';
 
 export const NOW = 1_900_000_000_000, IDENTITY = 'f'.repeat(64);
 export const PAYER = sender.address, PAYEE = '0x' + 'c'.repeat(64);
-function payment(signer, payee, amount) {
-  return signedTransfer({ type: 'native', from: signer.address, to: payee, amount,
+function payment(signer, payee, amount, change) {
+  const content = { type: 'native', from: signer.address, to: payee, amount,
     data: ['native', { nativeOperation: 'send', args: [payee, amount] }], nonce: 7, timestamp: NOW,
-    transaction_fee: { network_fee: '0', rpc_fee: '0', additional_fee: '0' }, from_ed25519_address: signer.address, gcr_edits: [] }, signer);
+    transaction_fee: { network_fee: '0', rpc_fee: '0', additional_fee: '0' }, from_ed25519_address: signer.address, gcr_edits: nativeSendEdits({ payer: signer.address, payee, amount }) };
+  change?.(content);
+  return signedTransfer(content, signer);
 }
 export const HASH = payment(sender, PAYEE, '1000000000').hash;
 export const INTENT = `devnet/native-transfer/${HASH}`;
@@ -32,7 +35,7 @@ function abortHonouring(signal, work) {
 // request or return a Response to answer it; onFence() may hold the fence.
 // payer, payee and amount set the retained transfer and its wallet lane; pinVersion is the pin label of the source, and pins
 // replaces any of its other pins.
-export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = status === 'failed' ? 'failed' : 'included', journal: durableJournal, signer = sender, payer = signer.address, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
+export function passiveNativeWorld({ change, onFetch = () => {}, onFence = () => {}, status = 'confirmed', state = status === 'failed' ? 'failed' : 'included', journal: durableJournal, signer = sender, payer = signer.address, payee = PAYEE, amount = '1000000000', pinVersion = 'TEST-pin', pins = {} } = {}) {
   const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion,endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner', ...pins };
   const context = { network: expected.network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), writes = [], calls = [], lockKeys = [], locks = new Map(), fences = { acquired: 0, released: 0 };
@@ -44,7 +47,7 @@ export function passiveNativeWorld({ onFetch = () => {}, onFence = () => {}, sta
       await prior; try { return await fn(); } finally { release(); }
     } };
   const journal = durableJournal ? { ...durableJournal, put: async (key, value) => { writes.push(key); await durableJournal.put(key, value); } } : memory;
-  const signed = payment(signer, payee, amount), { hash, content } = signed;
+  const signed = payment(signer, payee, amount, change), { hash, content } = signed;
   if (payer !== content.from) throw new Error('the transfer requires the test payer');
   const world = { signed, journal, context, records, writes, calls, lockKeys, fences, held: () => held,
     statusAnswer: ['included', 'failed'].includes(state) ? { state, blockNumber: 7 } : { state },

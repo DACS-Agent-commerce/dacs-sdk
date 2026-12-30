@@ -57,15 +57,18 @@ async function acknowledge(w, next, earlier) {
 const MISMATCH = { observation: { amountOs: '7' } };
 const NOT_A_PAYMENT = { observation: { status: 'invalid', reason: 'TEST not a native transfer' } };
 
-test('another transfer signed by the other key on a cancelled purchase during a handoff: the handoff is still issued', async (t) => {
+test('a late transfer signed by the other key needs review but leaves the number free', async (t) => {
   const { w, next, earlier } = await openWorld(t);
   lands(w, earlier, H1, MISMATCH);
-  await acknowledge(w, next, earlier);
   w.chain.getAddressNonce = async () => {
     assert.equal((await read(w, earlier, H1)).verification.outcome, 'mismatch_unproven');
     return STALE_NONCE;
   };
-  const handoff = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
+  const request = { operationId: next.operationId, token: next.token };
+  await assert.rejects(w.service.prepareHandoff(request), { code: 'open_paid_order' });
+  await acknowledge(w, next, earlier);
+  w.chain.getAddressNonce = async () => STALE_NONCE;
+  const handoff = await w.service.prepareHandoff(request);
   assert.deepEqual([handoff.payload.content.nonce, statusOf(w, next), statusOf(w, earlier)], [USED_NONCE, 'payment_handoff', 'cancelled']);
 });
 

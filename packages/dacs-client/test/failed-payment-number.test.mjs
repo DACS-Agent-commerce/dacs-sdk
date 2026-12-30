@@ -835,7 +835,7 @@ async function earlierCancellation(t) {
   w.native.statusAnswer = { state: 'unknown' };
   assert.equal((await cancel(w, earlier)).cancelled, true);
   w.price = { amount: '3.5', amountOs: '3500000000' };
-  const p = await w.handOff('TEST-later', { createNonce: 1 }, earlier);
+  const p = await w.handOff('TEST-later', { createNonce: 1 });
   const signed = w.signedTransfer(p);
   assert.equal(signed.content.nonce, kept.content.nonce);
   w.failedHash = signed.hash;

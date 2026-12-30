@@ -24,6 +24,7 @@ function includedFixture(amount: string | number = "2398") {
     from_ed25519_address: `0x${PAYER}`,
     to: PAYEE,
     amount,
+    gcr_edits: nativeSendEdits({ payer: PAYER, payee: PAYEE, amount: String(amount) }),
     timestamp: BLOCK_TIMESTAMP_SECONDS * 1_000 - 5_000,
     data: [
       "native",
@@ -283,7 +284,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
 
       expect(observation).toEqual({
         status: "included",
-        ...(transactionState === "confirmed" ? { execution: "executed", nonce: 7 } : {}),
+        ...(transactionState === "confirmed" ? { execution: "executed", nonce: 7, totalDebitOs: "1000002398" } : {}),
         txHash: HASH,
         payer: PAYER,
         payee: PAYEE,
@@ -320,7 +321,7 @@ describe("pay-DEM seller observation (DACS-4 §9.5.9)", () => {
 
   it.each([
     { record: "an executed record", status: "confirmed", gas: "102", totalDebitOs: "2500" },
-    { record: "an executed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
+    { record: "a confirmed record without the payer's removals", status: "confirmed", gas: null, totalDebitOs: undefined },
     { record: "a record not marked confirmed", status: "included", gas: "102", totalDebitOs: undefined },
   ])("reports the payer's total debit from $record as $totalDebitOs", async ({ status, gas, totalDebitOs }) => {
     const fixture = includedFixture();

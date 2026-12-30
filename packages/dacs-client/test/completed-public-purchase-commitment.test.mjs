@@ -259,7 +259,6 @@ test("a handed-out payment needs two minutes of approval after the session key e
     const { id } = w.operation(), { accountId, purchaseService } = w.inputs;
     assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true, 'the wallet proves that it signed nothing');
     await w.nextListing();
-    await w.reviewOrder(id);
     await drive(w.inputs);
     assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
   });

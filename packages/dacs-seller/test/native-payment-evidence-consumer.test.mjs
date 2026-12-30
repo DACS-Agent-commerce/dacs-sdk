@@ -5,7 +5,7 @@ import { checkNativePaymentEvidence, createNativePaymentEvidenceConsumer, native
 import { DEMOS_SR2_REPLY_BYTES } from '../src/dacs/demos-sr2-adapter.mjs';
 import { readbackFixture } from './helpers/sr2-readback-fixture.mjs';
 import { FIXTURE_SIGNED_NONCE } from './helpers/confirmed-native-transfer-fixture.mjs';
-import { nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
+import { nativeSendEdits, nodeTransactionAnswer, signedCreateContent } from '../../../test/helpers/node-transaction-answer.mjs';
 import { buyer, seller, protocolFixture, NOW } from './helpers/protocol-fixture.mjs';
 
 const json = value => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json', 'x-dacs-simulation': 'fixture' } });
@@ -14,6 +14,7 @@ async function consumerFixture({ evidence = {}, transfer = {}, bodyStatus = 'con
   const { agreement, observed: payment } = await protocolFixture();
   const content = { type: 'native', from: buyer.address, from_ed25519_address: buyer.address, to: seller.address, amount: '2500000000', nonce: FIXTURE_SIGNED_NONCE,
     data: ['native', { nativeOperation: 'send', args: [seller.address, '2500000000'] }], ...transfer };
+  content.gcr_edits = nativeSendEdits({ payer: content.from_ed25519_address, payee: content.to, amount: content.amount });
   const observed = { ...payment, txHash: sha256Hex(JSON.stringify(content)) };
   const payer = content.from_ed25519_address === seller.address ? seller : buyer;
   const message = chainId === undefined ? observed.txHash : `demos-tx:v1:${chainId}:${observed.txHash}`;

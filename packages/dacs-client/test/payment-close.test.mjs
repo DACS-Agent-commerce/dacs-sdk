@@ -108,7 +108,7 @@ for (const reported of [false, true]) {
     await assert.rejects(cancel(w, p), code('invalid_state'));
     assert.equal(await stateOf(w), saved);
     // The next purchase uses a later nonce and is paid once.
-    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }, p), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
+    const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }), request = await signPayment(w, next), sender = openPaymentRelay(w.durable, { nonce: () => w.chainNonce });
     try { await sendPayment(sender, request); } finally { await sender.transport.close(); }
     assert.deepEqual([sender.confirms, sender.broadcasts, w.sends()], [[request.hash], [request.hash], 0]);
     w.node.set(next, { hash: request.hash, mode: 'executed', content: request.tx.content, signature: request.tx.signature });
@@ -767,7 +767,7 @@ test('a cancel that another cancel overtook answers with the saved end and saves
     };
     const { cancelled, operation } = await cancel(w, p);
     w.chain.getAddressNonce = read;
-    assert.deepEqual([cancelled, operation.status, eventsOf(w, p, 'cancelled').length, eventsOf(w, p, 'payment_close_checked').length], [true, 'cancelled', 1, answer === 'signed' ? 1 : 0], answer);
+    assert.deepEqual([cancelled, operation.status, eventsOf(w, p, 'cancelled').length, eventsOf(w, p, 'payment_close_checked').length], [true, 'cancelled', 1, 1], answer);
   }
 });
 
@@ -885,7 +885,13 @@ test('without a close, or with one the relay never needed, each cancel answers a
     const { w, p, relay, asked } = await begun(t, { fileBacked: false, ...options }), events = w.history(p);
     relay.read = () => answer;
     await spoil?.(w, p);
-    const { cancelled, message = null, operation } = await cancel(w, p), [status, ...more] = w.history(p).slice(events.length);
+    const { cancelled, message = null, operation } = await cancel(w, p);
+    const changes = w.history(p).slice(events.length);
+    if (cancelled) {
+      await endedOnce(w, p, name);
+      changes.shift();
+    }
+    const [status, ...more] = changes;
     if (expected[1]) assert.match(message, expected[1], name); else assert.equal(message, null, name);
     assert.deepEqual([cancelled, operation.status, status.type, status.data.reason, more], [expected[0], expected[2], expected[2], expected[3], []], name);
     assert.deepEqual([asked, (await cancellations(w)).length], [[], cancelled ? 1 : 0], name);
@@ -1206,7 +1212,7 @@ for (const [at, stop, entries] of [['closed', 'the payment is closed', 0], ['ent
       assert.equal((await cancel(w, p)).cancelled, true);
     }
     await endedOnce(w, p);
-    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }, p));
+    assert.ok(await w.handOff('TEST-after', { createNonce: p.expectedNonce }));
   });
 }
 
@@ -1259,3 +1265,20 @@ test('cancellation guidance distinguishes a closed payment from a handoff cancel
     assert.doesNotMatch(next, /nonce|account number|slot/i);
   }
 });
+
+for (const closing of [false, true]) {
+  test(`an unissued payment saves its check and cancellation together, relay close available: ${closing}`, async t => {
+    const { w, p, relay } = await begun(t, closing ? {} : { closePayment: undefined });
+    relay.read = () => 'unsigned';
+    const before = w.history(p);
+    w.db.exec("CREATE TRIGGER TEST_refuse BEFORE INSERT ON operation_events WHEN NEW.type = 'cancelled' BEGIN SELECT RAISE(ABORT, 'TEST-refused'); END");
+    await assert.rejects(cancel(w, p), error => /TEST-refused/.test((error.cause ?? error).message));
+    assert.deepEqual(w.history(p), before);
+    assert.equal(w.operation(p).status, 'payment_handoff');
+    w.db.exec('DROP TRIGGER TEST_refuse');
+    assert.equal((await cancel(w, p)).cancelled, true);
+    await endedOnce(w, p);
+    await w.restart();
+    await w.issue('TEST-rebuy', { createNonce: p.expectedNonce });
+  });
+}

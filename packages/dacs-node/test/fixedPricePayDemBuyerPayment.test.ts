@@ -1,3 +1,4 @@
+import { nativeSendEdits } from "../../../test/support/payDemEdits.js";
 import { getNetworkInfo, payDemSigner } from "../../../test/support/payDemSigner.js";
 import { describe, expect, it, vi } from "vitest";
 import { observePayDemTransferCore } from "@kynesyslabs/dacs";
@@ -154,6 +155,7 @@ describe("fixed-price pay-dem buyer reconciliation", () => {
       type: "native", ...(nonce === undefined ? {} : { nonce }),
       from: owner.address, from_ed25519_address: owner.address, to: payment.payee, amount: payment.amountOs,
       data: ["native", { nativeOperation: "send", args: [payment.payee, payment.amountOs] }],
+      gcr_edits: nativeSendEdits({ payer: owner.address, payee: payment.payee, amount: payment.amountOs }),
     });
     const payer = owner.address;
     const reconcile = createDacsFixedPricePayDemBuyerReconciliationV1((hash) =>

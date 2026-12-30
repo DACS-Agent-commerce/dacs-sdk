@@ -486,7 +486,7 @@ test('a failed history read keeps the exact request held', async t => {
 });
 
 for (const code of ['user_rejected', 'busy', 'locked', 'stale_plan', 'network_binding_unavailable',
-  'paid_approval_height', 'tp1_authority_timeout', 'effect_pass_required']) {
+  'paid_approval_height', 'paid_approval_mismatch', 'tp1_authority_timeout', 'effect_pass_required']) {
   test(code + ' restores only the same uncalled request', async t => {
     const w = await setup(t), { journal } = w.source, prepared = await journal.get(w.key);
     assert.deepEqual(await w.run(() => failure(code)), failure(code));

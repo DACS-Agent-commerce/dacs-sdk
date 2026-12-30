@@ -80,8 +80,8 @@ export async function driverPayment(t, stop = 'after-key', prior) {
 
   let { source, service } = compose(w);
   if (prior) {
-    // A new order for the same listing needs its own acknowledgement even after cancellation.
-    await service.acknowledgePaidOrders({ operationId, token, operationIds: [prior.operationId] }, ordersForReview(w, operationId));
+    // The earlier order ended with proof that its payment can no longer land, so nothing is left to acknowledge.
+    assert.deepEqual(ordersForReview(w, operationId), []);
   }
   // Supply the Agreement deadline also on the wallet's projection of the retained fixture.
   const purchases = { findByJobId(id) {

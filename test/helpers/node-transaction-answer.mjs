@@ -57,14 +57,25 @@ export function unreadableInclusions(blockNumber) {
   };
 }
 
+// String amounts count OS, numeric amounts count pre-fork DEM. Gas follows the same unit.
+export function nativeSendEdits(input) {
+  const gas = input.gas ?? (typeof input.amount === 'string' ? '1000000000' : 1);
+  return [
+    { type: 'balance', operation: 'remove', isRollback: false, account: input.payer, txhash: '', amount: input.amount },
+    { type: 'balance', operation: 'add', isRollback: false, account: input.payee, txhash: '', amount: input.amount },
+    { type: 'balance', operation: 'remove', isRollback: false, account: input.payer, txhash: '', amount: gas },
+    { type: 'nonce', operation: 'add', isRollback: false, account: input.payer, txhash: '', amount: 1 },
+  ];
+}
+
 /**
- * The content of a native payment as demosdk signs it: `amount` as text, no reference block, and one number edit for
+ * The content of a native payment as demosdk signs it: `amount` as text, no reference block, and balance and nonce edits for
  * `account`, the address of the ed25519 key, by default `from`.
  */
 export function nativePaymentContent({ from, to, amount, nonce, timestamp, account = from }) {
   return { type: 'native', from, to, amount, data: ['native', { nativeOperation: 'send', args: [to, amount] }], nonce, timestamp,
     transaction_fee: { network_fee: '1000000000', rpc_fee: '1000000000', additional_fee: '0', rpc_address: null }, from_ed25519_address: account,
-    gcr_edits: [{ type: 'nonce', operation: 'add', account, amount: 1, txhash: '', isRollback: false }] };
+    gcr_edits: nativeSendEdits({ payer: account, payee: to, amount }) };
 }
 
 /**

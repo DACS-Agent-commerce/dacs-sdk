@@ -391,20 +391,6 @@ async function build(options = {}) {
         delete events.stopAt;
         stopped = null;
       },
-      async reviewOrder(earlierId) {
-        let reviewedOrders;
-        const signatures = events.signatures.length;
-        await assert.rejects(api.driveCompletedPublicPurchase(world.inputs), error => {
-          assert.equal(error.code, 'open_paid_order');
-          assert.equal(error.details.operationId, world.operation().id);
-          assert.equal(events.signatures.length, signatures);
-          assert.deepEqual(error.details.openPaidOrders.map(order => order.operationId), [earlierId]);
-          reviewedOrders = error.details.openPaidOrders;
-          return true;
-        });
-        const { id } = world.operation();
-        await world.inputs.purchaseService.acknowledgePaidOrders({ operationId: id, token: world.inputs.handoffTokenFor(id), operationIds: [earlierId] }, reviewedOrders);
-      },
       async nextListing(version = 2) {
         await host.close();
         assert.deepEqual(events.leaseClosed, [...events.leaseOpened].reverse());

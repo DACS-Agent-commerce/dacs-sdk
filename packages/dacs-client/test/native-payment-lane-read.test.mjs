@@ -282,10 +282,11 @@ test('a passive-only purchase composition retains the authenticated native payme
 test('two ordinary Agreement CREATEs keep the second retained CREATE nonce distinct from its payment nonce', async (t) => {
   const w = await retainedLaneWorld(t, standIns);
   const first = await w.issue('TEST-first', { createNonce: 1 });
-  // The first payment was never sent: cancelling it releases the shared wallet before the second CREATE.
+  // The wallet declines the first payment. Cancellation lets the next CREATE proceed without review.
+  await w.reportWalletError(first);
   const cancelled = await w.service.cancel({ accountId: w.accountId, operationId: first.operationId });
   assert.equal(cancelled.operation.status, 'cancelled');
-  const second = await w.issue('TEST-second', { createNonce: first.createNonce + 1 }, first);
+  const second = await w.issue('TEST-second', { createNonce: first.createNonce + 1 });
   const retained = w.ops.get(w.accountId, second.operationId).state.protocol.agreement.anchorReceipt.nonce;
   assert.equal(retained, '2');
   assert.equal(second.guard.nonce, 2);

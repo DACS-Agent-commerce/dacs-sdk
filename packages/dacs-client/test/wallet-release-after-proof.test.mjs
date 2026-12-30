@@ -323,7 +323,7 @@ test('two prices at one number stay recorded while cancellation waits for the fu
   w.native.statusAnswer = { state: 'unknown' };
   assert.equal((await cancel(w, earlier)).cancelled, true);
   w.price = { amount: '3', amountOs: OTHER_PRICE_OS };
-  const p = await w.issue('TEST-next-price', { createNonce: earlier.createNonce }, earlier);
+  const p = await w.issue('TEST-next-price', { createNonce: earlier.createNonce });
   const own = w.signedTransfer(p), saved = () => [earlier, p].map(order => w.coordinates.get(order.operationId));
   assert.equal(own.content.nonce, first.content.nonce);
   await w.sendRecorded(p, own);
@@ -521,7 +521,7 @@ test('a saved failure accounts for a kept payment only with its own cancellation
   w.native.statusAnswer = { state: 'unknown' };
   assert.equal((await cancel(w, earlier)).cancelled, true);
   w.price = { amount: '3', amountOs: OTHER_PRICE_OS };
-  const p = await w.issue('TEST-saved', { createNonce: earlier.createNonce }, earlier);
+  const p = await w.issue('TEST-saved', { createNonce: earlier.createNonce });
   const own = w.signedTransfer(p);
   await w.sendRecorded(p, own);
   w.node.set(p, { ...own, mode: 'failed' });

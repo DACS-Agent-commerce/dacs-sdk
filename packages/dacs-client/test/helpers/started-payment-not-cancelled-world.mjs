@@ -7,6 +7,7 @@ import { BOUND_PIN_VERSION, writingBoundary } from './transport-boundary.mjs'; /
 import { fork } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { nativeSendEdits } from '../../../../test/helpers/node-transaction-answer.mjs';
 import { nativePayloadDigest } from '../../src/public/portal/embedded-wallet/sdk-provider.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { openDurableWalletJournal } from '../../src/wallet/durable-journal.mjs';
@@ -148,7 +149,9 @@ export function walletHand(wallet, { clockMs = 0 } = {}) {
   let stamp = 0;
   return {
     sign(payload) {
-      const content = { ...structuredClone(payload.content), from_ed25519_address: wallet.address, transaction_fee: { ...FEE } }, hash = sha(JSON.stringify(content));
+      const { to: payee, amount } = payload.content;
+      const content = { ...structuredClone(payload.content), from_ed25519_address: wallet.address, transaction_fee: { ...FEE },
+        gcr_edits: nativeSendEdits({ payer: wallet.address, payee, amount }) }, hash = sha(JSON.stringify(content));
       return { content, signature: { type: 'ed25519', data: wallet.signHex(hash) }, hash, status: '', blockNumber: null };
     },
     headers() {
