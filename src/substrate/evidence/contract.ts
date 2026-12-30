@@ -1,8 +1,10 @@
+import { isNfc } from "../../canonical/combining.js";
 import { logicalToStorageProgramName } from "../../canonical/addressing.js";
 import { isDemosChainId } from "../../canonical/demosChainId.js";
 import { sha256Hex } from "../../canonical/hash.js";
 import { canonicalDemosAgentPublicKey } from "../../identity/demos.js";
 import { deepFreeze } from "../../internal/deepFreeze.js";
+import { bytesToHex } from "../../internal/hexBytes.js";
 import { isRecord } from "../../internal/isRecord.js";
 import { isCanonicalJobId } from "../../negotiate/jobId.js";
 import type { ExpectedDemosChainIdentity } from "../SubstrateAdapter.js";
@@ -127,18 +129,18 @@ const otherChain = (
   (expected.chainId != null && seen.chainId !== expected.chainId);
 
 /** The 64 lower-case digits of an account in any form that a node or a claim uses, else `null`. */
-function ownerHex(owner: string): string | null {
+export function ownerHex(owner: string): string | null {
   const plain = /^(?:0x)?([0-9a-f]{64})$/i.exec(owner);
   if (plain) return plain[1]!.toLowerCase();
   const key = canonicalDemosAgentPublicKey(owner);
-  const hex = key === null ? null : Buffer.from(key).toString("hex");
+  const hex = key === null ? null : bytesToHex(key);
   // A reference with parameters isn't the plain name of an account.
   return owner === `did:demos:agent:${hex}` ? hex : null;
 }
 
 function isLogicalAddress(value: unknown): value is string {
   return typeof value === "string" && value.length > 0 && !/[\s\p{Cc}]/u.test(value) &&
-    value.normalize("NFC") === value;
+    isNfc(value);
 }
 
 /** True only for a kind of record that this contract knows. */
