@@ -2,20 +2,32 @@ import { describe, expect, test, vi } from "vitest";
 
 import {
   advanceRfqSession,
+  canonicalize,
   contentHash,
   deriveRfqAgreement,
   openRfqSession,
   planRfqTranscriptDisclosure,
+  sha256Hex,
   prepareRfqTranscript,
   signRfqAgreement,
   type AttestationRef,
-  type ChannelMessage,
+  type PrepareRfqTranscriptInput,
   type IdentityBundle,
   type Listing,
   type RfqSessionState,
   type RfqTurnBody,
   type VerificationDecision,
 } from "../../src/index.js";
+
+import {
+  readNegotiationEnvelope,
+  type NegotiationEnvelopeReadResult,
+  type NegotiationEnvelopeUnsigned,
+  type NegotiationSignature,
+} from "../../src/negotiate/index.js";
+import * as talk from "../support/negotiationTalk.js";
+
+type TestMessage<T = string> = PrepareRfqTranscriptInput<T>["messages"][number];
 
 const NOW = 1_780_000_000_000;
 const JOB_ID = "01J8ME0SXKQ4T9V2RC5HJ6WX7E";
@@ -79,7 +91,7 @@ function listing(
     pipeline: [
       {
         kind: "negotiate-rfq",
-        parameters: { maxTurns: 4, timeoutSec: 10 },
+        parameters: { maxTurns: 4, timeoutSec: 900 },
       },
       { kind: "commit-agreement" },
       { kind: "deliver-attested-payload" },
@@ -123,13 +135,15 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
       verifiedListing: verified(value),
       buyer,
       seller,
-      channelId: "rfq-private-channel-01",
+      buyerNonce: "1".repeat(64),
+      sellerNonce: "2".repeat(64),
       startedAt: NOW,
     },
     () => "pass",
   );
   if (opened.decision !== "pass") throw new Error(opened.reason);
-  const offer: ChannelMessage<RfqTurnBody, string> = {
+  const offer: TestMessage = {
+    canonicalChannelMessageVersion: "1",
     channelId: opened.state.channelId,
     sequence: 1,
     sender: BUYER,
@@ -137,21 +151,12 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
     type: "offer",
     body: {
       rfqBodyVersion: "1",
-      proposal: {
-        rfqProposalVersion: "1",
-        price: { amount: "9.5", currency: "USDC" },
-      },
+      price: { amount: "9.5", currency: "USDC" },
     },
     signature: "buyer-channel-signature",
   };
-  const offered = await advanceRfqSession(
-    opened.state as RfqSessionState,
-    offer,
-    NOW + 1,
-    () => "pass",
-  );
-  if (offered.decision !== "pass") throw new Error(offered.reason);
-  const accept: ChannelMessage<RfqTurnBody, string> = {
+  const unsignedAccept = {
+    canonicalChannelMessageVersion: "1",
     channelId: opened.state.channelId,
     sequence: 2,
     sender: SELLER,
@@ -159,16 +164,21 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
     type: "accept",
     body: { rfqBodyVersion: "1", acceptedSequence: 1 },
     refs: { repliesTo: 1 },
-    signature: "seller-channel-signature",
+  } as const;
+  const accept = { ...unsignedAccept, signature: "seller-channel-signature" };
+  const messageHash = sha256Hex(canonicalize(unsignedAccept));
+  const price = { amount: "9.5", currency: "USDC" };
+  const session: RfqSessionState = {
+    ...(opened.state as RfqSessionState),
+    status: "accepted",
+    turnCount: 1,
+    lastSequence: 2,
+    lastMessageHash: messageHash,
+    awaitingSince: NOW + 2,
+    expectedSender: SELLER,
+    standingProposal: { rfqProposalVersion: "1", price, sequence: 1, proposer: BUYER },
+    agreed: { ...price, sequence: 2, messageHash },
   };
-  const accepted = await advanceRfqSession(
-    offered.state as RfqSessionState,
-    accept,
-    NOW + 2,
-    () => "pass",
-  );
-  if (accepted.decision !== "pass") throw new Error(accepted.reason);
-  const session = accepted.state as RfqSessionState;
   const agreement = await signRfqAgreement(
     deriveRfqAgreement({
       session,
@@ -186,6 +196,107 @@ async function fixture(policy?: Listing["terms"]["transcriptDisclosurePolicy"]) 
   );
   return { value, session, agreement, messages: [offer, accept] };
 }
+
+async function signedTalk() {
+  const { buyer, seller, message, NOW } = talk;
+  const input = talk.openInput();
+  const opened = await openRfqSession({ ...input, startedAt: NOW }, () => "pass");
+  if (opened.decision !== "pass") throw new Error(opened.reason);
+  let session = opened.state;
+  const { channelId } = session;
+  const members = [buyer, seller].map(({ claim }) => ({
+    claim, keyType: "ed25519" as const, publicKey: Buffer.from(claim.slice(-64), "hex"),
+  }));
+  const originals = [
+    message(channelId, buyer, "offer", 1, { amount: "8", refs: {}, note: { tags: ["first"] } }),
+    message(channelId, seller, "counter", 3, { amount: "9", repliesTo: 1, quote: true }),
+    message(channelId, buyer, "counter", 7, { amount: "8", quote: false }),
+    message(channelId, seller, "accept", 10, { acceptedSequence: 7, refs: {}, note: { tags: ["last"] } }),
+  ];
+  const messages: TestMessage<NegotiationSignature>[] = [];
+  for (const bytes of originals) {
+    const next = await advanceRfqSession(session, bytes, NOW);
+    if (next.decision !== "pass") throw new Error(next.reason);
+    session = next.state;
+    messages.push(JSON.parse(Buffer.from(bytes).toString()) as TestMessage<NegotiationSignature>);
+  }
+  const { verifiedListing } = input;
+  const agreement = await signRfqAgreement(
+    deriveRfqAgreement({ session, verifiedListing, buyer: input.buyer, seller: input.seller, generatedAt: NOW }),
+    talk.agreementSigner(buyer), talk.agreementSigner(seller),
+  );
+  return { input: { session, agreement, messages, generatedAt: NOW }, members, verifiedListing };
+}
+
+describe("signed RFQ transcript", () => {
+  test("checks every original field and hash at preparation and disclosure", async () => {
+    const { members, verifiedListing, input } = await signedTalk();
+    const expected = structuredClone(input.messages);
+    const calls: unknown[] = [];
+    const result = await prepareRfqTranscript(input, async (fields) => {
+      calls.push(fields);
+      if (calls.length === 1) input.messages.at(-1)!.note = "edited by caller";
+      await Promise.resolve();
+      const read: NegotiationEnvelopeReadResult = readNegotiationEnvelope(
+        Buffer.from(JSON.stringify(fields.message)), input.session.channelId, members,
+      );
+      if (read.decision !== "pass") return read.decision;
+      const unsigned: NegotiationEnvelopeUnsigned = read.unsigned;
+      return read.messageHash === fields.envelopeHash && canonicalize(unsigned) === canonicalize(fields.unsignedEnvelope)
+        ? "pass" : "fail";
+    });
+    expect(result.decision).toBe("pass");
+    if (result.decision !== "pass") return;
+    expect(result.transcript.messages).toStrictEqual(expected);
+    const verified = expected.map((message) => {
+      const unsignedEnvelope = Object.fromEntries(Object.entries(message).filter(([key]) => key !== "signature"));
+      return { message, unsignedEnvelope, envelopeHash: sha256Hex(canonicalize(unsignedEnvelope)) };
+    });
+    expect(calls).toStrictEqual(verified);
+    expect(verified.at(-1)!.envelopeHash).toBe(input.session.agreed!.messageHash);
+    expect(Object.isFrozen(result.transcript.messages.at(-1)!.note)).toBe(true);
+    const checked: unknown[] = [];
+    const planned = await planRfqTranscriptDisclosure(
+      { verifiedListing, session: input.session, agreement: input.agreement, transcript: result.transcript },
+      { verifyMessageSignature(fields) { checked.push(fields); return "pass"; }, verifyConsent: () => "fail" },
+    );
+    expect(planned).toMatchObject({ decision: "pass", action: "retain-private" });
+    expect(checked).toStrictEqual(verified);
+  });
+
+  test("authenticates extensions and binds the complete final acceptance", async () => {
+    const { members, input } = await signedTalk();
+    const original = input.messages[0]!;
+    input.messages[0] = { ...original, note: { tags: ["other"] } };
+    const changed = await prepareRfqTranscript(input, ({ message }) =>
+      readNegotiationEnvelope(Buffer.from(JSON.stringify(message)), input.session.channelId, members).decision);
+    expect(changed.decision).toBe("fail");
+    input.messages[0] = original;
+    const final = input.messages.at(-1)!;
+    for (const change of [{ note: null }, { refs: { repliesTo: 7 } }, { sentAt: final.sentAt + 1 }]) {
+      input.messages[3] = { ...final, ...change };
+      expect(await prepareRfqTranscript(input, () => "pass")).toMatchObject({
+        decision: "fail", reason: "RFQ transcript endpoint differs from the accepted checkpoint",
+      });
+    }
+  });
+
+  test("checks the latest proposal number even when the price repeats", async () => {
+    const { input } = await signedTalk();
+    const original = input.messages;
+    for (const [index, change] of [
+      [2, { refs: { repliesTo: 1 } }], [2, { refs: { extra: true } }],
+      [3, { refs: { repliesTo: 1 } }], [3, { body: { rfqBodyVersion: "1", acceptedSequence: 1 } }],
+    ] as const) {
+      const messages = [...original];
+      messages[index] = { ...original[index]!, ...change } as TestMessage<NegotiationSignature>;
+      expect(await prepareRfqTranscript({ ...input, messages }, () => "pass")).toEqual({
+        decision: "fail", code: "rfq.transcript_invalid",
+        reason: index === 2 ? "RFQ transcript proposal body is malformed" : "RFQ transcript acceptance is not exact",
+      });
+    }
+  });
+});
 
 describe("RFQ private transcript verification", () => {
   test("re-verifies the complete ordered transcript and exact agreement hook", async () => {
@@ -215,16 +326,14 @@ describe("RFQ private transcript verification", () => {
     const value = await fixture();
     const candidates = [
       value.messages.slice(1),
+      [...value.messages, value.messages[1]!],
       [...value.messages].reverse(),
       [
         {
           ...value.messages[0]!,
           body: {
             rfqBodyVersion: "1" as const,
-            proposal: {
-              rfqProposalVersion: "1" as const,
-              price: { amount: "50", currency: "USDC" },
-            },
+            price: { amount: "50", currency: "USDC" },
           },
         },
         value.messages[1]!,
@@ -234,10 +343,7 @@ describe("RFQ private transcript verification", () => {
           ...value.messages[0]!,
           body: {
             rfqBodyVersion: "1" as const,
-            proposal: {
-              rfqProposalVersion: "1" as const,
-              price: { amount: "9.6", currency: "USDC" },
-            },
+            price: { amount: "9.6", currency: "USDC" },
           },
         },
         value.messages[1]!,
@@ -269,16 +375,56 @@ describe("RFQ private transcript verification", () => {
     ).resolves.toMatchObject({ decision: "indeterminate" });
   });
 
+  test("checks envelope structure, membership, ordering and verifier decisions", async () => {
+    const { session, agreement, messages } = await fixture();
+    const input = { session, agreement, messages, generatedAt: NOW + 4 };
+    for (const change of [
+      { canonicalChannelMessageVersion: "2" }, { channelId: "other" }, { sequence: 0 },
+      { sequence: 2 }, { sequence: 1.5 }, { sender: " " }, { sender: SELLER }, { sentAt: -1 },
+      { type: "receipt" }, { signature: null }, { body: null },
+    ]) {
+      const first = { ...messages[0]!, ...change } as TestMessage;
+      const result = await prepareRfqTranscript({ ...input, messages: [first, messages[1]!] }, () => "pass");
+      expect(result.decision).not.toBe("pass");
+    }
+    for (const key of ["canonicalChannelMessageVersion", "body", "signature"]) {
+      const first: TestMessage = { ...messages[0]! };
+      delete first[key];
+      const result = await prepareRfqTranscript({ ...input, messages: [first, messages[1]!] }, () => "pass");
+      expect(result.decision).toBe("error");
+    }
+    for (const decision of ["fail", "indeterminate", "error"] as const) {
+      expect((await prepareRfqTranscript(input, () => decision)).decision).toBe(decision);
+    }
+    expect((await prepareRfqTranscript(input, () => { throw new Error("unavailable"); })).decision).toBe("error");
+    expect((await prepareRfqTranscript(input, () => "invalid" as VerificationDecision)).decision).toBe("error");
+  });
+
   test("reports why a transcript turn is not an exact proposal or acceptance", async () => {
     const value = await fixture();
-    const [offer, accept] = value.messages as [
-      ChannelMessage<RfqTurnBody, string>,
-      ChannelMessage<RfqTurnBody, string>,
-    ];
+    const [offer, accept] = value.messages as [TestMessage, TestMessage];
     const cases = [
+      {
+        messages: [{ ...offer, refs: { repliesTo: 1 } }, accept],
+        reason: "RFQ transcript proposal body is malformed",
+      },
+      {
+        messages: [offer, { ...accept, refs: { repliesTo: 2 } }],
+        reason: "RFQ transcript acceptance is not exact",
+      },
+      {
+        messages: [offer, { ...accept, body: { ...accept.body, extra: true } }],
+        reason: "RFQ transcript acceptance is not exact",
+      },
       {
         messages: [{ ...offer, type: "counter" as const }, accept],
         reason: "RFQ transcript proposal type is invalid",
+      },
+      {
+        messages: [{ ...offer, body: {
+          rfqBodyVersion: "1", proposal: { rfqProposalVersion: "1", price: { amount: "9.5", currency: "USDC" } },
+        } as unknown as RfqTurnBody }, accept],
+        reason: "RFQ transcript proposal body is malformed",
       },
       {
         messages: [
