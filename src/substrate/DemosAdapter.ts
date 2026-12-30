@@ -19,12 +19,7 @@ import {
   rawPublicKey,
 } from "../crypto/index.js";
 import { DacsError, SubstrateError } from "../errors.js";
-import {
-  decodeDemosCommittedInclusion,
-  isNonNegativeBlockNumber,
-  readableDemosFailure,
-  readableDemosUnknown,
-} from "../internal/demosTransactionStatus.js";
+import { isNonNegativeBlockNumber } from "../internal/demosTransactionStatus.js";
 import {
   readActiveDemosNetworkInfo,
   SIGNATURE_DOMAIN_REQUIRED,
@@ -55,10 +50,17 @@ import {
   readDemosWriteFunds,
   verifyDemosSignedWriteOs,
 } from "./demosWriteOsDenomination.js";
+import {
+  demosNonNegativeInteger,
+  demosRowAnswer,
+  demosStatusAnswer,
+  isDemosTransportFailure,
+  type DemosRowAnswer,
+  type DemosStatusAnswer,
+} from "./demosNodeAnswers.js";
 import { demosSignedMessage, withSignedReferenceBlock } from "./demosSignedContent.js";
 import { StorageWriteFateError } from "./storageWriteFate.js";
 import { hasWriteFailureProof, proveWriteFailure, saveWriteFailure } from "./demosWriteFailure.js";
-import { decodeDemosUnknownTransactionStatus } from "./demosTransactionStatus.js";
 import {
   compareTransactionWithKeptWrite,
   failedStorageWriteMismatchReason,
@@ -103,6 +105,9 @@ import type {
   DemosWriteStage,
 } from "./demosWriteJournal.js";
 
+export { demosNonNegativeInteger, demosRowAnswer, demosStatusAnswer };
+export type { DemosRowAnswer, DemosStatusAnswer };
+
 /**
  * Address-derivation salt. EMPTY per the observed on-chain convention:
  * `deriveStorageAddress` hashes `{deployer}:{programName}:{nonce}:{salt}`, and
@@ -140,17 +145,6 @@ export interface DemosAnchorReceiptLookup {
   contentHash: string;
   /** Protocol ClaimRef or native Ed25519 address expected to own the write. */
   writer: string;
-}
-
-function demosNonNegativeInteger(value: unknown): number | undefined {
-  if (typeof value === "number" && Number.isSafeInteger(value) && value >= 0) {
-    return value;
-  }
-  if (typeof value !== "string" || !/^(0|[1-9][0-9]*)$/.test(value)) {
-    return undefined;
-  }
-  const parsed = Number(value);
-  return Number.isSafeInteger(parsed) ? parsed : undefined;
 }
 
 function stableAdapterConfigValue(
@@ -391,97 +385,6 @@ function httpStatus(error: unknown): number | undefined {
   return isRecord(response) && typeof response.status === "number"
     ? response.status
     : undefined;
-}
-
-/**
- * demosdk answers a node call that failed in transport with
- * `{result: 500, response: <error>}` instead of throwing. A record whose
- * `result` is a number other than 200 is read as that answer: it carries no
- * information about the write.
- */
-function isDemosTransportFailure(value: unknown): boolean {
-  return isRecord(value) && typeof value.result === "number" && value.result !== 200;
-}
-
-/**
- * The node answers a failure of its own lookup with
- * `{result: 500, response: {error: "INTERNAL_ERROR"}}`, and demosdk passes back
- * only `response` for a node call. Like a transport failure, that answer
- * carries no information about the write. Other `error` answers (a bad hash,
- * an unknown message) say the request itself is wrong and stay unrecognised.
- */
-function isDemosNodeReadError(value: unknown): boolean {
-  return isRecord(value) && value.error === "INTERNAL_ERROR" && !("state" in value);
-}
-
-/** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
-type DemosStatusAnswer =
-  | { state: "pending" | "unknown" | "unrecognised" | "transport-failure" | "awaiting-result" }
-  | { state: "included"; blockNumber: number }
-  | { state: "failed"; blockNumber: number | undefined };
-
-/**
- * Read only known status shapes. An inclusion with an outstanding block
- * result waits for that result before consulting the transaction row.
- */
-function demosStatusAnswer(value: unknown): DemosStatusAnswer {
-  if (decodeDemosUnknownTransactionStatus(value) !== null) {
-    return { state: "unknown" };
-  }
-  if (isDemosTransportFailure(value) || isDemosNodeReadError(value)) {
-    return { state: "transport-failure" };
-  }
-  if (!isRecord(value)) return { state: "unrecognised" };
-  switch (value.state) {
-    case "pending":
-      return Object.keys(value).length === 1 && Object.hasOwn(value, "state")
-        ? { state: "pending" } : { state: "unrecognised" };
-    case "unknown":
-      return readableDemosUnknown(value) ? { state: "unknown" } : { state: "unrecognised" };
-    case "included": {
-      const inclusion = decodeDemosCommittedInclusion(value);
-      if (!inclusion) return { state: "unrecognised" };
-      return inclusion.state === "committed"
-        ? { state: "included", blockNumber: inclusion.blockNumber }
-        : { state: "awaiting-result" };
-    }
-    case "failed":
-      return readableDemosFailure(value)
-        ? { state: "failed", blockNumber: demosNonNegativeInteger(value.blockNumber) }
-        : { state: "unrecognised" };
-    default:
-      return { state: "unrecognised" };
-  }
-}
-
-/** A `getTxByHash` answer, as demosdk returns it, read strictly. */
-type DemosRowAnswer =
-  | { status: "none" | "unrecognised" | "transport-failure" }
-  | {
-    status: "confirmed" | "failed";
-    row: Record<string, unknown>;
-    blockNumber: number | undefined;
-  };
-
-/**
- * `null` means the node has no row yet: a pending write and a never-seen hash
- * read the same, so it never proves absence. Only a row whose `status` is
- * `confirmed` or `failed` counts. The SDK's transport-failure answer is
- * `transport-failure` and is never read as a row; anything else is
- * unrecognised.
- */
-function demosRowAnswer(value: unknown): DemosRowAnswer {
-  if (value === null) return { status: "none" };
-  if (isDemosTransportFailure(value)) return { status: "transport-failure" };
-  if (!isRecord(value) ||
-      (value.status !== "confirmed" && value.status !== "failed")) {
-    return { status: "unrecognised" };
-  }
-  return {
-    status: value.status,
-    row: value,
-    blockNumber: demosNonNegativeInteger(value.blockNumber),
-  };
 }
 
 function dahrRequestOptions(headers: Record<string, string> | undefined): {
