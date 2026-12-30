@@ -14,9 +14,9 @@ const N = 2 ** 14;
 const LABEL = 'TEST-utf8-label';
 
 /** The plugin's version-1 keystore text for PHRASE under PASSPHRASE, with `metadata` appended as its optional members. */
-function keystoreText(metadata) {
+function keystoreText(metadata, passphrase = PASSPHRASE) {
   const salt = randomBytes(32), iv = randomBytes(12);
-  const key = scryptSync(PASSPHRASE.normalize('NFKC'), salt, 32, { N, r: 8, p: 1, maxmem: 256 * N * 8 + 1024 * 1024 });
+  const key = scryptSync(passphrase.normalize('NFKC'), salt, 32, { N, r: 8, p: 1, maxmem: 256 * N * 8 + 1024 * 1024 });
   try {
     const cipher = createCipheriv('aes-256-gcm', key, iv, { authTagLength: 16 });
     const ciphertext = Buffer.concat([cipher.update(PHRASE, 'utf8'), cipher.final()]);
@@ -39,8 +39,8 @@ function privateDir(t) {
   };
 }
 
-const phraseOf = path => {
-  const bytes = readKeystorePhrase({ path, passphrase: PASSPHRASE });
+const phraseOf = (path, passphrase = PASSPHRASE) => {
+  const bytes = readKeystorePhrase({ path, passphrase });
   try { return Buffer.from(bytes).toString('utf8'); } finally { bytes.fill(0); }
 };
 
@@ -50,6 +50,12 @@ const unreadable = (path, name) => error => {
   assert.ok(!error.message.includes(path), `${name}: the message does not echo the path`);
   return true;
 };
+
+test('the owner can unlock a version-1 keystore with 31 combining marks in the passphrase', t => {
+  const passphrase = 'x' + '\u0301'.repeat(31);
+  const path = privateDir(t)(Buffer.from(keystoreText({}, passphrase), 'utf8'));
+  assert.equal(phraseOf(path, passphrase), PHRASE);
+});
 
 test('a version-1 keystore whose optional metadata is valid UTF-8, non-ASCII included, unlocks to its phrase', t => {
   const write = privateDir(t);

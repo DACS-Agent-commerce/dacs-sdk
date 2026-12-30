@@ -315,6 +315,7 @@ export const WEIGHTS = {
     "prepare-consumer.test.mjs": 5.8,
     "presentation-signing.test.mjs": 3.3,
     "prior-source-proofs.test.mjs": 1,
+    "private-module.test.mjs": 0.5,
     "process-lease.test.mjs": 2.1,
     "proposal-admission.test.mjs": 2.8,
     "proposal-phase.test.mjs": 2.2,
