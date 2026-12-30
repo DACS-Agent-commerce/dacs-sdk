@@ -18,7 +18,7 @@ export function demosNonNegativeInteger(value: unknown): number | undefined {
 }
 
 /** Any object, a list too, which the shared `isRecord` leaves out. */
-function isRecord(value: unknown): value is Record<string, unknown> {
+function isObject(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
 }
 
@@ -29,7 +29,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * information about the write.
  */
 export function isDemosTransportFailure(value: unknown): boolean {
-  return isRecord(value) && typeof value.result === "number" && value.result !== 200;
+  return isObject(value) && typeof value.result === "number" && value.result !== 200;
 }
 
 /**
@@ -40,7 +40,7 @@ export function isDemosTransportFailure(value: unknown): boolean {
  * an unknown message) say the request itself is wrong and stay unrecognised.
  */
 function isDemosNodeReadError(value: unknown): boolean {
-  return isRecord(value) && value.error === "INTERNAL_ERROR" && !("state" in value);
+  return isObject(value) && value.error === "INTERNAL_ERROR" && !("state" in value);
 }
 
 /** A `getTransactionStatus` answer, as demosdk returns it, read strictly. */
@@ -60,7 +60,7 @@ export function demosStatusAnswer(value: unknown): DemosStatusAnswer {
   if (isDemosTransportFailure(value) || isDemosNodeReadError(value)) {
     return { state: "transport-failure" };
   }
-  if (!isRecord(value)) return { state: "unrecognised" };
+  if (!isObject(value)) return { state: "unrecognised" };
   switch (value.state) {
     case "pending":
       return Object.keys(value).length === 1 && Object.hasOwn(value, "state")
@@ -102,7 +102,7 @@ export type DemosRowAnswer =
 export function demosRowAnswer(value: unknown): DemosRowAnswer {
   if (value === null) return { status: "none" };
   if (isDemosTransportFailure(value)) return { status: "transport-failure" };
-  if (!isRecord(value) ||
+  if (!isObject(value) ||
       (value.status !== "confirmed" && value.status !== "failed")) {
     return { status: "unrecognised" };
   }
