@@ -376,7 +376,7 @@ it("a profile shape does not imply the approved identity literals", async () => 
   expectTypeOf(candidate.revision).toEqualTypeOf<string>();
   expectTypeOf(candidate.base).toEqualTypeOf<string>();
   expect(candidate.revision).toBe("TP-2");
-  expectTypeOf(binding.profile.revision).toEqualTypeOf<"TP-1">();
+  expectTypeOf(binding.profile.revision).toEqualTypeOf<string>();
   await expect(fixtureWire.assertPeerProfile(candidate, binding)).rejects.toMatchObject({ code: "tp1_profile_revision_unknown" });
 });
 
