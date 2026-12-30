@@ -5,6 +5,9 @@ const handles = new WeakMap();
 const walletBindings = new WeakMap();
 /** The `{ holder, holderState(saved) }` of each such handle: the handle as a purchase saves it, and what became of a saved one. */
 export const journalHolders = new WeakMap();
+export const journalDomains = new WeakMap();
+export const domainReaders = new WeakMap();
+export const noteDomain = (domains, identity, id) => domains.set(identity, domains.has(identity) && domains.get(identity) !== id ? null : id);
 
 // Only the wallet that established the connection can associate it with its durable history.
 export function registerWalletBinding(binding, journal, buyer) {
