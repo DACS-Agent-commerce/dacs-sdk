@@ -61,7 +61,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // `start` runs the host, which builds the guarded capabilities; the testnet admission reads and writes its admission record only.
   'src/cli/start.mjs': { effect: { runStart: ['runStart', 'startSellerHost'] }, pure: [] },
   'src/cli/testnet-admission.mjs': { effect: { createTestnetAdmission: ['createTestnetAdmission'] }, pure: [] },
-  'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState', 'provenUnpaid'] },
+  'src/dacs/abandoned-purchase.mjs': { effect: {}, pure: ['createAbandonedPurchaseState', 'operationStateForAbandonment', 'purchaseStepsEnded', 'createOrderProof', 'provenUnpaid', 'statesUnpaid'] },
   'src/dacs/accounting-reconciliation.mjs': { effect: {  }, pure: ['createAccountingReconciler'] },
   'src/dacs/admission-buyer-reader.mjs': { effect: {}, pure: ['admissionBuyerReader'] },
   // Its signer signs only inside a pass of the guarded effect boundary, with the key's guarded effect role.
@@ -134,14 +134,14 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/payments-to-check.mjs': { effect: {}, pure: ['parsePaymentsToCheck', 'recordPaymentToCheck', 'removePaymentsToCheck', 'reviewMissingDeliveries'] },
   'src/dacs/request-text.mjs': { effect: {  }, pure: ['checkRequestText', 'savedSessionBytes'] },
   // How a payment command is answered while its payment runs: it runs the Base route and the answer writer it is given.
-  'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress'] },
+  'src/dacs/seller-payment-dispatch.mjs': { effect: {}, pure: ['DispatchedAnswer', 'createPaymentDispatch', 'isPaymentInProgress', 'paymentProgress'] },
   // The seller's own finish of open payments: it runs the handler's payment route and the agent's recovery it is given.
   'src/dacs/payment-phase.mjs': { effect: {}, pure: ['paymentPhase', 'owesPaymentEvidence', 'hasEveryPaymentRecord', 'deliverThenRecord', 'watchDelivery', 'deliverySaved', 'pendingDelivery', 'retainedPaymentStore'] },
   // The seller's own finish of open payments: it runs the handler's payment route and the agent's recovery it is given.
   'src/dacs/seller-open-payments.mjs': { effect: {}, pure: ['createOpenPaymentPass'] },
   'src/dacs/seller-unsigned-step.mjs': { effect: {}, pure: ['isEvidenceMissing', 'readUnsignedStep'] },
   // A payment's private admission only runs the work it is given, under a context the journal reads.
-  'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
+  'src/dacs/seller-payment-resume.mjs': { effect: {}, pure: ['deliveryCheck', 'deliveryCheckRefused', 'withDeliveryCheck', 'paymentScopeRefused', 'readDelegatedPaymentCreate', 'readPaymentCreateAdmission', 'withDelegatedPaymentCreate', 'withDirectPaymentCreate'] },
   // The turns of payment claims at the operator only run the work they are given.
   'src/dacs/payment-ask-turns.mjs': { effect: {}, pure: ['askInTurn', 'createPaymentAskTurns', 'keptBytesAskWindow'] },
   'src/dacs/confirmation-wait.mjs': { effect: {}, pure: ['confirmationTiming', 'confirmationWait', 'evidenceConfirmation'] },
@@ -196,8 +196,8 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   // The held places of orders that never began are judged from the stores alone.
   'src/dacs/unstarted-reservations.mjs': { effect: {}, pure: ['bindReconciledJournal', 'closedUnstartedContext', 'unstartedOnly'] },
   // The line of a closed unpaid order is written and read in the store alone.
-  'src/dacs/refused-payment-reports.mjs': { effect: {}, pure: ['paymentReports', 'recordLateRefusal', 'recordPaymentRefusal', 'requestNonceKey', 'startLateReport'] },
-  'src/dacs/unpaid-order-line.mjs': { effect: {}, pure: ['closeUnpaidOrderWithin', 'lineCompleted', 'lineKeeps', 'lineRequests'] },
+  'src/dacs/refused-payment-reports.mjs': { effect: {}, pure: ['archivedReports', 'paymentReports', 'recordLateRefusal', 'recordPaymentRefusal', 'requestNonceKey', 'startLateReport'] },
+  'src/dacs/unpaid-order-line.mjs': { effect: {}, pure: ['closeUnpaidOrderWithin', 'lineCompleted', 'lineKeeps', 'lineRequests', 'requestsOf', 'retiredReports', 'retiredRequests'] },
   'src/dacs/seller-effect-routes.mjs': { effect: {  }, pure: ['createSellerEffectRoutes'] },
   // The seller client's error classes and cause codes only describe a failure.
   'src/dacs/seller-client-failures.mjs': { effect: {}, pure: ['SellerRefusedError', 'SellerTlsUnusableError', 'SellerUnavailableError', 'failureCause', 'sellerFailureAttempt', 'sellerFailureCause'] },
@@ -206,6 +206,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-planned-agreement.mjs': { effect: {  }, pure: ['createPlannedAgreementReader', 'plannedStateRecords'] },
   'src/dacs/seller-proposal-time.mjs': { effect: {  }, pure: ['proposalTimeProblem'] },
   'src/dacs/seller-purchase-capacity.mjs': { effect: {  }, pure: ['createPurchaseCapacity', 'ownsPurchaseCapacity', 'unspent'] },
+  'src/dacs/seller-start-share.mjs': { effect: {}, pure: ['createStartShare'] },
   'src/dacs/seller-reservation-accounting.mjs': { effect: { createReservationAccounting: ['reserveAccounted'], createReservationCoordinator: ['reserveCoordinated'] }, pure: ['createLiveAttemptGate', 'requestNonceKey'] },
   // The saved opening request and the payment records are only read and judged; the profile gate and the readers are passed in.
   'src/dacs/seller-saved-request.mjs': { effect: {}, pure: ['checkPreCommitmentGate', 'extractOpeningRequest', 'formatProfileJobHeldAnswer', 'heldJobRefusal', 'isHex64', 'readSavedRequestFromDb',
@@ -395,7 +396,7 @@ const prefixed = (prefix, names) => names.map((name) => `${prefix}.${name}`);
 const TRANSPORT_ACTIVE = ['rpc', 'walletBinding', 'recoverStorageWrite', 'cancelNativeTransfer', 'withWalletNonceLock', 'binding'];
 const TRANSPORT_PASSIVE = ['readRpc', 'observeBinding', 'chainReader', 'nativeTransferClaimed', 'nativeTransferCancelled', 'nativeTransferRefused', 'nativeNonceConsumer',
   'isWalletIdle', 'profile', 'onPurchaseStep', 'onStorageWriteResend', 'reserveRpcAuth', 'close'];
-const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'compareAndPut', 'entries', 'get', 'inspectLocks', 'put', 'putPaymentPair', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
+const LOCAL_JOURNAL = ['appendUnderLock', 'close', 'compareAndPut', 'entries', 'entriesSync', 'get', 'inspectLocks', 'put', 'putPaymentPair', 'releaseAbandonedLock', 'usage', 'withOwnedOrAcquiredLane', 'withWalletLock'];
 const JOURNAL_ROOM = ['bindFiling', 'bindOpenOrders', 'checkPublication', 'fitsNewOrder', 'report', 'takePass'];
 const EVIDENCE_JOURNAL_KEY = 'src/dacs/payment-evidence-wallet-journal.mjs#createPaymentEvidenceWalletJournal';
 const EVIDENCE_CONSUMER_KEY = 'src/dacs/native-payment-evidence-consumer.mjs#createNativePaymentEvidenceConsumer';
@@ -511,6 +512,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/seller-purchase-capacity.mjs#createPurchaseCapacity': { role: [], effect: { terminalSession: ['terminalSession'] },
     pure: ['allocateWithin', 'allocationWithin', 'allotment', 'capacityReport', 'classify', 'fitsNewPurchase', 'flushTerminalObservations', 'recordExhaustion', 'releaseAllWithin',
       'releaseTerminalAllocations', 'retainedAllocated', 'returnRouteSlotWithin'] },
+  'src/dacs/seller-start-share.mjs#createStartShare': { role: [], effect: {}, pure: ['nextFreeInMs', 'run'] },
   'src/devnet-demo/signed-judge.mjs#signedHistoryReader': { role: [], effect: {}, pure: ['()'] },
   'src/devnet-demo/wallet-journal-room.mjs#createWalletJournalRoom': { role: [], effect: {}, pure: JOURNAL_ROOM },
   'src/dacs/seller-completion-records.mjs#createCompletionRecords': { role: [], effect: {}, pure: ['complete', 'reservationRow'] },
@@ -559,6 +561,7 @@ export const RETURNED_CLASSIFICATION = Object.freeze({
   'src/dacs/closed-bootstrap-gate.mjs#createClosedBootstrapGate': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/bootstrap-scope.mjs#createBootstrapScopes': { role: [], effect: {}, pure: ['current', 'enter'] },
   'src/dacs/abandoned-purchase.mjs#createAbandonedPurchaseState': { role: [], effect: {}, pure: ['()'] },
+  'src/dacs/abandoned-purchase.mjs#createOrderProof': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/payment-ask-turns.mjs#createPaymentAskTurns': { role: [], effect: {}, pure: ['()'] },
   'src/dacs/context-work-registry.mjs#createContextWorkRegistry': { role: [], effect: {}, pure: ['drain', 'stop', 'track'] },
   'src/dacs/host-ownership.mjs#createHostOwnership': { role: [], effect: {}, pure: ['adopt', 'bindAdmissionBuyerLookup', 'bindSellerSessions', 'lease', 'release', 'settled', 'track', 'trackedCount'] },
