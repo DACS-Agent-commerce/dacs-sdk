@@ -2,8 +2,10 @@ import { canonicalize, contentHash } from '@kynesyslabs/dacs';
 import { createNativeDemDeliveryCapability } from '../dacs/native-dem-delivery-consumer.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 
+const WRITER=/^did:demos:agent:[0-9a-f]{64}$/;
+
 export function createDevnetDemoDeliveryCapability({authority,anchor,deliveryEvidenceEnabled=false}) {
-  if(anchor?.authority!==authority || typeof anchor.publish!=='function' || typeof anchor.read!=='function' || typeof anchor.verifyReceipt!=='function') throw new TypeError('the exact seller native artifact anchor is required');
+  if(anchor?.authority!==authority || typeof anchor.writer!=='string' || !WRITER.test(anchor.writer) || typeof anchor.publish!=='function' || typeof anchor.read!=='function' || typeof anchor.verifyReceipt!=='function') throw new TypeError('the exact seller native artifact anchor is required');
   const expected=(input)=>isDevnetPurchasedReport(input.report,{jobId:input.jobId ?? input.report?.jobId,agreementHash:input.deliveryBinding?.agreementHash,producer:anchor.writer})
     && input.logicalAddress===`dacs4:deliverable:${input.report.jobId}` && input.receiptContentHash===contentHash(input.report);
   const read=async(input)=>{

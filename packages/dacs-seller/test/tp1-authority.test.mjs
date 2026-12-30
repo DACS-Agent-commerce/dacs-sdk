@@ -23,7 +23,7 @@ const { createNativeDemDeliveryCapability, nativeDemDeliveryConfig, reconcileNat
 
 const OTHER_DIGEST_LABEL = `TP1-${'f'.repeat(32)}`;
 const TYPE_WORDING = /explicit TEST authority or bound TP-1 token/;
-const passiveAnchor = (authority) => ({ authority, publish: async () => ({}), read: async () => ({}), readRetained: async () => ({}), verifyReceipt: async () => 'valid' });
+const passiveAnchor = (authority) => ({ authority, writer: `did:demos:agent:${'a'.repeat(64)}`, publish: async () => ({}), read: async () => ({}), readRetained: async () => ({}), verifyReceipt: async () => 'valid' });
 const nativeOptions = { submitAuthorized: async () => ({ status: 'accepted' }), reconcile: async () => ({}), read: async () => ({}), verifyReceipt: async () => 'valid' };
 // Each token-taking constructor, built with `authority` and `binding`.
 const CONSTRUCTORS = {
@@ -100,7 +100,7 @@ test('guard off, each of the three token-bearing constructors throws kit_operati
     const builds = {
       createDemDeliveryContext: () => createDemDeliveryContext({ authority: token, binding: copy, resolveBuyer: () => null, resolveSeller: () => null }),
       createNativeDemDeliveryCapability: () => createNativeDemDeliveryCapability({ authority: token, binding: copy, submitAuthorized: async () => ({}), reconcile: async () => ({}), read: async () => ({}), verifyReceipt: async () => 'valid' }),
-      createDevnetDemoDeliveryCapability: () => createDevnetDemoDeliveryCapability({ authority: token, binding: copy, anchor: { authority: token.label, publish() {}, read() {}, readRetained() {}, verifyReceipt() {} } }),
+      createDevnetDemoDeliveryCapability: () => createDevnetDemoDeliveryCapability({ authority: token, binding: copy, anchor: { authority: token.label, writer: 'did:demos:agent:' + 'a'.repeat(64), publish() {}, read() {}, readRetained() {}, verifyReceipt() {} } }),
     };
     const refused = {};
     for (const [name, build] of Object.entries(builds)) { try { refused[name] = build() ? 'built' : 'none'; } catch (error) { refused[name] = { name: error.name, code: error.code, entry: error.entry }; } }

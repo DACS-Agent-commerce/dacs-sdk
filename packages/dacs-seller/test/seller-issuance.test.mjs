@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync,rmSync } from 'node:fs';
 import { mkdir,mkdtemp,readFile,rm,writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -153,4 +154,11 @@ test('an opener that ignores expectedJournalId and returns another journal refus
  await assert.rejects(start(directory,swapping),/does not match the bound journal/);
  assert.equal(closed.length,1);
  assert.equal((await start(directory,openJournal)).length,3);
+});
+
+test('a start that fails throws its own error when its state lock cannot be released either',async t=>{
+ const directory=await stateDirectory(t),openJournal=journalOpener();await start(directory,openJournal);
+ // The journal opener fails after replacing the lock file with a directory, which the release cannot read.
+ const failing=()=>{rmSync(join(directory,'seller-state.lock'));mkdirSync(join(directory,'seller-state.lock'));throw new Error('TEST journal opener failed');};
+ await assert.rejects(openSellerIssuanceJournals({directory,openJournal:failing,opened:[],now:()=>T0}),/TEST journal opener failed/);
 });

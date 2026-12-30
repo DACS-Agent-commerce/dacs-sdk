@@ -1379,8 +1379,8 @@ function freezeRequest(value){
 // another job, effect, write count or fee cap), 'hold-released', or a limit
 // (budgetRefusal). Refusals append nothing; an exact retry syncs the retained
 // line and resolves null. Reserve and release first cut a context line a crash
-// tore (cutTornContextLine). Rejects with seller_context_ledger_unreadable, with
-// its cause, for a ledger it cannot read, and a RangeError for an invalid clock.
+// tore (cutTornContextLine). Both, and ready, reject with seller_context_ledger_unreadable,
+// with its cause, for a ledger that cannot be read or its torn line cut, and a RangeError for an invalid clock.
 // release: ends what is unused of the step's hold (all of the job's open holds
 // when hold is absent) once the step has ended, definite or uncertain
 // (releaseSellerContextHolds). A step a shutdown cut runs again only under a
@@ -1405,10 +1405,7 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
     ready,
     reserve:({jobId,effect,writes,hold})=>afterStartup(()=>!policyMode?Promise.resolve(null):serializedPolicy(evidencePath,async()=>{
       if(!isCanonicalJobId(jobId)||typeof effect!=='string'||!HASH.test(effect)||!Number.isSafeInteger(writes)||writes<1||writes>SELLER_POLICY_MAX_WRITES||typeof hold!=='string'||!hold)return 'request-shape';
-      await cutTornContextLine(evidencePath,{atAnyLength:true});
-      let snapshot;
-      try{snapshot=await readPolicyLedger(evidencePath);}
-      catch(cause){throw Object.assign(new Error('seller context approval ledger cannot be read',{cause}),{code:'seller_context_ledger_unreadable'});}
+      const snapshot=await readContextLedger(evidencePath);
       const retained=snapshot.rows.find(row=>row.contextHold===hold);
       if(retained){
         if(retained.jobId!==jobId||retained.effect!==effect||retained.writes!==writes||retained.totalOs!==settings.maxWriteTotalOs)return 'hold-conflict';
@@ -1422,7 +1419,7 @@ export function createSellerContextAdmission({evidencePath,sellerApproval,transp
       await append({event:'hold',holdId:hold,jobId,effect,writes,totalOs:settings.maxWriteTotalOs,recordedAt:at});
       return null;
     })),
-    release:({jobId,hold})=>afterStartup(()=>!policyMode?Promise.resolve():releaseSellerContextHolds({evidencePath,jobId,holdId:hold,now}).then(()=>{})),
+    release:({jobId,hold})=>afterStartup(()=>releaseSellerContextHolds({evidencePath,sellerApproval:settings,jobId,holdId:hold,now}).then(()=>{})),
   });
 }
 
@@ -1459,15 +1456,23 @@ export async function cutTornContextLine(evidencePath,{atAnyLength=false}={}){
   syncContextLedger(evidencePath);
 }
 
+// The ledger as a context transaction reads it, under its policy lock: the torn context line is cut first.
+async function readContextLedger(evidencePath){
+  try{await cutTornContextLine(evidencePath,{atAnyLength:true});return await readPolicyLedger(evidencePath);}
+  catch(cause){throw Object.assign(new Error('seller context approval ledger cannot be read',{cause}),{code:'seller_context_ledger_unreadable'});}
+}
+
 // Ends a job's open context holds (only holdId, or the holds of the effect holdId names, when given) with one synced
 // release line each, under the policy lock, and resolves the released hold
 // ids. A ledger it cannot read, or a clock before a hold it would end, is
 // refused before anything is written. With nothing open it syncs the job's
-// retained lines and resolves [].
-export function releaseSellerContextHolds({evidencePath,jobId,holdId,now=()=>Date.now()}){
+// retained lines and resolves []. Manual mode holds nothing: it resolves [] without
+// touching the ledger. sellerApproval must be named; without it, throws a TypeError.
+export function releaseSellerContextHolds({evidencePath,sellerApproval,jobId,holdId,now=()=>Date.now()}){
+  if(sellerApproval===undefined)throw new TypeError('sellerApproval is required');
+  if(sellerApprovalSettings(sellerApproval).mode!=='policy')return Promise.resolve([]);
   return serializedPolicy(evidencePath,async()=>{
-    await cutTornContextLine(evidencePath,{atAnyLength:true});
-    const rows=(await readPolicyLedger(evidencePath)).rows;
+    const {rows}=await readContextLedger(evidencePath);
     const openHolds=rows.filter(row=>row.contextHold&&!row.released&&row.jobId===jobId&&(holdId===undefined||row.contextHold===holdId||row.effect===holdId));
     return releaseContextRows({evidencePath,rows:rows.filter(row=>row.jobId===jobId),openHolds,now});
   });
@@ -1475,8 +1480,7 @@ export function releaseSellerContextHolds({evidencePath,jobId,holdId,now=()=>Dat
 
 function reconcileContextHolds({evidencePath,store,now}){
   return serializedPolicy(evidencePath,async()=>{
-    await cutTornContextLine(evidencePath,{atAnyLength:true});
-    const rows=(await readPolicyLedger(evidencePath)).rows,openHolds=[];
+    const {rows}=await readContextLedger(evidencePath),openHolds=[];
     for(const row of rows.filter(row=>row.contextHold&&!row.released)){
       const state=store.contextHoldState({jobId:row.jobId,effect:row.effect});
       if(!['absent','complete','pending','uncertain','retry'].includes(state))throw new Error('unknown context hold state');

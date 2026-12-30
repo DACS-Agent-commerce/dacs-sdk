@@ -17,11 +17,11 @@ async function directory(t) {
   await writeFile(join(dir, SELLER_STATE_LOCK_FILE), ORIGINAL);
   return dir;
 }
-function refused(reason, cause) {
+function refused(dir, reason, cause) {
   return error => {
     assert.equal(error.code, 'seller_state_locked');
     assert.equal(error.reason, reason);
-    assert.equal(error.message, SELLER_STATE_LOCK_REFUSALS[reason]);
+    assert.equal(error.message, `${SELLER_STATE_LOCK_REFUSALS[reason]}; lock file: ${join(dir, SELLER_STATE_LOCK_FILE)}`);
     assert.equal(error.cause, cause());
     return true;
   };
@@ -37,7 +37,7 @@ test('a busy SQLite takeover section is held and keeps the native error as cause
   });
   try {
     holder.exec('PRAGMA journal_mode=MEMORY; BEGIN EXCLUSIVE');
-    assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused('held', () => cause));
+    assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused(dir, 'held', () => cause));
     assert(cause instanceof Database.SqliteError);
     assert.equal(cause.code, 'SQLITE_BUSY');
     assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
@@ -52,7 +52,7 @@ test('a corrupt SQLite takeover section is refused as takeover and keeps the nat
   t.mock.method(Database.prototype, 'exec', function (...args) {
     try { return exec.apply(this, args); } catch (error) { cause = error; throw error; }
   });
-  assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused('takeover', () => cause));
+  assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused(dir, 'takeover', () => cause));
   assert(cause instanceof Database.SqliteError);
   assert.equal(cause.code, 'SQLITE_NOTADB');
   assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
@@ -68,7 +68,7 @@ for (const [name, cause, reason] of [
     const dir = await directory(t);
     let section;
     t.mock.method(Database.prototype, 'exec', function () { section = this; throw cause; });
-    assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused(reason, () => cause));
+    assert.throws(() => takeOver(dir, join(dir, SELLER_STATE_LOCK_FILE), 'TEST replacement'), refused(dir, reason, () => cause));
     assert.equal(section.open, false);
     assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
   });

@@ -286,7 +286,7 @@ test('P09b-T28 on the real policy ledger, the job mutex makes release-then-reser
   assert.equal(await edge.reserve(request), 'hold-released');
   clock = Number.MAX_SAFE_INTEGER + 1; await assert.rejects(edge.reserve({ ...request, hold: 'unsafe-time' }), RangeError);
   const order = createSellerContextAdmission({ evidencePath: join(w.directory, 'order.jsonl'), sellerApproval: { mode: 'policy' }, now: () => T0 });
-  const lateRelease = releaseSellerContextHolds({ evidencePath: join(w.directory, 'order.jsonl'), jobId: p.input.jobId, holdId: 'release-first', now: () => T0 });
+  const lateRelease = releaseSellerContextHolds({ evidencePath: join(w.directory, 'order.jsonl'), sellerApproval: { mode: 'policy' }, jobId: p.input.jobId, holdId: 'release-first', now: () => T0 });
   const lateReserve = order.reserve({ ...request, hold: 'release-first' });
   assert.deepEqual(await Promise.all([lateRelease, lateReserve]), [[], null]);
 });

@@ -93,7 +93,7 @@ test('L3 new context ledger lines reject malformed keys, duplicate holds, limits
 test('L4 release names one exact hold and leaves other reservations counted',async t=>{
  const path=join(await directory(t),'ledger'),a=createSellerContextAdmission({evidencePath:path,sellerApproval:{mode:'policy'},now:()=>T0});
  for(const hold of ['a','b'])assert.equal(await a.reserve({jobId:JOBS[0],effect:'a'.repeat(64),writes:2,hold}),null);
- assert.deepEqual(await releaseSellerContextHolds({evidencePath:path,jobId:JOBS[0],holdId:'a',now:()=>T0}),['a']);
+ assert.deepEqual(await releaseSellerContextHolds({evidencePath:path,sellerApproval:{mode:'policy'},jobId:JOBS[0],holdId:'a',now:()=>T0}),['a']);
  assert.equal(heldPolicyBudget(withContextHolds(parsePolicyLedger(await readFile(path,'utf8')).rows),T0).writes,2);
 });
 test('seller purchase records require manual prepayment approval and retain held-evidence visibility',async()=>{
@@ -112,7 +112,7 @@ test('S2 issuance lookup binds wallet, nonce, timestamp and exact CREATE; it nev
 test('S3 a second seller-state owner refuses before any file is changed',async t=>{
  const dir=await directory(t),lock=await acquireSellerStateLock(dir);t.after(()=>lock.release());
  const before=await readFile(join(dir,'seller-state.lock'));
- await assert.rejects(acquireSellerStateLock(dir),{message:SELLER_STATE_LOCK_REFUSALS.held});assert.deepEqual(await readFile(join(dir,'seller-state.lock')),before);
+ await assert.rejects(acquireSellerStateLock(dir),{message:`${SELLER_STATE_LOCK_REFUSALS.held}; lock file: ${join(dir,'seller-state.lock')}`});assert.deepEqual(await readFile(join(dir,'seller-state.lock')),before);
 });
 test('L5 both pre-payment manual Vets convert their capacity at the exact two-write budget; a third cannot get sign authority',async t=>{
  const {p,evidencePath}=await policy(t,{limits:{maxWriteTotalOs:'4000000000',maxWritesPerHour:2,maxTotalOsPerHour:'8000000000'}});
