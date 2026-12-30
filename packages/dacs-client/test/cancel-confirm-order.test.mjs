@@ -119,14 +119,8 @@ async function assertFreed(s) {
   const { w, p } = s;
   await assert.rejects(s.cancel(), code('invalid_state'));
   assert.deepEqual([w.operation(p).status, (await s.cancellations()).map(({ operationId }) => operationId)], ['cancelled', [p.operationId]]);
-  // Review the one order whose transfer has no chain outcome before approving the next purchase.
-  const { createPaidOrderCheck } = await import('../src/dacs/open-paid-orders.mjs');
-  const { terms } = w.operation(p);
-  const review = createPaidOrderCheck(w).list({ accountId: w.accountId, terms });
-  assert.deepEqual(review, [{ operationId: p.operationId, listingId: terms.listing.listingId, version: terms.listing.version,
-    payment: 'unknown', txHash: null, paidAt: null }]);
-  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce }, review[0]);
-  assert.deepEqual(w.operation(next).state.acknowledgedPaidOrders, review);
+  const next = await w.issue('TEST-next', { createNonce: p.expectedNonce });
+  assert.equal(w.operation(next).state.acknowledgedPaidOrders, undefined);
   await s.payNext(w.coordinates.get(next.operationId).payload, next);
   assert.equal(w.operation(p).status, 'cancelled');
   assert.equal(w.sends(), 0, 'the purchase service sends nothing');

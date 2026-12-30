@@ -255,7 +255,6 @@ test("a payment withheld before sending can be cancelled and a second purchase p
     await assert.rejects(drive(w.inputs), { code: 'unresolved_payment' });
     const ended = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
     assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
-    await w.reviewOrder(first.id);
     const second = await drive(w.inputs);
     assert.notEqual(second.jobId, first.terms.protocol.jobId);
     assert.notEqual(w.operation().id, first.id);
@@ -279,7 +278,6 @@ test("a payment withheld before sending can be cancelled and a second purchase p
     await assert.rejects(drive(w.inputs), { code: 'unresolved_payment' });
     const ended = await w.inputs.purchaseService.cancel({ accountId: w.inputs.accountId, operationId: first.id });
     assert.deepEqual([ended.cancelled, ended.operation.status], [true, 'cancelled']);
-    await w.reviewOrder(first.id);
     const second = await drive(w.inputs);
     assert.notEqual(second.jobId, first.terms.protocol.jobId);
     assert.notEqual(w.operation().id, first.id);

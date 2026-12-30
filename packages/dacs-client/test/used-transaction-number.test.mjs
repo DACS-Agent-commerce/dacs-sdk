@@ -47,7 +47,6 @@ async function openWorld(t, { cancelled = true, slotProof = false } = {}) {
   const earlier = reserve(w, next, 'TEST-earlier');
   if (cancelled) {
     assert.equal((await w.service.cancel({ accountId: w.accountId, operationId: earlier.operationId })).cancelled, true);
-    await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] }, ordersForReview(w, next.operationId));
   }
   return { w, next, earlier };
 }
@@ -86,6 +85,9 @@ async function handOffNext(w, next, during) {
   try { await during?.(); } finally { release(); }
   return handoff;
 }
+async function acknowledge(w, next, earlier) {
+  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] }, ordersForReview(w, next.operationId));
+}
 async function assertHandoffRefused(w, next, during, code = 'nonce_readback_unavailable') {
   await assert.rejects(handOffNext(w, next, during), refused(code));
   assert.equal(statusOf(w, next), 'approved');
@@ -106,7 +108,7 @@ test('a handoff that read the number before a cancelled purchase settled with it
   await assertHandoffRefused(w, next, async () => { verifying = read(w, earlier, H1); await Promise.race([settled, verifying]); });
   assert.equal((await verifying).verification.outcome, 'verified');
   w.chain.getAddressNonce = async () => USED_NONCE;
-  await w.service.acknowledgePaidOrders({ operationId: next.operationId, token: next.token, operationIds: [earlier.operationId] }, ordersForReview(w, next.operationId));
+  await acknowledge(w, next, earlier);
   const retried = await w.service.prepareHandoff({ operationId: next.operationId, token: next.token });
   assert.equal(retried.payload.content.nonce, USED_NONCE + 1);
 });
@@ -191,6 +193,7 @@ test('the hash that used a number is not replaced by another hash after a read t
 
 test('a refused hash replacement during a handoff leaves the number used: the handoff is refused too', async (t) => {
   const { w, next, earlier } = await usedThenUnread(t);
+  await acknowledge(w, next, earlier);
   await assertHandoffRefused(w, next, () => assertCorrectionRefused(w, earlier));
 });
 
@@ -203,6 +206,7 @@ for (const [label, outcome, answer] of [['reports the transfer failed', 'failed_
     assert.equal((await read(w, earlier)).verification.outcome, outcome);
     assert.equal(saved(w, earlier).reportedTxHash, H1);
     assert.equal(saved(w, earlier).observation.slotConsumed, true);
+    await acknowledge(w, next, earlier);
     await assertHandoffRefused(w, next);
   });
 }

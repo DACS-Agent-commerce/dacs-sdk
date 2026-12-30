@@ -998,3 +998,38 @@ test('a saved non-execution check must match the cancelled payment and its fence
   w.restart();
   assert.deepEqual((await w.prepare()).openPaidOrders.map(order => order.operationId), unknown);
 });
+
+test('only a close checked for this transfer with no sign of payment clears the order after restart', async t => {
+  const w = world(t, true);
+  const txHash = hashOf('TEST-transfer');
+  function closed(key, check = {}, event) {
+    const id = previous(w, key, 'payment_handoff');
+    const { payloadHash, nonceFence } = w.coordinates.get(id);
+    w.ops.record(id, 'payment_handoff', { payloadHash, nonceFence, expectedNonce: 7 });
+    if (event) w.ops.record(id, ...event);
+    w.ops.record(id, 'payment_close_checked', { payloadHash, nonceFence, ...check });
+    w.ops.transition(id, 'payment_handoff', 'cancelled', { data: { nonceFence } });
+    return id;
+  }
+  closed('TEST-unpaid');
+  const reported = closed('TEST-reported'), observed = closed('TEST-observed');
+  w.coordinates.reportHash(reported, txHash);
+  w.coordinates.reportHash(observed, txHash);
+  w.coordinates.recordObservation(observed, { txHash }, false);
+  w.coordinates.clearRejectedPointer(observed, txHash);
+  const ids = [
+    reported, observed,
+    closed('TEST-payload', { payloadHash: hashOf('TEST-other') }),
+    closed('TEST-fence', { nonceFence: 5 }),
+    closed('TEST-earlier-report', {}, ['broadcast_reported', { txHash }]),
+    closed('TEST-named', {}, ['wallet_error', { hashNamed: true }]),
+    closed('TEST-used', {}, ['cancel_deferred', { usedNonce: 7 }]),
+    closed('TEST-nonce', {}, ['payment_nonce_used', { nonce: 7 }]),
+    previous(w, 'TEST-paid'),
+  ];
+  w.restart();
+  const { operation, openPaidOrders } = await w.prepare();
+  assert.deepEqual(openPaidOrders.map(order => order.operationId), ids);
+  assert.equal(openPaidOrders.at(-1).payment, 'paid');
+  await warning(w.plan(operation.id), ids);
+});
