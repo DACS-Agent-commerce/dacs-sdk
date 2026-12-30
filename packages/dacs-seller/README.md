@@ -1731,7 +1731,7 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   evidence readback with it. The file has its own `journalId`: the agent keeps
   it with each anchor attempt and never asks another journal (a lost or
   replaced file) about that attempt, so such a file holds the claim (`held`,
-  `reconcileError.code: "wallet_journal_changed"`) instead of signing a second
+  `anchorError.code: "wallet_journal_changed"`) instead of signing a second
   CREATE; restore the file to resolve it. The journal also refuses
   (`wallet_journal_unknown_attempt`) an attempt whose `txHash` it never kept. While that CREATE can still be executed, the journal
   broadcasts the same signed bytes again (`rebroadcast`, or `pending` when the

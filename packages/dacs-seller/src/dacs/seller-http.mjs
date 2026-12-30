@@ -272,8 +272,9 @@ export function createCompletedOutcomeReader({ journal, seller }) {
 // `trackPaymentWork(start)` starts a command's payment as the host's own work and returns its promise: the payment may go on after its
 // command was answered (seller-payment-dispatch.mjs), and the host waits for it before it closes. By default it is only started.
 // `hostClosing()` says whether the host has begun to close; a command then no longer waits for a running payment.
-export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, hostClosing = () => false, trackPaymentWork = (start) => start() } = {}) {
+export function createSellerHttpHandler(agent, options = {}) {
   assertKitOperationAdmitted('createSellerHttpHandler');
+  const { authentication, bodyTimeoutMs = 5000, maxRequestsPerWindow = 120, rateWindowMs = 60000, maxConcurrent = SELLER_HTTP_MAX_CONCURRENT, commitOnSignature = false, publicSignedCreates = null, context = null, wire, listener, now = () => performance.now(), explicitResume = null, publicRoutes = null, sessionRoutes = null, delegatedCommands = null, hostClosing = () => false, trackPaymentWork = (start) => start() } = options;
   if (authentication !== undefined) throw new TypeError('createSellerHttpHandler no longer takes `authentication`: the `wire` context is its only authenticator');
   if (listener !== undefined && (!['proxy', 'tls'].includes(listener?.mode) || typeof listener.expectedHost !== 'string')) throw new TypeError('listener is { mode: "proxy" | "tls", expectedHost }');
   if (typeof now !== 'function') throw new TypeError('now must be a function');
@@ -687,8 +688,9 @@ export function createSellerHttpHandler(agent, { authentication, bodyTimeoutMs =
   }, { finishAccepted: (accepted, rawBody, body) => runRoute(new DispatchedAnswer(), { path: PAYMENT_PATH, method: 'POST', header: null, rawBody, body, resumeHeader: null, onOpened: () => {}, table: commandRoutes, accepted }) });
 }
 
-export function createSellerAgentClient({ url, fetchImpl = globalThis.fetch, timeoutMs = 15000, authentication, commitOnSignature = false }) {
+export function createSellerAgentClient(options) {
   assertKitOperationAdmitted('createSellerAgentClient');
+  const { url, fetchImpl = globalThis.fetch, timeoutMs = 15000, authentication, commitOnSignature = false } = options;
   if (authentication !== undefined) throw new OperationError('seller_client_signing_unsupported', 'the kit client sends unsigned requests only; a buyer that signs uses the client package');
   const base = new URL(String(url).replace(/\/$/, ''));
   if (!LOOPBACK_HOSTS.has(base.hostname) || !['http:', 'https:'].includes(base.protocol) || base.username || base.password || base.search || base.hash) {

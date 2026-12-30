@@ -5,6 +5,7 @@ import { canonicalize, contentHash, isListing } from '@kynesyslabs/dacs';
 import { SellerAgentError, buildReport, canonicalSignature, proposalTimeProblem } from '../src/dacs/seller-agent.mjs';
 import { canonicalSignature as anchorSignature } from '../src/dacs/fixture-anchors.mjs';
 import { proposalTimeProblem as timeProblem } from '../src/dacs/seller-proposal-time.mjs';
+import { agreementTerms } from '../src/dacs/purchase-protocol.mjs';
 import { protocolFixture, JOB } from './helpers/protocol-fixture.mjs';
 
 test('error contract preserves code, message and default or custom status', () => {
@@ -40,6 +41,29 @@ test('report refuses malformed jobs before building output', async () => {
   for (const jobId of [undefined, '', 'invalid', JOB.toLowerCase(), ` ${JOB}`]) {
     assert.throws(() => buildReport({ ...input, agreement: { ...input.agreement, jobId } }), { code: 'job_invalid' });
   }
+});
+test('report refuses a malformed Agreement with a coded error that keeps the cause', async () => {
+  const input = await protocolFixture(), { agreement } = input;
+  const change = (edit) => { const value = structuredClone(agreement); edit(value); return value; };
+  for (const [label, malformed] of [
+    ['no Listing pin', change((a) => { delete a.listingRef; })], ['no parties', change((a) => { delete a.parties; })], ['no buyer', change((a) => { a.parties = a.parties.filter((p) => p.role !== 'buyer'); })],
+    ['no terms', change((a) => { delete a.terms; })], ['no payout', change((a) => { a.terms.payoutBindings = []; })],
+    ['no price', change((a) => { delete a.terms.price; })], ['a price that is no amount', change((a) => { a.terms.price.amount = 'TEST'; })],
+    ['a member JSON cannot hold', change((a) => { a.terms.TEST = 1n; })],
+  ]) {
+    assert.throws(() => buildReport({ ...input, agreement: malformed, settlementId: 'TEST' }), (error) => {
+      assert.ok(error instanceof SellerAgentError, label);
+      assert.deepEqual([error.code, error.status], ['agreement_invalid', 422], label);
+      assert.ok(error.cause instanceof Error, label);
+      return true;
+    });
+  }
+});
+test('report and terms copy only the known members of the Listing pin', async () => {
+  const input = await protocolFixture();
+  const agreement = { ...input.agreement, listingRef: { ...input.agreement.listingRef, TEST: 'extra' } };
+  assert.deepEqual(buildReport({ ...input, agreement, settlementId: 'TEST' }).listing, input.agreement.listingRef);
+  assert.deepEqual(agreementTerms(agreement).listing, input.agreement.listingRef);
 });
 test('report refuses a mismatched or malformed Listing', async () => {
   const input = await protocolFixture();

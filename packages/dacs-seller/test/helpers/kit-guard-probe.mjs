@@ -176,6 +176,9 @@ async function effectEntries() {
   admissionStore.close();
   await attempt('createSellerHttpHandler', () => createSellerHttpHandler({}));
   await attempt('createSellerAgentClient', () => createSellerAgentClient({}));
+  refusedWithoutInput.createSellerAgent = await refusalOf(() => createSellerAgent());
+  refusedWithoutInput.createSellerHttpHandler = await refusalOf(() => createSellerHttpHandler({}, null));
+  refusedWithoutInput.createSellerAgentClient = await refusalOf(() => createSellerAgentClient());
   await attempt('reserveAccounted', () => accounting.reserveAccounted({}));
   await attempt('reserveCoordinated', () => coordinator.reserveCoordinated({}));
   await attempt('createNativePaymentEvidenceConsumer', () => createNativePaymentEvidenceConsumer({ anchorEvidence: async () => { effects.sends++; } }));

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { firstPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
+import { firstPayment, secondPayment, agentFixture} from './helpers/seller-agent-isolated-fixture.mjs';
 import {JOBS} from './helpers/bilateral-vet-fixture.mjs';
 import {refusedForAnotherOrder} from './helpers/settlement-contest.mjs';
 
@@ -102,6 +102,46 @@ test('fixture settlement refuses a transfer another live job keeps, keeps no wor
     assert.equal((await w.agent.submitPayment(claim(FIRST_JOB))).status, 'delivered', 'the first job still reads its delivery');
     assert.equal(w.agent.stageOf(FIRST_JOB), 'delivered');
     assert.equal(w.anchors.writes.length, writesBefore, 'no further anchor write for either job');
+  } finally {
+    w.close();
+  }
+});
+
+test('without durable state a fixture write that never answers ends at its deadline, and the job is not busy after it', async (t) => {
+  const w = await agentFixture({memory: true});
+  try {
+    const write = w.anchors.write;
+    let entered, seen;
+    // Stalls the next write and lets the deadline pass; `landed` says whether its record arrived although the answer did not.
+    const stalled = async (run, landed) => {
+      const reached = new Promise((resolve) => { entered = resolve; });
+      w.anchors.write = async (request) => { seen = request; if (landed) await write(request); entered(); return new Promise(() => {}); };
+      t.mock.timers.enable({apis: ['setTimeout']});
+      const attempt = run().then(() => null, (error) => error);
+      await reached;
+      t.mock.timers.tick(10_000);
+      const error = await attempt;
+      t.mock.timers.reset();
+      w.anchors.write = write;
+      assert.equal(seen.timeoutMs, 10_000);
+      assert.equal(seen.signal.aborted, true);
+      return error;
+    };
+    const uncommitted = await stalled(() => w.agent.commit({jobId: FIRST_JOB}), false);
+    assert.equal(uncommitted.code, 'commitment_failed');
+    assert.match(String(uncommitted.cause?.cause?.message ?? uncommitted.cause?.message), /fixture anchor write timed out/);
+    assert.equal((await w.agent.commit({jobId: FIRST_JOB})).status, 'committed');
+
+    const pay = () => w.agent.submitPayment({jobId: FIRST_JOB, txHash: TX_HASH, payerPayingKey: w.buyer.claim});
+    assert.equal((await stalled(pay, true)).name, 'TimeoutError');
+    assert.equal((await pay()).status, 'delivered', 'the retry reads the write that arrived back and finishes');
+
+    await w.agent.commit({jobId: SECOND_JOB});
+    const second = () => w.agent.submitPayment({jobId: SECOND_JOB, txHash: secondPayment, payerPayingKey: w.buyer.claim});
+    assert.equal((await stalled(second, false)).name, 'TimeoutError');
+    const writes = w.anchors.writes.length;
+    await assert.rejects(second(), {code: 'payment_readback_required'}, 'a write whose outcome is unknown is not sent again');
+    assert.equal(w.anchors.writes.length, writes);
   } finally {
     w.close();
   }
