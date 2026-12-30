@@ -240,7 +240,7 @@ async function readExternalRecord<T>(
   }
 }
 
-function identity(primaryClaim: string, evmClaim?: string): IdentityBundle {
+function identity(primaryClaim: string, evmClaim?: string, sessionBound = true): IdentityBundle {
   const claims = [
     { ref: primaryClaim },
     ...(evmClaim ? [{ ref: evmClaim }] : []),
@@ -249,7 +249,7 @@ function identity(primaryClaim: string, evmClaim?: string): IdentityBundle {
     bundleVersion: "1",
     presentedBy: primaryClaim,
     presentedAt: NOW - 10_000,
-    sessionNonce: `${JOB_ID}:${primaryClaim}`,
+    ...(sessionBound ? { sessionNonce: `${JOB_ID}:${primaryClaim}` } : {}),
     claims,
     presentation: {
       kind: "per-claim",
@@ -291,6 +291,7 @@ buyerWalletPresentation.signature = await BUYER_EVM.signMessage({
   },
 });
 const SELLER_IDENTITY = identity(SELLER);
+const LISTING_IDENTITY = identity(SELLER, undefined, false);
 const EMPTY_REQUIREMENT = { requirementVersion: "1" as const, required: [] };
 
 async function verifyRoleIdentityPresentation(
@@ -396,7 +397,7 @@ function listingDraft(): ListingDraft {
     listingVersion: 1,
     listingId: "issue-114-offline-listing",
     seller: {
-      identity: structuredClone(SELLER_IDENTITY),
+      identity: structuredClone(LISTING_IDENTITY),
       displayName: "Issue 114 seller",
       publicEndpoint: ENGAGEMENT_ENDPOINT,
     },
@@ -453,7 +454,7 @@ function listingValidationDeps(): ListingValidationDeps {
     resolvePayloadVerificationCapability: () => ({ disposition: "supported" }),
     verifySellerControl: ({ bundle, signer }) =>
       signer === SELLER && bundle.presentedBy === SELLER &&
-      identityBundleHash(bundle) === identityBundleHash(SELLER_IDENTITY),
+      identityBundleHash(bundle) === identityBundleHash(LISTING_IDENTITY),
   };
 }
 
