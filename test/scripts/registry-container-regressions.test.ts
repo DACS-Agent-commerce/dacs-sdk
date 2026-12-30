@@ -47,6 +47,14 @@ describe("curated advisory validation regressions", () => {
   it("rejects unobserved direct IDs", () => {
     expect(() => policy.classifyRegistryAudit([], baseline, [listed])).toThrow(/malformed/);
   });
+  it.each([
+    ["baseline", "malformed registry audit baseline", [], { ...baseline, schema: "unknown" }, []],
+    ["observed", "malformed observed advisory IDs: each must be a GHSA ID, listed once", [listed, listed], baseline, []],
+    ["direct", "malformed direct advisory IDs: each must be a GHSA ID, listed once", [listed], baseline, [listed, listed]],
+    ["unobserved direct", "malformed direct advisory IDs: one was not observed", [], baseline, [listed]],
+  ])("names the malformed %s input", (_name, message, observed, configured, direct) => {
+    expect(() => policy.classifyRegistryAudit(observed, configured, direct)).toThrow(new Error(message));
+  });
   it("imports only implemented policy exports in the primary suite", () => {
     const suite = readFileSync(resolve(import.meta.dirname, "registry-container-disposition.test.ts"), "utf8");
     const names = /const \{([^}]+)\} =\s*await import/.exec(suite)?.[1]?.split(",").map(name => name.trim()) ?? [];

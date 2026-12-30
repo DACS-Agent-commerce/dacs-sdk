@@ -378,11 +378,10 @@ function recoveryContext(
 }
 
 /**
- * A reservation names the wallet in the policy's own spelling, and recovery
- * keeps the spelling it was stored under. Returns that spelling when it
- * canonically identifies the payer, or null when the policy names another wallet.
+ * Returns the wallet a reservation names, which is the captured policy's canonical
+ * wallet, when it identifies the payer, or null when the policy names another wallet.
  */
-function policyWalletSpelling(
+function reservationWallet(
   policy: Readonly<WalletSpendPolicyV1>,
   payment: Readonly<DacsPayDemBuyerPaymentInputV1>,
 ): string | null {
@@ -897,7 +896,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
   ): Promise<void> => {
     if (holds === undefined) return;
     const payment = capturePaymentInput(input);
-    const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+    const wallet = reservationWallet(walletSpendAuthority.policy, payment);
     if (wallet === null) throw new DacsLiveEffectInputControlError("operator-action", WALLET_POLICY_MISMATCH);
     await holds.holdBeforeClaim(holdOrder(payment, wallet, fence.idempotencyKey), fence, stop);
   };
@@ -976,7 +975,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
             reasonCode: "pay-dem-earlier-transfer-unresolved",
           });
         }
-        const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+        const wallet = reservationWallet(walletSpendAuthority.policy, payment);
         if (wallet === null) return control(WALLET_POLICY_MISMATCH);
         const order = holdOrder(payment, wallet, fence.effectId);
         const { reservation } = order;
@@ -1104,7 +1103,7 @@ export function createDacsPayDemBuyerPaymentTrackV1(
       },
       async reconcile({ input, fence }) {
         const payment = capturePaymentInput(input);
-        const wallet = policyWalletSpelling(walletSpendAuthority.policy, payment);
+        const wallet = reservationWallet(walletSpendAuthority.policy, payment);
         if (wallet === null) {
           return Object.freeze({
             status: "operator-action" as const,

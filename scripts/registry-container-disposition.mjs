@@ -23,7 +23,7 @@ function validIds(ids) {
     new Set(ids).size === ids.length;
 }
 
-// Each assessment names where its reachability assessment is recorded.
+// Each entry is a unique advisory ID with a non-empty assessment text; what the text says is not checked.
 const validAssessments = entries => Array.isArray(entries) && [...entries].every(entry => typeof entry === "object" &&
   entry !== null && typeof entry.id === "string" && advisoryId.test(entry.id) && typeof entry.assessment === "string" &&
   entry.assessment.trim() !== "") && new Set(entries.map(entry => entry.id)).size === entries.length;
@@ -39,10 +39,12 @@ export function classifyRegistryAudit(observedAdvisories, baseline, directAdviso
       baseline.source?.url !== `https://github.com/DACS-Agent-commerce/dacs-sdk/runs/${baseline.source.job}` ||
       typeof baseline.source?.evidence !== "string" || !baseline.source.evidence.trim() ||
       !validIds(baseline.advisoryIds) || !validAssessments(assessments) ||
-      assessments.some(({ id }) => baseline.advisoryIds.includes(id)) || !validIds(observedAdvisories) ||
-      !validIds(directAdvisories) || directAdvisories.some(id => !observedAdvisories.includes(id))) {
-    throw new Error("malformed registry audit baseline or observed advisory IDs");
+      assessments.some(({ id }) => baseline.advisoryIds.includes(id))) {
+    throw new Error("malformed registry audit baseline");
   }
+  if (!validIds(observedAdvisories)) throw new Error("malformed observed advisory IDs: each must be a GHSA ID, listed once");
+  if (!validIds(directAdvisories)) throw new Error("malformed direct advisory IDs: each must be a GHSA ID, listed once");
+  if (directAdvisories.some(id => !observedAdvisories.includes(id))) throw new Error("malformed direct advisory IDs: one was not observed");
   const known = new Set(baseline.advisoryIds);
   const assessed = new Set(assessments.map(({ id }) => id));
   return { observedAdvisories: [...observedAdvisories].sort(),

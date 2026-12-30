@@ -45,7 +45,7 @@ import {
 } from "../seller/paymentIntake.js";
 import {
   SELLER_FULFILMENT_AUDIT_SOURCE_COMMITMENT_SEPARATOR,
-  SELLER_FULFILMENT_VET_MODES,
+  DEFAULT_SELLER_FULFILMENT_VET_MODE,
   isSellerFulfilmentAuditSource,
   isSellerFulfilmentVetInvocationMismatch,
   sellerFulfilmentVetBindingsOf,
@@ -1768,7 +1768,7 @@ export function sellerFulfilmentAuditSourceViolation(
     request,
     deliveryPhaseIndex,
     expectedCommitmentAddress,
-    SELLER_FULFILMENT_VET_MODES.counterparty,
+    DEFAULT_SELLER_FULFILMENT_VET_MODE,
   );
 }
 
@@ -3461,7 +3461,7 @@ async function runFulfilmentCoreInner(
     request,
     request.deliveryPhaseIndex,
     expectedCommitmentAddress,
-    deps.vetMode ?? SELLER_FULFILMENT_VET_MODES.counterparty,
+    deps.vetMode ?? DEFAULT_SELLER_FULFILMENT_VET_MODE,
     deps.acceptsPresenceOnlyVetRequirements,
   );
   if (auditViolation) return rejected("audit-source-mismatch", auditViolation);
