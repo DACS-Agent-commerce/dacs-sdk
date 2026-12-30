@@ -58,7 +58,7 @@ export async function holdsLane(plan, writer, journal, source) {
     } catch { return true; }
   }
   if (plan.stage === 'denied-unsigned') {
-    if (plan.artifactKind !== 'Agreement' && walletDenials.has(plan.retirement?.reason)) return false;
+    if (plan.artifactKind !== 'Agreement' && plan.artifactKind !== 'CompositeVerificationRecord' && walletDenials.has(plan.retirement?.reason)) return false;
     try { return !await releasedAgreementPlan(plan, journal, source); } catch { return true; }
   }
   if (plan.stage !== 'never-included') return true;

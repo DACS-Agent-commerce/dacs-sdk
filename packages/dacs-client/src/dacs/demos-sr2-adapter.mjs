@@ -221,7 +221,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   // receipt or a write pointer). Otherwise the node chose it (createdByTx), and
   // a writer-signed CREATE it names is not the writer's claim about this
   // address: its content is refused unmarked, never a contradiction (the source change).
-  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true, savedAgreement) {
+  async function authenticate(logicalAddress, expectedWriter, native, txHash, saved = null, signedProjection, pinned = true, savedAgreement, namedTx) {
     const identity = await chainIdentity();
     if (!HASH.test(txHash)) reject('invalid', 'transaction hash must be SHA-256 hex');
     // Preserve the historical fail-closed ordering for a rich projection: a
@@ -236,7 +236,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       && !creationProvenanceMatches(native, txHash, false)) {
       reject('invalid', 'native creation provenance names another transaction');
     }
-    const tx = await nodeCall('getTxByHash', { hash: txHash });
+    const tx = namedTx ?? await nodeCall('getTxByHash', { hash: txHash });
     if (!object(tx) || tx.status !== 'confirmed' || !integer(tx.blockNumber) || tx.blockNumber < 1) reject('indeterminate', 'transaction inclusion is not established');
     await requireRecordedResult(txHash, tx.blockNumber);
     const c = tx.content;
@@ -329,8 +329,55 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     return { status: 'present', artifact: clone(native.data), ...(native.metadata.artifactKind !== undefined ? { artifactKind: native.metadata.artifactKind } : {}), receipt, demosEvidence: evidence, evidenceMode: mode,...({networkBinding:clone(sourceCapability.transportBinding),finality:'not-established'}) };
   }
 
-  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, savedAgreement } = {}) {
-    const projection = signedProjection === undefined ? undefined : clone(signedProjection);
+  // The history supplies only a hash. It must be read to its end, unchanged, and hold one confirmed write of `address` to this program.
+  // Rows of other senders are listed there too and are skipped. Pages may be shorter than asked.
+  async function historyCreate(native, address) {
+    const page = async (start, limit) => {
+      const rows = await nodeCall('getTransactionHistory', { address, type: 'storageProgram', start, limit }, { maxBytes: 4 * 1024 * 1024 });
+      if (!Array.isArray(rows) || rows.length > limit) reject('indeterminate', 'malformed storage history page');
+      return rows;
+    };
+    const pageRows = 50, maxPages = 40;
+    let start = 0, more = true, newest, hash;
+    for (let read = 1; more && read <= maxPages; read++) {
+      const rows = await page(start, pageRows);
+      newest ??= rows[0]?.hash;
+      for (const row of rows) {
+        const c = row?.content, from = typeof c?.from === 'string' ? c.from.toLowerCase() : '';
+        if (EXACT_OWNER.test(from) && from !== address) continue;
+        if (typeof row?.hash !== 'string' || !HASH.test(row.hash)) reject('indeterminate', 'malformed history hash');
+        if (row.status === 'failed') continue;
+        const op = Array.isArray(c?.data) && c.data[1];
+        if (row.status !== 'confirmed' || c?.type !== 'storageProgram' || c.from !== address) reject('indeterminate', 'unproven writer history');
+        if (c.to !== native.storageAddress && op?.storageAddress !== native.storageAddress) continue;
+        if (hash || c.to !== op?.storageAddress || op?.operation !== 'CREATE_STORAGE_PROGRAM') reject('indeterminate', 'ambiguous program history');
+        hash = row.hash;
+      }
+      start += rows.length;
+      if (rows.length < pageRows || read === maxPages) more = (await page(start, 1)).length > 0;
+    }
+    if (more || !hash || (await page(0, 1))[0]?.hash !== newest) reject('indeterminate', 'missing or unstable CREATE');
+    return hash;
+  }
+
+  // The program found names its CREATE, or its writer's own history does. The caller restores the signed CREATE from exactly this answer.
+  async function foundCreate(native, address, searchable, signedCreateOf) {
+    const named = !searchable || Object.hasOwn(native, 'createdByTx') || Object.hasOwn(native, 'interactionTxs');
+    const hash = named ? native.createdByTx : await historyCreate(native, address);
+    if (named && (typeof hash !== 'string' || !HASH.test(hash) || !creationProvenanceMatches(native, hash, false)
+      || native.interactionTxs?.length !== 1)) reject('invalid', 'native provenance must name a single CREATE');
+    const tx = await nodeCall('getTxByHash', { hash });
+    const signed = await signedCreateOf(hash, signal, tx);
+    if (!signed || canonicalize(await nativeRead(native.storageAddress)) !== canonicalize(native)) reject('indeterminate', 'unverified or changed CREATE');
+    // Authenticate the exact row named by the node. History retains its independent transaction reread.
+    return { signed, namedTx: named ? tx : undefined };
+  }
+
+  async function read(logicalAddress, { expectedWriter, expectedArtifactKind, expectedDeliveryBinding, signedProjection, signedCreateOf, savedAgreement } = {}) {
+    if (signedCreateOf !== undefined && (typeof signedCreateOf !== 'function' || signedProjection !== undefined)) {
+      reject('invalid', 'signedCreateOf must be a function supplied without signedProjection');
+    }
+    let projection = signedProjection === undefined ? undefined : clone(signedProjection);
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const projectedTo = typeof projection?.content?.to === 'string' && NATIVE_ADDRESS.test(projection.content.to) ? projection.content.to : undefined;
     const authenticatedRecord = async (native, saved, agreement = savedAgreement) => {
@@ -338,17 +385,23 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       // wallet-adopted record uses its exact retained authorization message.
       // Fixture/default reads keep their historical rich-projection path.
       const embedded = saved?.authorizationProfile === 'embedded-storage-anchor-create';
+      // The node chose a found CREATE, so it is authenticated but not pinned.
+      // Only a check record whose program carries neither provenance field is looked up in its writer's own history.
+      const vet = expectedArtifactKind === 'CompositeVerificationRecord';
+      const recovered = signedCreateOf ? await foundCreate(native, addressForClaim(expectedWriter), vet && !saved, signedCreateOf) : undefined;
+      if (recovered) projection = recovered.signed;
       const expectedHash = projection !== undefined ? projection?.hash
         : embedded ? saved.authorizationMessage
         : native.createdByTx;
-      const pinned = projection !== undefined || embedded;
-      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, agreement);
+      const pinned = (projection !== undefined && !signedCreateOf) || embedded;
+      const record = await authenticate(logicalAddress, expectedWriter, native, expectedHash, saved, projection, pinned, agreement, recovered?.namedTx);
       // The metadata now equals the authenticated CREATE's: another kind or
       // delivery scope there is the writer's contradiction, when the caller
       // pinned that CREATE (a node-chosen one is refused unmarked).
       const mark = pinned ? contradict : (message) => reject('invalid', message);
       if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) mark('native readback binds another artifact kind');
       if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) mark('native readback binds another delivery scope');
+      if (recovered && vet && record.receipt.contentHash !== contentHash(record.artifact)) reject('invalid', 'Vet CREATE binds another content hash');
       return record;
     };
     // A signed Agreement matching the wallet's plan names exactly one address. Before adoption the signature comes from dispatch history.
@@ -373,11 +426,13 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     // A known program is authenticated before the search for others, so a deadline in that search cannot discard it. Its record, or
     // the refusal, is the answer only after the search.
     let known;
-    const { program: native, lookup } = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
+    const { program: native, complete, lookup } = await resolve(logicalAddress, expectedWriter, [projectedTo], async (own) => {
       known = authenticateListed(own);
       await known.catch(() => {});
     });
     if (!native) return { status: 'absent', evidenceMode: mode, connectionId: lookup.connectionId };
+    // For a node-selected CREATE, an unreadable namesake could be a second program of the same writer.
+    if (signedCreateOf && !complete) reject('indeterminate', 'peer program ownership is not fully established');
     return known ?? authenticateListed(native);
   }
 
@@ -761,6 +816,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         return descriptor(current);
       }
       if (current.stage !== 'handoff-issued' || current.authorizationProfile !== 'embedded-storage-anchor-create' || current.authorizedTransaction) reject('authorization-required', 'only an unauthorized issued handoff can be retired');
+      if (current.artifactKind === 'CompositeVerificationRecord' && !(refusedInCall && requireRow && keyCallRow)) {
+        reject('authorization-required', 'A buyer check needs the live refusal and its wallet row.');
+      }
       if (await provesUnsigned(clone(current)) !== true) reject('authorization-required', 'a signed wallet record may exist for this handoff');
       const row = await keyCallRow?.read(current);
       if ((requireRow && row !== 'never-called') || ['called', 'unknown'].includes(row)) reject('authorization-required', 'the key may have been called for this handoff');
