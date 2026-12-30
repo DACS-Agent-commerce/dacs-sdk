@@ -140,7 +140,8 @@ function demosNode(now = () => NOW, payer = key(12)) {
   // The buyer's native DEM transfer.
   const pay = ({ from, to, amountOs }, change) => {
     const nonce=(nonces.get(from)??0)+1;nonces.set(from,nonce);
-    const content = { type: 'native', from, from_ed25519_address: from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: NOW,
+    const content = { type: 'native', from, to, amount: amountOs, data: ['native', { nativeOperation: 'send', args: [to, amountOs] }], nonce, timestamp: NOW,
+      transaction_fee: { network_fee: '1000000000', rpc_fee: '0', additional_fee: '0', rpc_address: null }, from_ed25519_address: from,
       gcr_edits: nativeSendEdits({ payer: from, payee: to, amount: amountOs }) };
     change?.(content);
     const hash = core.sha256Hex(JSON.stringify(content));
