@@ -29,7 +29,7 @@ import {
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
-import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
+import { deliveryBlockIsInOrder, deliveryReadsAgree, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
 import {
   isSellerFulfilmentHandoff,
   isValidSellerReceiptClaim,
@@ -266,6 +266,8 @@ export type SellerDeliveryReconciliation =
        * not the seller's clock.
        */
       blockNumber?: number;
+      /** Content hash of the record in that block. `resolveDelivery` must name the same block, time and hash. */
+      contentHash?: string;
     }
   | {
       status: "failed";
@@ -1445,7 +1447,8 @@ function sessionRecordViolation(
   const expectedPaymentAddress =
     `dacs4:payment:${authorization.jobId}:${logicalAddressSegment(authorization.railId)}:${authorization.phaseIndex}`;
   if (!paymentStep || !paymentEntry ||
-      (paymentEntry.invokedAt as number) < authorization.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        paymentEntry.invokedAt as number, authorization.commitment.finalizedAt) ||
       paymentStep.kind !== authorization.evidenceInput.phase ||
       paymentStep.parameters?.rail !== authorization.railId || !isRecord(paymentResult) ||
       !exact(paymentResult.txRefs, authorization.evidenceInput.paymentTxRefs) ||
@@ -1676,7 +1679,8 @@ export function sellerFulfilmentAuditSourceViolation(
       agreement.commitment.recordContentHash !== authorization.commitment.contentHash ||
       agreement.commitment.finalizedAt !== authorization.commitment.finalizedAt ||
       agreement.commitment.signer !== authorization.commitment.signer ||
-      authorization.evidenceInput.observedAt < agreement.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        authorization.evidenceInput.observedAt, agreement.commitment.finalizedAt) ||
       !pinsEqual(agreement.listingPin, authorization.listingRef)) {
     return "Agreement does not bind the exact authorization and finalized commitment";
   }
@@ -3026,9 +3030,10 @@ async function reconcile(
       return { status: "indeterminate", reason: "delivery reconciler returned an invalid result" };
     }
     if (result.status === "complete" &&
-        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt", "blockNumber"]) &&
+        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt", "blockNumber", "contentHash"]) &&
         isNonEmpty(result.reconciliationId) &&
         isSafeUint(result.observedAt) &&
+        (result.contentHash === undefined || isNonEmpty(result.contentHash)) &&
         (result.blockNumber === undefined || isSafeUint(result.blockNumber))) {
       return result as unknown as SellerDeliveryReconciliation;
     }
@@ -3230,7 +3235,8 @@ async function runFulfilmentCoreInner(
       agreement.commitment.recordContentHash !== authorization.commitment.contentHash ||
       agreement.commitment.finalizedAt !== authorization.commitment.finalizedAt ||
       agreement.commitment.signer !== authorization.commitment.signer ||
-      authorization.evidenceInput.observedAt < agreement.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        authorization.evidenceInput.observedAt, agreement.commitment.finalizedAt) ||
       !isSafeUint(agreement.commitment.finalizedAt)) {
     return rejected("agreement-commitment-mismatch", "agreement is not the exact finalized payee-bound artifact");
   }
@@ -4371,6 +4377,21 @@ async function runFulfilmentCoreInner(
       } catch {
         return indeterminate("delivery-resolution-pending", [
           "delivery resolver returned a non-cloneable verified value",
+        ], {
+          fulfilmentId: id,
+          safeToRetryDelivery: false,
+          recovery: {
+            action: "reconcile-delivery",
+            reconciliationId: reconciliation.reconciliationId,
+          },
+        });
+      }
+      if (!deliveryReadsAgree(
+        reconciliation,
+        isRecord(deliveryValue) ? deliveryValue.anchorReceipt : undefined,
+      )) {
+        return indeterminate("delivery-reads-differ", [
+          "the two reads of the delivery name another block, block time or content",
         ], {
           fulfilmentId: id,
           safeToRetryDelivery: false,

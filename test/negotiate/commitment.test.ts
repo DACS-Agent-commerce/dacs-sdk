@@ -381,6 +381,11 @@ function finalityRecord(
   return result.record;
 }
 
+function unsignedRecord(result: Parameters<typeof finalityRecord>[0]) {
+  const { signature: _signature, ...unsigned } = finalityRecord(result);
+  return unsigned;
+}
+
 describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
   test("emits the new record and derives committedAt only from the finalized receipt", async () => {
     const fixture = await agreementFixture();
@@ -614,6 +619,26 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
     expect(submits).toBe(0);
   });
 
+  test("requires the same Agreement hash when resuming the same jobId", async () => {
+    const fixture = await agreementFixture();
+    const first = await commitFixedPriceAgreement(commitmentInput(fixture), provider(), verifySignature);
+    const unsigned = unsignedRecord(first);
+    const other = await signComponentArtifact(
+      { ...unsigned, agreementHash: "a".repeat(64) },
+      FINALITY_COMMITMENT_SEPARATOR,
+      {
+        algorithm: "ed25519",
+        signer: ORCHESTRATOR,
+        sign: (bytes) => ed25519Sign(bytes, privateKeyFromSeed(ORCHESTRATOR_SEED)),
+      },
+    );
+    let submits = 0;
+    await expect(commitFixedPriceAgreement(
+      commitmentInput(fixture), provider({ present: anchored(other), onSubmit: () => { submits++; } }), verifySignature,
+    )).rejects.toThrow(/binds different .*session content/);
+    expect(submits).toBe(0);
+  });
+
   test("rejects a validly signed resumed record with buyer and seller positions swapped", async () => {
     const fixture = await agreementFixture();
     const first = await commitFixedPriceAgreement(
@@ -621,7 +646,7 @@ describe("DACS-3 §8.6 finalized fixed-price commitment", () => {
       provider(),
       verifySignature,
     );
-    const { signature: _signature, ...unsigned } = finalityRecord(first);
+    const unsigned = unsignedRecord(first);
     const swapped = await signComponentArtifact(
       { ...unsigned, parties: [SELLER, BUYER] },
       FINALITY_COMMITMENT_SEPARATOR,

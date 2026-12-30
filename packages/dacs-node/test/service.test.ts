@@ -938,6 +938,52 @@ describe("authority-separated live role services", () => {
     });
   });
 
+  it.each([
+    ["payment-before-finalized-commitment", true, "actor-audit-final"],
+    ["payment-before-finalized-commitment", false, undefined],
+    ["payment-amount-mismatch", true, undefined],
+  ] as const)("checks a payment stopped with %s at most once more after a restart (now valid: %s)",
+    async (reasonCode, nowValid, milestone) => {
+      const directory = root();
+      let database = await open(directory, "seller");
+      const stopped = (): FixedPriceX402TrackOperation => vi.fn(async ({ fence }) => {
+        await fence.assertCurrent();
+        return { status: "operator-action" as const, reasonCode };
+      });
+      const before = stopped();
+      const first = remember(createDacsSellerServiceV1(options("seller", database, undefined, {
+        createOperations: () => ({ ...operations("seller"), payment: before }),
+      })));
+      await first.start();
+      await first.startOrder(order("seller"));
+      await first.runOnce();
+      await first.runOnce();
+      expect(before).toHaveBeenCalledTimes(1);
+      await first.stop();
+      services.splice(services.indexOf(first), 1);
+      database.close();
+      databases.splice(databases.indexOf(database), 1);
+
+      database = await open(directory, "seller");
+      const payment = nowValid ? vi.fn(finalOperation("payment")) : stopped();
+      const delivery = vi.fn(finalOperation("delivery"));
+      const second = remember(createDacsSellerServiceV1(options("seller", database, undefined, {
+        createOperations: () => ({ ...operations("seller"), payment, delivery }),
+      })));
+      await second.start();
+      await second.runOnce();
+      await second.runOnce();
+      const reopened = reasonCode === "payment-before-finalized-commitment";
+      expect(payment).toHaveBeenCalledTimes(reopened ? 1 : 0);
+      expect(delivery).toHaveBeenCalledTimes(milestone === undefined ? 0 : 1);
+      const status = await second.getOrderStatus(JOB_ID);
+      if (milestone === undefined) {
+        expect(status).toMatchObject({ attention: { required: true } });
+      } else {
+        expect(status).toMatchObject({ milestone, attention: { required: false } });
+      }
+    });
+
   it("degrades health when the event sink fails without stopping commerce work", async () => {
     const database = await open(root(), "buyer");
     const service = remember(createDacsBuyerServiceV1(options("buyer", database,

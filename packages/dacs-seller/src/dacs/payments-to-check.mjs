@@ -14,13 +14,16 @@ import { initHistory } from './effect-history.mjs';
 export const PAYMENTS_TO_CHECK_DIRECTORY = 'payments-to-check';
 /** The payment intake's reason for an included transfer whose amount cannot be read. */
 export const AMOUNT_UNREADABLE = 'demos-amount-unreadable';
+/** The fulfilment's code for a paid order whose two reads of the sent delivery name different blocks or bytes. */
+export const DELIVERY_READS_DIFFER = 'delivery-reads-differ';
 /**
  * The intake's reasons, and the late report's, for a transfer that can be money this seller has or will have to settle by hand: an
  * unreadable amount or signature form, an inclusion after the deadline or the session's end or before the commitment, another amount,
- * another payer than the buyer (a second wallet), or a delivery missing from the restored journal.
+ * another payer than the buyer (a second wallet), or a delivery missing from the restored journal. The last one is a verified payment
+ * whose order stays open until the reads of its delivery agree.
  */
 export const PAYMENT_REVIEW_CODES = new Set([AMOUNT_UNREADABLE, 'demos-hash-only-signature', 'payment-after-deadline', 'payment-before-finalized-commitment',
-  'payment-amount-mismatch', 'demos-transfer-party-or-identity-mismatch', 'late_payment_after_end', 'delivery-record-missing']);
+  'payment-amount-mismatch', 'demos-transfer-party-or-identity-mismatch', 'late_payment_after_end', 'delivery-record-missing', DELIVERY_READS_DIFFER]);
 /** The most payments one order's record holds; one reported after that is not kept. */
 export const PAYMENTS_PER_ORDER = 8;
 

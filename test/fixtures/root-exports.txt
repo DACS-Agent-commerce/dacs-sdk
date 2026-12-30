@@ -1765,6 +1765,7 @@ value paymentEvidenceAnchorCompletionHash
 value paymentEvidenceAnchorRequestHash
 value paymentEvidenceHandshakeScopeHash
 value paymentEvidenceHandshakeViolation
+value paymentTimeIsInOrder
 value persistRatingPhaseHandoffDurably
 value pinSessionRecipeRegistrySnapshot
 value pinSessionRecipeSelection

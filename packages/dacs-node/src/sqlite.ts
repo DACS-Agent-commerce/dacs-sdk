@@ -385,6 +385,11 @@ export interface DacsNodeSqliteDatabase {
   createLiveCoordinatorStore(
     role: FixedPriceX402CoordinatorRole,
   ): FixedPriceX402CoordinatorStore;
+  /**
+   * Lets a seller's x402 payment check run again where it stopped on the order of commitment and payment.
+   * The full check decides again on the payment that is already settled; nothing is paid or claimed here.
+   */
+  recheckStoppedX402PaymentsV1(): Promise<number>;
   createPayDemCoordinatorStore(
     role: FixedPriceX402CoordinatorRole,
   ): FixedPricePayDemCoordinatorStore;
@@ -4555,6 +4560,30 @@ class DacsNodeSqliteDatabaseImpl implements DacsNodeSqliteDatabase {
       );
     }
     return this.createCoordinatorStore("live-x402", role);
+  }
+
+  async recheckStoppedX402PaymentsV1(): Promise<number> {
+    const reason = "payment-before-finalized-commitment";
+    const store = this.createLiveCoordinatorStore("seller");
+    const stopped = this.database.prepare(`
+      SELECT job_id FROM dacs_coordinator_tracks
+      WHERE profile = 'live-x402' AND role = 'seller' AND track = 'payment'
+        AND state = 'operator-action'
+      ORDER BY job_id
+    `).all() as readonly { job_id: string }[];
+    let reopened = 0;
+    for (const { job_id: jobId } of stopped) {
+      const loaded = await store.load("seller", jobId);
+      if (loaded.status !== "ok") continue;
+      const { bindingHash, localBindingHash, tracks: { payment } } = loaded.record;
+      if (payment?.state !== "operator-action" || payment.reasonCode !== reason) continue;
+      const written = await store.requeue({
+        role: "seller", jobId, bindingHash, localBindingHash, track: "payment",
+        operatorReasonCode: reason,
+      });
+      if (written.status === "recorded") reopened += 1;
+    }
+    return reopened;
   }
 
   createPayDemCoordinatorStore(

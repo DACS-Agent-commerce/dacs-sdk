@@ -1330,6 +1330,10 @@ export function createDacsLiveRoleServiceV1(
             ? {} : { requestTimeoutMs: options.server.requestTimeoutMs }),
           handleNonTransportRequest: auxiliaryRequest,
         });
+        // Once per start, so a payment that is refused again stays with the operator.
+        if (role === "seller" && x402Operations !== undefined) {
+          await database.recheckStoppedX402PaymentsV1();
+        }
         await runOnce({ signal: workerAbort.signal });
         lifecycle = "running";
         schedule();

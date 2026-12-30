@@ -66,7 +66,7 @@ import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { agreementInput, agreementTerms, commitmentReader, commitmentSession, commitmentVerifier, contributionVerifier, deliverableAddress, deliveryEvidenceAddress, ed25519Deps, listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { receiptFeeCeilingsConfig } from './receipt-fee-ceilings.mjs';
 import { canContinueCreate, continueJobCreate, continuingPayment } from '../devnet-demo/job-create-continuation.mjs';
-import { PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
+import { DELIVERY_READS_DIFFER, PAYMENT_REVIEW_CODES, PAYMENTS_TO_CHECK_DIRECTORY, recordPaymentToCheck, removePaymentsToCheck } from './payments-to-check.mjs';
 import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
@@ -2474,6 +2474,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     } catch { return false; }
   }
 
+  const readsDiffered = (session) => session.deliveryHold?.result?.code === DELIVERY_READS_DIFFER;
   async function advanceAuthenticatedNativeDelivery(session, work, read) {
     if (!deliveryContext) return nativeEvidenceResponse(work, 'held-missing-consumed-v2-fulfilment-and-Vet-audit');
     if (nativeDelivery && session.deliveryReady) return readPersistedNativeDelivery(session, work, read);
@@ -2492,6 +2493,10 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     if (delivery.status !== 'delivery-ready') {
       session.deliveryHold = { reason: delivery.reason, ...(delivery.result ? { result: structuredClone(delivery.result) } : {}) };
       persist(session);
+      // Listed for the operator until the reads agree. The order stays paid and open, and the next ask reads the same delivery again.
+      if (delivery.result?.code === DELIVERY_READS_DIFFER) {
+        await updatePaymentsToCheck(session.jobId, (directory) => recordPaymentToCheck({ directory, jobId: session.jobId, txHash: work.txHash, at: now(), code: DELIVERY_READS_DIFFER }));
+      }
       if (nativeDelivery && delivery.result?.code === 'delivery-submission-ambiguous' &&
           delivery.result.safeToRetryDelivery === false && delivery.result.recovery?.action === 'reconcile-delivery' && !await deliverableAskUnanswered(session, work, delivery.result)) {
         throw new SellerAgentError('native_delivery_reconciliation_required', 'the original Deliverable CREATE outcome requires authenticated read-only reconciliation', 503);
@@ -2507,6 +2512,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId), substrate: 'source-native-one-node-delivery' } : { substrate: 'loopback-sr2-fixture' }) };
     session.stage = 'delivery-ready';
     persist(session);
+    if (readsDiffered(session)) await updatePaymentsToCheck(session.jobId, (directory) => removePaymentsToCheck({ directory, jobId: session.jobId, txHash: work.txHash }));
     return finishDeliveryEvidence(session, work, result.artifact.anchoredValue, { status: 'delivery-ready', fulfilmentId: result.fulfilmentId, logicalAddress: result.logicalAddress,
       contentHash: deliveredHash, anchorReceipt: result.anchorReceipt, evidenceHash: result.evidenceHash,
       ...(nativeDelivery ? { deliveryBinding: nativeDeliveryBinding(session, result.artifact.anchoredValue, result.fulfilmentId) } : {}),
@@ -2914,7 +2920,8 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
       work = started.work;
     }
     // The checkpoint holds the verified payment. It is saved first, so a stop in between leaves the removal to the next ask.
-    await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
+    // A payment listed because its delivery's reads differ stays listed until they agree.
+    if (session.deliveryReady || !readsDiffered(session)) await updatePaymentsToCheck(jobId, (directory) => removePaymentsToCheck({ directory, jobId, txHash: hash }));
     // A retained delivery is not a shortcut: the payment evidence it rests on is
     // authenticated again below, and advanceAuthenticatedNativeDelivery then
     // reads the Deliverable back.

@@ -1771,16 +1771,172 @@ describe("runDurableFulfilmentCore on repaired #120", () => {
       const h = durableHarness(undefined, { authorization });
       const signed = vi.spyOn(h.deps.auditSourceCommitmentSigner!, "sign");
       let reads = 0;
+      let named: Block = first;
       h.deps.reconcileDelivery = async () => {
         reads += 1;
-        return reads === 1
-          ? { status: "absent", reason: "authoritative absence" }
-          : { status: "complete", reconciliationId, ...(reads === 2 ? first : later) };
+        if (reads === 1) return { status: "absent", reason: "authoritative absence" };
+        named = reads === 2 ? first : later;
+        return { status: "complete", reconciliationId, ...named };
+      };
+      // The second read names the block of the first one, as one unchanged chain does.
+      const resolveDelivery = h.deps.resolveDelivery;
+      h.deps.resolveDelivery = async (input) => {
+        const read = structuredClone(await resolveDelivery(input));
+        if (read.status === "verified" && named.blockNumber !== undefined) {
+          (read.value as { anchorReceipt: AnchorReceipt }).anchorReceipt.blockRef = {
+            id: `block:${named.blockNumber}`, height: String(named.blockNumber), timestamp: named.observedAt,
+          };
+        }
+        return read;
       };
       const run = (workerId = "worker-a") =>
         runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
       return { h, run, signed };
     }
+
+    const JOB = "01J8ME0SXKQ4T9V2RC5HJ6WX7D";
+    const BLOCK = { blockNumber: 111, observedAt: NOW - 1_000 };
+    const RAILS = [["DEM", () => demPaymentAuthorization(PAYMENT_BLOCK)], ["x402", paymentAuthorization]] as const;
+    const savedKeys = async (h: ReturnType<typeof blockHarness>["h"]) => {
+      const session = await h.store.load(JOB);
+      if (session.status !== "ok") throw new Error("session missing");
+      return session.record.checkpoints.map(({ key, stage }) => `${key} ${stage}`);
+    };
+    /** Changes the receipt of the second read, and passes the content hash of the record on with the first read. */
+    function secondRead(h: ReturnType<typeof blockHarness>["h"], change: { edit?: (receipt: AnchorReceipt) => void }) {
+      const { reconcileDelivery, resolveDelivery } = h.deps;
+      const contentHashOfRecord = async () => {
+        const read = await resolveDelivery({} as never);
+        if (read.status !== "verified") throw new Error("fixture");
+        return (read.value as { anchorReceipt: AnchorReceipt }).anchorReceipt.contentHash;
+      };
+      h.deps.reconcileDelivery = async (input) => {
+        const read = await reconcileDelivery(input);
+        return read.status === "complete" ? { ...read, contentHash: await contentHashOfRecord() } : read;
+      };
+      h.deps.resolveDelivery = async (input) => {
+        const read = structuredClone(await resolveDelivery(input));
+        if (read.status === "verified") change.edit?.((read.value as { anchorReceipt: AnchorReceipt }).anchorReceipt);
+        return read;
+      };
+    }
+
+    describe.each(RAILS)("read twice, paid in %s", (_rail, authorization) => {
+      test.each<[string, (receipt: AnchorReceipt) => void, string?]>([
+        ["another block number", (receipt) => { receipt.blockRef!.height = "112"; }],
+        ["another block time", (receipt) => { receipt.blockRef!.timestamp! += 1; }],
+        ["another content hash", (receipt) => { receipt.contentHash = "e".repeat(64); }],
+        ["no block number", (receipt) => { delete receipt.blockRef!.height; }],
+        // An included receipt without its block is no receipt, so it is refused before the comparison.
+        ["no block", (receipt) => { delete receipt.blockRef; }, "delivery-resolution-pending"],
+      ])("signs and saves nothing while the second read names %s, then finishes once", async (_label, edit, code) => {
+        const { h, run, signed } = blockHarness(BLOCK, { authorization: authorization() });
+        const change: { edit?: (receipt: AnchorReceipt) => void } = { edit };
+        secondRead(h, change);
+        for (const worker of ["worker-a", "worker-b", "worker-c"]) {
+          expect(await run(worker)).toMatchObject({
+            decision: "indeterminate", code: code ?? "delivery-reads-differ", safeToRetryDelivery: false,
+          });
+        }
+        expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 0, final: 0 });
+        expect((await savedKeys(h)).filter((key) => /delivery-re|evidence/.test(key))).toEqual([]);
+        delete change.edit;
+        const result = await run("worker-d");
+        if (result.decision !== "completed") throw new Error(JSON.stringify(result));
+        expect(result.evidence.observedAt).toBe(BLOCK.observedAt);
+        expect((await run("worker-e")).decision).toBe("completed");
+        expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+        expect(signed).toHaveBeenCalledTimes(1);
+      });
+
+      test("reads both again when a run stops between them", async () => {
+        const { h, run, signed } = blockHarness({ ...BLOCK, blockNumber: 112 }, { later: BLOCK, authorization: authorization() });
+        const { resolveDelivery } = h.deps;
+        h.deps.resolveDelivery = async () => { throw new Error("stopped"); };
+        expect((await run()).decision).toBe("indeterminate");
+        expect((await savedKeys(h)).filter((key) => key.includes("delivery-re"))).toEqual([]);
+        h.deps.resolveDelivery = resolveDelivery;
+        expect((await run("worker-b")).decision).toBe("completed");
+        expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+        expect(signed).toHaveBeenCalledTimes(1);
+      });
+
+      /** Leaves the record of an earlier version: only a first read is saved, and it names a block the chain does not keep. */
+      async function savedWrongFirstRead() {
+        const world = blockHarness({ blockNumber: 112, observedAt: NOW }, { later: BLOCK, authorization: authorization() });
+        const { claimCheckpoint } = world.h.store;
+        world.h.store.claimCheckpoint = async (input) => {
+          if (input.key === sellerFulfilmentCheckpointKey.deliveryReadback(2)) throw new Error("stopped");
+          return claimCheckpoint(input);
+        };
+        expect((await world.run()).decision).toBe("indeterminate");
+        world.h.store.claimCheckpoint = claimCheckpoint;
+        expect(await savedKeys(world.h)).toContain(`${sellerFulfilmentCheckpointKey.deliveryReconciliation(2)} outcome`);
+        return world;
+      }
+
+      test("finishes an order saved with a wrong first read, without a second write", async () => {
+        const { h, run, signed } = await savedWrongFirstRead();
+        // The chain now answers alike, and only the saved read is wrong.
+        const { resolveDelivery } = h.deps;
+        h.deps.resolveDelivery = async (input) => {
+          const read = structuredClone(await resolveDelivery(input));
+          if (read.status === "verified") {
+            (read.value as { anchorReceipt: AnchorReceipt }).anchorReceipt.blockRef =
+              { id: "block:111", height: "111", timestamp: BLOCK.observedAt };
+          }
+          return read;
+        };
+        expect(await run("worker-b")).toMatchObject({ decision: "indeterminate", code: "delivery-reads-differ" });
+        expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 0, final: 0 });
+        const result = await run("worker-c");
+        if (result.decision !== "completed") throw new Error(JSON.stringify(result));
+        expect(result.evidence.observedAt).toBe(BLOCK.observedAt);
+        expect(h.counts).toEqual({ payload: 0, delivery: 1, evidence: 1, final: 1 });
+        expect(signed).toHaveBeenCalledTimes(1);
+        const session = await h.store.load(JOB);
+        if (session.status !== "ok") throw new Error("session missing");
+        await expect(projectDurableSellerAuditPending({
+          record: session.record,
+          verifiedAgreement: h.fixture.agreement,
+          verifiedListing: h.fixture.listing,
+          expectedDeliveryWriter: { role: "seller", primaryClaim: SELLER },
+          verifyEvidenceSignature: h.deps.verifyEvidenceSignature,
+          verifyAuditSourceCommitmentSignature: h.deps.verifyAuditSourceCommitmentSignature,
+          verifyAnchorReceipt: h.deps.verifyAnchorReceipt,
+        })).resolves.toBeDefined();
+      });
+
+      test("replaces no first read once another run saved signed evidence", async () => {
+        const { h, run } = await savedWrongFirstRead();
+        const { resolveDelivery } = h.deps;
+        h.deps.resolveDelivery = async (input) => {
+          const read = structuredClone(await resolveDelivery(input));
+          if (read.status === "verified") {
+            (read.value as { anchorReceipt: AnchorReceipt }).anchorReceipt.blockRef =
+              { id: "block:111", height: "111", timestamp: BLOCK.observedAt };
+          }
+          return read;
+        };
+        const corrected = sellerFulfilmentCheckpointKey.deliveryReconciliationCorrected(2);
+        const { transition } = h.store;
+        const answers: unknown[] = [];
+        h.store.transition = async (input) => {
+          if (input.checkpoint?.key !== corrected) return transition(input);
+          const evidence = await h.store.claimCheckpoint({
+            jobId: JOB, key: sellerFulfilmentCheckpointKey.evidencePublication(2),
+            data: { intentGeneration: input.leaseToken!.generation }, leaseToken: input.leaseToken!, now: input.now,
+          });
+          expect(evidence.ok).toBe(true);
+          const answer = await transition(input);
+          answers.push(answer.ok ? "written" : answer.reason);
+          return answer;
+        };
+        expect((await run("worker-b")).decision).toBe("indeterminate");
+        expect(answers).toEqual(["revision-mismatch"]);
+        expect((await savedKeys(h)).some((key) => key.startsWith(corrected))).toBe(false);
+      });
+    });
 
     test.each([
       ["stamped 400 ms before the seller's check", { blockNumber: 111, observedAt: NOW - 400 }],
