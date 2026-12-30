@@ -488,6 +488,67 @@ describe("strict DACS-2 composite verification closure", () => {
     });
   });
 
+  async function selectorReplay(source: "proof" | "presence") {
+    const f = await fixture();
+    const short = { ...f.expectedResult.requirement, maxAge: 1 };
+    const long = { ...short, maxAge: 2 };
+    const other = "lei:5493001KJTIIGC8Y1R12";
+    const selected: CompositeBundleRequirement = {
+      requirementVersion: "1",
+      primaryClaimSelector: "domain",
+      required: source === "presence" ? [{ scheme: "domain", verificationRequired: false }] : [],
+      oneOf: [[short, long, { scheme: "lei", verificationRequired: false }]],
+    };
+    const bundle: IdentityBundle = {
+      bundleVersion: "1",
+      presentedBy: PARTY,
+      presentedAt: NOW,
+      claims: [
+        source === "proof" ? { ref: PARTY, verifiedBy: f.ref } : { ref: PARTY },
+        { ref: other },
+      ],
+      presentation: {
+        kind: "per-claim",
+        signatures: [{ ref: VERIFIER, signature: "authenticated-in-test" }],
+      },
+    };
+    const bundleHash = identityBundleHash(bundle);
+    const record = await withRecord(f.record, {
+      bundleHash,
+      requirementHash: sha256Hex(canonicalize(selected)),
+      dealSpecific: source === "proof" ? [f.ref] : [],
+    });
+    const expected: CompositeVerificationExpectations = {
+      ...f.expected,
+      bundleHash,
+      requirement: selected,
+      dealSpecific: source === "proof" ? [{ ...f.expectedResult, requirement: short }] : [],
+      presence: { bundle, sessionRecipeRegistrySnapshotHash: sha256Hex(canonicalize([f.recipe])) },
+    };
+    return (ageMs: number) => verifyCompositeVerificationRecord(record, expected, {
+      ...f.deps,
+      nowMs: () => f.result.verifiedAt + ageMs,
+      isSessionRecipeRegistrySnapshotAuthenticated: () => true,
+      verifyIdentityPresentation: () => true,
+      isPresentedClaimControlled: ({ claim }) => claim.ref === PARTY,
+    });
+  }
+
+  test("a shared primary proof qualifies through the last applicable maxAge", async () => {
+    const replay = await selectorReplay("proof");
+    await expect(replay(2_000)).resolves.toMatchObject({ status: "valid", record: { overallDecision: "pass" } });
+    await expect(replay(2_001)).resolves.toMatchObject({
+      status: "invalid",
+      code: "aggregation-mismatch",
+      detail: "record=pass; recomputed=fail",
+    });
+  });
+
+  test("a controlled primary presence claim qualifies when another scheme passes the group by presence", async () => {
+    const replay = await selectorReplay("presence");
+    await expect(replay(2_001)).resolves.toMatchObject({ status: "valid", record: { overallDecision: "pass" } });
+  });
+
   test("snapshots the composite before any asynchronous verifier callback", async () => {
     const f = await fixture();
     const wrongJob = await withRecord(f.record, {
@@ -1564,6 +1625,73 @@ describe("strict DACS-2 composite verification closure", () => {
       status: "invalid",
       code: "aggregation-mismatch",
     });
+  });
+
+  test.each([
+    { check: "absent", matches: undefined },
+    { check: "refusing", matches: false },
+    { check: "permissive", matches: true },
+  ])("checks signed records at and beyond maxAge with the parameter check $check", async ({ matches }) => {
+    const f = await fixture();
+    const member = { ...requirement.required[0]!, maxAge: 1, parameters: { active: true } };
+    const timed = { ...requirement, required: [member] };
+    const expected = {
+      ...f.expected, requirement: timed, dealSpecific: [{ ...f.expectedResult, requirement: member }],
+    };
+    const parameterError = matches === true ? null : {
+      status: matches === undefined ? "unresolved" : "invalid", code: "requirement-parameters",
+    };
+    for (const [overallDecision, age, answer] of [
+      ["pass", 1_000, parameterError ?? { status: "valid", record: { overallDecision: "pass" } }],
+      ["pass", 2_000, parameterError ?? { status: "invalid", code: "verify-result-stale" }],
+      ["fail", 1_000, parameterError ?? { status: "invalid", code: "aggregation-mismatch" }],
+      ["fail", 2_000, { status: "valid", record: { overallDecision: "fail" }, dealSpecific: [f.result] }],
+    ] as const) {
+      const generatedAt = f.result.verifiedAt + age;
+      const record = await withRecord(f.record, {
+        requirementHash: sha256Hex(canonicalize(timed)), overallDecision, generatedAt,
+      });
+      let calls = 0;
+      const actual = await verifyCompositeVerificationRecord(record, expected, {
+        ...f.deps,
+        nowMs: () => generatedAt + (overallDecision === "fail" ? 1_000 : 0),
+        ...(matches === undefined ? {} : {
+          verifyRequirementParameters: () => {
+            calls += 1;
+            return matches;
+          },
+        }),
+      });
+      expect(actual).toMatchObject(answer);
+      const excluded = overallDecision === "fail" && age === 2_000;
+      expect(calls).toBe(matches === undefined || excluded ? 0 : 1);
+    }
+  });
+
+  test("checks parameters only for current members of a shared result in a failed record", async () => {
+    const f = await fixture();
+    const short = { ...requirement.required[0]!, maxAge: 1, parameters: { active: true } };
+    const long = { ...short, maxAge: 7_200 };
+    const timed = { ...requirement, required: [short, long] };
+    for (const [age, checked] of [[2_000, [long.maxAge]], [3_600_001, []]] as const) {
+      const generatedAt = f.result.verifiedAt + age;
+      const record = await withRecord(f.record, {
+        requirementHash: sha256Hex(canonicalize(timed)), overallDecision: "fail", generatedAt,
+      });
+      const calls: number[] = [];
+      const actual = await verifyCompositeVerificationRecord(record, {
+        ...f.expected, requirement: timed, dealSpecific: [{ ...f.expectedResult, requirement: short }],
+      }, {
+        ...f.deps,
+        nowMs: () => generatedAt,
+        verifyRequirementParameters: ({ expected }) => {
+          calls.push(expected.requirement.maxAge!);
+          return true;
+        },
+      });
+      expect(calls).toEqual(checked);
+      expect(actual).toMatchObject({ status: "valid", record: { overallDecision: "fail" } });
+    }
   });
 
   test("requires exact re-verification of ClaimRequirement parameters", async () => {
