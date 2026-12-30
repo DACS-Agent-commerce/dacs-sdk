@@ -131,7 +131,6 @@ for (const fault of ['missing domain', 'missing chain id', 'changed domain']) {
     assert.deepEqual([w.takes.length, w.counts.inSign, w.node.broadcasts.length], [1, 0, 0]);
     const row = await w.journal.get(w.takes[0]);
     assert.equal(row.stage, 'key-closed');
-    assert.equal(row.reason, 'key-never-called');
   });
 }
 

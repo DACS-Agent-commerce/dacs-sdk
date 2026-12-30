@@ -58,7 +58,9 @@ async function payment(source, number, to, coordinates) {
 
 // A scripted provider uses the actual paid gate, both journal protocols and a counting transaction key.
 async function prepare(w, kind, number = 1) {
-  const { journal } = w, native = kind === 'payment', store = createWalletLaneView({ journal });
+  const { journal } = w, native = kind === 'payment', lanes = createWalletLaneView({ journal });
+  // The desktop buyer hands over only these three methods, each a function of its own.
+  const store = w.forwarding ? { get: key => lanes.get(key), put: (key, row) => lanes.put(key, row), withWalletLock: (key, work) => lanes.withWalletLock(key, work) } : lanes;
   const to = native ? '0x' + String(number + 1).repeat(64) : 'stor-' + String(number).repeat(40);
   const run = { early: [], later: [], failures: 0 };
   const before = w.takes.length;
@@ -170,7 +172,7 @@ for (const kind of ['CREATE', 'payment']) {
     if (kind === 'payment') {
       assert.equal(closed.code, 'payment_refused_before_signature');
       assert.equal(answer.error.code, closed.code);
-    } else assert.equal(closed.reason, 'key-never-called');
+    } else assert.deepEqual(closed, { stage: 'key-closed', requestHash: row.requestHash });
     const next = await prepare(w, kind, 2);
     assert.deepEqual(await next.send(), { success: true });
     assert.notEqual(w.takes[1].row.requestId, row.requestId);
@@ -203,7 +205,7 @@ for (const kind of ['CREATE', 'payment']) {
       w.reopen();
       const saved = await w.journal.get(key);
       if (run.refuseKey) assert.equal(saved.stage, 'key-called');
-      else if (kind === 'CREATE' && run.stop) assert.deepEqual(saved, { stage: 'key-closed', requestHash: value.requestHash, reason: 'key-never-called' });
+      else if (kind === 'CREATE' && run.stop) assert.deepEqual(saved, { stage: 'key-closed', requestHash: value.requestHash });
       else assert.deepEqual(saved, value);
       // A fresh approval of this exact request cannot replace a take, call or closure.
       if (kind === 'CREATE') assert.equal((await (await prepare(w, kind)).send()).error.code, 'paid_approval_used');
@@ -218,6 +220,19 @@ for (const kind of ['CREATE', 'payment']) {
   }
 }
 
+for (const reopen of [false, true]) test('a desktop CREATE whose fresh read fails closes its row, and the next purchase signs once ' + (reopen ? 'after a restart' : 'in the same process'), async t => {
+  const w = Object.assign(wallet(t), { forwarding: true }), run = await prepare(w, 'CREATE');
+  run.lateFailure = 'getLastBlockNumber';
+  assert.equal((await run.send()).error.code, 'sdk_error');
+  const [{ key, row }] = w.takes, closed = { stage: 'key-closed', requestHash: row.requestHash };
+  assert.deepEqual([await w.journal.get(key), w.effects], [closed, []]);
+  if (reopen) w.reopen();
+  assert.equal((await (await prepare(w, 'CREATE')).send()).error.code, 'paid_approval_used');
+  assert.deepEqual([await w.journal.get(key), w.effects], [closed, []]);
+  assert.deepEqual(await (await prepare(w, 'CREATE', 2)).send(), { success: true });
+  assert.deepEqual([await w.journal.get(key), w.effects], [closed, ['signature', 'confirm', 'send']]);
+});
+
 for (const failClose of [false, true]) test('CREATE send throws after a failed head read and the close ' + (failClose ? 'fails' : 'succeeds'), async t => {
   const w = wallet(t), run = await prepare(w, 'CREATE');
   run.lateFailure = 'getLastBlockNumber';
@@ -225,9 +240,7 @@ for (const failClose of [false, true]) test('CREATE send throws after a failed h
   let attempts = 0;
   if (failClose) {
     w.journal.compareAndPut = async () => { attempts++; throw new Error('test close failure'); };
-    const answer = await run.send();
-    assert.equal(answer.success, false);
-    assert.equal(answer.error.code, 'paid_approval_used');
+    await assert.rejects(run.send(), error => error === run.sendError);
     assert.equal(attempts, 1);
   } else await assert.rejects(run.send(), error => error === run.sendError);
   assert.ok(run.later.includes(run.lateFailure));
@@ -239,7 +252,7 @@ for (const failClose of [false, true]) test('CREATE send throws after a failed h
     assert.equal((await (await prepare(w, 'CREATE')).send()).error.code, 'paid_approval_used');
     assert.deepEqual(await w.journal.get(key), row);
   } else {
-    assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' });
+    assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: row.requestHash });
   }
   assert.deepEqual(w.effects, []);
 });
@@ -251,7 +264,7 @@ test('the fresh domain can still fail after the take, before the provider', asyn
   assert.deepEqual(run.later, ['getNetworkInfo']);
   assert.deepEqual(w.effects, []);
   const [{ key, row }] = w.takes;
-  assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' });
+  assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: row.requestHash });
 });
 
 for (const change of ['requestId', 'nonce', 'requestHash', 'extra', 'stage', 'lock']) {

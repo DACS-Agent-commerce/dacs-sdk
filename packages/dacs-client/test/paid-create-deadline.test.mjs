@@ -53,7 +53,7 @@ function effects({ counts, node }) {
 async function checkClosed(w) {
   assert.deepEqual(effects(w), [0, 0, 0]);
   const { key, row } = w.take;
-  const end = { stage: 'key-closed', requestHash: row.requestHash, reason: 'key-never-called' };
+  const end = { stage: 'key-closed', requestHash: row.requestHash };
   assert.deepEqual(await w.journal.get(key), end);
   return { key, end };
 }
@@ -177,7 +177,7 @@ for (const fault of ['take save', 'close save', 'replacement', 'key lock', 'key 
       if (closing) w.clock.advance(10_001);
     } });
     assert.equal(answer.success, false);
-    if (closing) assert.equal(answer.error.code, 'paid_approval_used');
+    if (closing) assert.equal(answer.error.code, 'stop_check_timeout');
     assert.equal(injected, 1);
     assert.deepEqual([closeLocks, closes], closing ? [1, 1] : [0, 0]);
     assert.equal(held.stage, fault === 'inside key' ? 'key-called' : 'request-taken');
