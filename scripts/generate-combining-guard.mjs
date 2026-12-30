@@ -4,7 +4,9 @@ import { stripTypeScriptTypes } from "node:module";
 
 const source = name => readFileSync(new URL(`../src/canonical/${name}.ts`, import.meta.url), "utf8");
 const table = source("combiningData").replace("export const ranges: readonly [number, string][]", "const ranges");
-const check = source("combining")
+// The NFC helpers after the check stay in the SDK.
+const checkSource = source("combining").split("export function normalizeNfc")[0];
+const check = checkSource
   .replace('import { DacsError } from "../errors.js";\n', "")
   .replace('import { ranges } from "./combiningData.js";', 'const ranges = [];')
   .replace("new DacsError(message,", "Object.assign(new RangeError(message),");
@@ -15,7 +17,7 @@ for (const kit of ["client", "seller"]) {
 }
 
 // The Node host builds TypeScript separately and uses the SDK's error type.
-const nodeCheck = source("combining")
+const nodeCheck = checkSource
   .replace('"../errors.js"', '"@kynesyslabs/dacs"')
   .replace('import { ranges } from "./combiningData.js";', source("combiningData").replace("export const ranges", "const ranges"))
   .replace("export function assertCombiningMarkLimit", "function assertCombiningMarkLimit");

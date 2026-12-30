@@ -7,6 +7,8 @@ import { assertNewText as buyer } from "../../packages/dacs-client/src/util/comb
 import { assertNewText as seller } from "../../packages/dacs-seller/src/util/combining.mjs";
 
 const read = file => readFileSync(new URL("../../" + file, import.meta.url), "utf8");
+// The copies carry the check, not the NFC helpers after it.
+const readCheck = () => read("src/canonical/combining.ts").split("export function normalizeNfc")[0];
 const stripForCheck = (tsSource, tableSource) => {
   const table = tableSource.replace("export const ranges: readonly [number, string][]", "const ranges");
   const body = tsSource
@@ -30,8 +32,7 @@ const stripForCheck = (tsSource, tableSource) => {
 };
 
 const loadSourceCheck = () => {
-  const code = stripForCheck(read("src/canonical/combining.ts"), read("src/canonical/combiningData.ts"))
-    .replace('import { types } from "node:util";', "")
+  const code = stripForCheck(readCheck(), read("src/canonical/combiningData.ts"))
     .replace("export function assertCombiningMarkLimit", "function assertCombiningMarkLimit")
     .replace("export function assertNewText", "function assertNewText");
   return new Function("types", `${code}\nreturn assertNewText;`)(types);
@@ -47,7 +48,7 @@ test("the two packaged text checks carry the SDK's generated ranges and check lo
     .replace(/\/\/[^\n]*/g, "")
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/\s+/g, "");
-  assert.equal(normalizeCode(client), normalizeCode(stripForCheck(read("src/canonical/combining.ts"), read("src/canonical/combiningData.ts"))));
+  assert.equal(normalizeCode(client), normalizeCode(stripForCheck(readCheck(), read("src/canonical/combiningData.ts"))));
 });
 
 test("both kits match combining.ts across a fixed list of samples", () => {
@@ -106,7 +107,7 @@ test("both kits count the non-starters of a decomposition and restart at starter
 
 test("the Node host carries the SDK's generated ranges and text check", () => {
   const ranges = read("src/canonical/combiningData.ts").replace("export const ranges", "const ranges");
-  const check = read("src/canonical/combining.ts")
+  const check = readCheck()
     .replace('"../errors.js"', '"@kynesyslabs/dacs"')
     .replace('import { ranges } from "./combiningData.js";', ranges)
     .replace("export function assertCombiningMarkLimit", "function assertCombiningMarkLimit");
