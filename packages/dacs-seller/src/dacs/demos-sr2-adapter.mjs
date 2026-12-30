@@ -577,7 +577,10 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
     if (!expectedWriter) reject('writer-required', 'logical readback requires the independently expected writer');
     const finishOwn = async (native) => {
       if (expectedArtifactKind !== undefined && native.metadata.artifactKind !== expectedArtifactKind) reject('invalid', 'native readback binds another artifact kind');
-      if (expectedDeliveryBinding !== undefined && canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) reject('invalid', 'native readback binds another delivery scope');
+      if (expectedDeliveryBinding !== undefined) {
+        if (native.metadata.deliveryBinding === undefined) reject('invalid', 'native readback binds no delivery scope');
+        if (canonicalize(native.metadata.deliveryBinding) !== canonicalize(expectedDeliveryBinding)) reject('invalid', 'native readback binds another delivery scope');
+      }
       const saved = await retained(logicalAddress, expectedWriter);
       let currentProjection = projection;
       if (passive && currentProjection === undefined && !Object.hasOwn(native, 'createdByTx') && !Object.hasOwn(native, 'interactionTxs')) {
@@ -646,8 +649,9 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl: suppliedFetc
    * or its answer does not prove the signed reference block; never throws.
    * `onIndeterminate(error)` (optional) is given the error behind an 'indeterminate' answer; it must not throw.
    */
-  async function verifyReceipt({ receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept }, { onIndeterminate } = {}) {
+  async function verifyReceipt(input, { onIndeterminate } = {}) {
     try {
+      const { receipt, logicalAddress, artifact, expectedWriter, artifactKind, deliveryBinding, receiptContentHash, signedProjection, isKept } = input;
       return await boundedRead(async () => {
         const hash = receiptContentHash === undefined ? artifactContentHash(artifact, artifactKind) : receiptContentHash;
         if (!isAnchorReceipt(receipt) || receipt.logicalAddress !== logicalAddress || receipt.contentHash !== hash

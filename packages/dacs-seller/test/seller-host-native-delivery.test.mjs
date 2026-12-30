@@ -3350,15 +3350,18 @@ test('a landed Deliverable with a lost adapter checkpoint recovers on immediatel
 test('native delivery recovery holds on an unauthenticated or mismatched recovery state', async (t) => {
   const cases = [
     ['a missing readback', { read: () => null }],
-    ['a throwing readback', { read: () => { throw new Error('TEST native read unavailable'); } }],
+    ['a throwing readback', { read: () => { throw new Error('TEST native read unavailable'); }, reason: /readback is unavailable: unknown: TEST native read unavailable$/ }],
+    ['a readback that throws a coded error', { read: () => { throw Object.assign(new Error('TEST native read timed out'), { code: 'TEST_TIMEOUT' }); }, reason: /readback is unavailable: TEST_TIMEOUT: TEST native read timed out$/ }],
     ['a present readback without a transaction reference', { read: () => ({ status: 'present' }) }],
-    ['a readback that is not present', { read: () => ({ status: 'absent', reason: 'TEST lagging index' }) }],
+    ['a readback that is not present', { read: () => ({ status: 'absent', reason: 'TEST lagging index' }), reason: /^TEST lagging index$/ }],
+    ['a readback with an overlong reason', { read: () => ({ status: 'indeterminate', reason: 'r'.repeat(1000) }), reason: /^r{360}$/ }],
+    ['a readback whose reason is not a string', { read: () => ({ status: 'indeterminate', reason: { TEST: 'object' } }), reason: /^\[object Object\]$/ }],
     ['a present readback whose bytes differ from the report', { read: (present) => ({ ...present, artifact: { ...present.artifact, body: [...present.artifact.body, 'TEST tampered readback'] } }) }],
     ['a changed payment authorization', { edit: (session) => { session.deliveryHold.result.consumedPaymentAuthorization = { jobId: 'TEST-another-job' }; } }],
     ['a changed adapter binding', { edit: (session) => { session.deliveryAdapter = { fulfilmentId: session.deliverySubmitted[0], deliveryBinding: { version: '9' } }; } }],
     ['an older adapter checkpoint without a delivery binding', { edit: (session) => { session.deliveryAdapter = { fulfilmentId: session.deliverySubmitted[0] }; } }],
   ];
-  for (const [label, { read, edit }] of cases) {
+  for (const [label, { read, edit, reason: heldReason }] of cases) {
     const w = await world(t);
     const p = await w.purchase(), tx = p.pay(), address = `dacs4:deliverable:${p.jobId}`;
     w.faults.deliverySubmit.push('land-lose-lock');
@@ -3376,6 +3379,7 @@ test('native delivery recovery holds on an unauthenticated or mismatched recover
     const held = await p.claim(tx);
     assert.equal(held.status, 'payment-evidenced', `${label}: ${shown(held)}`);
     assert.equal(held.delivery?.status, 'held', `${label}: ${shown(held)}`);
+    if (heldReason) assert.match((await w.retainedSession(p.jobId)).deliveryHold.reason, heldReason, label);
     assert.deepEqual(w.effects.deliverySubmit, [address], `${label}: no second submission`);
     assert.equal(w.createsAt(address), 1, label);
   }

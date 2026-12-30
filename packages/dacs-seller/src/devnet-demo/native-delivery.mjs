@@ -5,6 +5,7 @@ import { createNativeDemDeliveryCapability, isDeadRefusedCreate, PASSIVE_RETAINE
 import { canContinueCreate } from './job-create-continuation.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
+import { cutText } from '../util/text.mjs';
 
 const purchasedReaders=new WeakMap(),evidenceReaders=new WeakMap();
 const DIGEST=/^[0-9a-f]{64}$/;
@@ -30,7 +31,8 @@ export async function readDevnetDeliveryEvidence(capability,{jobId,seller}){
 export function hasDevnetPurchasedReportReader(capability){return purchasedReaders.has(capability);}
 // Returns the retained deliverable only when its fulfilment binding, seller,
 // Listing, settlement and content hash all match the supplied scope; rejects a
-// malformed job and answers rejected/absent status otherwise.
+// malformed job and answers rejected/absent status otherwise, or indeterminate
+// when the anchor read fails.
 export async function readDevnetPurchasedReport(capability,input){
   requireJobId(input?.jobId);
   const reader=purchasedReaders.get(capability);
@@ -49,7 +51,7 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
   const refuse=()=>{throw new TypeError('the exact seller native artifact anchor is required');};
   const label=admitKitCapabilityAuthority(authority,{binding,refuse});
   if(anchor?.authority!==label || typeof anchor.publish!=='function' || typeof anchor.read!=='function' || typeof anchor.readRetained!=='function' || typeof anchor.verifyReceipt!=='function') refuse();
-  const expected=(input)=>isDevnetPurchasedReport(input.report,{jobId:input.jobId ?? input.report?.jobId,agreementHash:input.deliveryBinding?.agreementHash,producer:anchor.writer})
+  const expected=(input)=>input!==null&&typeof input==='object'&&isDevnetPurchasedReport(input.report,{jobId:input.jobId ?? input.report?.jobId,agreementHash:input.deliveryBinding?.agreementHash,producer:anchor.writer})
     && input.logicalAddress===`dacs4:deliverable:${input.report.jobId}` && input.receiptContentHash===contentHash(input.report)
     && bindsReport(input.deliveryBinding,input.report,input.receiptContentHash);
   // Passive unless the seller's restart path passes resendOptions: the anchor then sends a pending retained CREATE once, after its authorizeResend check.
@@ -82,19 +84,21 @@ export function createDevnetDemoDeliveryCapability({authority,binding,anchor,del
     },
   });
   purchasedReaders.set(capability,async(input)=>{
-    // An incomplete scope is answered, not thrown: canonicalize(undefined)
-    // throws, so the binding and Listing must be present before hashing.
+    // An incomplete or malformed scope is answered, not thrown: sameCanonical
+    // is false for a Listing or binding that has no canonical bytes.
     if(!input || typeof input!=='object' || !input.deliveryBinding?.listing || !input.listing ||
         !isCanonicalJobId(input.jobId) || input.jobId!==input?.deliveryBinding?.jobId || input.logicalAddress!==`dacs4:deliverable:${input.jobId}` ||
         input.receiptContentHash!==input.deliveryBinding?.payloadHash || !DIGEST.test(input.agreementHash) || input.deliveryBinding?.agreementHash!==input.agreementHash ||
-        canonicalize(input.deliveryBinding?.listing)!==canonicalize(input.listing) || !nonEmptyString(input.fulfilmentId) || input.deliveryBinding?.fulfilmentId!==input.fulfilmentId ||
+        !sameCanonical(input.deliveryBinding.listing,input.listing) || !nonEmptyString(input.fulfilmentId) || input.deliveryBinding?.fulfilmentId!==input.fulfilmentId ||
         input.seller!==anchor.writer) return {status:'rejected',reason:'native purchased-report reader scope differs'};
-    const value=await anchor.readRetained({logicalAddress:input.logicalAddress,artifactKind:'Deliverable'},PASSIVE_RETAINED_READ);
+    let value;
+    try{value=await anchor.readRetained({logicalAddress:input.logicalAddress,artifactKind:'Deliverable'},PASSIVE_RETAINED_READ);}
+    catch(error){return {status:'indeterminate',reason:`native purchased-report read failed: ${cutText(error?.code??'unknown',64)}: ${cutText(error?.message??error,180)}`};}
     if(value.status!=='present')return value;
     const retainedBinding=value.deliveryBinding??value.signedProjection?.content?.data?.[1]?.metadata?.deliveryBinding;
-    if(!retainedBinding || canonicalize(retainedBinding)!==canonicalize(input.deliveryBinding)) return {status:'rejected',reason:'native purchased-report fulfilment binding differs'};
+    if(!retainedBinding || !sameCanonical(retainedBinding,input.deliveryBinding)) return {status:'rejected',reason:'native purchased-report fulfilment binding differs'};
     if(!isDevnetPurchasedReport(value.artifact,{jobId:input.jobId,agreementHash:input.agreementHash,producer:input.seller}) ||
-        canonicalize(value.artifact.listing)!==canonicalize(input.listing) || value.artifact.settlementId!==input.settlementId ||
+        !sameCanonical(value.artifact.listing,input.listing) || value.artifact.settlementId!==input.settlementId ||
         contentHash(value.artifact)!==input.receiptContentHash || value.receipt?.writer!==input.seller) return {status:'rejected',reason:'native purchased-report bytes or seller binding differ'};
     return value;
   });

@@ -61,6 +61,19 @@ test('report refuses an Agreement whose Listing pin names another ID or version'
     assert.throws(() => buildReport({ ...input, agreement }), { code: 'listing_invalid' });
   }
 });
+test('report refuses a settlement ID that is missing, empty, not a string or longer than the store binds', async () => {
+  const input = await protocolFixture();
+  for (const settlementId of [undefined, null, '', 7, { id: 'TEST' }, ['TEST'], 's'.repeat(513)]) {
+    assert.throws(() => buildReport({ ...input, settlementId }), error => error instanceof SellerAgentError && error.code === 'settlement_invalid');
+  }
+  assert.equal(buildReport({ ...input, settlementId: 's'.repeat(512) }).settlementId.length, 512);
+});
+test("report prints the Agreement's own currency", async () => {
+  const input = await protocolFixture();
+  const agreement = structuredClone(input.agreement); agreement.terms.price.currency = 'TESTCOIN';
+  assert.equal(buildReport({ ...input, agreement, settlementId: 'TEST' }).body[1],
+    `Listing ${input.listing.listingId}@v${input.listing.listingVersion}, price ${agreement.terms.price.amount} TESTCOIN.`);
+});
 test('contract re-exports preserve module identity', () => {
   assert.equal(canonicalSignature, anchorSignature);
   assert.equal(proposalTimeProblem, timeProblem);

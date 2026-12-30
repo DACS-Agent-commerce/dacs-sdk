@@ -343,6 +343,48 @@ test('purchased-report reader answers an incomplete scope without throwing or re
   assert.equal(calls, 0);
 });
 
+test('purchased-report reader answers a malformed Listing or binding and a failed anchor read without throwing', async () => {
+  const f = await reportFixture(), receiptHash = contentHash(f.report);
+  const deliveryBinding = { jobId: JOB, payloadHash: receiptHash, agreementHash: f.report.agreementHash, listing: f.report.listing, fulfilmentId: 'TEST-fulfilment' };
+  const scope = { jobId: JOB, seller: seller.claim, logicalAddress: `dacs4:deliverable:${JOB}`, receiptContentHash: receiptHash,
+    settlementId: f.report.settlementId, listing: f.report.listing, fulfilmentId: 'TEST-fulfilment', agreementHash: f.report.agreementHash, deliveryBinding };
+  const present = { status: 'present', artifact: f.report, deliveryBinding, receipt: { writer: seller.claim } };
+  let reads = 0, readRetained = async () => present;
+  const anchor = { authority: 'TEST-native', writer: seller.claim, publish: async () => ({ status: 'indeterminate' }), read: async () => ({ status: 'absent' }),
+    readRetained: async () => { reads++; return readRetained(); }, verifyReceipt: async () => 'valid' };
+  const capability = createDevnetDemoDeliveryCapability({ authority: anchor.authority, anchor });
+  const read = change => readDevnetPurchasedReport(capability, { ...scope, ...change });
+  assert.equal((await read({})).status, 'present');
+  reads = 0;
+  const listing = { ...f.report.listing, listingId: '\ud800' };
+  assert.equal((await read({ listing })).status, 'rejected');
+  assert.equal((await read({ deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
+  assert.equal((await read({ listing, deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
+  assert.equal(reads, 0);
+  assert.equal((await read({ deliveryBinding: { ...deliveryBinding, extra: '\ud800' } })).status, 'rejected');
+  readRetained = async () => ({ ...present, deliveryBinding: { ...deliveryBinding, extra: '\ud800' } });
+  assert.equal((await read({})).status, 'rejected');
+  readRetained = async () => { throw Object.assign(new Error(`TEST read failed ${'x'.repeat(500)}`), { code: 'TEST_TIMEOUT' }); };
+  const failed = await read({});
+  assert.equal(failed.status, 'indeterminate');
+  assert.match(failed.reason, /^native purchased-report read failed: TEST_TIMEOUT: TEST read failed x+$/);
+  assert.ok(failed.reason.length < 300);
+});
+
+test('native delivery refuses a null or non-object input before reaching the anchor', async () => {
+  let calls = 0;
+  const call = async () => { calls++; return { status: 'present' }; };
+  const anchor = { authority: 'TEST-native', writer: seller.claim, publish: call, read: call, readRetained: call, verifyReceipt: call };
+  const capability = createDevnetDemoDeliveryCapability({ authority: anchor.authority, anchor });
+  for (const input of [null, undefined, 7, 'TEST']) {
+    assert.equal((await submitNativeDemDelivery(capability, input)).status, 'rejected');
+    assert.equal((await readNativeDemDelivery(capability, input)).status, 'rejected');
+    assert.equal((await reconcileNativeDemDelivery(capability, input)).status, 'indeterminate');
+    assert.equal(await verifyNativeDemDeliveryReceipt(capability, input), 'invalid');
+  }
+  assert.equal(calls, 0);
+});
+
 // Publish, read, reconcile and receipt verification share one guard, so a binding
 // that contradicts the report (or is missing) is refused before the anchor is
 // reached, exactly as the purchased-report reader would refuse it afterwards.

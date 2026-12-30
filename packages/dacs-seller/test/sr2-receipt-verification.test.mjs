@@ -105,6 +105,17 @@ for (const [label, signed, expected] of [
   const { receipt } = await read(f);
   assert.equal(await f.adapter.verifyReceipt(verifyInput(f, receipt, { deliveryBinding: expected })), 'invalid');
 });
+test('a readback without the expected delivery binding is refused by code', async () => {
+  const f = readbackFixture();
+  await assert.rejects(f.adapter.read(f.logicalAddress, { expectedWriter: seller.claim, expectedDeliveryBinding: binding }),
+    { code: 'invalid', message: 'native readback binds no delivery scope' });
+});
+test('verifyReceipt answers invalid for a missing or non-object input', async () => {
+  const f = readbackFixture();
+  assert.equal(await f.adapter.verifyReceipt(), 'invalid');
+  for (const input of [null, 7, {}]) assert.equal(await f.adapter.verifyReceipt(input), 'invalid');
+  assert.equal(f.calls.length, 0);
+});
 test('the signed delivery binding is valid', async () => {
   const f = readbackFixture({ metadata: { deliveryBinding: binding } });
   const { receipt } = await read(f);
