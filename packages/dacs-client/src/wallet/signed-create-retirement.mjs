@@ -48,11 +48,12 @@ export async function retiringAgreement(writeProof, { journal, address, hash, ke
 
 async function signedCopy({ source, journal, plan, walletKey, row, request, records, namesAddress }) {
   const { pins } = source;
+  const buyerRecord = plan.artifactKind === 'CompositeVerificationRecord';
   let signed;
   const accept = tx => {
     const { content, hash, signature } = tx;
     requireProof(content.type === 'storageProgram' && content.network === pins.network && content.chainIdentity === pins.chainIdentity
-      && content.data[1].metadata.artifactKind === 'Agreement' && bound(content.data[1].metadata.networkBinding, pins)
+      && content.data[1].metadata.artifactKind === (buyerRecord ? plan.artifactKind : 'Agreement') && bound(content.data[1].metadata.networkBinding, pins)
       && content.data[1].metadata.logicalAddress === plan.logicalAddress && content.data[1].storageAddress === plan.nativeAddress
       && canonicalize(content.data[1].data) === canonicalize(plan.artifact) && request.matches(content)
       && sha256Hex(JSON.stringify(content)) === hash && signature?.type === 'ed25519'
@@ -77,11 +78,11 @@ async function signedCopy({ source, journal, plan, walletKey, row, request, reco
       && canonicalize(approved.transaction.content) === canonicalize(plan.payload.content));
     requireProof(wallet.hash === wallet.signedTransaction.hash && wallet.nonce === plan.nonce);
     if (wallet.anchorReceipt) included();
-    if (wallet.stage === 'broadcast-accepted') {
+    if (!buyerRecord && wallet.stage === 'broadcast-accepted') {
       throw new DemosSr2Error('agreement_handoff_issued',
         'The Agreement CREATE broadcast was accepted, but inclusion is not yet proven. Use settleRetainedAgreement to read it back.');
     }
-    requireProof(['broadcast-started', 'sr2-readback-pending'].includes(wallet.stage));
+    requireProof(['broadcast-started', 'sr2-readback-pending'].includes(wallet.stage) || (buyerRecord && wallet.stage === 'broadcast-accepted'));
     accept(wallet.signedTransaction);
   }
   const lane = nativeWalletLaneKey(pins, plan.owner);
@@ -153,7 +154,8 @@ export async function retireSignedCreate(config) {
     }
     requireProof((await source.observeBinding()).connectionId === binding.connectionId);
     const writeProof = {};
-    const record = { hash, nonce, signedTransaction: signed, networkBinding: binding, stage: 'broadcast-started' };
+    const record = { hash, nonce, signedTransaction: signed, networkBinding: binding, stage: 'broadcast-started',
+      ...(plan.artifactKind === 'CompositeVerificationRecord' && { storageWriteGas: null, storageWriteReferenceBlock: content.reference_block }) };
     retained.set(writeProof, { source, checkDelivery, record });
     let result;
     try {

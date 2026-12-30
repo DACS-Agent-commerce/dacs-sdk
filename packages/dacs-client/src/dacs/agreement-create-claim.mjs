@@ -2,7 +2,7 @@
 // purchase closed, and the readback of a CREATE that was claimed before its purchase closed.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { createClaimTransaction } from './agreement-create-hook.mjs';
-import { approvalWindowElapsed, expireElapsed } from '../host/purchase-ops.mjs';
+import { approvalWindowElapsed, expireElapsed, expiryClock } from '../host/purchase-ops.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
@@ -48,7 +48,7 @@ export function endedCreateHelp(p) {
  * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's candidates for release, and `retire(row, currentId, check)` checks and releases
  * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins, unsentAnchorProof, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
+export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, provenUnpaid, withAttempt, pins, unsentAnchorProof, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const { run, hookRefused } = createClaimTransaction(db, transaction, onAgreementCreateClaimed);
   // The host can inspect its own cause on the submission that failed. It is
   // attached after persistence and stays out of JSON and subsequent reads.
@@ -89,6 +89,10 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   const stopped = () => checkRefuses(isStopped);
   const suspended = (row) => checkRefuses(isSuspended, row);
 
+  // Refusing a late CREATE does not require the nonpayment proof needed to expire the purchase.
+  const claimWindowPassed = row => row.terms?.protocol?.partyCheck === 'two-sided'
+    ? !(Date.parse(row.expiresAt) > expiryClock(() => now(row))) : approvalWindowElapsed(row, now);
+
   // Claims the exact CREATE the wallet lock is about to issue, in its own transaction on the latest row, and returns that row. The
   // purchase must still be able to ask: purchases open, purchase open, inside its approval window with time left to pay, its approval not withdrawn, not
   // suspended and never claimed before. A claim is never taken back: from then on its CREATE is only read back. A throw issues nothing.
@@ -98,7 +102,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
       const saved = intent && { jobId: intent.jobId, writer: intent.writer, logicalAddress: intent.logicalAddress, agreementHash: intent.receiptContentHash,
         envelopeHash: sha256Hex(canonicalize(intent.artifact)), network: pins.network, chainIdentity: pins.chainIdentity };
       const refusal = stopped() ? 'purchases are stopped'
-        : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : approvalWindowElapsed(row, now) ? 'the approval window has passed'
+        : row.status !== 'agreement_pending' ? `the purchase is ${row.status}` : claimWindowPassed(row) ? 'the approval window has passed'
         : isWithdrawn(row) ? 'the approval was withdrawn'
         : suspended(row) ? 'the purchase is suspended'
         : checkRefuses(isTooLate, row) ? TOO_LATE_FOR_AGREEMENT
@@ -139,7 +143,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
         && claim.nonce === plan.nonce && claim.nativeAddress === plan.nativeAddress && claim.agreementHash === plan.hash
         && claim.logicalAddress === plan.logicalAddress ? row : null;
     }
-    const current = expireElapsed(ops, row, now), claimed = claimOf(current);
+    const current = expireElapsed(ops, row, now, provenUnpaid), claimed = claimOf(current);
     const claimMatches = claimed ? claimed.planId === plan.planId : !current.state.protocol.walletAnchorClaimed;
     return isEnded(current) && claimMatches ? current : null;
   });

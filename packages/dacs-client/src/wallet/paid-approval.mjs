@@ -1,3 +1,4 @@
+import { BUYER_RECORD_KIND, matchesBuyerRecord, uncalledBuyerRequests } from './buyer-record-create.mjs';
 // Paid-write approval for the keystore buyer's composition. A read-only preview, made outside any effect pass, gives a paid write's complete
 // approval content and the content Demos will sign. The host approves those exact bytes and authorizes them into a one-use permit, which one
 // `wallet.request` inside the pass spends: the wallet's approval callback and its final signature check compare against the prepared copies.
@@ -40,9 +41,13 @@ const REFUSALS = Object.freeze({
 const fail = (code, message) => { throw new OperationError(code, message); };
 const refuseJson = () => fail('invalid_params', 'a paid write is bounded plain JSON: no undefined, symbol, function, accessor, hole, cycle, non-plain container or non-NFC string');
 
-function checkPlainJson(value, ancestors) {
+function checkPlainJson(value, ancestors, buyerCheck = false) {
   if (value === null || typeof value === 'boolean' || (typeof value === 'number' && Number.isFinite(value))) return;
-  if (typeof value === 'string') { if (value !== value.normalize('NFC')) refuseJson(); return; }
+  if (typeof value === 'string') {
+    if (!buyerCheck) return value === value.normalize('NFC') ? undefined : refuseJson();
+    try { if (canonicalize(value) === JSON.stringify(value)) return; } catch { /* refused below */ }
+    return refuseJson();
+  }
   if (typeof value !== 'object' || ancestors.has(value) || ancestors.size >= PAID_JSON_MAX_DEPTH) refuseJson();
   const isArray = Array.isArray(value), keys = Reflect.ownKeys(value), prototype = Object.getPrototypeOf(value);
   if (isArray ? prototype !== Array.prototype : prototype !== Object.prototype && prototype !== null) refuseJson();
@@ -52,7 +57,7 @@ function checkPlainJson(value, ancestors) {
     if (isArray && key === 'length') continue;
     const descriptor = typeof key === 'string' ? Object.getOwnPropertyDescriptor(value, key) : undefined;
     if (!descriptor || !('value' in descriptor) || !descriptor.enumerable || (isArray && !(String(Number(key)) === key && Number(key) < value.length))) refuseJson();
-    checkPlainJson(descriptor.value, ancestors);
+    checkPlainJson(descriptor.value, ancestors, buyerCheck);
   }
   ancestors.delete(value);
 }
@@ -226,13 +231,14 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     if (requestLimit !== undefined && requestLimit !== feeCeilingOs) throw refusePaid('paid_approval_mismatch');
     const requestCanonical = strictPaidJson(request), copy = frozenCopy(requestCanonical);
     if (copy?.method !== 'sendTransaction' || !Array.isArray(copy.params) || copy.params.length !== 1) fail('invalid_params', 'preparePaidWrite expects {method: "sendTransaction", params: [transaction]}');
+    if (copy.params[0]?.kind === BUYER_RECORD_KIND) checkPlainJson(request, new Set(), true);
     refuseUnreadableSend(copy.params[0]);
     const address = session.getPublicAccount()?.address, transaction = copy.params[0];
     if (!address) fail('locked', 'the wallet is locked');
     const create = typeof transaction?.kind === 'string';
     await refuseUncertainLanes({ transport, anchorJournal, address, create });
-    const { signedContent, ...projection } = await project({ copy, address, feeCeilingOs }), prepared = Object.freeze({});
-    preparedRecords.set(prepared, { viewToken, requestCanonical, copy, address, ...projection, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, timer, state: 'prepared' });
+    const { signedContent, ...projection } = await project({ copy, address, feeCeilingOs, anchorJournal }), prepared = Object.freeze({});
+    preparedRecords.set(prepared, { viewToken, requestCanonical, copy, address, anchorJournal, ...projection, feeCeilingOs, requestLimit, createLimit: create ? requestLimit : undefined, timer, state: 'prepared' });
     return Object.freeze({ content: frozenCopy(projection.callbackCanonical), signedContent: frozenCopy(strictPaidJson(signedContent)), prepared, expiresAt: timer.expiresAt });
   }
   // The network information the contents are built from. Before the permit, an answer that no longer reports the fork, or names another signature form than
@@ -245,7 +251,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     return form;
   }
   // Reads the node and builds both contents, at the preview and again before the permit, which keeps the preview's own height and signature form.
-  async function project({ copy, address, feeCeilingOs, referenceBlock: givenHeight, signatureDomain: approvedDomain }) {
+  async function project({ copy, address, feeCeilingOs, anchorJournal, referenceBlock: givenHeight, signatureDomain: approvedDomain }) {
     const binding = await transport.observeBinding();
     const chainNonce = await readNonce(transport, address) + 1;
     const fee = await readFees(transport);
@@ -257,7 +263,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     }
     // The SDK reads the head again at signing; `checkContent` judges the height it chose.
     const referenceBlock = givenHeight ?? await readHeight(transport);
-    const planned = projectPaidWrite({ request: copy, transaction: copy.params[0], address, binding, fee, postFork: true, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
+    const planned = projectPaidWrite({ checkBuyerRecord: content => matchesBuyerRecord(anchorJournal, content), request: copy, transaction: copy.params[0], address, binding, fee, postFork: true, chainNonce, transactionTransport, relayOrigin, referenceBlock, scopedPaidWrite: true });
     // What the planner accepted at the preview and refuses now has changed.
     const { callback, signedContent } = await (givenHeight === undefined ? planned : planned.catch(cause => { throw refusePaid('paid_approval_stale', cause); }));
     if (session.getPublicAccount()?.address !== address) fail('locked', 'the wallet was locked or replaced while the paid write was prepared');
@@ -288,6 +294,7 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       network.assertWrite();
     }
     record.window = window;
+    record.buyerCheck = record.copy.params[0].kind === BUYER_RECORD_KIND;
     record.state = 'authorized';
     const permit = Object.freeze({});
     permits.set(permit, record);
@@ -307,7 +314,9 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
     if (record.state !== 'authorized') throw refusePaid('paid_approval_used');
     const requestCanonical = strictPaidJson(request);
     if (record.viewToken !== viewToken || requestCanonical !== record.requestCanonical || requestFeeCeilingOf(request) !== record.requestLimit) throw refusePaid('paid_approval_mismatch');
-    refuseExpired(record);
+    // A buyer check already holds a handoff. Record even an expired request
+    // before refusing it, without entering the provider.
+    if (!record.buyerCheck) refuseExpired(record);
     return record;
   }
   const { takeRow, saveKeyCall, withKeyCall, abandon, closeUnread } = createKeyRows(transport, refusePaid, canonicalOrNull);
@@ -341,6 +350,9 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       if (content.type === 'storageProgram') {
         try { await takeRow(record, anchorJournal, content, gate?.takeRefusal); } catch (error) { return refusalEnvelope({ code: error?.code ?? 'journal_error', message: String(error?.message) }); }
       }
+      if (record.buyerCheck) {
+        try { refuseExpired(record); } catch (error) { return refusalEnvelope(error); }
+      }
       let current;
       // A domain that cannot be read cannot be the approved one. Nothing was signed yet, which the row of a CREATE already says.
       try { current = await readActiveSignatureDomain(transport); } catch (error) {
@@ -348,7 +360,12 @@ export function createPaidApproval({ session, gate, transport, transactionTransp
       }
       if (!sameSignatureDomain(current.signatureDomain, record.signatureDomain)) return refusalEnvelope(refusePaid('paid_approval_mismatch'), native);
       return await requestScope.run(record, () => duringPaidRequest(record, () => send(JSON.parse(record.requestCanonical))));
-    } finally { record.state = 'closed'; }
+    } finally {
+      if (record.buyerCheck && record.row && record.state !== 'signed') {
+        uncalledBuyerRequests.set(options[0].paidApproval, { row: record.row, mustBeClosed: !!record.keyCallBegun });
+      }
+      record.state = 'closed';
+    }
   }
   const approval = {
     viewFor(anchorJournal, send) {

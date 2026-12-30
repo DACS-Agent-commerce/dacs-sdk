@@ -1,3 +1,4 @@
+import { BUYER_RECORD, BUYER_RECORD_KIND } from '../wallet/buyer-record-create.mjs';
 import { canonicalize } from '@kynesyslabs/dacs';
 import { DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE } from '../wallet/devnet-native-transport.mjs';
 import { OperationError } from '../client-errors.mjs';
@@ -49,7 +50,8 @@ export function agreementRequestHash(createRequest) {
   return sha256Hex(canonicalize(createRequest));
 }
 // That hash for the CREATE an issued Agreement `plan` was handed over with.
-export const planRequestHash = (network, plan) => agreementRequestHash(sendRequest(network, plan, DEVNET_AGREEMENT_KIND,
+export const planRequestHash = (network, plan) => agreementRequestHash(sendRequest(network, plan,
+  plan.artifactKind === BUYER_RECORD ? BUYER_RECORD_KIND : DEVNET_AGREEMENT_KIND,
   { contentHash: plan.hash, envelopeHash: plan.envelopeHash, unsignedTransaction: plan.payload }).params[0]);
 
 // The handoff fills these two fields immediately before the claim. Rebuild only

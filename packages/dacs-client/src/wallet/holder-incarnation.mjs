@@ -28,7 +28,7 @@ const REALM_KEY = Symbol.for('dacs.walletJournal.process');
 const HOLDERS = 'holders';
 const TOOL_TIMEOUT_MS = 5000;
 const SQLITE_BUSY = 5;
-const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
+export const UUID = '[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}';
 const LEASE_ID = new RegExp(`^${UUID}$`);
 const LEGACY_INSTANCE = /^[0-9a-f]{32}$/;
 const INSTANCE = new RegExp(`^([0-9a-f]{32}):(\\d{1,15}):(${UUID})(?::(\\d{1,20})\\.(${UUID}|bt\\d{1,20})\\.(\\d{1,20}))?$`);
@@ -145,7 +145,7 @@ const isBusy = (error) => (error?.errcode & 0xff) === SQLITE_BUSY || /database i
 // 'held' (a process holds lease `id`; always so for this process's own), 'free'
 // (it can be taken), or 'unchecked' (a malformed id; the file is missing, not a
 // private regular file, unreadable, or any other error).
-function leaseState(dir, id) {
+export function leaseState(dir, id) {
   if (id === PROCESS_LEASE_ID) return 'held';
   if (!LEASE_ID.test(id)) return 'unchecked';
   let probe;
