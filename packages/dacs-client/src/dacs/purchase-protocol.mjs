@@ -577,3 +577,10 @@ export function partyBundleHash(bundle) {
 }
 
 export { ARTIFACT_SEPARATORS };
+
+// Save the due time with the goods, so restarting the buyer leaves the same wait in force.
+export function pendingDeliveryPatch(pending, now, differs = false) {
+  const retryMs = Math.min(60_000, (pending.retryMs ?? 2500) * 2);
+  return { stage: 'delivered-evidence-pending', deliveredPending: { ...pending, retryMs, retryAt: now + retryMs,
+    evidenceDiffers: differs || pending.evidenceDiffers === true } };
+}
