@@ -44,7 +44,8 @@ export function createPortalCapability({ db, ops, now }) {
     if (storedTime(capability.created_at) >= expiry) refuse();
     const elapsed = expiry <= businessClock || expiry <= wallClock;
     const settled = elapsed && capability.status === 'settled_verified';
-    if (elapsed && (!openPayments.has(capability.status) || (scope !== 'readback' && (scope !== 'report' || settled)))) refuse();
+    // 'display' only shows the saved state, so it outlives the link in every status. No step that approves, pays or saves may use it.
+    if (elapsed && scope !== 'display' && (!openPayments.has(capability.status) || (scope !== 'readback' && (scope !== 'report' || settled)))) refuse();
     const hash = capability.handoff_token_hash;
     if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) refuse();
     const supplied = createHash('sha256').update(`dacs-handoff-hash:${token}`).digest();
@@ -57,7 +58,7 @@ export function createPortalCapability({ db, ops, now }) {
     const wallet = terms?.buyer?.wallet;
     if (typeof wallet !== 'string' || !wallet) refuse();
     const stage = settled && pendingDeliveryStage({ terms, state });
-    if (settled && !stage) refuse();
+    if (settled && !stage && scope !== 'display') refuse();
     const found = ops.getByHandoff(operationId, token);
     if (!found || found.kind !== 'purchase' || found.id !== operationId || found.accountId !== capability.account_id) refuse();
     if (settled && pendingDeliveryStage(found) !== stage) refuse();

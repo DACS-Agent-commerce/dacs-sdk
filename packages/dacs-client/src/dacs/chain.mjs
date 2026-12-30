@@ -352,9 +352,10 @@ export function createDemosChainReader({ rpcUrl, network, pinnedIdentity = null,
   // nothing. (Older 4.0.12 source signed every call.) Whether a given live
   // Demos node answers this unsigned read is NOT verified here.
   const UNSIGNED_SDK_HEADERS = Object.freeze({ identity: 'ed25519:', signature: '', timestamp: '' });
-  async function getIdentities(address, { timeoutMs: readTimeoutMs = timeoutMs } = {}) {
+  async function getIdentities(address, { timeoutMs: readTimeoutMs = timeoutMs, signal } = {}) {
     const payload = await fetchBoundedJson(base, {
       fetchImpl: observingFetch,
+      signal,
       method: 'POST',
       body: { method: 'gcr_routine', params: [{ method: 'getIdentities', params: [normalizeDemosAddress(address)] }] },
       headers: UNSIGNED_SDK_HEADERS,

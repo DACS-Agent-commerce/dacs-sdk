@@ -8,8 +8,11 @@ import { MODULE_NAMES, PHASE1_MODULE_VERSIONS, type ModuleVersions } from "../co
 export { MODULE_NAMES, PHASE1_MODULE_VERSIONS, type ModuleVersions };
 export const PHASE1_PROFILE_ID = "dacs-testnet-tp1" as const;
 export const PHASE1_PROFILE_REVISION = "PLACEHOLDER-PHASE1-REVISION" as const;
+export const RECORD_WRITES_VALUES = Object.freeze(["before-agreement/v1"] as const);
+export type RecordWrites = (typeof RECORD_WRITES_VALUES)[number];
+export const PHASE1_RECORD_WRITES: RecordWrites = "before-agreement/v1";
 
-/** Today's five profile fields and `modules`. */
+/** Today's five profile fields, `modules`, and `recordWrites`. */
 export interface Profile {
   readonly id: string;
   readonly revision: string;
@@ -17,6 +20,7 @@ export interface Profile {
   readonly chainIdentity: string;
   readonly pinVersion: string;
   readonly modules: ModuleVersions;
+  readonly recordWrites: RecordWrites;
 }
 
 export interface ProfilePolicy {
@@ -33,6 +37,7 @@ export const PHASE1_POLICY: ProfilePolicy = deepFreeze({
     revision: PHASE1_PROFILE_REVISION,
     base: DACS_STANDARD_PIN,
     modules: PHASE1_MODULE_VERSIONS,
+    recordWrites: PHASE1_RECORD_WRITES,
   },
   declared: [],
   // TP-1 opens and signs nothing here. A store with an open TP-1 purchase is not taken over
@@ -46,7 +51,10 @@ const VERSION = /^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)$/;
 const HEX40 = /^[0-9a-f]{40}$/;
 const HEX64 = /^[0-9a-f]{64}$/;
 const IDENTIFIER = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,159}$/;
-export const PROFILE_KEYS = Object.freeze(["id", "revision", "base", "chainIdentity", "pinVersion", "modules"] as const);
+export const PROFILE_KEYS = Object.freeze(["id", "revision", "base", "chainIdentity", "pinVersion", "modules", "recordWrites"] as const);
+
+export const isRecordWrites = (value: unknown): value is RecordWrites =>
+  typeof value === "string" && (RECORD_WRITES_VALUES as readonly string[]).includes(value);
 
 export const isVersion = (value: unknown): value is string => typeof value === "string" && VERSION.test(value);
 export const isHex64 = (value: unknown): value is string => typeof value === "string" && HEX64.test(value);
@@ -61,7 +69,8 @@ export const sameProfile = (a: Profile, b: Profile): boolean =>
   a.base === b.base &&
   a.chainIdentity === b.chainIdentity &&
   a.pinVersion === b.pinVersion &&
-  sameModules(a.modules, b.modules);
+  sameModules(a.modules, b.modules) &&
+  a.recordWrites === b.recordWrites;
 
 const copyModules = (modules: ModuleVersions): ModuleVersions =>
   Object.freeze({
@@ -81,6 +90,7 @@ export const copyProfile = (profile: Profile): Profile =>
     chainIdentity: profile.chainIdentity,
     pinVersion: profile.pinVersion,
     modules: copyModules(profile.modules),
+    recordWrites: profile.recordWrites,
   });
 
 const formatModules = (modules: ModuleVersions): string =>
@@ -99,7 +109,8 @@ export const isProfileShape = (value: unknown): value is Profile => {
     HEX40.test(value.base) &&
     isHex64(value.chainIdentity) &&
     isIdentifier(value.pinVersion) &&
-    isModuleVersions(value.modules)
+    isModuleVersions(value.modules) &&
+    isRecordWrites(value.recordWrites)
   );
 };
 

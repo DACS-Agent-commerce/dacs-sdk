@@ -118,11 +118,31 @@ can recover the receipt; an unsafe header is never echoed.
   be produced by the injected callback; credentials do not belong in SDK state.
 - `@x402/core` and `@x402/evm` are optional peers loaded only by the live factory.
 
+## Reading an open order reason
+
+The Node seller runtime uses the filesystem settlement store by default.
+For a paid order waiting on an access time, read
+`x402-seller-settlements/<jobId>.<code>.json` under the seller data directory.
+Each observed reason has its own file. The code is `access-term-passed-while-waiting`,
+`access-start-before-session-update`, `access-start-in-future` or
+`delivery-block-before-access-start`.
+The private file holds the job ID, fixed code
+and explanation, and the earliest and latest observation times in Unix
+milliseconds (`firstObservedAt` and `lastObservedAt`). Reading it needs no
+payment or request. It gives no authority to retry delivery or move funds.
+
+A custom store can supply `saveOpenOrderReason` or the host can supply it
+directly on the spine. The spine waits up to two seconds for the save.
+A missing, failed or timed-out save produces a fixed warning. The paid order
+stays open and the buyer receives the same 503.
+With or without the file the outcome stays indeterminate. The save continues after the deadline and the next request can record a missing reason after a restart.
+
 ## Framework-neutral sketch
 
 ```ts
 const sellerSpine = createX402SellerSpine({
   settlementStore: durableSettlementStore,
+  saveOpenOrderReason: durableSettlementStore.saveOpenOrderReason?.bind(durableSettlementStore),
   reconcileSettlement: (intent) => reconcileOriginalAuthorization(intent),
   receiptStore: durableSellerReceiptStore,
   // This resolver returns `verified` only after authenticating a finalized

@@ -51,6 +51,22 @@ describe("wire CF-5 admission", () => {
     expect(refusal(() => admit(wrapped.subarray(1, 5), 3))).toMatchObject({ detail: "BYTE-LIMIT-EXCEEDED" });
   });
 
+  it.each([
+    ["wire_json_rejected", 401], ["explicit_resume_invalid", 401], ["bad_json", 400], ["response_json_rejected", 502],
+    ["discovery_json_rejected", 502], ["wire_artifact_rejected", 500], ["peer_delegation_invalid", 401],
+  ] as const)("refuses 31 combining marks in a row as %s with status %i", (code, status) => {
+    const text = (count: number) => Buffer.from(JSON.stringify({ list: [{ note: "a" + "\u0315".repeat(count) }] }));
+    expect(refusal(() => wire.admitWireJson(text(31), 65_536, code, status)))
+      .toMatchObject({ code, status, cause: { code: "canonical.combining_mark_limit" } });
+    expect(wire.admitWireJson(text(30), 65_536, code, status)).toEqual(JSON.parse(text(30).toString()));
+  });
+
+  it("applies the combining mark limit to member names at every level", () => {
+    const named = (count: number) => Buffer.from(JSON.stringify({ list: [{ ["a" + "\u0315".repeat(count)]: "ok" }] }));
+    expect(refusal(() => admit(named(31)))).toMatchObject({ code: "bad_json", status: 400, cause: { code: "canonical.combining_mark_limit" } });
+    expect(admit(named(30))).toEqual(JSON.parse(named(30).toString()));
+  });
+
   it("only byte admission can grant the recursively frozen admission marker", () => {
     const value = admit(Buffer.from('{"child":[{"x":1}]}')) as { child: { x: number }[] };
     for (const item of [value, value.child, value.child[0]]) {

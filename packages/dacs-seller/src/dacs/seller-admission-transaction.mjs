@@ -1,13 +1,16 @@
 // K1's admission transaction for a context start: D2-D5 (intent, policy hold, acceptance, wire reservation), the fenced
 // completion D7/D8a-c, compensation C1-C4 with its outcome-first settlement, durable hold release, the sweep and the read-only
 // admission record. The host routes the context step through it and runs its sweep at startup and every minute.
+import { ABANDONED_PURCHASE_MS } from './abandoned-purchase.mjs';
+import { freshBuyerDecision, readBuyerCheck, saveBuyerCheck, timedRequirement } from './buyer-credential-read.mjs';
 import { randomUUID } from 'node:crypto';
-import { canonicalize, compositeVerificationAddress, isAttestationRef, isCanonicalClaimReference, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
+import { canonicalize, compositeVerificationAddress, isAttestationRef, isCanonicalClaimReference, isCanonicalJobId, requiredStanding, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS, isTp1WireProfile, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { boundedCall, isBoundedCallTimeout } from './bounded-call.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
+import { validateSavedRequest } from './seller-saved-request.mjs';
 import { SellerTransportError, pinValid, sellerStoreInternals } from './seller-transport-auth.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS } from './session-admission.mjs';
 import { isRecord } from '../util/plain-values.mjs';
@@ -132,6 +135,13 @@ function contextOutcomeClass(row, outcome) {
   } catch { return 'other'; }
 }
 
+// A final refusal is the seller's own completed answer: a refusal status, or an explicit rejection. An answer nobody can read is none.
+function isFinalContextRefusal(outcome) {
+  let answer;
+  try { answer = JSON.parse(outcome?.text); } catch { return false; }
+  return isRecord(answer) && (isRefusalStatus(outcome.status) || (outcome.status === 200 && answer.disposition === 'rejected'));
+}
+
 /**
  * Creates the admission transaction on the shared store `createSellerTransportStore` returned, in its one SQLite transaction owner.
  * `policy` is `createSellerContextAdmission`'s `{ reserve, release }`; `completeWire(effect, outcome)` is synchronous and completes only
@@ -154,8 +164,11 @@ function contextOutcomeClass(row, outcome) {
  * It throws TypeError for a job that is not canonical or a trigger that is not one of those four strings; for an unknown job it writes nothing.
  * `sweep({ startup })` is K1's sweep over every unfinished row (the ledger's startup closing first when `startup`). It visits a row only while
  * `stopped()` answers false: a stopped sweep leaves the rows it did not visit as they were, and still runs the startup closing and the slot
- * retirement, which grant no effect. A startup sweep also ends every row
- * still running, a direct request's included, as compensation trigger `a` does; a periodic sweep ends a delegated running row only by trigger `c`. It waits at most 10,000 ms for a
+ * retirement, which grant no effect. Without the two optional readers, startup fences running rows as trigger `a` does.
+ * An admitted row can still resume before its deadline because its work has not started. Counterparty hosts supply both
+ * `vetRowState(jobId)` (async) and `paymentExposed(jobId)` (synchronous). Startup fences admitted or running rows for an
+ * interrupted, corrupt or unsuccessful check only with explicit evidence of no payment exposure. A periodic sweep ends
+ * a delegated running row only by trigger `c`. It waits at most 10,000 ms for a
  * row's lease and 30,000 ms for its pass, records a row it could not finish on that row and goes on to the next; it rejects with an AggregateError
  * after visiting every row when it could not record one. A periodic sweep called while one runs answers that one; a startup sweep rejects with
  * TypeError while a begin is live or a sweep runs, and a periodic one leaves a live begin's intent alone. Direct admissions are fenced after
@@ -165,8 +178,8 @@ function contextOutcomeClass(row, outcome) {
  * `fitsNewPurchase()` is whether a new purchase's whole allotment fits, after the slot retirement admission runs first. `admissionRecord(jobId)` is the frozen read-only projection, or null.
  * Throws TypeError for an unusable option; operations reject with a SellerTransportError (guard errors keep their own class) that keeps its cause.
  */
-export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines }) {
-  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots, neverPaid } = sellerStoreInternals(store);
+export function createContextAdmissionTransaction({ store, policy, capacity, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped, deadlines, vetRowState = null, paymentExposed = null, buyerCredentials = null }) {
+  const { db, transaction, challenges, admissionCounts, limits, reserveAdmissionWithin, retireSlotsWithin, retireSlots, neverPaid, neverCommitted, finishedOrUnpaid } = sellerStoreInternals(store);
   if (![policy?.reserve, policy?.release, effectEvidence, inspectContextOutcome, completeWire, now, ready, stopped].every((port) => typeof port === 'function')
     || !Number.isSafeInteger(deadlines?.policyMs) || deadlines.policyMs <= 0 || !ownsPurchaseCapacity(store, capacity)) {
     throw new TypeError('admission needs the store, its purchase capacity, policy, evidence, completion, clock, readiness, stop and deadline ports');
@@ -269,7 +282,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const vetPresenters = { buyer: presenter, seller: sellerBundlePresentedBy };
     return { input, row: { jobId, buyer, seller, listingPin, contextScopeHash, nonce, presentationHash, holdId: randomUUID(), state: 'intent', rev: 1, compensation: null,
       cleanup: { releasePending: false, holdCall: 'none', cause: null, tries: 0 }, createdAt: time, admittedAt: null, attempt: null, attemptFence: null, delegationExpiresAt, contextOutcome: null,
-      contextBinding: wireOperationBinding({ profile: purchaseProfile, buyer, agreementHash: contextScopeHash }), vetPresenters,
+      contextBinding: wireOperationBinding({ profile: purchaseProfile, buyer, agreementHash: contextScopeHash }), vetPresenters, vetOperationId: null,
       vetAddresses: { buyer: compositeVerificationAddress(jobId, vetPresenters.buyer), seller: compositeVerificationAddress(jobId, vetPresenters.seller) } } };
   }
 
@@ -365,10 +378,18 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       const row = read(input.jobId), time = clock();
       if (row?.state !== 'intent' || row.rev !== rev) fail('context_admission_closed');
       requireOwner(input); checkLimits(input.buyer, true);
-      const admitted = update(row, { state: 'admitted', admittedAt: time, cleanup: { ...row.cleanup, holdCall: 'settled' } });
+      // Phase 0 keeps a TP1 profile even when no opening was requested. Remember that exact pair across restarts.
+      const acceptedProfile = input.savedRequest === undefined ? undefined : profileStamp(input.purchaseProfile, input.savedRequest);
+      const admitted = update(row, { state: 'admitted', admittedAt: time, acceptedProfile, cleanup: { ...row.cleanup, holdCall: 'settled' } });
       const accepted = { ...input.accepted, admittedAt: time, firstAdmission: { ...input.accepted.firstAdmission, checkedAt: time } };
       if (!challenges.acceptWithin(input.owner, input.nonce, accepted)) fail('context_admission_closed');
-      for (const hook of acceptanceHooks) runAcceptanceHook(hook, input);
+      for (const hook of acceptanceHooks) runAcceptanceHook(hook, { ...input, accepted });
+      // The acceptance hook has now saved this job's opening. Before the first Vet,
+      // losing just its buyer admission must not turn it into an ordinary opening.
+      if (input.savedRequest) {
+        const saved = db.prepare('SELECT admission FROM kit_saved_requests WHERE job = ?').get(row.jobId);
+        if (saved?.admission != null) update(admitted, { acceptedAdmission: sha256Hex(saved.admission) });
+      }
       return Object.freeze({ jobId: admitted.jobId, rev: admitted.rev });
     });
   }
@@ -378,18 +399,40 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     await call.settled;
     try { patchCleanup(jobId, () => ({ holdCall: 'settled' })); } catch (fault) { endedCalls.add(jobId); throw fault; }
   }
+  // Retry only the rolled-back write. In particular, a busy acceptance must never repeat the hold.
+  async function retryBusy(input, write, error) {
+    const until = Math.min(input.accepted.firstAdmission?.challengeExpiresAt, input.delegationExpiresAt ?? Infinity);
+    const remaining = () => {
+      try { return until - clock(); } catch { return 0; }
+    };
+    for (let budget = SESSION_CHALLENGE_LIFETIME_MS; budget > 0 && error?.code === 'SQLITE_BUSY' && isUint(until); budget -= 250) {
+      budget = Math.min(budget, remaining());
+      if (!Number.isFinite(budget) || budget <= 0) break;
+      await new Promise((resolve) => setTimeout(resolve, Math.min(250, budget)));
+      if (budget <= 250 || !(remaining() > 0)) break;
+      try { return write(); } catch (fault) { error = fault; }
+    }
+    throw error;
+  }
   // D3 and D4 under the job lease. The caller's answer settles as soon as D4 or its failure is recorded; the lease is held on until a
   // policy call that the deadline outran has settled, so neither cleanup nor a later reserve can race a late hold. A failure is then
   // compensated under that same lease (C2 to C4).
   async function admit(input, intent, answer) {
     let call = null;
     try {
-      markHoldCall(input.jobId, intent.rev);
+      const mark = () => markHoldCall(input.jobId, intent.rev);
+      try { mark(); } catch (error) { await retryBusy(input, mark, error); }
       call = boundedWork(() => policy.reserve({ jobId: input.jobId, effect: wireOperationId({ seller: input.seller, jobId: input.jobId, path: PATHS.context }),
         writes: POLICY_HOLD_WRITES, hold: intent.holdId }), { timeoutMs: deadlines.policyMs });
       await awaitHold(call);
-      answer.resolve(acceptAdmission(input, intent.rev));
+      const accept = () => acceptAdmission(input, intent.rev);
+      try { answer.resolve(accept()); } catch (error) { answer.resolve(await retryBusy(input, accept, error)); }
     } catch (error) {
+      if (error?.code === 'SQLITE_BUSY') {
+        if (call !== null) endedCalls.add(input.jobId);
+        answer.reject(error);
+        return;
+      }
       let fault = null;
       try { recordStartFailure(input, error); } catch (storeFault) { fault = storeFault; }
       answer.reject(fault ?? error);
@@ -401,6 +444,10 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     hooksSealed = true;
     assertKitOperationAdmitted('begin');
     const { input, row } = startRow(request, clock());
+    const start = () => startAdmission(input, row);
+    try { return start(); } catch (error) { return retryBusy(input, start, error); }
+  }
+  function startAdmission(input, row) {
     commitIntent(input, row);
     // Registered in the turn the intent commits, with no await between; only this begin's own compare-and-delete removes it.
     const owner = { rev: row.rev, token: Symbol('live begin') };
@@ -494,35 +541,63 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   // The allocation follows the row's end in the same transaction. A validated `present` context returns only its own slot, so
   // the purchase's later stages still spend theirs; every other end releases all open slots. A class this table lacks releases nothing and
   // refuses, so the settlement rolls back and the row keeps its cause.
-  function cleanAllocationWithin(row) {
-    const cleanup = ALLOCATION_CLEANUP.get(row.state === 'aborted' ? 'none' : row.contextOutcome);
+  function cleanAllocationWithin(row, refused) {
+    const cleanup = ALLOCATION_CLEANUP.get(row.state === 'aborted' || (buyerCredentials && row.buyerCheckEnd) ? 'none' : row.contextOutcome);
     if (cleanup === undefined) fail('context_outcome_unavailable', 503);
     const allocation = capacity.allocationWithin(row.jobId);
     if (allocation?.state !== 'live') return;
     const held = { allocationId: allocation.allocationId, allocationRev: allocation.rev };
-    if (cleanup === 'all') capacity.releaseAllWithin(held); else capacity.returnRouteSlotWithin({ ...held, route: PATHS.context });
+    if (cleanup === 'all') capacity.releaseAllWithin({ ...held, refused }); else capacity.returnRouteSlotWithin({ ...held, route: PATHS.context });
+  }
+  function profileStamp(profile, opening) {
+    return sha256Hex(canonicalize([profile, opening?.hash ?? null, opening?.policyDigest ?? null]));
+  }
+  // Recheck the copy in the release transaction. A peer or an unmatched profile keeps its place.
+  function ordinaryVetWithin(row) {
+    if (db.prepare('SELECT 1 FROM peer_jobs WHERE job = ?').get(row.jobId)) return false;
+    const opening = db.prepare('SELECT bytes, hash, policy_digest AS policyDigest, admission FROM kit_saved_requests WHERE job = ?').get(row.jobId);
+    if (opening?.admission != null) return false;
+    if (opening) validateSavedRequest(opening);
+    const profile = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(row.jobId);
+    if (!profile) return row.acceptedProfile === undefined;
+    const tuple = JSON.parse(profile.profile);
+    return isTp1WireProfile(tuple) && canonicalize(tuple) === profile.profile
+      && row.acceptedProfile === profileStamp(tuple, opening);
   }
   // A transition to a closed state, with the allocation's cleanup in the same transaction.
-  function closeWithin(row, patch) {
+  function closeWithin(row, patch, refusal = false) {
     // Every fence needs fresh payment evidence here, after the last await. A successful context keeps the order open.
-    if (row.state === 'compensating' && patch.contextOutcome !== 'success'
-      && !neverPaid(row.jobId, row.seller)) fail('context_compensation_undetermined', 503);
+    const compensating = row.state === 'compensating' && patch.contextOutcome !== 'success';
+    // A saved final refusal before any commitment is itself the proof that this place is free, whatever row was lost since.
+    const refused = compensating && refusal && neverCommitted(row.jobId, row.seller);
+    if (compensating && !refused && row.acceptedAdmission !== undefined) {
+      const saved = db.prepare('SELECT admission FROM kit_saved_requests WHERE job = ?').get(row.jobId);
+      if (typeof saved?.admission !== 'string' || sha256Hex(saved.admission) !== row.acceptedAdmission)
+        fail('context_compensation_undetermined', 503);
+    }
+    if (compensating && (patch.state === 'aborted' || patch.contextOutcome === 'none')
+      && row.compensation.evidence?.some(entry => entry.kind === 'never-dispatched') && !ordinaryVetWithin(row))
+      fail('context_compensation_undetermined', 503);
+    if (compensating && !neverPaid(row.jobId, row.seller)) fail('context_compensation_undetermined', 503);
+    if (patch.state === 'aborted' && !finishedOrUnpaid(row.jobId, {
+      allowUncharged: compensating && !vetRowState && !paymentExposed,
+    })) fail('context_compensation_undetermined', 503);
     const closed = update(row, patch);
-    cleanAllocationWithin(closed);
+    cleanAllocationWithin(closed, refused);
     return closed;
   }
   // D8 from `admitted`, `running` or `compensating`: the row settles with the context outcome's class and its hold is released afterwards.
-  function settleWithin(row, contextOutcome) {
-    return transaction(() => closeWithin(row, { state: 'settled', contextOutcome, cleanup: { ...row.cleanup, releasePending: true } }));
+  function settleWithin(row, contextOutcome, refusal) {
+    return transaction(() => closeWithin(row, { state: 'settled', contextOutcome, cleanup: { ...row.cleanup, releasePending: true } }, refusal));
   }
   // The context outcome comes first. It is the class of a completed outcome under this row's own binding, or null while there is none.
   // An inspection that fails, or that reports another binding, throws and settles nothing.
-  function recordedOutcomeClass(row) {
+  function recordedOutcome(row) {
     const view = inspectContextOutcome(row.jobId);
     if (view?.state === 'none') return null;
     if (!['pending', 'ended', 'completed'].includes(view?.state)) fail('context_outcome_unavailable', 503);
     if (view.binding !== row.contextBinding) fail('context_outcome_binding_mismatch');
-    return view.state === 'completed' ? contextOutcomeClass(row, view.outcome) : null;
+    return view.state === 'completed' ? { class: contextOutcomeClass(row, view.outcome), refusal: isFinalContextRefusal(view.outcome) } : null;
   }
   // The exact two sink addresses C3 must cover: the retained presenters' composite addresses, checked against the row's parties.
   function sinkAddresses({ jobId, buyer, seller, vetPresenters, vetAddresses }) {
@@ -574,8 +649,8 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     try {
       let row = adoptEndedCall(read(jobId));
       if (OUTCOME_STATES.includes(row?.state)) {
-        const contextOutcome = recordedOutcomeClass(row);
-        if (contextOutcome !== null) row = settleWithin(row, contextOutcome);
+        const recorded = recordedOutcome(row);
+        if (recorded !== null) row = settleWithin(row, recorded.class, recorded.refusal);
         else if (row.state === 'compensating') await resolveOnProof(row);
       }
       if (await releaseHold(jobId)) clearCause(jobId);
@@ -593,7 +668,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
   function fenceForTrigger(jobId, trigger) {
     return transaction(() => {
       const row = read(jobId);
-      return LIVE_STATES.includes(row?.state) && (trigger !== 'c' || graceElapsed(row)) && fenceWithin(jobId, row.rev, new SellerTransportError(TRIGGER_CODES[trigger], 409));
+      return LIVE_STATES.includes(row?.state) && (trigger !== 'c' || (graceElapsed(row) && !isPaymentExposed(jobId))) && fenceWithin(jobId, row.rev, new SellerTransportError(TRIGGER_CODES[trigger], 409));
     });
   }
   async function compensate(jobId, trigger) {
@@ -622,16 +697,27 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
       if (!['admitted', 'running'].includes(row?.state) || row.delegationExpiresAt !== null) return false;
       const expiresAt = row.admittedAt + DIRECT_REQUEST_LIFETIME_MS;
       if (!isUint(expiresAt)) fail('peer_clock_invalid', 503);
-      return clock() >= expiresAt && fenceWithin(jobId, row.rev, new SellerTransportError('context_direct_expired', 409));
+      return clock() >= expiresAt && !isPaymentExposed(jobId) && fenceWithin(jobId, row.rev, new SellerTransportError('context_direct_expired', 409));
     });
   }
-  // Fences a row that is still running with trigger (a), in one transaction with the read. A startup sweep runs before any begin, so a running
-  // row it finds belongs to a process that stopped, direct request or delegated. An `admitted` row is not fenced here: a direct one is ended
-  // by the age rule in fenceExpiredDirect once DIRECT_REQUEST_LIFETIME_MS has passed after admission, and a delegated one is ended by
-  // trigger (c) once its expiry plus the grace has passed.
-  function fenceRunningLeftover(jobId) {
+  function isPaymentExposed(jobId) {
+    if (paymentExposed === null) return vetRowState !== null;
+    try { return paymentExposed(jobId) !== false; } catch { return true; }
+  }
+  async function readVetRowState(jobId) {
+    try { return await vetRowState(jobId); } catch { return 'unknown'; }
+  }
+  // Startup reads the saved decision under the job lease, then checks payment in the transaction that fences the row.
+  function fenceRunningLeftover(jobId, vetState) {
     return transaction(() => {
       const row = read(jobId);
+      if (isPaymentExposed(jobId)) return false;
+      if (vetRowState !== null || paymentExposed !== null) {
+        if (['admitted', 'running'].includes(row?.state) && ['interrupted', 'corrupt', 'not-passed'].includes(vetState)) {
+          return fenceWithin(jobId, row.rev, new SellerTransportError(vetState === 'not-passed' ? TRIGGER_CODES.d : TRIGGER_CODES.a, 409));
+        }
+        return false;
+      }
       return row?.state === 'running' && fenceWithin(jobId, row.rev, new SellerTransportError(TRIGGER_CODES.a, 409));
     });
   }
@@ -644,7 +730,7 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     const pass = boundedWork(async () => {
       fenceOrphanedIntent(jobId, startup);
       await reconcile(jobId);
-      if (fenceExpiredDirect(jobId) || fenceForTrigger(jobId, 'c') || (startup && fenceRunningLeftover(jobId))) await reconcile(jobId);
+      if (fenceExpiredDirect(jobId) || fenceForTrigger(jobId, 'c') || (startup && fenceRunningLeftover(jobId, vetRowState === null ? null : await readVetRowState(jobId)))) await reconcile(jobId);
     }, { timeoutMs: SWEEP_ROW_TIMEOUT_MS });
     void pass.settled.then(() => lease.release());
     try { await pass.result; } catch (cause) {
@@ -699,7 +785,83 @@ export function createContextAdmissionTransaction({ store, policy, capacity, eff
     return capacity.fitsNewPurchase();
   }
 
+  // Only an explicit null means no Vet record was started. Keep the id even after the reservation ends.
+  function vetOperation(jobId) {
+    const kept = read(jobId)?.vetOperationId;
+    if (kept === undefined) fail('context_admission_closed');
+    return kept;
+  }
+  function buyerBinding(jobId) {
+    const job = challenges.jobBinding(jobId);
+    const saved = db.prepare('SELECT policy_digest FROM kit_saved_requests WHERE job = ?').get(jobId);
+    return saved?.policy_digest === buyerCredentials.policyDigest ? job : null;
+  }
+  function credentialRead(jobId, { forSigning = false } = {}) {
+    if (!isCanonicalJobId(jobId)) return null;
+    try {
+      return transaction(() => readBuyerCheck(buyerCredentials, read(jobId), buyerBinding(jobId), clock(), forSigning), true);
+    } catch (error) {
+      // A diagnostic lookup reports no matching check. Only proven absence or
+      // corruption can trigger compensation at the signing boundary.
+      if (!forSigning && error instanceof SellerTransportError && error.code === 'PROFILE-JOB-HELD') return null;
+      return undefined;
+    }
+  }
+  const rereading = new Set();
+  async function recheckBuyer(jobId, bundleHash) {
+    assertKitOperationAdmitted('recheckBuyer');
+    if (rereading.has(jobId) || !isCanonicalJobId(jobId)) return;
+    const row = read(jobId), job = buyerBinding(jobId);
+    if (row?.state !== 'settled' || row.contextOutcome !== 'success' || !job ||
+        job.buyerBundleHash !== bundleHash || row.buyerCheckEnd || credentialRead(jobId, { forSigning: true }) !== null) return;
+    rereading.add(jobId);
+    try {
+      const accepted = challenges.retainedForSession(row.nonce)?.accepted;
+      const started = clock();
+      let decision, failure;
+      try {
+        decision = await boundedCall(() => freshBuyerDecision(buyerCredentials, row, job, accepted, clock), { timeoutMs: 20_000 });
+      } catch (error) {
+        if (error?.code === 'peer_clock_invalid') throw error;
+        failure = error;
+      }
+      transaction(() => {
+        const at = clock();
+        if (stopped() || at < started || JSON.stringify(read(jobId)) !== JSON.stringify(row) ||
+            JSON.stringify(buyerBinding(jobId)) !== JSON.stringify(job)) fail('context_admission_closed');
+        const evidence = decision?.answer.read;
+        if (evidence && (evidence.jobId !== jobId || evidence.bundleHash !== bundleHash || evidence.judgedAt > at)) fail('context_admission_closed');
+        const standing = requiredStanding(timedRequirement(buyerCredentials.listing.buyerRequirement), evidence ?? null, at);
+        if (standing !== 'current') {
+          // A legacy success is immutable. End only its missing check, after a
+          // bounded reread and independent proof that no payment can be open.
+          if (row.buyerCheck == null && isUint(row.admittedAt) && started >= row.admittedAt &&
+              (standing === 'ended' || started - row.admittedAt >= ABANDONED_PURCHASE_MS) &&
+              !isPaymentExposed(jobId) && finishedOrUnpaid(jobId)) {
+            closeWithin(row, { buyerCheckEnd: standing === 'ended' ? 'expired' : 'unavailable' });
+            return;
+          }
+          if (failure) throw failure;
+          fail('PROFILE-JOB-HELD', 503);
+        }
+        const patch = saveBuyerCheck(buyerCredentials, row, job, row.vetOperationId, decision);
+        if (!patch.buyerCheck || patch.buyerCheck.countsUntil < clock()) fail('context_admission_closed');
+        update(row, patch);
+      });
+    } finally { rereading.delete(jobId); }
+  }
+  function keepVetOperation(jobId, operationId, decision) {
+    transaction(() => {
+      const row = read(jobId);
+      if (!LIVE_STATES.includes(row?.state) || row.vetOperationId !== null || typeof operationId !== 'string' || !operationId) fail('context_admission_closed');
+      const check = decision && buyerCredentials
+        ? saveBuyerCheck(buyerCredentials, row, buyerBinding(jobId), operationId, decision) : {};
+      update(row, { vetOperationId: operationId, ...check });
+    });
+  }
+
   const api = Object.freeze({ begin, reserveContext, runningCheck, jobEffectMutex, compensate, sweep, cleanupPending, readinessCleanupPending, fitsNewPurchase, admissionRecord,
+    vetOperation, keepVetOperation, ...(buyerCredentials && { credentialRead, recheckBuyer }),
     addAcceptanceHook(hook) {
       if (hooksSealed || typeof hook !== 'function') throw new TypeError('an acceptance hook is a synchronous function registered before the first begin');
       acceptanceHooks.push(hook);

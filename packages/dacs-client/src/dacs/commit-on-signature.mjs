@@ -42,9 +42,16 @@ export function signatureCommitmentAnchor(anchor, seller, enabled) {
   return { ...sdkAnchor, async anchorAgreement(input) {
     // The broker invokes this only after retaining the approved signed CREATE.
     // It returns immediately so the buyer remains the sole broadcaster.
-    onCreateAuthorized(input, signedProjection => {
+    let cancel;
+    const authorized = signedProjection => {
       void Promise.resolve().then(() => seller.commitOnSignature(input.artifact.jobId, plainJson(input.artifact), structuredClone(signedProjection))).catch(error => { try { seller.recordFailure?.(error); } catch { /* the stored request stays unknown */ } });
-    });
-    return anchor.anchorAgreement(input);
+    };
+    try {
+      const result = onCreateAuthorized(input, authorized);
+      if (typeof result === 'function') cancel = result;
+      else void Promise.resolve(result).catch(() => {});
+    } catch { /* Early commitment is optional. */ }
+    try { return await anchor.anchorAgreement(input); }
+    finally { try { cancel?.(); } catch { /* Notification cleanup is advisory. */ } }
   } };
 }

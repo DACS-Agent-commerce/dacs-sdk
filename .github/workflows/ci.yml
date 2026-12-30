@@ -258,6 +258,9 @@ jobs:
       - name: Build Node host kit
         run: npm run host:build
 
+      - name: Test installed ingress consumers
+        run: node --test test/ingress/installed.mjs
+
       # Both list the tests of the split seller file by loading it, which imports the built package, so they run after
       # the build.
       - name: Test the shard split

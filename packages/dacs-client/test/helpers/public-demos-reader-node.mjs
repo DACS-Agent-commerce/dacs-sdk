@@ -29,7 +29,8 @@ export function fakeNode({ genesis = TESTNET_IDENTITY, answer = () => undefined 
       if (custom instanceof Response) return custom;
       throw new Error(`TEST-unexpected GET ${path}`);
     }
-    const { message, data } = JSON.parse(init.body).params[0];
+    // The identity question names itself in `method`, every other one in `message`.
+    const { method, message = method, data } = JSON.parse(init.body).params[0];
     requests.push(message);
     const custom = await answer({ message, data, signal: init.signal });
     if (custom instanceof Response) return custom;

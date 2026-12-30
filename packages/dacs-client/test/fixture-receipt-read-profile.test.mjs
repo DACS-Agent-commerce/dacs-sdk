@@ -15,7 +15,7 @@ const { delegatedBuyerWorld } = await import('./helpers/delegated-buyer-world.mj
 const { entryPointClosure, packageDir } = await import('./helpers/entry-point-closure.mjs');
 const { retainedAnswerFixture } = await import('./helpers/retained-answer-fixture.mjs');
 const { createEphemeralWallet } = await import('./fixtures/wallet.mjs');
-const { DEMOS_SR2_FIXTURE_RECEIPT } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
+const { DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, DEMOS_SR2_FIXTURE_RECEIPT } = await import('../../dacs-seller/src/dacs/demos-sr2-adapter.mjs');
 const { DEM_DELIVERY_CONTEXT_SOURCE } = await import('../src/dacs/dem-delivery-context-consumer.mjs');
 const { readDemDeliveryReady } = await import('../src/dacs/dem-delivery-consumer.mjs');
 const { createNativeDemDeliveryCapability } = await import('../src/dacs/native-dem-delivery-consumer.mjs');
@@ -24,13 +24,15 @@ const { deliveryPointerDiffers, retainedAnswerProblem } = await import('../src/d
 const { DEVNET_PURCHASED_REPORT_KIND } = await import('../src/devnet-demo/deliverable.mjs');
 const { FIXTURE_DELIVERY_SUBSTRATE, FIXTURE_RECEIPT_LABELS, LIVE_RECEIPT_LABELS, RECEIPT_LABEL_KEYS, fixtureReceiptLabels, readsFixtureReceipts,
   useFixtureReceiptReadProfile } = await import('../src/dacs/receipt-label-read-profile.mjs');
+const { workEnded } = await import('../../dacs-seller/test/helpers/payment-expiry-world.mjs');
 
 const PAYMENTS = DACS_SELLER_HTTP_PATHS.payments;
 const RECEIPT_DIFFERS = 'its Deliverable receipt differs from the verified delivery';
 const BYTES_DIFFER = 'canonical deliverable bytes differ from the bound SDK delivery-ready result';
 const labelsOf = (receipt) => Object.fromEntries(RECEIPT_LABEL_KEYS.map((key) => [key, receipt[key]]));
 const protocolOf = (b, p) => b.stored(p.id).state.protocol;
-const paymentAnswer = (b, p) => Object.values(protocolOf(b, p).delegatedCommandHandoffs).find((entry) => entry.route === PAYMENTS).answer.result.answer;
+const paymentAnswer = (b, p) => protocolOf(b, p).sellerAnswer
+  ?? Object.values(protocolOf(b, p).delegatedCommandHandoffs).find((entry) => entry.route === PAYMENTS).answer.result.answer;
 
 /** A paid purchase run through the public service until the wallet's transfer is reported. */
 async function reportedPaidPurchase(b) {
@@ -47,6 +49,18 @@ async function reportedPaidPurchase(b) {
   await b.handOff(p);
   await p.call('reportWalletResult', { txHash: b.buyerPays(p) });
   return p;
+}
+
+async function recheckUntilSettled(b, p) {
+  for (let turn = 0; turn < 12; turn++) {
+    await p.call('protocolRecheck');
+    const protocol = protocolOf(b, p);
+    if (!['delivered-evidence-pending', 'native-payment-evidence-held'].includes(protocol.stage)) return;
+    await workEnded({ native: { dataDirectory: b.native.dataDirectory, listing: b.native.listing }, s: { jobId: p.jobId } }).catch(() => {});
+    const retryAt = protocol.deliveredPending?.retryAt;
+    if (retryAt && retryAt > b.now()) b.advanceBoth(retryAt - b.now());
+    else await new Promise((resolve) => setTimeout(resolve, 250));
+  }
 }
 
 // A live-labelled Deliverable receipt as the buyer reads it, and the same receipt with other labels or fields as an answer carries it.
@@ -96,7 +110,8 @@ function deliverableRead({ read, answered, marked }) {
 }
 
 test('a paid delegated purchase reads its fixture Deliverable back and ends delivered', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true }), p = await reportedPaidPurchase(b);
+  const b = await delegatedBuyerWorld(t, { paid: true, chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY }), p = await reportedPaidPurchase(b);
+  await recheckUntilSettled(b, p);
   assert.ok(Object.keys(paymentAnswer(b, p).publicSignedCreates ?? {}).length > 0, 'the payment answer carries the signed CREATE pointers');
   assert.deepEqual(labelsOf(paymentAnswer(b, p).delivery.anchorReceipt), labelsOf(DEMOS_SR2_FIXTURE_RECEIPT), 'the seller answered with its fixture receipt');
   const assertDelivered = (leg) => {
@@ -106,7 +121,6 @@ test('a paid delegated purchase reads its fixture Deliverable back and ends deli
     assert.deepEqual(labelsOf(paymentAnswer(b, p).delivery.anchorReceipt), labelsOf(DEMOS_SR2_FIXTURE_RECEIPT), `${leg}: the saved answer's receipt is not relabelled`);
     assert.notEqual(nativeEvidence.sellerAnswerNotRetained, RECEIPT_DIFFERS, `${leg}: retention does not refuse the answer's fixture receipt`);
   };
-  await p.call('protocolRecheck');
   assertDelivered('after a recheck');
   b.restart();
   await p.call('protocolRecheck');
@@ -114,8 +128,8 @@ test('a paid delegated purchase reads its fixture Deliverable back and ends deli
 });
 
 test('the production buyer reader still rejects a fixture-labelled Deliverable receipt', async (t) => {
-  const b = await delegatedBuyerWorld(t, { paid: true, fixtureReceipts: false }), p = await reportedPaidPurchase(b);
-  await p.call('protocolRecheck');
+  const b = await delegatedBuyerWorld(t, { paid: true, fixtureReceipts: false, chainIdentity: DEMOS_SR2_FIXTURE_CHAIN_IDENTITY }), p = await reportedPaidPurchase(b);
+  await recheckUntilSettled(b, p);
   const delivery = b.events(p.id).filter(({ type }) => type === 'protocol_delivery').at(-1)?.data;
   assert.deepEqual([protocolOf(b, p).stage, delivery?.outcome, delivery?.reason, protocolOf(b, p).sellerAnswer], ['delivery-rejected', 'rejected', BYTES_DIFFER, undefined],
     'the purchase rejects the fixture Deliverable and keeps no seller answer');

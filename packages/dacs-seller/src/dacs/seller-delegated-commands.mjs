@@ -4,10 +4,11 @@
 // this closure makes, spends and reads. The command signs the Base answer through `signCommandAnswer`, which signs only a request
 // the dispatched Base route opened, and the mount writes what the command returns.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, openWireEnvelope, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, openWireEnvelope, wireRequestHash } from '@kynesyslabs/dacs/wire';
 import { DELEGATED_COMMAND_ROUTES } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
 import { checkStoredSuspension } from './stored-payment-suspension.mjs';
 
 const { refuse, isPlainObject, exactKeys } = delegatedSessionRows;
@@ -176,7 +177,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
   // Reuse a current proof. For a missing or expired proof, sign the same answer for that request
   // even after the request expires, passing the key's evidence for a stored final refusal.
   // Neither the request nor any CREATE is signed again.
-  const lookupAnswer = async (body, result, evidence) => {
+  const lookupAnswer = async (body, result, evidence, refresh = false) => {
     const { envelope, request } = JSON.parse(Buffer.from(result.derivedHeader, 'base64url').toString('utf8'));
     const { header } = encodeEnvelope(envelope), scope = wire.bootstrap?.enter(header, body.body.route);
     try {
@@ -190,6 +191,7 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
         if (canonicalize(proof) !== canonicalize(expected)) identityRequired();
         if (proof.expiresAt > wire.now()) return result;
       }
+      if (refresh && canonicalize(wire.store.challenges.purchaseProfile(payload.jobId)) !== canonicalize(payload.profile)) identityRequired();
       checkStoredSuspension(result, payload);
       return { ...result, peerHeader: await auth.sign(payload, result.status, result.text, evidence) };
     } finally { scope?.end(); }
@@ -230,6 +232,10 @@ export function createDelegatedCommands({ delegatedCommands, wire, agent, auth, 
         signCommandAnswer: (input) => signCommandAnswer(state, body, input), explicitResumeScope, ...(replayOnly ? { replayOnly } : {}) }));
       const stored = result;
       if (replayOnly) result = await lookupAnswer(body, stored);
+      else if (stored.peerHeader === null && stored.derivedHeader && body.body.route === DACS_SELLER_HTTP_PATHS.payments
+        && twoSidedProfile(wire.store.challenges.purchaseProfile(body.scope.jobId))) {
+        result = await lookupAnswer(body, stored, undefined, true);
+      }
       checkStoredSuspension(stored);
     } catch (error) {
       return await unsignedFailure(res, error?.code === 'session_scope_refused' ? new SellerTransportError(error.code, 403) : error);

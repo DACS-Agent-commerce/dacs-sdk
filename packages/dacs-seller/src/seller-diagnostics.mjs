@@ -6,7 +6,7 @@ import { approvalIdOfName } from './cli/approval-files.mjs';
 import { REPORT_DIRECTORY_MAX_ENTRIES } from './cli/report-limits.mjs';
 
 const DIAGNOSTIC_CODES = new Set([
-  'seller_diagnostic_unknown', 'runtime_unsupported', 'commitment_failed',
+  'seller_diagnostic_unknown', 'PROFILE-JOB-HELD', 'runtime_unsupported', 'commitment_failed',
   'seller_key_unavailable', 'seller_key_location_invalid', 'seller_key_format_invalid',
   'seller_key_derivation_failed', 'seller_key_claim_mismatch', 'seller_key_role_refused', 'seller_key_closed',
   // The delegated sessions key (cli/session-key.mjs): absent, refused by the loader, malformed, or outside the data directory.
@@ -27,10 +27,10 @@ const DIAGNOSTIC_CODES = new Set([
   // An order's record of payments to check that could not be changed (dacs/payments-to-check.mjs).
   'seller_payment_record_failed',
   // The Listing publication command and its records (cli/listing-publish.mjs), and the effect history it reads.
-  'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
+  'previous_purchase_open', 'seller_state_locked', 'listing_publication_unconfirmed', 'listing_already_published', 'listing_records_disagree', 'listing_stage_conflict',
   'listing_durability_failed', 'listing_publication_unresolved', 'eb_history_unavailable', 'eb_persist_failed',
   'listing_publication_held', 'listing_terms_differ_from_attempt', 'listing_pin_capacity', 'listing_evidence_unavailable', 'listing_evidence_invalid',
-  'listing_too_large', 'deployment_unqualified',
+  'listing_too_large', 'listing_identity_session_nonce', 'deployment_unqualified',
   // A start's capability factory (cli/seller-composition.mjs): a capability it could not build, named in `capability`, and the
   // published Listing it could not confirm.
   'seller_capability_unavailable', 'seller_listing_unpublished', 'seller_listing_signature_invalid',
@@ -87,7 +87,7 @@ const CONTEXT_VALUES = Object.freeze({
     'source-invalid', 'source-changed', 'required-store-missing', 'output-mode-invalid', 'unknown-error'],
   reason: ['not-absolute', 'exists', 'inside-data-directory', 'parent-missing', 'not-canonical-parent',
     'address-in-use', 'not-permitted', 'address-not-available', 'other'],
-  // What to do when the published Listing's report size is not the configured service's.
+  // What to do when the published Listing's report size is not the configured service's, or a stored Listing is too large to store.
   hint: ['restore-published-service', 'publish-with-new-listing-id'],
 });
 // Context reported as a positive integer: a ledger line, and sizes reported on listing_too_large and service_report_size_mismatch.
@@ -138,6 +138,7 @@ const WIRE_REFUSAL_CODES = [
   'tp1_profile_missing', 'wire_input_invalid', 'wire_route_requires_preagreement',
 ];
 const REFUSAL_CODES = new Set([...WIRE_REFUSAL_CODES,'operation_uncertain', 'seller_session_unavailable', 'session_admission_unavailable',
+  'context_challenge_already_ended', 'refused_message_limit',
   'seller_command_store_unavailable', 'seller_source_unavailable', 'seller_response_too_large', 'signed_create_unavailable',
   'seller_effect_pending', 'seller_replay_guard_invalid', 'seller_replay_guard_unavailable', 'seller_configuration_invalid',
   'late_payment_after_end', 'late_payment_other_order', 'late_payment_unproven', 'late_payment_withheld', 'late_payment_read_timeout', 'late_payment_busy',

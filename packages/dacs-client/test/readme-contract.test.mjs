@@ -360,6 +360,15 @@ probe('README shipped host adapters: required handoff options, the local account
   assert.equal(verify().challengeId, issued.challengeId);
   assert.throws(verify, { code: 'challenge_replayed' });
 });
+// continue-after-restart.test.mjs asks a service whose challenges have no `continuation`.
+probe('README request to go on after a restart: the same two calls under a purpose of its own that a host cannot take',
+  ['challenges', 'continuation', 'continue-purchase', 'purpose', 'continue_request_unavailable'], t => {
+  const { db } = database(t), store = client.createSqlitePurchaseStore();
+  const make = purpose => client.createPurchaseChallenges({ db, store, origin: 'https://portal.example.invalid', purpose, ttlMs: 60_000, now: () => NOW });
+  const challenges = make('approve-purchase');
+  assert.deepEqual(Object.keys(challenges.continuation), ['issue', 'verifyAndConsume']);
+  assert.throws(() => make('continue-purchase'), { name: 'TypeError', message: /challenge_purpose_invalid/ });
+});
 probe('README required schema table exactly matches the exported schema', [], t => {
   const { db } = database(t);
   const expected = db.prepare("SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name").all()
@@ -368,6 +377,18 @@ probe('README required schema table exactly matches the exported schema', [], t 
     .map(m => [m[1], m[2]]).sort((a, b) => a[1].localeCompare(b[1]));
   assert.deepEqual(documented, expected);
   for (const [, name] of expected) covered.add(name);
+});
+const VET_COLUMN_MIGRATION = 'ALTER TABLE operations ADD COLUMN vet_operation_id TEXT';
+probe('README two-sided column: applying the schema again does not add it, the documented command does', ['vet_operation_id', VET_COLUMN_MIGRATION], t => {
+  const { db } = database(t);
+  const column = () => db.prepare('PRAGMA table_info(operations)').all().find(row => row.name === 'vet_operation_id');
+  assert.equal(column().notnull, 0);
+  db.exec('ALTER TABLE operations DROP COLUMN vet_operation_id');
+  db.exec(client.PURCHASE_STATE_SCHEMA);
+  assert.equal(column(), undefined);
+  assert.ok(section('Schema').includes(`\`${VET_COLUMN_MIGRATION}\``));
+  db.exec(VET_COLUMN_MIGRATION);
+  assert.equal(column().notnull, 0);
 });
 probe('README delegated approval reader: each answer over the saved row, the session\'s own binding, and the refusals of a wrong input and of a store without the column',
   ['createDelegatedPurchaseApprovalReader({db, accountId, purchaseId, binding})', '{readBeginState, read}', 'readBeginState', 'read', 'db', 'binding', '{current: true}', '{current: false, code}',

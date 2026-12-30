@@ -93,13 +93,13 @@ for (const [name, jump] of [['10 minutes ahead', 10 * MINUTE], ['10 minutes back
   });
 }
 
-test('a paid purchase is delivered once when the seller restarts between the payment and an early-stamped delivery', async (t) => {
+test('a paid purchase is delivered once when the seller restarts between an early-stamped delivery and payment evidence', async (t) => {
   const { world, p } = await committedPurchase(t, deliveryBlockEarly);
   const txHash = p.pay();
   world.faults.walletBroadcast = 1;
   const cut = await p.send(txHash);
   assert.equal(cut.body.status, 'held', cut.text);
-  assert.deepEqual(records(world, p), { paymentEvidence: 0, deliverables: 0, deliveryEvidence: 0 });
+  assert.deepEqual(records(world, p), { paymentEvidence: 0, deliverables: 1, deliveryEvidence: 0 });
   await world.restart();
   assertDeliveredOnce(world, p, await p.send(txHash), { broadcasts: 2 });
 });
@@ -115,7 +115,7 @@ test('a paid purchase is delivered once when the seller restarts between an earl
   const txHash = p.pay();
   const cut = await p.send(txHash);
   assert.ok(!['delivery-ready', 'delivered'].includes(deliveryStatus(cut)), cut.text);
-  assert.deepEqual(records(world, p), { paymentEvidence: 1, deliverables: 1, deliveryEvidence: 0 });
+  assert.deepEqual(records(world, p), { paymentEvidence: 0, deliverables: 1, deliveryEvidence: 0 });
   source.binding = shown;
   await world.restart();
   assertDeliveredOnce(world, p, await p.send(txHash));

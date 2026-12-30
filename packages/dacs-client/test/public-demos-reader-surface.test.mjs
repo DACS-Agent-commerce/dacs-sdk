@@ -1,12 +1,12 @@
-// The public Demos reader is a closed, read-only object: nine reads and five metadata fields.
+// The public Demos reader is a closed, read-only object: ten reads and five metadata fields.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fakeNode, jsonResponse, TESTNET_IDENTITY, RPC_URL } from './helpers/public-demos-reader-node.mjs';
 
 const READ_NAMES = ['readStorageProgram', 'getAddressBalance', 'getTransactionFees', 'networkIdentity', 'getAddressNonce',
-  'observePurchaseTransfer', 'observeTransfer', 'getTransaction', 'findTransferAtNonce'];
+  'observePurchaseTransfer', 'observeTransfer', 'getTransaction', 'findTransferAtNonce', 'getIdentities'];
 const METADATA = ['network', 'pinnedIdentity', 'rpcOrigin', 'observer', 'evidenceMode'];
-const FORBIDDEN = ['getIdentities', 'observePassiveTransfer', 'raw', 'inner', 'request', 'fetch', 'fetchImpl', 'rpc', 'readRpc', 'chainReader',
+const FORBIDDEN = ['observePassiveTransfer', 'raw', 'inner', 'request', 'fetch', 'fetchImpl', 'rpc', 'readRpc', 'chainReader',
   'broadcastTransaction', 'broadcast', 'sign', 'signer', 'signTransaction', 'wallet', 'transport', 'capability', 'journal', 'reader'];
 import { sender, signedTransfer } from './helpers/signed-transfer.mjs';
 import { networkInfo } from './helpers/network-info.mjs';
@@ -15,7 +15,7 @@ const tx = signedTransfer({ type: 'native', from: WALLET, from_ed25519_address: 
   data: ['native', { nativeOperation: 'send', args: [WALLET, '1'] }] });
 const HASH = tx.hash;
 
-test('the reader\'s own keys are exactly the nine reads and five metadata fields, with no symbols', () => {
+test('the reader\'s own keys are exactly the ten reads and five metadata fields, with no symbols', () => {
   const reader = fakeNode().reader();
   assert.deepEqual(Object.keys(reader).sort(), [...READ_NAMES, ...METADATA].sort());
   assert.deepEqual(Reflect.ownKeys(reader).sort(), [...READ_NAMES, ...METADATA].sort());
@@ -67,11 +67,11 @@ test('the values each read returns hold data only, with no function, signer or t
     if (message === 'getBlockByNumber' && data.blockNumber === 7) return { number: 7, status: 'confirmed', content: { ordered_transactions: [HASH], timestamp: 1_900_000_000 } };
     return { getAddressInfo: { balance: '5' }, getNetworkParameters: { networkFee: 1, rpcFee: 1 }, getAddressNonce: 3, getTransactionStatus: included,
       getTxByHash: { ...tx, status: 'confirmed', blockNumber: 7 }, getNetworkInfo: networkInfo(),
-      getTransactionHistory: [] }[message];
+      getTransactionHistory: [], getIdentities: { xm: {}, web2: {}, pqc: {} } }[message];
   } });
   const reader = node.reader();
   const calls = { readStorageProgram: ['stor-' + 'b'.repeat(40)], getAddressBalance: [WALLET], getTransactionFees: [], networkIdentity: [], getAddressNonce: [WALLET],
-    observePurchaseTransfer: [HASH], observeTransfer: [HASH], getTransaction: [HASH], findTransferAtNonce: [WALLET, 3] };
+    observePurchaseTransfer: [HASH], observeTransfer: [HASH], getTransaction: [HASH], findTransferAtNonce: [WALLET, 3], getIdentities: [WALLET] };
   for (const name of READ_NAMES) assertNoFunction(await reader[name](...calls[name]), name);
   assert.equal((await reader.observeTransfer(HASH)).status, 'included', 'the observation answer was a full included transfer');
 });

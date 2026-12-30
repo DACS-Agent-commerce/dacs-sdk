@@ -12,7 +12,6 @@ import { testEffectBoundary, testRunCreate } from './agent-signing.mjs';
 const url=new URL('../../src/devnet-demo/agreement-context.mjs',import.meta.url);
 export async function stagedProvider(config){
  const module=await privateModule(url,[],source=>{
-  source=source.replace('  throw new Error("Vet context is not assembled");\n','');
   const file=ts.createSourceFile('vet.mjs',source,ts.ScriptTarget.Latest,true,ts.ScriptKind.JS);
   const factory=file.statements.find(node=>ts.isFunctionDeclaration(node)&&node.name?.text==='createDevnetDemoAgreementContextProvider');
   if(!factory?.body)throw new Error('TEST staged factory missing');

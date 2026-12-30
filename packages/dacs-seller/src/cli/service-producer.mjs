@@ -2,10 +2,11 @@
 // export returns for each purchase. Both go through createDevnetPurchasedReportProducer, which checks every call's result.
 import { isAbsolute } from 'node:path';
 import { pathToFileURL } from 'node:url';
-import { canonicalize, compositeVerificationAddress, deriveFixedPriceAgreement } from '@kynesyslabs/dacs';
+import { canonicalize, compositeVerificationAddress, deriveFixedPriceAgreement, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { inspectListingTerms } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
-import { buildUnsignedIdentityBundle, identityBundleAtSignedSize, rebuildListingDraft } from '../dacs/listing.mjs';
-import { agreementInput } from '../dacs/purchase-protocol.mjs';
+import { buildUnsignedIdentityBundle, DEM_RAIL, identityBundleAtSignedSize, rebuildListingDraft } from '../dacs/listing.mjs';
+import { agreementInput, listingPin } from '../dacs/purchase-protocol.mjs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { createDevnetPurchasedReportProducer, purchasedReportSize } from '../devnet-demo/deliverable.mjs';
 import { OperationError } from '../operations.mjs';
@@ -23,9 +24,11 @@ const hex = (pair) => pair.repeat(32);
 // reach no store, network or signing key.
 const SAMPLE_PURCHASES = Object.freeze([
   Object.freeze({ jobId: '01J8N4YV7YVYQ4DB7M8T000001', buyer: `did:demos:agent:${hex('11')}`, presentedAt: 1_700_000_000_000,
+    bound: 'lower', subnet: hex('33'), lastMessageHash: hex('44'),
     buyerPresentedAt: 1_700_000_059_000, generatedAt: 1_700_000_060_000, sessionNonce: hex('aa'), buyerSessionNonce: hex('cc'),
     buyerVetHash: hex('77'), sellerVetHash: hex('99'), settlementId: `demos:${hex('aa')}`, sigByte: 0x11 }),
   Object.freeze({ jobId: '01K9P5ZW8ZWZR5EC8N9V999999', buyer: `did:demos:agent:${hex('22')}`, presentedAt: 1_800_123_456_000,
+    bound: 'upper', subnet: hex('55'), lastMessageHash: hex('66'),
     buyerPresentedAt: 1_800_123_515_000, generatedAt: 1_800_123_516_000, sessionNonce: hex('bb'), buyerSessionNonce: hex('dd'),
     buyerVetHash: hex('88'), sellerVetHash: hex('ee'), settlementId: `demos:${hex('bb')}`, sigByte: 0x22 }),
 ]);
@@ -50,11 +53,36 @@ export async function loadServiceProducer(service, producerClaim) {
   return createDevnetPurchasedReportProducer({ producer: producerClaim, produce: module.default });
 }
 
+function sampleRfqAgreement(listing, sample, buyer, seller) {
+  const { jobId, generatedAt, subnet, lastMessageHash, bound } = sample;
+  const deadline = generatedAt + listing.terms.deadlineSecAfterCommit * 1000;
+  if (!Number.isSafeInteger(deadline)) throw new SellerConfigError('seller_config_invalid', 'listing.deadlineSecAfterCommit');
+  const { range } = inspectListingTerms(listing);
+  const { deliverable } = listing.offering;
+  const party = (role, { identityBundle, vetRecordRef }) => ({
+    role, bundleHash: identityBundleHash(identityBundle), primaryClaim: identityBundle.presentedBy, vetRecordRef,
+  });
+  return {
+    payeeBoundAgreementVersion: '1', jobId, listingRef: listingPin(listing), generatedAt,
+    parties: [party('buyer', buyer), party('seller', seller)],
+    derivedFromPattern: 'rfq', derivedFromChannel: { subnet, lastMessageHash },
+    terms: {
+      price: { amount: range[bound], currency: 'DEM' }, rail: DEM_RAIL, deadline,
+      payoutBindings: [{ railId: DEM_RAIL.railId, phaseIndex: 2, payeeAddress: addressForClaim(seller.identityBundle.presentedBy) }],
+      deliverable: { deliverableType: deliverable.kind, hash: sha256Hex(canonicalize(deliverable)),
+        ...(deliverable.schemaUrl === undefined ? {} : { schemaUrl: deliverable.schemaUrl }) },
+    },
+  };
+}
+
 // Builds one sample `{ agreement, listing, settlementId }` using the same Listing and Agreement builders as a real purchase,
-// with canonical composite Vet references and placeholder signatures of the real length.
-function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeBytes) {
+// with canonical composite Vet references and placeholder signatures of the real length. The sample Listing's identity has a
+// session nonce only when `identity`, that of the published Listing being sized, has one.
+// Derives a fixed Agreement or constructs an RFQ sample at the selected end of the range.
+function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeBytes, identity) {
   const sellerAddress = addressForClaim(sellerClaim), notBefore = sample.presentedAt - SAMPLE_LEAD_MS;
-  const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt, sessionNonce: sample.sessionNonce });
+  const { bundle: sellerUnsigned } = buildUnsignedIdentityBundle({ address: sellerAddress, presentedAt: sample.presentedAt,
+    ...(identity?.sessionNonce === undefined ? {} : { sessionNonce: sample.sessionNonce }) });
   const terms = listingTermsFromConfig(config, sellerClaim, version, expectedSizeBytes);
   const draft = rebuildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(sellerUnsigned),
     listingVersion: version, notBefore, notAfter: notBefore + SAMPLE_VALIDITY_MS });
@@ -63,12 +91,11 @@ function samplePurchaseInput(config, sellerClaim, version, sample, expectedSizeB
   const { bundle: buyerUnsigned } = buildUnsignedIdentityBundle({ address: addressForClaim(sample.buyer), presentedAt: sample.buyerPresentedAt, sessionNonce: sample.buyerSessionNonce });
   const buyerBundle = identityBundleAtSignedSize(buyerUnsigned);
   const vetRef = (party, hash) => ({ anchor: { kind: 'storage-program', locator: compositeVerificationAddress(sample.jobId, party) }, contentHash: hash, signer: sellerClaim });
-  const base = agreementInput({ jobId: sample.jobId, listing, buyerBundle, generatedAt: sample.generatedAt });
-  const agreementDraft = deriveFixedPriceAgreement({
-    ...base,
-    buyer: { ...base.buyer, vetRecordRef: vetRef(sample.buyer, sample.buyerVetHash) },
-    seller: { ...base.seller, vetRecordRef: vetRef(sellerClaim, sample.sellerVetHash) },
-  });
+  const buyer = { identityBundle: buyerBundle, vetRecordRef: vetRef(sample.buyer, sample.buyerVetHash) };
+  const seller = { identityBundle: listing.seller.identity, vetRecordRef: vetRef(sellerClaim, sample.sellerVetHash) };
+  const agreementDraft = listing.pricing.kind === 'negotiable'
+    ? sampleRfqAgreement(listing, sample, buyer, seller)
+    : deriveFixedPriceAgreement({ ...agreementInput({ jobId: sample.jobId, listing, buyerBundle, generatedAt: sample.generatedAt }), buyer, seller });
   const agreement = JSON.parse(canonicalize({
     ...agreementDraft,
     signatures: [{ party: sample.buyer, algorithm: 'ed25519', value: sig }, { party: sellerClaim, algorithm: 'ed25519', value: sig }],
@@ -110,11 +137,14 @@ function invalidReportRefused(cause) {
 
 // Measures both sample purchases with `probeSize` on the sample Listing. A module that is async or returns an unpublishable
 // report is always refused; a sample the module itself refuses, or differing sample sizes, fall back to `declared` when configured.
-function measureSamples(config, sellerClaim, version, produce, probeSize, declared) {
+function measureSamples(config, sellerClaim, version, produce, probeSize, declared, identity) {
   const sizes = [];
   let refused = null;
-  for (const sample of SAMPLE_PURCHASES) {
-    const input = samplePurchaseInput(config, sellerClaim, version, sample, probeSize);
+  const prepare = sample => samplePurchaseInput(config, sellerClaim, version, sample, probeSize, identity);
+  // Both range deadlines must be valid before the module sees either price.
+  const prepared = Object.hasOwn(config.listing, 'band') ? SAMPLE_PURCHASES.map(prepare) : undefined;
+  for (const [index, sample] of SAMPLE_PURCHASES.entries()) {
+    const input = prepared ? prepared[index] : prepare(sample);
     try { sizes.push(Buffer.byteLength(canonicalize(produce(input)), 'utf8')); } catch (cause) {
       if (cause?.code === 'deliverable_producer_async') throw asyncModuleRefused(cause);
       if (cause?.code === 'deliverable_report_invalid') throw invalidReportRefused(cause);
@@ -136,7 +166,7 @@ function measureSamples(config, sellerClaim, version, produce, probeSize, declar
  * set), `service_report_size_required` when sample sizes differ or a sample fails without
  * `service.expectedSizeBytes`, and `service_report_size_mismatch` naming both numbers when declared and worked-out sizes differ.
  */
-export function resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes: knownSize } = {}) {
+export function resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes: knownSize, identity } = {}) {
   if (config.service.kind === 'fixed-text') {
     const size = purchasedReportSize(config.listing, version, config.service.text);
     if (size > MAX_STORAGE_ARTIFACT_BYTES) throw new SellerConfigError('seller_config_invalid', 'service.text');
@@ -147,7 +177,7 @@ export function resolveProducerReportSize(config, sellerClaim, version, produce,
   const validKnown = Number.isSafeInteger(knownSize) && knownSize >= minSize && knownSize <= MAX_STORAGE_ARTIFACT_BYTES ? knownSize : undefined;
   let probeSize = declared ?? validKnown ?? minSize;
   for (let pass = 0; pass < MAX_FIXED_POINT_PASSES; pass += 1) {
-    const result = measureSamples(config, sellerClaim, version, produce, probeSize, declared);
+    const result = measureSamples(config, sellerClaim, version, produce, probeSize, declared, identity);
     if (result.status === 'fallback') return result.size;
     if (declared !== undefined) {
       if (declared !== result.size) throw sizeMismatch(declared, result.size);
@@ -164,7 +194,7 @@ export function resolveProducerReportSize(config, sellerClaim, version, produce,
  * `allowUnloadedFallback: true` (used by `doctor`), a module that cannot load falls back to `service.expectedSizeBytes` or
  * throws `service_report_size_required`; else it refuses `seller_capability_unavailable{deliverableProducer}`, as `start` does.
  */
-export async function resolveServiceReportSize(config, sellerClaim, version, { allowUnloadedFallback = false, expectedSizeBytes } = {}) {
+export async function resolveServiceReportSize(config, sellerClaim, version, { allowUnloadedFallback = false, expectedSizeBytes, identity } = {}) {
   if (config.service.kind === 'fixed-text') return resolveProducerReportSize(config, sellerClaim, version, null);
   const declared = declaredSizeOf(config, version);
   let produce;
@@ -173,5 +203,5 @@ export async function resolveServiceReportSize(config, sellerClaim, version, { a
     if (declared !== undefined) return declared;
     throw sizeRequired('sample-refused', 'cannot determine a single report size because the text module could not be loaded; set service.expectedSizeBytes in seller.json', cause);
   }
-  return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes });
+  return resolveProducerReportSize(config, sellerClaim, version, produce, { expectedSizeBytes, identity });
 }

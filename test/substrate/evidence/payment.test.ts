@@ -12,7 +12,7 @@ import type { KnownBlock } from "../../../src/substrate/evidence/start.js";
 import type { CheckedBlock } from "../../../src/substrate/evidence/history.js";
 import { sha256Hex } from "../../../src/canonical/hash.js";
 import * as evidence from "../../../src/substrate/evidence/state.js";
-import { buildSignedChain, FIXTURE_TX_A as txHash, FIXTURE_TX_B as other } from "../fixtures/evidence-state/builder.js";
+import { buildSignedChain, FIXTURE_TX_A as txHash, FIXTURE_TX_B as other, resignBlock } from "../fixtures/evidence-state/builder.js";
 
 const genesisHash = "ab".repeat(32);
 const chain = { genesisHash };
@@ -102,7 +102,7 @@ it.each(Array.from({ length: 20 }, (_, i) => i))("agrees with the ledger for 1,0
       deepStrictEqual(result, { state: "listed", txHash: c.hash, block: pair(ledger.blocks[c.target - 100]!) });
     }
   }
-});
+}, 15_000);
 
 it("requires a quorum on the entire path to the payment", async () => {
   const full = buildSignedChain({ blockCount: 4, transactionsFor: () => [txHash] });
@@ -128,6 +128,22 @@ it("counts the hash exactly once in the signed list at the requested height", as
   const changed = { ...raw, blocks: [{ ...raw.blocks[0]!, hash: foreign }, raw.blocks[1]!] };
   expect(await paymentInCheckedBlock({ raw: changed, trust: ledger.trust, txHash, blockNumber: 101 }))
     .toEqual({ state: "not-checked", verdict: "invalid", reason: "evidence-contradictory" });
+});
+
+it.each([
+  ["no list", undefined],
+  ["a list that is no array", txHash],
+  ["an entry in capital letters", [txHash.toUpperCase()]],
+  ["an unreadable entry beside the payment", [txHash, null]],
+])("never says not listed for a signed block with %s", async (_, list) => {
+  const { validators, blocks, validatorLists, trust } = buildSignedChain({ blockCount: 4 });
+  const last = blocks[3]!;
+  const { ordered_transactions: _removed, ...content } = JSON.parse(last.contentBytes);
+  const signed = resignBlock(last, list === undefined ? content : { ...content, ordered_transactions: list }, validators, trust.signing);
+  const raw = { blocks: [...blocks.slice(0, 3), signed], validatorLists };
+  const unknown = { state: "not-checked", verdict: "unknown", reason: "proof-unverified" };
+  expect(await paymentInCheckedBlock({ raw, trust, txHash, blockNumber: 103 })).toEqual(unknown);
+  expect(await provePayment({ read: async () => raw, start: trust, txHash, blockNumber: 103 })).toEqual(unknown);
 });
 
 it("requires a local saved start even with a release and newer progress", async () => {

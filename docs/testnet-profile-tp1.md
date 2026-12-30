@@ -32,7 +32,7 @@ The machine-readable record is `TESTNET_PROFILE_TP1` in
 | Revision | `TP-1` (later revisions are new values, each with its own base; see [Revisions](#revisions)) |
 | Base | Proposed reference revision: DACS-Standard `next` `d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20`, subject to Composition qualification; tuple CORE 0.3, DACS-1 0.7, DACS-2 0.6, DACS-3 0.5, DACS-4 0.8, DACS-5 0.5 (`spec/PROFILE.md:43-50` at `d45c0a2`) |
 | Network | Demos testnet only. approved identity record `dacs-demos-testnet-identity/2026-10-21`, approved by the owner on 2026-10-20: chain identity `d59b54c2f70305e03d3a7e4d469f38295ffe4e4a62cb59b9f887057d0e5ca4bc`, pin version `dacs-demos-testnet-identity/2026-10-21`, source kind `confirmed-block-one-predecessor`. The wire refuses unapproved identities before signing, including the previous record `dacs-demos-testnet-identity/2026-10-15`; the four paths and their remaining checks are in "Blocked" below |
-| Capability | FP-DEM with these restrictions: `negotiate-fixed-price`, `pay-dem`, delivery through Demos storage at `dacs4:deliverable:{jobId}` (`spec/DACS-4-SETTLE.md:839` at `d45c0a2`); `fixed-text` and explicitly configured pure, deterministic, synchronous text modules only, in the bounded UTF-8 report envelope the buyer plugins produce and read today (at most 16,384 characters, synchronous only: `TP1_CAPABILITIES` in `src/wire/profile.ts`, pinned by `test/wire/wire.test.ts`; that the plugins' producer accepts only this is taken from the plugin implementation and not yet independently checked, composition checks qualify it); no buyer request input. Any other Listing is refused before approval or signing; buyers provide an authenticated, content-hash-bound `readListingEligibility` decision to `verifyEndpointProof` before approval, and the wire rechecks selected terms before each request signature |
+| Capability | Discovery accepts exactly `TP1_CAPABILITIES` for fixed pricing (`FP-DEM`, `negotiate-fixed-price`) or `TP1_RFQ_CAPABILITIES` for negotiable pricing (`RFQ-DEM`, `negotiate-rfq`). Both require `pay-dem`, Demos storage at `dacs4:deliverable:{jobId}` (`spec/DACS-4-SETTLE.md:839` at `d45c0a2`), and `fixed-text` or a configured pure, deterministic, synchronous text module. The output is a synchronous UTF-8 report of at most 16,384 characters with no buyer request input. The wire matches the pair at proof creation and reuse. For new purchases it awaits the buyer's authenticated, content-hash-bound `readListingEligibility` decision and checks the current Listing window. The buyer and seller purchase flows require fixed pricing. |
 | Fee ceiling | 18 DEM for everything a buyer pays on top of the price in one purchase, and for any one paid write, on testnet (a cap, not a charge) |
 | Wire | [`dacs-seller-http/v1`](dacs-seller-http-v1.md): buyer-initiated HTTPS, discovery at `/.well-known/dacs-seller.json` |
 | Claims | `did:demos:agent:<64 lowercase hex>` for both parties |
@@ -142,16 +142,16 @@ composition against the base and record every difference in the register.
   discovery document carries `profile: {id, revision, base, chainIdentity,
   pinVersion}` inside its signed bytes: the tuple (identifier
   `dacs-testnet-tp1`, revision `TP-1`, full base commit
-  `d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20`) and the approved record's two pins. Each
-  party requires an exact match with the tuple it selected locally and with
-  the tuple kept for that purchase. A missing, unknown or mismatched value is
+  `d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20`) and the approved record's two pins.
+  The local authority checks the module versions CORE 0.3, DACS-1 0.7, DACS-2 0.6,
+  DACS-3 0.5, DACS-4 0.8 and DACS-5 0.5. This build requires the local profile for new purchases.
+  A missing, unknown or mismatched value is
   refused before any effect, with no fallback to admission on identifier and
   base alone. The revision is compared exactly: this SDK defines only `TP-1`,
   so a case, whitespace or type variant, or a later revision's name, is
   unknown. This binding was approved on 2026-10-15 at 21:23Z, as proposed;
   `TESTNET_PROFILE_TP1.identityBinding` records it. Current regression coverage is
-  `test/wire/approvedIdentity.test.ts` in the repository. The register and
-  [compatibility vectors](../vectors/dacs-seller-http-v1.json) accompany this package.
+  `test/wire/approvedIdentity.test.ts` in the repository. The register accompanies this package. The private phase one vectors use a different wire revision.
 - **Signing domains.** The wire signs under new SDK wire domains
   `dacs-seller-http:v1:{request,response,delegation,discovery}:`. They are
   distinct from the Standard's artifact signature domains (CORE §B.7 at

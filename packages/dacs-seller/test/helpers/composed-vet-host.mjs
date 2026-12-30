@@ -17,7 +17,7 @@ import { createOperatorBuyerAccess } from '../../src/devnet-demo/buyer-access.mj
 import { createDevnetDemoAgreementContextProvider } from '../../src/devnet-demo/agreement-context.mjs';
 import { createSellerCreatePass, lateSellerCreatePass } from '../../src/devnet-demo/create-pass.mjs';
 import { openPartyVetStore } from '../../src/devnet-demo/party-vet-store.mjs';
-import { KIT_TP1_VET_MODE } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { TEST_PASS_SESSION } from './agent-signing.mjs';
 import { contextHostFixture } from './host-context-client.mjs';
 import { enrollment, testWalletSession } from './kit-wallet-session.mjs';

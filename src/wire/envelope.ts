@@ -12,6 +12,7 @@
 // and options object is read once, into an owned copy.
 import { canonicalize } from "../canonical/jcs.js";
 import { sha256Hex } from "../canonical/hash.js";
+import { PLACEHOLDER_SIGNATURE_VALUE } from "../ingress/v1/signing/record-signing-bytes.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { commitmentReceiptTime, type CommitmentReceiptReader } from "./commitment.js";
 import { inspectWireOperation, journalStore, reserveEffect, type WireEffect, type WireRequestJournal } from "./journal.js";
@@ -147,7 +148,7 @@ export async function signWireEnvelope(supplied: WirePayload, context: EnvelopeS
   // A canonical Ed25519 signature is always 86 base64url characters. Bound
   // the complete encoded header, including a supplied delegation, before signing.
   const encode = (signature: string) => Buffer.from(canonicalize({ payload, signature, ...(delegation ? { delegation } : {}) })).toString("base64url");
-  if (encode("A".repeat(86)).length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) fail("peer_envelope_too_large", 500);
+  if (encode(PLACEHOLDER_SIGNATURE_VALUE).length > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) fail("peer_envelope_too_large", 500);
   // A delegation is verified against this request's scope and clock before a request signature is spent on it. Expiry is the receiver's call: it
   // reads back an operation already started under a lapsed delegation, and refuses every effect route.
   const verifiedDelegation = delegation === null ? null : await verifySellerSessionDelegation(Buffer.from(canonicalize(delegation)), {

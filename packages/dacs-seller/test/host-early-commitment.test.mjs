@@ -1,16 +1,17 @@
 // Early commitment (`commitments/signature`) through the shipped `startSellerHost`: the host's `commitOnSignature` setting, a member
 // of the capability factory's result, reaches the purchase capacity, the seller agent and the HTTP handler. Every request is signed by
 // the buyer and every signed answer is verified over its exact bytes.
+import './helpers/signature-commitment-host.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readFileSync, readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import * as core from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
-import { startSellerHost } from '../src/host.mjs';
+const { startSellerHost } = await import('../src/host.mjs');
 import { agreementCreateProjection } from './helpers/agreement-create-projection.mjs';
-import { allocationSlots, durableSession, earlyHostWorld } from './helpers/early-commitment-host-world.mjs';
+const { allocationSlots, durableSession, earlyHostWorld } = await import('./helpers/early-commitment-host-world.mjs');
 import { JOB, buyer, fixtureRecord } from './helpers/protocol-fixture.mjs';
 
 // The host's journal lease (host.mjs KIT_JOURNAL_LEASE_MS) and one millisecond: a request sent after it reaches recovery.
@@ -83,9 +84,14 @@ test('a setting that is not exactly true or false is refused at start with commi
     assert.ok(w.counts.registeredCloses > registered, `${label(value)}: the factory's journal is closed`);
     assert.ok(w.counts.portCloses > ports, `${label(value)}: the wallet-session port is closed`);
   }
-  // The lock was released: a valid setting starts on the same directory, and an undefined one starts with the route unmounted.
+  // The lock was released: a valid setting starts on the same directory, an undefined one keeps the saved true, false is refused,
+  // and an undefined one on a fresh directory starts with the route unmounted.
   await (await w.start({ commitOnSignature: true })).close();
-  const unset = await w.start({ commitOnSignature: undefined }), job = await w.agree(unset);
+  const kept = await w.start({ commitOnSignature: undefined }), keptJob = await w.agree(kept);
+  assert.equal((await keptJob.client.commitOnSignature(keptJob.jobId, keptJob.agreement, keptJob.signedCreate)).status, 'commitment-held');
+  await kept.close();
+  await assert.rejects(w.start({ commitOnSignature: false }), { code: 'commit_on_signature_invalid' });
+  const unset = await w.start({ dataDirectory: await w.emptyDirectory(), commitOnSignature: undefined }), job = await w.agree(unset);
   assert.deepEqual(label404(await w.rawEarly(unset, job, earlyBody(job))), UNMOUNTED);
   await unset.close();
   // Given beside the factory instead of in its result, the setting is refused before the lock, and the factory never runs.
@@ -353,4 +359,17 @@ test('an early commitment is signed and published while the buyer\'s Agreement w
   assert.deepEqual({ signatures: off.commitmentSignatures(), publishes: off.counts.publishes, calls: offBridge.calls }, { signatures: 0, publishes: 0, calls: 0 });
   // A buyer that asks an off host anyway gets the unmounted route's unsigned 404.
   assert.deepEqual(label404(await off.rawEarly(offHost, offJob, earlyBody(offJob))), UNMOUNTED);
+});
+
+test('the public profile refuses early commitment before creating seller state', HOST_TEST, async t => {
+  const w = await earlyHostWorld(t, { ownNetwork: false });
+  await assert.rejects(w.start({ commitOnSignature: true }), { code: 'commit_on_signature_invalid' });
+  await assertNoHostState(w.dataDirectory);
+});
+
+test('the public profile refuses switching an existing off folder to early commitment', HOST_TEST, async t => {
+  const w = await earlyHostWorld(t, { ownNetwork: false });
+  await (await w.start({ commitOnSignature: false })).close();
+  await assert.rejects(w.start({ commitOnSignature: true }), { code: 'commit_on_signature_invalid', message: 'commitOnSignature requires an own-network profile' });
+  assert.equal(JSON.parse(readFileSync(join(w.dataDirectory, 'kit-format.json'), 'utf8')).commitOnSignature, undefined);
 });

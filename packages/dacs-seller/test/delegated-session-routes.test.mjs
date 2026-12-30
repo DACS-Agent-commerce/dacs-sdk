@@ -19,7 +19,7 @@ import { BEGIN_PATH, BOOTSTRAP_PATH, IDENTITY_PATH, LIFETIME_MS, beginWorld, buy
 import { enrollment } from './helpers/kit-wallet-session.mjs';
 import { fetchAsHost, rawExchange, requestText } from './helpers/listener-host.mjs';
 import { testWallet } from './helpers/protocol-fixture.mjs';
-import { FIXTURE_PROFILE } from './helpers/wire-authority-fixture.mjs';
+import { PUBLIC_PROFILE } from './helpers/wire-authority-fixture.mjs';
 
 const OTHER = testWallet(13);
 const SKEW_MS = 600_000;
@@ -1054,8 +1054,8 @@ test('bootstrap answers each wire refusal with its own status and code instead o
     ['a delegation for another seller', w.delegation({ claim, jobId, payload: { seller: OTHER.claim } }), 409, 'peer_delegation_mismatch'],
     ['a delegation for another Listing pin', w.delegation({ claim, jobId, payload: { listingPin: { ...listingPin(w.listing), version: 2 } } }), 409, 'peer_delegation_mismatch'],
     ['a delegation by another buyer', w.delegation({ claim, jobId, actor: OTHER }), 409, 'peer_delegation_mismatch'],
-    ['an unknown profile revision', w.delegation({ claim, jobId, payload: { profile: { ...FIXTURE_PROFILE, revision: 'TEST-unknown' } } }), 409, 'tp1_profile_revision_unknown'],
-    ['another chain identity', w.delegation({ claim, jobId, payload: { profile: { ...FIXTURE_PROFILE, chainIdentity: 'f'.repeat(64) } } }), 409, 'tp1_profile_mismatch'],
+    ['an unknown profile revision', w.delegation({ claim, jobId, payload: { profile: { ...PUBLIC_PROFILE, revision: 'TEST-unknown' } } }), 409, 'tp1_profile_revision_unknown'],
+    ['another chain identity', w.delegation({ claim, jobId, payload: { profile: { ...PUBLIC_PROFILE, chainIdentity: 'f'.repeat(64) } } }), 409, 'tp1_profile_mismatch'],
     ['no profile', w.delegation({ claim, jobId, payload: (payload) => without(payload, 'profile') }), 409, 'tp1_profile_missing'],
   ];
   for (const [leg, delegation, status, code] of legs) await refusedUnsigned(leg, delegation, status, code);
@@ -1231,4 +1231,12 @@ test("a second request with the same ID gets the winner's answer or a retry answ
   assertUnsigned(await postBootstrap(w, retriedBody), 503, 'seller_session_unavailable');
   assert.equal(w.row(retriedBody.requestId).state, 'reserved');
   assert.equal((await postBootstrap(w, retriedBody)).status, 200);
+});
+
+test('ordinary delegated status omits the start wait', async (t) => {
+  const w = await beginWorld(t);
+  await w.start();
+  const status = await fetchAsHost()(`${w.running().url}/status`, { method: 'GET' });
+  assert.equal(status.status, 200);
+  assert.equal(Object.hasOwn(await status.json(), 'nextStartFreeInMs'), false);
 });

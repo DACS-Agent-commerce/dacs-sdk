@@ -7,8 +7,9 @@
 // caller. No network label, fixture constant or value observed from an RPC can
 // stand in for it.
 import {
-  isKnownProfile as knownModuleProfile, isModuleVersions, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_PROFILE_REVISION,
-  PROFILE_KEYS, revisionsOf, versionReason, type ModuleVersions, type Profile,
+  isKnownProfile as knownModuleProfile, isModuleVersions, isRecordWrites, PHASE1_MODULE_VERSIONS, PHASE1_POLICY,
+  PHASE1_PROFILE_REVISION, PHASE1_RECORD_WRITES, PROFILE_KEYS, revisionsOf, versionReason,
+  type ModuleVersions, type Profile, type RecordWrites,
 } from "../ingress/v1/profile/policy.js";
 import { activeRig } from "../internal/rig-context.js";
 import { canonicalize } from "../canonical/jcs.js";
@@ -106,6 +107,7 @@ export const TESTNET_PROFILE_TP1 = deepFreeze({
   },
   // spec/PROFILE.md:43-50 at d45c0a2.
   tuple: PHASE1_MODULE_VERSIONS,
+  ...(phaseOneWire ? { recordWrites: PHASE1_RECORD_WRITES } : {}),
   network: {
     scope: "Demos testnet only; the wire refuses unapproved identities before signing",
     composition: "TP-1 composition: the wire refuses unapproved identities before signing; seller Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; client Node retained effect paths: Blocked: repository package tests have not proved both signature and broadcast refusal; ChatGPT browser and stdio paths: checked outside this package by each plugin's own tests; composition qualification remains pending.",
@@ -153,6 +155,7 @@ export interface Tp1WireProfileShape {
   chainIdentity: string;
   pinVersion: string;
   modules?: ModuleVersions;
+  recordWrites?: RecordWrites;
 }
 /** The approved literal tuple, established only by binding the SDK-approved record. */
 export interface Tp1WireProfile extends Tp1WireProfileShape {
@@ -311,7 +314,7 @@ export async function bindTp1Profile(options: BindTp1Options): Promise<Tp1Bindin
   const reader = readAuthority as Tp1AuthorityReader;
   const decision = await readAuthorityDecision(reader, local, record.chainIdentity as string, null, []);
   const binding: Tp1Binding = deepFreeze({
-    profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion, ...(phaseOneWire ? { modules: PHASE1_MODULE_VERSIONS } : {}) },
+    profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion, ...(phaseOneWire ? { modules: PHASE1_MODULE_VERSIONS, recordWrites: PHASE1_RECORD_WRITES } : {}) },
     recordDigest,
     local,
     localDigest: sha256Hex(canonicalize(local)),
@@ -371,7 +374,7 @@ export async function assertTp1Authority(binding: Tp1Binding, local: unknown, su
 }
 
 const profileShape = (v: unknown): v is Tp1WireProfileShape =>
-  (hasKeys(v, publicKeys) || (hasKeys(v, PROFILE_KEYS) && isModuleVersions(v.modules))) && isIdentifier(v.id) && isIdentifier(v.revision) && typeof v.base === "string" && /^[0-9a-f]{40}$/.test(v.base) &&
+  (hasKeys(v, publicKeys) || (hasKeys(v, PROFILE_KEYS) && isModuleVersions(v.modules) && isRecordWrites(v.recordWrites))) && isIdentifier(v.id) && isIdentifier(v.revision) && typeof v.base === "string" && /^[0-9a-f]{40}$/.test(v.base) &&
   typeof v.chainIdentity === "string" && HASH.test(v.chainIdentity) && isIdentifier(v.pinVersion);
 
 // A stored shape alone never authorizes a wire operation. In particular a TP-1

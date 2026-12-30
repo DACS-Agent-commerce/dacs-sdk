@@ -16,7 +16,8 @@ export async function* signedCreateRecords({ journal, sourceCapability }, addres
 export const signedTransactionOf = (record) => JSON.parse(Buffer.from(record.bytes, 'base64').toString('utf8'));
 export const namesLogicalAddress = (metadata, plan) => typeof plan.logicalAddress === 'string' && plan.logicalAddress.length > 0 && metadata?.logicalAddress === plan.logicalAddress;
 export const namesAddress = ({ content }, plan) => typeof content.to !== 'string' || content.to === plan.nativeAddress || namesLogicalAddress(content.data?.[1]?.metadata, plan);
-export const namesPlan = (signed, plan) => namesAddress(signed, plan) || !Number.isSafeInteger(signed.content.nonce) || signed.content.nonce === plan.nonce;
+// Account use must also respect another target's reservation of this number.
+export const conflictsWithPlan = (signed, plan) => namesAddress(signed, plan) || !Number.isSafeInteger(signed.content.nonce) || signed.content.nonce === plan.nonce;
 // Whether the dispatch history shows a signed CREATE that `names` this plan: by its addresses, or also by its nonce. Bytes that
 // can't be read, or that don't say which address or nonce they use, count as signed; an unreadable history throws.
 // Only a proven end excludes a matching write.

@@ -244,7 +244,10 @@ const sealedAdd = uncurry(WeakSet.prototype.add) as (set: WeakSet<object>, value
 function sealAdmitted<T>(value: T): T {
   if (typeof value === "string") assertCombiningMarkLimit(value);
   if (value !== null && typeof value === "object") {
-    for (const item of Object.values(value)) sealAdmitted(item);
+    for (const [name, item] of Object.entries(value)) {
+      assertCombiningMarkLimit(name);
+      sealAdmitted(item);
+    }
     Object.freeze(value);
     sealedAdd(sealed, value);
   }
@@ -281,7 +284,7 @@ export function admitWireJson(bytes: Uint8Array, maxBytes: number, code: string,
     if (!hasExactModules({ original: () => original })) return fail(code, status, "MODULES-NOT-EXACT");
     return sealAdmitted(value);
   } catch (error) {
-    if (code === "peer_delegation_invalid" && error instanceof DacsError && error.code === "canonical.combining_mark_limit") {
+    if (error instanceof DacsError && error.code === "canonical.combining_mark_limit") {
       return fail(code, status, undefined, error);
     }
     if (error instanceof DacsError && error.code === "canonical.unicode_invalid") return fail(code, status);

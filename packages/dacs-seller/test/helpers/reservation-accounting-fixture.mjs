@@ -8,7 +8,7 @@ import { DACS_SELLER_HTTP_DOMAINS, admitPreAgreementRequest, bindTp1Profile, che
 import { createSellerTransportStore as createUnboundStore } from '../../src/dacs/seller-transport-auth.mjs';
 import { bindPurchaseCapacity } from './bound-transport-store.mjs';
 import { testWallet } from './protocol-fixture.mjs';
-import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
+import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 import { fixtureIdentityBundle, fixtureListing } from '../fixtures/listings.mjs';
 import { agreementInput, contributionVerifier, listingPin } from '../../src/dacs/purchase-protocol.mjs';
 
@@ -28,12 +28,14 @@ export const nonceKey = (p) => sha256Hex(canonicalize({ buyer: p.buyer, seller: 
 // Actual SQL and wire journal, with a clock that never depends on wall time. The store has its purchase capacity bound, as the host's
 // has, unless `leaveCapacityToTest` is set: the test then builds the capacity itself.
 export async function accountingFixture(t, options = {}) {
-  const { leaveCapacityToTest = false } = options;
+  const { leaveCapacityToTest = false, transportSubdir = null } = options;
   t.mock.method(performance, 'now', () => 0);
   const createSellerTransportStore = storeOptions => (leaveCapacityToTest ? createUnboundStore(storeOptions) : bindPurchaseCapacity(createUnboundStore(storeOptions), now));
   const dir = mkdtempSync(join(tmpdir(), 'TEST-accounting-'));
   const journalDir = join(dir, 'journal'); mkdirSync(journalDir, { mode: 0o700 });
-  const path = join(dir, 'transport.sqlite');
+  const transportDir = transportSubdir ? join(dir, transportSubdir) : dir;
+  if (transportSubdir) mkdirSync(transportDir, { mode: 0o700 });
+  const path = join(transportDir, 'transport.sqlite');
   let time = T0, sequence = 0;
   const now = () => time;
   // The store reads the wire's own record of an operation, as the host does with its journal.
@@ -50,36 +52,36 @@ export async function accountingFixture(t, options = {}) {
   t.after(() => { db.close(); store.close(); rmSync(dir, { recursive: true, force: true }); });
   const payload = (change = {}) => ({ version: '1', kind: 'request', method: 'POST', path: PROPOSALS,
     buyer: BUYER.claim, seller: SELLER.claim, listingPin: PIN, jobId: JOB, agreementHash: sha256Hex('agreement'),
-    nonce: Buffer.from(String(++sequence).padStart(24, '0')).toString('base64url'), profile: FIXTURE_PROFILE,
+    nonce: Buffer.from(String(++sequence).padStart(24, '0')).toString('base64url'), profile: binding.profile,
     bodyHash: sha256Hex('{}'), expiresAt: time + 30000, ...change });
   const openSigned = async (p, delegated) => {
     const signer = delegated ? SESSION : BUYER;
     const signature = signer.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.request + canonicalize(p))).toString('base64url');
     const delegationPayload = { version: '1', kind: 'seller-session-delegation', buyer: BUYER.claim, seller: SELLER.claim,
       sessionPublicKey: SESSION.claim.split(':').at(-1), listingPin: p.listingPin, jobId: p.jobId,
-      notBefore: T0 - 1000, expiresAt: T0 + 60000, profile: FIXTURE_PROFILE };
+      notBefore: T0 - 1000, expiresAt: T0 + 60000, profile: binding.profile };
     const delegation = { payload: delegationPayload,
       signature: BUYER.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(delegationPayload))).toString('base64url') };
-    return openWireEnvelope(Buffer.from(canonicalize({ payload: p, signature, ...(delegated ? { delegation } : {}) })).toString('base64url'), 'request', { binding, local: TEST_CONNECTION, purchaseProfile: FIXTURE_PROFILE });
+    return openWireEnvelope(Buffer.from(canonicalize({ payload: p, signature, ...(delegated ? { delegation } : {}) })).toString('base64url'), 'request', { binding, local: TEST_CONNECTION, purchaseProfile: binding.profile });
   };
   const admit = async (p = payload(), change = {}, delegated = false) => {
     const opened = await openSigned(p, delegated);
-    const checked = await checkWireRequest(opened, { binding, local: TEST_CONNECTION, purchaseProfile: FIXTURE_PROFILE,
+    const checked = await checkWireRequest(opened, { binding, local: TEST_CONNECTION, purchaseProfile: binding.profile,
       method: 'POST', path: p.path, rawBody: Buffer.from('{}'), now: time, seller: SELLER.claim, listingPin: p.listingPin,
       retained: { buyer: p.buyer, seller: p.seller, jobId: p.jobId, agreementHash: p.agreementHash, allocated: false }, ready: true, requestJournal: journal, ...change });
-    return { checked, payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: FIXTURE_PROFILE };
+    return { checked, payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: binding.profile };
   };
   // The context start through the wire's pre-Agreement admission, which carries the context scope hash instead of an Agreement.
   const admitContext = async (p = payload({ path: CONTEXT, agreementHash: sha256Hex('context scope') }), change = {}, delegated = false) => {
     const opened = await openSigned(p, delegated);
-    const checked = await admitPreAgreementRequest(opened, { binding, local: TEST_CONNECTION, purchaseProfile: FIXTURE_PROFILE,
+    const checked = await admitPreAgreementRequest(opened, { binding, local: TEST_CONNECTION, purchaseProfile: binding.profile,
       route: 'context', method: 'POST', path: p.path, rawBody: Buffer.from('{}'), now: time, seller: SELLER.claim, listingPin: p.listingPin,
       retained: { buyer: p.buyer, seller: p.seller, jobId: p.jobId, agreementHash: p.agreementHash, accepted: false }, ready: true, requestJournal: journal, ...change });
-    return { checked, payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: FIXTURE_PROFILE };
+    return { checked, payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: binding.profile };
   };
   // A payment request carries its transaction in the admitted body and claims it; `change` may override either.
   const args = (p = payload(), change = {}) => ({ checked: { reserve: async () => ({ state: 'new' }), body: p.path === PAYMENTS ? { payerPayingKey: p.buyer, txHash: PAYMENT_TX } : {} },
-    payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: FIXTURE_PROFILE, ...(p.path === PAYMENTS ? { paymentTx: PAYMENT_TX } : {}), ...change });
+    payload: p, route: p.path, operationId: wireOperationId(p), keepProfile: binding.profile, ...(p.path === PAYMENTS ? { paymentTx: PAYMENT_TX } : {}), ...change });
   const reserve = (input) => store.reservationAccounting.reserveAccounted(input);
   const rows = () => db.prepare('SELECT * FROM kit_reservations ORDER BY rowid').all();
   const files = () => readdirSync(journalDir).sort();
@@ -106,7 +108,7 @@ export async function accountingFixture(t, options = {}) {
     const evidence = {
       commitment: Buffer.from(JSON.stringify(commitment)), agreement: Buffer.from(JSON.stringify(agreement)), signedListing: Buffer.from(JSON.stringify(listing)),
       retained: { buyer: BUYER.claim, seller: SELLER.claim, jobId, agreementHash },
-      readCommitmentReceipt: Object.assign(async () => 'valid', { chainIdentity: FIXTURE_PROFILE.chainIdentity }),
+      readCommitmentReceipt: Object.assign(async () => 'valid', { chainIdentity: binding.profile.chainIdentity }),
     };
     return { agreementHash, listingPin: pin, evidence };
   };

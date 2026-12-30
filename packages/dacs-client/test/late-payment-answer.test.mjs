@@ -8,7 +8,7 @@ import test from 'node:test';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 
-const { ask, askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
+const { ask, askToEnd, assertLateDelivery, COMMANDS, committedPurchase, effectsOf, outcomeOf, paidReportLost, PAYMENTS, protocolOf, recheck, recheckForReceipt, savedReport, viewOf } = await import('./helpers/paid-access-world.mjs');
 const { assertReceiptHeld, entriesOn } = await import('./helpers/paid-receipt-steps.mjs');
 const { buyerTransfers, described } = await import('./helpers/paid-order-steps.mjs');
 const { sessionRequestKey } = await import('../src/dacs/seller-session-records.mjs');
@@ -85,10 +85,20 @@ for (const trigger of ['status', 'buyer restart', 'expired delegation']) for (co
   });
 }
 
+function assertHeldOnRestart(b, p) {
+  const saved = b.stored(p.id), sent = b.commandSends().length;
+  assert.equal(saved.status, 'settled_verified');
+  assert.throws(() => b.openAnother(), { code: 'previous_purchase_open' });
+  const reopened = b.readAfterReopen(p.id);
+  assert.deepEqual(reopened, saved, 'the refused start changed no part of the purchase');
+  assert.equal(b.commandSends().length, sent, 'a refused start sent no command');
+  assertPaidAndOpen({ now: b.now, stored: () => reopened }, p, 'paid and still open on disk');
+}
+
 test('a late report looks up the saved command and sends it again as it is, and a new command is saved only when there is none', async (t) => {
   const w = await paidReportLost(t, { approved: 8, paid: 9 }), { b, p } = w, text = savedReport(b);
   w.minute(31);
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
   assert.deepEqual(reports(b).slice(0, 3), [{ lookup: false, text }, { lookup: true, text }, { lookup: false, text }]);
   assert.deepEqual([reports(b).every((sent) => sent.text === text), entriesOn(b, p).length], [true, 1]);
@@ -102,7 +112,7 @@ test('a late report looks up the saved command and sends it again as it is, and 
   b.failWrites(null);
   assert.deepEqual([b.stored(second.id).status, entriesOn(b, second).length, reports(b).length], ['settled_verified', 0, before]);
   w.minute(62);
-  await recheck(b, second);
+  await recheckForReceipt(b, second);
   assert.deepEqual([protocolOf(b, second).stage, effectsOf(b, second).deliverable, entriesOn(b, second).length, reports(b)[before].lookup], ['delivered', 1, 1, false]);
 });
 
@@ -169,13 +179,16 @@ test("the buyer's own program is never refused for its number of requests from a
       asking = outcomeOf(() => p.call('protocolRecheck'));
       for (const end = Date.now() + 45_000; answers().length < count && !answers().includes(429) && Date.now() < end;) await new Promise((resolve) => { setTimeout(resolve, 25); });
       assert.ok(answers().length >= count, `${count} answers: ${answers()}`);
-      if (count === 10) { b.restart(); await asking; }
+      if (count === 10) { assertHeldOnRestart(b, p); await asking; }
     }
   } finally { held.release(); }
   await first;
   await asking;
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
+  b.restart();
+  await recheckForReceipt(b, p);
+  assertReceiptHeld(b, p, 'after a restart with verified delivery');
   assert.deepEqual(answers().filter((status) => status === 429), []);
 });
 
@@ -197,7 +210,7 @@ test('a paid order whose seller gives no usable answer reads as paid and not con
       assertPaidAndOpen(b, p, `${label}, at minute ${at}`);
       assert.match(lastAttempt(b, p).reason, PAID_AND_OPEN, `${label}, at minute ${at}`);
     }
-    b.restart();
+    assertHeldOnRestart(b, p);
     assertPaidAndOpen(b, p, 'after a buyer restart');
   }
   const { transfer } = protocolOf(b, p), { includedAt, ...undated } = transfer;
@@ -273,7 +286,7 @@ test('a paid report passes the end only with both the verified status and the sa
   await outcomeOf(() => p.call('protocolRecheck'));
   assert.deepEqual([changed, sent()], [1, before], 'the stored purchase is not verified');
   store(row.status);
-  await recheck(b, p);
+  await recheckForReceipt(b, p);
   assertReceiptHeld(b, p);
 });
 
@@ -309,7 +322,7 @@ for (const [when, sellerBehind] of [['before the session ended', false], ['after
     assert.deepEqual([...new Set(b.relayed(PAYMENTS).slice(from).filter(({ host }) => host.status !== 200).map(described))], ['unsigned 503 operation_uncertain'], 'that answer decides nothing, so the seller does not sign it');
     if (sellerBehind) b.setSellerBehind(0);
     minute(end + 1);
-    await recheck(b, p);
+    await recheckForReceipt(b, p);
     assertReceiptHeld(b, p);
     const { evidenceSigned, deliverable } = effectsOf(b, p);
     assert.deepEqual([protocolOf(b, p).stage, buyerTransfers(b), evidenceSigned, deliverable], ['delivered', 1, 1, 1]);

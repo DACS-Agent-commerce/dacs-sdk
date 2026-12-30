@@ -51,13 +51,14 @@ export function enrollment(claims = [buyer.claim]) {
  * replaces the default finalization, which records its input and resolves a session whose `close()` is recorded. The port's `close()`
  * is recorded and leaves the owner open, so a test may start a host on the same options again.
  */
-export function testWalletSession({ node = scriptedNode(), finalize = null } = {}) {
+export function testWalletSession({ node = scriptedNode(), finalize = null, testBalance = () => '1000000000000' } = {}) {
   const inner = createNodeTransportOwner({ endpoint: NODE_ENDPOINT, transportAuthority: NODE_AUTHORITY, fetchImpl: (url, init) => node.fetch(url, init) });
   const owner = { ...inner, acquisitions: 0, acquireConnectionFence: (...args) => { owner.acquisitions++; return inner.acquireConnectionFence(...args); } };
   const events = [];
   // The connection reader is only asked the connection scope, so its claim, Listing and purchase sources are never read.
   const { authority, connectionAuthority } = createNodeAuthorityReader({ owner, claim: () => { throw new Error('TEST the connection reader reads no claim'); } });
-  const finalizeSession = finalize ?? (async (input) => ({ input, close: async () => { events.push('session-close'); } }));
+  const finalizeSession = finalize ?? (async (input) => ({ input, readBalance: async (address) => ({ address, balanceOs: await testBalance(address) }),
+    close: async () => { events.push('session-close'); } }));
   const walletSession = {
     authority, connectionAuthority,
     finalize: async (input) => { events.push({ finalize: input }); return finalizeSession(input); },

@@ -218,7 +218,7 @@ describe("Negotiated payment intake", () => {
 
   it.each(["payer", "payee", "txHash"] as const)("checks the observed %s", async (field) => {
     await refused(fixture({ observation: { [field]: sha256Hex("other") } }),
-      "demos-transfer-party-or-identity-mismatch");
+      field === "payee" ? "demos-transfer-payee-mismatch" : "demos-transfer-party-or-identity-mismatch");
   });
 
   it("requires the buyer's authorized paying identity", async () => {

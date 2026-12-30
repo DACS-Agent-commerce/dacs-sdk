@@ -1,15 +1,75 @@
 // Exclusive delivery binds the host's request to the session that records each call before entering the key.
-import { canonicalize } from '@kynesyslabs/dacs';
+import { canonicalize, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { nativeTransferTerms } from '../wallet/devnet-native-transport.mjs';
 import { nativeWalletLaneKey } from '../wallet/effect-history.mjs';
 import { createJournals, registeredJournal } from '../wallet/journal-identity.mjs';
 import { closedPrefix } from '../wallet/later-agreements.mjs';
 import { closedCreate, nonceLock, uncalledRequest } from '../wallet/key-calls.mjs';
+import { provenEnd, withheldBroadcast } from '../wallet/native-dispatch-history.mjs';
 import { keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
+import { signedCreateEditsMatch } from './agreement-create-delivery.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
+import { hasBoundPinVersion } from './network-binding.mjs';
 import { reject } from './sr2-program-lookup.mjs';
-import { hasSignedCopy, namesPlan } from './sr2-signed-history.mjs';
+import { holdsCreateTransaction, holdsSignedCreate, walletSignatureVerifier } from './sr2-signed-create.mjs';
+import { conflictsWithPlan, hasSignedCopy } from './sr2-signed-history.mjs';
 
 const hold = () => reject('agreement_handoff_issued', 'The wallet needs its exact uncalled request and exclusive delivery.');
+
+// A finished native send has no CREATE history. Its own outcome and bytes stay in both rows.
+async function finishedPayment(store, saved, pins, plan, verifies) {
+  const { signedTransaction: signed, hash, nonce, networkBinding } = saved, { content } = signed;
+  const terms = nativeTransferTerms(content);
+  if (nonce !== plan.nonce || content.from !== plan.owner || terms?.payer !== plan.owner || !terms.to || !terms.amountOs
+    || content.data[1].nativeOperation !== 'send' || content.data[1].metadata?.logicalAddress !== undefined
+    || signed.signature?.type !== 'ed25519' || sha256Hex(JSON.stringify(content)) !== hash
+    || !['network', 'chainIdentity'].every(key => networkBinding?.[key] === pins[key])
+    // A pin rotation on this chain leaves the payment's end bound to its original pin.
+    || (networkBinding.pinVersion !== pins.pinVersion && !hasBoundPinVersion(networkBinding))
+    || !(provenEnd(saved, signed, networkBinding, nonce) || withheldBroadcast(saved))) return false;
+  const intent = await store.get('devnet/native-transfer/' + hash);
+  return intent !== undefined && canonicalize(intent) === canonicalize(saved) && verifies(signed, plan.owner);
+}
+
+// Only for a request whose own durable row proves the key was never called.
+// Another CREATE at this number still needs its exact signed history. Its call and number stay reserved.
+export async function hasUncalledCopy({ journal, sourceCapability, sending = false }, plan) {
+  const { pins } = sourceCapability, address = plan.owner;
+  const lane = walletLane({ ...pins, address }), scoped = walletLaneKey(lane), native = nativeWalletLaneKey(pins, address), pending = new Set();
+  const verifies = walletSignatureVerifier(sourceCapability), holds = holdsSignedCreate(sourceCapability, verifies);
+  const editsMatch = signed => {
+    const { content } = signed, create = content.data[1], logical = create.metadata.logicalAddress;
+    return logical.trim() === logical && create.programName === logicalToStorageProgramName(logical)
+      && signedCreateEditsMatch(content.gcr_edits, address, content.to, create);
+  };
+  for (const store of new Set([journal, sourceCapability.journal])) {
+    for (const name of [lane, scoped, native]) {
+      const saved = await store.get(name);
+      if (saved === undefined) continue;
+      const signed = saved?.signedTransaction, content = signed?.content;
+      if (!content || saved.approved?.logicalAddress === plan.logicalAddress || content.to === plan.nativeAddress) return true;
+      if (content.type === 'native' && !conflictsWithPlan(signed, plan)) continue;
+      if (saved.hash !== signed.hash || saved.nonce !== content.nonce
+        || (saved.approved && saved.approved.logicalAddress !== content.data?.[1]?.metadata?.logicalAddress)) return true;
+      if (content.type === 'native') {
+        if (!sending || name !== native || !await finishedPayment(store, saved, pins, plan, verifies)) return true;
+        continue;
+      }
+      // The bridge restores an included page signature to the wallet lane without adding a dispatch pass.
+      if (name === scoped && saved.stage === 'broadcast-accepted' && !conflictsWithPlan(signed, plan)) {
+        if (await holdsCreateTransaction(sourceCapability, verifies, signed, plan) || !editsMatch(signed)) return true;
+        continue;
+      }
+      pending.add(Buffer.from(JSON.stringify(signed)).toString('base64'));
+    }
+  }
+  const namesUncalled = async (signed, target, record) => {
+    if (record.kind !== 'create' || await holds(signed, target, record) || !editsMatch(signed)) return true;
+    pending.delete(record.bytes);
+    return false;
+  };
+  return await hasSignedCopy({ journal, sourceCapability }, plan, namesUncalled) || pending.size !== 0;
+}
 
 // The wallet lane protects the plan. The account number locks protect the comparison with the row seen by that plan.
 export async function closeCreateRow({ plan, journal, sourceCapability, expected, closed, write, before }) {
@@ -30,7 +90,7 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
   const { pins, journal: source } = sourceCapability, { owner: address, nativeAddress, nonce } = plan;
   const store = registeredJournal(journal);
   if (!store || !registeredJournal(source) || createJournals(journal, source).stores.length !== 1) hold();
-  const lane = walletLane({ ...pins, address }), direct = keyCallLane({ ...pins, address, nativeAddress }), key = walletLaneKey(direct);
+  const direct = keyCallLane({ ...pins, address, nativeAddress }), key = walletLaneKey(direct);
   return journal.withWalletLock(nonceLock(pins, { from: address, nonce }), async () => {
     const taken = await journal.get(key);
     if (canonicalize(taken ?? null) !== expected) hold();
@@ -44,12 +104,7 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
       return !rows.has(direct) && canonicalize(rows.get(key) ?? null) === canonicalize(expected);
     };
     const checkCopies = async () => {
-      for (const name of [lane, walletLaneKey(lane), nativeWalletLaneKey(pins, address)]) {
-        const saved = await journal.get(name);
-        if (saved && (!saved.signedTransaction || saved.approved?.logicalAddress === plan.logicalAddress
-          || namesPlan(saved.signedTransaction, plan))) hold();
-      }
-      if (await hasSignedCopy({ journal, sourceCapability }, plan, namesPlan)) hold();
+      if (await hasUncalledCopy({ journal, sourceCapability }, plan)) hold();
     };
     await checkCopies();
     if (record(plan, true, false, matches(taken)) !== true) hold();

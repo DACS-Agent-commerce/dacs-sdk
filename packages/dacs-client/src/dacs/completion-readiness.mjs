@@ -3,6 +3,7 @@ import {
   contentHash, finalityCommitmentAddress, fixedPriceAgreementLogicalAddress, isAnchorReceipt,
   isAttestationRef, isCanonicalJobId, isPayeeBoundAgreementDocument, paymentEvidenceAddress, sha256Hex,
 } from '@kynesyslabs/dacs';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, claimForAddress, verifyDemosSignature } from '../signatures.mjs';
 
 export const COMPLETION_READINESS_STANDARD_PIN = 'd45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20';
@@ -58,7 +59,10 @@ export function evaluateCompletionReadiness(operation, protocolView) {
   let buyer = null;
   try { buyer = claimForAddress(t.buyer?.wallet); } catch {}
   const seller = t.seller?.claim;
-  const a = p.agreement, artifact = a?.artifact, agreementHash = hash(artifact);
+  const a = p.agreement;
+  const agreementInput = signingBytesFor(a?.artifact, 'PayeeBoundAgreementDocument', isPayeeBoundAgreementDocument);
+  const artifact = agreementInput.ok ? agreementInput.value.record : a?.artifact;
+  const agreementHash = agreementInput.ok ? agreementInput.value.recordHash : hash(artifact);
   const native = t.protocol?.transportBinding?.source === 'devnet-agreement-transport/v1';
   const view = protocolView;
   const scopeValid = PROFILES.has(profile) && DACS_STANDARD_PIN === COMPLETION_READINESS_STANDARD_PIN;
@@ -124,13 +128,13 @@ export function evaluateCompletionReadiness(operation, protocolView) {
   reference('agreement.reference', a?.ref, agreementAddress, agreementHash, buyer, a?.anchorReceipt, 'agreement');
   let agreementProblem = null;
   if (artifact == null) agreementProblem = ['missing', 'agreement.missing', 'Signed Agreement bytes are not recorded.'];
-  else if (!isPayeeBoundAgreementDocument(artifact)) agreementProblem = ['mismatch', 'agreement.shape', 'Agreement is not the supported exact payee-bound Agreement type/signature set.'];
+  else if (!agreementInput.ok) agreementProblem = ['mismatch', 'agreement.shape', 'Agreement is not the supported exact payee-bound Agreement type/signature set.'];
   else if (artifact.jobId !== jobId) agreementProblem = ['mismatch', 'agreement.job', 'Agreement names another job.'];
   else if (parties.find((x) => x.role === 'buyer')?.primaryClaim !== buyer || parties.find((x) => x.role === 'seller')?.primaryClaim !== seller) agreementProblem = ['mismatch', 'agreement.parties', 'Agreement parties differ from the purchase-bound buyer/seller.'];
   else if (agreementHash !== a.hash) agreementProblem = ['mismatch', 'agreement.hash', 'Recomputed Agreement hash differs from the recorded Agreement hash.'];
   else if (!same(artifact.listingRef, { listingId: t.listing?.listingId, version: t.listing?.version, contentHash: t.listing?.contentHash })) agreementProblem = ['mismatch', 'agreement.listing', 'Agreement Listing pin differs from the purchase.'];
   else if (!same(artifact.terms.price, { amount: t.price?.amount, currency: t.price?.currency }) || !same(artifact.terms.payoutBindings, [{ railId: 'demos-native:DEM', phaseIndex: 2, payeeAddress: t.seller?.payee }]) || !same(artifact.terms.rail, { railId: 'demos-native:DEM', railVersion: 1 })) agreementProblem = ['mismatch', 'agreement.terms', 'Agreement price, payee, phase or rail differs from the fixed-price DEM purchase.'];
-  else if (!artifact.signatures.every((s) => signatureValid(s.party, `${ARTIFACT_SEPARATORS.PayeeBoundAgreementDocument}${agreementHash}`, s.value, s.algorithm))) agreementProblem = ['mismatch', 'agreement.signature', 'A required Agreement signature does not verify over the exact domain-separated Agreement hash.'];
+  else if (!artifact.signatures.every((s) => signatureValid(s.party, Buffer.from(agreementInput.value.bytes).toString('utf8'), s.value, s.algorithm))) agreementProblem = ['mismatch', 'agreement.signature', 'A required Agreement signature does not verify over the exact domain-separated Agreement hash.'];
   add('agreement.signed', ...(agreementProblem ?? ['present', 'agreement.signatures-verified', 'Recorded Agreement job, parties, Listing pin, price/payee/rail, hash and both Ed25519 signatures match; its native resolution and dependency closure remain separate.']), 'agreement');
   receipt('agreement.receipt', a?.anchorReceipt, agreementAddress, agreementHash, buyer, a?.ref, 'agreement');
   add('agreement.authority', 'unavailable', 'agreement.authority', 'Exact signed Listing, identity linkage, deadline/Deliverable derivation and commitment phase dispatch require independent audit replay.', 'agreement');

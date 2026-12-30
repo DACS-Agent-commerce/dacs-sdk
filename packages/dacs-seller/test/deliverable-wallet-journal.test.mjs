@@ -566,3 +566,29 @@ test('simultaneous first opens of the two journal kinds keep one kind: the other
     assert.equal(tables.length, 1, `exactly one kind's table: ${JSON.stringify(tables)}`);
   } finally { db.close(); }
 });
+
+test('the delivery journal awaits payment after approval and before each send of kept bytes', async (t) => {
+  const w = wallet(t);
+  let journal = w.open(), checks = 0;
+  const input = w.input();
+  let current = true;
+  w.hooks.duringSign = () => { current = false; };
+  const recheck = async () => {
+    await Promise.resolve();
+    checks++;
+    if (!current) throw new Error('transfer unavailable');
+  };
+  const ask = (op) => admitted(input, () => journal[op]({ ...input, paymentCreateAdmission: 'direct', expectedJournalId: journal.journalId }, allow, recheck));
+  await assert.rejects(ask('submitAuthorized'), /transfer unavailable/);
+  const kept = await journal.readSignedProjection(input);
+  journal.close();
+  journal = w.open();
+  t.after(() => journal.close());
+  assert.equal((await ask('resume')).status, 'pending');
+  assert.equal(w.calls.broadcast.length, 0);
+  current = true;
+  assert.equal((await ask('resume')).txHash, kept.hash);
+  assert.equal(checks, 3);
+  assert.equal(w.calls.sign, 1);
+  assert.deepEqual(w.calls.broadcast, [JSON.stringify(kept)]);
+});

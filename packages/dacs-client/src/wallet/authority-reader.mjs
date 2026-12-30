@@ -4,7 +4,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_DISCOVERY_FORMAT, isKnownProfile, TESTNET_PROFILE_TP1, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { createDemosNetworkBinder, NetworkBindingError } from '../dacs/network-binding.mjs';
 import { AUTHORITY_READ_DEADLINE_MS } from '../public-admission.mjs';
 import { purchasePeers } from './purchase-peers.mjs';
@@ -46,7 +46,8 @@ function requireInputs({ identityRecord, claim, ...sources } = {}) {
 }
 
 // The actor's own profile, built from the record and the wire's constants as `bindTp1Profile` builds `binding.profile`.
-const ownProfile = record => ({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion });
+const ownProfile = record => ({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion,
+  ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) });
 
 // The chain identity this connection answers with, or undefined when the connection cannot be authenticated.
 // Any other failure (timeout, refusal, transport) is thrown with its original cause.
@@ -88,7 +89,8 @@ async function observeChainIdentity(authority, record) {
  * The reader needs no completed binding. Its answer is the connection decision with the participants asked for, in order:
  * the wallet's own claim with its own profile, and a counterparty only when local evidence relates it to the scope (a registered
  * Listing for discovery, the seller of the wallet's own purchase row for a job). For an open payment or verified settlement,
- * the saved seller uses this build's profile and modules. Discovery and other jobs require exactly one current, unrevoked enrollment. A job
+ * the saved seller uses this build's profile and modules. The wire checks the peer's signed profile against it.
+ * Unpaid two-sided jobs require the saved seller profile and matching admission. Discovery and remaining jobs require one current enrollment. A job
  * with no saved purchase of this wallet's, or whose purchase's Listing names no seller, answers no participants, the wallet's own claim
  * included. Anything else answers with no participants, which the wire refuses as a participant mismatch. A connection that cannot be authenticated
  * (another chain, a conflicting identity, another endpoint) answers nothing. A transport failure rejects with its original error.
@@ -127,6 +129,12 @@ export function createAuthorityReader(inputs) {
     const entries = await Promise.all(scope.participants.map(asked => {
       if (asked === own) return builtIn(own);
       if (!related?.claims.includes(asked)) return null;
+      if (related.sellerProfile) {
+        const current = { ...ownProfile(identityRecord), modules: TESTNET_PROFILE_TP1.tuple };
+        if (!isKnownProfile(related.sellerProfile, current) || related.sellerProfile.pinVersion !== identityRecord.pinVersion) return null;
+        const { modules, ...profile } = related.sellerProfile;
+        return { claim: asked, profile, modules };
+      }
       return related.useOwnProfile ? builtIn(asked) : enrolledImplementation(asked);
     }));
     return entries.includes(null) ? [] : entries;

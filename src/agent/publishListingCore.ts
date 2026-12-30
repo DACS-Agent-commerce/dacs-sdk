@@ -334,7 +334,6 @@ function assertContiguousHistory(
   }
 
   const versions = new Set<number>();
-  let hasOversizedPredecessor = false;
   for (const anchor of scan.anchors) {
     if (!anchor.programName.startsWith(prefix)) continue;
     const suffix = anchor.programName.slice(prefix.length);
@@ -362,7 +361,6 @@ function assertContiguousHistory(
           `listing history anchor ${anchor.address} is not a readable signed Listing`,
         );
       }
-      hasOversizedPredecessor = true;
       stored = body;
     }
     if (
@@ -386,9 +384,6 @@ function assertContiguousHistory(
         `listing version history has a gap: expected v${expected}, found v${ordered[index]}`,
       );
     }
-  }
-  if (hasOversizedPredecessor && versions.has(listing.listingVersion)) {
-    throw new DacsError("a history with an oversized Listing requires a new version");
   }
   return versions;
 }

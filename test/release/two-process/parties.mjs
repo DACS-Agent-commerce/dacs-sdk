@@ -61,7 +61,7 @@ export async function prepareSeller({ dataDirectory, wallet, rpcUrl, enrollmentA
     const sign = text => key.sign(Buffer.from(text)), terms = { ...listingTermsFromConfig(config, claim) };
     delete terms.seller;
     const times = { listingVersion: 1, notBefore: now - MINUTE_MS, notAfter: now + DAY_MS };
-    const unsigned = buildUnsignedIdentityBundle({ address, presentedAt: now, sessionNonce: randomBytes(32).toString("hex") });
+    const unsigned = buildUnsignedIdentityBundle({ address, presentedAt: now });
     const presentationSignature = sign(unsigned.message).toString("base64url");
     const draft = buildListingDraft({ ...terms, ...times, identityBundle: attachIdentityPresentation(unsigned, presentationSignature), expectedSizeBytes: await reportSize(service, claim) });
     const listing = attachListingSignature(draft, sign(listingSigningMessage(draft)).toString("base64url"));
@@ -93,7 +93,7 @@ export function prepareBuyer({ directory, wallet, node, listing, summary }) {
   write(buyerKeystorePath, keystoreOf(wallet.mnemonic, { passphrase, address: wallet.address }));
   const { listingId, version, contentHash: hash } = summary;
   write(configPath, { buyerKeystorePath, buyerAddress: wallet.address, buyerPassphraseFd: "3", durableStoreDir, chainRpcOrigin, directoryOrigin: chainRpcOrigin,
-    publicOrigin: BUYER_ORIGIN, listingId, trustedNode: node.trustedNode, buyerMandateCapOs: BUYER_MANDATE_CAP_OS });
+    publicOrigin: BUYER_ORIGIN, listingId, trustedNode: node.trustedNode, buyerMandateCapOs: BUYER_MANDATE_CAP_OS, paymentInclusionMarginMs: 180_000 });
   const input = { sellerOrigin: listing.seller.publicEndpoint, buyerPublicOrigin: BUYER_ORIGIN, pinnedIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity,
     listing: { listingId, version, seller: listing.seller.identity.presentedBy, contentHash: hash, endpoint: listing.seller.publicEndpoint, provenance: { source: "fixture-kit" } } };
   return { configPath, passphraseFile, input, durableStoreDir };

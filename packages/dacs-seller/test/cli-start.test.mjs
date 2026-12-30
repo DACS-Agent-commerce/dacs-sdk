@@ -4,18 +4,19 @@
 // recording double. The guard-off bin row runs the bin in a child with no guard loader. The rows "through the bin", and the
 // signal, lock and held-write rows, run the shipped bin from a test copy of the package in a child against the same fixture
 // node served over HTTPS (helpers/cli-start-child.mjs), and drive its buyer from this process.
+import { DEFAULT_AGE_REPORT } from './helpers/credential-age-report.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import childProcess, { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { EventEmitter, once } from 'node:events';
-import { appendFileSync, existsSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
 import { syncBuiltinESMExports } from 'node:module';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { PassThrough } from 'node:stream';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import Database from 'better-sqlite3';
 import { callbackSink, fixtureIdentity, hostStarts, routeAnswer, routeStatus, runStart, runStartOver, sendStop, startEvidence, useWorldNode } from './helpers/cli-start-run.mjs';
 import { heldNodeOptions } from './helpers/kit-guard-fixture-register.mjs';
@@ -24,11 +25,11 @@ const { finalityCommitmentAddress } = await import('@kynesyslabs/dacs');
 const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { DEPLOYMENT_MAX_AGE_MS, approveAsk, packageCopy, runStartChild, startChildWorld } = await import('./helpers/cli-start-child.mjs');
-const { T0 } = await import('./helpers/seller-node-wallet-world.mjs');
+const { ENDPOINT, T0 } = await import('./helpers/seller-node-wallet-world.mjs');
 const { approverCalls, walletSessionCalls } = await import('./helpers/cli-start-factory-stand-ins.mjs');
 const { FIXTURE_RECEIPT_FEE_CEILINGS } = await import('./helpers/cli-start-world.mjs');
 const { FIXTURE_MNEMONIC, keyRecordBytes } = await import('./helpers/seller-node-wallet-world.mjs');
-const { writeConfig } = await import('./helpers/listing-publish-world.mjs');
+const { completeConfig, writeConfig } = await import('./helpers/listing-publish-world.mjs');
 const { main } = await import('../src/cli/main.mjs');
 const { START_DRAIN_DEADLINE_MS, START_DRAIN_PERIOD_MS } = await import('../src/cli/start.mjs');
 const { START_SOURCE_STORE_INVENTORY } = await import('../src/cli/start-source-stores.mjs');
@@ -149,11 +150,12 @@ test('start composes the host from seller.json with every required capability an
   const run = await runStartOver(t, world);
   assert.ok(run.host, 'start listens');
   assert.equal(await routeStatus(run.host, '/ready'), 200);
-  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(run.stdout.text, `listening: ${run.host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
   assert.equal(hostStarts.at(-1).args[0].dataDirectory, world.dataDirectory);
   const { result } = startEvidence.builds.at(-1);
   assert.equal(typeof result.signer.sign, 'function');
   for (const role of ['readOnlyAnswerSigner', 'integritySigner']) assert.ok(result.signer[role], `the host's signer is the key's roles object, with ${role}`);
+  assert.deepEqual(Object.keys(walletSessionCalls().at(-1).args[0].clock), ['now']);
   assert.deepEqual(Object.keys(walletSessionCalls().at(-1).args[0].signer).sort(), ['claim', 'sign'], 'the wallet session signs with { claim, sign } only');
   assert.deepEqual({ ...result.receiptFeeCeilings }, FIXTURE_RECEIPT_FEE_CEILINGS, 'the explicit seller.json fee ceilings reach the host');
   for (const member of ['nativePaymentEvidence', 'reconcilePaymentEvidence']) assert.equal(Object.hasOwn(result, member), false, member);
@@ -188,6 +190,19 @@ test('start refuses an incomplete seller.json, a missing key and a key whose cla
   assert.deepEqual({ status: other.status, stderr: other.stderr }, { status: 1, stderr: '{"code":"seller_key_claim_mismatch"}\n' });
   assert.equal(walletSessionCalls().length, sessions, 'no wallet session was opened');
   assert.equal(existsSync(lockPath(world)), false, 'each refusal released the lock');
+});
+
+test('start reports known differing listing fields for seller_config_listing_mismatch', async (t) => {
+  const world = await purchaseWorld(t);
+  rewriteConfig(world, (config) => ({
+    ...config,
+    listing: { ...config.listing, title: 'TEST another title', priceDem: '2.00' },
+  }));
+  assert.deepEqual(await dispatchStart(t, world), {
+    status: 1,
+    stdout: '',
+    stderr: '{"code":"seller_config_listing_mismatch","field":"listing.title,listing.priceDem"}\n',
+  });
 });
 
 for (const seconds of [60, 61]) test(`start serves a published Listing at ${seconds} seconds and names a short deadline`, async t => {
@@ -446,7 +461,7 @@ async function heldContext(child, jobId) {
 test('start composes the host from seller.json with every required capability and serves /ready on the fixture node (through the bin)', CHILD_TEST, async (t) => {
   const world = await startChildWorld(t), child = runStartChild(world), host = await child.host();
   assert.equal(await routeStatus(host, '/ready'), 200);
-  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n`);
+  assert.equal(child.stdout.text, `listening: ${host.url}\npublic origin: ${world.config.publicOrigin}\n${DEFAULT_AGE_REPORT}`);
   assert.deepEqual(child.recordsOf('startSellerHost').map(({ dataDirectory }) => dataDirectory), [world.dataDirectory]);
   const [factory] = child.recordsOf('factoryResult'), [walletSession] = child.recordsOf('walletSession');
   assert.deepEqual(factory.signerRoles, ['sign', 'readOnlyAnswerSigner', 'integritySigner'], 'the host\'s signer is the key\'s roles object');
@@ -824,24 +839,79 @@ test('another job claiming the same settlement while the first job\'s delivery s
   ]);
 });
 
+const PROFILE_HINT = 'This installation is damaged. Reinstall the same version of the package and keep the data folder. Orders that are already paid go on after that.';
+
+test('start and doctor give installation instructions only for the packaged profile', async (t) => {
+  const { kit } = packageCopy(t, { endpoint: ENDPOINT });
+  const profile = join(kit, 'PROFILE.json'), original = readFileSync(profile), marker = 'TEST-private-content';
+  const data = join(kit, 'data');
+  mkdirSync(data, { mode: 0o700 });
+  const { main: run } = await import(pathToFileURL(join(kit, 'src/cli/main.mjs')).href);
+  const changed = (fields) => writeFileSync(profile, JSON.stringify({ ...JSON.parse(original), ...fields }));
+  for (const [name, prepare, code, cause] of [
+    ['missing', () => {}, 'profile_file_unavailable', 'unavailable'],
+    ['unreadable', () => mkdirSync(profile), 'profile_file_unavailable', 'unavailable'],
+    ['invalid', () => writeFileSync(profile, marker), 'profile_file_invalid', 'invalid'],
+    ['standard revision', () => changed({ standardRevision: marker }), 'profile_standard_revision_mismatch', 'conflict'],
+    ['document versions', () => changed({ documentVersions: { CORE: marker } }), 'profile_versions_mismatch', 'conflict'],
+    ['seller settings', () => writeFileSync(profile, original), 'profile_standard_revision_mismatch', 'conflict'],
+  ]) {
+    const local = name === 'seller settings', field = local ? 'profile.standardRevision' : 'PROFILE.json';
+    const next = local ? 'stop' : 'operator';
+    rmSync(profile, { recursive: true, force: true });
+    prepare();
+    writeConfig(data, { ...completeConfig(data), ...(local ? { profile: { standardRevision: '0'.repeat(40) } } : {}) });
+    for (const command of ['start', 'doctor']) await t.test(`${command} with ${name}`, async () => {
+      const stdout = callbackSink(), stderr = callbackSink();
+      assert.equal(await run([command, '--data-dir', data], { stdout, stderr }), 1);
+      assert.ok(!(stderr.text + stdout.text).includes(marker));
+      if (command === 'start') {
+        assert.deepEqual(JSON.parse(stderr.text), { code, field, cause, effect: 'none', next, ...(local ? {} : { hint: PROFILE_HINT }) });
+      } else {
+        const line = stdout.text.split('\n').find(row => row.startsWith('profile: '));
+        assert.ok(line.startsWith(`profile: FAIL ${code}{${field}}`), line);
+        assert.ok(line.endsWith(` cause=${cause} effect=none next=${next}${local ? '' : ' hint=' + PROFILE_HINT}`), line);
+        if (local) assert.ok(!stdout.text.includes(PROFILE_HINT));
+      }
+    });
+  }
+});
+
 test('with a paid order open, start refuses a changed service text and says to restore the published one; with the text restored it starts and delivers the order once', { timeout: START_DRAIN_DEADLINE_MS * 3 }, async (t) => {
+  await paidOrderAcrossRepair(t, false);
+});
+
+test('a paid order survives a kill and delivers once after the packaged profile is restored', { timeout: START_DRAIN_DEADLINE_MS * 3 }, async (t) => {
+  await paidOrderAcrossRepair(t, true);
+});
+
+async function paidOrderAcrossRepair(t, repairProfile) {
   const world = await startChildWorld(t), [jobId] = CHILD_JOBS, child = runStartChild(world);
   const { jobs, states: [job] } = await committedJobs(world, child, [jobId]);
   const [payout] = job.agreement.terms.payoutBindings;
   // The buyer's transfer is on chain, and the seller stops before it is told of it.
   const { timestamp } = child.recordsOf('commitmentRead').at(-1).read.receipt.blockRef;
   const txHash = world.transfers.include({ payee: payout.payeeAddress, amountOs: job.amountOs, includedAt: Math.max(T0, Math.ceil(timestamp / 1000) * 1000) });
-  child.signal('SIGTERM');
-  assert.deepEqual(await child.exited, EXITED_CLEANLY);
-
+  child.signal(repairProfile ? 'SIGKILL' : 'SIGTERM');
+  assert.deepEqual(await child.exited, repairProfile ? { code: null, signal: 'SIGKILL' } : EXITED_CLEANLY);
   const published = world.config, sent = world.node.broadcasts.length;
-  writeConfig(world.dataDirectory, { ...published, service: { ...published.service, text: `${published.service.text} changed` } });
-  const changed = runStartChild(world);
-  assert.equal((await changed.exited).code, 1);
-  assert.equal(changed.stderr.text, '{"code":"listing_expected_size_mismatch","hint":"restore-published-service"}\n');
+  if (repairProfile) {
+    const file = join(world.kit, 'PROFILE.json'), original = readFileSync(file);
+    rmSync(file);
+    const damaged = runStartChild(world);
+    assert.equal((await damaged.exited).code, 1);
+    assert.deepEqual(JSON.parse(damaged.stderr.text.trimEnd().split('\n').at(-1)), {
+      code: 'profile_file_unavailable', field: 'PROFILE.json', cause: 'unavailable', effect: 'none', next: 'operator', hint: PROFILE_HINT,
+    });
+    writeFileSync(file, original);
+  } else {
+    writeConfig(world.dataDirectory, { ...published, service: { ...published.service, text: `${published.service.text} changed` } });
+    const changed = runStartChild(world);
+    assert.equal((await changed.exited).code, 1);
+    assert.equal(changed.stderr.text, '{"code":"listing_expected_size_mismatch","hint":"restore-published-service"}\n');
+    writeConfig(world.dataDirectory, published);
+  }
   assert.equal(world.node.broadcasts.length, sent, 'the refused start sent nothing');
-
-  writeConfig(world.dataDirectory, published);
   const next = runStartChild(world);
   jobs.moveTo(await next.host());
   approveEachAsk(world, next);
@@ -850,7 +920,7 @@ test('with a paid order open, start refuses a changed service text and says to r
   assert.deepEqual(paidWrites(world, jobId), { evidence: 1, deliverable: 1 }, 'one payment record and one delivery');
   next.signal('SIGTERM');
   assert.deepEqual(await next.exited, EXITED_CLEANLY);
-});
+}
 
 // The records of `jobId`'s effect lane that belong to `operationId`, in order.
 const operationRecords = (world, jobId, operationId) => {

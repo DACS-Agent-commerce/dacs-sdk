@@ -145,11 +145,11 @@ test('after a restart and on repeated requests both terminal states stay, nothin
   const refused = w.contextPurchase(), failed = w.contextPurchase();
   const refusedSignature = await toContextStep(w, refused), failedSignature = await toContextStep(w, failed);
   await assert.rejects(planOn(w, refused, refusedSignature, vetNonPass('counterparty')), refusal('party_vet_non_pass'));
-  await assert.rejects(planOn(w, failed, failedSignature, failedBootstrap('context_challenge_failed', 'TEST-vet-source-unavailable')), refusal('context_challenge_failed'));
+  await assert.rejects(planOn(w, failed, failedSignature, failedBootstrap('context_challenge_failed', 'vet_source_unavailable')), refusal('context_challenge_failed'));
   const originals = [protocolOf(w, refused).bootstrapEnd, protocolOf(w, failed).bootstrapEnd];
   assert.deepEqual(originals, [
     { kind: 'vet-non-pass', code: 'party_vet_non_pass', errorClass: 'counterparty', reason: 'TEST the buyer Vet did not pass' },
-    { kind: 'failed-bootstrap', code: 'context_challenge_failed', status: 409, cause: 'TEST-vet-source-unavailable' },
+    { kind: 'failed-bootstrap', code: 'context_challenge_failed', status: 409, cause: 'vet_source_unavailable' },
   ]);
 
   w.restart();
@@ -165,9 +165,9 @@ test('after a restart and on repeated requests both terminal states stay, nothin
 test('a classified failure thrown by the resolver keeps its code and cause instead of becoming generic held text', async (t) => {
   const w = await contextWorld(t), p = w.contextPurchase();
   const signature = await toContextStep(w, p);
-  await assert.rejects(planOn(w, p, signature, failedBootstrap('context_challenge_failed', 'TEST-vet-source-unavailable')), refusal('context_challenge_failed'));
+  await assert.rejects(planOn(w, p, signature, failedBootstrap('context_challenge_failed', 'vet_source_unavailable')), refusal('context_challenge_failed'));
   const saved = protocolOf(w, p);
-  assert.deepEqual(saved.bootstrapEnd, { kind: 'failed-bootstrap', code: 'context_challenge_failed', status: 409, cause: 'TEST-vet-source-unavailable' });
+  assert.deepEqual(saved.bootstrapEnd, { kind: 'failed-bootstrap', code: 'context_challenge_failed', status: 409, cause: 'vet_source_unavailable' });
   const attempt = saved.attempts.at(-1);
   assert.match(attempt.reason, /^context_challenge_failed: /);
   assert.doesNotMatch(attempt.reason, /DEM delivery context failed/);
@@ -254,9 +254,9 @@ test('status and cause land in one write; a write failure leaves neither', async
   const stage = protocolOf(w, p).stage;
   let failedWrite;
   w.failWrites((write) => { if (!isTerminal(write)) return false; failedWrite = write; return true; });
-  await assert.rejects(planOn(w, p, signature, failedBootstrap('context_challenge_failed', 'TEST-vet-source-unavailable')), /TEST the process stops/);
+  await assert.rejects(planOn(w, p, signature, failedBootstrap('context_challenge_failed', 'vet_source_unavailable')), /TEST the process stops/);
   w.failWrites(null);
-  assert.deepEqual([failedWrite.state.protocol.bootstrapEnd.cause, failedWrite.data.stage], ['TEST-vet-source-unavailable', 'bootstrap-failed'], 'the one terminal write carries the cause');
+  assert.deepEqual([failedWrite.state.protocol.bootstrapEnd.cause, failedWrite.data.stage], ['vet_source_unavailable', 'bootstrap-failed'], 'the one terminal write carries the cause');
   assert.equal(terminalEvents(w, p).length, 0, 'the status and event writes did not happen');
   const kept = w.stored(p.id);
   assert.equal(kept.status, 'agreement_pending');
@@ -268,7 +268,7 @@ test('status and cause land in one write; a write failure leaves neither', async
   assert.deepEqual(more, []);
   const row = w.stored(p.id);
   assert.equal(row.status, 'agreement_rejected');
-  assert.equal(row.state.protocol.bootstrapEnd.cause, 'TEST-vet-source-unavailable');
+  assert.equal(row.state.protocol.bootstrapEnd.cause, 'vet_source_unavailable');
   assert.equal(end.data.stage, 'bootstrap-failed', 'the status, stage and end were one write');
 });
 

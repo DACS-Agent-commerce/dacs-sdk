@@ -1,8 +1,17 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { privateModule } from './helpers/private-module.mjs';
+import { address, seller, buyer, pin, agreementHash, sourceBinding, artifactAuthority, JOBS, deliveredHashFor, requestFor } from './helpers/d5-policy-fixtures.mjs';
+import { createSellerCapabilityFactory } from '../src/cli/seller-composition.mjs';
 import { sha256Hex } from '@kynesyslabs/dacs';
-import { parsePolicyLedger, withContextHolds, heldPolicyBudget, SELLER_POLICY_WINDOW_MS, SELLER_LEDGER_HEADER_FORMAT, SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
+import { hourlyShare, sellerStartsPerHour, sellerApprovalSettings, policyRefusal, parsePolicyLedger, withContextHolds, heldPolicyBudget, SELLER_POLICY_WINDOW_MS, SELLER_LEDGER_HEADER_FORMAT, SELLER_ISSUANCE_JOURNALS } from '../src/devnet-demo/operator-approval.mjs';
 import { JOB } from './helpers/protocol-fixture.mjs';
+import { FIXTURE_RECEIPT_FEE_CEILINGS, TEST_ENROLLMENT_KEY } from './helpers/cli-start-world.mjs';
 const CONTEXT = 'dacs-node2-seller-context-admission/v1', SIGN = 'dacs-node2-seller-policy-sign-authorization/v1', EVIDENCE = 'dacs-node2-operator-approval-evidence/v1', ATTEMPT = 'dacs-node2-seller-policy-attempt/v1';
 const reservationId = '00000000-0000-4000-8000-000000000001', attemptId = '00000000-0000-4000-8000-000000000002';
 const requestBytes = JSON.stringify({ content: { jobId: JOB, artifactKind: 'CompositeVerificationRecord', debit: { totalOs: '4' } } }), approvalHash = sha256Hex(requestBytes);
@@ -64,4 +73,128 @@ test('duplicate, mismatched and early completion cannot erase a live reservation
 });
 test('original JSON failure retains its type and ledger line', () => {
   assert.throws(() => parsePolicyLedger(JSON.stringify(signRow) + '\n{'), error => error instanceof SyntaxError && error.ledgerLine === 2);
+});
+
+const { budgetRefusal, sellerApprovalSettings: budgetSettings } = await privateModule(new URL('../src/devnet-demo/operator-approval.mjs', import.meta.url), ['budgetRefusal']);
+const dem = (amount) => String(BigInt(amount) * 1_000_000_000n);
+const limitsOf = (maxWritesPerHour, total) => sellerApprovalSettings({ mode: 'policy', maxWritesPerHour, maxTotalOsPerHour: dem(total) });
+const paidKinds = ['SettlementEvidence', 'Deliverable', 'SettlementEvidence'];
+
+// Ask the policy about a new write or a two-slot context hold. Only accepted work enters the snapshot.
+function hour(settings) {
+  // The private module registers its own before-payment limits by object identity.
+  const limits = budgetSettings(settings);
+  const snapshot = { rows: [], attempts: new Map() };
+  return (jobId, artifactKind, amount = 50, at = 100) => {
+    const converting = artifactKind ? { jobId, artifactKind } : null, writes = converting ? 1 : 2;
+    const refusal = budgetRefusal({ jobId, totalOs: dem(amount * writes), at, limits, writes, snapshot, converting });
+    if (refusal) return refusal;
+    if (converting) snapshot.rows.push({ jobId, artifactKind, decision: 'approved', policy: true, outcome: 'spent', completedAt: at, totalOs: dem(amount) });
+    else snapshot.rows.push({ jobId, contextHold: String(jobId), writes, totalOs: dem(amount) });
+    return null;
+  };
+}
+
+for (const [writes, total, starts] of [[24, 1200, 4], [72, 3600, 12]]) {
+  test(`all ${starts} starts fit with commitments and three paid writes each`, () => {
+    const write = hour(limitsOf(writes, total));
+    for (let i = 0; i < starts; i++) assert.equal(write(i), null);
+    for (let i = 0; i < starts; i++) assert.equal(write(i, 'FinalityCommitmentRecord'), null);
+    assert.equal(write(starts, 'FinalityCommitmentRecord'), 'hourly-write-limit');
+    for (let i = 0; i < starts; i++) for (const kind of paidKinds) assert.equal(write(i, kind), null);
+  });
+
+  test(`the paid share of ${writes} writes fills independently and reopens after one hour`, () => {
+    const write = hour(limitsOf(writes, total));
+    for (let i = 0; i < starts; i++) for (const kind of paidKinds) assert.equal(write(i, kind, 4), null);
+    assert.equal(write(starts, 'Deliverable', 4), 'hourly-write-limit');
+    assert.equal(write(starts + 1), null);
+    assert.equal(write(starts, 'Deliverable', 4, 100 + SELLER_POLICY_WINDOW_MS), null);
+  });
+}
+
+test('the smaller of the write and debit allowances determines starts', () => {
+  for (const [writes, total, starts] of [[24, 1200, 4], [72, 3600, 12], [72, 1200, 4], [24, 3600, 4], [5, 1200, 0], [6, 300, 1], [1000, 50000, 166]]) {
+    assert.equal(sellerStartsPerHour(limitsOf(writes, total)), starts, `${writes} writes and ${total} DEM`);
+  }
+  assert.equal(sellerStartsPerHour({ ...limitsOf(72, 1200), maxWriteTotalOs: dem(25) }), 8);
+});
+
+test('the paid share includes the odd write and OS and excludes rows without a kind', () => {
+  const limits = budgetSettings({ mode: 'policy', maxWriteTotalOs: '5', maxWritesPerHour: 3, maxTotalOsPerHour: '9' });
+  assert.deepEqual(hourlyShare(limits, false), { writes: 1, totalOs: 4n });
+  assert.deepEqual(hourlyShare(limits, true), { writes: 2, totalOs: 5n });
+  const row = { jobId: JOB, decision: 'approved', policy: true, outcome: null, totalOs: '4' };
+  const ask = (artifactKind) => budgetRefusal({ jobId: JOB, totalOs: '5', at: 9e12, limits, writes: 1, snapshot: { rows: [row], attempts: new Map() }, converting: { artifactKind } });
+  assert.equal(ask('FinalityCommitmentRecord'), 'hourly-write-limit');
+  assert.equal(ask('Deliverable'), null);
+});
+
+test('the paid debit limit applies while write slots remain', () => {
+  const write = hour(limitsOf(24, 200));
+  assert.equal(write(0, 'SettlementEvidence'), null);
+  assert.equal(write(0, 'Deliverable'), null);
+  assert.equal(write(0, 'SettlementEvidence', 1), 'hourly-dem-limit');
+  assert.equal(write(0, 'SettlementEvidence', 4), 'hourly-dem-limit');
+  assert.equal(write(1), null);
+});
+
+test('paid writes require observed payment before any hourly allowance applies', async () => {
+  const policy = { address, seller, sourceBinding, artifactAuthority, listingPin: () => pin, paymentPhaseIndex: () => 2, deliveryPhaseIndex: () => 3,
+    deliveredPayloadHash: deliveredHashFor, resolvePurchase: () => ({ jobId: JOBS[0], seller, buyer, listingPin: pin, sourceBinding, verifiedAgreementBinding: sourceBinding,
+      agreementHash, amountOs: dem(1), paymentObserved: false, paymentTxRef: null, prePaymentOpen: true }) };
+  for (const artifactKind of ['Deliverable', 'SettlementEvidence']) {
+    assert.equal(await policyRefusal(requestFor({ artifactKind, phase: 'pay-dem' }), policy, limitsOf(24, 1200)), 'payment-not-observed');
+  }
+});
+
+test('a policy must cover a whole purchase before seller startup', () => {
+  const config = { rpcUrl: 'https://rpc.example.invalid/', enrollmentAttestationKey: TEST_ENROLLMENT_KEY.trustedNode.publicKey,
+    receiptFeeCeilings: FIXTURE_RECEIPT_FEE_CEILINGS };
+  for (const [sellerApproval, field] of [[limitsOf(5, 1200), 'maxWritesPerHour'], [limitsOf(24, 299), 'maxTotalOsPerHour']]) {
+    assert.throws(() => createSellerCapabilityFactory({ ...config, sellerApproval }, { now: Date.now, enrollmentSourceFactory: () => {} }),
+      { code: 'seller_config_invalid', message: new RegExp('sellerApproval[.]' + field) });
+  }
+});
+
+function restartAt(t, helper) {
+  const directory = mkdtempSync(join(tmpdir(), 'paid-share-'));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  for (const name of ['seller', 'vet']) mkdirSync(join(directory, name), { mode: 0o700 });
+  const child = fileURLToPath(new URL('./helpers/' + helper, import.meta.url));
+  return (step) => {
+    const result = spawnSync(process.execPath, [...process.execArgv, child, directory, step], { encoding: 'utf8' });
+    assert.equal(result.signal, 'SIGKILL', result.error?.message ?? result.stderr);
+    return JSON.parse(readFileSync(join(directory, 'buyer.json'), 'utf8'));
+  };
+}
+
+test('a full paid share waits for expiry and an unresolved authorization survives process loss', t => {
+  const run = restartAt(t, 'paid-policy-restart.mjs');
+  assert.equal(run('fill').spent, 12);
+  for (const step of ['claim', 'wait']) {
+    const held = run(step);
+    assert.deepEqual([held.reason, held.open, held.spent], ['hourly-write-limit', 0, 12]);
+  }
+  assert.equal(run('retry').open, 1);
+  const unknown = run('unknown');
+  assert.deepEqual([unknown.reason, unknown.open, unknown.spent], ['sign-authorization-open', 1, 12]);
+});
+
+test('a paid order waits across restarts for its hourly share and delivers once', t => {
+  const run = restartAt(t, 'paid-write-restart.mjs');
+  const paid = run('pay');
+  for (const step of ['claim', 'wait']) {
+    const held = run(step);
+    assert.ok(held.reasons.includes('hourly-write-limit'), JSON.stringify(held.reasons));
+    assert.deepEqual(held.sent, paid.sent);
+    assert.deepEqual(held.confirms, paid.confirms);
+    assert.equal(held.sent.includes('Deliverable'), false);
+  }
+  const done = run('retry');
+  assert.deepEqual([done.http, done.status], [200, 'delivered']);
+  assert.deepEqual(done.sent, [...paid.sent, ...paidKinds]);
+  assert.deepEqual(done.confirms, [...paid.confirms, ...paidKinds]);
+  const again = run('repeat');
+  assert.deepEqual([again.status, again.sent, again.confirms], ['delivered', done.sent, done.confirms]);
 });

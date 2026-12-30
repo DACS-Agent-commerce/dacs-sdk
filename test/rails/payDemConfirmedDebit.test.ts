@@ -91,6 +91,36 @@ describe("the real total debit of a confirmed pay-dem record", () => {
           type: "balance", operation: "add", isRollback: false, account: `0x${PAYER}`, amount: "1",
         });
       },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "balance", operation: "add", isRollback: false, account: `0x${OTHER_ACCOUNT}`, amount: "1",
+        });
+      },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "balance", operation: "remove", isRollback: false, account: `0x${OTHER_ACCOUNT}`, amount: "1",
+        });
+      },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "balance", operation: "remove", isRollback: false, account: `0x${PAYEE}`, amount: "1",
+        });
+      },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "balance", operation: "add", isRollback: false, account: `0x${PAYEE}`, amount: "1",
+        });
+      },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "nonce", operation: "add", account: `0x${OTHER_ACCOUNT}`, amount: 1,
+        });
+      },
+      (record) => {
+        record.content.gcr_edits.push({
+          type: "nonce", operation: "add", amount: 1,
+        } as unknown as Edit);
+      },
       (record) => { record.content.type = "crosschainOperation"; },
       (record) => { record.content.data[1].args[1] = null; },
       (record) => {

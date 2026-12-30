@@ -1,12 +1,14 @@
-// Explicit process-local capability for fixed-price DEM context resolution.
-// Present binds Agreement input and proves SDK derivability. Record signatures,
+// A present result binds the party inputs to a fixed plan or local final. Record signatures,
 // requirement provenance, receipts and delivery readiness belong to admission.
 // The capability is built in one Vet mode and keeps it: the default counterparty
 // mode (the buyer verifies the seller's record; a seller presentation of the
 // Listing bundle is accepted) or the TP-1 G3 orchestrator mode "W" (the seller
 // verifies both records; only the exact Listing seller bundle is accepted).
-import { canonicalize, compositeVerificationAddress, deriveFixedPriceAgreement, isAttestationRef, requireCanonicalJobId, sameCanonicalClaimIdentity, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
+import { canonicalize, compositeVerificationAddress, contentHash, deriveFixedPriceAgreement, deriveRfqAgreement, isAttestationRef, isPayeeBoundAgreementDocument, requireCanonicalJobId, sameCanonicalClaimIdentity, sellerFulfilmentVetModeOf } from '@kynesyslabs/dacs';
 import { isDemDeliveryContextAuthority } from '@kynesyslabs/dacs-client';
+import { classifyPurchase } from '@kynesyslabs/dacs/wire';
+import { DEM_RAIL } from './listing.mjs';
+import { addressForClaim } from './demos-claims.mjs';
 import { isTp1AuthorityToken } from '@kynesyslabs/dacs-client/node-wallet';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { admitKitCapabilityAuthority } from './capability-authority.mjs';
@@ -126,7 +128,42 @@ function failureText(error) {
   try { return String(error?.message ?? error); } catch { return 'unreadable provider failure'; }
 }
 
-function reconstruct(input, expected, vetMode) {
+const hasResolver = deal => typeof deal?.boundAgreementHashOf === 'function' && typeof deal.resolve === 'function';
+
+async function retainedResult(jobId, privateDeal) {
+  const hash = await privateDeal.boundAgreementHashOf(jobId);
+  if (hash === null) return null;
+  if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/.test(hash)) throw new Error('Check the saved job.');
+  const result = await privateDeal.resolve(jobId, hash);
+  if (result?.ok !== true || !result.value) throw new Error('Check the saved job.');
+  return result.value.agreementHash === hash ? structuredClone(result.value) : null;
+}
+
+// An uncertain read throws. Only a confirmed absence or mismatch returns null.
+export async function resolveRetainedFinal(input, privateDeal) {
+  const { jobId } = input;
+  const result = await resolveWithDeadline(() => retainedResult(jobId, privateDeal), DEM_DELIVERY_CONTEXT_LIMITS);
+  if (!result) return null;
+  const { agreement, agreementHash: hash, rfqSession: session } = result;
+  if (!isPayeeBoundAgreementDocument(agreement) || agreement.jobId !== jobId || contentHash(agreement) !== hash) return null;
+  const { signatures, ...draft } = agreement;
+  if (signatures.length !== 2 || signatures[0].party !== input.buyer.identityBundle.presentedBy
+    || signatures[1].party !== input.seller.identityBundle.presentedBy) return null;
+  try {
+    const derived = deriveRfqAgreement({ ...input, session, generatedAt: draft.generatedAt });
+    return canonicalize(derived) === canonicalize(draft) ? agreement : null;
+  } catch { return null; }
+}
+
+function unpricedInput({ jobId, listing, buyerBundle }) {
+  const verifiedListing = { disposition: 'verified', listing, pin: listingPin(listing) };
+  if (classifyPurchase(verifiedListing).kind !== 'rfq') return null;
+  const identityBundle = listing.seller.identity;
+  return { jobId, verifiedListing, buyer: { identityBundle: buyerBundle }, seller: { identityBundle }, selectedRail: DEM_RAIL,
+    payoutBindings: [{ railId: DEM_RAIL.railId, phaseIndex: 2, payeeAddress: addressForClaim(identityBundle.presentedBy) }] };
+}
+
+function reconstruct(input, expected, vetMode, rfq) {
   const buyerClaim = expected.buyer.identityBundle.presentedBy, sellerClaim = expected.seller.identityBundle.presentedBy;
   const roles = [['buyer', buyerClaim, sellerClaim], ['seller', sellerClaim, sellerRecordVerifier(vetMode, sellerClaim, buyerClaim)]];
   for (const [role, party, verifier] of roles) {
@@ -144,23 +181,28 @@ function reconstruct(input, expected, vetMode) {
   if (sellerProblem) return `seller identity differs: ${sellerProblem}`;
   expected.seller.identityBundle = input.seller.identityBundle;
   if (canonicalize(input) !== canonicalize(expected)) return 'input differs from the captured purchase';
-  deriveFixedPriceAgreement(expected);
+  if (!rfq) deriveFixedPriceAgreement(expected);
   return null;
 }
 
 /** Resolve bound, derivable seller input under read limits, or a held cause.
  * Throws for an invalid job or copied capability before invoking callbacks. */
-export async function resolveDemDeliverySellerContext(capability, { jobId, listing, buyerBundle, generatedAt }) {
+export async function resolveDemDeliverySellerContext(capability, { jobId, listing, buyerBundle, generatedAt, privateDeal }) {
   requireCanonicalJobId(jobId);
   const configured = capabilityFor(capability);
   if (!configured) return held('indeterminate', 'DEM delivery context capability is absent');
+  const rfq = listing?.pricing?.kind === 'negotiable';
   try {
-    const local = snapshot({ jobId, listing, buyerBundle, generatedAt });
-    const expected = agreementInput(local);
-    const request = snapshot({ jobId: local.jobId, listingPin: listingPin(local.listing), buyerIdentityBundle: local.buyerBundle, generatedAt: local.generatedAt });
+    if (rfq && (generatedAt !== undefined || !hasResolver(privateDeal))) return held('rejected', 'This talk is unavailable.');
+    const time = rfq ? {} : { generatedAt };
+    const local = snapshot({ jobId, listing, buyerBundle, ...time });
+    const expected = rfq ? unpricedInput(local) : agreementInput(local);
+    if (!expected) return held('rejected', 'This talk is unavailable.');
+    const request = snapshot({ jobId, listingPin: listingPin(local.listing), buyerIdentityBundle: local.buyerBundle, ...time });
     const reply = await resolveWithDeadline(options => configured.resolveSeller(request, options), DEM_DELIVERY_CONTEXT_LIMITS);
     const answer = boundedResolutionValue(reply, DEM_DELIVERY_CONTEXT_LIMITS);
     const malformed = 'DEM delivery seller context is malformed';
+    if (rfq && answer?.disposition !== 'present') return held(answer?.disposition, 'Check the saved job.');
     if (object(answer) && HELD.includes(answer.disposition)) {
       return held(answer.disposition, typeof answer.reason === 'string' ? answer.reason : malformed);
     }
@@ -170,8 +212,9 @@ export async function resolveDemDeliverySellerContext(capability, { jobId, listi
     if (!object(answer.value) || !object(answer.value.input) || !Array.isArray(answer.value.vetRequirements)) return held('indeterminate', malformed);
     if (answer.value.vetRequirements.length > DEM_DELIVERY_CONTEXT_LIMITS.maxVetRequirements) return held('indeterminate', 'DEM delivery context exceeds Vet requirement limit');
     const input = snapshot(answer.value.input);
-    const problem = reconstruct(input, expected, configured.vetMode);
+    const problem = reconstruct(input, expected, configured.vetMode, rfq);
+    if (rfq && (problem || !await resolveRetainedFinal(expected, privateDeal))) return held('rejected', 'Check the saved job.');
     if (problem) return held('rejected', `DEM_DELIVERY_CONTEXT_INPUT_MISMATCH: ${problem}`);
     return { disposition: 'present', input: snapshot(expected), vetRequirements: snapshot(answer.value.vetRequirements), authority: configured.authority, vetMode: configured.vetMode };
-  } catch (error) { return held('indeterminate', `DEM delivery seller context failed: ${failureText(error)}`); }
+  } catch (error) { return held('indeterminate', rfq ? 'Check the saved job.' : `DEM delivery seller context failed: ${failureText(error)}`); }
 }

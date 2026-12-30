@@ -29,7 +29,7 @@ const mainnetLabelledTestnet = { ...syntheticIdentityRecord("MOCKED-MAINNET"), r
 const digest = (r) => sha256Hex(canonicalize(r));
 const approved = [digest(record)];
 // The profile member a binding for `record` carries (bindTp1Profile, src/wire/profile.ts).
-const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, modules: wire.TESTNET_PROFILE_TP1.tuple, chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
+const profile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION, ...(wire.TP1_WIRE_PROFILE_KEYS.includes("modules") ? { modules: wire.TESTNET_PROFILE_TP1.tuple, recordWrites: wire.TESTNET_PROFILE_TP1.recordWrites } : {}), chainIdentity: record.chainIdentity, pinVersion: record.pinVersion };
 // A well-formed profile naming the mocked mainnet identity: what a changing payload answers after its first reads.
 const mainnetProfile = { ...profile, chainIdentity: mainnetLabelledTestnet.chainIdentity };
 // The tuple (identifier, revision, base). These profiles match the identifier and base, and differ only in the revision.

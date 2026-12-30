@@ -732,7 +732,7 @@ export function createDelegatedCommand({ handle, hostLease, sessions, sessionSto
       if (error === undecided) throw error;
       logLate(error);
       // The late answer's key checks authority after the payment work.
-      if (SellerTransportError.isAuthorityTimeout(error)) uncertain();
+      if (SellerTransportError.isAuthorityTimeout(error) || error?.code === 'seller_payment_record_failed') uncertain();
       throw ended;
     }
   };

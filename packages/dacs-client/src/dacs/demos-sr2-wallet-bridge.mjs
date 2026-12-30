@@ -13,11 +13,11 @@ import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { storageWriteRpcSigner } from '../devnet-demo/storage-write-recovery.mjs';
 import { OPERATOR_CLOSING } from '../devnet-demo/operator-approval.mjs';
 import { nativeWalletLaneKey } from '../wallet/effect-history.mjs';
-import { hasSignedCopy, namesAddress, namesLogicalAddress, namesPlan, signedCreateRecords, signedTransactionOf } from './sr2-signed-history.mjs';
+import { hasSignedCopy, namesAddress, namesLogicalAddress, conflictsWithPlan, signedCreateRecords, signedTransactionOf } from './sr2-signed-history.mjs';
 import { finishFailedAgreement } from './failed-agreement.mjs';
 import { createJournals } from '../wallet/journal-identity.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
-import { closeCreateRow, closeUncalledCreate } from './uncalled-create.mjs';
+import { closeCreateRow, closeUncalledCreate, hasUncalledCopy } from './uncalled-create.mjs';
 import { SIGNED_MEMBERS, ownWalletCall } from './own-wallet-delivery.mjs';
 export { agreementRequestHash } from './agreement-create-delivery.mjs';
 import { agreementRequestHash, planRequestHash, sendRequest, hostSignedCreate, preparedRequest, preparedRetirement, signedCreateChargeMatches, verificationPlan } from './agreement-create-delivery.mjs';
@@ -257,8 +257,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
   }
   const signedAtAddress = plan => hasSignedCopy({ journal, sourceCapability }, plan, namesAddress);
   const signedInJournal = plan => hasSignedCopy({ journal, sourceCapability }, plan, holdsSignedCreate(sourceCapability));
-  // Only a sending source can use the absence of signed bytes as part of the wallet's own proof; for it any CREATE at the plan's nonce counts.
-  const signedInHistory = plan => typeof sourceCapability.rpc !== 'function' || hasSignedCopy({ journal, sourceCapability }, plan, namesPlan);
+  const signedInHistory = plan => typeof sourceCapability.rpc !== 'function' || hasSignedCopy({ journal, sourceCapability }, plan, conflictsWithPlan);
   return { lane, laneKey, adapterJournal, exactPut, requestHash, keyCallRow, signedInJournal, signedInHistory };
 }
 
@@ -268,10 +267,11 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
  * journal and the chain confirmed a fetched one.
  */
 export function retireUnsentAgreementCreate({ rpcUrl, network, journal, sourceCapability, readAgreementDelivery }, proof, recordNotIssued) {
-  const { laneKey, adapterJournal, requestHash, keyCallRow, signedInJournal, signedInHistory } = planLane({ network, journal, sourceCapability, retryUnfetched: proof.unfetched, ownClosed: proof.ownClosed });
+  const { laneKey, adapterJournal, requestHash, keyCallRow, signedInJournal } = planLane({ network, journal, sourceCapability, retryUnfetched: proof.unfetched, ownClosed: proof.ownClosed });
   const adapter = createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability });
   const prepared = preparedRetirement(proof.hostClaim, { source: sourceCapability, requestHash, keyCallRow, signedInJournal, laneRecord: address => journal.get(laneKey(address)) });
-  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedInHistory, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined || Boolean(proof.hostClaim),
+  const signedForUncalled = plan => typeof sourceCapability.rpc !== 'function' || hasUncalledCopy({ journal, sourceCapability, sending: true }, plan);
+  return adapter.retireUnsentPlan({ ...proof, keyCallRow, signedInJournal, signedForUncalled, walletRecord: prepared.walletRecord, uncalled: prepared.uncalled, proveEnd: prepared.proveEnd, hostRecord: readAgreementDelivery !== undefined || Boolean(proof.hostClaim),
     recordNotIssued: prepared.recordWith(recordNotIssued) });
 }
 
@@ -411,7 +411,7 @@ async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, in
   const artifacts = new Map();
   for await (const record of signedCreateRecords({ journal, sourceCapability }, plan.owner)) {
     const signed = signedTransactionOf(record);
-    if (!namesPlan(signed, plan) || (signed.hash !== keepHash && await endedWrite(sourceCapability, signed, record))) continue;
+    if (!conflictsWithPlan(signed, plan) || (signed.hash !== keepHash && await endedWrite(sourceCapability, signed, record))) continue;
     if (sha256Hex(Buffer.from(record.bytes, 'base64')) !== record.artifactHash || record.pinVersion !== sourceCapability.pins.pinVersion
       || !signedCreateMatchesPlan(signed.content, plan) || !signedCreateChargeMatches(signed.content, plan, claim.feeCeilingOs)) return null;
     artifacts.set(record.artifactHash, signed);

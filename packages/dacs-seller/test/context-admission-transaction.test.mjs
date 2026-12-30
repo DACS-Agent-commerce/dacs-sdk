@@ -97,7 +97,7 @@ function world(t, config = {}) {
       maxContextRecords: options.maxContextRecords, maxJobs: options.maxJobs, contextRecords: options.contextRecords, contextSessionState: options.contextSessionState, wireOperationView: 'wireOperationView' in options ? options.wireOperationView : noPurchaseSteps, contextStartLimits: options.contextStartLimits });
     internals = sellerStoreInternals(store);
     capacity = createPurchaseCapacity({ store, now: () => control.clock, maxRecords: options.maxRecords ?? 10000, sessionState: internals.sessionState });
-    admission = createContextAdmissionTransaction({ store, policy: options.policy ?? defaultPolicy, capacity,
+    admission = createContextAdmissionTransaction({ store, buyerCredentials: options.buyerCredentials, policy: options.policy ?? defaultPolicy, capacity,
       effectEvidence: async record => { calls.evidence.push(record.vetAddresses); return control.evidence ? control.evidence(record) : evidenceOf(record, 'no-intent'); },
       inspectContextOutcome: jobId => (control.inspect ? control.inspect(jobId) : publishedView(jobId)), completeWire: options.completeWire ?? doubleCompleteWire,
       now: () => control.clock, ready: () => options.ready?.() ?? control.ready, stopped: () => control.stopped, deadlines: { policyMs: POLICY_MS } });
@@ -2286,4 +2286,15 @@ test('the readiness cleanup read leaves out a running step under its held job le
   const r = world(t), s = r.prepare(); await r.admission.begin(s.input); r.control.unavailable = new Error('TEST policy ledger unavailable');
   await r.admission.compensate(s.input.jobId, 'd');
   assert.equal(r.row(s.input.jobId).cleanup.releasePending, true); assert.equal(r.admission.readinessCleanupPending(), true, 'a pending release holds readiness');
+});
+
+test('counterparty admission exposes the read but refuses a recheck while the guard is off', async t => {
+  const w = world(t, { buyerCredentials: {} }), p = w.prepare();
+  await w.admission.begin(p.input);
+  const before = w.changes();
+  t.after(() => guard.setKitOperationGuardForTest('testnet-tp1'));
+  guard.setKitOperationGuardForTest('off');
+  assert.equal(w.admission.credentialRead(p.input.jobId), null);
+  await guardOff(w.admission.recheckBuyer(p.input.jobId, p.input.accepted.buyerBundleHash), 'recheckBuyer');
+  assert.equal(w.changes(), before);
 });

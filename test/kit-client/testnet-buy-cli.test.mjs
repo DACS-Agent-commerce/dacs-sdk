@@ -10,7 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
+import { contentHash } from '@kynesyslabs/dacs';
 import { canonicalize, PURCHASE_STATE_SCHEMA } from '@kynesyslabs/dacs-client';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { SELLER } from './fixtures.mjs';
 
@@ -173,7 +175,7 @@ function options(overrides = {}, omit = []) {
   const all = { 'state-dir': undefined, 'seller-data-dir': undefined, rpc: 'https://rpc.example.com/', 'transport-authority': 'TEST-authority',
     keystore: undefined, 'buyer-address': BUYER_WALLET, 'directory-origin': 'https://directory.example.com', 'listing-id': LISTING_ID,
     'listing-version': String(LISTING_VERSION), 'seller-claim': SELLER.claim, 'seller-enrollment-file': undefined, 'fee-ceiling-os': '18000000000',
-    'purchase-policy': undefined, result: undefined, ...overrides };
+    'payment-inclusion-margin-ms': '180000', 'purchase-policy': undefined, result: undefined, ...overrides };
   return Object.entries(all).filter(([name, value]) => value !== undefined && !omit.includes(name));
 }
 
@@ -186,7 +188,7 @@ function buyArgv(world, overrides = {}, omit = []) {
 function readbackArgv(world, overrides = {}, omit = []) {
   const values = options({ 'state-dir': world.stateDir, keystore: world.keystore, 'seller-enrollment-file': world.enrollmentPath,
     'purchase-policy': world.policyPath, result: world.resultPath, ...overrides },
-  ['seller-data-dir', 'directory-origin', 'listing-id', 'listing-version', 'seller-claim', 'fee-ceiling-os', ...omit]);
+  ['seller-data-dir', 'directory-origin', 'listing-id', 'listing-version', 'seller-claim', 'fee-ceiling-os', 'payment-inclusion-margin-ms', ...omit]);
   return ['readback', ...values.flatMap(([name, value]) => [`--${name}`, value])];
 }
 
@@ -275,6 +277,12 @@ test('a repeated option, a fee ceiling above `PAID_WRITE_FEE_CEILING_OS = 180000
   assert.equal(await runTestnetBuy({ argv: [...buyArgv(world), '--rpc', 'https://second.example.com/'], io: terminal().io, clock: cliClock() }), 2);
   assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': '18000000001' }), io: terminal().io, clock: cliClock() }), 2);
   assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'fee-ceiling-os': 'not-a-number' }), io: terminal().io, clock: cliClock() }), 2);
+  // An ordinary purchase may leave the margin out. A given one must be valid.
+  for (const [argv, label] of ['0', '420000', '180000.5', 'not-a-number'].map((value) => [buyArgv(world, { 'payment-inclusion-margin-ms': value }), value])) {
+    const err = terminal();
+    assert.equal(await runTestnetBuy({ argv, io: err.io, clock: cliClock() }), 2, label);
+    assert.match(err.errors(), /measured.*--payment-inclusion-margin-ms/i, label);
+  }
   await writeFile(world.resultPath, 'existing', { mode: 0o600 });
   assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 2);
   assert.equal(policyOpens.count, 0);
@@ -305,7 +313,7 @@ test('a supplied live purchase policy missing any of origin, purpose, challenge 
   assert.equal(await runTestnetBuy({ argv: buyArgv(accepted), io: terminal().io, clock: cliClock() }), 0);
 });
 
-test('missing, relative, symlinked, permissive, oversized or malformed `--seller-enrollment-file` refuses before state or socket opening; readback uses the retained enrollment file only for passive reader construction; an unenrolled or revoked seller refuses before prepare', async (t) => {
+test('buy requires a valid seller enrollment file and refuses an unenrolled or revoked seller before prepare', async (t) => {
   const missing = await setup(t);
   assert.equal(await runTestnetBuy({ argv: buyArgv(missing, {}, ['seller-enrollment-file']), io: terminal().io, clock: cliClock() }), 2);
   const relative = await setup(t);
@@ -329,12 +337,32 @@ test('missing, relative, symlinked, permissive, oversized or malformed `--seller
   assert.equal(await runTestnetBuy({ argv: buyArgv(unenrolled), io: terminal().io, clock: cliClock() }), 2);
   const revoked = await setup(t, { entries: [{ ...ENTRY, revoked: true }] });
   assert.equal(await runTestnetBuy({ argv: buyArgv(revoked), io: terminal().io, clock: cliClock() }), 2);
+});
 
+test('readback passes the enrollment file to the passive reader', async (t) => {
   const readback = await setup(t, { entries: [] });
   await mkdir(readback.stateDir, { mode: 0o700 });
   await writeFile(join(readback.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
   assert.equal(await runTestnetBuy({ argv: readbackArgv(readback), io: terminal().io, clock: cliClock() }), 1);
   assert.equal(cells.readbackOptions.sellerEnrollmentFile, readback.enrollmentPath);
+});
+
+test('readback needs the enrollment file and opens a paid purchase without a current approval', async (t) => {
+  const readback = await setup(t, { entries: [] });
+  await rm(readback.enrollmentPath);
+  await mkdir(readback.stateDir, { mode: 0o700 });
+  await writeFile(join(readback.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(readback, { 'seller-enrollment-file': readback.enrollmentPath }), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(cells.readbackOptions, null);
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(readback, {}, ['seller-enrollment-file']), io: terminal().io, clock: cliClock() }), 2);
+  assert.equal(cells.readbackOptions, null);
+  await assert.rejects(stat(readback.resultPath), /ENOENT/);
+  await writeFile(readback.enrollmentPath, JSON.stringify({ entries: [] }), { mode: 0o600 });
+  assert.equal(await runTestnetBuy({ argv: readbackArgv(readback), io: terminal().io, clock: cliClock() }), 1);
+  assert.equal(cells.readbackOptions.sellerEnrollmentFile, readback.enrollmentPath);
+  const record = await readRecord(readback.resultPath);
+  assert.equal(record.purchaseId, RETAINED_ID);
+  assert.deepEqual(record.steps.at(-1), { step: 'readback', outcome: 'incomplete', code: 'payment_only' });
 });
 
 test('a malformed Directory origin or missing Listing selector is refused before opening any state; the command refuses a changed Listing or seller origin before prepare', async (t) => {
@@ -1108,9 +1136,14 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   const paidPolicyWorld = await setup(t);
   await mkdir(paidPolicyWorld.stateDir, { mode: 0o700 });
   await writeFile(join(paidPolicyWorld.stateDir, 'purchase-policy.json'), `${canonicalize({ ...POLICY, origin: 'https://other.example.com' })}\n`, { mode: 0o600 });
+  const jobId = '01' + 'A'.repeat(24);
+  const paidTerms = { ...savedTerms, network: 'testnet', domain: { network: 'testnet', chainIdentity: PROFILE.chainIdentity },
+    protocol: { jobId, wireProfile: { ...PROFILE } } };
+  openDurableWalletJournal({ path: join(paidPolicyWorld.stateDir, 'wallet-journal.sqlite'), mode: 'create' }).close();
   const paidDb = new DatabaseSync(join(paidPolicyWorld.stateDir, 'purchases.sqlite'));
-  paidDb.exec("CREATE TABLE operations (id TEXT PRIMARY KEY, kind TEXT, status TEXT, terms TEXT)");
-  paidDb.prepare('INSERT INTO operations VALUES (?, ?, ?, ?)').run(RETAINED_ID, 'purchase', 'payment_handoff', JSON.stringify(savedTerms));
+  paidDb.exec('CREATE TABLE operations (id TEXT PRIMARY KEY, kind TEXT, status TEXT, terms TEXT, terms_hash TEXT, job_id TEXT, state TEXT)');
+  paidDb.prepare('INSERT INTO operations VALUES (?, ?, ?, ?, ?, ?, ?)').run(RETAINED_ID, 'purchase', 'payment_handoff',
+    JSON.stringify(paidTerms), contentHash(paidTerms), jobId, JSON.stringify({ protocol: { stage: 'seller-committed' } }));
   paidDb.close();
   let started = 0;
   cells.buyer = () => { started += 1; return fakeBuyer(); };
@@ -1253,6 +1286,38 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
         assert.equal(record.stop.reason, scenario === 'run-stopped' ? 'deadline' : 'unknown-outcome');
         assert.equal(record.stop.action, scenario === 'run-stopped' ? undefined : 'readback_same_state_dir_before_new_buy');
       }
+    }
+    assert.equal(closed, scenario === 'invalid-window' ? 0 : 1);
+  });
+}
+
+for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped', 'unenrolled', 'revoked', 'different-seller']) {
+  test(`payment handoff readback classifies ${scenario} before any disallowed chain read`, async (t) => {
+    const entries = scenario === 'unenrolled' ? [] : [{ ...ENTRY, revoked: scenario === 'revoked' }];
+    const world = await setup(t, { entries });
+    await mkdir(world.stateDir, { mode: 0o700 });
+    await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+    let reads = 0, closed = 0;
+    const clock = cliClock();
+    cells.readback = async () => {
+      if (scenario === 'invalid-window') throw refusal('buyer_readback_window_invalid');
+      if (scenario === 'run-stopped') clock.advance(1_800_000);
+      return { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: scenario === 'expired' ? 0 : 2_000_000,
+        close: async () => { closed += 1; }, service: {
+          status: () => ({ operation: { status: 'payment_handoff', terms: { seller: { claim: scenario === 'different-seller' ? 'did:demos:agent:TEST-other' : SELLER.claim } } } }),
+          verifyDeal: async () => { reads += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
+        } };
+    };
+    assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
+    const record = await readRecord(world.resultPath), step = record.steps.find((row) => row.step === 'readback');
+    assert.equal(step.outcome, 'incomplete');
+    if (['in-progress', 'unenrolled', 'revoked', 'different-seller'].includes(scenario)) {
+      assert.equal(step.code, 'purchase_in_progress');
+      assert.equal(reads, 1);
+    } else {
+      assert.equal(reads, 0);
+      assert.equal(record.stop.reason, scenario === 'run-stopped' ? 'deadline' : 'unknown-outcome');
+      assert.equal(record.stop.action, scenario === 'run-stopped' ? undefined : 'readback_same_state_dir_before_new_buy');
     }
     assert.equal(closed, scenario === 'invalid-window' ? 0 : 1);
   });

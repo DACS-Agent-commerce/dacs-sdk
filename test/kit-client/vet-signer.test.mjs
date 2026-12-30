@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { ARTIFACT_SEPARATORS, canonicalize, contentHash, identityBundleHash, sha256Hex, signComponentArtifact } from '@kynesyslabs/dacs';
-import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/src/host.mjs';
+import { KIT_TP1_VET_MODE } from '../../packages/dacs-seller/test/helpers/seller-vet-mode.mjs';
 import { sellerRecordVerifier, vetRecordProblem } from '../../packages/dacs-seller/src/dacs/session-admission.mjs';
 import { createDemDeliveryContext as createKitContext, resolveDemDeliverySellerContext as resolveKitContext } from '../../packages/dacs-seller/src/dacs/dem-delivery-context-consumer.mjs';
 import { createDemDeliveryContext, resolveDemDeliverySellerContext } from '../../packages/dacs-client/src/dacs/dem-delivery-context-consumer.mjs';

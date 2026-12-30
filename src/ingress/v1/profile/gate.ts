@@ -11,7 +11,7 @@ import { admissionRefusal, type AdmissionRecord, type ExpectedParticipant } from
 import { hasExactModules } from "./exactModules.js";
 import {
   MODULE_NAMES, PHASE1_POLICY, PROFILE_KEYS, copyProfile, isHex64, isIdentifier, isKnownProfile,
-  isModuleVersions, isProfileShape, isVersion, revisionsOf, sameModules, sameProfile, versionReason,
+  isModuleVersions, isProfileShape, isRecordWrites, isVersion, revisionsOf, sameModules, sameProfile, versionReason,
   type ModuleVersions, type Profile, type ProfilePolicy,
 } from "./policy.js";
 
@@ -146,6 +146,7 @@ function classifyProfile(raw: unknown, needed: Profile, policy: ProfilePolicy, s
   const pKeys = Object.keys(p);
   if (pKeys.length !== PROFILE_KEYS.length || pKeys.some((k) => !(PROFILE_KEYS as readonly string[]).includes(k))) return refusal(cUnk);
   if (p.id !== needed.id || p.base !== needed.base) return refusal(cUnk);
+  if (!isRecordWrites(p.recordWrites) || p.recordWrites !== needed.recordWrites) return refusal(cUnk);
   if (Object.keys(m).length !== MODULE_NAMES.length || MODULE_NAMES.some((n) => !isVersion(m[n]))) return refusal(cUnk, reason());
   if (!isHex64(p.chainIdentity) || !isIdentifier(p.pinVersion)) return refusal(cUnk);
   if (policy.refusedChainIdentities.includes(p.chainIdentity)) return refusal(cChain, "The chain identity is not allowed.");
@@ -289,6 +290,7 @@ export function createProfileGate(suppliedPolicy: ProfilePolicy): ProfileGate {
       const expected = savedProfile ?? active;
       // For a kept request the local policy pins the entire saved profile across policy changes.
       const kept = !sameProfile(expected, active);
+      // Its own digest may differ from today's, but an empty or malformed one is refused.
       if (savedDigest === null || (!kept && savedDigest !== undefined && savedDigest !== localDigest)) return refusal("PROFILE-JOB-POLICY-CHANGED");
       const peerRes = checkPeerCaptured(has(d, "peer") ? d.peer : undefined, expected, policy);
       if (!peerRes.ok) return peerRes;

@@ -37,10 +37,10 @@ const ADAPTED_PATH = capturePath;
 const ORIGINAL_SHA256 = "4be1730d77d9cfdc2d840b876dee6adc0d261b70a7a903add2515751c905121b";
 const PRE_REVISION_SHA256 = "89be02a422d5063281cab8e7b9e9f0dd27650a4da06dd66e6d4927161a988a35";
 const ADAPTED_SHA256 = phaseOneWire
-  ? "977c96e6555f649eb86ad22281f7aaf34e47ff3c56b9838074f47f76f1d9a113"
+  ? "f256907b3dbc1851fb54188625231d15a92a78a5e0cab7b0f45b0db2b8853b9d"
   : "26d001276f6b293eb80a744571e742413e655d63679d1f14c81ba7316e1773f9";
 const ADAPTER_SHA256 = phaseOneWire
-  ? "f8e496bbbe0813dbfc44c1cf0b911c8389b440a929620cf912442f71ba3b3b64"
+  ? "cea31b39f2754de71e99abd18b93b3402c0f7af90a536543bfd1e8764c1b7634"
   : "b3ed612130f2f9b836791a697862e7c7accacf330e7cdc7aae31c85ebb83bf7c";
 const original = parseCapture(JSON.parse(readFileSync(ORIGINAL_PATH, "utf8")) as unknown, "original");
 const preRevision = parseCapture(JSON.parse(readFileSync(PRE_REVISION_PATH, "utf8")) as unknown, "pre-revision");

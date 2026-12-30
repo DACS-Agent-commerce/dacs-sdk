@@ -105,7 +105,7 @@ function requestHeaders(headers, path) {
 function checkCall(options) {
   const { origin, path, method, headers, body, deadlineMs, maxResponseBytes, maxResponseHeaderBytes, prepareTransmit, beforeTransmit } = options ?? {};
   if (!isPublicEndpoint(origin)) throw new SellerHttpsConnectorError('admit', 'address', activeRig() ? 'origin is not a seller origin of the selected profile' : 'origin is not a public https endpoint');
-  const route = findDacsSellerHttpRoute(method, path);
+  const route = method === 'GET' && path === '/status' ? { method } : findDacsSellerHttpRoute(method, path);
   if (route === null) throw invalidRequest('method and path are not a seller route');
   if (route.method === 'GET' ? body !== undefined : !(body instanceof Uint8Array)) throw invalidRequest('request body does not fit the route');
   // Only the session routes carry their own body cap; the signed routes are bounded by their callers.
@@ -244,6 +244,13 @@ function openRequest(call, address, request, attempt) {
 
 async function begin(options, { resolveHost, request }, attempt) {
   const call = checkCall(options);
+  if (call.path === DACS_SELLER_SESSION_PATHS.replies && options.signal) {
+    const cancel = () => attempt.fail(new SellerHttpsConnectorError(attempt.phase, 'other', 'seller request cancelled'));
+    if (options.signal.aborted) return cancel();
+    options.signal.addEventListener('abort', cancel, { once: true });
+    const remove = () => options.signal.removeEventListener('abort', cancel);
+    attempt.settled.then(remove, remove);
+  }
   attempt.startDeadline(call.deadlineMs);
   // checkCall matched the exact profile seller origin. Dial only that literal
   // IP, with normal certificate verification on HTTPS and no resolver or proxy.

@@ -28,9 +28,9 @@ import { deserialize, serialize } from 'node:v8';
 import DatabaseSync from 'better-sqlite3';
 
 const CHILD_DEADLINE_MS = 300_000;
-const KILL_POINTS = ['bindingWrite', 'bindingWritten', 'receiptGranted', 'workSaved', 'evidenceSigned', 'createBroadcast', 'deliveryWritten'];
-const DIRECTORY_NAMES = { fixture: ['agent', 'wire'], native: ['data', 'wallet'] };
-const RECEIPTS_FILE = { fixture: ['agent', 'sdk-receipts', 'seller-receipts.json'], native: ['data', 'seller', 'sdk-receipts', 'seller-receipts.json'] };
+const KILL_POINTS = ['bindingWrite', 'bindingWritten', 'receiptGranted', 'workSaved', 'evidenceSigned', 'createBroadcast', 'deliveryWritten', 'recordHeld'];
+const DIRECTORY_NAMES = { fixture: ['wire'], native: ['data', 'wallet'] };
+const RECEIPTS_FILE = { fixture: ['wire', 'seller', 'sdk-receipts', 'seller-receipts.json'], native: ['data', 'seller', 'sdk-receipts', 'seller-receipts.json'] };
 // A write to a chain address is told apart by its address; the evidence CREATE and the delivery evidence end a kill point once written.
 const WRITE_ROLES = [['dacs4:payment:', 'evidenceCreates'], ['dacs4:deliverable:', 'deliverableWrites'], ['dacs4:evidence:', 'deliveryEvidenceWrites']];
 const KILL_AFTER_WRITE = { evidenceCreates: 'createBroadcast', deliveryEvidenceWrites: 'deliveryWritten' };
@@ -68,6 +68,7 @@ function reportBindingCommit(onEvent) {
 }
 
 async function runFixturePayment({ spec, t, onEvent, keepRetaining }) {
+  await import('../../../../test/wire/privateProfile.mjs');
   const { fixturePaymentWorld } = await import('./wire-payment-fixture.mjs');
   const { PATHS, operationOf } = await import('./wire-routes-world.mjs');
   const w = await fixturePaymentWorld(t, { directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent: reportBindingCommit(onEvent) });
@@ -86,7 +87,42 @@ async function runFixturePayment({ spec, t, onEvent, keepRetaining }) {
   return { delivered: body.status, workRetained, answer: { status, body }, attempt: operationOf(w, w.jobId, PATHS.payments).state };
 }
 
+async function runRecordHeld({ spec, t, onEvent, keepRetaining }) {
+  const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
+  const terminal = ['final', 'ised'].join('');
+  const w = await nativePaymentWorld(t, { directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')),
+    contextSessionState: ({ jobId }) => jobId === spec.job?.jobId ? terminal : null,
+    onEvent(name, detail) {
+      if (!spec.job && name === 'workSaved') {
+        const db = new DatabaseSync(join(spec.directories.data, 'seller', 'seller-state.sqlite'), { readonly: true });
+        try {
+          const row = db.prepare('SELECT value FROM seller_jobs WHERE job = ?').get(p.jobId);
+          const work = JSON.parse(row.value).payload.body.session.nativeEvidenceWork;
+          onEvent('intake', { verified: work.intake.disposition, txHash: work.txHash, deliveryFirst: work.deliveryFirst });
+        } finally { db.close(); }
+      }
+      onEvent(name, detail);
+    } });
+  keepRetaining(w.retain);
+  const p = await w.purchase({ resume: spec.job?.jobId });
+  if (!spec.job) {
+    const txHash = p.pay();
+    onEvent('job', { jobId: p.jobId, txHash });
+    w.faults.walletSignature = 1;
+    const cut = await p.send(txHash);
+    onEvent('recordHeld', { status: cut.body.status, attempt: w.wireState(p).state });
+  }
+  const before = w.snapshot(p);
+  const answer = await p.send(spec.job.txHash);
+  const delivered = w.snapshot(p).sources;
+  const replay = await p.send(spec.job.txHash);
+  w.advance(2 * 3600000);
+  await w.restart();
+  return { before, delivered, answer: answer.body, replay: replay.body, after: w.snapshot(p) };
+}
+
 async function runNativePayment({ spec, t, onEvent, keepRetaining }) {
+  if (spec.checkPlace) return runRecordHeld({ spec, t, onEvent, keepRetaining });
   const { nativePaymentWorld } = await import('./native-payment-wire-fixture.mjs');
   let later = 0;
   const w = await nativePaymentWorld(t, { walletNow: () => Date.now() + later, directories: spec.directories, retained: spec.retained && deserialize(Buffer.from(spec.retained, 'base64')), onEvent });
@@ -133,7 +169,7 @@ let childCount = 0;
 async function runToEnd(root, spec) {
   const specFile = join(root, `child-${++childCount}.json`);
   writeFileSync(specFile, JSON.stringify(spec));
-  const child = spawn(process.execPath, [fileURLToPath(import.meta.url), specFile], { stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, [...process.execArgv.filter(arg => !arg.startsWith('--test')), fileURLToPath(import.meta.url), specFile], { stdio: ['ignore', 'pipe', 'pipe'] });
   let stdout = '', stderr = '';
   child.stdout.on('data', (chunk) => { stdout += chunk; });
   child.stderr.on('data', (chunk) => { stderr += chunk; });
@@ -193,7 +229,7 @@ export async function killAndClaimForAnother(t, { order, killAt }) {
 export async function killAndReopen(t, { world, killAt }) {
   const { before, events, killed, reopened, grants } = await runKilledThenReopened(t, { world, killAt, waitForConfirmation: world === 'native' && killAt === 'evidenceSigned' });
   const writesAt = (role) => events.filter((event) => event.name === 'write' && event.role === role).length;
-  return { killed, reopened, grants,
+  return { killed, reopened, grants, before: before.filter(event => event.name !== 'retained'),
     writes: Object.fromEntries(WRITE_ROLES.map(([, role]) => [role, writesAt(role)])),
     signedCreates: events.filter((event) => event.name === 'walletSigned').map((event) => event.bytesHash),
     signedBeforeKill: before.filter((event) => event.name === 'walletSigned').length,

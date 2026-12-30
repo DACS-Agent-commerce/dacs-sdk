@@ -1,0 +1,18 @@
+{
+  "fixed": {
+    "format": "dacs-seller-config/v1",
+    "dataDirectory": "/TEST-seller",
+    "keyPath": "/TEST-seller/seller-key.json",
+    "rpcUrl": "https://rpc.example.invalid",
+    "publicOrigin": "https://seller.example.invalid",
+    "listener": { "mode": "proxy", "host": "127.0.0.1", "port": 8080 },
+    "directoryOrigin": null,
+    "listing": {
+      "listingId": "test-item", "displayName": "Test seller", "title": "Text", "description": "Test item",
+      "category": "test.text", "tags": [], "priceDem": "1.00", "deadlineSecAfterCommit": 3600
+    },
+    "service": { "kind": "fixed-text", "text": "Test item" },
+    "sellerApproval": null
+  },
+  "rules": { "answerMode": "rules", "lowestPrice": "8.5", "aimPrice": "9" }
+}

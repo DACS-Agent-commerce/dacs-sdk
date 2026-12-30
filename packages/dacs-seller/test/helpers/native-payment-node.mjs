@@ -26,8 +26,8 @@ const answer = (status, body) => new Response(JSON.stringify(body), { status, he
  * after that. `everyBlock` returns the function that stops the blocks; `included(hash)` resolves once a transaction that reached the node
  * is in a block and `committed(hash)` once its result is committed.
  */
-export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = null } = {}) {
-  const chain = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY;
+export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = null, chainIdentity = DEMOS_SR2_FIXTURE_CHAIN_IDENTITY, createReaderOptions = null } = {}) {
+  const chain = chainIdentity;
   const blocks = [{ number: 0, status: 'confirmed', hash: chain, content: { timestamp: 0, ordered_transactions: [] }, validation_data: { simulated: true, chainIdentity: chain } }];
   const transactions = new Map(), programs = new Map(), nonces = new Map(), accountNonces = new Map(), applied = [];
   let clock = Math.ceil(now() / 1000);
@@ -150,7 +150,7 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
     apply(signed, text);
     return true;
   };
-  const pay = ({ from, to, amountOs }) => {
+  const pay = ({ from, to, amountOs, timestamp = now(), sign = () => 'TEST-buyer-transfer', onSigned }) => {
     const nonce = (nonces.get(from) ?? 0) + 1;
     nonces.set(from, nonce);
     if (buyer.address !== from) throw new Error('the transfer requires the test buyer');
@@ -189,7 +189,9 @@ export function scriptedDemosNode(now, { buyer, onApply = () => {}, stampedAt = 
     applied.push(...state.applied);
     clock = state.clock;
   };
-  const reader = createDemosSr2Adapter({ rpcUrl: RPC_URL, journal: createInMemoryDemosSr2Journal(), fetchImpl, now });
+  const reader = createReaderOptions === null
+    ? createDemosSr2Adapter({ rpcUrl: RPC_URL, journal: createInMemoryDemosSr2Journal(), fetchImpl, now })
+    : createDemosSr2Adapter({ ...createReaderOptions({ fetchImpl, now, chainIdentity: chain }), journal: createInMemoryDemosSr2Journal(), fetchImpl, now });
   return { get periodicBlocks() { return periodic; },
     fetchImpl, reader, pay, create, receive, apply, nextBlock, everyBlock, included, committed, retain, restore, applied, rpcUrl: RPC_URL, script, counts,
     inclusion: (hash) => { const { blockNumber } = transactions.get(hash); return { blockNumber, includedAt: blocks[blockNumber].content.timestamp * 1000 }; },

@@ -34,7 +34,7 @@ const isWindowElapsedFor = (preparedAt, wallNow) => {
 };
 const POSITIVE_INTEGER = /^[1-9][0-9]*$/;
 const BUY_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'directory-origin',
-  'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'purchase-policy', 'result']);
+  'listing-id', 'listing-version', 'seller-claim', 'seller-enrollment-file', 'fee-ceiling-os', 'payment-inclusion-margin-ms', 'purchase-policy', 'result']);
 const READBACK_OPTIONS = new Set(['state-dir', 'rpc', 'transport-authority', 'keystore', 'buyer-address', 'seller-enrollment-file',
   'purchase-policy', 'result']);
 const PATH_OPTIONS = new Set(['state-dir', 'seller-data-dir', 'keystore', 'seller-enrollment-file', 'purchase-policy', 'result']);
@@ -43,7 +43,7 @@ const USAGE_LINES = [
   '  testnet-buy.mjs buy --state-dir <new absolute dir> --seller-data-dir <dir> --rpc <https root> --transport-authority <token>',
   '    --keystore <file> --buyer-address <Demos address> --directory-origin <https origin> --listing-id <id>',
   '    --listing-version <positive integer> --seller-claim <did:demos:agent claim> --seller-enrollment-file <absolute file>',
-  '    --fee-ceiling-os <decimal OS> --purchase-policy <absolute config file> --result <new file>',
+  '    --fee-ceiling-os <decimal OS> [--payment-inclusion-margin-ms <1..419999>] --purchase-policy <absolute config file> --result <new file>',
   '  testnet-buy.mjs readback --state-dir <existing dir> --rpc <https root> --transport-authority <token> --keystore <file>',
   '    --buyer-address <Demos address> --seller-enrollment-file <absolute file> --purchase-policy <absolute config file> --result <new file>',
   '',
@@ -63,6 +63,16 @@ const USAGE_LINES = [
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
 const usageError = (message) => Object.assign(new Error(message), { code: 'cli_usage' });
+
+// Only a two-sided purchase needs the margin. An ordinary one may leave it out.
+function parsePaymentMargin(raw) {
+  if (raw === undefined) return undefined;
+  const value = typeof raw === 'string' && POSITIVE_INTEGER.test(raw) ? Number(raw) : NaN;
+  if (!Number.isSafeInteger(value) || value < 1 || value >= 420_000) {
+    throw Object.assign(new Error('this network needs a measured payment inclusion margin (1 through 419999); pass --payment-inclusion-margin-ms'), { code: 'payment_margin_unmeasured' });
+  }
+  return value;
+}
 
 // The result file must live outside the state root, resolved lexically so a root that does not exist yet still counts.
 function insideStateRoot(resultPath, stateDir) {
@@ -116,6 +126,7 @@ function checkArguments(command, values) {
     : ['state-dir', 'rpc', 'transport-authority', 'purchase-policy', 'result', 'seller-enrollment-file'];
   for (const name of required) if (!values[name]) throw usageError(`--${name} is required`);
   if (command === 'buy') assertFeeCeiling(values['fee-ceiling-os']);
+  if (command === 'buy') parsePaymentMargin(values['payment-inclusion-margin-ms']);
   return null;
 }
 
@@ -257,7 +268,7 @@ async function prepareBuyState(stateDir, output) {
   return { mode: 'resume', runLock };
 }
 
-async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment }) {
+async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment, privateRun }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
   const wallet = values['buyer-address'];
@@ -359,11 +370,13 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     buyer = await atStep('seller-start', () => composeTestnetBuyer({ stateDir, mode, rpcUrl: values.rpc,
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
-      purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
+      purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection,
+      paymentInclusionMarginMs: parsePaymentMargin(values['payment-inclusion-margin-ms']), ...(privateRun && { twoSided: privateRun.twoSided }) }));
     const startSeller = async () => {
       stopIfLatched(latch, 'seller-start');
       try {
-        seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
+        seller = await atStep('seller-start', () => privateRun ? privateRun.attachSeller({ sellerDataDir, clock })
+          : startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
       } catch (error) {
         // The seller had started and reported its listener; only its readiness answer is missing.
         if (error?.code === 'seller_not_ready') {
@@ -432,6 +445,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       await resumePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, retained, tokenWindowEnd, late,
         startSeller: pending ? startSeller : undefined, onHeld });
     } else {
+      if (privateRun) await atStep('prepare', () => privateRun.listSeller({ buyer, seller: selection.seller, approval, now: wallNow }));
       const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
         publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
       await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld });
@@ -439,7 +453,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
     if (record.success) paymentGuard?.delivered(record.purchaseId);
   } finally {
     try {
-      if (seller !== null) {
+      if (seller?.stop) {
         const stopped = await seller.stop();
         record.seller.exitCode = Number.isInteger(stopped.exitCode) ? stopped.exitCode : null;
         if (stopped.code === 'seller_stop_timeout') {
@@ -505,8 +519,9 @@ async function runReadback({ values, io, clock, fetchImpl, latch, record, wallNo
  * wallet and every refusal before the result file opens. `io` supplies `{ stdin, stdout, stderr, now }`; `clock` is the
  * monotonic `{ now, setTimer, clearTimer }`; `fetchImpl` is the buyer's network read and `spawnImpl` the seller child.
  * The 30-minute timer is disarmed on every exit, including a thrown seller stop or record write.
+ * `privateRun` is given only by `private-buy.mjs`, for a two-sided purchase inside its private network scope.
  */
-export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn }) {
+export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalThis.fetch, spawnImpl = spawn, privateRun = null }) {
   const wallNow = io.now ?? Date.now;
   const input = io.stdin ?? process.stdin, output = io.stdout ?? process.stdout, errorOutput = io.stderr ?? process.stderr;
   let parsed;
@@ -521,7 +536,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     }
     if (insideStateRoot(parsed.values.result, parsed.values['state-dir'])) throw usageError('--result must not be inside --state-dir');
   } catch (error) {
-    errorOutput.write(`${classifyStepError(error).code ?? 'cli_usage'}\n`);
+    errorOutput.write(`${error.code === 'payment_margin_unmeasured' ? error.message : classifyStepError(error).code ?? 'cli_usage'}\n`);
     return RUN_USAGE_EXIT;
   }
 
@@ -549,9 +564,11 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
   process.on?.('SIGINT', stopRequested);
   process.on?.('SIGTERM', stopRequested);
   const runValues = { ...values, policy };
+  let closeTimes;
   try {
     try {
-      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment });
+      closeTimes = privateRun?.watch?.({ record, latch, clock, wallNow });
+      if (command === 'buy') await runBuy({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment, privateRun });
       else await runReadback({ values: runValues, io: { stdin: input, stdout: output }, clock, fetchImpl, latch, record, wallNow, enrollment });
     } catch (error) {
       if (command === 'readback' && error?.code === 'buyer_readback_window_invalid') {
@@ -568,6 +585,7 @@ export async function runTestnetBuy({ argv, io = {}, clock, fetchImpl = globalTh
     disarm();
     process.off?.('SIGINT', stopRequested);
     process.off?.('SIGTERM', stopRequested);
+    closeTimes?.();
     await handle.close().catch(() => {});
   }
 }
@@ -577,11 +595,11 @@ function writeErrorCode(output, code) {
   output.write(`${typeof code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(code) ? code : 'unknown_error'}\n`);
 }
 
-/** main(argv) runs the driver on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
-export async function main(argv = process.argv.slice(2)) {
+/** main(argv, run) runs the driver, or `run` around it, on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
+export async function main(argv = process.argv.slice(2), run = runTestnetBuy) {
   let exitCode;
   try {
-    exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
+    exitCode = await run({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
       clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
       fetchImpl: globalThis.fetch, spawnImpl: spawn });
   } catch (error) {

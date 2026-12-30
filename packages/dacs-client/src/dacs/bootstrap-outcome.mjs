@@ -1,4 +1,4 @@
-import { cutText } from '../util/text.mjs';
+import { peerCode } from '@kynesyslabs/dacs/ingress/v1';
 
 /** Seller codes that end a bootstrap and require an explicit new purchase. */
 export const FAILED_BOOTSTRAP_CODES = Object.freeze(['context_challenge_failed', 'context_challenge_consumed', 'context_challenge_expired', 'context_challenge_mismatch', 'context_job_closed', 'context_admission_closed']);
@@ -11,7 +11,7 @@ export function heldContextMembers(answer) {
   if (code === VET_NON_PASS.code) return Object.keys(answer).sort().join() === 'code,disposition,errorClass,reason'
     && answer.disposition === 'rejected' && typeof answer.reason === 'string' && VET_NON_PASS.errorClasses.includes(errorClass) ? { code, errorClass } : {};
   if (!FAILED_BOOTSTRAP_CODES.includes(code) && !(status >= 400 && status < 500)) return {};
-  return { ...(typeof code === 'string' ? { code } : {}), ...(Number.isInteger(status) ? { status } : {}), ...(typeof cause === 'string' ? { cause: cutText(cause, 240) } : {}) };
+  return { ...(typeof code === 'string' ? { code: peerCode(code) } : {}), ...(Number.isInteger(status) ? { status } : {}), ...(typeof cause === 'string' ? { cause: peerCode(cause) } : {}) };
 }
 
 /** Classifies a captured context answer without changing it or starting any work. */
@@ -24,8 +24,7 @@ export function bootstrapOutcomeOf(resolved) {
 
 /** Converts a classified seller refusal to a rejected context answer, or returns null for an unknown outcome. */
 export function refusalAnswer(error) {
-  return ['definite', 'failed-bootstrap'].includes(error?.answerClass) ? { disposition: 'rejected', reason: `${error.code}: ${error.message}`, code: error.code, status: error.status,
-    ...(typeof error.cause === 'string' ? { cause: cutText(error.cause, 240) } : {}) } : null;
+  return ['definite', 'failed-bootstrap'].includes(error?.answerClass) ? { disposition: 'rejected', reason: `${error.code}: ${error.message}`, code: error.code, status: error.status } : null;
 }
 
 /** Returns the terminal protocol patch for a definite bootstrap end, or null when the outcome must stay pending. */

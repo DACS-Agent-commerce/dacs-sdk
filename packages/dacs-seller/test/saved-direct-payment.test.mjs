@@ -1,0 +1,42 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { sha256Hex } from '@kynesyslabs/dacs';
+import { PHASE1_MODULE_VERSIONS, PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
+import { accountingFixture, JOB, JOB2, PAYMENTS } from './helpers/reservation-accounting-fixture.mjs';
+
+test('only the current direct payment of the saved two-sided job survives refusal, replacement and restart', async t => {
+  const f = await accountingFixture(t);
+  const ordinary = f.payload().profile;
+  const profile = { ...ordinary, revision: PHASE1_PROFILE_REVISION, modules: PHASE1_MODULE_VERSIONS, recordWrites: 'before-agreement/v1' };
+  await f.reserve(f.args(f.payload({ profile }), { keepProfile: profile }));
+  await f.reserve(f.args(f.payload({ jobId: JOB2 })));
+  const direct = (jobId = JOB, keepProfile = profile) => {
+    const tx = sha256Hex(jobId);
+    const input = f.args(f.payload({ jobId, profile: keepProfile, path: PAYMENTS }), { keepProfile, paymentTx: tx });
+    input.checked.body.txHash = tx;
+    input.checked.wireBody = JSON.stringify(input.checked.body);
+    input.payload.bodyHash = sha256Hex(input.checked.wireBody);
+    return input;
+  };
+  const saved = () => f.db.prepare('SELECT payload FROM kit_payment_requests').all().map(row => JSON.parse(row.payload).nonce);
+  const first = direct();
+  await f.reserve(first);
+  f.reopen();
+  assert.deepEqual(saved(), [first.payload.nonce]);
+  const refused = direct();
+  refused.checked.reserve = async () => { throw Object.assign(new Error('refused'), { status: 409, code: 'peer_request_replayed' }); };
+  await assert.rejects(f.reserve(refused), { code: 'peer_request_replayed' });
+  assert.deepEqual(saved(), [first.payload.nonce]);
+  const next = direct();
+  next.checked.reserve = async () => ({ state: 'recover' });
+  await f.reserve(next);
+  assert.deepEqual(saved(), [next.payload.nonce]);
+  await assert.rejects(f.reserve(next), { code: 'peer_request_replayed' });
+  const done = direct();
+  done.checked.reserve = async () => ({ state: 'completed' });
+  await f.reserve(done);
+  f.reopen();
+  assert.deepEqual(saved(), []);
+  await f.reserve(direct(JOB2, ordinary));
+  assert.deepEqual(saved(), [], 'the ordinary neighbour keeps no raw payment body');
+});

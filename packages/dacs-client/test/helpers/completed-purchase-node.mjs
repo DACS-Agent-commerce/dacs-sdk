@@ -85,7 +85,7 @@ export function scriptedNode({ now = () => WORLD_TIME } = {}) {
     } else if (call.extra === 'confirmTx') {
       node.confirms.push(structuredClone(call.data));
       if (node.mode === 'confirm-lost') throw new Error('TEST-confirm-lost');
-      answer = ok({ data: { valid: node.mode !== 'confirm-refuse', message: 'TEST-insufficient-balance', gas_operation: null, transaction: call.data } });
+      answer = ok({ data: { valid: node.mode !== 'confirm-refuse', message: 'TEST-insufficient-balance', gas_operation: null, reference_block: call.data.content.reference_block, transaction: call.data } });
     } else {
       assert.equal(call.extra, 'broadcastTx');
       const tx = call.data.response.data.transaction;

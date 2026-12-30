@@ -9,8 +9,10 @@ import Database from 'better-sqlite3';
 import * as core from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_PATHS as PATHS } from '@kynesyslabs/dacs/wire';
 import { contributionVerifier } from '../../src/dacs/purchase-protocol.mjs';
-import { KIT_TP1_VET_MODE, startSellerHost } from '../../src/host.mjs';
+import { startSellerHost } from '../../src/host.mjs';
+import { KIT_TP1_VET_MODE } from './seller-vet-mode.mjs';
 import { agreementCreateProjection } from './agreement-create-projection.mjs';
+import { selectShopNetwork } from './signature-commitment-options.mjs';
 import { commitmentFixture, paymentEvidenceFor } from './commitment-fixture.mjs';
 import { provingNoIntent } from './host-context-client.mjs';
 import { hostAuthority } from './kit-wallet-session.mjs';
@@ -40,7 +42,8 @@ const gate = () => {
  * host, a restarted one. `post(host, job, path, body)` sends any body to `path` with the buyer's own signature and
  * answers `{ status, body, signed }`, a signed answer verified first; `rawEarly(host, job, body)` posts to the early route.
  */
-export async function earlyHostWorld(t) {
+export async function earlyHostWorld(t, { ownNetwork = true } = {}) {
+  if (ownNetwork) selectShopNetwork(t);
   const f = await commitmentFixture(t, { vetMode: KIT_TP1_VET_MODE, publicEndpoint: FIXTURE_ENDPOINT, deferPaymentEvidence: true });
   const dataDirectory = await mkdtemp(join(tmpdir(), 'TEST-early-commitment-host-'));
   // The agent options the host does not take: it owns its directory, Vet mode and challenge ledger, and reads the setting itself.

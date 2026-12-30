@@ -60,7 +60,7 @@ export function createAcceptedContinuation({ wire, seller, pin, checkPolicy, adm
   return async function continueAccepted(request, { body, delegationExpiresAt }, { accepted }) {
     const bundle = body.buyerIdentityBundle;
     if (canonicalize(bundle) !== accepted.buyerBundleText || identityBundleHash(bundle) !== accepted.buyerBundleHash
-        || sessionAdmissionProblem(accepted.admission, { jobId: request.jobId, buyer: bundle.presentedBy, buyerBundleHash: accepted.buyerBundleHash, seller, listingPin: pin }) !== null) {
+        || sessionAdmissionProblem(accepted.admission, { jobId: request.jobId, buyer: bundle.presentedBy, buyerBundleHash: accepted.buyerBundleHash, seller, listingPin: pin, purchaseProfile: wire.tuple(request.jobId) }) !== null) {
       throw new SellerTransportError('session_admission_unavailable', 503);
     }
     await checkPolicy(request);

@@ -4,14 +4,16 @@
 // start and ends the process.
 import { keptCreatesIn } from './held-write-report.mjs';
 import { listingRefusal, readListingPublication } from './listing-publication-record.mjs';
-import { assertSellerConfigComplete, readBoundSellerConfig, sellerApprovalFromConfig } from './config.mjs';
+import { assertSellerConfigComplete, credentialAgeReport, readBoundSellerConfig, sellerApprovalFromConfig, sellerClockBounds } from './config.mjs';
+import { domainLinks } from './status.mjs';
 import { createSellerCapabilityFactory, readPackagedListingEvidence, sellerNodeConnection } from './seller-composition.mjs';
 import { createSellerEnrollmentSource } from './seller-enrollment-source.mjs';
 import { createTestnetAdmission } from './testnet-admission.mjs';
 import { serveApprovalAborts } from './approval-channel.mjs';
 import { readSellerSessionKey } from './session-key.mjs';
+import { assertTwoSidedStart } from '../dacs/two-sided-release.mjs';
 import { createPassiveListingReader } from '../devnet-demo/passive-listing-reader.mjs';
-import { startSellerHost } from '../host.mjs';
+import { KIT_TP1_VET_MODE, startSellerHost } from '../host.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { OperationError } from '../operations.mjs';
 import { runtimeSupported } from '../seller-key.mjs';
@@ -72,7 +74,9 @@ export async function runStart({ dataDirectory, identity, stdout }) {
   assertKitOperationAdmitted('runStart');
   if (!runtimeSupported(process.version)) throw new OperationError('runtime_unsupported', 'this Node runtime is not supported');
   const bound = await readBoundSellerConfig(dataDirectory);
+  if (KIT_TP1_VET_MODE === 'counterparty') sellerClockBounds(bound);
   assertSellerConfigComplete(bound);
+  if (KIT_TP1_VET_MODE === 'counterparty') await assertTwoSidedStart(sellerClockBounds(bound));
   // A null approval is the seller policy default, resolved before any handler, lock or key, so every reader sees one mode.
   const config = Object.freeze({ ...bound, sellerApproval: sellerApprovalFromConfig(bound) });
   if (identity === undefined) throw listingRefusal('seller_identity_unavailable');
@@ -95,8 +99,8 @@ export async function runStart({ dataDirectory, identity, stdout }) {
       enrollmentSourceFactory: createSellerEnrollmentSource });
     // The host puts the seller's own signed CREATEs in its answers (the commitment in the commit answer, the Deliverable in a
     // delivery-ready payments answer), so a buyer can authenticate them on chain without a node of its own.
-    const buildCapabilities = async (lease) => {
-      const capabilities = await factory(lease);
+    const buildCapabilities = async (lease, purchaseProfile) => {
+      const capabilities = await factory(lease, purchaseProfile);
       return { ...capabilities, publishSignedCreates: true, afterFinalize: async (hook) => {
         const members = await capabilities.afterFinalize(hook);
         return { ...members, sessionAdmission: await testnetAdmissionFor(members.sessionAdmission, hook, config, stdout) };
@@ -120,9 +124,13 @@ export async function runStart({ dataDirectory, identity, stdout }) {
     // The host keeps its own copy; this one is the CLI's, zero-filled once the host start settled or anything before it threw.
     delegatedSessions?.encryptionKey.fill(0);
   }
+  const links = await domainLinks(dataDirectory, config, Date.now()).catch(() => null);
   const seconds = config.listing.deadlineSecAfterCommit;
   if (seconds < 61) stdout.write(`The published Listing has deadlineSecAfterCommit set to ${seconds} seconds. New commitments need at least 61 seconds.\n`);
   stdout.write(`listening: ${host.url}\npublic origin: ${host.publicOrigin}\n`);
+  if (links === null) stdout.write('warning: The domain links in your published Listing could not be read, so their age is not known.\n');
+  for (const { notice } of links ?? []) if (notice) stdout.write(`warning: ${notice}\n`);
+  stdout.write(credentialAgeReport(config));
   await stopRequested;
   // No abort is served once the stop begins; the host's close waits for a running pass as a registered stop, within its deadline.
   stopAborts();

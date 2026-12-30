@@ -10,6 +10,7 @@
 // readback-only answers are unavailable, with their class and cause kept.
 import { checkSellerAnswer, isPaymentOrLaterRoute } from './seller-answer-text.mjs';
 import { isIP } from 'node:net';
+import { peerCode, peerRefusalText } from '@kynesyslabs/dacs/ingress/v1';
 import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_RESUME_HEADER, DACS_SELLER_SESSION_PATHS, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { activeRig } from '../util/network-selection.mjs';
 import { settleOnAbort } from '../util/http.mjs';
@@ -133,16 +134,15 @@ const KEPT_STOP_CAUSES = new Set([EXPLICIT_RESUME_REQUIRED, OPERATION_SUSPENDED]
 const stopCauses = new WeakMap();
 
 // Result and progress answers are returned; a definite answer is a refusal; every other class leaves the outcome unknown.
-function answerOrError(verdict, answer, status, path) {
-  const { answerClass, code } = verdict;
+function answerOrError(verdict, answer, status, path, partyCheck) {
+  const { answerClass } = verdict;
   if (answerClass === RESULT || answerClass === PROGRESS) return answer;
+  const code = partyCheck === 'two-sided' && verdict.code !== undefined ? peerCode(verdict.code) : verdict.code;
   if (answerClass === DEFINITE || answerClass === FAILED_BOOTSTRAP) {
     const refusalCode = code ?? (answerClass === FAILED_BOOTSTRAP && status === 429 ? 'seller_rate_limited' : `http_${status}`);
-    const refusal = new SellerRefusedError(refusalCode, typeof answer.message === 'string' ? answer.message.slice(0, 200) : refusalCode, status, answerClass);
-    if (typeof answer.cause === 'string') refusal.cause = answer.cause.slice(0, 240);
-    throw refusal;
+    throw new SellerRefusedError(refusalCode, peerRefusalText(refusalCode), status, answerClass);
   }
-  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), verdict);
+  const unavailable = new SellerUnavailableError(code === SELLER_EFFECT_UNRESOLVED ? SELLER_OPERATOR_MESSAGE : UNAVAILABLE_ANSWER_MESSAGE, statusCause(status), { answerClass, code });
   const commitment = path === DACS_SELLER_HTTP_PATHS.commitments || path === DACS_SELLER_HTTP_PATHS.commitmentSignature;
   const cause = commitment ? verdict.cause : answer.cause;
   if (answerClass === SUSPENDED && code === 'seller_stopped' && KEPT_STOP_CAUSES.has(cause)) stopCauses.set(unavailable, cause);
@@ -376,7 +376,7 @@ export function createSellerHttpsClient(options) {
       phase = 'classified';
       // Provenance and request kind come only from the adapter's own record of this request, never from the answer or a caller.
       const verdict = classifySellerAnswer({ status: response.status, signed: true, body: answer }, { path, dispatched: true, continuation: attempt?.continuation ?? false, newPurchase: attempt?.newPurchase ?? false });
-      return { body: answerOrError(verdict, answer, response.status, path), answerClass: verdict.answerClass };
+      return { body: answerOrError(verdict, answer, response.status, path, attempt?.partyCheck), answerClass: verdict.answerClass };
     } catch (error) {
       try { endDispatch(dispatched ? DISPATCH_STATE.UNKNOWN : DISPATCH_STATE.WITHHELD); } catch { /* a failed end write leaves the start row: possibly dispatched */ }
       if (recordRefusals.has(error)) throw error;

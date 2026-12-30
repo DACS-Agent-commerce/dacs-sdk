@@ -5,13 +5,20 @@ import { TransactionPostNotSentError } from "../../src/rails/demosClient.js";
 import { AnchorWaitError } from "../../src/substrate/AnchorWaitError.js";
 import { DemosAdapter } from "../../src/substrate/DemosAdapter.js";
 import { demosSignedTransactionProofHash } from "../../src/substrate/demosWriteEvidence.js";
+import { hasWriteFailureProof } from "../../src/substrate/demosWriteFailure.js";
 import { createInMemoryDemosWriteJournal, type DemosWriteJournalRecord } from "../../src/substrate/demosWriteJournal.js";
+import { createTestEd25519Signer } from "../helpers/ed25519-test-signer.js";
+import { fundDemosWallet } from "../helpers/funded-demos-wallet.js";
 
 vi.mock("@kynesyslabs/demosdk/websdk", () => ({
   Demos: class {
     tx = {};
     storagePrograms = {};
-    async _doPost() { throw new Error("offline"); }
+    async _doPost(_url: string, _request: unknown, code: string) {
+      throw Object.assign(new Error("offline"), {
+        attempts: 1, cause: { code, request: { _redirectCount: 0 } },
+      });
+    }
   },
 }));
 
@@ -37,7 +44,7 @@ function record(generation: number, txRef = hash): DemosWriteJournalRecord {
   };
 }
 
-async function setup() {
+async function setup(wallet = key.wallet) {
   const adapter = new DemosAdapter({ rpc: "https://node.invalid" });
   await adapter.initialize();
   const node = {
@@ -49,7 +56,7 @@ async function setup() {
   const noPost = async () => { node.posts++; throw new Error("read only"); };
   Object.assign(adapter.raw, {
     connect: async () => true,
-    getAddress: () => key.wallet,
+    getAddress: () => wallet,
     nodeCall: async (method: string) => {
       if (method === "getLastBlockNumber") return node.head;
       if (method === "getAddressNonce") return 3;
@@ -86,7 +93,7 @@ async function setup() {
     },
   });
   const journal = createInMemoryDemosWriteJournal();
-  const lease = await journal.acquire(key);
+  const lease = await journal.acquire({ ...key, wallet });
   const recover = () => adapter.reconcileWalletJournal(lease, 1_000, { pollMs: 1 });
   return { adapter, journal, node, lease, recover };
 }
@@ -450,4 +457,146 @@ it("keeps a legacy window decision without a node build held", async () => {
   node.head = 200;
   await assert.rejects(recover(), held);
   assert.deepEqual(node.blocks, []);
+});
+
+const signer = createTestEd25519Signer();
+const entry = { value: 1 };
+
+async function liveWrite() {
+  const fixture = await setup(signer.address);
+  const { adapter, lease, node } = fixture;
+  const payload = { operation: "WRITE_STORAGE", storageAddress: "stor-entry", encoding: "json", data: entry };
+  const signed = {
+    hash,
+    signature: signer.signHash(hash),
+    content: { ...envelope(hash).content, from: signer.address, to: "stor-entry", data: ["storageProgram", payload] },
+  };
+  const sign = vi.fn(async () => signed);
+  const confirm = vi.fn(async () => ok({ data: { valid: true, transaction: { hash }, reference_block: 102 } }));
+  const broadcast = vi.fn(async (): Promise<unknown> => ({ result: 400 }));
+  const release = vi.spyOn(lease, "release");
+  const reads = vi.fn(async (_txRef: string) => node.row);
+  Object.assign(adapter, {
+    acquireWriteLease: async () => lease,
+    prepareAnchorPayload: async () => ({
+      address: "stor-entry", programName: "entry", operation: "update", nonce: 3, payload,
+    }),
+  });
+  Object.assign(adapter.raw.tx, { confirm, broadcast });
+  Object.assign(adapter.raw, {
+    getAddressNonce: async () => 99,
+    getTxByHash: reads,
+    getBlockByNumber: async () => ({
+      number: 104,
+      hash: blockHash(104),
+      status: "confirmed",
+      content: { ordered_transactions: [hash], timestamp: 1_750_000_000_000 },
+      validation_data: { signatures: ["fixture"] },
+    }),
+  });
+  Object.assign(adapter.raw.storagePrograms, {
+    sign,
+    read: async () => ({
+      success: true, owner: signer.address, programName: "entry",
+      storageAddress: "stor-entry", lastModifiedByTx: hash, data: entry,
+    }),
+  });
+  fundDemosWallet(adapter.raw);
+  const start = (mode: "accepted" | "included" | "read-visible", timeout = 1000) => {
+    const ctx = adapter["newContext"]("entry", timeout, 5);
+    return adapter["withWriteLease"](() => adapter["startAnchorWrite"](
+      adapter["walletQueueKey"](), "entry", entry, mode, undefined, ctx,
+    ));
+  };
+  const include = () => { node.row = { ...signed, status: "confirmed", blockNumber: 104 }; };
+  function sentOnce() {
+    assert.deepEqual([sign.mock.calls.length, confirm.mock.calls.length, broadcast.mock.calls.length], [1, 1, 1]);
+    assert.ok(reads.mock.calls.every(([txRef]) => txRef === hash));
+  }
+  return { ...fixture, start, release, sentOnce, include, sign, confirm, broadcast, reads, signed };
+}
+
+for (const mode of ["accepted", "included", "read-visible"] as const) {
+  for (const reason of ["not sent", "rejected"] as const) {
+    it(`keeps the ${mode} lease fenced after broadcast was ${reason} until late inclusion`, async () => {
+      const f = await liveWrite();
+      if (reason === "not sent") {
+        f.broadcast.mockResolvedValue({ result: 500, response: new TransactionPostNotSentError("offline") });
+      }
+      const job = await f.start(mode);
+      await assert.rejects(job.result, (error) => {
+        assert.ok(error instanceof AnchorWaitError);
+        assert.equal(error.code, "broadcast-failed");
+        assert.equal(error.receipt.txRef, hash);
+        return true;
+      });
+      assert.equal(f.release.mock.calls.length, 0);
+      assert.equal(f.lease.snapshot.records[0]?.stage, "broadcast-intent");
+      assert.equal(f.lease.snapshot.records[0]?.failureProof, undefined);
+
+      // Simulate a competing write before inclusion is observed.
+      await vi.waitFor(() => assert.equal(f.adapter["heldBroadcastError"]?.code, "demos-write-unresolved"), { interval: 5 });
+      assert.equal(f.adapter["heldBroadcastError"]?.receipt.state, "broadcast-unknown");
+      assert.equal(f.adapter["heldBroadcastError"]?.receipt.txRef, hash);
+      assert.equal(f.release.mock.calls.length, 0);
+
+      f.include();
+      await job.safe;
+      const saved = f.lease.snapshot.records[0]!;
+      assert.equal(saved.stage, "native-visible");
+      assert.equal(saved.txRef, hash);
+      assert.ok(saved.finalityProofHash);
+      assert.equal(f.release.mock.calls.length, 1);
+      f.sentOnce();
+    });
+  }
+}
+
+it("releases a rejected broadcast only after full never-executed proof across gaps", async () => {
+  const { start, node, lease, release, sentOnce } = await liveWrite();
+  node.head = 113;
+  node.gap = 113;
+  const job = await start("included");
+  await assert.rejects(job.result, { code: "broadcast-failed" });
+  await vi.waitFor(() => assert.ok(node.blocks.includes(113)), { interval: 5 });
+  assert.equal(lease.snapshot.records[0]?.closingBlock, undefined);
+  assert.equal(release.mock.calls.length, 0);
+
+  node.gap = 125;
+  await vi.waitFor(() => assert.equal(lease.snapshot.records[0]?.closingBlock?.number, 113), { interval: 5 });
+  node.head = 129;
+  await vi.waitFor(() => assert.ok(node.blocks.includes(125)), { interval: 5 });
+  assert.equal(release.mock.calls.length, 0);
+  assert.equal(lease.snapshot.records[0]?.failureProof, undefined);
+
+  node.gap = -1;
+  await job.safe;
+  const saved = lease.snapshot.records[0]!;
+  assert.equal(saved.failureProof?.kind, "never-executed");
+  assert.ok(hasWriteFailureProof(saved, key.chainIdentity));
+  assert.equal(release.mock.calls.length, 1);
+  sentOnce();
+});
+
+it("releases a saved pre-contact confirmation refusal without broadcasting", async () => {
+  const { adapter, confirm, broadcast, start, lease, node, release } = await liveWrite();
+  const transport = adapter.raw as unknown as { _doPost(url: string, body: object, code: string): Promise<never> };
+  confirm.mockImplementation(() => transport._doPost("offline", { method: "execute" }, "ECONNREFUSED"));
+  await assert.rejects(start("included"), { code: "prepare-failed" });
+  assert.equal(lease.snapshot.records[0]?.failureProof?.kind, "not-sent");
+  assert.equal(release.mock.calls.length, 1);
+  assert.equal(broadcast.mock.calls.length, 0);
+  assert.deepEqual(node.blocks, []);
+});
+
+it("keeps the lease fenced when broadcast throws synchronously after confirmation", async () => {
+  const { broadcast, start, release, sentOnce, include } = await liveWrite();
+  broadcast.mockImplementation(() => { throw new Error("offline"); });
+  const job = await start("accepted");
+  await assert.rejects(job.result, { code: "broadcast-failed" });
+  assert.equal(release.mock.calls.length, 0);
+  include();
+  await job.safe;
+  assert.equal(release.mock.calls.length, 1);
+  sentOnce();
 });

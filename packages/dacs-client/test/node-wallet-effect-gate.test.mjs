@@ -1,3 +1,4 @@
+import { timeForPayment } from './helpers/payment-time.mjs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { rmSync } from 'node:fs';
@@ -22,7 +23,11 @@ const answerWith = value => new Response(JSON.stringify(ok(value)), { headers: {
 const causesOf = (w, result) => causeChain(w.session.internalCauseOf(result));
 const nativeRequest = (w, amountOs = '2500000000') => ({ method: 'sendTransaction', params: [buildNativeTransferPayload({
   from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs, nonce: 1, timestamp: T0, encoding: 'os-string' })] });
-const sendNative = (w, amountOs) => w.session.wallet.request(nativeRequest(w, amountOs));
+const sendNative = async (w, amountOs) => {
+  const request = nativeRequest(w, amountOs);
+  await timeForPayment(w.journal(), request.params[0]);
+  return w.session.wallet.request(request);
+};
 const sendAnchor = async w => w.session.wallet.request(await agreementRequest(w));
 const RESEND_GAP_MS = 10 * 60_000;
 // Recover the seller's retained Listing while the node still accepts its signed height.
@@ -450,6 +455,7 @@ test("serialized old pass cannot authorize a reopened composition", async t => {
   const w = await qualifiedWorld(t), old = await openPass(w);
   const serialized = JSON.parse(JSON.stringify(old.handle));
   await w.restart();
+  await timeForPayment(w.journal(), w.request.params[0]);
   for (const handle of [old.handle, serialized]) {
     const result = await w.session.runInEffectPass(handle, () => w.send());
     assert.equal(result.error?.code, 'effect_pass_invalid', JSON.stringify(result));

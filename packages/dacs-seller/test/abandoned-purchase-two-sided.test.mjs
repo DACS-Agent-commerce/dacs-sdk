@@ -36,7 +36,12 @@ const read = (options) => reader(options).state({ jobId: JOB });
 test('a final wire payment blocks abandonment even if the known order lost its payment record', () => {
   for (const clock of [AGREEMENT_DEADLINE, LONG_AFTER]) {
     for (const state of ['ended', 'completed']) {
-      const operationState = ({ path }) => operationStateForAbandonment(path, { state: path === payments ? state : 'completed' });
+      const view = saved => ({ path }) => operationStateForAbandonment(path, {
+        state: path === payments ? state : 'completed',
+        closed: saved && [commitments, commitmentSignature].includes(path),
+      });
+      assert.equal(read({ operationState: view(false), clock }), null, 'neither commitment has saved closure');
+      const operationState = view(true);
       assert.equal(read({ operationState, clock }), state === 'ended' ? 'aborted-by-self' : null, state);
     }
   }

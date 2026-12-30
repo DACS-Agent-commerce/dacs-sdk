@@ -1,7 +1,8 @@
+import { capture } from '@kynesyslabs/dacs/ingress/v1';
 // The buyer's check of a seller session route's answer (`x-dacs-session-answer`): a proof the seller's identity key signs over the
 // exact request the buyer sent and the exact status and body it got back. The seller claim and endpoint come from the buyer's
 // already verified Listing, never from the header; nothing from an answer is kept until it passes.
-import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { assertNewText } from '../util/combining.mjs';
 import { DACS_SELLER_HTTP_LIMITS } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
@@ -20,7 +21,7 @@ function parsedProof(header) {
   if (typeof header !== 'string' || Buffer.byteLength(header, 'utf8') > DACS_SELLER_HTTP_LIMITS.maxHeaderLength) refused();
   let proof = null;
   try {
-    const parsed = JSON.parse(header);
+    const parsed = admitRawJson(Buffer.from(header, 'utf8'), { maxBytes: DACS_SELLER_HTTP_LIMITS.maxHeaderLength });
     assertNewText(parsed);
     if (isPlainRecord(parsed) && Object.keys(parsed).sort().join() === PROOF_MEMBERS.join() && canonicalize(parsed) === header) proof = parsed;
   } catch { /* refused below */ }
@@ -43,17 +44,19 @@ const isCanonicalSignature = (signature) => SIGNATURE.test(signature) && Buffer.
  * the pinned Listing endpoint and seller claim, and `now()` the buyer clock. Returns `{ bodyBytes }`, an owned copy of the body.
  * Throws an Error of code `seller_session_answer_invalid`, naming no header or body, for a missing, repeated, oversized or
  * noncanonical header, a missing, extra or changed member, a request or body that does not match its hash, a proof outside its
- * window, or a signature that is not the seller key's canonical base64url signature over the signed members.
+ * window, or a signature that is not the seller key's canonical base64url signature over the signed members, or a signed body
+ * that is not exact JSON. The body is captured once. That copy is checked, hashed and returned.
  */
 export function verifySessionAnswer({ header, status, bodyBytes, requestBytes, requestId, path, endpoint, seller, now }) {
-  if (!isBytes(bodyBytes, DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes) || !isBytes(requestBytes, DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes)) refused();
+  const taken = capture(bodyBytes, { maxBytes: DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes });
+  if (!taken.ok || !isBytes(requestBytes, DACS_SELLER_HTTP_LIMITS.maxRequestBodyBytes)) refused();
   const { signature, ...signed } = parsedProof(header);
   if (signed.version !== '1' || signed.seller !== seller || signed.endpoint !== endpoint || signed.path !== path || signed.requestId !== requestId) refused();
-  if (signed.requestHash !== sha256Hex(requestBytes) || signed.status !== status || signed.bodyHash !== sha256Hex(bodyBytes)) refused();
+  if (signed.requestHash !== sha256Hex(requestBytes) || signed.status !== status || signed.bodyHash !== taken.value.originalHash) refused();
   if (!inWindow(signed, now())) refused();
   if (typeof signature !== 'string' || !isCanonicalSignature(signature)) refused();
   let address = null;
   try { address = addressForClaim(seller); } catch { refused(); }
   if (!verifyDemosSignature({ address, message: SESSION_ANSWER_DOMAIN + canonicalize(signed), signature })) refused();
-  return Object.freeze({ bodyBytes: Uint8Array.from(bodyBytes) });
+  return Object.freeze({ bodyBytes: taken.value.original() });
 }

@@ -3,11 +3,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { nativePaymentContent, signedTransaction } from '../../../test/helpers/node-transaction-answer.mjs';
 import { deriveStorageAddress } from '../src/dacs/wallet-transactions.mjs';
 import { releaseNetworkInfo } from './helpers/network-info.mjs';
 import { LEFT_BEHIND, scriptedSellerWorld } from './helpers/scripted-agreement-seller.mjs';
 
 const { agreementRequestHash } = await import('../src/index.mjs');
+const { bindingId } = await import('../src/dacs/network-binding.mjs');
 const { createEffectHistory, nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
 
 const NOT_ISSUED = 'protocol_wallet_anchor_not_issued', ENDED = ['cancelled', 'expired', 'agreement_rejected'];
@@ -387,4 +389,209 @@ test('an issued request waits across restart for the host to confirm the exact u
   assert.deepEqual(await w.retire(id), { retired: true });
   assert.deepEqual(w.events(id, NOT_ISSUED).map(event => event.reason), ['request-not-fetched']);
   assert.equal((await w.planOf(id)).retirement.reason, 'purchase-ended-before-fetch');
+});
+
+const { keyCallLane, walletLane, walletLaneKey } = await import('../src/wallet/wallet-lane.mjs');
+const { createNonceRefusal } = await import('../src/wallet/key-calls.mjs');
+
+async function uncalledPurchase(t, hosted, rotate = false) {
+  let requestHash, paymentBinding;
+  const readAgreementDelivery = ({ operationId }) => ({ operationId, complete: true, delivery: { state: 'own-wallet', requestHash } });
+  const w = scriptedSellerWorld(t, { directJournal: true, readAgreementDelivery: hosted ? readAgreementDelivery : undefined });
+  if (rotate) {
+    // The earlier payment used the old pin. The new purchase and its retirement must share the new one.
+    paymentBinding = await w.source.observeBinding();
+    w.w.pinVersion = 'TEST-next-pin';
+    w.reopen();
+  }
+  w.host.answer = request => { requestHash = agreementRequestHash(request.params[0]); return true; };
+  const id = await w.leaveBehind(neverSigned), plan = await w.planOf(id);
+  await w.cancel(id);
+  const scope = { ...w.source.pins, address: plan.owner };
+  const call = nativeAddress => walletLaneKey(keyCallLane({ ...scope, nativeAddress }));
+  const key = call(plan.nativeAddress), lane = walletLaneKey(walletLane(scope));
+  const taken = { stage: 'request-taken', requestId: 'TEST-uncalled', requestHash, nonce: plan.nonce };
+  await w.journal.put(key, taken);
+  return { w, id, plan, call, key, lane, taken, paymentBinding };
+}
+
+// Exclusive delivery also saves which request it closed and the rows it saw.
+async function assertRetiredUncalled(w, id, hosted) {
+  const { closedPrefix, ...retirement } = (await w.planOf(id)).retirement;
+  assert.deepEqual(retirement, { reason: 'purchase-ended-key-never-called', ...(hosted ? { takenRequestId: 'TEST-uncalled' } : {}) });
+  assert.equal(closedPrefix !== undefined, hosted);
+}
+
+for (const hosted of [false, true]) {
+  test(`an uncalled CREATE retires beside a different signed CREATE at its number (${hosted ? 'exclusive delivery' : 'sending wallet'})`, async t => {
+    const { w, id, plan, call, key, lane, taken } = await uncalledPurchase(t, hosted);
+    const signed = otherCreate(w, plan, { change: content => { content.reference_block = w.node.head; } });
+    const { content, hash } = signed, { from, to, nonce } = content;
+    assert.notEqual(to, plan.nativeAddress);
+    assert.notEqual(content.data[1].metadata.logicalAddress, plan.logicalAddress);
+    assert.equal(nonce, plan.nonce);
+    const called = { stage: 'key-called', requestId: 'TEST-other', requestHash: 'b'.repeat(64), nonce, hash,
+      referenceBlock: content.reference_block, contentJson: JSON.stringify(content) };
+    const saved = { stage: 'broadcast-started', hash, nonce, signedTransaction: signed };
+    await saveSigned(w, plan, signed);
+    await w.journal.put(call(to), called);
+    await w.journal.put(lane, saved);
+    const history = () => createEffectHistory({ journal: w.journal }).readLane({ lane: nativeWalletLaneKey(w.source.pins, from) });
+    const records = await history(), spent = w.spent();
+    const refusal = () => createNonceRefusal(w.journal, w.journal, w.source.pins, { from, nonce });
+    assert.equal((await refusal()).code, 'create_number_held');
+    w.reopen();
+    assert.deepEqual(await w.retire(id), { retired: true });
+    await assertRetiredUncalled(w, id, hosted);
+    assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: taken.requestHash });
+    assert.deepEqual([await w.journal.get(call(to)), await w.journal.get(lane), await history()], [called, saved, records]);
+    assert.deepEqual(await refusal(), { code: 'create_number_held', key: call(to), row: called });
+    assert.deepEqual(w.spent(), spent);
+  });
+}
+
+test('an uncalled row cannot exclude a shared address, incomplete target, unsupported record or unverified signature', async t => {
+  for (const [label, change, row] of [
+    ['same address', (w, plan) => w.signCreate(plan.payload.content)],
+    ['same logical address', (w, plan) => otherCreate(w, plan, { logicalAddress: plan.logicalAddress, nonce: plan.nonce + 1 })],
+    ['missing logical address', (w, plan) => otherCreate(w, plan, { change: content => { delete content.data[1].metadata.logicalAddress; } })],
+    ['contradictory edit', (w, plan) => otherCreate(w, plan, { change: content => { content.gcr_edits[1].context.data.metadata.logicalAddress = plan.logicalAddress; } })],
+    ['unknown record', otherCreate, { kind: 'TEST-unknown' }],
+    ['wrong signer', (w, plan) => otherCreate(w, plan, { by: w.w.seller })],
+  ]) {
+    const { w, id, plan, key, taken } = await uncalledPurchase(t, true);
+    await saveSigned(w, plan, change(w, plan), row);
+    const before = w.spent();
+    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' }, label);
+    assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.spent(), w.events(id, NOT_ISSUED)], [plan, taken, before, []], label);
+  }
+});
+
+test('a sending wallet reports its own lane record before a generic handoff refusal', async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, false);
+  const before = w.spent();
+  for (const record of [
+    { stage: 'broadcast-started', nonce: plan.nonce },
+    { stage: 'broadcast-started', nonce: plan.nonce, approved: { logicalAddress: plan.logicalAddress }, signedTransaction: otherCreate(w, plan) },
+  ]) {
+    await w.journal.put(lane, record);
+    await assert.rejects(w.retire(id), { code: 'agreement_signed_record_present' });
+    assert.deepEqual([await w.planOf(id), await w.journal.get(key), await w.journal.get(lane)], [plan, taken, record]);
+    assert.deepEqual([w.spent(), w.events(id, NOT_ISSUED)], [before, []]);
+  }
+});
+
+test('a different signed CREATE in history cannot vouch for a conflicting wallet lane', async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true);
+  const signed = otherCreate(w, plan);
+  await saveSigned(w, plan, signed);
+  const otherLane = otherCreate(w, plan, { logicalAddress: 'dacs4:deliverable:TEST-third' });
+  await w.journal.put(lane, { stage: 'broadcast-started', nonce: plan.nonce, hash: otherLane.hash, signedTransaction: otherLane });
+  await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+  assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.events(id, NOT_ISSUED)], [plan, taken, []]);
+});
+
+async function savePayment(w, plan, outcome, paymentBinding) {
+  const { owner: from, nonce } = plan, { pins } = w.source;
+  const content = nativePaymentContent({ from, to: w.w.seller.address, amount: '1000000000', nonce, timestamp: plan.payload.content.timestamp });
+  const signed = signedTransaction(content, hash => w.buyer.signHex(hash));
+  const lane = nativeWalletLaneKey(pins, from), intent = 'devnet/native-transfer/' + signed.hash;
+  const networkBinding = paymentBinding ?? await w.source.observeBinding();
+  const saved = { hash: signed.hash, nonce, signedTransaction: signed, networkBinding, ...outcome };
+  await saveSigned(w, plan, signed, { kind: 'native', pinVersion: networkBinding.pinVersion });
+  await w.journal.put(intent, saved);
+  await w.journal.put(lane, saved);
+  return { lane, intent, saved };
+}
+
+for (const rotate of [false, true]) for (const withheld of [false, true]) {
+  test(`a sending wallet retires an uncalled CREATE beside a ${withheld ? 'withheld' : 'proven unexecuted'} payment at its number${rotate ? ' after a pin change' : ''}`, async t => {
+    const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, rotate);
+    const block = { number: w.node.head, hash: 'b'.repeat(64) };
+    const outcome = withheld ? { failure: { withheld: true } }
+      : { failure: { blockNumber: block.number, nonceFence: plan.nonce - 1 }, closing: { build: '1.0.0-rc.33', block } };
+    const { lane, intent, saved } = await savePayment(w, plan, { stage: 'failed', ...outcome }, paymentBinding);
+    const before = w.spent();
+    w.reopen();
+    assert.equal(w.source.pins.pinVersion, rotate ? 'TEST-next-pin' : saved.networkBinding.pinVersion);
+    assert.equal(w.source.pins.pinVersion !== saved.networkBinding.pinVersion, rotate);
+    assert.deepEqual(await w.retire(id), { retired: true });
+    assert.deepEqual((await w.planOf(id)).retirement, { reason: 'purchase-ended-key-never-called' });
+    assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: taken.requestHash });
+    assert.deepEqual([await w.journal.get(lane), await w.journal.get(intent), w.spent()], [saved, saved, before]);
+  });
+}
+
+test('a pin change cannot clear a different chain, invalid payment pin or unfinished proof', async t => {
+  const { w, id, plan, key, taken, paymentBinding } = await uncalledPurchase(t, false, true);
+  const { lane, intent, saved } = await savePayment(w, plan, { stage: 'failed', failure: { withheld: true } }, paymentBinding);
+  const before = w.spent();
+  w.reopen();
+  const bound = change => {
+    const binding = { ...saved.networkBinding, ...change };
+    return { ...binding, bindingId: bindingId(binding) };
+  };
+  for (const networkBinding of [
+    bound({ network: 'other' }), bound({ chainIdentity: 'a'.repeat(64) }), bound({ pinVersion: null }), bound({ pinVersion: ' ' }),
+    { ...saved.networkBinding, pinVersion: 'TEST-unbound' },
+  ]) {
+    const row = { ...saved, networkBinding };
+    await w.journal.put(lane, row);
+    await w.journal.put(intent, row);
+    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+  }
+  const closing = { ...saved, closing: { block: null } };
+  await w.journal.put(lane, closing);
+  await w.journal.put(intent, closing);
+  await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+  assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.spent(), w.events(id, NOT_ISSUED)], [plan, taken, before, []]);
+});
+
+test('a pending payment or contradictory intent at this number still holds the sending wallet', async t => {
+  for (const mismatch of [false, true]) {
+    const { w, id, plan, key, taken } = await uncalledPurchase(t, false);
+    const { lane, saved } = await savePayment(w, plan, { stage: 'broadcast-started' });
+    if (mismatch) await w.journal.put(lane, { ...saved, stage: 'failed', failure: { withheld: true } });
+    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+    assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.events(id, NOT_ISSUED)], [plan, taken, []]);
+  }
+});
+
+test('exclusive delivery can retire after an earlier page-signed CREATE without local dispatch history', async t => {
+  const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true);
+  const nonce = plan.nonce - 1, signed = otherCreate(w, plan, { nonce });
+  const saved = { stage: 'broadcast-accepted', nonce, hash: signed.hash, signedTransaction: signed, approved: { logicalAddress: other } };
+  await w.journal.put(lane, saved);
+  const history = () => createEffectHistory({ journal: w.journal }).readLane({ lane: nativeWalletLaneKey(w.source.pins, plan.owner) });
+  assert.deepEqual(await history(), []);
+  const before = w.spent();
+  w.reopen();
+  assert.deepEqual(await w.retire(id), { retired: true });
+  await assertRetiredUncalled(w, id, true);
+  assert.deepEqual(await w.journal.get(key), { stage: 'key-closed', requestHash: taken.requestHash });
+  assert.deepEqual([await w.journal.get(lane), await history(), w.spent()], [saved, [], before]);
+});
+
+test('a lane alone cannot clear an accepted CREATE at this number or an invalid earlier signature', async t => {
+  for (const earlier of [false, true]) {
+    const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, true);
+    const nonce = earlier ? plan.nonce - 1 : plan.nonce;
+    const signed = otherCreate(w, plan, { nonce, by: earlier ? w.w.seller : w.buyer });
+    await w.journal.put(lane, { stage: 'broadcast-accepted', nonce, hash: signed.hash, signedTransaction: signed });
+    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+    assert.deepEqual([await w.planOf(id), await w.journal.get(key), w.events(id, NOT_ISSUED)], [plan, taken, []]);
+  }
+});
+
+test('matching lane and history bytes cannot clear malformed signed CREATE edits', async t => {
+  for (const [hosted, index, edit] of [[true, 0, { operation: 'add' }], [false, 2, { amount: '0' }], [false, 3, { operation: 'remove' }], [true, 3, { amount: 2 }]]) {
+    const { w, id, plan, key, lane, taken } = await uncalledPurchase(t, hosted);
+    const signed = otherCreate(w, plan, { change: content => Object.assign(content.gcr_edits[index], edit) });
+    await saveSigned(w, plan, signed);
+    const saved = { stage: 'broadcast-started', nonce: plan.nonce, hash: signed.hash, signedTransaction: signed };
+    await w.journal.put(lane, saved);
+    const before = w.spent();
+    await assert.rejects(w.retire(id), { code: 'agreement_handoff_issued' });
+    assert.deepEqual([await w.planOf(id), await w.journal.get(key), await w.journal.get(lane), w.spent(), w.events(id, NOT_ISSUED)], [plan, taken, saved, before, []]);
+  }
 });

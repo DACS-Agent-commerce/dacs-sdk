@@ -30,7 +30,7 @@ const { main } = await import('../src/cli/main.mjs');
 const { approvalPaths } = await import('../src/cli/approval-files.mjs');
 const { parseSellerConfig, sellerApprovalFromConfig, SELLER_APPROVAL_LEDGER_FILE, SELLER_CONFIG_FILE } = await import('../src/cli/config.mjs');
 const { appendApprovalLedgerLine } = await import('../src/devnet-demo/approval-ledger-append.mjs');
-const { SELLER_POLICY_DEFAULTS } = await import('../src/devnet-demo/operator-approval.mjs');
+const { SELLER_POLICY_DEFAULTS, createSellerContextAdmission } = await import('../src/devnet-demo/operator-approval.mjs');
 const { purchaseWorld } = await import('./helpers/cli-start-purchase-world.mjs');
 const { listingPin } = await import('../src/dacs/purchase-protocol.mjs');
 const { buyer: fixtureBuyer } = await import('./helpers/protocol-fixture.mjs');
@@ -608,12 +608,14 @@ test('a buyer that abandons its context request while the enrollment read is hel
 });
 
 test('successive installed seller starts retain one write budget and refuse the next debit', { timeout: 2 * PAID_TIMEOUT_MS }, async (t) => {
-  const twoWrites = (config) => ({ ...config, sellerApproval: { mode: 'policy', maxWritesPerHour: 2 } });
-  const world = await admittedWorld(t, { config: twoWrites, keepChain: true });
+  const sellerApproval = { mode: 'policy', maxWritesPerHour: 12 };
+  const world = await admittedWorld(t, { config: config => ({ ...config, sellerApproval }), keepChain: true });
+  const admission = createSellerContextAdmission({ evidencePath: ledgerPath(world), sellerApproval, now: () => T0 });
+  assert.equal(await admission.reserve({ jobId: '01J8N4YV7YVYQ4DB7M8T000003', effect: 'a'.repeat(64), writes: 4, hold: 'TEST prior' }), null);
   const first = await world.start();
   await first.buyer.agree();
   await first.close();
-  // The job's two Vet writes take the hour's two writes.
+  // The two Vet writes take the last two places in the unpaid share.
   const decided = policyLines(world).filter((line) => line.decision === 'approved');
   assert.deepEqual(decided.map(requestKind), ['CompositeVerificationRecord', 'CompositeVerificationRecord'], 'two decision lines');
   for (const line of decided) assert.equal(line.approvalHash, sha256(line.requestBytes), 'each for its exact bytes');

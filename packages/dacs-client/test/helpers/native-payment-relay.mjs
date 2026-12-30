@@ -1,3 +1,4 @@
+import { setPaymentTime } from '../../src/wallet/payment-time.mjs';
 // The wallet's sending side for a purchase of retained-native-lane-world.mjs: the real Agreement transport and effect boundary
 // over the world's journal, against an in-process node, and the purchase's own payment signed by the world's wallet. The world
 // needs `pinVersion: BOUND_PIN_VERSION`, so both sides name one pin version. No network, chain or funds.
@@ -8,6 +9,9 @@ import { networkInfo } from './network-info.mjs';
 import { IDENTITY, NOW } from './passive-native-world.mjs';
 import { createDevnetAgreementTransport } from '../../src/wallet/devnet-native-transport.mjs';
 import { nativePayloadDigest } from '../../src/wallet/payload-helpers.mjs';
+
+// The payment builder loads the admission state after the boundary installs its test hook.
+const { signedWrite, walletContent } = await import('./unpaid-world.mjs');
 
 export { BOUND_PIN_VERSION, NOW };
 // How long the relay waits for a node that does not answer.
@@ -65,7 +69,7 @@ export function openPaymentRelay(journal, { now = () => NOW, nonce = () => 0, co
     }
     return answer(reads[call.message](call.data));
   };
-  const view = { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
+  const view = !onWrite ? journal : { ...journal, put: async (key, value) => { await journal.put(key, value); onWrite(key, value); },
     ...(journal.putPaymentPair && { async putPaymentPair(lane, key, value, expected) {
       await journal.putPaymentPair(lane, key, value, expected);
       onWrite(key, value);
@@ -89,6 +93,7 @@ export async function signPayment(w, purchase, { clock = NOW, change = {} } = {}
 
 /** Binds and takes the signature lease that names the payment; resolves the lease id. */
 export async function leasePayment({ transport }, { address, transfer }) {
+  setPaymentTime(transport.journal, address, transfer.payloadDigest, () => 30_000);
   const { binding } = await transport.binding({ phase: 'bind', address });
   return (await transport.binding({ phase: 'signature', address, binding, transfer })).leaseId;
 }

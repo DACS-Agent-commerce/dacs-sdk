@@ -30,8 +30,8 @@ const { storeOver } = await import('./helpers/suspension-world.mjs');
 const GUARD_CODE = 'kit_operation_guard_off';
 // The guarded entries the worlds cover, pinned apart from the worlds and from the inventory. `createSellerWireClientAuth` is no
 // longer a guarded entry: the signed-request setup it gave moved to the signed-buyer test driver.
-const BASE_GUARD_ENTRIES = ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient', 'issue', 'begin', 'runningCheck', 'reserveContext',
-  'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession', 'signOnce', 'anchor', 'anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence',
+const BASE_GUARD_ENTRIES = ['sellerDirectedVet', 'startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient', 'issue', 'begin', 'runningCheck', 'reserveContext',
+  'complete', 'compensate', 'recheckBuyer', 'reserveAccounted', 'reserveCoordinated', 'terminalSession', 'signOnce', 'anchor', 'anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence',
   'guardedCreate', 'createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite',
   'createDevnetDemoAgreementContextProvider', 'createDevnetDemoListingPublisher', 'effectBoundary', 'publish', 'storageWriteRpcSigner', 'createSellerNodeWallet',
   'createSellerWalletSession', 'sellerWalletSession.finalize', 'sellerKey.sign', 'sellerKey.readOnlyAnswerSigner',
@@ -57,7 +57,7 @@ const WITHHELD_AND_RECORDED_GUARD_ENTRIES = ['agreementContextProvider.resumeWit
 // The entries the off-state probe cannot reach, in order: the capability-only and token entries, then the Vet provider's, the kit
 // client's and the wallet adapter's, then the Vet resume, the withheld-reopen members and the issued wallet's own approveAhead,
 // approveRecorded and releaseRecordedUnsent.
-const SEPARATELY_PROBED = ['complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
+const SEPARATELY_PROBED = ['sellerDirectedVet', 'complete', 'terminalSession', 'sellerWalletSession.finalize', 'createDemDeliveryContext', 'createNativeDemDeliveryCapability',
   'createDevnetDemoDeliveryCapability', 'agreementContextProvider.resolveBuyer', 'agreementContextProvider.recoverBuyer', 'agreementContextProvider.resolveSeller',
   ...CLIENT_METHODS.map((method) => `sellerAgentClient.${method}`),
   ...PAYMENT_EFFECTS.map((member) => `paymentEvidenceAdapter.${member}`),
@@ -98,10 +98,12 @@ const ADMITTED = {
   createSellerHttpHandler: { outcome: { status: 200 }, signs: 0, sends: 0 },
   createSellerAgentClient: { outcome: { answer: { ok: true }, reads: 1 }, signs: 0, sends: 0 },
   issue: { outcome: { issued: true }, signs: 0, sends: 0 },
+  sellerDirectedVet: { outcome: { decision: 'pass' }, signs: 0, sends: 0 },
   begin: { outcome: { state: 'admitted' }, signs: 0, sends: 0 },
   runningCheck: { outcome: { running: true }, signs: 0, sends: 0 },
   reserveContext: { outcome: { state: 'running' }, signs: 0, sends: 0 },
   complete: { outcome: { state: 'settled' }, signs: 0, sends: 0 },
+  recheckBuyer: { outcome: { state: 'admitted' }, signs: 0, sends: 0 },
   compensate: { outcome: { state: 'aborted' }, signs: 0, sends: 0 },
   reserveAccounted: { outcome: { state: 'new' }, signs: 0, sends: 0 },
   reserveCoordinated: { outcome: { state: 'new' }, signs: 0, sends: 0 },

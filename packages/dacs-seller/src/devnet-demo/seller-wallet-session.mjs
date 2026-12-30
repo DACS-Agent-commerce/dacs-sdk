@@ -2,11 +2,19 @@
 // authority capability and its connection reader, which the host binds through. Under the state lock the host finalizes the
 // port with its binding and effect boundary: the port checks both, loads the key, builds the seller Node wallet over its own
 // owner, binds the one artifact anchor handle the operator gave the host and builds the payment-evidence journal over its passes.
+import { canonicalize, compositeVerificationAddress, demosSignedTransactionProofHash, isCanonicalJobId,
+  logicalToStorageProgramName, rebuildDemosSignedTransaction, sha256Hex } from '@kynesyslabs/dacs';
+import { EVIDENCE_HARD_LIMITS, nodeCanonicalJson } from '@kynesyslabs/dacs/evidence';
+import { approvedSellerRelease } from '../dacs/two-sided-release.mjs';
+import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
+import { resolveWithDeadline } from '../util/bounded-resolution.mjs';
+import { operationOf, signedCreateOf } from './retained-create-recovery.mjs';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { join } from 'node:path';
-import { SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
 import { admitTp1Authority, createNodeObserver, createNodeTransportOwner, tp1AuthorityLabel } from '@kynesyslabs/dacs-client/node-wallet';
+// The host also imports this module. Read its live binding only when building the port and session.
+import { KIT_TP1_VET_MODE } from '../host.mjs';
 import { effectBoundaryBinding } from '../dacs/effect-boundary.mjs';
 import { connectionIdentityObserver } from '../dacs/host-start-options.mjs';
 import { createNativePaymentEvidenceConsumer } from '../dacs/native-payment-evidence-consumer.mjs';
@@ -23,6 +31,7 @@ import { readQualificationObservation } from './deployment-qualification.mjs';
 import { createAnchorProjectionChecker, indexKeptSignatureDomains, savedSignatureDomainEntries } from './artifact-projection-check.mjs';
 import { trackCommitments } from './commitment-close.mjs';
 import { assertApprovedCreate } from './retained-resume.mjs';
+import { agreementExclusion } from './agreement-exclusion.mjs';
 import { createNeverSignedProof } from './never-signed-line.mjs';
 import { createNodeChainReaders } from './node-chain-readers.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
@@ -34,8 +43,6 @@ const OPTIONS = Object.freeze(['endpoint', 'transportAuthority', 'fetchImpl', 's
 const NODE_AUTHORITY_READER_INPUTS = Object.freeze(['owner', 'claim', 'chain', 'participantImplementations', 'sessionOf', 'trustedFinality', 'diagnostics']);
 const ANCHOR_METHODS = Object.freeze(['publish', 'read', 'readRetained', 'resumeRetained', 'withheldCreates', 'retainedSignedCreate', 'hasIntent', 'unsignedProof', 'verifyReceipt', 'readNetworkInfo']);
 const ARTIFACT_SOURCE = 'dacs-devnet-demo-native-artifacts/v1';
-// The kit host's one Vet mode (KIT_TP1_VET_MODE in host.mjs).
-const VET_MODE = SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator;
 const PAYMENT_EVIDENCE_JOURNAL = 'seller-payment-evidence.sqlite';
 // Each wallet call has its own deadline. The proof covers the signed reference
 // through the closing block and its confirmed successors. Earlier writes also
@@ -117,7 +124,7 @@ function composeSellerArtifactAnchor({ session, evidenceResend, signer, buyerAcc
   const neverSigned = createNeverSignedProof({ journal, artifactJournal: session.artifactJournal, pins: session.transport.pins, address: session.address, stateLock, chain });
   const reconcileApprovals = typeof approve?.reconcile === 'function' ? (included, operationId) => approve.reconcile(included, neverSigned, operationId) : null;
   const anchor = createDevnetDemoArtifactAnchor({ sourceCapability: session.transport, journal: session.artifactJournal, walletFactory: session.walletFactory,
-    network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
+    network: session.transport.pins.network, signer, buyerAccess, now: () => clock.now(), vetMode: KIT_TP1_VET_MODE, binding, observeIdentity, runCreate, stopped, qualify, withheldReopen,
     approvedCreateRequests, reconcileApprovals, evidenceResend, journalRoom: session.journalRoom, passiveSource,
     readNetworkInfo: ({ signal } = {}) => session.observer.readNodeInfo('getNetworkInfo', { signal }), domainLatch });
   return anchor;
@@ -149,7 +156,90 @@ function composeSellerPaymentEvidence({ runCreate, wallet, dataDirectory, clock,
   } catch (error) { journal.close(); throw error; }
 }
 
-// The finalized session with its payment-evidence pieces; its close() closes the journal once, then the wallet.
+const transactionLimits = Object.freeze({ maxBytes: EVIDENCE_HARD_LIMITS.maxInputBytes, timeoutMs: 15_000 });
+const exactHash = value => sha256Hex(canonicalize(value));
+
+// The source-bound RPC enforces the byte cap before parsing. Give both lookups one deadline.
+async function transactionFacts(transport, hash, signal) {
+  if (!/^[0-9a-f]{64}$/.test(hash)) throw new TypeError('invalid transaction hash');
+  return resolveWithDeadline(async limits => {
+    const stop = signal ? AbortSignal.any([signal, limits.signal]) : limits.signal;
+    async function read(message) {
+      stop.throwIfAborted();
+      const answer = await transport.readRpc('/', { method: 'nodeCall', params: [{ message, data: { hash } }] },
+        { maxBytes: limits.maxBytes, signal: stop });
+      stop.throwIfAborted();
+      if (answer?.result !== 200 || !Object.hasOwn(answer, 'response')) throw new TypeError('missing transaction answer');
+      return answer.response;
+    }
+    const status = await read('getTransactionStatus'), row = await read('getTxByHash');
+    // RPC can omit the network pair and move the reference block to attrs. Restore only a
+    // projection that hashes to the requested transaction. Keep the node's execution fields.
+    const { network, chainIdentity } = transport.pins;
+    const signed = rebuildDemosSignedTransaction({ hash, transaction: row, network, chainIdentity });
+    if (row?.hash !== hash || !signed || signed.content.network !== network || signed.content.chainIdentity !== chainIdentity
+      || (row.attrs?.reference_block !== undefined && row.attrs.reference_block !== signed.content.reference_block)) {
+      throw new TypeError('unverified transaction projection');
+    }
+    return { status, row: { ...row, content: signed.content } };
+  }, transactionLimits);
+}
+
+// Match the artifact intent to the pre-dispatch effect history, including any replacement.
+// A verified readback or a passive reader's cache is never a substitute for the signed bytes.
+async function ownRecordEntry(wallet, seller, jobId, logicalAddress, txHash) {
+  const { sourceCapability: transport, artifactJournal, address: owner } = wallet;
+  const { pins } = transport;
+  const key = 'demo/artifact/' + exactHash([pins.network, pins.chainIdentity, seller, logicalAddress]);
+  const artifacts = await artifactJournal.entries();
+  const intent = artifacts.find(([name]) => name === key)?.[1];
+  const input = intent?.input, record = input?.artifact;
+  if (!isCanonicalJobId(jobId) || record?.jobId !== jobId || record.signature?.signer !== seller
+    || compositeVerificationAddress(jobId, record.evaluatedParty) !== logicalAddress
+    || input.logicalAddress !== logicalAddress || input.writer !== seller || input.artifactKind !== 'CompositeVerificationRecord'
+    || intent.inputHash !== exactHash(input) || (intent.hash !== undefined && intent.hash !== txHash)) return;
+  const { operationId } = operationOf(key, intent.supersedes);
+  const history = await transport.journal.entries();
+  const entries = async () => [...history, ...artifacts.filter(([name, row]) =>
+    name.startsWith('demo/') && savedSignatureDomainEntries(row).length > 0)];
+  const verified = await signedCreateOf({ entries }, { pins, owner, operationId });
+  if (!verified || verified.hash !== txHash) return;
+  const signed = history.find(([name, row]) => name.startsWith('eb/') && row.state === 'signed' && row.operationId === operationId);
+  if (!signed) return;
+  const signedTransaction = Buffer.from(signed[1].bytes, 'base64').toString('utf8');
+  const tx = JSON.parse(signedTransaction), { content } = verified;
+  const op = content.data[1], { metadata, programName, storageAddress } = op;
+  const binding = metadata.artifactBinding;
+  if (tx.hash !== txHash || content.network !== pins.network || content.chainIdentity !== pins.chainIdentity
+    || content.type !== 'storageProgram' || content.data[0] !== 'storageProgram' || content.nonce < 0 || op.operation !== 'CREATE_STORAGE_PROGRAM'
+    || programName !== logicalToStorageProgramName(logicalAddress) || content.to !== storageAddress
+    || deriveStorageAddress(owner, programName, content.nonce) !== storageAddress
+    || metadata.logicalAddress !== logicalAddress || binding.logicalAddress !== logicalAddress || binding.jobId !== jobId
+    || binding.writer !== seller || binding.artifactKind !== input.artifactKind || metadata.artifactKind !== input.artifactKind
+    || canonicalize(content.data) !== canonicalize(intent.transaction.content.data) || canonicalize(op.data) !== canonicalize(record)) return;
+  const signedTransactionHash = demosSignedTransactionProofHash(tx);
+  for (const kept of [intent.signedTransaction, intent.signedProjection]) {
+    if (kept !== undefined && demosSignedTransactionProofHash(kept) !== signedTransactionHash) return;
+  }
+  return { operation: 'create', logicalName: logicalAddress, owner, programName, nativeAddress: storageAddress,
+    nonce: content.nonce, txRef: txHash, signedTransaction, signedTransactionHash,
+    valueHash: sha256Hex(nodeCanonicalJson(record)), metadataHash: sha256Hex(nodeCanonicalJson(metadata)) };
+}
+
+export function sellerRecordProof({ wallet, seller, clock, release }) {
+  return Object.freeze({
+    clock: () => ({ evaluatedAtMs: clock?.now(), clockUncertaintyMs: clock?.clockUncertaintyMs }),
+    maxFutureSkewMs: clock?.maxFutureSkewMs,
+    finalResultFrom: release?.finalResultFrom,
+    readTransaction: (hash, signal) => transactionFacts(wallet.sourceCapability, hash, signal),
+    async journalFor(jobId, logicalAddress, txHash) {
+      try { return await ownRecordEntry(wallet, seller, jobId, logicalAddress, txHash); }
+      catch { return undefined; }
+    },
+  });
+}
+
+// The finalized session with its payment-evidence pieces. Its close() closes the journal once, then the wallet.
 function withPaymentEvidence(finalized, { journal, nativePaymentEvidence, endApprovalWaits }) {
   let journalOpen = true;
   const close = () => {
@@ -250,7 +340,12 @@ export function createSellerWalletSession(options) {
     if (finalizedRunCreate === null) throw notFinalized();
     return finalizedRunCreate;
   };
-  const artifactAnchor = Object.freeze({ source: ARTIFACT_SOURCE, authority: publications.demoArtifactPublication.authority, writer: signer.claim, vetMode: VET_MODE,
+  let agreementPins;
+  const artifactAnchor = Object.freeze({ source: ARTIFACT_SOURCE, authority: publications.demoArtifactPublication.authority, writer: signer.claim, vetMode: KIT_TP1_VET_MODE,
+    agreementExclusion(signed) {
+      boundAnchor();
+      return agreementExclusion(passiveSource, agreementPins, signed);
+    },
     ...Object.fromEntries(ANCHOR_METHODS.map((name) => [name, async (...args) => boundAnchor()[name](...args)])) });
   // The bound anchor's reads for the host's Vet cleanup, under the same checks as the handle's methods and never a member of it.
   keepVetCleanupReads(artifactAnchor, () => keptVetCleanupReads(boundAnchor()));
@@ -280,6 +375,9 @@ export function createSellerWalletSession(options) {
     let sessionClosing = null;
     return Object.freeze({
       effectPass: wallet.effectPass, runInEffectPass: wallet.runInEffectPass, walletFactory: wallet.walletFactory, transport: wallet.sourceCapability,
+      ...(KIT_TP1_VET_MODE === 'counterparty' && { evidenceFetch: owner.fetchImpl,
+        recordProof: sellerRecordProof({ wallet, seller: signer.claim, clock: options.clock,
+          release: approvedSellerRelease(wallet.sourceCapability.pins.chainIdentity) }) }),
       async acquireConnectionFence() {
         if (closed) throw sessionClosed();
         return owner.acquireConnectionFence();
@@ -318,6 +416,7 @@ export function createSellerWalletSession(options) {
           withheldReopen: wallet.withheldReopen, approve, passiveSource, readQualifiedBuild, stateLock, domainLatch });
         await composedAnchor.reconcileApprovals();
         const composed = withPaymentEvidence(finalized, evidence);
+        agreementPins = finalized.transport.pins;
         anchor = composedAnchor;
         finalizedRunCreate = runCreate;
         finalizedChain = Object.freeze({ anchor: composedAnchor, transport: finalized.transport, binding, observeIdentity: observeConnectionIdentity, clock });

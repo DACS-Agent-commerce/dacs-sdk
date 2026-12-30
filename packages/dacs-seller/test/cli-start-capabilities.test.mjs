@@ -180,3 +180,53 @@ test('over the live adapter and the fixture node a present Agreement reads prese
   assert.equal(unauthenticated.disposition, 'indeterminate', unauthenticated.reason);
   assert.match(unauthenticated.reason, /invalid/);
 });
+
+test('the configured Agreement reader keeps a buyer place on an unreadable address or an unproven nonce', async t => {
+  const { commitmentFixture } = await import('./helpers/commitment-fixture.mjs');
+  const { agreementCreateProjection } = await import('./helpers/agreement-create-projection.mjs');
+  const { contributionVerifier } = await import('../src/dacs/purchase-protocol.mjs');
+  const { finalizeFixedPriceAgreementContributions, sha256Hex } = await import('@kynesyslabs/dacs');
+  const fixture = startCliFixtureNode(t);
+  const { inputs } = await sessionCapabilityInputs(t, fixture);
+  const f = await commitmentFixture(t, { early: true });
+  f.config.agreementAnchor = (await buildSessionCapabilities(inputs)).agreementAnchor;
+  let proof = null, calls = 0;
+  f.native.agreementExclusion = async projection => {
+    assert.deepEqual(projection, signed);
+    calls++;
+    return proof;
+  };
+  const { agent, agreement } = await f.prepare();
+  const signed = agreementCreateProjection(agreement);
+  signed.content.reference_block = 100;
+  signed.hash = sha256Hex(JSON.stringify(signed.content));
+  signed.signature.data = '0x' + buyer.signBytes(Buffer.from(signed.hash)).toString('hex');
+  const proposal = await f.proposal(agent, JOB);
+  const response = await agent.receiveProposal(proposal);
+  const next = await finalizeFixedPriceAgreementContributions(proposal.proposal.plan,
+    [proposal.proposal.buyerContribution, response.contribution], contributionVerifier);
+  const ask = () => agent.commitOnSignature({ jobId: JOB, agreement: next, signedProjection: agreementCreateProjection(next) });
+  await agent.commitOnSignature({ jobId: agreement.jobId, agreement, signedProjection: signed });
+  const native = { storageAddress: signed.content.to, programName: signed.content.data[1].programName, success: true };
+  fixture.node.serveRecord({ native, state: { rows: [] }, tx: {}, block: {} });
+  const held = { code: 'seller_signature_buyer_unresolved' };
+  await assert.rejects(ask(), held);
+  assert.equal(calls, 0, 'unreadable owner');
+  native.owner = addressForClaim(inputs.key.claim);
+  await assert.rejects(ask(), held);
+  assert.equal(calls, 1, 'complete miss without proof');
+  proof = { kind: 'number-used', hash: signed.hash, blockNumber: 104 };
+  await assert.rejects(ask(), held);
+  assert.equal(calls, 2, 'a used number cannot release the place');
+  proof = { ...proof, hash: 'b'.repeat(64) };
+  await assert.rejects(ask(), held);
+  assert.equal(calls, 3, 'another transaction using the number cannot release the place');
+  proof = { kind: 'room-10', hash: signed.hash, blockNumber: 115, blockHash: 'b'.repeat(64), checkedThroughBlock: 115 };
+  await assert.rejects(ask(), held);
+  assert.equal(calls, 4, 'one block too early cannot release the place');
+  assert.equal(f.local.writes.length, 1);
+  proof = { kind: 'room-10', hash: signed.hash, blockNumber: 116, blockHash: 'b'.repeat(64), checkedThroughBlock: 116 };
+  assert.equal((await ask()).status, 'commitment-held');
+  assert.equal(calls, 5);
+  assert.deepEqual(agent.durableSessionOf(agreement.jobId).signatureCommitmentClosed, proof);
+});

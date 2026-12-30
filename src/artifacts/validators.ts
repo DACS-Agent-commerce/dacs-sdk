@@ -949,9 +949,14 @@ export function hasListingDraftShape(v: unknown): v is ListingDraft {
   return isObj(v) && !("signature" in v) && isListingBody(v, true, true);
 }
 
-/** Unsigned DACS-1 §6.3.4 publication input within the size limit; legacy shapes are refused. */
+/** Unsigned DACS-1 §6.3.4 publication input within the size limit; legacy shapes and a value without a canonical form are refused. */
 export function isListingDraft(v: unknown): v is ListingDraft {
-  return hasListingDraftShape(v) && oversizedListingOctets(v) === null;
+  if (!hasListingDraftShape(v)) return false;
+  try {
+    return unsignedListingOctets(v) <= LISTING_SIZE_LIMIT_OCTETS;
+  } catch {
+    return false;
+  }
 }
 
 /**

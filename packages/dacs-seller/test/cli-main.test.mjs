@@ -74,7 +74,7 @@ test('a command that succeeds exits 0 and receives the canonical data directory;
   const refused = await run('refuse');
   assert.equal(refused.status, 1);
   assert.deepEqual(JSON.parse(refused.output.stderr), { code: 'seller_config_directory_mismatch', field: 'keyPath' });
-  assert.equal(JSON.parse((await run('long')).output.stderr).field.length, 128);
+  assert.deepEqual(JSON.parse((await run('long')).output.stderr), { code: 'seller_config_invalid', field: '$' });
   const other = await run('other');
   assert.equal(other.status, 1);
   assert.deepEqual(JSON.parse(other.output.stderr), { code: 'seller_key_unavailable' });
@@ -130,7 +130,7 @@ test('no argument, environment variable or seller.json key selects a network, an
   assert.equal(child.status, 0, child.stderr);
   const { parseSellerConfig } = await import('../src/cli/config.mjs');
   for (const key of ['network', 'chain', 'identity', 'guard', 'DACS_KIT_GUARD']) {
-    assert.throws(() => parseSellerConfig(Buffer.from(JSON.stringify({ [key]: 'testnet-tp1' }))), error => error.field === key);
+    assert.throws(() => parseSellerConfig(Buffer.from(JSON.stringify({ [key]: 'testnet-tp1' }))), error => error.field === '$');
   }
 });
 

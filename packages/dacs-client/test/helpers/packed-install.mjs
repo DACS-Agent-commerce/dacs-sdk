@@ -96,7 +96,7 @@ export function copyCompositionFiles(app, extra = []) {
  * `installDeadlineMs`, when given, bounds the whole install: a step that would start at or after it fails without spawning, and each
  * step's timeout is cut to the time left. Without them no step is timed, as `spawnSync` itself has no timeout.
  */
-export function installPackedPair(t, { clientDir = packageDir, installedDependencyGraph = false, stepTimeoutMs, installDeadlineMs } = {}) {
+export function installPackedPair(t, { clientDir = packageDir, installedDependencyGraph = false, stepTimeoutMs, installDeadlineMs, ingressRoot } = {}) {
   const directory = mkdtempSync(join(tmpdir(), 'dacs-client-consumer-'));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const spawnStep = (command, args, cwd, env, timeout) => {
@@ -115,19 +115,24 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
     if (left <= 0) assert.fail(`install deadline passed before ${command} ${args.join(' ')}`);
     return spawnStep(command, args, cwd, {}, Math.min(stepTimeoutMs ?? Infinity, left));
   };
-  const core = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], sdkDir))[0];
-  const client = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], clientDir))[0];
-  const node = JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], nodeDir))[0];
+  const root = ingressRoot ?? sdkDir;
+  const sources = [
+    ['@kynesyslabs/dacs', root],
+    ['@kynesyslabs/dacs-client', ingressRoot ? join(root, 'packages/dacs-client') : clientDir],
+    ['@kynesyslabs/dacs-node', ingressRoot ? join(root, 'packages/dacs-node') : nodeDir],
+  ];
+  if (ingressRoot) sources.push(['@kynesyslabs/dacs-seller', join(root, 'packages/dacs-seller')]);
+  const packedPackages = sources.map(([name, source]) => [
+    name, JSON.parse(installStep('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], source))[0], source,
+  ]);
   const app = join(directory, 'app');
   mkdirSync(app);
-  const dependencies = { '@kynesyslabs/dacs': 'file:' + join(directory, core.filename),
-    '@kynesyslabs/dacs-client': 'file:' + join(directory, client.filename),
-    '@kynesyslabs/dacs-node': 'file:' + join(directory, node.filename) };
+  const dependencies = Object.fromEntries(packedPackages.map(([name, packed]) => [name, 'file:' + join(directory, packed.filename)]));
   const manifest = { name: 'TEST-packed-buyer', private: true, type: 'module', dependencies };
   writeFileSync(join(app, 'package.json'), JSON.stringify(manifest));
   // Stage exact installed runtime packages as local artifacts. This test owns
   // its fresh npm cache and never needs ambient registry tarballs or a network.
-  const lock = JSON.parse(readFileSync(join(sdkDir, installedDependencyGraph ? 'node_modules/.package-lock.json' : 'package-lock.json')));
+  const lock = JSON.parse(readFileSync(join(root, installedDependencyGraph ? 'node_modules/.package-lock.json' : 'package-lock.json')));
   lock.name = manifest.name;
   lock.packages[''] = manifest;
   for (const path of Object.keys(lock.packages)) {
@@ -137,7 +142,7 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
   mkdirSync(dependencyArtifacts);
   for (const [path, entry] of Object.entries(lock.packages)) {
     if (!path || entry.dev || entry.optional) continue;
-    const installed = join(sdkDir, path);
+    const installed = join(root, path);
     const installedVersion = JSON.parse(readFileSync(join(installed, 'package.json'))).version;
     assert.equal(canonicalVersion(installedVersion), canonicalVersion(entry.version), path);
     entry.version = installedVersion;
@@ -146,8 +151,7 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
     entry.resolved = 'file:' + artifact;
     entry.integrity = 'sha512-' + createHash('sha512').update(readFileSync(artifact)).digest('base64');
   }
-  for (const [name, packed, source] of [['@kynesyslabs/dacs', core, sdkDir], ['@kynesyslabs/dacs-client', client, clientDir],
-    ['@kynesyslabs/dacs-node', node, nodeDir]]) {
+  for (const [name, packed, source] of packedPackages) {
     const pkg = JSON.parse(readFileSync(join(source, 'package.json')));
     lock.packages['node_modules/' + name] = { version: pkg.version, resolved: dependencies[name], integrity: packed.integrity,
       dependencies: pkg.dependencies, optionalDependencies: pkg.optionalDependencies,
@@ -165,5 +169,11 @@ export function installPackedPair(t, { clientDir = packageDir, installedDependen
   }
   assert.deepEqual(lockMissingEntries(JSON.parse(readFileSync(join(app, 'package-lock.json')))), []);
   installStep('npm', ['ci', '--offline', '--ignore-scripts', '--omit=dev', '--omit=optional', '--no-audit', '--no-fund'], app);
+  if (ingressRoot) {
+    const artifacts = Object.fromEntries(packedPackages.map(([name, packed]) => [
+      name, createHash('sha256').update(readFileSync(join(directory, packed.filename))).digest('hex'),
+    ]));
+    return { app, artifacts };
+  }
   return { app, run, nodeArchive: dependencies['@kynesyslabs/dacs-node'] };
 }

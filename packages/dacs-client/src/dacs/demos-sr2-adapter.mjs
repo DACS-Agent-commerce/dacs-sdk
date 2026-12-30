@@ -497,7 +497,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
   }
 
   // Check an ended purchase against its exact plan. A called key and an unsigned handoff have distinct proofs.
-  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false, keyCallRow, signedInHistory, proveEnd, uncalled }) {
+  async function retireUnsentPlan({ writer, logicalAddress, agreementHash, walletRecord, signedInJournal, recordNotIssued, hostRecord = false, keyCallRow, signedForUncalled, proveEnd, uncalled }) {
     const planId = exactHash([scope, writer, logicalAddress]);
     const readPlan = async () => {
       const current = await journal.get(planId);
@@ -541,7 +541,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       }
       if (row === 'unknown') reject('agreement_handoff_unproven', 'the key-call row of this wallet has another shape');
       const local = issuedCreate(current) && hostRecord && row === 'never-called';
-      const neverCalled = Boolean(local) || (row === 'never-called' && !await signedInHistory(current)), heldByHost = hostRecord && issued && ['none', 'closed'].includes(row);
+      const neverCalled = row === 'never-called', heldByHost = hostRecord && issued && ['none', 'closed'].includes(row);
       const refused = current.stage === DENIED_UNSIGNED && current.retirement?.reason === REFUSED_BEFORE_SIGNATURE && !('authorizedTransaction' in current);
       if (refused && await held(current, writer)) reject('agreement_handoff_issued', 'The wallet needs the saved proof for this Agreement request.');
       if (!neverCalled && !heldByHost && !refused && (['handoff-issued', 'authorization-issued', 'verified', DENIED_UNSIGNED].includes(current.stage)
@@ -555,6 +555,7 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
       if (record && (!record.signedTransaction || record.approved?.logicalAddress === logicalAddress || record.signedTransaction.content?.to === current.nativeAddress)) {
         reject('agreement_signed_record_present', 'the wallet holds a record for this Agreement');
       }
+      if (neverCalled && !local && await signedForUncalled(current)) reject('agreement_handoff_issued', 'the Agreement handoff has already been issued');
       // A plan that is still prepared needs the same proof of the wallet's own records: no key call and no signed copy of this CREATE.
       if (current.stage === 'prepared') {
         if (['called', 'unknown'].includes(await keyCallRow.read(current))) reject('agreement_handoff_unproven', 'the key may have been called for this Agreement');

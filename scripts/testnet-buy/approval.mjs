@@ -5,7 +5,7 @@
 import { createHash } from 'node:crypto';
 import { StringDecoder } from 'node:string_decoder';
 import { assertTp1Binding } from '@kynesyslabs/dacs/wire';
-import { canonicalize } from '@kynesyslabs/dacs-client';
+import { canonicalize, createPaidSendAuthorizer } from '@kynesyslabs/dacs-client';
 import { passContext } from '@kynesyslabs/dacs-client/node-wallet';
 
 // The answer line is `APPROVE ` and 64 hex characters; a longer line without a newline is refused, not buffered.
@@ -139,6 +139,45 @@ async function paidStep(work) {
   }
 }
 
+const paidWriteNote = (feeCeilingOs) => `Highest fee: ${feeCeilingOs} OS. Only the current block height is still filled in when the wallet signs; everything else stays as shown.`;
+
+/**
+ * createRecordWriteApproval({ approval, session, owner, binding, now }) returns the two adapters the two-sided check needs to write the
+ * buyer's own check record: `obtainPaidWritePermit(request, members)` shows the exact content on the terminal and gives one permit for it,
+ * and `walletFactoryForVet(options, guard)` returns a wallet view that sends only with such a permit, inside one effect pass on the
+ * owner's fence. `guard` and the run's stop are checked again in the turn of the signature. A declined prompt gives no permit.
+ */
+export function createRecordWriteApproval({ approval, session, owner, binding, now }) {
+  const limits = new WeakMap();
+  async function obtainPaidWritePermit(request, { preparePaidWrite, authorizePaidWrite, feeCeilingOs }) {
+    const authorize = createPaidSendAuthorizer({ stopped: approval.stopped,
+      approval: (content) => approval.promptExact(canonicalize(content), paidWriteNote(feeCeilingOs)) });
+    const permit = await authorize({ preparePaidWrite, authorizePaidWrite }, request, { feeCeilingOs });
+    limits.set(permit, feeCeilingOs);
+    return permit;
+  }
+  async function refreshAuthority({ signal }) {
+    signal.throwIfAborted();
+    await assertTp1Binding(binding, owner.currentLocal());
+    signal.throwIfAborted();
+  }
+  const checkStop = () => { if (approval.stopped() !== false) throw Object.assign(new Error('writes are stopped'), { code: 'writes_stopped' }); };
+  function walletFactoryForVet(options, guard) {
+    const view = session.walletFactory(options);
+    return Object.freeze({ ...view, async request(...args) {
+      const feeCeilingOs = limits.get(args[1]?.paidApproval);
+      if (args[0]?.method !== 'sendTransaction' || feeCeilingOs === undefined) return view.request(...args);
+      const fence = await owner.acquireConnectionFence();
+      try {
+        const pass = session.effectPass({ fence, deadline: now() + PAID_PASS_WINDOW_MS, refreshAuthority, finalStop: approval.stopped,
+          synchronousChecks: [guard, checkStop], feeCeilingOs, context: passContext() });
+        return await session.runInEffectPass(pass, () => view.request(...args));
+      } finally { fence.release(); }
+    } });
+  }
+  return Object.freeze({ obtainPaidWritePermit, walletFactoryForVet });
+}
+
 /**
  * createPaidApprovedWalletFactory({ approval, session, owner, binding, ceilingOs, now }) returns a synchronous
  * `({ anchorJournal } = {}) => wallet` factory over a keystore wallet session. `approval` is the return of
@@ -214,8 +253,7 @@ export function createPaidApprovedWalletFactory({ approval, session, owner, bind
     const preview = await paidStep(() => view.preparePaidWrite(request, { feeCeilingOs }));
     if (preview.refused) return preview.refused;
     const { content, prepared } = preview.value;
-    const note = `Highest fee: ${feeCeilingOs} OS. Only the current block height is still filled in when the wallet signs; everything else stays as shown.`;
-    if (!(await approval.promptExact(canonicalize(content), note))) return refusal('user_rejected', DECLINED_MESSAGE);
+    if (!(await approval.promptExact(canonicalize(content), paidWriteNote(feeCeilingOs)))) return refusal('user_rejected', DECLINED_MESSAGE);
     const authorized = await paidStep(() => view.authorizePaidWrite(prepared, content));
     if (authorized.refused) return authorized.refused;
     return sendInPass(view, request, authorized.value, feeCeilingOs);

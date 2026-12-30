@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { canonicalize, contentHash, sha256Hex, signedBytes, ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, storAddress, isListing } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, sha256Hex, signedBytes, ed25519Sign, privateKeyFromSeed, publicKeyFromSeed, rawPublicKey, storAddress, isListing, isListingDraft, readListingArtifact } from '@kynesyslabs/dacs';
 import { verifyComponent, normalizeDemAmount, validateListing, purchaseSupport, buildListingDraft, listingSigningMessage, attachListingSignature, buildUnsignedIdentityBundle, attachIdentityPresentation } from '../src/dacs/listing.mjs';
 import { fixtureListing } from './fixtures/listings.mjs';
 import { anchorWriteMessage, fixtureWriteHash, verifyFixtureReceipt, FIXTURE_SUBSTRATE, FIXTURE_FINALITY } from '../src/dacs/fixture-anchors.mjs';
@@ -118,13 +118,64 @@ test('purchase support requires an offering title of 1 to 200 characters, as the
 });
 
 test('builder and attachment sign the exact independent identity and Listing domain bytes', () => {
-  const unsigned = buildUnsignedIdentityBundle({ address, presentedAt: NOW, sessionNonce: 'a'.repeat(64) });
+  const unsigned = buildUnsignedIdentityBundle({ address, presentedAt: NOW });
   const identityBundle = attachIdentityPresentation(unsigned, '0x' + wallet.signBytes(Buffer.from(unsigned.message)).toString('hex'));
   const draft = buildListingDraft({ identityBundle, displayName: 'TEST seller', publicEndpoint: 'https://seller.example/dacs', listingId: 'TEST-listing', listingVersion: 1,
     title: 'TEST report', description: 'TEST description', category: 'data.test', tags: ['test'], priceDem: '1', notBefore: NOW });
   assert.equal(listingSigningMessage(draft), 'dacs-listing:v1:' + contentHash(draft));
   const listing = attachListingSignature(draft, '0x' + wallet.signBytes(Buffer.from(listingSigningMessage(draft))).toString('hex'));
   assert.equal(isListing(listing), true); assert.equal(contentHash(listing), contentHash(draft));
+});
+
+test('an identity presentation carries a session nonce exactly as issued, and has no such field without one', () => {
+  const issued = '0123456789abcdef'.repeat(4), session = buildUnsignedIdentityBundle({ address, presentedAt: NOW, sessionNonce: issued });
+  const expected = { bundleVersion: '1', presentedBy: wallet.claim, presentedAt: NOW, claims: [{ ref: wallet.claim }] };
+  assert.equal(canonicalize(session.bundle), canonicalize({ ...expected, sessionNonce: issued }));
+  assert.equal(canonicalize(buildUnsignedIdentityBundle({ address, presentedAt: NOW }).bundle), canonicalize(expected));
+});
+
+// A valid draft whose identity has `identity`'s members, the terms the builder takes for it and the wallet's signature of it.
+function draftWith(identity) {
+  const draft = fixtureListing(wallet, { now: NOW });
+  delete draft.signature;
+  Object.assign(draft.seller.identity, identity);
+  const terms = { identityBundle: draft.seller.identity, displayName: 'TEST seller', publicEndpoint: 'https://seller.example/dacs', listingId: 'TEST-listing', listingVersion: 1,
+    title: 'TEST report', description: 'TEST description', category: 'data.test', tags: ['test'], priceDem: '1', notBefore: NOW };
+  return { draft, terms, sign: () => '0x' + wallet.signBytes(signedBytes('dacs-listing:v1:', contentHash(draft))).toString('hex') };
+}
+
+for (const [label, sessionNonce] of [['a nonce', 'ab'.repeat(32)], ['an empty text', ''], ['128 characters', 'a'.repeat(128)]]) {
+  test(`a Listing's identity must not carry a session nonce: with ${label}, the draft, its signing message and its signature are each refused`, () => {
+    const { draft, terms, sign } = draftWith({ sessionNonce }), signature = sign();
+    const refused = { code: 'listing_identity_session_nonce', message: 'A Listing\'s identity must not carry a session nonce.' };
+    assert.throws(() => buildListingDraft(terms), refused, 'the draft');
+    assert.throws(() => listingSigningMessage(draft), refused, 'the signing message');
+    assert.throws(() => attachListingSignature(draft, signature), refused, 'the signature');
+    const category = 'x'.repeat(16_385);
+    const oversized = { ...draft, offering: { ...draft.offering, category } };
+    assert.throws(() => buildListingDraft({ ...terms, category }), refused);
+    assert.throws(() => listingSigningMessage(oversized), refused);
+    assert.throws(() => attachListingSignature(oversized, signature), refused);
+  });
+}
+
+test('a session nonce member of value undefined is answered as the draft check and the canonical form answer it', () => {
+  const { draft, terms } = draftWith({ sessionNonce: undefined }), unstable = { code: 'canonical.json_unstable' };
+  assert.equal(isListingDraft(draft), true);
+  assert.equal(isListingDraft(buildListingDraft(terms)), true);
+  assert.throws(() => listingSigningMessage(draft), unstable);
+  assert.throws(() => attachListingSignature(draft, `0x${'11'.repeat(64)}`), unstable);
+});
+
+test('a signed Listing whose identity has a session nonce is read and verified as any other', async () => {
+  const { draft } = draftWith({ sessionNonce: 'ab'.repeat(32) }), { presentation, ...unsigned } = draft.seller.identity;
+  presentation.signatures[0].signature = wallet.signBytes(signedBytes('dacs-bundle-presentation:v1:', sha256Hex(canonicalize(unsigned)))).toString('base64url');
+  const listing = signListing(draft);
+  assert.equal(isListingDraft(draft), true);
+  assert.equal(isListing(listing), true);
+  assert.equal(readListingArtifact(listing).compatibility, 'normative');
+  assert.equal((await validateListing(listing, validation({ loadRailResolution: railAuthority }))).disposition, 'verified');
+  assert.equal(purchaseSupport(listing).supported, true);
 });
 
 for (const [label, change] of [['included receipt', { editReceipt: receipt => ({ ...receipt, state: 'included' }) }],

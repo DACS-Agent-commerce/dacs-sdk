@@ -52,8 +52,8 @@ let directory;
 before(async () => {
   globalThis[STATE_NAME] = { generated: 0, signatures: 0 };
   custody = await privateModule(new URL('../src/devnet-demo/operator-custody.mjs', import.meta.url), [], (source) => source
-    .replace("'../../public/portal/embedded-wallet/sdk-provider.mjs'", quoted(SESSION_URL.href))
-    .replace("'../wallet/demos-signature.mjs'", quoted(CLAIMS_URL.href))
+    .replace("'../../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs'", quoted(SESSION_URL.href))
+    .replace("'../dacs/demos-claims.mjs'", quoted(CLAIMS_URL.href))
     .replace("'../../public/portal/embedded-wallet/demos-runtime.mjs'", quoted(dataUrl(demosRuntimeStandIn))));
   directory = await mkdtemp(join(tmpdir(), 'custody-guarded-request-'));
   await custody.bootstrapTestWalletCustody({ directory, publicOrigin: ORIGIN });
@@ -77,8 +77,8 @@ export function createSdkWalletSession(options) { state.sessionOptions.push(opti
 `;
 async function adapterOverSessionStandIn() {
   return privateModule(new URL('../src/devnet-demo/operator-custody.mjs', import.meta.url), [], (source) => source
-    .replace("'../../public/portal/embedded-wallet/sdk-provider.mjs'", quoted(dataUrl(sessionStandIn)))
-    .replace("'../wallet/demos-signature.mjs'", quoted(CLAIMS_URL.href))
+    .replace("'../../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs'", quoted(dataUrl(sessionStandIn)))
+    .replace("'../dacs/demos-claims.mjs'", quoted(CLAIMS_URL.href))
     .replace("'../../public/portal/embedded-wallet/demos-runtime.mjs'", quoted(dataUrl(demosRuntimeStandIn))));
 }
 

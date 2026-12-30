@@ -39,7 +39,7 @@ export function passiveNativeWorld({ change, onFetch = () => {}, onFence = () =>
   const expected = { network: 'testnet', chainIdentity: IDENTITY, pinVersion,endpoint: 'https://rpc.invalid/', transportAuthority: 'TEST-owner', ...pins };
   const context = { network: expected.network, endpoint: expected.endpoint, transportAuthority: expected.transportAuthority, connectionId: 'TEST-connection' };
   const records = new Map(), writes = [], calls = [], lockKeys = [], locks = new Map(), fences = { acquired: 0, released: 0 };
-  const memory = { get: async key => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),
+  const memory = { entriesSync: () => structuredClone([...records]), get: async key => structuredClone(records.get(key)), entries: async () => structuredClone([...records]),
     put: async (key, value) => { writes.push(key); records.set(key, structuredClone(value)); }, withWalletLock: async (key, fn) => {
       lockKeys.push(key);
       const prior = locks.get(key) ?? Promise.resolve(); let release;

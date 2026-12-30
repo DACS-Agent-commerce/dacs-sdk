@@ -4,6 +4,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
+import { signedProjectionOfText } from '../src/dacs/commit-on-signature.mjs';
 import { DELEGATED_COMMAND_ROUTES, delegatedCommandRoutes } from '../src/dacs/seller-delegated-capabilities.mjs';
 import { createDelegatedSessionRoutes } from '../src/dacs/seller-delegated-sessions.mjs';
 import { createEffectCommandRows } from '../src/dacs/seller-effect-rows.mjs';
@@ -14,6 +15,13 @@ import { JOURNAL_LEASE_MS, proposeJob, stubAgent, world } from './helpers/wire-r
 
 const { proposals: PROPOSALS, commitments: COMMITMENTS, commitmentSignature: SIGNATURE } = DACS_SELLER_HTTP_PATHS;
 const NOT_BOOLEAN = { name: 'TypeError', message: 'commitOnSignature must be boolean' };
+const escapedDuplicate = '{"hash":1,"\\u0068ash":2}';
+const underflow = '{"amount":1e-400}';
+
+test('projection text requires distinct decoded names and exact numbers', () => {
+  assert.deepEqual([escapedDuplicate, underflow].map(signedProjectionOfText), [undefined, undefined]);
+});
+
 // What a refused signature commitment must leave as it was: no proof read, row, signature or agent run.
 const effects = (w) => ({ proofReads: w.counts.proofReads, delegatedSignatures: w.counts.delegatedSignatures, responseSignatures: w.counts.responseSignatures,
   signatureCommitments: w.counts.signatureCommitments, rows: commandRows({ path: transportPath(w.native.dataDirectory) }).length });
@@ -96,12 +104,15 @@ test('the delegated route list and the effect rows add the signature commitment 
   });
 });
 
-test('a signature commitment whose projection text is missing, not a string, not JSON or not an object, or that also carries an object projection, is refused bad_request before any work, and a text request is parsed with its key order', async (t) => {
+test('a signature commitment whose projection text is missing, not a string, not exact JSON or not an object, or that also carries an object projection, is refused bad_request before any work, and a text request is parsed with its key order', async (t) => {
   await t.test('through a delegated host: no row, signature or dispatch', async (t) => {
     const w = await paidDelegatedHostWorld(t, { commitOnSignature: true }), s = await boundSession(w), payload = await w.payload(s, SIGNATURE);
     const { signedProjectionText, ...withoutText } = payload;
     const legs = [['no text', withoutText], ['a number', { ...payload, signedProjectionText: 7 }], ['not JSON', { ...payload, signedProjectionText: '{"hash":' }],
       ['an array', { ...payload, signedProjectionText: '[1]' }], ['a string', { ...payload, signedProjectionText: '"TEST"' }], ['null', { ...payload, signedProjectionText: 'null' }],
+      ['repeated name', { ...payload, signedProjectionText: '{"hash":1,"hash":2}' }],
+      ['escaped duplicate', { ...payload, signedProjectionText: escapedDuplicate }],
+      ['underflow', { ...payload, signedProjectionText: underflow }],
       ['both members', { ...payload, signedProjection: JSON.parse(signedProjectionText) }]];
     for (const [leg, body] of legs) {
       const before = effects(w);
@@ -116,7 +127,7 @@ test('a signature commitment whose projection text is missing, not a string, not
       assert.equal((await job.post()).status, 200);
       w.agent[method] = async (body) => { bodies.push(body); return { status: 'committed', jobId: body.jobId }; };
       const scope = { jobId: job.jobId, agreementHash: job.agreementHash }, text = JSON.stringify({ z: 1, a: { y: 2, b: 3 } });
-      for (const bad of [7, '{"z":', '[1]', 'null']) {
+      for (const bad of [7, '{"z":', '{"z":1,"z":2}', escapedDuplicate, underflow, '[1]', 'null']) {
         const rows = w.rows(), refused = await w.post(route, { jobId: job.jobId, ...extra, signedProjectionText: bad }, scope);
         assert.deepEqual([refused.status, refused.body.error], [400, 'bad_request'], String(bad));
         assert.deepEqual(w.rows(), rows, `${bad}: nothing was reserved`);

@@ -339,6 +339,9 @@ test('the result writer writes one bounded line of allowlisted fields, closed va
     assert.equal(writes(handle), 0, label);
   };
   assert.deepEqual((await accepts(valid(), 'a stop before prepare')).purchaseId, null);
+  const offList = await accepts(valid({ steps: [{ step: 'prepare', outcome: 'refused', code: 'ADMISSION-NOT-LISTED' }], stop: { reason: 'refused', code: 'ADMISSION-NOT-LISTED' } }), 'ADMISSION-NOT-LISTED preserved');
+  assert.deepEqual(offList.steps, [{ step: 'prepare', outcome: 'refused', code: 'ADMISSION-NOT-LISTED' }]);
+  assert.deepEqual(offList.stop, { reason: 'refused', code: 'ADMISSION-NOT-LISTED' });
   for (const step of ['seller-start', 'seller-ready', 'listing-verify', 'price-check', 'discovery-verify', 'agreement-delegation', 'verify-deal-poll']) {
     for (const outcome of ['ok', 'refused']) await accepts(valid({ steps: [{ step, outcome }] }), `${step} ${outcome}`);
   }

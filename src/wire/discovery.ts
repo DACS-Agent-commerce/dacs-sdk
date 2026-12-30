@@ -12,6 +12,7 @@ import { types } from "node:util";
 import { snapshotWireJsonRead } from "../canonical/snapshot.js";
 import { isCanonicalJobId } from "../negotiate/jobId.js";
 import { canonicalize } from "../canonical/jcs.js";
+import { PLACEHOLDER_SIGNATURE_VALUE } from "../ingress/v1/signing/record-signing-bytes.js";
 import { commitmentReceiptTime, MAX_WIRE_ARTIFACT_BYTES, TP1_COMMIT_PHASE, type CommitmentReceiptReader } from "./commitment.js";
 import { assertPeerProfile, assertTp1Binding, assertTp1Authority, isTp1WireProfile, TP1_CAPABILITIES, TP1_RFQ_CAPABILITIES, type Tp1Binding, type Tp1WireProfile } from "./profile.js";
 import { DACS_SELLER_HTTP_DOMAINS, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_V1, isReadRoute } from "./routes.js";
@@ -143,7 +144,7 @@ export async function signDiscoveryDocument(supplied: DiscoveryPayload, signer: 
   const signingBytes = discoverySigningBytes(payload);
   // Defence in depth: the field bounds keep the largest valid document under 16 KiB (test/wire/admission.test.ts),
   // so this refuses only if those bounds are widened without the buyer's limit.
-  if (Buffer.byteLength(canonicalize({ payload, signature: "A".repeat(86) })) > DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes) fail("discovery_too_large", 500);
+  if (Buffer.byteLength(canonicalize({ payload, signature: PLACEHOLDER_SIGNATURE_VALUE })) > DACS_SELLER_HTTP_LIMITS.maxDiscoveryBytes) fail("discovery_too_large", 500);
   await assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT);
   const signature = envelopeSignatureBytes(await signer.sign(signingBytes), "discovery_signature_invalid").toString("base64url");
   await assertTp1Authority(binding, local, [payload.seller], DACS_SELLER_DISCOVERY_FORMAT);

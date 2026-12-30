@@ -42,6 +42,7 @@ test('commitment signer is the authenticated orchestrator independent of storage
   const unsigned = { finalityCommitmentVersion: '1', jobId: JOB, agreementHash: 'a'.repeat(64), listingRef: { listingId: listing.listingId, version: listing.listingVersion, contentHash: contentHash(listing) }, parties: [buyer.claim, seller.claim], pattern: 'fixed-price', createdAt: NOW };
   const record = await signComponentArtifact(unsigned, FINALITY_COMMITMENT_SEPARATOR, { signer: buyer.claim, algorithm: 'ed25519', sign: buyer.signBytes });
   assert.equal(artifactValid('FinalityCommitmentRecord', record, seller.claim, buyer.claim), true);
+  assert.equal(artifactValid('FinalityCommitmentRecord', new Proxy(record, {}), seller.claim, buyer.claim), false);
   assert.equal(artifactValid('FinalityCommitmentRecord', record, seller.claim, seller.claim), false);
   const bad = structuredClone(record); bad.signature.value = Buffer.alloc(64).toString('base64url'); assert.equal(artifactValid('FinalityCommitmentRecord', bad, seller.claim, buyer.claim), false);
 });
@@ -84,6 +85,33 @@ test('Vet artifact signature verifies against the expected counterparty', async 
   const unsigned = { recordVersion:'1',jobId:JOB,evaluatedParty:buyer.claim,bundleHash:'a'.repeat(64),requirementHash:'b'.repeat(64),freshness:[],supplementary:[],dealSpecific:[],overallDecision:'pass',generatedAt:NOW };
   const record = await signComponentArtifact(unsigned, ARTIFACT_SEPARATORS.CompositeVerificationRecord, {signer:seller.claim,algorithm:'ed25519',sign:seller.signBytes});
   assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,seller.claim),true);
+  assert.equal(artifactValid('CompositeVerificationRecord',new Proxy(record, {}),seller.claim,seller.claim),false);
   assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,buyer.claim),false);
   record.signature.value=Buffer.alloc(64).toString('base64url');assert.equal(artifactValid('CompositeVerificationRecord',record,seller.claim,seller.claim),false);
+});
+test('SettlementEvidence and Deliverable validation capture one copy before reading jobId', async () => {
+  const { artifactValid } = await privateModule(new URL('../src/devnet-demo/artifact-anchor.mjs', import.meta.url), ['artifactValid']);
+  const otherJob = '01J8N4YV7YVYQ4DB7M8T123456';
+  const evidenceUnsigned = { evidenceVersion:'1',jobId:JOB,phase:'deliver-storage-program',outcome:'success',
+    dacsSdkAuditSourceHash:'a'.repeat(64),deliverableContentHash:'b'.repeat(64),
+    deliverableAnchor:{kind:'storage-program',locator:`dacs4:deliverable:${JOB}`},observedAt:NOW };
+  const evidence = await signComponentArtifact(evidenceUnsigned, ARTIFACT_SEPARATORS.SettlementEvidence, {signer:seller.claim,algorithm:'ed25519',sign:seller.signBytes});
+  const report = { reportVersion:'1',kind:'dacs-chatgpt-plugin/devnet-purchased-report',jobId:JOB,agreementHash:'a'.repeat(64),
+    listing:{listingId:'TEST',version:1,contentHash:'b'.repeat(64)},title:'TEST',settlementId:'TEST',producer:seller.claim,
+    content:{mediaType:'text/plain; charset=utf-8',text:'TEST'} };
+  assert.equal(artifactValid('SettlementEvidence',evidence,seller.claim),true);
+  assert.equal(artifactValid('Deliverable',report,seller.claim),true);
+  for (const [kind, base] of [['SettlementEvidence', evidence], ['Deliverable', report]]) {
+    const throwing = { ...base };
+    Object.defineProperty(throwing, 'jobId', { enumerable: true, get() { throw new Error('TEST getter boom'); } });
+    assert.equal(artifactValid(kind, throwing, seller.claim), false, `${kind} throwing getter`);
+    let reads = 0;
+    const changing = new Proxy(base, {
+      get(target, prop, receiver) {
+        if (prop === 'jobId') return ++reads === 2 ? otherJob : JOB;
+        return Reflect.get(target, prop, receiver);
+      },
+    });
+    assert.equal(artifactValid(kind, changing, seller.claim), false, `${kind} changing jobId`);
+  }
 });

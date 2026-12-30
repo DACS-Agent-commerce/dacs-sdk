@@ -4,6 +4,7 @@ import { createHash } from 'node:crypto';
 import { ok, agreementRequest, T0 } from './helpers/tp1-node-fixture.mjs';
 import { buildNativeTransferPayload } from '../src/dacs/wallet-transactions.mjs';
 import { spiedWorld } from './helpers/node-wallet-signing-spy.mjs';
+import { timeForPayment } from './helpers/payment-time.mjs';
 
 const answerWith = value => new Response(JSON.stringify(ok(value)), { headers: { 'content-type': 'application/json' } });
 const utf8 = text => new TextEncoder().encode(text);
@@ -124,7 +125,11 @@ for (const [name, answer] of Object.entries(answers)) {
 }
 });
 
-const wholeDemSend = w => w.session.wallet.request({ method: 'sendTransaction', params: [buildNativeTransferPayload({ from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs: '3000000000', nonce: 1, timestamp: T0, encoding: 'os-string' })] });
+const wholeDemSend = async w => {
+  const payload = buildNativeTransferPayload({ from: w.session.wallet.getPublicAccount().address, to: '0x' + '2'.repeat(64), amountOs: '3000000000', nonce: 1, timestamp: T0, encoding: 'os-string' });
+  await timeForPayment(w.journal(), payload);
+  return w.session.wallet.request({ method: 'sendTransaction', params: [payload] });
+};
 const forkReadFlipsAfter = (w, approvedReads) => { let reads = 0; sdkMessage(w, 'getNetworkInfo', () => (++reads > approvedReads ? answerWith({ forks: { osDenomination: { activated: false } } }) : undefined)); };
 
 test("a whole-DEM native send is refused before the inner signature when the denomination read after approval fails or flips", async t => {

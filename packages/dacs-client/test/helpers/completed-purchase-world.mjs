@@ -1,4 +1,3 @@
-import { fixtureApproval } from './approval-reader.mjs';
 import { channel } from 'node:diagnostics_channel';
 import assert from 'node:assert/strict';
 import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
@@ -27,6 +26,7 @@ const { openDatabase } = await import('./purchase-integrity-database.mjs');
 const { openDurableWalletJournal } = await import('../../src/wallet/durable-journal.mjs');
 const { walletLane, walletLaneKey } = await import('../../src/wallet/wallet-lane.mjs');
 const { DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE, nativeWalletLaneKey } = await import('../../src/wallet/devnet-native-transport.mjs');
+const { intentFor, issuedTransfer, laneFor, signedWrite, walletContent } = await import('./unpaid-world.mjs');
 const { createEffectHistory } = await import('../../src/wallet/effect-history.mjs');
 const { createDevnetDemoDeliveryCapability } = await import('../../src/devnet-demo/native-delivery.mjs');
 const { purchaseSupport } = await import('../../src/dacs/listing.mjs');
@@ -87,12 +87,14 @@ function buyerWallet({ events, node, source, journal, now, after }) {
     const tx = structuredClone(approved.transaction);
     tx.content.from_ed25519_address = buyer.address;
     const signed = await signSdkCreate(tx, { writer: buyer, postFork: true });
-    const row = { approved, signedTransaction: signed, hash: signed.hash, nonce: signed.content.nonce,
-      signatureDomain: BARE_HASH_DOMAIN, networkBinding: await source.observeBinding() };
-    await journal.put(walletLaneKey(lane), { ...row, stage: 'broadcast-started' });
+    const binding = await source.observeBinding();
+    const row = issuedTransfer('broadcast-started', signed, binding);
+    // Like the real wallet, keep the signature domain with the request.
+    await journal.put(walletLaneKey(lane), { ...row, lane, approved, signatureDomain: BARE_HASH_DOMAIN });
     node.receive(JSON.stringify(signed));
-    await journal.put('devnet/native-transfer/' + signed.hash, { ...row, stage: 'broadcast-accepted' });
-    await journal.put('devnet/native-wallet/' + lane, { ...row, stage: 'broadcast-accepted' });
+    const accepted = issuedTransfer('broadcast-accepted', signed, binding);
+    await journal.put(intentFor(accepted), accepted);
+    await journal.put(laneFor(accepted), accepted);
     return signed;
   }
   async function pay(request, payload) {
@@ -130,10 +132,10 @@ function buyerWallet({ events, node, source, journal, now, after }) {
       }
       throw failure(code);
     }
-    const row = { stage: 'broadcast-accepted', signedTransaction: signed, hash, nonce: content.nonce, networkBinding: await source.observeBinding() };
+    const row = issuedTransfer('broadcast-accepted', signed, await source.observeBinding());
     node.receive(JSON.stringify(signed));
-    await journal.put('devnet/native-wallet/' + lane, row);
-    await journal.put('devnet/native-transfer/' + hash, row);
+    await journal.put(laneFor(row), row);
+    await journal.put(intentFor(row), row);
     return signed;
   }
   const wallet = { getPublicAccount: () => account,
@@ -156,7 +158,18 @@ function buyerWallet({ events, node, source, journal, now, after }) {
   return { wallet, authorizePaidSend };
 }
 
-function recordService(service, events, ops) {
+function recordService(service, events, ops, now, advanceTime) {
+  // Map the scripted clock's retry instant to the driver's clock. Only elapsed time advances the fixture.
+  let retry;
+  function onDriverClock(answer) {
+    const protocol = (answer?.operation ?? answer)?.state?.protocol;
+    if (protocol?.stage !== 'delivered-evidence-pending') return answer;
+    const pending = protocol.deliveredPending;
+    retry = { at: Date.now() + pending.retryAt - now(), target: pending.retryAt };
+    const view = structuredClone(answer);
+    (view.operation ?? view).state.protocol.deliveredPending.retryAt = retry.at;
+    return view;
+  }
   return Object.freeze(Object.fromEntries(Object.entries(service).map(([name, method]) => [name,
     typeof method !== 'function' ? method : async (...args) => {
       events.calls.push(name);
@@ -167,18 +180,19 @@ function recordService(service, events, ops) {
           const [{ operationId, accountId }] = args;
           assert.deepEqual(args, [{ operationId, accountId, token: ops.handoffTokenFor(operationId) }]);
         }
+        if (name === 'protocolRecheck' && retry && Date.now() >= retry.at) advanceTime(Math.max(0, retry.target - now()));
         const answer = await method(...args);
         if (name === 'prepare') events.prepared = {
           id: answer.operation.id, created: answer.created,
           approvalUrl: answer.approvalUrl === null ? null : Boolean(answer.approvalUrl), verification: answer.verification,
         };
         if (events.pause === name) { delete events.pause; throw failure('interrupted'); }
-        return answer;
+        return onDriverClock(answer);
       } catch (error) { events.refusal = error; throw error; }
     }])));
 }
 
-function openBuyer({ node, seller, directory, binding, now, reachHost, register, mode }) {
+function openBuyer({ node, seller, directory, binding, now, advanceTime, reachHost, register, mode }) {
   const { events, resources } = seller;
   const { listing: document, receiptFeeCeilings } = resources;
   const db = openDatabase(join(directory, 'buyer.sqlite'));
@@ -201,11 +215,11 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
     anchor: { kind: 'storage-program', locator: listing.listingId } }) };
   const admission = { binding, currentLocal: () => events.changed ? { ...TEST_CONNECTION, connectionId: 'new' } : { ...TEST_CONNECTION } };
   const rpcUrl = source.pins.endpoint;
-  const approval = fixtureApproval({ db, binding });
   const sellerTransport = api.createSourceDemoSellerTransport({ authority, binding, effectBoundary: readOnlyBoundary,
     sessionPolicyFor: () => ({ expiresAt: now() + 1800000 }), endpointProofFor: refuse,
-    delegatedCommandsFor: ({ terms }) => {
+    delegatedCommandsFor: ({ terms, accountId, id }) => {
       if (terms.seller.claim !== listing.seller || terms.protocol.sellerAgent !== sellerOrigin) throw failure('seller_agent_changed');
+      const approval = api.createDelegatedPurchaseApprovalReader({ db, binding, accountId, purchaseId: id });
       return Object.freeze({ endpoint: sellerOrigin, approval });
     } });
   seller.commitmentOptions = { authority: 'TEST-RUN-completed-purchase', binding };
@@ -233,9 +247,9 @@ function openBuyer({ node, seller, directory, binding, now, reachHost, register,
   const accounts = api.createLocalPurchaseAccount({ db, store, wallet: buyer.address, now });
   const origin = 'https://portal.example.invalid', purpose = 'approve-purchase';
   const challenges = api.createPurchaseChallenges({ db, store, origin, purpose, ttlMs: 300000, now });
-  const service = api.createPurchaseService({ ...common, protocol: protocolPurchases, verifier, accounts, challenges,
+  const service = api.createPurchaseService({ paymentInclusionMarginMs: 180_000, ...common, protocol: protocolPurchases, verifier, accounts, challenges,
     config: { demAmountEncoding: 'os-string', publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } });
-  const inputs = { sellerOrigin, purchaseService: recordService(service, events, ops), protocolPurchases, wallet, chain, listing,
+  const inputs = { sellerOrigin, purchaseService: recordService(service, events, ops, now, advanceTime), protocolPurchases, wallet, chain, listing,
     accountId: accounts.accountId, handoffTokenFor: ops.handoffTokenFor, authorizePaidSend };
   return { inputs, db, protocol, operation: () => events.prepared ? ops.get(accounts.accountId, events.prepared.id) : null };
 }
@@ -337,9 +351,16 @@ async function build(options = {}) {
         sent.push({ id: body.requestId, route, digest: sha256Hex(init.body), replayOnly: init.headers?.['x-dacs-replay-only'] });
       }
       events.paths.push(path);
-      const response = await forward(url.replace(sellerOrigin, host.url), init);
-      if (route === 'commands' && options.onCommandReply) await options.onCommandReply(JSON.parse(init.body).body.route, response.status);
-      if (route === 'commands' && JSON.parse(init.body).body.route === DACS_SELLER_HTTP_PATHS.commitments && response.ok) {
+      const command = route === 'commands' && JSON.parse(init.body).body.route;
+      const reply = forward(url.replace(sellerOrigin, host.url), init);
+      if (command && command === events.lose) {
+        delete events.lose;
+        events.lostAnswer = reply.then(answer => answer.status, () => null);
+        throw failure('lost answer');
+      }
+      const response = await reply;
+      if (command && options.onCommandReply) await options.onCommandReply(command, response.status);
+      if (command === DACS_SELLER_HTTP_PATHS.commitments && response.ok) {
         try { events.reach('after'); } catch { /* the answer is lost below */ }
       }
       if (stopped) throw failure('ECONNRESET');
@@ -452,7 +473,7 @@ async function build(options = {}) {
         const mode = buyerScope ? 'open' : 'create';
         buyerScope = closers();
         const register = (name, close) => buyerScope.after(track(name, close));
-        Object.assign(world, openBuyer({ node, seller, directory, binding: buyerBinding, now, reachHost, register, mode }));
+        Object.assign(world, openBuyer({ node, seller, directory, binding: buyerBinding, now, advanceTime: world.advanceTime, reachHost, register, mode }));
       } };
     t.after(() => buyerScope?.close());
     await world.reopen();

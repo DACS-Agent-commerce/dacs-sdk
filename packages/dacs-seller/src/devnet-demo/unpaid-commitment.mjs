@@ -5,7 +5,7 @@ import { canonicalize, contentHash, sha256Hex } from '@kynesyslabs/dacs';
 import { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } from '@kynesyslabs/dacs/substrate';
 import { DACS_SELLER_HTTP_PATHS as paths, inspectWireOperation, wireOperationBinding, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { addressForClaim, normalizeDemosAddress } from '../dacs/demos-claims.mjs';
-import { AMOUNT_MISMATCH, paymentReports } from '../dacs/refused-payment-reports.mjs';
+import { AMOUNT_MISMATCH, openLateReports, paymentReports, recordLateAbsence } from '../dacs/refused-payment-reports.mjs';
 import { NATIVE_PAYMENT_EVIDENCE } from '../dacs/native-payment-evidence-consumer.mjs';
 import { agreementTerms } from '../dacs/purchase-protocol.mjs';
 import { retiredReports, retiredRequests } from '../dacs/unpaid-order-line.mjs';
@@ -125,7 +125,7 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       || !['none', 'completed'].includes(signature.state)
       || (signature.state === 'completed' && (signature.binding !== answer.binding || signature.outcome.status !== 200))) return null;
     const reports = db.prepare('SELECT 1 FROM kit_unpaid_order_lines WHERE jobId = ?').get(jobId)
-      ? retiredReports(db, jobId, seller) : paymentReports(db, { jobId, seller, binding: answer.binding, view: inspect(paths.payments) });
+      ? retiredReports(db, jobId, seller) : paymentReports(db, { jobId, seller, binding: answer.binding, view: inspect(paths.payments), allowOpenLate: true });
     if (reports === false) return null;
     const body = JSON.parse(answer.outcome.text);
     if (body.status !== 'committed' || body.address !== commitment.logicalAddress) return null;
@@ -319,6 +319,10 @@ export function watchUnpaidCommitments({ agent, admissionRecord, db, journal, se
       turn.check();
       const entry = { key, row, artifacts, scope, before, current, allocation, verified: true };
       if (!currentProof(entry)) return;
+      if (!returned && current.reports) {
+        const openLate = openLateReports(db, jobId, current.reports.binding);
+        if (openLate.length) recordLateAbsence(db, jobId, current.reports.binding, openLate);
+      }
       if (transport && !compacted.has(key)) {
         const stillCurrent = () => { turn.check(); return currentProof(entry); };
         if (await compactUnpaidDispatch({ transport, artifacts, key, row, seller,

@@ -85,14 +85,14 @@ export async function createSellerApprovers({ openChannel = openApprovalChannel,
 }
 
 // Everything `createSellerApprovers` builds over the channel it already holds; a throw leaves the closing to the caller.
-function composeApprovers(channel, { config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority,
+function composeApprovers(channel, { config, dataDirectory, claim, listing, buyerAccess, sellerSessions, observePayment, artifactAuthority, purchaseProfile, vetMode,
   manualApprovalSignal, now }) {
   const { mode } = config.sellerApproval, evidencePath = join(dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
   const maxTotalOs = config.sellerApproval.maxWriteTotalOs ?? SELLER_POLICY_DEFAULTS.maxWriteTotalOs;
   const { phases } = protocolSupport(listing), pin = listingPin(listing);
   const admissionLog = createTestnetListingAdmissionLog({ dataDirectory });
   // The policy reads `sourceBinding` from this object on every decision; until the binding it is an inert frozen value.
-  const policyInputs = { address: addressForClaim(claim), seller: claim, sourceBinding: Object.freeze({}), artifactAuthority, listingPin: () => pin,
+  const policyInputs = { purchaseProfile, vetMode, address: addressForClaim(claim), seller: claim, sourceBinding: Object.freeze({}), artifactAuthority, listingPin: () => pin,
     resolvePurchase: sellerRecordsPurchaseResolver({ sessionOf: sellerSessions.durableSessionOf, buyerAccess: () => buyerAccess, now, observePayment }),
     paymentPhaseIndex: () => phases.payment, deliveryPhaseIndex: () => phases.delivery };
   // In manual mode the policy approver keeps only the ledger's confirmation and settlement.

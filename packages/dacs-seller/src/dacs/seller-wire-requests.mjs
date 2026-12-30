@@ -5,6 +5,9 @@
 import { types } from 'node:util';
 import { contentHash, createFixedPriceAgreementSigningPlan } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS, WireError, admitWireArtifact, admitWireResponseBody, authorizeWireRequest, checkWireRequest, inspectWireOperation, isReadRoute, openWireEnvelope, signWireResponse, wireOperationBinding, wireOperationId, wireRequestHash } from '@kynesyslabs/dacs/wire';
+import { profileGate } from '@kynesyslabs/dacs/ingress/v1';
+import { writeDiagnosticLine } from '../seller-diagnostics.mjs';
+import { heldJobRefusal, isHex64, savedRequestFor } from './seller-saved-request.mjs';
 import { createAnswerSigners } from './answer-signers.mjs';
 import { boundedCall } from './bounded-call.mjs';
 import { effectBoundaryBinding } from './effect-boundary.mjs';
@@ -145,21 +148,24 @@ function admitAnswerText(text) {
  * for a member of the wrong kind (a signer without the read-only role, or a boundary not built over `binding`, included), and an
  * Error when `store` already belongs to another seller or Listing.
  */
-export function createWireContext({ binding, tp1Network, signer, effectBoundary, store, journal, ready, now, agent, requireDelegation, signedListing, readCommitmentReceipt, capacity, reservations, completion, stopped = null, bootstrap = null }) {
+export function createWireContext({ binding, tp1Network, signer, effectBoundary, store, journal, ready, now, agent, requireDelegation, signedListing, readCommitmentReceipt, capacity, reservations, completion, stopped = null, bootstrap = null, policyDigest = null }) {
   const callables = [tp1Network?.connection, signer?.sign, signer?.readOnlyAnswerSigner, store?.bind, store?.purchaseProfile, store?.sessionTerminal, store?.reservationAccounting?.reserveAccounted, ready, now, agent?.transportAgreementOf, agent?.continuationEvidenceOf, readCommitmentReceipt];
   if (callables.some((member) => typeof member !== 'function') || typeof signer.claim !== 'string' || typeof requireDelegation !== 'boolean' ||
       [binding, journal].some((value) => value === null || typeof value !== 'object')) throw new TypeError('the wire context needs a binding, journal, signer roles, transport store, readiness, clock, retained Agreement scope, continuation evidence, commitment receipt reader and connection() of the right kinds');
   if (effectBoundaryBinding(effectBoundary) !== binding) throw new TypeError('the wire context\'s effectBoundary must be the host\'s, built over its binding');
   if (stopped !== null && typeof stopped !== 'function') throw new TypeError('the wire context\'s stop check must be a function');
   if (bootstrap !== null && typeof bootstrap?.enter !== 'function') throw new TypeError('the wire context\'s bootstrap scopes need enter()');
+  if (policyDigest !== null && !isHex64(policyDigest)) throw new TypeError('the policy digest must be 64 lower-case hex characters');
   // The transport store belongs to one seller and Listing from its first bind on: a store made for another one is refused here.
-  store.bind({ seller: signer.claim, listingPin: agent.listingPin });
+  store.bind({ seller: signer.claim, listingPin: agent.listingPin }, binding.profile);
+  const profileHolds = policyDigest === null ? 0 : sellerStoreInternals(store).countProfileHolds(agent, profileGate, signer.claim, { profile: binding.profile, policyDigest });
+  if (profileHolds) writeDiagnosticLine(`PROFILE-JOB-HELD: ${profileHolds} open purchases need operator attention. New purchases are closed.`);
   // Set once by the context route; a state read before any session asks it for the draft the job's completed context plans.
   let readPlannedAgreement = null;
   const readSigner = (purpose, body, live, evidence) => signer.readOnlyAnswerSigner({ purpose, binding, local: tp1Network.connection(), body, live, evidence });
   const answers = createAnswerSigners({ roles: signer, effectBoundary, binding, local: () => tp1Network.connection() });
-  const context = Object.freeze({ binding, signer, journal, store, reservations, completion, requireDelegation, readCommitmentReceipt, readSigner, answers, bootstrap,
-    local: () => tp1Network.connection(), tuple: (jobId) => store.purchaseProfile(jobId), now: () => now(), ready: () => ready(),
+  const context = Object.freeze({ binding, signer, journal, store, reservations, completion, requireDelegation, readCommitmentReceipt, readSigner, answers, bootstrap, policyDigest, profileHolds,
+    local: () => tp1Network.connection(), tuple: (jobId) => store.purchaseProfile(jobId), now: () => now(), ready: () => profileHolds === 0 && ready(),
     admitPresentation: typeof agent.admitSessionPresentation === 'function' ? (input) => agent.admitSessionPresentation(input) : null,
     stopped: stopped === null ? null : () => stopped(),
     retainedFor: (input) => retainedFor(agent, input, { store, capacity }), continuationFor: (input) => continuationFor(agent, input, signedListing),
@@ -200,7 +206,8 @@ export async function openWireRequest(wire, header, onOpened) {
  * Throws the wire's own refusal with its code, status and cause, `seller_stopped` 503, `peer_unknown_job` 404 for a job the host holds nothing for
  * (only after the exchange checks pass), `seller_source_unavailable` 503 for such a state read whose context cannot be read back (after the
  * same checks), `tp1_purchase_profile_mismatch` 500 (cause `missing`) for a held job with neither
- * a kept tuple nor a bound completed operation after retirement, or the seller's body refusal.
+ * a kept tuple nor a bound completed operation after retirement, PROFILE-JOB-HELD 503 for an open payment (never for the completed answer
+ * of an ordinary order whose place is released), or the seller's body refusal.
  */
 async function admitWireRoute(wire, agent, limits, { header, method, path, rawBody, body, onOpened }) {
   const opened = await openWireRequest(wire, header, onOpened);
@@ -238,10 +245,17 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
   // Retirement removes the active purchase tuple. Only a completed operation whose journal
   // binds this request can replay without it; other held jobs still need their kept tuple.
   if (held && kept === null) {
-    const view = wire.store.jobSlotReleased(request.jobId) && !isReadRoute(path)
-      ? inspectWireOperation(wire.journal, request) : null;
-    if (view?.state !== 'completed' || view.binding !== wireOperationBinding(request)) {
-      throw new SellerTransportError('tp1_purchase_profile_mismatch', 500, { cause: 'missing' });
+    const internals = sellerStoreInternals(wire.store);
+    const replayable = () => {
+      const view = internals.slotReleasedForReplay(request.jobId) && !isReadRoute(path) ? inspectWireOperation(wire.journal, request) : null;
+      return view?.state === 'completed' && view.binding === wireOperationBinding(request);
+    };
+    // An ordinary order gave its place back only after it ended. Its own completed answer replays without a second payment proof.
+    if (!(internals.orderKind(request.jobId) === 'ordinary' && replayable())) {
+      if (internals.heldWithoutProfile(request.jobId)) throw heldJobRefusal(request.jobId, line => {
+        if (internals.db.prepare('INSERT OR IGNORE INTO kit_profile_holds VALUES (?, ?)').run(request.jobId, wire.now()).changes === 1) writeDiagnosticLine(line);
+      });
+      if (!replayable()) throw new SellerTransportError('tp1_purchase_profile_mismatch', 500, { cause: 'missing' });
     }
   }
   // A job whose retained work cannot be read is treated as retaining it: the early refusal below must not hide work the
@@ -254,7 +268,7 @@ async function admitWireRoute(wire, agent, limits, { header, method, path, rawBo
   validateBody(request, checked.body, { retainedCommitmentWork });
   limits.set(request, { request: request.expiresAt, delegation: opened.delegation?.payload.expiresAt ?? Infinity });
   return { checked, body: structuredClone(checked.body), readbackOnly: checked.readbackOnly, recheck: () => authorizeWireRequest(opened, check()), retainedWork: retained.allocated === true,
-    delegation: opened.delegation?.payload ?? null };
+    delegation: opened.delegation?.payload ?? null, savedRequest: savedRequestFor(wire.policyDigest, opened, header) };
 }
 
 /**
@@ -326,13 +340,13 @@ export function wireAuthenticator(wire, agent) {
   };
   const store = Object.freeze({
     reserve: async (request) => {
-      const { checked, retainedWork, retainsCommitment } = admitted.get(request) ?? {};
+      const { checked, retainedWork, savedRequest, wireBody, retainsCommitment } = admitted.get(request) ?? {};
       if (typeof checked?.reserve !== 'function') return refuse('peer_expired', 408);
       const assertCurrent = () => {
         const code = lapse(request);
         if (code !== null) return refuse(code, 408);
       };
-      const current = { body: checked.body, retainsCommitment, recoverPending: checked.recoverPending, reserve: () => { assertCurrent(); return checked.reserve(); } };
+      const current = { body: checked.body, wireBody, retainsCommitment, recoverPending: checked.recoverPending, reserve: () => { assertCurrent(); return checked.reserve(); } };
       if (request.path === DACS_SELLER_HTTP_PATHS.payments && openedHere.has(request)) {
         current.recoverPending = inspection => {
           if (inspection === null) return null;
@@ -342,7 +356,7 @@ export function wireAuthenticator(wire, agent) {
         };
       }
       const effect = await wire.reservations.reserveCoordinated({ checked: current, payload: request, route: request.path,
-        operationId: wireOperationId(request), keepProfile: request.profile, retainedWork, answersCompletedAtCapacity: Object.hasOwn(SELLER_EFFECT_ROUTES, request.path),
+        operationId: wireOperationId(request), keepProfile: request.profile, savedRequest, retainedWork, answersCompletedAtCapacity: Object.hasOwn(SELLER_EFFECT_ROUTES, request.path),
         paymentTx: request.path === DACS_SELLER_HTTP_PATHS.payments ? paymentTxHash(checked.body.txHash) : null });
       if (effect.state === 'completed') {
         // A completed answer given at capacity skipped the journal's reservation, which is where an expired request is refused.
@@ -397,11 +411,12 @@ export function wireAuthenticator(wire, agent) {
     encode: admitAnswerText,
     open: async (input) => {
       let opened = null;
-      const { checked, body, readbackOnly, recheck, retainedWork, delegation } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; openedHere.add(request); input.onOpened(request); } });
+      const { checked, body, readbackOnly, recheck, retainedWork, delegation, savedRequest } = await admitWireRoute(wire, agent, limits, { ...input, onOpened: (request) => { opened = request; openedHere.add(request); input.onOpened(request); } });
+      const wireBody = input.path === DACS_SELLER_HTTP_PATHS.payments && delegation === null ? Buffer.from(input.rawBody).toString('utf8') : undefined;
       // The wire verified the Agreement and commitment. Check that the order still has both under the operation mutex.
       const retainsCommitment = opened.path === DACS_SELLER_HTTP_PATHS.payments
         ? () => agent.continuationEvidenceOf(opened.jobId) !== null : undefined;
-      admitted.set(opened, { checked, retainedWork, retainsCommitment });
+      admitted.set(opened, { checked, retainedWork, savedRequest, wireBody, retainsCommitment });
       const assertLive = () => { const code = lapse(opened); if (code !== null) throw new SellerTransportError(code, 408); };
       return { body, read: isReadRoute(input.path), readbackOnly: () => readbackOnly || expired(opened), recheck, assertLive, delegation };
     },

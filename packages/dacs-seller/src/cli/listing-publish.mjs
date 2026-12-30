@@ -1,3 +1,4 @@
+import { assertNoSessionNonce } from '../dacs/listing.mjs';
 // `dacs-seller listing publish`: publishes the seller's Listing once and reports it. A new Listing goes through five stage
 // files, each published before it is used: the intent (version, terms, times and the presentation message), the presentation
 // signature, the draft, the Listing signature and, only after an authenticated finalized readback, the published Listing. A
@@ -9,7 +10,8 @@
 // stage 5 it reads the Listing back and reports it; with no stage and the Listing already on chain it adopts it. After the report
 // it posts the unsigned Directory hint (directory-hint.mjs) when seller.json names a Directory, and reports the hint's outcome
 // without changing the command's.
-import { canonicalize, contentHash, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
+import { DEMOS_CCI_RESPONSE_LIMITS, DacsError, canonicalize, contentHash, listingAddress, ownCredentialClaims, readListedSocialLinks, sha256Hex } from '@kynesyslabs/dacs';
+import { fetchBoundedJson } from '../util/http.mjs';
 import { networkIdentityRecord, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { WireError, isPublicEndpoint } from '@kynesyslabs/dacs/wire';
 import { addressForClaim } from '../dacs/demos-claims.mjs';
@@ -49,6 +51,11 @@ const NOT_SENT_DETAILS = new Set(['not-sent', 'confirmation-unknown', 'confirmat
 const NOT_SENT_TEXT = 'This Listing was not sent, and no later run sends it. Set a new listingId in seller.json, then run the command again.\n';
 const NOT_SENT_HELD_TEXT = 'This Listing was not sent, and no later run sends it. The wallet stays held by the unsent write; a new listingId cannot be published while it holds the wallet.\n';
 const NOT_SENT_UNKNOWN_TEXT = 'This Listing was not sent, and no later run sends it. Whether a retained write still holds the wallet could not be read; run dacs-seller status before publishing a new listingId.\n';
+// What the command prints for a stored attempt whose Listing would not fit one storage CREATE once signed.
+const attemptTooLargeText = ({ signedBytes, limitBytes }, signed) => `This stored Listing is ${signedBytes} bytes with its signature, over the ${limitBytes} bytes one storage CREATE carries. `
+  + (signed ? 'Its signature is saved locally. This run will not sign it or send a storage CREATE again. '
+    : 'It was not sent, and no later run signs or sends it. ')
+  + 'Shorten its text and set a new listingId in seller.json, then run the command again.';
 
 // The artifact anchor's operation ID of a wallet CREATE at `logicalAddress` for `claim` on the approved TP-1 chain, the only
 // chain the seller's wallet and the passive reader accept.
@@ -64,6 +71,34 @@ async function laneHoldsListingCreate(dataDirectory, claim, listingId) {
   return records.some((record) => operations.has(record.operationId));
 }
 
+// Read the seller's current claims for new attempts and unsigned intents.
+async function chosenClaims({ endpoint, fetchImpl }, claim, chosen = []) {
+  if (!chosen.length) return [];
+  const address = addressForClaim(claim), account = address.slice(2);
+  let record, claims;
+  try {
+    record = await fetchBoundedJson(endpoint, {
+      fetchImpl, method: 'POST', expectedOrigin: new URL(endpoint).origin, timeoutMs: 10000, maxBytes: DEMOS_CCI_RESPONSE_LIMITS.maxEncodedBytes,
+      headers: { identity: 'ed25519:', signature: '', timestamp: '' },
+      body: { method: 'gcr_routine', params: [{ method: 'getIdentities', params: [address] }] },
+    });
+    if (record?.result !== 200 || !Object.hasOwn(record, 'response')) throw new TypeError('incomplete account record');
+  } catch (cause) { throw new SellerConfigError('own_credentials_unavailable', 'ownCredentials', cause); }
+  try {
+    claims = ownCredentialClaims({ account, record, chosen });
+  } catch (cause) {
+    const error = new SellerConfigError('own_credentials_unavailable', 'ownCredentials', cause);
+    if (cause instanceof DacsError && cause.code === 'identity.cci_claim_conflict') error.reason = cause.message;
+    throw error;
+  }
+  if (readListedSocialLinks(account, record) === null) throw new SellerConfigError('own_credentials_unavailable', 'ownCredentials');
+  if (claims.length !== chosen.length) throw new SellerConfigError('own_credential_not_found', 'ownCredentials');
+  return claims;
+}
+
+// True when `bundle` shows the credentials seller.json chooses. A link that changed since the claims were stored makes no difference.
+const sameChoice = (bundle, { ownCredentials = [] }) => canonicalize(bundle.claims.slice(1).map(({ ref }) => ref)) === canonicalize(ownCredentials);
+
 // True when `listing` has the seller `claim` and the terms the config gives at that version; a Listing the kit would not build differs.
 async function sameTerms(listing, config, claim) {
   let fromListing;
@@ -71,8 +106,9 @@ async function sameTerms(listing, config, claim) {
     if (error?.code === 'listing_terms_unrecognized') return false;
     throw error;
   }
-  const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes });
-  return canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
+  const expectedSizeBytes = await resolveServiceReportSize(config, claim, listing.listingVersion, { expectedSizeBytes: fromListing.expectedSizeBytes, identity: listing.seller.identity });
+  return sameChoice(listing.seller.identity, config) &&
+    canonicalize(fromListing) === canonicalize(listingTermsFromConfig(config, claim, listing.listingVersion, expectedSizeBytes));
 }
 
 /**
@@ -124,12 +160,30 @@ async function adoptOrPublishListing(run) {
   return published;
 }
 
+// Refuses listing_too_large, with the hint to use a new listingId, for a stored, unfinished attempt whose Listing would not fit
+// one storage CREATE once signed: its terms are stored, so a shorter text cannot continue it. Any other fault is left to its step.
+async function assertAttemptFitsStorage([intent, , stored, signed], credentialAges) {
+  try {
+    await assertListingFitsStorage(stored?.draft ?? intentDraft(intent, identityBundleAtSignedSize(intent.unsignedIdentityBundle), credentialAges));
+  } catch (error) {
+    if (error?.code !== 'listing_too_large') return;
+    error.details.hint = 'publish-with-new-listing-id';
+    error.message = attemptTooLargeText(error.details, signed);
+    throw error;
+  }
+}
+
 // Refuses a stored, unfinished attempt that this key and seller.json cannot continue: seller_key_claim_mismatch for an intent of
-// another seller, and listing_terms_differ_from_attempt for one whose terms seller.json no longer gives. The attempt is kept.
-async function assertSameAttempt([intent], config, claim) {
+// another seller, a session nonce in the identity, an oversized Listing or a change in terms. The attempt is kept.
+async function assertSameAttempt(stages, { config, claim, connection }) {
+  const [intent] = stages;
   if (intent.terms.seller !== claim) throw listingRefusal('seller_key_claim_mismatch');
+  assertNoSessionNonce(intent.unsignedIdentityBundle);
+  await assertAttemptFitsStorage(stages, config.credentialAges);
   const expectedSizeBytes = await resolveServiceReportSize(config, claim, intent.listingVersion);
-  if (canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
+  if (!sameChoice(intent.unsignedIdentityBundle, config) ||
+      (stages.length === 1 && canonicalize(intent.unsignedIdentityBundle.claims.slice(1)) !== canonicalize(await chosenClaims(connection, claim, config.ownCredentials))) ||
+      canonicalize(intent.terms) !== canonicalize(listingTermsFromConfig(config, claim, intent.listingVersion, expectedSizeBytes))) {
     throw listingRefusal('listing_terms_differ_from_attempt');
   }
 }
@@ -140,9 +194,9 @@ const intentDraft = ({ terms, listingVersion, notBefore, notAfter }, identityBun
 // Publishes stage 1 of a new Listing at `version`: one clock reading gives the presentation time and the validity, and the
 // unsigned identity bundle and its presentation message are built from it. Nothing is signed. A Listing too large to store
 // once signed is refused listing_too_large before stage 1, so no attempt is left that a shortened seller.json would differ from.
-async function publishIntent({ dataDirectory, config, claim }, terms, version) {
+async function publishIntent({ dataDirectory, config, claim, claims }, terms, version) {
   const { listingId } = config.listing, presentedAt = Date.now(), notBefore = presentedAt - NOT_BEFORE_LEAD_MS;
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), presentedAt, sessionSeed: `dacs-seller-listing:${listingId}:${version}` });
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: addressForClaim(claim), claims, presentedAt });
   const intent = { listingVersion: version, terms, presentedAt, notBefore, notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message };
   const draft = buildListingDraft({ ...terms, identityBundle: identityBundleAtSignedSize(bundle), listingVersion: version, notBefore, notAfter: intent.notAfter });
   await assertListingFitsStorage(draft);
@@ -223,7 +277,7 @@ async function publishStoredStages(run, effects) {
     earlyPublicationRunning(dataDirectory);
     const presentationSignature = await effects.signPresentation(intent);
     const identityBundle = attachIdentityPresentation({ bundle: intent.unsignedIdentityBundle, bundleHash: intent.bundleHash }, presentationSignature);
-    const draft = intentDraft(intent, identityBundle);
+    const draft = intentDraft(intent, identityBundle, config.credentialAges);
     if (!purchaseSupport(draft).supported) throw new SellerConfigError('seller_config_invalid', 'listing');
     await publishListingStage(dataDirectory, listingId, 3, { draft });
   }
@@ -281,12 +335,12 @@ async function settlePublication(run) {
   const published = stages.find((record) => record.stage === PUBLISHED_STAGE);
   if (published === undefined) {
     if (stages.length > 0) {
-      await assertSameAttempt(stages, config, claim);
+      await assertSameAttempt(stages, run);
       await assertPinCapacity(dataDirectory);
       return resumePublication(run, stages[0].listingVersion, await publicationEvidence(run));
     }
     if (laneHoldsCreate) throw listingRefusal('listing_records_disagree');
-    return adoptOrPublishListing(run);
+    return adoptOrPublishListing({ ...run, claims: await chosenClaims(run.connection, claim, config.ownCredentials) });
   }
   if (!(await sameTerms(published.listing, config, claim))) throw listingRefusal('listing_already_published');
   await authenticatedListingReadback({ reader, logicalAddress: published.logicalAddress, listing: published.listing,
@@ -312,6 +366,10 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
   stdout.write(`${JSON.stringify(stampEvidence(line))}\n`);
 }
 
+function listingPublishReport(published) {
+  return `listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n`;
+}
+
 /**
  * Publishes the Listing seller.json in `dataDirectory` describes, or confirms or adopts the one already published, and writes
  * `listing: <logical address>` and `version: <listing version>` to `stdout`. If another job's commitment is pending, it reports
@@ -329,7 +387,7 @@ async function reportDirectoryHint(stdout, { directoryOrigin, listing }, claim, 
  * `readDeploymentEvidence`. `fetchImpl` is the node connection's fetch; `historyScanner` replaces the keyless history scanner.
  * Throws, among others, kit_operation_guard_off, runtime_unsupported, SellerConfigError refusals (assertTp1ListingTerms'
  * included), transport_mismatch, seller_state_locked, seller_identity_unavailable, seller_key_*, listing_records_disagree,
- * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_evidence_unavailable,
+ * listing_already_published, listing_terms_differ_from_attempt, listing_pin_capacity, listing_too_large, listing_identity_session_nonce, listing_evidence_unavailable,
  * listing_evidence_invalid, deployment_unqualified, listing_publication_unconfirmed{detail}, listing_publication_unresolved
  * (detail history-unavailable, broadcast-not-accepted, not-sent, confirmation-unknown or confirmation-not-usable; the last three
  * after it wrote to `stdout` that the Listing was not sent and either needs a new listingId when the wallet is free, that the
@@ -366,11 +424,12 @@ export async function runListingPublish({ dataDirectory, stdout, identity, autho
     if (error?.code === 'listing_publication_unresolved' && NOT_SENT_DETAILS.has(error.detail)) {
       stdout.write(notSentWallet === 'free' ? NOT_SENT_TEXT : notSentWallet === 'held' ? NOT_SENT_HELD_TEXT : NOT_SENT_UNKNOWN_TEXT);
     }
+    if (error?.code === 'listing_too_large' && error.details.hint !== undefined) stdout.write(`${error.message}\n`);
     throw error;
   } finally {
     // A close that throws skips the release: the lock stays until this process exits.
     try { await reader?.close(); lock?.release(); } finally { for (const signal of STOP_SIGNALS) process.off(signal, requestStop); }
   }
-  stdout.write(`listing: ${published.logicalAddress}\nversion: ${published.listingVersion}\n`);
+  stdout.write(listingPublishReport(published));
   if (config.directoryOrigin !== null) await reportDirectoryHint(stdout, config, claim, published);
 }

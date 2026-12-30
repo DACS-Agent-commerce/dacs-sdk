@@ -41,9 +41,9 @@ const UNFINISHED_PAYMENTS = [
   [SENT_AND_UNREAD,['aborted-by-other', 'finalised'], [false, true], async (w, first, claim) => {
     w.faults.broadcast.push('drop');
     const held = await claim();
-    assert.deepEqual([held.status, held.readback], ['held', 'indeterminate'], JSON.stringify(held));
+    assert.deepEqual([held.status, held.reason], ['held', 'payment_evidence_pending'], JSON.stringify(held));
     const session = savedSession(w.dataDirectory, first.jobId);
-    assert.deepEqual([session.stage, session.nativeEvidenceWork.anchorOutcome], ['native-payment-evidence-held', 'sent']);
+    assert.deepEqual([session.stage, session.nativeEvidenceWork.anchorOutcome], ['delivery-ready', 'sent']);
   }],
   ['its verified payment has no evidence yet', ['aborted-by-other'], [true], async (w, first, claim) => {
     w.faults.sign.push('throw-evidence');
@@ -58,7 +58,8 @@ const UNFINISHED_PAYMENTS = [
   }],
   ['its delivery is unsubmitted', ['finalised'], [true], async (w, first, claim) => {
     w.faults.deliverySubmit.push('fail');
-    assert.equal((await claim()).error, 'seller_unavailable');
+    const { status, delivery } = await claim();
+    assert.deepEqual([status, delivery?.status], ['payment-evidenced', 'held'], delivery?.reason);
   }],
 ];
 

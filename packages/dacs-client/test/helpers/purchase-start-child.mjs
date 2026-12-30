@@ -1,0 +1,84 @@
+import { registerHooks } from 'node:module';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { writeSync } from 'node:fs';
+import Database from 'better-sqlite3';
+
+const [, , side, root, pause] = process.argv;
+// Change the continuation list only in the startup readers. All store writers retain their shipped profile.
+registerHooks({ resolve(name, context, next) {
+  if (name !== '@kynesyslabs/dacs/wire' || !/\/(buyer-start|seller-start|seller-state-lock|durable-journal)\.mjs$/.test(context.parentURL)) return next(name, context);
+  const kept = side === 'lock' ? "['TP-2']" : '[]';
+  const source = `export * from '${next(name, context).url}'; export const TP1_PROFILE_REVISIONS = Object.freeze(${kept});`;
+  return { shortCircuit: true, url: 'data:text/javascript,' + encodeURIComponent(source) };
+} });
+
+if (side === 'lock') {
+  const { acquireSellerStateLock } = await import('../../../dacs-seller/src/devnet-demo/seller-state-lock.mjs');
+  const { createSellerDurableState } = await import('../../../dacs-seller/src/dacs/seller-durable-state.mjs');
+  const { contentHash, sha256Hex } = await import('@kynesyslabs/dacs');
+  const { seller } = await import('../../../dacs-seller/test/helpers/protocol-fixture.mjs');
+  const mode = process.argv[4], revision = process.argv[5];
+  if (mode === 'hold') {
+    const { mkdirSync } = await import('node:fs');
+    const { generateCanonicalJobId } = await import('@kynesyslabs/dacs');
+    const { createSellerTransportStore, sellerStoreInternals } = await import('../../../dacs-seller/src/dacs/seller-transport-auth.mjs');
+    const { FIXTURE_PROFILE } = await import('../../../dacs-seller/test/helpers/wire-authority-fixture.mjs');
+    await acquireSellerStateLock(root);
+    const job = generateCanonicalJobId();
+    const durable = await createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
+      listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+    mkdirSync(join(root, 'transport'), { recursive: true, mode: 0o700 });
+    const store = createSellerTransportStore({ path: join(root, 'transport/transport.sqlite') });
+    const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
+    try { transaction(() => keepPurchaseProfileWithin(job, { ...FIXTURE_PROFILE, revision })); } finally { store.close(); }
+    await durable.withJob(job, () => {
+      const bytes = Buffer.from('TEST-proposal-' + job);
+      durable.signOnce('signature:' + sha256Hex(bytes), bytes, () => {
+        writeSync(1, 'locked');
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+      });
+    });
+  } else {
+    try {
+      const lock = await acquireSellerStateLock(root);
+      const durable = await createSellerDurableState({ dir: join(root, 'seller'), integritySigner: { claim: seller.claim, sign: seller.signBytes },
+        listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+      try { if (mode === 'take') durable.releaseStaleLocks(); }
+      finally { durable.close(); lock.release(); }
+    } catch (error) {
+      if (error.code !== 'previous_purchase_open') throw error;
+      writeSync(2, error.message + '\n');
+      process.exitCode = 1;
+    }
+  }
+} else if (side === 'profiles') {
+  const { checkSellerStart } = await import('../../../dacs-seller/src/dacs/seller-start.mjs');
+  try { checkSellerStart(root, process.argv.slice(4)); }
+  catch (error) {
+    if (error.code !== 'previous_purchase_open') throw error;
+    writeSync(2, error.message + '\n');
+    process.exitCode = 1;
+  }
+} else if (pause) {
+  const prototype = (side === 'buyer' ? DatabaseSync : Database).prototype;
+  const prepare = prototype.prepare;
+  prototype.prepare = function (sql, ...args) {
+    const statement = prepare.call(this, sql, ...args);
+    if (/FROM (operations|kit_purchase_profiles)/.test(sql)) {
+      writeSync(1, 'reading');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    }
+    return statement;
+  };
+}
+
+if (side === 'seller') {
+  const { main } = await import('../../../dacs-seller/src/cli/main.mjs');
+  process.exitCode = await main(['start', '--data-dir', root]);
+} else if (side === 'buyer') {
+  const { runTestnetBuy } = await import('../../../../scripts/testnet-buy.mjs');
+  process.exitCode = await runTestnetBuy({ argv: ['readback', '--state-dir', root, '--rpc', 'TEST', '--transport-authority', 'TEST',
+    '--seller-enrollment-file', join(root, 'enrollment'), '--keystore', join(root, 'unused'), '--buyer-address', 'TEST', '--purchase-policy', join(root, 'unused'), '--result', root + '.result'],
+  io: { stdin: { isTTY: true }, stdout: { isTTY: true, write: text => process.stdout.write(text) } } });
+}

@@ -72,7 +72,7 @@ async function prepare(w, kind, number = 1) {
       if (message === run.fail && run.failures-- > 0) throw new Error('test read');
       if (w.takes.length > before && message === run.lateFailure) throw new Error('test fresh read');
     }
-    return { result: 200, response: answers[message] };
+    return { result: 200, response: (entered && run.answers?.[message]) || answers[message] };
   };
   const source = { journal, pins, nativeTransferRefused: async () => null, inspectWalletNonceLane: async () => null,
     observeBinding: async () => ({}), readRpc: (_path, body) => read(body), rpc: read };
@@ -158,6 +158,23 @@ for (const kind of ['CREATE', 'payment']) for (const message of reads) {
 }
 
 for (const kind of ['CREATE', 'payment']) {
+  test(kind + ' signs once with finite fees', async t => {
+    const w = wallet(t), run = await prepare(w, kind);
+    run.answers = { getNetworkParameters: { networkFee: 2, rpcFee: 0 } };
+    assert.deepEqual(await run.send(), { success: true });
+    assert.deepEqual(w.effects, ['signature', 'confirm', 'send']);
+  });
+
+  // JSON.parse reads 1e999 as Infinity.
+  for (const [name, fees] of [['NaN', { networkFee: NaN, rpcFee: 0 }], ['infinite', JSON.parse('{"networkFee":1,"rpcFee":1e999}')]]) {
+    test(kind + ' refuses a fee answer that is ' + name + ' before the key', async t => {
+      const w = wallet(t), run = await prepare(w, kind), before = await w.journal.entries();
+      run.answers = { getNetworkParameters: fees };
+      assert.equal((await run.send()).error.code, 'paid_approval_not_taken');
+      assert.deepEqual([w.takes, w.effects, await w.journal.entries()], [[], [], before]);
+    });
+  }
+
   test(kind + ' closes only its own failed fresh head read and a new request can use the wallet', async t => {
     const w = wallet(t), run = await prepare(w, kind);
     run.lateFailure = 'getLastBlockNumber';

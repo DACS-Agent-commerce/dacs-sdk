@@ -25,6 +25,9 @@ import { hostBuyer } from './helpers/host-context-client.mjs';
 import * as core from '@kynesyslabs/dacs';
 import {sellerApi as seller}from './helpers/seller-internal-api.mjs';
 import { createDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
+import { journalStore, reserveEffect } from '../../../dist/wire/journal.js';
+import { completeWireEffect } from '@kynesyslabs/dacs/wire';
+import { sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { KIT_TP1_VET_MODE } from '../src/host.mjs';
 import { createNativeDemDeliveryCapability, deadRefusedCreate, isDeadRefusedCreate, provenUnsignedAbsence } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
@@ -800,7 +803,7 @@ async function world(t, { guardedDelivery = true, deliveryJournal = false, buyer
   const overtakeWallet = () => node.create(sellerKey, { logicalAddress: 'dacs4:TEST-other-write', artifact: { TEST: 'another write of the seller wallet' }, artifactKind: 'TEST-other' });
   // The running host agent's own view of a job's session, read with the host still serving.
   const liveDurableSession = (jobId) => hostAgent.durableSessionOf(jobId);
-  return { node, effects, faults, hostFetch, purchase, restart, restartWallet, passConfirmationWait, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
+  return { wire: () => hostWire, node, effects, faults, hostFetch, purchase, restart, restartWallet, passConfirmationWait, replaceWallet, replaceDeliveryWallet, openDeliveryJournal, overtakeWallet, deliveryWallet: () => deliveryJournalWallet, retainedSession, liveDurableSession, crashMidClaim, cutClaim, endFinishCut, beforeRetry: retrySeam.beforeRetry, startShipped, evidenceConsumer, openJournal, walletJournal: () => journal,
     host: () => host, capabilities, dataDirectory, loseJobLock, contestSettlementOf, createsAt, signedCreate, writtenAt, sellerKey, buyerKey, listing, rails, otherRail: () => railSteward().railAuthority(), agentFor, signedClaim, refreshPayment, wireState, advance, editRetainedSession,
     unguardedCapability: () => deliveryCapability(false), useGuardedDelivery: (guarded) => { guardedStart = guarded; },
     useDeliveryJournal: (on) => { journalInUse = on; } };
@@ -4372,6 +4375,20 @@ test('a default host frees the units of a purchase that stopped after its propos
   w.advance(2 * MARGIN_MS);
   await w.restart();
   assert.equal(allocationOf(w, p.jobId), 'released');
+});
+
+test('a final payment answer alone cannot end an older proposal as abandoned', async t => {
+  const w = await world(t, { contextSessionState: null }), p = await w.purchase({ commit: false });
+  // An older local snapshot only remembers the proposal. The wire journal still has the final payment.
+  const { journal, store } = w.wire();
+  const target = { jobId: p.jobId, seller: w.sellerKey.claim, path: DACS_SELLER_HTTP_PATHS.payments };
+  const effect = reserveEffect(journalStore(journal), { ...target, key: core.contentHash({ target }),
+    binding: core.contentHash(target), requestHash: core.contentHash({ jobId: p.jobId }) });
+  completeWireEffect(journal, effect, { status: 200, text: JSON.stringify({ status: 'delivered' }) });
+  assert.equal(w.wireState(p).state, 'completed');
+  w.advance(p.agreement.terms.deadline - NOW + ABANDONED_PURCHASE_MS);
+  assert.deepEqual(sellerStoreInternals(store).terminalSession(p.jobId, DACS_SELLER_HTTP_PATHS.payments), { terminal: false, state: null });
+  assert.equal(allocationOf(w, p.jobId), 'live');
 });
 
 test('a default host keeps the units of a committed, unpaid purchase long past its Agreement deadline, and a payment made before the deadline is still accepted when claimed late', async (t) => {

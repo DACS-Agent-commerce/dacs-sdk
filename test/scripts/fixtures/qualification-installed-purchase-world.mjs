@@ -168,7 +168,7 @@ export async function startInstalledPurchaseWorld(options) {
     const configPath = join(directory, "config"), chainRpcOrigin = new URL(node.expected.endpoint).origin;
     const directoryOrigin = "https://directory.example.invalid";
     write(configPath, JSON.stringify({ buyerKeystorePath, buyerAddress, buyerPassphraseFd: "3", durableStoreDir, chainRpcOrigin,
-      directoryOrigin, publicOrigin: buyerPublicOrigin, listingId, trustedNode: node.trustedNode, buyerMandateCapOs: "100000000000" }));
+      directoryOrigin, publicOrigin: buyerPublicOrigin, listingId, trustedNode: node.trustedNode, buyerMandateCapOs: "100000000000", paymentInclusionMarginMs: 180_000 }));
     const checkpoint = () => {
       if (fresh && (node.applied.size || node.broadcasts.length || seller.events.challenge || readdirSync(durableStoreDir).length)) {
         throw Error("fixture_not_fresh");

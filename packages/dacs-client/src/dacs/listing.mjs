@@ -5,12 +5,15 @@
 // CORE CF-1 / CF-2 / SIG-1 and DACS-1 Listing reader. Implementation imports
 // resolve to this repository's SDK workspace; no historical demo is authority.
 import { canonicalize, contentHash, sha256Hex, listingAddress, baseUnits, canonicalizeDecimal, stripSignature } from '@kynesyslabs/dacs/canonical';
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { evaluateRailAvailabilitySelection } from '@kynesyslabs/dacs/registry';
 import {
   signedBytes,
-  identityBundleHash,
   isIdentityBundle,
-  isListingDraft,
+  hasListingDraftShape,
+  listingEnvelopeShapeRefusal,
+  LISTING_SIZE_LIMIT_OCTETS,
+  oversizedListingOctets,
   DACS_STANDARD_PIN,
   VERSION as DACS_SDK_VERSION,
 } from '@kynesyslabs/dacs/listing/read-only';
@@ -18,6 +21,7 @@ import { addressForClaim, claimForAddress, decodeSignature } from '../signatures
 import { OS_INTEGER, OS_VERIFIABLE_MAX } from './chain.mjs';
 import { DEM_RAIL, verifyComponent } from './listing-read-only.mjs';
 import { purchaseActionsAdmitted } from '../public-admission.mjs';
+import { OperationError } from '../client-errors.mjs';
 
 export { DEM_RAIL, verifyComponent, validateListing } from './listing-read-only.mjs';
 
@@ -40,44 +44,76 @@ export const DEM_RAIL_RECORD = Object.freeze({
 });
 
 const LISTING_SEPARATOR = 'dacs-listing:v1:';
-const PRESENTATION_SEPARATOR = 'dacs-bundle-presentation:v1:';
 const SESSION_NONCE = /^[0-9a-f]{64}$/;
 
 export function utf8(bytes) {
   return Buffer.from(bytes).toString('utf8');
 }
 
+// A session nonce belongs to a session, and a Listing to none (DACS-1 §6.3.2), so a draft to sign has none in its seller's identity.
+function assertNoSessionNonce(draft) {
+  if (draft?.seller?.identity?.sessionNonce !== undefined) throw new OperationError('listing_identity_session_nonce', 'A Listing\'s identity must not carry a session nonce.');
+}
+
 // Wallets sign raw UTF-8 messages; DACS signed_bytes are UTF-8(separator || hex hash),
-// so the wallet message is exactly that string.
+// so the wallet message is exactly that string. A draft that attachListingSignature
+// refuses for its size or shape has no message.
 export function listingSigningMessage(draft) {
+  assertListingDraft(draft);
   return utf8(signedBytes(LISTING_SEPARATOR, contentHash(draft)));
 }
 
-/** Whether `value` is a whole signed Listing. It says nothing about who signed it or whether its signature verifies. */
+// A `signature` that `draft` already has is left out, because signing replaces it.
+function assertListingDraft(draft) {
+  assertNoSessionNonce(draft);
+  const unsigned = { ...draft };
+  delete unsigned.signature;
+  if (!hasListingDraftShape(unsigned)) throw new Error('the pinned SDK rejected this listing draft');
+  const bytes = oversizedListingOctets(unsigned);
+  if (bytes === null) return;
+  throw new Error(`the Listing draft has ${bytes} canonical bytes without its signature, over the ${LISTING_SIZE_LIMIT_OCTETS} bytes of DACS-1 §6.3.4; `
+    + 'shorten its text, or publish the long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash');
+}
+
+/** Whether `value` is a whole signed Listing, of any size. It says nothing about who signed it or whether its signature verifies. */
 export function isSignedListing(value) {
-  const { signature, ...draft } = value ?? {};
-  return typeof signature?.value === 'string' && isListingDraft(draft);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const draft = { ...value };
+  if (listingEnvelopeShapeRefusal(draft) !== null) return false;
+  delete draft.signature;
+  return hasListingDraftShape(draft);
+}
+
+function identityPresentationInput(bundle) {
+  const input = signingBytesFor(bundle, 'IdentityBundle', (draft) => isIdentityBundle({
+    ...draft, presentation: { kind: 'per-claim', signatures: [{ ref: draft.presentedBy, signature: PLACEHOLDER_SIGNATURE_VALUE }] },
+  }));
+  if (!input.ok) throw new Error(`the identity bundle cannot be signed (${input.error.code})`);
+  return input.value;
 }
 
 /**
  * Builds the unsigned identity bundle `address` presents to the seller, with its hash and the wallet message that signs it.
  * `sessionNonce` is the nonce of the seller's challenge; the client derives none. Throws TypeError unless it is 64 lowercase hex.
+ * `claims` are further claims to show; they stand after the presenting identity.
  */
-export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce }) {
+export function buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce, claims = [] }) {
   if (typeof sessionNonce !== 'string' || !SESSION_NONCE.test(sessionNonce)) throw new TypeError('the session nonce must be the seller challenge nonce: 64 lowercase hex');
   const claim = claimForAddress(address);
-  const bundle = { bundleVersion: '1', presentedBy: claim, presentedAt, sessionNonce, claims: [{ ref: claim }] };
-  const bundleHash = sha256Hex(canonicalize(bundle));
-  return { bundle, bundleHash, message: utf8(signedBytes(PRESENTATION_SEPARATOR, bundleHash)) };
+  const bundle = { bundleVersion: '1', presentedBy: claim, presentedAt, sessionNonce, claims: [{ ref: claim }, ...claims] };
+  const { recordHash: bundleHash, bytes } = identityPresentationInput(bundle);
+  return { bundle, bundleHash, message: utf8(bytes) };
 }
 
 export function attachIdentityPresentation({ bundle, bundleHash }, walletSignature) {
   const value = decodeSignature(walletSignature).toString('base64url');
-  const signed = { ...structuredClone(bundle), presentation: { kind: 'per-claim', signatures: [{ ref: bundle.presentedBy, signature: value }] } };
-  if (!isIdentityBundle(signed) || identityBundleHash(signed) !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
+  const copy = structuredClone(bundle);
+  const signed = { ...copy, presentation: { kind: 'per-claim', signatures: [{ ref: copy.presentedBy, signature: value }] } };
+  const input = signingBytesFor(signed, 'IdentityBundle', isIdentityBundle);
+  if (!input.ok || input.value.recordHash !== bundleHash) throw new Error('identity bundle does not preserve its signed scope');
   const ok = verifyComponent({
-    signedBytes: signedBytes(PRESENTATION_SEPARATOR, bundleHash),
-    signature: { algorithm: 'ed25519', signer: bundle.presentedBy, value },
+    signedBytes: input.value.bytes,
+    signature: { algorithm: 'ed25519', signer: input.value.record.presentedBy, value },
   });
   if (!ok) throw new Error('identity presentation signature does not verify for the agent wallet');
   return signed;
@@ -148,11 +184,12 @@ export function buildListingDraft({
     terms: { deadlineSecAfterCommit, cancellationPolicy: 'pre-commit', transcriptDisclosurePolicy: 'encrypted-anchored-recommended' },
     validity: notAfter === undefined ? { notBefore } : { notBefore, notAfter },
   };
-  if (!isListingDraft(draft)) throw new Error('the pinned SDK rejected this listing draft');
+  assertListingDraft(draft);
   return draft;
 }
 
 export function attachListingSignature(draft, walletSignature) {
+  assertListingDraft(draft);
   const signer = draft.seller.identity.presentedBy;
   const value = decodeSignature(walletSignature).toString('base64url');
   const listing = { ...structuredClone(draft), signature: { algorithm: 'ed25519', signer, value } };

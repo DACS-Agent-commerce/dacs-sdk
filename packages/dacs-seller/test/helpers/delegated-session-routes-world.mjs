@@ -11,7 +11,7 @@ import { listingPin } from '../../src/dacs/purchase-protocol.mjs';
 import { sellerContextScopeHash } from '../../src/dacs/seller-transport-auth.mjs';
 import { LIFETIME_MS, buyer, delegatedHostWorld, jobOf, withDatabase } from './delegated-custody-fixture.mjs';
 import { fetchAsHost } from './listener-host.mjs';
-import { FIXTURE_PROFILE } from './wire-authority-fixture.mjs';
+import { TEST_BINDING } from './agent-signing.mjs';
 
 export { LIFETIME_MS, buyer, jobOf };
 export const BEGIN_PATH = '/dacs/v1/sessions/begin';
@@ -38,8 +38,9 @@ const contextHashOf = (challenge) => { try { return sellerContextScopeHash(chall
  * `faults.after[name]` run around a recorded call and may throw; a value `faults.after[name]` returns replaces the result, and for
  * the last two, `faults.before[name]` may return a promise the call waits for. `stores` holds each start's unwrapped session
  * store, and `running()` the started host. `hostWrap` adds wraps of delegatedHostWorld's own (`bootstrap`, `handlerOptions`).
+ * Each start gives the host `maxStartsPerHour`.
  */
-export async function beginWorld(t, hostWrap = {}) {
+export async function beginWorld(t, hostWrap = {}, maxStartsPerHour = 12, { twoSided = false } = {}) {
   const calls = [], faults = { before: {}, after: {} }, stores = [];
   const recorded = (name, run) => (input) => {
     calls.push({ name, input });
@@ -60,7 +61,7 @@ export async function beginWorld(t, hostWrap = {}) {
     custody: (custody) => ({ ...custody, sessions: Object.freeze({ ...custody.sessions, begin: recorded('sessions.begin', custody.sessions.begin) }) }),
     store: (store) => { stores.push(store); return recordedMembers(store); },
     capabilities: recordedMembers,
-    routeOptions: (options) => ({ ...options,
+    routeOptions: (options) => ({ ...options, ...(twoSided ? { twoSided } : {}),
       internals: Object.freeze({ ...options.internals, signDelegatedRequest: recorded('signDelegatedRequest', options.internals.signDelegatedRequest) }),
       context: { ...options.context, challengeOnWire: recordedAsync('challengeOnWire', options.context.challengeOnWire) },
       wire: Object.freeze({ ...options.wire, bootstrap: Object.freeze({ ...options.wire.bootstrap, enter: recorded('enter', options.wire.bootstrap.enter) }) }) }),
@@ -76,7 +77,7 @@ export async function beginWorld(t, hostWrap = {}) {
   const listing = host.options.listing, seller = listing.seller.identity.presentedBy;
   const fetch = fetchAsHost();
   let running = null;
-  const start = async (options = {}) => { running = await host.start({ signer, ...options }); return running; };
+  const start = async (options = {}) => { running = await host.start({ signer, maxStartsPerHour, ...options }); return running; };
   const lease = () => host.captured.at(-1).hostLease;
   const count = (name) => calls.filter((call) => call.name === name).length;
   return {
@@ -116,7 +117,7 @@ export async function beginWorld(t, hostWrap = {}) {
      */
     delegation: ({ claim, jobId = jobOf(1), actor = buyer, lifetimeMs = LIFETIME_MS, payload = {}, signWith = actor }) => {
       const signed = edited({ version: '1', kind: 'seller-session-delegation', buyer: actor.claim, sessionPublicKey: claim.split(':').at(-1), seller,
-        listingPin: listingPin(listing), jobId, notBefore: host.clock.time - 1000, expiresAt: host.clock.time + lifetimeMs, profile: FIXTURE_PROFILE }, payload);
+        listingPin: listingPin(listing), jobId, notBefore: host.clock.time - 1000, expiresAt: host.clock.time + lifetimeMs, profile: TEST_BINDING.profile }, payload);
       return { payload: signed, signature: signWith.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(signed), 'utf8')).toString('base64url') };
     },
     /** The identity bundle `actor` presents for `sessionNonce`, signed by `signWith`; `change` replaces unsigned members. */

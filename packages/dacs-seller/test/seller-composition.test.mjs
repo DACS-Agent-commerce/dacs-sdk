@@ -12,7 +12,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { canonicalize, contentHash, generateCanonicalJobId, listingAddress, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_DOMAINS, assertTp1Authority } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_DOMAINS, assertTp1Authority, TESTNET_PROFILE_TP1 } from '@kynesyslabs/dacs/wire';
 import { ARTIFACT_JOURNAL, COMPOSITION_JOURNAL, ENDPOINT, T0, jsonResponse, ok, privateDataDirectory, replayNode, spyTransactionSignatures } from './helpers/seller-node-wallet-world.mjs';
 import { createSellerWalletSession, mnemonicSigner, portOptions, walletSessionWorld } from './helpers/seller-wallet-session-world.mjs';
 import { listingCreateRequest, pendingNode } from './helpers/listing-create-fixture.mjs';
@@ -214,7 +214,7 @@ test('publication stage inputs admit no buyer: entriesFor is inert with no retai
     // content hash included; that scope still enrolls no buyer.
     const delegated = party(1), delegatedJob = generateCanonicalJobId({ timestamp: T0, entropy: Buffer.alloc(10, 9) });
     const payload = { version: '1', kind: 'seller-session-delegation', buyer: delegated.claim, sessionPublicKey: party(3).raw, seller: inputs.sellerClaim, listingPin: inputs.listingPin,
-      jobId: delegatedJob, notBefore: T0 - 30000, expiresAt: T0 + 3600000, profile: TP1_PROFILE };
+      jobId: delegatedJob, notBefore: T0 - 30000, expiresAt: T0 + 3600000, profile: { ...TP1_PROFILE, modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1' } };
     const signature = delegated.signBytes(Buffer.from(DACS_SELLER_HTTP_DOMAINS.delegation + canonicalize(payload))).toString('base64url');
     const header = Buffer.from(canonicalize({ payload: {}, signature: 'A'.repeat(86), delegation: { payload, signature } })).toString('base64url');
     const handle = stages.bootstrap.enter(header);
@@ -605,6 +605,7 @@ function pinnedPackageCopy(t, evidence) {
   const source = readFileSync(module, 'utf8'), pinned = source.replace(/^export const PINNED_RAIL_SHA256 = .*;$/m, `export const PINNED_RAIL_SHA256 = ${JSON.stringify(evidence.pinnedRailSha256)};`)
     .replace(/^export const PINNED_STEWARD_PUBLIC_KEY = .*;$/m, `export const PINNED_STEWARD_PUBLIC_KEY = ${JSON.stringify(evidence.pinnedStewardPublicKey)};`);
   assert.notEqual(pinned, source, 'the copy pins its own rail');
+  for (const pin of ['PINNED_RAIL_SHA256', 'PINNED_STEWARD_PUBLIC_KEY']) assert.match(source, new RegExp(`^export const ${pin} = .*;$`, 'm'));
   writeFileSync(module, pinned);
   const records = join(root, 'vectors', 'testnet-records');
   rmSync(join(records, 'rail-record.json'));

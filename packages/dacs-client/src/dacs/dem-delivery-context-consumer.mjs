@@ -10,15 +10,19 @@
 // provenance are kept seller-side; this consumer only binds the exact
 // Agreement derivation input to the already prepared purchase scope.
 import { canonicalize, compositeVerificationAddress, identityBundleHash } from '@kynesyslabs/dacs';
+import { classifyPurchase } from '@kynesyslabs/dacs/wire';
+import { addressForClaim } from './read-only-address.mjs';
 import { claimForAddress } from '../signatures.mjs';
 import { DEM_RAIL } from './listing.mjs';
-import { agreementContextScope, WIRE_SCOPE_KEYS } from './agreement-context-consumer.mjs';
+import { agreementContextScope, RFQ_WIRE_SCOPE_KEYS, WIRE_SCOPE_KEYS } from './agreement-context-consumer.mjs';
 import { listingPin, protocolSupport } from './purchase-protocol.mjs';
 import { heldContextMembers, refusalAnswer } from './bootstrap-outcome.mjs';
 import { SellerRefusedError, SellerUnavailableError } from './seller-http.mjs';
 import { cutText } from '../util/text.mjs';
 import { isTp1AuthorityLabel } from './tp1-authority-label.mjs';
 import { authorityLabel } from './tp1-authority-token.mjs';
+import { twoSidedOrder } from '../host/purchase-ops.mjs';
+import { sellerIdentityMatches } from './two-sided-vet.mjs';
 
 export const DEM_DELIVERY_CONTEXT_SOURCE = 'dacs-chatgpt-plugin/dem-delivery-context/v1';
 // A buyer resolver may publish seller Vet records. Only an absent capability,
@@ -127,51 +131,59 @@ function vetRefProblem(ref, jobId, party, seller, role) {
   return null;
 }
 
-function inputProblem(input, { scope, listing, buyerBundle }) {
-  if (!exactKeys(input, INPUT_KEYS) || input.jobId !== scope.jobId) return 'context input is not the exact SDK derive input';
+function inputProblem(input, { scope, listing, buyerBundle, twoSided, db, operation, checkSeller = sellerIdentityMatches }) {
+  const rfq = listing?.pricing?.kind === 'negotiable';
+  if (!exactKeys(input, rfq ? INPUT_KEYS.filter(key => key !== 'generatedAt') : INPUT_KEYS) || input.jobId !== scope.jobId) return 'context input is not the exact SDK derive input';
   const verified = input.verifiedListing;
   if (!exactKeys(verified, ['disposition', 'listing', 'pin']) || verified.disposition !== 'verified' || !same(verified.listing, listing)
       || !same(verified.pin, listingPin(listing)) || !same(verified.pin, scope.listingPin)) return 'verified Listing or pin differs';
   if (!exactKeys(input.buyer, ['identityBundle', 'vetRecordRef']) || !exactKeys(input.seller, ['identityBundle', 'vetRecordRef'])) return 'party context is not exact';
   if (!same(input.buyer.identityBundle, buyerBundle) || identityBundleHash(buyerBundle) !== scope.buyerBundleHash) return 'buyer identity differs';
-  if (!same(input.seller.identityBundle, listing.seller.identity) || input.seller.identityBundle.presentedBy !== scope.seller) return 'seller identity differs';
+  const sellerMatches = twoSided
+    ? same(listing, operation.state.protocol.listing) && checkSeller(db, operation, input.seller.identityBundle)
+    : same(input.seller.identityBundle, listing.seller.identity);
+  if (!sellerMatches || input.seller.identityBundle.presentedBy !== scope.seller) return 'seller identity differs';
   const vet = vetRefProblem(input.buyer.vetRecordRef, scope.jobId, scope.buyer, scope.seller, 'buyer')
-    ?? vetRefProblem(input.seller.vetRecordRef, scope.jobId, scope.seller, scope.seller, 'seller');
+    ?? vetRefProblem(input.seller.vetRecordRef, scope.jobId, scope.seller, twoSided ? scope.buyer : scope.seller, 'seller');
   if (vet) return vet;
   if (!same(input.selectedRail, scope.rail)
-      || !same(input.payoutBindings, [{ railId: DEM_RAIL.railId, phaseIndex: protocolSupport(listing).phases.payment, payeeAddress: scope.payee }])
+      || !same(input.payoutBindings, [{ railId: DEM_RAIL.railId, phaseIndex: rfq ? 2 : protocolSupport(listing).phases.payment, payeeAddress: scope.payee }])
       || input.generatedAt !== scope.generatedAt) return 'rail, payout, or generation time differs';
   return null;
 }
 
-function captureAnswer(answer, { scope, listing, buyerBundle }) {
+function captureAnswer(answer, context) {
+  const { scope, listing } = context;
   if (!object(answer)) return held('indeterminate', 'DEM_DELIVERY_CONTEXT_FAILED: no disposition');
   // Read once: a getter cannot pass a check with one value and reach the result with another.
   const disposition = answer.disposition;
   if (HELD.includes(disposition)) {
+    const rfq = listing?.pricing?.kind === 'negotiable';
     const code = answer.code, members = heldContextMembers(answer);
-    if (code === 'party_vet_non_pass' && !members.errorClass) return held('indeterminate', 'DEM delivery Vet refusal is malformed');
-    return { ...held(disposition, answer.reason ?? 'context unavailable'), ...members, ...(HELD_CODES.has(code) ? { code } : {}) };
+    if (code === 'party_vet_non_pass' && !members.errorClass) return held('indeterminate', rfq ? 'Check the saved job.' : 'DEM delivery Vet refusal is malformed');
+    return { ...held(disposition, rfq ? 'Check the saved job.' : answer.reason ?? 'context unavailable'), ...members, ...(HELD_CODES.has(code) ? { code } : {}) };
   }
   const value = disposition === 'present' ? answer.value : undefined;
   if (!exactKeys(value, ['input', 'scope'])) return held('indeterminate', 'DEM_DELIVERY_CONTEXT_FAILED: malformed result');
   if (!same(value.scope, scope)) return held('rejected', 'DEM_DELIVERY_CONTEXT_SCOPE_MISMATCH');
   let input;
   try { input = JSON.parse(canonicalize(value.input)); } catch { return held('rejected', 'DEM_DELIVERY_CONTEXT_INPUT_INVALID'); }
-  const problem = inputProblem(input, { scope, listing, buyerBundle });
+  const problem = inputProblem(input, context);
   return problem ? held('rejected', `DEM_DELIVERY_CONTEXT_INPUT_MISMATCH: ${problem}`) : { disposition: 'present', input };
 }
 
 // The seller's answer on its context route for this purchase. The purchase must still allow a new write before
 // anything is signed. The route is sent the scope without the local account and operation ids, and a present
 // answer must echo exactly that scope; only then does it go on to the answer checks with the full local scope.
-async function routeAnswer(scope, buyerIdentityBundle, { writable, route }) {
+async function routeAnswer(scope, buyerIdentityBundle, { writable, route }, kind) {
   if (typeof route !== 'function') return held('indeterminate', 'DEM delivery context has no seller route for this purchase');
   const allowed = writable?.();
-  if (allowed !== true) return held('indeterminate', `DEM delivery context route not sent: ${typeof allowed === 'string' ? allowed : 'the purchase allows no new write'}`);
-  if (!exactKeys(scope, [...WIRE_SCOPE_KEYS, 'account', 'operation'])) return held('indeterminate', 'DEM delivery context scope has no seller route form');
-  const wireScope = Object.fromEntries(WIRE_SCOPE_KEYS.map((key) => [key, scope[key]]));
-  const answer = await route({ scope: wireScope, buyerIdentityBundle });
+  if (allowed !== true) return held('indeterminate', kind === 'rfq' ? 'This action is blocked.' : `DEM delivery context route not sent: ${typeof allowed === 'string' ? allowed : 'the purchase allows no new write'}`);
+  const fields = kind === 'rfq' ? RFQ_WIRE_SCOPE_KEYS : WIRE_SCOPE_KEYS;
+  if (!exactKeys(scope, [...fields, 'account', 'operation'])) return held('indeterminate', 'DEM delivery context scope has no seller route form');
+  const wireScope = Object.fromEntries(fields.map(key => [key, scope[key]]));
+  const body = { scope: wireScope, buyerIdentityBundle };
+  const answer = await route(kind === 'rfq' ? structuredClone(body) : body);
   if (answer?.disposition !== 'present') return answer;
   if (!object(answer.value) || !same(answer.value.scope, wireScope)) return held('rejected', 'DEM_DELIVERY_CONTEXT_SCOPE_MISMATCH');
   return { ...answer, value: { ...answer.value, scope } };
@@ -184,40 +196,53 @@ const sellerAnswerError = (error) => error instanceof SellerUnavailableError || 
 // writable: the purchase check the provider re-runs before each Vet signature
 // or anchor intent (true, or why no new write may start).
 // route: the purchase's authenticated seller context request (`body -> answer`); only a route capability uses it.
-export async function resolveDemDeliveryBuyerContext(capability, { operation, listing, buyerBundle, generatedAt, writable, route }) {
+export async function resolveDemDeliveryBuyerContext(capability, { db, operation, listing, buyerBundle, generatedAt, writable, route }) {
   const configured = capabilityFor(capability);
   if (!configured) return { ...held('indeterminate', 'CONTEXT_PROVIDER_UNAVAILABLE: DEM delivery context capability is absent'), written: false };
   if (buyerBundle?.presentedBy !== claimForAddress(operation.terms.buyer.wallet)) return held('rejected', 'buyer bundle is not the purchase wallet identity');
-  const scope = agreementContextScope({ operation, buyerBundle, generatedAt });
+  const kind = listing?.pricing?.kind === 'negotiable' ? 'rfq' : 'fixed';
+  let scope;
+  try { scope = agreementContextScope({ operation, listing, buyerBundle, generatedAt }); }
+  catch (error) {
+    if (kind !== 'rfq') throw error;
+    return held('rejected', 'This talk is unavailable.');
+  }
   const viaRoute = configured.kind === 'seller-route';
   let answer;
   try {
-    answer = viaRoute ? await routeAnswer(scope, buyerBundle, { writable, route })
+    answer = viaRoute ? await routeAnswer(scope, buyerBundle, { writable, route }, kind)
       : await configured.resolveBuyer(structuredClone({ scope, buyerIdentityBundle: buyerBundle }), ...(writable ? [{ writable }] : []));
   } catch (error) {
     if (viaRoute && !sellerAnswerError(error)) throw error;
-    answer = refusalAnswer(error); if (!answer) return held('indeterminate', `DEM delivery context failed: ${failureText(error)}`);
+    answer = refusalAnswer(error);
+    if (!answer) return held('indeterminate', kind === 'rfq' ? 'Check the saved job.' : `DEM delivery context failed: ${failureText(error)}`);
   }
-  let captured;
-  try { captured = captureAnswer(answer, { scope, listing, buyerBundle }); }
-  catch { return held('indeterminate', 'DEM_DELIVERY_CONTEXT_FAILED: unreadable answer'); }
+  let captured, readThrew = false;
+  const checkSeller = (d, o, b) => { try { return sellerIdentityMatches(d, o, b); } catch (error) { readThrew = true; throw error; } };
+  try { captured = captureAnswer(answer, { scope, listing, buyerBundle, db, operation, twoSided: twoSidedOrder(operation), checkSeller }); }
+  catch (error) { if (readThrew) throw error; return held('indeterminate', 'DEM_DELIVERY_CONTEXT_FAILED: unreadable answer'); }
   return captured.disposition === 'present' ? { ...captured, scope, authority: configured.authority } : captured;
 }
 
 export async function resolveDemDeliverySellerContext(capability, { jobId, listing, buyerBundle, generatedAt }) {
   const configured = capabilityFor(capability);
   if (!configured) return held('indeterminate', 'DEM delivery context capability is absent');
+  const rfq = listing?.pricing?.kind === 'negotiable';
   let answer;
-  try { answer = await configured.resolveSeller(structuredClone({ jobId, listingPin: listingPin(listing), buyerIdentityBundle: buyerBundle, generatedAt })); }
-  catch (error) { return held('indeterminate', `DEM delivery seller context failed: ${error?.message ?? error}`); }
+  try {
+    const pin = listingPin(listing);
+    if (rfq && (generatedAt !== undefined || classifyPurchase({ disposition: 'verified', listing, pin }).kind !== 'rfq')) return held('rejected', 'This talk is unavailable.');
+    answer = await configured.resolveSeller(structuredClone({ jobId, listingPin: pin, buyerIdentityBundle: buyerBundle, ...(!rfq && { generatedAt }) }));
+  }
+  catch (error) { return held('indeterminate', rfq ? 'Check the saved job.' : `DEM delivery seller context failed: ${error?.message ?? error}`); }
   if (!object(answer) || answer.disposition !== 'present' || !object(answer.value) || !object(answer.value.input) || !Array.isArray(answer.value.vetRequirements)) {
-    return held(answer?.disposition ?? 'indeterminate', answer?.reason ?? 'DEM delivery seller context is malformed');
+    return held(answer?.disposition ?? 'indeterminate', rfq ? 'Check the saved job.' : answer?.reason ?? 'DEM delivery seller context is malformed');
   }
   const input = JSON.parse(canonicalize(answer.value.input));
   const syntheticScope = {
     jobId, buyer: buyerBundle.presentedBy, buyerBundleHash: identityBundleHash(buyerBundle), seller: listing.seller.identity.presentedBy,
     listingPin: listingPin(listing), rail: { railId: DEM_RAIL.railId, railVersion: DEM_RAIL.railVersion },
-    payee: input.payoutBindings?.[0]?.payeeAddress, generatedAt,
+    payee: rfq ? addressForClaim(listing.seller.identity.presentedBy) : input.payoutBindings?.[0]?.payeeAddress, generatedAt,
   };
   const problem = inputProblem(input, { scope: syntheticScope, listing, buyerBundle });
   if (problem) return held('rejected', `DEM_DELIVERY_CONTEXT_INPUT_MISMATCH: ${problem}`);

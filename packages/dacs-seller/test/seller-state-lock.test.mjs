@@ -1,11 +1,11 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
 import { leaseFile } from '../src/dacs/process-lease.mjs';
-import { SELLER_STATE_LOCK_FILE, SELLER_STATE_LOCK_REFUSALS } from '../src/devnet-demo/seller-state-lock.mjs';
+import { acquireSellerStateLock, SELLER_STATE_LOCK_FILE, SELLER_STATE_LOCK_REFUSALS } from '../src/devnet-demo/seller-state-lock.mjs';
 import { privateModule } from './helpers/private-module.mjs';
 
 const { takeOver } = await privateModule(new URL('../src/devnet-demo/seller-state-lock.mjs', import.meta.url), ['takeOver']);
@@ -81,4 +81,11 @@ test('the takeover refusal points to its cause, not to removing seller-state.loc
   assert.doesNotMatch(text, /nothing was read or written/);
   assert.doesNotMatch(text, /remove seller-state\.lock by hand/);
   assert.match(SELLER_STATE_LOCK_REFUSALS.doubt, /remove seller-state\.lock by hand/);
+});
+
+test('an unreadable operator lock refuses the start without creating a process lease', async t => {
+  const dir = await directory(t);
+  await assert.rejects(acquireSellerStateLock(dir), { code: 'seller_state_locked', reason: 'doubt' });
+  assert.deepEqual(await readdir(join(dir, 'holders')), []);
+  assert.equal(await readFile(join(dir, SELLER_STATE_LOCK_FILE), 'utf8'), ORIGINAL);
 });

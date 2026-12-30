@@ -109,7 +109,7 @@ test('a normal accepted payment keeps the same read, signature and send counts t
   assert.equal((await w.recheck(p)).verification.outcome, 'awaiting_inclusion');
   assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
   assert.deepEqual(readbacks, [hash]);
-  assert.deepEqual([w.native.calls.length, w.counters.entries], [6, 7]);
+  assert.deepEqual([w.native.calls.length, w.counters.entries], [6, 8]);
   assert.deepEqual(counts(), { signs: 8, confirms: 1, sends: 1 });
 });
 
@@ -609,16 +609,24 @@ for (const stage of ['broadcast-started', 'broadcast-answered']) {
   });
 
   test(`a ${stage} payment included during closure continues as paid`, async t => {
-    const { w, p, chain, rows, request } = await issued(t, stage);
+    const { w, p, chain, rows, request, read } = await issued(t, stage);
     chain.later(11);
     await w.recheck(p);
     assert.ok((await rows()).every(row => row.closing.block.number === 111));
+    const [prior] = await rows();
     chain.makeBlock([request.tx]);
     w.chainNonce = 2;
     const result = await w.recheck(p);
     assert.equal(result.operation.status, 'settled_verified');
     assert.equal(result.verification.outcome, 'verified');
     assert.ok((await rows()).every(row => row.stage === 'observed'));
+    const [observed, intent] = await rows();
+    assert.deepEqual(observed.closing, prior.closing);
+    assert.deepEqual(observed, intent);
+    assert.equal(observed.receipt.hash, request.hash);
+    assert.equal((await read()).disposition, 'included');
+    assert.deepEqual(await rows(), [observed, intent]);
+    assert.equal(w.sends(), 0);
   });
 
   test(`a ${stage} payment needs both matching rows and all blocks even at a used number`, async t => {

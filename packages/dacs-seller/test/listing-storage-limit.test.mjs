@@ -116,6 +116,67 @@ for (const [over, label] of [[1, 'one byte'], [300, '300 bytes']]) {
   });
 }
 
+/** Signs `draft` as a wallet does over the kit's message, and counts how often the wallet is asked: `{ asked, listing }` or `{ asked, error }`. */
+function signThroughWallet(draft) {
+  let asked = 0;
+  const wallet = (message) => { asked += 1; return seller.signBytes(Buffer.from(message)).toString('base64url'); };
+  try { return { listing: attachListingSignature(draft, wallet(listingSigningMessage(draft))), asked }; } catch (error) { return { error, asked }; }
+}
+/** The Listing of `draft` signed by its seller over the Standard's message, without the kit's builders. */
+const signedApart = (draft) => ({ ...draft, signature: { algorithm: 'ed25519', signer: seller.claim, value: seller.signBytes(Buffer.from(`dacs-listing:v1:${contentHash(draft)}`)).toString('base64url') } });
+
+test('a wallet is asked once for a Listing of exactly the storage limit once signed', () => {
+  const { listing, asked } = signThroughWallet(draftSignedAt(MAX_STORAGE_ARTIFACT_BYTES));
+  assert.equal(asked, 1);
+  assert.equal(isListing(listing), true);
+  assert.equal(canonicalBytes(listing), MAX_STORAGE_ARTIFACT_BYTES);
+});
+
+// 225 bytes over: the unsigned Listing has the 16,384 bytes readers accept. 226 bytes over: it has one more.
+for (const [over, readable] of [[1, true], [225, true], [226, false]]) {
+  test(`a wallet is never asked for a Listing ${over} bytes over the storage limit once signed, and its signature is not attached`, () => {
+    const signedBytes = MAX_STORAGE_ARTIFACT_BYTES + over, draft = draftSignedAt(signedBytes), signed = signedApart(draft);
+    assert.equal(isListing(signed), readable);
+    const { error, asked } = signThroughWallet(draft);
+    assert.equal(asked, 0);
+    assert.throws(() => attachListingSignature(draft, signed.signature.value), { code: 'listing_too_large', message: error.message });
+    assert.deepEqual([error.code, error.details], ['listing_too_large', { unsignedBytes: signedBytes - 225, signedBytes, limitBytes: MAX_STORAGE_ARTIFACT_BYTES }]);
+    assert.equal(error.message, `the signed Listing would be ${signedBytes} bytes (${signedBytes - 225} without its signature), over the 16384 bytes one storage CREATE carries; shorten its text, or publish the `
+      + 'long text elsewhere and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash; a Listing of this size is not signed, stored or sent');
+  });
+}
+
+test('a wallet is never asked for a value that is not a Listing draft', () => {
+  for (const draft of [{ ...listingDraft(), listingVersion: 0 }, { ...signDraft(listingDraft()), listingVersion: 0 }, null]) {
+    const { error, asked } = signThroughWallet(draft);
+    assert.deepEqual([error.message, asked], ['the pinned SDK rejected this listing draft', 0]);
+  }
+});
+
+test('a Listing with a signature is refused before asking the wallet', () => {
+  const draft = draftSignedAt(MAX_STORAGE_ARTIFACT_BYTES), listing = signDraft(draft);
+  for (const input of [listing, { ...draft, signature: { value: 'A'.repeat(MAX_STORAGE_ARTIFACT_BYTES) } }]) {
+    const { error, asked } = signThroughWallet(input);
+    assert.equal(asked, 0);
+    assert.equal(error.message, 'the listing draft cannot be signed (SIGNING-RECORD-INVALID)');
+  }
+});
+
+test('a draft without a canonical form keeps the refusal of its hash, and the wallet is never asked', () => {
+  const draft = listingDraft({ description: 'TEST \ud800' }), { error, asked } = signThroughWallet(draft);
+  assert.deepEqual([error.code, asked], ['canonical.json_unstable', 0]);
+  assert.throws(() => contentHash(draft), { code: error.code, message: error.message });
+});
+
+test('buildListingDraft builds a Listing of exactly the storage limit once signed and refuses one byte more', async () => {
+  const { seller: { identity }, validity: { notBefore } } = listingDraft();
+  const build = (category) => buildListingDraft({ identityBundle: identity, displayName: 'TEST seller', publicEndpoint: 'https://seller.example.invalid', listingId: 'TEST-size', listingVersion: 1,
+    title: 'TEST title', description: 'TEST description', category, tags: ['test'], priceDem: '1', notBefore });
+  const padding = MAX_STORAGE_ARTIFACT_BYTES - await signedListingBytes(build('test.a')) + 1;
+  assert.equal(await signedListingBytes(build(`test.${'a'.repeat(padding)}`)), MAX_STORAGE_ARTIFACT_BYTES);
+  for (const more of [1, 300]) assert.throws(() => build(`test.${'a'.repeat(padding + more)}`), { code: 'listing_too_large' });
+});
+
 test('an oversized draft that is not a Listing draft keeps the publication\'s own refusal', async () => {
   const draft = { ...draftSignedAt(MAX_STORAGE_ARTIFACT_BYTES + 1), listingVersion: 0 }, publisher = countingPublisher(storingAnchor().anchor);
   await assert.doesNotReject(assertListingFitsStorage(draft));

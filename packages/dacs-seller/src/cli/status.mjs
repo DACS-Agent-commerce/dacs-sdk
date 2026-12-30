@@ -1,10 +1,15 @@
 // `dacs-seller status`: the operator's read-only view of a seller data directory. It shows the operation guard, the KILL file,
 // the recorded suspensions, the state lock's holder, the end of the package's deployment record, the pending approval asks, the
-// reported payments a person has to check and the write that holds the wallet.
+// reported payments a person has to check, profile holds, domain link dates and warnings, and the write that holds the wallet.
 // The suspensions come from the suspension store's own report; every other file and directory it reads is bounded before it is
 // parsed. A source over its bound shows as incomplete and an unreadable one as unreadable, never as healthy.
 import { lstat } from 'node:fs/promises';
+import { lstatSync } from 'node:fs';
+import { isCanonicalJobId } from '@kynesyslabs/dacs';
+import Database from 'better-sqlite3';
+import { isPrivateDirectory } from '../private-directory.mjs';
 import { join } from 'node:path';
+import { admitRawJson, domainLinkNotices } from '@kynesyslabs/dacs';
 import { suspensionState } from '../dacs/operation-suspension.mjs';
 import { PAYMENTS_PER_ORDER, PAYMENTS_TO_CHECK_DIRECTORY, parsePaymentsToCheck } from '../dacs/payments-to-check.mjs';
 import { packagedDeploymentRecordEnd } from '../devnet-demo/deployment-qualification.mjs';
@@ -13,8 +18,10 @@ import { kitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { killState } from '../kill-switch.mjs';
 import { SELLER_APPROVAL_LEDGER_FILE, readBoundSellerConfig } from './config.mjs';
 import { readHeldWrite } from './held-write-report.mjs';
-import { STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
+import { readListingPublication } from './listing-publication-record.mjs';
+import { REPORT_DIRECTORY_MAX_ENTRIES, STATUS_ROW_LIMIT, readBoundedDirectory, readBoundedFile } from './report-limits.mjs';
 
+const PUBLISHED_STAGE = 5, DOMAIN = 'domain:';
 const INCOMPLETE = 'incomplete{report_limit_exceeded}';
 // A stored string prints bare only in this form; anything else prints JSON-escaped, so it cannot forge a line or a terminal code.
 const BARE_TEXT = /^[A-Za-z0-9._:/-]{1,128}$/;
@@ -51,6 +58,23 @@ function listSection(name, rows, total = rows.length) {
   const lines = [header(name, 'ok'), ...(shown.length === 0 ? ['none'] : shown).map((row) => `  ${row}`)];
   if (total > shown.length) lines.push(`  ... and ${total - shown.length} more`);
   return lines;
+}
+
+function profileHoldsSection(dataDirectory) {
+  const name = 'profile-holds', directory = join(dataDirectory, 'transport'), path = join(directory, 'transport.sqlite');
+  if (!lstatSync(directory, { throwIfNoEntry: false })) return listSection(name, []);
+  if (!isPrivateDirectory(directory)) return [header(name, unreadable('directory-invalid'))];
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) return listSection(name, []);
+  if (!file.isFile()) return [header(name, unreadable('file-invalid'))];
+  const db = new Database(path, { readonly: true, fileMustExist: true, timeout: 1000 });
+  try {
+    if (!db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'kit_profile_holds'").get()) return listSection(name, []);
+    const rows = db.prepare('SELECT substr(job, 1, 27) AS job FROM kit_profile_holds ORDER BY rowid LIMIT ?').all(REPORT_DIRECTORY_MAX_ENTRIES + 1);
+    if (rows.length > REPORT_DIRECTORY_MAX_ENTRIES) return [header(name, INCOMPLETE)];
+    if (rows.some(({ job }) => !isCanonicalJobId(job))) return [header(name, unreadable('record-invalid'))];
+    return listSection(name, rows.map(({ job }) => `${job} PROFILE-JOB-HELD`));
+  } finally { db.close(); }
 }
 
 function killSection(dataDirectory) {
@@ -150,6 +174,54 @@ async function walletSection(dataDirectory, now) {
   return lines;
 }
 
+const readDomainFile = dataDirectory => readBoundedFile(join(dataDirectory, 'domain-links.json'));
+
+// The links the two-sided seller's daily check last saved.
+function checkedLinks(read) {
+  if (read.state === 'missing') return [];
+  if (read.state !== 'ok') throw new Error('domain links unavailable');
+  return admitRawJson(read.bytes).map(({ host, recordedAt }) => {
+    if (recordedAt !== null && (!Number.isSafeInteger(recordedAt) || recordedAt < 0)) throw new TypeError('invalid link time');
+    return { host, recordedAt };
+  });
+}
+
+async function publishedLinks(dataDirectory, { listing }) {
+  const stages = listing?.listingId == null ? [] : await readListingPublication(dataDirectory, listing.listingId);
+  const claims = stages.find(({ stage }) => stage === PUBLISHED_STAGE)?.listing.seller.identity.claims ?? [];
+  return claims.filter(({ ref }) => ref.startsWith(DOMAIN)).map(({ ref, metadata }) => {
+    const at = metadata?.demosGcrDomain?.recordedAt;
+    return { host: ref.slice(DOMAIN.length), recordedAt: Number.isSafeInteger(at) && at >= 0 && !Number.isNaN(new Date(at).getTime()) ? at : null };
+  });
+}
+
+async function domainRows(dataDirectory, config, read, now) {
+  const links = [...await publishedLinks(dataDirectory, config), ...checkedLinks(read)];
+  return links.filter((link, i) => links.findIndex(({ host, recordedAt }) => host === link.host && recordedAt === link.recordedAt) === i).map(({ host, recordedAt }) => {
+    const time = recordedAt === null ? null : new Date(recordedAt);
+    const date = time && Number.isFinite(time.getTime()) ? time.toISOString().slice(0, 10) : 'unknown';
+    const [notice] = domainLinkNotices([{ host, recordedAt }], now);
+    return { host, date, notice };
+  });
+}
+
+/**
+ * The domain links in the published Listing of seller.json's listingId, from the claims stored with it, and those the two-sided seller's
+ * daily check saved: `{ host, date, notice }` each, a link with the same date once. Empty when neither shows a domain. Throws
+ * readListingPublication's refusals, and for a saved list that cannot be read.
+ */
+export async function domainLinks(dataDirectory, config, now) {
+  return domainRows(dataDirectory, config, await readDomainFile(dataDirectory), now);
+}
+
+async function domainSection(dataDirectory, config, now) {
+  const read = await readDomainFile(dataDirectory);
+  if (read.state === 'incomplete') return boundedFailure('domain-links', read);
+  const links = await domainRows(dataDirectory, config, read, now);
+  if (!links.length) return [header('domain-links', 'none')];
+  return listSection('domain-links', links.map(({ host, date, notice }) => [host, date, notice].filter(Boolean).join(' ')));
+}
+
 // A section whose source throws despite its contract shows unreadable, and the other sections still print.
 async function section(name, produce) {
   try { return await produce(); } catch (error) {
@@ -159,7 +231,7 @@ async function section(name, produce) {
 
 /**
  * Prints the seller's state in `dataDirectory` (canonical) to `stdout` in one write: the `guard`, `kill`, `suspensions`, `lock`,
- * `deployment-record`, `approvals`, `payments-to-check` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
+ * `deployment-record`, `approvals`, `profile-holds`, `payments-to-check`, `domain-links` and `wallet` sections, each a header `<name>: <state>` and, for a complete list, at most
  * STATUS_ROW_LIMIT rows and an `... and <n> more` count. The `wallet` section is one line: `free`, `held` with the write that
  * holds the wallet, or `closed` while no seller has the wallet journals open (readHeldWrite). The optional orders-to-review
  * section keeps proven delivery ends visible even when the approval ledger is unreadable. A source over its bound shows
@@ -168,7 +240,7 @@ async function section(name, produce) {
  * is read: seller_config_invalid, seller_config_directory_mismatch and seller_data_directory_unavailable (ENOENT before init).
  */
 export async function runStatus({ dataDirectory, stdout }) {
-  await readBoundSellerConfig(dataDirectory);
+  const config = await readBoundSellerConfig(dataDirectory);
   const now = Date.now();
   const sections = await Promise.all([
     section('guard', () => [header('guard', kitOperationAdmitted() ? 'on' : 'off')]),
@@ -177,7 +249,9 @@ export async function runStatus({ dataDirectory, stdout }) {
     section('lock', () => lockSection(dataDirectory, now)),
     section('deployment-record', () => deploymentRecordSection(now)),
     section('approvals', () => approvalsSection(dataDirectory, now)),
+    section('profile-holds', () => profileHoldsSection(dataDirectory)),
     paymentReviewLines(dataDirectory, now),
+    section('domain-links', () => domainSection(dataDirectory, config, now)),
     section('wallet', () => walletSection(dataDirectory, now)),
   ]);
   stdout.write(`${sections.flat().join('\n')}\n`);

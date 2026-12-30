@@ -2,8 +2,10 @@
 // Receives `{ directory, journalId, operationId, buyerClaim }` on start, answers `'ready'`, then on `'cancel-and-release'`
 // cancels `operationId` (sending `'cancelled'`) and runs `releaseUnusedPlans` for `buyerClaim` against the live locks.
 // On `'recheck'` it re-checks `operationId` over the CREATEs given as `node: { nonce, created }`, with a wallet and seller that only count.
+import { registerHooks } from 'node:module';
 import { join } from 'node:path';
 import { IDENTITY, scriptedNode } from './agreement-create-node.mjs';
+import { readDelivery } from './prepared-delivery.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './purchase-admission-hook.mjs';
 
 installPurchaseAdmissionHook();
@@ -13,9 +15,7 @@ const { offlineBinding } = await import('./approval-reader.mjs');
 const { readOnlyBoundary } = await import('./read-only-boundary.mjs');
 const { createPurchaseOperations } = await import('../../src/host/purchase-ops.mjs');
 const { createCoordinateStore } = await import('../../src/index.mjs');
-const { createPurchaseService } = await import('../../src/purchases.mjs');
 const { createPurchaseWalletBridge } = await import('../../src/purchase/wallet-bridge.mjs');
-const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs');
 const { createAgreementCreateClaim } = await import('../../src/dacs/agreement-create-claim.mjs');
 const { preparedAgreementPlans } = await import('../../src/dacs/demos-sr2-wallet-bridge.mjs');
 const { createDevnetAgreementTransport, DEVNET_AGREEMENT_KIND, DEVNET_AGREEMENT_PROFILE } = await import('../../src/wallet/devnet-native-transport.mjs');
@@ -28,10 +28,30 @@ const ENDED_STATUSES = new Set(['settled_verified', 'payment_failed', 'payment_m
 
 setPurchaseAdmission('testnet-tp1');
 
-process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerAddress, node: given, requests }) => {
+process.once('message', async ({ directory, journalId, operationId, buyerClaim, buyerAddress, node: given, requests, cut, sameRevision }) => {
   const accountId = `local:${buyerAddress}`;
   const db = openDatabase(join(directory, 'purchases.sqlite'));
-  const journal = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'open', expectedJournalId: journalId, lockTimeoutMs: 15_000 });
+  if (sameRevision) {
+    // Use the parent's start check and protocol instance, with the child's own wallet and node.
+    registerHooks({ resolve(specifier, context, next) {
+      if (context.parentURL?.endsWith('?wallet-flow')) {
+        if (specifier.endsWith('/buyer-start.mjs')) return { url: new URL('./agreement-create-start.mjs', import.meta.url).href, shortCircuit: true };
+        if (specifier === './dacs/protocol-purchases.mjs') return next(specifier + '?wallet-flow', context);
+      }
+      return next(specifier, context);
+    } });
+    (await import('./agreement-create-start.mjs')).sameRevision.add(db);
+  }
+  const suffix = sameRevision ? '?wallet-flow' : '';
+  const { createProtocolPurchases } = await import('../../src/dacs/protocol-purchases.mjs' + suffix);
+  const { createPurchaseService } = await import('../../src/purchases.mjs' + suffix);
+  const file = openDurableWalletJournal({ path: join(directory, 'journal.sqlite'), mode: 'open', expectedJournalId: journalId, lockTimeoutMs: 15_000 });
+  const stopAt = point => { if (point === cut) process.kill(process.pid, 'SIGKILL'); };
+  const journal = cut ? { ...file, async put(key, value) {
+    if (value.stage === 'denied-unsigned') stopAt('intent');
+    await file.put(key, value);
+    if (value.stage === 'denied-unsigned') stopAt('journal');
+  } } : file;
   const expected = { network: NETWORK, chainIdentity: IDENTITY, pinVersion: 'TEST-pin', endpoint: ENDPOINT, transportAuthority: 'TEST-owner' };
   const context = { network: NETWORK, endpoint: ENDPOINT, transportAuthority: expected.transportAuthority, connectionId: 'TEST-child-connection' };
   const offline = () => { throw new Error('TEST child must not reach node or wallet'); };
@@ -45,8 +65,7 @@ process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerA
   const requestWallet = () => ({ enforcesFeeCeiling: true, getPublicAccount: () => ({ address: buyerAddress }), request: ask,
     getWriteProfile: () => ({ profile: DEVNET_AGREEMENT_PROFILE, network: NETWORK, transactionKinds: [DEVNET_AGREEMENT_KIND] }) });
   const readingBridge = () => createPurchaseWalletBridge({ walletFactory: () => ({ rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, requestWallet, obtainPaidWritePermit: ask }) });
-  // The host's delivery record, when the store holds one in its `requests` table.
-  const readAgreementDelivery = requests && (({ operationId: at }) => ({ operationId: at, complete: true, delivery: { ...db.prepare('SELECT state, hash AS requestHash FROM requests WHERE id = ?').get(at) } }));
+  const readAgreementDelivery = requests && (({ operationId: at }) => ({ operationId: at, complete: true, delivery: readDelivery(db, at) }));
   const walletAgreement = { rpcUrl: ENDPOINT, network: NETWORK, journal, sourceCapability: source, readAgreementDelivery, bridgeFor: node ? readingBridge : offline };
   const chain = { network: NETWORK, pinnedIdentity: IDENTITY, networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), getTransactionFees: async () => 1n };
   const common = { db, ops, coordinates, store, stopped: () => false, chain, feeCeilingOs: '50000000000', now };
@@ -64,6 +83,14 @@ process.once('message', ({ directory, journalId, operationId, buyerClaim, buyerA
 
   process.once('message', async (action) => {
     try {
+      if (action === 'free') {
+        if (cut === 'cancel') {
+          await service.cancel({ accountId, operationId });
+          stopAt('cancel');
+        }
+        const kept = await protocol.freeEndedPlans();
+        process.send({ phase: 'done', kept, asked: seen.asked });
+      }
       if (action === 'cancel-and-release') {
         await service.cancel({ accountId, operationId });
         process.send({ phase: 'cancelled' });

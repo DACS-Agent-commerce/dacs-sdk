@@ -22,7 +22,7 @@ import { nativePaymentWorld } from './native-payment-wire-fixture.mjs';
 import { demToOs } from './party-identity.mjs';
 import { signatureCommitmentSource, withCommitmentOnSignature } from './signature-commitment-options.mjs';
 import { askedToSign, orderState } from './undecided-answer.mjs';
-import { FIXTURE_PROFILE, TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
+import { TEST_CONNECTION, authorityReader } from './wire-authority-fixture.mjs';
 
 const DERIVED_HEADER = 'x-dacs-derived-request';
 const { contextChallenge: CHALLENGE, context: CONTEXT, proposals: PROPOSALS, commitments: COMMITMENTS, commitmentSignature: SIGNATURE, payments: PAYMENTS,
@@ -41,8 +41,9 @@ const readyOf = (bytes) => JSON.parse(Buffer.from(bytes).toString('utf8')).paylo
  * A paid delegated host world. Options: `publishSignedCreates` (default true) as the native world takes it; `listingNotAfterMs`, the
  * Listing's validity after the clock's start (none by default); `maxReservationUnits`, the host's capacity capability (the host's
  * default when absent); `storeAgreement` (default true), false to leave the finalized Agreement out of the native world;
- * `vettedContext` and `sourceBinding` (none by default) as the native world takes them; `onAgent(agent)`, called with the agent
- * of every host start before its routes are built, so a test may wrap its methods; `capabilities(built)` (none by default),
+ * `vettedContext` and `sourceBinding` (none by default) as the native world takes them. Each host start calls
+ * `onAgent(agent, boundary, handlerOptions)` before building the HTTP handler so a test may wrap its methods or adjust its options.
+ * `capabilities(built)` (none by default),
  * which returns the capabilities each host start takes in place of the world's own `built` ones; `ticking` (default false) as the native
  * world takes it, true for a clock that moves with real time; `stampedAt` (its default when absent) as
  * the native world takes it, and so does `deadlineSecAfterCommit`, the Listing's term; `nativeOptions` (none by default), more options of the native
@@ -146,7 +147,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
           return replacement(...args);
         };
       }
-      onAgent?.(agent, boundary);
+      onAgent?.(agent, boundary, options);
       const commitOnSignatureRun = agent.commitOnSignature;
       agent.commitOnSignature = (...args) => { counts.signatureCommitments++; return commitOnSignatureRun.apply(agent, args); };
       const { challengeOnWire } = options.context;
@@ -195,10 +196,12 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
     return { requestId, scope, challengeScope: challenge, buyerProof: { payload: proof, signature: signed(PROOF_DOMAIN, proof) } };
   };
   // The buyer's delegation of job `jobId` to the session key `claim`, from a second ago for the session's lifetime.
-  const delegationFor = (claim, jobId) => {
-    const at = native.clock();
+  const ownBinding = () => binding ??= bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });
+  const delegationFor = async (claim, jobId) => {
+    // The buyer names the profile of the wire this process was built with, as its client does.
+    const at = native.clock(), { profile } = await ownBinding();
     const payload = { version: '1', kind: 'seller-session-delegation', buyer: buyer.claim, sessionPublicKey: claim.split(':').at(-1), seller, listingPin: pin, jobId,
-      notBefore: at - 1000, expiresAt: at + LIFETIME_MS, profile: FIXTURE_PROFILE };
+      notBefore: at - 1000, expiresAt: at + LIFETIME_MS, profile };
     return { payload, signature: signed(DACS_SELLER_HTTP_DOMAINS.delegation, payload) };
   };
   // The identity bundle the buyer presents for the bootstrap's `sessionNonce`.
@@ -215,7 +218,7 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   const session = async () => {
     const n = ++sessionCount, jobId = jobOf(n), begin = beginBody(`TEST-begin-${n}`, jobId);
     const { claim } = answered('begin', await post(BEGIN_PATH, begin));
-    const delegation = delegationFor(claim, jobId);
+    const delegation = await delegationFor(claim, jobId);
     const { sessionNonce } = answered('bootstrap', await post(BOOTSTRAP_PATH, { requestId: `TEST-bootstrap-${n}`, scope: begin.scope, claim, delegation }));
     const bundle = bundleFor(sessionNonce);
     const { capability } = answered('identity', await post(IDENTITY_PATH, { requestId: `TEST-identity-${n}`, scope: begin.scope, claim, sessionNonce, delegation, buyerIdentityBundle: bundle }));
@@ -267,9 +270,8 @@ export async function paidDelegatedHostWorld(t, { publishSignedCreates = true, l
   const verifyPeer = async (text, peerHeader) => {
     const record = received.get(text);
     if (record === undefined) throw new Error('TEST the world received no such signed answer');
-    binding ??= bindTp1Profile({ record: TP1_APPROVED_IDENTITY_RECORD, local: TEST_CONNECTION, readAuthority: authorityReader() });
     return verifyWireResponse(derivedOf({ derived: record.derivedHeader }).envelope.payload, { header: peerHeader, status: record.status, body: Buffer.from(text, 'utf8'),
-      now: native.clock(), binding: await binding, local: TEST_CONNECTION });
+      now: native.clock(), binding: await ownBinding(), local: TEST_CONNECTION });
   };
   const send = async (s, { route, requestId, payload: body, headers }) => {
     const answer = await post(DELEGATED_COMMANDS_PATH, commandOf(s, { requestId, route, payload: body, scope: { agreementHash: s.agreementHash } }), headers);

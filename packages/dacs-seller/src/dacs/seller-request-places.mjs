@@ -33,6 +33,7 @@ function requestFields(bytes) {
       key = string;
       if (stack.length === 1 && (key === 'claim' || key === 'capability')) name = key;
       if (key === 'jobId') {
+        if (stack.length === 1) name = 'reply';
         if (stack.length === 2 && (stack[1] === 'scope' || stack[1] === 'body')) name = stack[1];
         if (stack.length === 3 && stack[1] === 'delegation' && stack[2] === 'payload') name = 'delegation';
       }
@@ -47,7 +48,7 @@ function requestFields(bytes) {
     key = null;
     name = null;
   }
-  if (!fields.scope) return null;
+  if (!fields.scope && !fields.reply) return null;
   try { JSON.parse(text); } catch { return null; }
   return fields;
 }
@@ -57,19 +58,20 @@ function requestFields(bytes) {
 export function createJobLook({ db, now }, paths) {
   let byDigest, byStart;
   return (rawBody, path) => {
-    const command = path === paths.commands;
-    if (!command && path !== paths.bootstrap && path !== paths.identity) return null;
+    // A reply names its job beside the capability; a command names it in its scope and body.
+    const reply = path === paths.replies, command = path === paths.commands;
+    if (!command && !reply && path !== paths.bootstrap && path !== paths.identity) return null;
     if (!(rawBody instanceof Uint8Array) || rawBody.byteLength === 0) return null;
     const fields = requestFields(rawBody);
-    if (!fields?.scope) return null;
-    const jobId = fields.scope;
-    if (!command) {
+    const jobId = reply ? fields?.reply : fields?.scope;
+    if (!jobId) return null;
+    if (!command && !reply) {
       if (fields.capability !== undefined || !CLAIM.test(fields.claim)) return null;
       byStart ??= db.prepare(`SELECT 1 FROM seller_delegated_keys
         WHERE jobId = ? AND claim = ? AND status = 'live' AND generation = 0 AND expiresAt > ?`);
       return byStart.get(jobId, fields.claim, now()) ? { jobId, stage: 'started' } : null;
     }
-    if (!CAPABILITY.test(fields.capability) || fields.body !== jobId || fields.delegation !== jobId) return null;
+    if (!CAPABILITY.test(fields.capability) || (command && fields.body !== jobId) || fields.delegation !== jobId) return null;
     const digest = createHash('sha256').update(fields.capability, 'utf8').digest('hex');
     byDigest ??= db.prepare(`SELECT c.jobId, c.agreementHash, c.expiresAt, c.delegation_expires_at
       FROM seller_delegated_capabilities c JOIN seller_delegated_keys k ON k.jobId = c.jobId AND k.generation = c.generation

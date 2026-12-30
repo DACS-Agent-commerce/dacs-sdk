@@ -6,7 +6,7 @@
 import https from 'node:https';
 import { Readable } from 'node:stream';
 import { canonicalize } from '@kynesyslabs/dacs';
-import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_V1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_CAPABILITIES, TP1_PROFILE_ID,
+import { DACS_SELLER_DISCOVERY_FORMAT, DACS_SELLER_HTTP_V1, TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_CAPABILITIES, TP1_PROFILE_ID,
   TP1_PROFILE_REVISION, discoverySigningBytes } from '@kynesyslabs/dacs/wire';
 import { DacsPublicHttpsFetchError } from '@kynesyslabs/dacs-node/public-fetch';
 import { identityDouble } from './init-identity-fixture.mjs';
@@ -26,7 +26,7 @@ export const RUNNER_NOW_MS = NOW;
 const DISCOVERY_LIFETIME_MS = 600_000;
 const IDENTITY = identityDouble(SELLER_SEED);
 const RECORD = TP1_APPROVED_IDENTITY_RECORD;
-const PROFILE = Object.freeze({ id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: RECORD.chainIdentity,
+const PROFILE = Object.freeze({ modules: TESTNET_PROFILE_TP1.tuple, recordWrites: 'before-agreement/v1', id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION, chainIdentity: RECORD.chainIdentity,
   pinVersion: RECORD.pinVersion });
 
 /**

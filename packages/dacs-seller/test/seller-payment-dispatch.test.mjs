@@ -11,14 +11,21 @@ const write = (answer, status, value) => { answer.writeHead(status); answer.end(
 
 // `pay(jobId, lifeMs)` dispatches one payment whose request still has `lifeMs` to live, and resolves once its work has started with `{ answer(), finish() }`: the answer
 // its command got so far, or null, and the end of the payment's work.
-function dispatchWorld(t) {
+import { deliverySaved, pendingDelivery } from '../src/dacs/payment-phase.mjs';
+import { publicSignedCreatesFor } from '../src/dacs/public-signed-creates.mjs';
+import { isFinalPaymentAnswer, isPendingPaymentAnswer } from '../src/dacs/seller-agent.mjs';
+
+function dispatchWorld(t, saved = {}) {
   t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
   const ends = new Map();
   const dispatch = createPaymentDispatch({ now: Date.now, trackWork: (start) => start(), uncertain: {}, stopped: () => false,
-    agent: { retainsPaymentWork: () => assert.fail('TEST no command meets another one\'s payment'), retainsPaymentClaim: () => assert.fail('TEST no command meets another one\'s payment') },
+    agent: { durableSessionOf: () => saved.session, retainsPaymentWork: () => assert.fail('TEST no command meets another one\'s payment'), retainsPaymentClaim: () => assert.fail('TEST no command meets another one\'s payment') },
     runRoute: async (answer, { request, body, onOpened, onReserved }) => {
       onOpened(request);
       onReserved(request);
+      saved.notify = () => resolveDelivery();
+      let resolveDelivery;
+      void new Promise((resolve) => { resolveDelivery = resolve; }).then(deliverySaved);
       await new Promise((resolve) => { ends.set(body.jobId, resolve); });
       write(answer, 200, OWN_ANSWER);
     },
@@ -83,3 +90,32 @@ test('a finished payment whose sources cannot be read again is answered in progr
   assert.deepEqual(lines, ["seller-payment: a payment's sources could not be read again: seller_source_unavailable\n"]);
   for (const done of ends) done();
 });
+
+for (const deliveryEvidenceRequired of [false, true]) {
+  test(`a saved delivery wakes the waiting payment command with publication ${deliveryEvidenceRequired}`, async (t) => {
+    const saved = {}, w = dispatchWorld(t, saved), jobId = '01J8N4YV7YVYQ4DB7M8T000001';
+    const payment = await w.pay(jobId);
+    const logicalAddress = 'dacs4:deliverable:' + jobId, metadata = { logicalAddress, artifactKind: 'Deliverable' };
+    const work = { deliveryFirst: true, deliveryEvidenceRequired, txHash: '1'.repeat(64), payerPayingKey: 'did:demos:agent:' + '2'.repeat(64),
+      address: 'evidence', intake: { evidenceHash: 'hash', settlementId: 'settlement' } };
+    saved.session = { nativeEvidenceWork: work, deliveryReady: { fulfilmentId: 'one', logicalAddress, contentHash: 'goods',
+      anchorReceipt: { state: 'final' }, evidenceHash: 'delivery', deliveryBinding: {}, substrate: 'native', evidence: { private: true } } };
+    saved.notify();
+    await turn();
+    assert.ok(payment.answer(), 'delivery wakes the pending command');
+    const [status, answer] = payment.answer();
+    assert.equal(status, 200);
+    assert.deepEqual(Object.keys(answer).sort(), ['deliveredEvidencePending', 'evidenceAddress', 'evidenceHash', 'reason', 'status']);
+    assert.equal(answer.reason, 'payment_evidence_pending');
+    assert.equal(isFinalPaymentAnswer(answer), false);
+    assert.equal(isPendingPaymentAnswer(answer), true);
+    assert.equal(answer.deliveredEvidencePending.delivery.evidence, undefined);
+    const signed = { content: { data: [null, { metadata }] } };
+    const point = publicSignedCreatesFor({ retainedSignedCreate: () => signed });
+    assert.deepEqual((await point(jobId, answer, '/dacs/v1/payments')).publicSignedCreates, { [logicalAddress]: signed });
+    assert.equal(await publicSignedCreatesFor({ retainedSignedCreate: () => null })(jobId, answer, '/dacs/v1/payments'), answer);
+    work.nativeReceipt = {};
+    assert.equal(pendingDelivery(saved.session), null);
+    await payment.finish();
+  });
+}

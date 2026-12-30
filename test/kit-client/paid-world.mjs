@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { entropyToMnemonic } from '@scure/bip39';
 import { wordlist } from '@scure/bip39/wordlists/english.js';
 import { deriveWalletIdentity } from '../../packages/dacs-seller/src/cli/node-identity.mjs';
-import { contentHash, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash, ed25519Sign, privateKeyFromSeed, sha256Hex } from '@kynesyslabs/dacs';
+import { DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { OFFLINE_AGREEMENT_MODE } from '@kynesyslabs/dacs-client';
 import { purchaseSupport } from '../../packages/dacs-client/src/dacs/listing.mjs';
 import { PASSPHRASE, keystoreOf, keystoreDir } from '../../packages/dacs-client/test/helpers/keystore-world.mjs';
@@ -80,11 +81,13 @@ export function stampBlocks(world) {
     }
     if (message === 'getLastBlockNumber') return jsonResponse(ok(numbers.size + 1));
     const block = message === 'getBlockByNumber' && stamps.get(data.blockNumber);
-    if (!block && !(['getTransactionStatus', 'getTxByHash'].includes(message) && numbers.has(hash))) return prior(row);
+    const confirm = extra === 'confirmTx' && Number.isSafeInteger(data?.content?.reference_block) ? data.content.reference_block : null;
+    if (!block && confirm === null && !(['getTransactionStatus', 'getTxByHash'].includes(message) && numbers.has(hash))) return prior(row);
     // The world's own answer to this read, with only the block's number or time put in.
     const answer = await (await node.fetch(row.url, { method: 'POST', body: JSON.stringify(row.body), headers: { ...row.headers, [INNER_READ]: '1' } })).json();
     node.calls.splice(node.calls.findIndex(({ headers }) => headers[INNER_READ]), 1);
     if (block) answer.response.content.timestamp = block;
+    else if (confirm !== null && answer.response?.data) answer.response.data.reference_block = confirm;
     else if (answer.response?.blockNumber !== undefined) answer.response.blockNumber = numbers.get(hash);
     return jsonResponse(answer);
   };
@@ -137,7 +140,8 @@ function transport(world) {
     }
     if (origin === config.publicOrigin) {
       assert.ok((call.method === 'GET' && path === '/.well-known/dacs-seller.json')
-        || (call.method === 'POST' && SESSION_PATHS.has(path)));
+        || (call.method === 'POST' && (SESSION_PATHS.has(path)
+          || String(url) === config.publicOrigin + DACS_SELLER_SESSION_PATHS.replies)));
       world.sellerCalls.push(call);
       const response = await forward(started.host.url + path + search, init);
       call.status = response.status;
@@ -217,7 +221,14 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
   // The default keystore and seller fixtures use the same mnemonic. A buyer cannot buy from itself.
   const phrase = entropyToMnemonic(new Uint8Array(32).fill(7), wordlist);
   const { address: buyerAddress, privateKey } = await deriveWalletIdentity(phrase);
-  privateKey.fill(0);
+  try {
+    // A prior domain registration by this fixture buyer, independent of the session signature.
+    if (network?.domainProof) {
+      const account = buyerAddress.slice(2);
+      const message = Buffer.from('dacs-domain:v1:buyer.example.com:' + account);
+      network.domainProof(account, Buffer.from(ed25519Sign(message, privateKeyFromSeed(privateKey.subarray(0, 32)))).toString('hex'));
+    }
+  } finally { privateKey.fill(0); }
   const nativeSignatures = [], signedTransactions = [];
   const world = await purchaseWorld(t, { network,
     config: (config) => ({ ...config, ...network?.config, delegatedSessions: { encryptionKeyPath: join(config.dataDirectory, SELLER_SESSION_KEY_FILE) },
@@ -263,7 +274,8 @@ export async function createPaidWorld(t, { seams, refused = false, receiptFeeCei
     prepared: [], active: [], passive: [], status: [], calls: [], sellerCalls: [] });
   world.manual.answer = (shown) => shown.request.content.jobId === world.prepared[0]?.terms.protocol.jobId;
   world.options = { stateDir: join(root, 'buyer'), rpcUrl: relay.endpoint, transportAuthority: 'vector-authority',
-    keystorePath: keystoreDir(t).file(keystoreOf(phrase)), passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '18000000000', latch,
+    keystorePath: keystoreDir(t).file(keystoreOf(phrase)), passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '18000000000',
+    paymentInclusionMarginMs: 180_000, latch,
     approval: createTerminalApproval({ ...terminal, latch }), clock, now, directoryOrigin: network?.config.directoryOrigin ?? DIRECTORY,
     purchasePolicy: validatePurchasePolicy({ ...POLICY, ...(network && { origin: network.policyOrigin }) }), sellerEnrollmentFile, selection: { listingId, version, seller } };
   world.options.fetchImpl = transport(world);

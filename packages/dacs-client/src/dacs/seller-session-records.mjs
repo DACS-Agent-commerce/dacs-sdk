@@ -4,7 +4,7 @@
 // the response bytes and only the proof headers of that route. A later start of the same ID returns the snapshot and
 // sends nothing.
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
-import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
+import { DACS_SELLER_HTTP_HEADER, DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
 
@@ -32,6 +32,7 @@ const RETAINED_HEADERS = Object.freeze({
   [DACS_SELLER_SESSION_PATHS.begin]: answerProof,
   [DACS_SELLER_SESSION_PATHS.bootstrap]: answerProof,
   [DACS_SELLER_SESSION_PATHS.identity]: answerProof,
+  [DACS_SELLER_SESSION_PATHS.replies]: answerProof,
   [DACS_SELLER_SESSION_PATHS.commands]: Object.freeze({
     [DACS_SELLER_HTTP_HEADER]: { maxBytes: DACS_SELLER_HTTP_LIMITS.maxHeaderLength, grammar: /^[A-Za-z0-9_-]+$/ },
     [DERIVED_REQUEST_HEADER]: { maxBytes: DERIVED_HEADER_MAX_BYTES },
@@ -73,9 +74,19 @@ const requestLengths = (records) => records.reduce((sum, record) => sum + stored
  * for a malformed record.
  */
 export function admitNewSessionRequest(protocol, ...bodyB64s) {
+  admitRequests(protocol, bodyB64s, 0);
+}
+
+// A poll must leave room for at least one full-size command per seller route.
+export function admitReplyRequest(protocol, bodyB64) {
+  admitRequests(protocol, [bodyB64], Object.keys(DACS_SELLER_HTTP_PATHS).length);
+}
+
+function admitRequests(protocol, bodyB64s, reserve) {
   const records = sessionRecords(protocol);
-  if (records.length + bodyB64s.length > MAX_SESSION_RECORDS) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session requests it may keep');
-  if (bodyB64s.reduce((sum, bodyB64) => sum + bodyB64.length, requestLengths(records)) > SESSION_RECORDS_MAX_BYTES) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session request bytes it may keep');
+  if (records.length + bodyB64s.length + reserve > MAX_SESSION_RECORDS) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session requests it may keep');
+  const reservedBytes = reserve * Math.ceil(MAX_REQUEST_BYTES * 4 / 3);
+  if (bodyB64s.reduce((sum, bodyB64) => sum + bodyB64.length, requestLengths(records) + reservedBytes) > SESSION_RECORDS_MAX_BYTES) throw new OperationError('seller_request_limit', 'this purchase holds the most seller session request bytes it may keep');
 }
 
 /**

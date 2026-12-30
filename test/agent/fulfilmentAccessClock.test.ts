@@ -39,6 +39,26 @@ function observation(sent: boolean, observedAt: number): SellerDeliveryReconcili
     : { status: "absent", reason: "nothing submitted" };
 }
 
+function resolveAtBlock(
+  resolve: SellerFulfilmentDeps["resolveDelivery"],
+  observedAt: number,
+): SellerFulfilmentDeps["resolveDelivery"] {
+  return async (input) => {
+    const result = await resolve(input);
+    if (result.status !== "verified" || !result.value.anchorReceipt.blockRef) return result;
+    return {
+      ...result,
+      value: {
+        ...result.value,
+        anchorReceipt: {
+          ...result.value.anchorReceipt,
+          blockRef: { ...result.value.anchorReceipt.blockRef, height: "111", timestamp: observedAt },
+        },
+      },
+    };
+  };
+}
+
 const events = (dir: string) => readFileSync(join(dir, "effects"), "utf8").trim().split("\n");
 const used = ["payment", "audit", "consume"];
 const sent = [...used, "send"];
@@ -95,6 +115,7 @@ async function reopen(
       return { status: "accepted", reconciliationId: ID };
     },
     reconcileDelivery: async () => observation(events(dir).includes("send"), blockTime),
+    resolveDelivery: resolveAtBlock(h.deps.resolveDelivery, blockTime),
     async anchorEvidence(input) {
       record("publish");
       return h.deps.anchorEvidence(input);
@@ -262,6 +283,7 @@ function course() {
         reconcileDelivery: async () => effects.includes("send") && host.waitingForBlock
           ? { status: "pending", reason: "waiting for block", reconciliationId: ID }
           : observation(effects.includes("send"), host.block),
+        resolveDelivery: resolveAtBlock(f.deps.resolveDelivery, host.block),
         ...changes,
       });
     },
@@ -355,7 +377,7 @@ test("checks the submitted bytes even when the block precedes the access term", 
   const other = fixture(SPEC);
   Object.assign(other.artifact.cleartextPayload as object, { extra: "different" });
   other.artifact.anchoredValue = structuredClone(other.artifact.cleartextPayload);
-  expect(await order.run({ resolveDelivery: other.deps.resolveDelivery })).toMatchObject({
+  expect(await order.run({ resolveDelivery: resolveAtBlock(other.deps.resolveDelivery, order.block) })).toMatchObject({
     decision: "failed", errorClass: "permanent",
     evidence: { outcome: "failure", reason: "resolved delivery differs from the validated submitted candidate" },
   });

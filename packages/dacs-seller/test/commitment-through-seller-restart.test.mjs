@@ -3,7 +3,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
-import { earlyHostWorld } from './helpers/early-commitment-host-world.mjs';
+import './helpers/signature-commitment-host.mjs';
+const { earlyHostWorld } = await import('./helpers/early-commitment-host-world.mjs');
 import { buyer, fixtureRecord } from './helpers/protocol-fixture.mjs';
 
 // The host's journal lease and one millisecond: a request sent after it reaches recovery.

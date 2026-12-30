@@ -9,16 +9,21 @@
 // `x-dacs-session-answer` proof (seller-session-answer.mjs), and only then returned for the HTTP handler to write. Every other
 // refusal is an unsigned SellerTransportError that leaves the buyer nothing to keep. Nothing here writes HTTP or signs by itself.
 import { randomBytes } from 'node:crypto';
-import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
+import * as sdk from '@kynesyslabs/dacs';
+import { admitRawJson, canonicalize, isCanonicalClaimReference, isCanonicalJobId, isIdentityBundle, sameCanonicalClaimIdentity, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, DACS_SELLER_SESSION_PATHS, WireError, verifySellerSessionDelegation } from '@kynesyslabs/dacs/wire';
 import { readStopPredicate } from '../kill-switch.mjs';
 import { addressForClaim } from './demos-claims.mjs';
 import { purchaseSupport, verifyComponent } from './listing.mjs';
 import { listingPin } from './purchase-protocol.mjs';
+import { twoSidedChallenge } from './seller-challenge-ledger.mjs';
 import { bundleAuthentic, scopeTermsProblem } from './seller-context-route.mjs';
 import { delegatedCommandRoutes } from './seller-delegated-capabilities.mjs';
 import { delegatedSessionRows } from './seller-delegated-keys.mjs';
+import { bindSellerReplies, createSellerReplies } from './seller-replies.mjs';
 import { createJobLook } from './seller-request-places.mjs';
+import { twoSidedProfile } from './session-admission.mjs';
+import { createStartShare } from './seller-start-share.mjs';
 import { completeSessionAnswer } from './seller-session-answer.mjs';
 import { SELLER_CONTEXT_SCOPE_KEYS, SellerTransportError, sellerContextScopeHash } from './seller-transport-auth.mjs';
 
@@ -136,16 +141,23 @@ function refusalBinding(path, requestBytes) {
  * The delegated session routes over the host's Listing, wire context, session store (`sellerSessionStore(internals)`), custody
  * handle, public `sessions`, host lease, Listing-pinned `publicEndpoint`, seller clock `now`, context challenge route `context`
  * (its `challengeOnWire`) and capability store (`sellerCapabilityStore(internals)`). Returns the frozen
- * `{ jobOf, handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
+ * `{ counterparty, jobOf, handlers: { [path]: async ({ rawBody, body, signal }) => { status, bodyBytes, proofHeader } } }`: each handler takes the exact
  * admitted body bytes, their parsed value and the connection's abort signal, and resolves with the staged answer and its proof
  * header, or throws an unsigned SellerTransportError refusal. One request at a time holds each request ID. The identity step mints
  * each capability with `delegatedCommandRoutes(commitOnSignature)` (default false: the nine routes); a non-boolean
  * `commitOnSignature` throws a TypeError. A begin whose order time is past `newOrdersUntil` (default none) is refused `context_generated_at`.
  * Once `now()` is past it, a begin with a new request ID is refused `seller_not_ready` (503) with nothing stored, and a stored one goes on.
  */
-export function createDelegatedSessionRoutes({ listing, wire, store, internals, sessions, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
+export function createDelegatedSessionRoutes({ twoSided = false, replies, listing, wire, store, internals, sessions, readBalance, maxStartsPerHour, hostLease, publicEndpoint, now, context, capabilityStore, commitOnSignature = false, newOrdersUntil = Infinity }) {
   const allowedRoutes = delegatedCommandRoutes(commitOnSignature);
   const seller = listing.seller.identity.presentedBy, pin = listingPin(listing), support = purchaseSupport(listing);
+  const holdsPrice = async (buyer) => {
+    const address = addressForClaim(buyer), balance = await readBalance(address);
+    if (balance?.address !== address || typeof balance.balanceOs !== 'string' || !/^(?:0|[1-9][0-9]*)$/.test(balance.balanceOs)) unavailable();
+    return BigInt(balance.balanceOs) >= BigInt(support.price.amountOs);
+  };
+  const starts = createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour });
+  const ordinaryStarts = twoSided ? createStartShare({ db: internals.db, now, holdsPrice, maxStartsPerHour, paced: false }) : null;
   const inFlight = new Set();
   const complete = (path, requestId, requestBytes) => completeSessionAnswer({ internals, store, lease: hostLease, wire, publicEndpoint, path, requestId, requestBytes, now });
 
@@ -157,13 +169,15 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return null;
   };
 
-  // Stages the admitted refusal `code` on the reserved `row` at its revision, then completes it. A full refusal table leaves the row
-  // reserved and is refused unsigned, with no signature.
-  const stageAdmittedRefusal = async ({ path, requestId, requestBytes, row, request, status, code }) => {
+  const refusalArgs = ({ path, requestId, requestBytes, row, request, status, code, delegationExpiresAt }) => {
     const { jobId, buyer } = refusalBinding(path, requestBytes);
+    return { seller, requestId, route: path, bodyHash: sha256Hex(requestBytes), jobId, buyer, request, status, code,
+      ...(path === SESSION_BEGIN_PATH ? {} : { delegationExpiresAt }), message: store.REFUSAL_MESSAGES[code], expectedRevision: row.revision, lease: hostLease };
+  };
+  const stageAdmittedRefusal = async (input) => {
+    const { path, requestId, requestBytes } = input;
     try {
-      store.stageRefusalAnswer({ seller, requestId, route: path, bodyHash: sha256Hex(requestBytes), jobId, buyer, request, status, code,
-        message: store.REFUSAL_MESSAGES[code], expectedRevision: row.revision, lease: hostLease });
+      store.stageRefusalAnswer(refusalArgs(input));
     } catch (error) {
       if (error?.code === 'seller_session_refusal_capacity') refuseUnsigned(error.code, 503);
       unavailable(error);
@@ -276,10 +290,13 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
 
   // Stages `code` as the signed 409 refusal of the reserved `row` this request holds, naming the begin row's job, parties, Listing
   // pin and context hash.
-  const stageRefusal = (code, { path, body, rawBody, signal, frozen, row }) => {
-    assertOpen(signal);
-    return stageAdmittedRefusal({ path, requestId: body.requestId, requestBytes: rawBody, row,
-      request: sessionRequest(path, body.requestId, sha256Hex(rawBody), beginIdentity(frozen)), status: 409, code });
+  const routeRefusal = (code, { path, body, rawBody, frozen, row, delegationExpiresAt }) => ({
+    path, requestId: body.requestId, requestBytes: rawBody, row, delegationExpiresAt,
+    request: sessionRequest(path, body.requestId, sha256Hex(rawBody), beginIdentity(frozen)), status: 409, code,
+  });
+  const stageRefusal = (code, held) => {
+    assertOpen(held.signal);
+    return stageAdmittedRefusal(routeRefusal(code, held));
   };
   // Stages `error` when it is a refusal whose code a refusal row may store; rethrows anything else.
   const refuseOrRethrow = (error, held) => {
@@ -318,14 +335,24 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     const request = sessionRequest(SESSION_BOOTSTRAP_PATH, body.requestId, sha256Hex(rawBody), beginIdentity(frozen));
     const requestBase = Object.fromEntries(Object.entries(request).filter(([key]) => key !== 'nonce' && key !== 'expiresAt'));
     try {
-      const challenge = internalChallenge(frozen, verified, body.delegation);
-      const stageAnswer = store.bootstrapAnswerOnIssue({ seller, requestId: body.requestId, requestBase, delegationExpiresAt: verified.expiresAt,
-        expectedRevision: row.revision, lease: hostLease });
-      assertOpen(signal);
-      await context.challengeOnWire(wire, { ...challenge, method: 'POST', path: DACS_SELLER_HTTP_PATHS.contextChallenge, onOpened: () => {},
-        onIssueWithin: (answer, db) => { assertOpen(signal); return stageAnswer(answer, db); } });
+      const { jobId, buyer } = frozen.scope;
+      const issue = async (assertActive) => {
+        assertOpen(signal);
+        const challenge = internalChallenge(frozen, verified, body.delegation);
+        const stageAnswer = store.bootstrapAnswerOnIssue({ seller, requestId: body.requestId, requestBase, delegationExpiresAt: verified.expiresAt,
+          expectedRevision: row.revision, lease: hostLease });
+        assertOpen(signal);
+        await context.challengeOnWire(wire, { ...challenge, method: 'POST', path: DACS_SELLER_HTTP_PATHS.contextChallenge, onOpened: () => {},
+          onIssueWithin: (answer, db) => { assertActive(); assertOpen(signal); return stageAnswer(answer, db); } });
+      };
+      // reservePreCapability bound this exact verified delegation to the saved
+      // bootstrap row. A host setting cannot turn a TP-1 start into a paced one;
+      // on a two-sided host it still passes funding and hourly checks before issuing a place.
+      if (twoSidedProfile(verified.profile)) await starts.run({ jobId, buyer }, issue);
+      else if (ordinaryStarts) await ordinaryStarts.run({ jobId, buyer }, issue);
+      else await issue(() => {});
     } catch (error) {
-      return refuseOrRethrow(error, { ...route, row });
+      return refuseOrRethrow(error, { ...route, row, delegationExpiresAt: verified.expiresAt });
     }
     assertOpen(signal);
     return complete(SESSION_BOOTSTRAP_PATH, body.requestId, rawBody);
@@ -366,14 +393,44 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return bound;
   };
 
-  // A reserved identity row this request holds: the bundle's signature (409 buyer_bundle_unauthenticated, unsigned), its presenter,
-  // which must be the session buyer (a signed refusal), then the capability mint and the completion. The mint's refusal of a used,
-  // expired or unknown nonce is staged and signed.
+  // The ledger and the session use are consumed together with a refusal. A prior use keeps its own result.
   const resumeIdentity = async (route, row, bound) => {
-    const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle, held = { ...route, row };
-    if (!bundleAuthentic(bundle)) refuseUnsigned('buyer_bundle_unauthenticated', 409);
-    if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return stageRefusal('peer_context_mismatch', held);
+    const { body, rawBody, signal, frozen } = route, bundle = body.buyerIdentityBundle, held = { ...route, row, delegationExpiresAt: bound.delegationExpiresAt };
+    const { sessionNonce: nonce, requestId } = body, ledger = wire.store.challenges;
+    const directed = twoSidedChallenge(internals.db, frozen.scope.jobId);
+    if (!directed) {
+      if (!bundleAuthentic(bundle)) refuseUnsigned('buyer_bundle_unauthenticated', 409);
+      if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return stageRefusal('peer_context_mismatch', held);
+    }
+    if (directed && bundle.sessionNonce !== nonce) refuseUnsigned('seller_session_presentation_invalid', 400);
     const presentation = canonicalize(bundle), identity = beginIdentity(frozen);
+    const useUpAndRefuse = (code, ledgerCode) => {
+      assertOpen(signal);
+      const input = { nonce, jobId: identity.jobId, buyer: bundle.presentedBy, challengeScopeHash: identity.contextScopeHash,
+        presentationHash: sha256Hex(presentation), path: 'context' };
+      try {
+        const consume = store.consumeUseOnAttempt({ jobId: identity.jobId, nonce, consumedBy: requestId, lease: hostLease, refusal: refusalArgs(routeRefusal(code, held)) });
+        ledger.attempt(input, (answer, db) => {
+          consume(answer, db);
+          if (answer.kind === 'validate' && !ledger.recordFailedWithin(answer.owner, nonce, ledgerCode)) unavailable();
+        });
+      } catch (error) {
+        if (error?.code === 'seller_session_refusal_capacity') refuseUnsigned(error.code, 503);
+        if (error?.code !== 'seller_session_request_conflict') unavailable(error);
+        return stageRefusal(code, held);
+      }
+      return complete(SESSION_IDENTITY_PATH, requestId, rawBody);
+    };
+    if (directed) {
+      if (isIdentityBundle(bundle) && !sdk.isSupportedKind(bundle)) return useUpAndRefuse('unsupported', 'unsupported');
+      const proved = sdk.checkPresentation(bundle, { nonce, for: { subject: bundle.presentedBy } });
+      if (!proved.ok) refuseUnsigned('buyer_bundle_unauthenticated', 409);
+      if (!sameCanonicalClaimIdentity(bundle.presentedBy, frozen.scope.buyer)) return useUpAndRefuse('peer_context_mismatch', 'context_challenge_mismatch');
+    }
+    const matches = (entry) => entry?.state === 'issued' && entry.jobId === identity.jobId
+      && entry.buyer === identity.buyer && entry.challengeScopeHash === identity.contextScopeHash;
+    const issued = directed ? ledger.retained(nonce) : null;
+    if (directed && !matches(issued)) return useUpAndRefuse('seller_session_request_conflict', 'context_challenge_expired');
     const request = sessionRequest(SESSION_IDENTITY_PATH, body.requestId, sha256Hex(rawBody), { ...identity, nonce: body.sessionNonce, expiresAt: bound.delegationExpiresAt });
     assertOpen(signal);
     try {
@@ -383,6 +440,9 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
       // The staged answer carries the bearer; the completion reads it from the store, so this copy is cleared.
       minted.bodyBytes.fill(0);
     } catch (error) {
+      if (directed && error?.code === 'seller_session_request_conflict' && (issued.expiresAt <= now() || !matches(ledger.retained(nonce)))) {
+        return useUpAndRefuse(error.code, 'context_challenge_expired');
+      }
       return refuseOrRethrow(error, held);
     }
     assertOpen(signal);
@@ -399,7 +459,9 @@ export function createDelegatedSessionRoutes({ listing, wire, store, internals, 
     return reserveRoute(route, (row) => resumeIdentity(route, row, bound));
   };
 
+  const replyOptions = { internals, capabilityStore, hostLease, wire, publicEndpoint, now, messageLimit: context?.messageLimit };
+  const { handler, counterparty } = replies ? bindSellerReplies(replies, replyOptions) : createSellerReplies(replyOptions);
   const jobOf = createJobLook({ db: internals.db, now }, DACS_SELLER_SESSION_PATHS);
-  return Object.freeze({ jobOf, handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
-    [SESSION_IDENTITY_PATH]: guarded(handleIdentity) }) });
+  return Object.freeze({ counterparty, jobOf, nextStartFreeInMs: twoSided ? starts.nextFreeInMs : undefined, handlers: Object.freeze({ [SESSION_BEGIN_PATH]: handleBegin, [SESSION_BOOTSTRAP_PATH]: guarded(handleBootstrap),
+    [SESSION_IDENTITY_PATH]: guarded(handleIdentity), [DACS_SELLER_SESSION_PATHS.replies]: handler }) });
 }

@@ -1,3 +1,4 @@
+import { isNfc } from '../dacs/nfc.mjs';
 import { canonicalize, contentHash, isCanonicalJobId } from '@kynesyslabs/dacs';
 import { MAX_STORAGE_ARTIFACT_BYTES } from '../dacs/wallet-transactions.mjs';
 import { isReportableTitle } from '../dacs/listing.mjs';
@@ -8,7 +9,7 @@ import { isReportableTitle } from '../dacs/listing.mjs';
 // large a text can be.
 const REPORT_TEXT_MAX_BYTES = MAX_STORAGE_ARTIFACT_BYTES;
 const reportTextValid = text => typeof text === 'string' && text.length > 0 && text.length <= REPORT_TEXT_MAX_BYTES &&
-  Buffer.byteLength(text, 'utf8') <= REPORT_TEXT_MAX_BYTES && text.normalize('NFC') === text &&
+  Buffer.byteLength(text, 'utf8') <= REPORT_TEXT_MAX_BYTES && isNfc(text) &&
   !/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f\ud800-\udfff]/u.test(text);
 // A report is published whole in one storage CREATE, so its complete canonical
 // bytes, not only its text, must fit that CREATE's limit. Canonicalization itself

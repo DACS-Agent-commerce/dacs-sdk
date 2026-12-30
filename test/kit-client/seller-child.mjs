@@ -149,8 +149,7 @@ export async function createSellerFixtureNode(world, { key, cert } = {}) {
 // This changes only the fresh fixture, before any child or relay uses it; the same node retains its new signed reference.
 async function refreshFixtureWindow(world, stage5, now) {
   const { signer, node } = world;
-  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: now - 1000,
-    sessionNonce: stage5.listing.seller.identity.sessionNonce });
+  const unsigned = buildUnsignedIdentityBundle({ address: signer.address, presentedAt: now - 1000 });
   const identity = attachIdentityPresentation(unsigned, signer.signBytes(Buffer.from(unsigned.message)).toString('base64url'));
   const draft = structuredClone(stage5.listing);
   delete draft.signature;

@@ -28,5 +28,5 @@ export async function readPaymentForCancel(operation, coords, { protocol, closin
     const message = `Not cancelled: this payment, transaction ${hash}, stays held because ${why.reason}. No second payment is sent for this purchase.`;
     return { ...checked, held: true, message };
   }
-  return { operation: checked.operation, ended: snapshot };
+  return { operation: checked.operation, ended: snapshot, numberExplained: why.numberExplained === true };
 }

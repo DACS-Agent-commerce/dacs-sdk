@@ -49,7 +49,8 @@ export function createSellerAuthorityReader(inputs = {}) {
   const pinText = canonicalize(listingPin);
   // The seller's own entry, built from the record and the wire's constants as `bindTp1Profile` builds `binding.profile`.
   const ownEntry = () => ({ claim, profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
-    chainIdentity: identityRecord.chainIdentity, pinVersion: identityRecord.pinVersion }, modules: { ...TESTNET_PROFILE_TP1.tuple } });
+    chainIdentity: identityRecord.chainIdentity, pinVersion: identityRecord.pinVersion,
+    ...(TP1_PROFILE_REVISION === 'TP-1' ? {} : { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) }, modules: { ...TESTNET_PROFILE_TP1.tuple } });
 
   // The job's scope on this call: the request's own bootstrap scope, else a retained row that still grants; null when nothing
   // relates a buyer to the job.

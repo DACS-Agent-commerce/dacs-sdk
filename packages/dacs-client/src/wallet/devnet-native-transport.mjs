@@ -1,3 +1,32 @@
+import { domainReaders, journalDomains, noteDomain } from './journal-identity.mjs';
+import { isTwoSidedPayment, paymentLaneHeld, paymentLaneReopenable, paymentStoreBound, paymentStoreRequiredForReopen, twoSidedPayment, sharePaymentLane } from './payment-proof-lane.mjs';
+import { clearPaymentTime, paymentTimeLeft, retainedPayment, standaloneClock, timedPayment } from './payment-time.mjs';
+import { registerPaymentLane } from './payment-proof-lane.mjs';
+const authorizations = new WeakMap();
+const agreementKey = (writer, jobId, hash) => JSON.stringify([writer, jobId, hash]);
+
+/** Register for the retained Agreement CREATE of this purchase. Returns a synchronous unsubscribe function. */
+export function onCreateAuthorized(source, { writer, artifact, agreementHash }, notify) {
+  const waiting = authorizations.get(source);
+  const key = agreementKey(writer, artifact.jobId, agreementHash);
+  waiting.set(key, notify);
+  return () => { if (waiting.get(key) === notify) waiting.delete(key); };
+}
+
+function notifyAgreement(source, tx) {
+  const waiting = authorizations.get(source);
+  if (!waiting?.size) return;
+  const { from, data } = tx.content, op = data?.[1];
+  if (op?.metadata?.artifactKind !== 'Agreement') return;
+  const key = agreementKey(`did:demos:agent:${from.replace(/^0x/,'')}`, op.data.jobId, op.metadata.contentHash);
+  const notify = waiting.get(key);
+  if (!notify) return;
+  waiting.delete(key);
+  const copy = clone(tx);
+  void Promise.resolve().then(() => notify(copy)).catch(() => {});
+}
+
+export const transferClaimsKey = ({ network, chainIdentity }, address) => `devnet/transfer-claims/${JSON.stringify([network,chainIdentity,address])}`;
 // Explicit source capability, DEFAULT ABSENT. No environment/model option,
 // default chain pin, signer, key custody or review approval exists here.
 // The caller supplies independently trusted pins, the actual transport owner
@@ -6,13 +35,16 @@
 import { emptyOrNull, rigReadReply } from '../util/node-read-envelope.mjs';
 import { activeRig, committedRigInclusion, matchesRigDomain, rememberNetwork, selectedRig, trackNetworkWrite, validInclusionHeight } from '../util/network-selection.mjs';
 import { FEE_MEMBERS, SDK_GAS_OS, signedFeeOs, signedFeesOs } from './signed-write-fees.mjs';
+import { deriveStorageAddress } from '../dacs/wallet-transactions.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
 import { classifyStorageWriteSubmission, storageWriteAbsent, storageWriteAccountNonce, storageWriteConfirmationMatches, storageWriteIdentityMatches, rpcEnvelope, STORAGE_WRITE_SUBMISSION_PROFILE } from '../devnet-demo/storage-write-recovery.mjs';
 import { hasOnlyDataMembers } from '../util/ids.mjs';
 import { broadcastTaken, confirmationTransaction, hasKeys, storageConfirmationShapeMatches, nativePayloadDigest } from './payload-helpers.mjs';
 import { createHash, randomBytes } from 'node:crypto';
 import { AsyncLocalStorage } from 'node:async_hooks';
+import { isDeepStrictEqual } from 'node:util';
 import { paymentJournalCall, paymentJournalLock, paymentJournalReader } from '../dacs/payment-close-journal.mjs';
+import { matchesNativePayment } from '../dacs/unpaid-closing.mjs';
 import { isPurchaseStoreFailure } from '../dacs/purchase-store-failure.mjs';
 import { isHostStopRefusal } from '../host-stop.mjs';
 import { createDemosNetworkBinder, rigGenesisProjection } from '../dacs/network-binding.mjs';
@@ -24,7 +56,7 @@ import { verifyDemosSignature } from '../signatures.mjs';
 import { readTransactionSignaturePrefix } from '../dacs/transaction-signature-domain.mjs';
 import { closingVersion, readOwnerPrograms, sellerWriteDroppedThrough } from '@kynesyslabs/dacs/substrate';
 import { executionWindow, lastRunBlock, namesReferenceBlockRule, neverAppliesAgain, referenceBlockWindow } from './reference-block-window.mjs';
-import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey } from './effect-history.mjs';
+import { canonicalChainIdentity, createEffectHistory, isNativeWalletLaneKey, matchesPaymentPair, nativeWalletLaneKey, operationMetadata } from './effect-history.mjs';
 import { createRecoveryHistoryReady } from './effect-boundary.mjs';
 import { assertCurrentAuthorization, currentPassContext, insideEffectPass, notifyConnectionReleased, runInPassContext } from './pass-context.mjs';
 import { classifyDispatchHistory, keepsUnsentNumber, validClosing, interruptedClose, closedEnd, isSignedHeldSendHistory, nothingSent, provenEnd, stoppedAtItsRows, interruptedWithholdHistory, withheldBroadcast, withheldRow, completePaymentPasses, highestConfirmation, highestConfirmedForHash, referenceBlockOf } from './native-dispatch-history.mjs';
@@ -45,7 +77,8 @@ import { decodeDemosCommittedInclusion, decodeDemosUnknownTransactionStatus, dem
 import { observedTransaction, withDisposition, withTransaction } from '../dacs/transfer-record.mjs';
 import { observePayDemTransferCore } from '@kynesyslabs/dacs/seller';
 import { readNativeSendAmount } from '@kynesyslabs/dacs/seller/pay-dem-observer';
-import { ARTIFACT_SEPARATORS, canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, paymentEvidenceAddress, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, isCompositeVerificationRecord, isFinalityCommitmentRecord, isListing, isSettlementEvidence, logicalToStorageProgramName, paymentEvidenceAddress } from '@kynesyslabs/dacs';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 
 export const DEVNET_NATIVE_RPC_PATH = '/portal/api/devnet-native-wallet-rpc';
 export const DEVNET_NATIVE_BINDING_PATH = '/portal/api/devnet-native-wallet-binding';
@@ -164,6 +197,7 @@ export const rpcAuthRefusal = (error) => Object.hasOwn(AUTH_REFUSALS,error?.code
 // the terms, not the purchase.
 const PAYMENT_CANCELLED = 'this transfer has the terms of a cancelled payment; the operator\'s source refuses it, so this attempt was not sent (an earlier attempt may have been; readback shows it)';
 const TRANSFER_REFUSALS = Object.freeze({
+  pay_time_over: "The time to sign this payment is over or cannot be verified. This request signed and sent nothing. Check the purchase status and cancel only if it shows no payment.",
   payment_cancelled: PAYMENT_CANCELLED,
   transfer_mismatch: 'this transaction is not the transfer its signature lease named; the operator\'s source refuses it, so this attempt was not sent',
   transfer_unreadable: 'the operator\'s source cannot read one payer, payee and amount in this transfer, paid by its signer; it refuses it, so this attempt was not sent',
@@ -214,6 +248,9 @@ export const isDevnetDemoTransport = (v) => Boolean(v && demoCapabilities.has(v)
 export function registerHeldTransportFacade(facade, inner) {
   const set = [capabilities, agreementCapabilities, settlementCapabilities, deliveryCapabilities, demoCapabilities].find(candidate => candidate.has(inner));
   if (!set) throw new TypeError('a registered inner transport is required');
+  sharePaymentLane(facade, inner);
+  if (authorizations.has(inner)) authorizations.set(facade, authorizations.get(inner));
+  if (domainReaders.has(inner)) domainReaders.set(facade, domainReaders.get(inner));
   set.add(facade);
 }
 
@@ -277,6 +314,7 @@ export const isClaimRow = (row) => isTransferRow(row, ['leaseId', 'expiresAt', .
   && isText(row.leaseId) && isIsoTime(row.expiresAt) && (row.confirmTxAt === undefined || isIsoTime(row.confirmTxAt));
 const isRefusalRow = (row) => isTransferRow(row, ['gate', 'refusedAt']) && CANCEL_GATES.includes(row.gate) && isIsoTime(row.refusedAt);
 const isCancelledRow = (row) => isTransferRow(row, ['operationId', 'cancelledAt']) && isText(row.operationId) && isIsoTime(row.cancelledAt);
+export const retainedTransferClaims = (list) => wholeList(list,'transferClaims','dacs-chatgpt-plugin/native-transfer-claims/v1','claims',isClaimRow);
 export const retainedCancellations = (list) => wholeList(list ?? undefined,'cancelledPayments',CANCELLED_PAYMENTS,'transfers',isCancelledRow);
 export const cancelledPaymentsKey = (pins, address) => `devnet/cancelled-payments/${JSON.stringify([pins.network,pins.chainIdentity,address])}`;
 // All rows of such a list. An absent list is empty; one with another version, shape or row refuses, so no row is ever passed over.
@@ -481,7 +519,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   fetchImpl = globalThis.fetch, now = () => Date.now(), stamps = { next: () => now() }, monotonicNow = () => performance.now(), timeoutMs = 10000,
   leaseMs = 30000, inclusionWaitMs = 120000, inclusionPollMs = 500, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
   settlementPublication = null, deliveryPublication = null, demoArtifactPublication = null, authorityBinding, approveConfirmedWrite = null, boundary, reopenGrants = null, readReservedWrite = null,
-  networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
+  checkBuyerRecord, networkFeeCeilingOnly = false, noRepeatUnknownConfirm = false } = {}, agreement = false, settlement = false, delivery = false, demo = false) {
   const relayOptions = [networkFeeCeilingOnly, noRepeatUnknownConfirm];
   if (relayOptions.some((option) => typeof option !== 'boolean') || (relayOptions.includes(true) && (!agreement || settlement))) throw new TypeError('networkFeeCeilingOnly and noRepeatUnknownConfirm are boolean options of the Agreement transport only');
   if (!BOUNDARY_METHODS.every((name) => typeof boundary?.[name] === 'function')) throw new TypeError(`the effect boundary needs ${BOUNDARY_METHODS.join(', ')}`);
@@ -737,7 +775,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // Listing CREATE is checked against its own bound history instead (requireHeldListingUnsent).
   async function requireNeverTransmitted(scope, message, records = HELD_SEND_RECORDS.start) {
     if(scope?.heldPass) return (await requireHeldListingUnsent(scope,records,message)).tx;
-    const { status, message:why, cause, tx }=await nativeEligibility(scope);
+    const { status, message:why, cause, tx, missingPayment }=await nativeEligibility(scope,Boolean(scope?.transfer));
+    // An earlier cancellation is conclusive even when the wallet rows are gone. It never grants a lease.
+    if(missingPayment && !reopening.getStore()) {
+      const transfer=await identityOf(missingPayment);
+      if(await cancelledTransfer(missingPayment.from,transfer)) await refuseCancelled(missingPayment.from,transfer,'signature');
+    }
     if(status !== 'never-transmitted') throw Object.assign(new Error(`${why}; ${message}`,cause === undefined ? undefined : { cause }),{ code:'outcome_unknown',eligibility:status });
     return tx;
   }
@@ -794,11 +837,31 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const unavailable = (message, cause) => ({ status:'unavailable',message,cause });
   // Lane and intent rows that hold no broadcast answer: still at broadcast-started, or finished at the last check as withheld.
   const unanswered = (stored) => stored.closing === undefined && ((stored.stage === 'broadcast-started' && !stored.storageWriteReopened) || withheldRow(stored));
+  // The same content can be signed more than once. A foreign dispatch is
+  // unrelated only when its earlier signature identifies a different payment.
+  function separatePaymentHistory(records, operationId, artifact, hash, laneKey) {
+    const passes=new Map();
+    for(const record of records) {
+      if(record.operationId===operationId) continue;
+      if(record.artifactHash===artifact || typeof record.operationId!=='string' || !record.operationId) return false;
+      const key=JSON.stringify([record.artifactHash,record.passId]);
+      if(record.state==='signed') {
+        const other=decodeSignedTransaction(record.bytes), text=JSON.stringify(other);
+        if(!other?.content || !ADDRESS.test(other.content.from ?? '') || lane(other.content.from)!==laneKey
+          || !Number.isSafeInteger(other.content.nonce) || other.hash===hash || other.hash!==sha(JSON.stringify(other.content))
+          || Buffer.from(text).toString('base64')!==record.bytes || sha(text)!==record.artifactHash || passes.has(key)) return false;
+        passes.set(key,operationMetadata(record));
+      } else if(!isDeepStrictEqual(passes.get(key),operationMetadata(record))) return false;
+    }
+    return true;
+  }
   // A reopen needs one artifact, one pin and consistent open rows. An unavailable history never authorizes a request.
-  async function nativeEligibility({ operationId, lane:laneKey, hash }) {
-    let records;
-    try { records=await createEffectHistory({ journal }).readOperation({ lane:laneKey,operationId }); }
+  async function nativeEligibility({ operationId, lane:laneKey, hash, paired }, pairedPayment = false) {
+    if(typeof operationId!=='string' || !operationId) return unavailable('the reopen needs an operation');
+    let all;
+    try { all=await createEffectHistory({ journal }).readLane({ lane:laneKey }); }
     catch(cause) { return unavailable('the dispatch history cannot be read',cause); }
+    const records=all.filter(record=>record.operationId===operationId);
     const signed=records.find((record) => record.state === 'signed');
     if(!signed) return unavailable('the history holds no signed record of this operation on this lane');
     let tx;
@@ -827,6 +890,48 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         return unavailable('the payment needs two matching starts bound to its wallet lane');
     } else if(unfinished(row)) return unavailable('the lane holds another unfinished transfer');
     const history=classifyDispatchHistory(records);
+    if(history.status==='never-transmitted' && tx.content.type==='native') {
+      // A history can rule out a send, but cannot replace the two wallet rows of a two-sided payment or rows seen at entry.
+      // An ordinary payment without rows goes on only when its whole history proves that nothing was sent.
+      if(!retained) {
+        let proven=false, cause;
+        try { proven=!paired && !pairedPayment && await purchaseAllowsHistory(tx.content, records.length===1 ? operationId : undefined)
+          && await provenPaymentPasses(records,tx); } catch(error) { cause=error; }
+        if(!proven) return { ...unavailable('the payment needs its own lane and intent rows',cause), missingPayment:tx.content };
+      }
+      for(const { state, confirmation, gasOperation } of records) {
+        if(state!=='confirm-acknowledged') continue;
+        try {
+          if(!acceptsConfirmation(confirmation,tx) || !isDeepStrictEqual(gasOperation,confirmation.response.data.gas_operation ?? null)
+            || !feeViewIsSigned(gasOperation,tx.content.transaction_fee)) return unavailable('the retained payment confirmation or fees do not match');
+        } catch(cause) { return unavailable('the payment confirmation cannot be verified',cause); }
+      }
+      // The payment hash covers content. A different encoding of the envelope has its own artifact history.
+      const seenSigned = new Set();
+      for(const record of all) {
+        if(record.artifactHash===artifactHash) {
+          if(record.operationId!==operationId) return unavailable('another operation holds the same payment');
+        } else if(record.state==='signed') {
+          let other;
+          try { other=decodeSignedTransaction(record.bytes); }
+          catch(cause) { return unavailable('a signed transaction on the lane cannot be read',cause); }
+          const text=other && typeof other==='object' && !Array.isArray(other) ? JSON.stringify(other) : null;
+          if(!text || Buffer.from(text).toString('base64')!==record.bytes || sha(text)!==record.artifactHash
+            || !other.content || typeof other.content!=='object' || Array.isArray(other.content)
+            || !HASH.test(other.hash ?? '') || sha(JSON.stringify(other.content))!==other.hash) {
+            return unavailable('a signed transaction on the lane is malformed');
+          }
+          if(other.hash===hash) return unavailable('another artifact holds the same payment');
+          seenSigned.add(record.artifactHash);
+        } else if(!seenSigned.has(record.artifactHash)) return unavailable('a dispatch record on the lane has no signed record');
+      }
+      if(pairedPayment) {
+        try {
+          if(!separatePaymentHistory(all,operationId,artifactHash,hash,laneKey))
+            return unavailable('the lane cannot rule out another dispatch of this payment');
+        } catch(cause) { return unavailable('the dispatch history cannot be read',cause); }
+      }
+    }
     if(history.status==='never-transmitted' && retained && sellerArtifactCreate(tx.content)) {
       if(row.storageWriteResends!==undefined || retained.storageWriteResends!==undefined) return unavailable('a resend was reserved for this CREATE');
       if(row.storageWriteTries!==undefined || retained.storageWriteTries!==undefined) {
@@ -837,6 +942,32 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     }
     if(history.status==='never-transmitted' && !await currentSellerCreate(tx)) return unavailable('the retained CREATE is no longer current');
     return { ...history,tx };
+  }
+  const purchaseAllowsHistory = async (content, requiredOperationId) => paymentStoreBound(capability)
+    ? !await twoSidedPayment(capability,content.from,{ ...await identityOf(content), requiredOperationId }) : requiredOperationId===undefined;
+  // The operation and the signed artifact must tell the same story, including every pass in commit order.
+  async function provenPaymentPasses(records,tx) {
+    const first=records[0], expected=operationOf(first,tx);
+    if(!isDeepStrictEqual(records,await historyOf(first)) || expected.debitOs===null || sha(JSON.stringify(tx.content))!==tx.hash
+      || records.some(record=>!isDeepStrictEqual(operationMetadata(record),expected))) return false;
+    const bytes=Buffer.from(JSON.stringify(tx)).toString('base64');
+    let i=0;
+    for(let pass=1;i<records.length;pass++) {
+      const passId=`p${pass}`;
+      const take=state=>records[i]?.state===state && records[i].passId===passId ? records[i++] : undefined;
+      if(take('signed')?.bytes!==bytes) return false;
+      // Phase 0 can reopen an ordinary first signature before any confirmation or dispatch.
+      if(records.length===1) return true;
+      // A later pass may stop after copying the bytes of a verified confirmation.
+      if(i===records.length && records[i-2]?.state==='confirm-acknowledged') return true;
+      if(take('confirm-started')) {
+        if(!acceptsConfirmation(take('confirm-acknowledged')?.confirmation,tx)) return false;
+        // A withheld dispatch may follow the confirmation on this pass or have its own signed pass.
+        if(records[i]?.state!=='dispatch-started') continue;
+      }
+      if(!take('dispatch-started') || !take('dispatch-withheld')) return false;
+    }
+    return true;
   }
   // A stored evidence CREATE owns the signer's next nonce until its reservation has ended: a write sent before could take it and leave
   // that CREATE unexecutable. A nonce the chain has used does not end it. The reserved CREATE itself is not refused. Before the broadcast this only tells the wallet early that nothing
@@ -882,7 +1013,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // not, an expired claim without such a record has sent nothing. Written
   // only under this record's own lock, taken inside the lane lock to add a
   // claim, so no process loses another's claim.
-  const claimsKey = (address) => `devnet/transfer-claims/${JSON.stringify([pinned.network,pinned.chainIdentity,address])}`;
+  const claimsKey = (address) => transferClaimsKey(pinned, address);
   // Refused transfers. Each gate that refuses a transfer for a cancelled
   // payment's terms first keeps that refusal here: the exact transfer (its
   // terms and payload digest, which name one handoff's payload), the gate and
@@ -909,7 +1040,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // The transfer a wallet names with its signature-phase request
   // (sdk-provider.mjs sendTransaction), its terms normalized as above;
   // anything malformed names none.
-  const declaredTransfer = (t) => agreement && t && typeof t === 'object' && Number.isSafeInteger(t.nonce) && nativeAddress(t.to) !== null && decimalOs(t.amountOs) !== null && HASH.test(t.payloadDigest ?? '')
+  const declaredTransfer = (t) => agreement && hasKeys(t, ['nonce','to','amountOs','payloadDigest']) && Number.isSafeInteger(t.nonce) && t.nonce > 0
+    && nativeAddress(t.to) !== null && decimalOs(t.amountOs) !== null && typeof t.payloadDigest === 'string' && HASH.test(t.payloadDigest)
     ? { nonce:t.nonce,to:nativeAddress(t.to),amountOs:t.amountOs,payloadDigest:t.payloadDigest } : null;
   // The same settlement terms: any transfer that settles one settles the
   // other (its time, data encoding, address case, fee and signature aside), so
@@ -933,6 +1065,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         await retain(refusedKey(address),{ refusedTransfers:'dacs-chatgpt-plugin/refused-native-transfers/v1',refusals:[...refusals,{ ...termsOf(transfer),gate,refusedAt:new Date(now()).toISOString() }].slice(-REFUSALS_KEPT) });
       });
     } catch { /* the refusal stands */ }
+    clearPaymentTime(journal,address,transfer.payloadDigest);
     fail('payment_cancelled',PAYMENT_CANCELLED);
   };
   const live = (claim) => Date.parse(claim.expiresAt) > now();
@@ -953,6 +1086,34 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     try { if ((await journal.get(claimsKey(address)))?.claims?.some((c) => sameTransfer(c,transfer))) await writeClaims(address,(claims) => claims.filter((c) => !sameTransfer(c,transfer))); }
     catch { /* the claims stay */ }
   };
+  // A dispatch can start before its intent exists. An unanswered start holds the
+  // payment beyond lease expiry. Once issued, the intent and lane govern readback.
+  // A withheld intent names no attempt, so it answers no start that is still open.
+  const interruptedDispatch = async (address, transfer) => {
+    if (!await twoSidedPayment(capability, address, transfer)) return false;
+    const records=await createEffectHistory(paymentJournalReader({ journal })).readLane({ lane:lane(address) }).catch(error => {
+      if (interruptsReadback(error?.cause)) throw error.cause;
+      throw error;
+    });
+    const pending=new Map();
+    for (const record of records) {
+      if (record.kind === 'create') continue;
+      const pass=JSON.stringify([record.operationId,record.artifactHash,record.passId]);
+      if (record.state === 'dispatch-started') pending.set(pass,record);
+      if (record.state === 'dispatch-withheld' || record.state === 'dispatch-acknowledged') pending.delete(pass);
+    }
+    for (const { operationId,artifactHash } of pending.values()) {
+      const signed=records.find(r=>r.state === 'signed' && r.operationId === operationId && r.artifactHash === artifactHash);
+      if (!signed) return true;
+      let tx;
+      try { tx=decodeSignedTransaction(signed.bytes); } catch { return true; }
+      if (sha(JSON.stringify(tx)) !== artifactHash || tx?.content?.from !== address || tx.content.type !== 'native') return true;
+      if (!mayBeTransfer(nativeTransferTerms(tx.content),transfer)) continue;
+      const issued=await paymentRow(intent(tx.hash));
+      if (!issued || withheldBroadcast(issued)) return true;
+    }
+    return false;
+  };
   // A live claim on this transfer's terms, or a retained transfer that has, or
   // for an unreadable term may have, those terms and is not yet read back. A
   // withheld broadcast still needs proof of its end before purchase cancellation.
@@ -960,6 +1121,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // (unissued) refuses the cancellation.
   const transferClaimed = async (address, transfer) => {
     if ((await paymentRow(claimsKey(address)))?.claims?.some((c) => sameTransfer(c,transfer) && live(c))) return 'signature-lease';
+    if (await interruptedDispatch(address,transfer)) return 'dispatch-started';
     const latest = await paymentRow(lane(address));
     return latest && !['observed','failed'].includes(latest.stage) && mayBeTransfer(nativeTransferTerms(latest.signedTransaction?.content),transfer) ? latest.stage : null;
   };
@@ -1245,7 +1407,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (prior && (!unfinished(row) || row.hash !== prior.hash || row.signedTransaction?.hash !== prior.hash
       || row.signedTransaction.content?.from !== address || row.nonce !== prior.nonce || row.signedTransaction.content.nonce !== prior.nonce
       || !['broadcast-started','broadcast-accepted'].includes(row.stage))) unknownOutcome();
-    return { binding, pending:unfinished(row) ? { hash:row.hash,nonce:row.nonce,stage:row.stage } : null };
+    return { binding, ...(await timedPayment(journal,address,null) === null ? {} : { timedPayment: true }), pending:unfinished(row) ? { hash:row.hash,nonce:row.nonce,stage:row.stage } : null };
   }
   // The signature lease's connection fence. With a boundary it is the boundary's hold on the
   // owner's fence: admission, stop, fee and binding are checked before the wait and again once
@@ -1274,9 +1436,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // profile nothing is kept: each request asks the node, and an answer that differs from the profile is refused. Called only under a lease, so a request
   // refused before it holds one reads nothing. `reused` tells a kept answer from one just read; `fresh` passes over a kept inactive one.
   let signatureDomainEvidence = null;
-  const readSignatureDomain = async ({ fresh = false } = {}) => {
+  const readSignatureDomain = async ({ fresh = false, record = true } = {}) => {
     const rig = activeRig(), connection = await context(), kept = signatureDomainEvidence;
-    if (!rig && kept && sameContext(kept.connection, connection) && (kept.chainId !== null || (!fresh && now() - kept.readAt < INACTIVE_SIGNATURE_DOMAIN_REUSE_MS))) return { chainId:kept.chainId, reused:true };
+    if (record && !rig && kept && sameContext(kept.connection, connection) && (kept.chainId !== null || (!fresh && now() - kept.readAt < INACTIVE_SIGNATURE_DOMAIN_REUSE_MS))) return { chainId:kept.chainId, reused:true };
     let info;
     try { info = await node('getNetworkInfo', {}); } catch (cause) {
       throw Object.assign(new Error('the node\'s signature domain could not be read', { cause }), { code:'signature_domain_unreadable' });
@@ -1285,7 +1447,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     if (rig && !matchesRigDomain(info)) fail('signature_domain_malformed','the node\'s getNetworkInfo does not match the selected profile signature domain');
     if (typeof active !== 'boolean' || (active && !(Number.isSafeInteger(chainId) && chainId >= 0))) fail('signature_domain_malformed','the node\'s getNetworkInfo does not say whether the signature domain is active, or gives no chain id for it');
     if (!sameContext(await context(), connection)) fail('connection_changed','the connection changed while the signature domain was read');
-    if (rig) return { chainId, reused:false };
+    if (rig || !record) return { chainId:active ? chainId : null, reused:false, connection };
     // Another request may have kept an active answer for this connection while this read was in flight. The fork does
     // not deactivate, so a late inactive answer never replaces it: the kept active domain is the one that applies.
     const current = signatureDomainEvidence;
@@ -1300,8 +1462,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   const verifyTransactionSignature = async (tx) => {
     const signedUnder = (chainId) => verifyDemosSignature({ address:tx.content.from, message:chainId === null ? tx.hash : `${SIGNATURE_DOMAIN_PREFIX}${chainId}:${tx.hash}`, signature:tx.signature.data });
     const { chainId, reused } = await readSignatureDomain();
-    if (signedUnder(chainId)) return;
-    if (chainId !== null || !reused || !signedUnder((await readSignatureDomain({ fresh:true })).chainId)) fail('native_only',ONLY_ORIGINAL_SENDS);
+    if (signedUnder(chainId)) return chainId;
+    if (chainId !== null || !reused) fail('native_only',ONLY_ORIGINAL_SENDS);
+    const fresh = await readSignatureDomain({ fresh:true });
+    if (!signedUnder(fresh.chainId)) fail('native_only',ONLY_ORIGINAL_SENDS);
+    return fresh.chainId;
   };
   function signedTransaction(body, headers) {
     const call=body.params?.[0], tx=call.extra === 'confirmTx' ? call.data : confirmationTransaction(call.data?.response?.data, Boolean(activeRig()));
@@ -1310,11 +1475,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     const native=c?.type === 'native' && c.data?.[0] === 'native' && c.data?.[1]?.nativeOperation === 'send' && Array.isArray(c.data[1].args) && c.data[1].args.length === 2 && c.data[1].args[0] === c.to;
     const op=c?.data?.[1];
     const createKind=op?.metadata?.artifactKind;
-    const settlementArtifact=createKind==='SettlementEvidence' && settlement && !Object.hasOwn(op.data ?? {},'artifactType') && isSettlementEvidence(op.data)
-      && op.data.phase===publication.phase && op.data.outcome==='success' && op.data.paymentAmount?.currency==='DEM'
-      && op.metadata.logicalAddress===paymentEvidenceAddress(op.data.jobId,publication.railId,publication.phaseIndex)
-      && contentHash(op.data)===op.metadata.contentHash && op.data.signature?.signer===`did:demos:agent:${c?.from?.replace(/^0x/,'')}`
-      && verifyDemosSignature({address:c?.from,message:Buffer.from(signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence,op.metadata.contentHash)).toString('utf8'),signature:op.data.signature?.value});
+    const buyerRecord = createKind === 'CompositeVerificationRecord' && !demo
+      && checkBuyerRecord?.(c) === true
+      && c.amount === '0' && c.transaction_fee?.rpc_address === null && c.transaction_fee.additional_fee === '0'
+      && op.metadata.envelopeHash === sha(canonicalize(op.data))
+      && Number.isSafeInteger(c.nonce) && c.nonce > 0 && ADDRESS.test(c.from)
+      && op.programName === logicalToStorageProgramName(op.metadata.logicalAddress)
+      && op.storageAddress === deriveStorageAddress(c.from, op.programName, c.nonce);
+    const evidence=createKind==='SettlementEvidence' && settlement && signingBytesFor(op.data,'SettlementEvidence',isSettlementEvidence);
+    const ev=evidence && evidence.ok ? evidence.value.record : null;
+    const settlementArtifact=ev && !Object.hasOwn(ev,'artifactType')
+      && ev.phase===publication.phase && ev.outcome==='success' && ev.paymentAmount?.currency==='DEM'
+      && op.metadata.logicalAddress===paymentEvidenceAddress(ev.jobId,publication.railId,publication.phaseIndex)
+      && evidence.value.recordHash===op.metadata.contentHash && ev.signature?.signer===`did:demos:agent:${c?.from?.replace(/^0x/,'')}`
+      && verifyDemosSignature({address:c?.from,message:Buffer.from(evidence.value.bytes).toString('utf8'),signature:ev.signature?.value});
     const db=op?.metadata?.deliveryBinding;
     const deliveryArtifact=createKind==='Deliverable' && delivery && !Object.hasOwn(op.data ?? {},'artifactType')
       && op.data?.reportVersion==='1' && op.data?.kind==='dacs-chatgpt-plugin/fixture-test-report'
@@ -1343,7 +1517,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           phaseIndex:deliveryDeclaration.phaseIndex,listing:op.data.listing,agreementHash:op.data.agreementHash,fulfilmentId:db?.fulfilmentId,
           purchaseAmount:db?.purchaseAmount,payloadHash:op.metadata.contentHash}) && typeof db?.fulfilmentId==='string' && db.fulfilmentId.length>0 && db.fulfilmentId.length<=128
         && db.purchaseAmount?.currency==='DEM' && typeof db.purchaseAmount?.amount==='string'));
-    const create=agreement && c?.type==='storageProgram' && c.data?.[0]==='storageProgram' && op?.operation==='CREATE_STORAGE_PROGRAM' && (createKind==='Agreement' || settlementArtifact || deliveryArtifact || demoArtifact)
+    const create=agreement && c?.type==='storageProgram' && c.data?.[0]==='storageProgram' && op?.operation==='CREATE_STORAGE_PROGRAM' && (createKind==='Agreement' || buyerRecord || settlementArtifact || deliveryArtifact || demoArtifact)
       && op.storageAddress===c.to && op.salt==='' && op.encoding==='json' && op.acl?.mode==='public' && c.network===pinned.network && c.chainIdentity===pinned.chainIdentity
       && canonicalize(op.metadata.networkBinding)===canonicalize(declaration);
     if (!c || !ADDRESS.test(c.from ?? '') || (!native && !create)
@@ -1380,7 +1554,11 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // that record. A relay rechecks uncertain and acknowledged confirmations under that lock.
   const confirmAsStage = async (lease, tx, refuseIfCancelled, confirmOnce, accepted, ownRetained) => {
     const feeView = networkFeeCeilingOnly ? { confirmedDebitOs:feeCeilingDebitOs(tx) } : undefined;
-    const confirm = async () => ({ answer:await lease.fence.hold.run(async () => boundary.dispatchPass(await withOpenCreate(journal, pinned, tx, () => retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx)), feeView)), confirmOnce,
+    const confirm = async () => ({ answer:await lease.fence.hold.run(async () => boundary.dispatchPass(await withOpenCreate(journal, pinned, tx, async () => {
+      const signed = await retainSigned(operationOf(lease, tx), Buffer.from(JSON.stringify(tx)), feeView);
+      notifyAgreement(capability, tx);
+      return signed;
+    }), confirmOnce,
       { explicit:true, stage:'confirm', ...feeView, material:(answer) => accepted() ? { confirmation:answer, gasOperation:answer.response.data.gas_operation ?? null } : undefined })) });
     return laneLock(tx.content.from, async () => {
       requireOpenLease(lease);
@@ -1621,8 +1799,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     return noteHeld({ disposition:'pending',hash,nonce,noResend:true,reason:MISSING_CLOSING_BUILD },
       { code:FATE_UNPROVEN,cause:new Error(MISSING_CLOSING_BUILD) });
   }
-  async function releaseFailedPayment({ address,r,status,binding,latest }) {
-    const { hash }=r,atNumber=[],required={},info=await otherSignedWrite(address,r,atNumber,required) ? null : await failedForGood(r,status,binding);
+  async function releaseFailedPayment({ address,r,status,binding,latest,used=false }) {
+    const { hash }=r,atNumber=[],required=used?{usedByFailure:true}:{},info=await otherSignedWrite(address,r,atNumber,required) ? null : await failedForGood(r,status,binding);
     if(info===null){
       if(!(await listedInBlock(hash,status.blockNumber)))return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
       return {disposition:'failed',hash,nonce:r.nonce,noResend:true,resolved:false};
@@ -1787,7 +1965,18 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     } catch(error) { if(interruptsReadback(error)) throw error; if(interruptsReadback(error?.cause)) throw error.cause; if(error?.code?.startsWith('journal')) throw error; why.error=error; }
     return saved;
   }
-  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, closingPair) {
+  const recordActiveDomain = async (b, before, kept = signatureDomainEvidence) => {
+    const { chainId, connection } = await readSignatureDomain({ record:false }), after = await b.beforeBroadcast(before);
+    if (!sameContext(after, before) || !sameContext(after, connection)) fail('connection_changed', 'the connection changed before the domain was recorded');
+    if (chainId === null || Object.is(chainId, -0)) { if (activeRig()) fail('signature_domain_malformed', 'the signature domain is not active for the selected profile'); return; }
+    const d = journalDomains.get(journal) ?? new Map();
+    journalDomains.set(journal, noteDomain(kept?.chainId != null && sameContext(kept.connection, after) && kept.chainId !== chainId ? noteDomain(d, after.chainIdentity, kept.chainId) : d, after.chainIdentity, chainId));
+  };
+  const loadActiveDomain = async (before) => {
+    try { await recordActiveDomain(makeBinder(false), before); }
+    catch (error) { if (interruptsReadback(error)) throw error; }
+  };
+  async function readback(address, hash, writeProof, failedNonceFence, consumedByHash, closingPair, keepUsed) {
     if (!ADDRESS.test(address ?? '') || !HASH.test(hash ?? '')) fail('invalid_params','a public native writer and hash are required');
     return fenced(() => paymentJournalLock({ withWalletLock:laneLock },address,async () => {
       await clearDeadReservationLock(address);
@@ -1816,6 +2005,9 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(closed) return closedEnd(closed) ? finalEnd(closed) : { disposition:'pending',hash,nonce:closed.nonce,noResend:true };
       }
       if (!r || r.hash !== hash || r.signedTransaction?.content?.from !== address) fail('not_issued','this hash is not the retained native transfer by this writer');
+      // A two-sided handoff requires proof for its own hash, even if the number is taken.
+      if(consumedByHash!==undefined && r.signedTransaction.content.type==='native' && paymentLaneHeld(capability,address,r.nonce))
+        fail('readback_unverified','another transaction cannot resolve a payment');
       if(latest?.hash===hash && latest.closing!==undefined && r.closing===undefined) fail('readback_unverified',
         missingBuild(latest) ? MISSING_CLOSING_BUILD : 'the wallet holds a closing mark absent from the intent');
       const sameLane=latest?.hash===hash;
@@ -1868,6 +2060,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const storageWrite=r.signedTransaction.content.type==='storageProgram';
         const why={},ended=closedEnd(r)!==null,reprove=!ended && (supersededRow(r) || ((!storageWrite || consumedByHash!==undefined) && r.stage==='failed' && !unsentRow(r)));
         const pending=(row) => noteHeld({ disposition:'pending',hash,nonce:row.nonce,noResend:true,...keptReferenceBlock(row),...keptTries(row,retryIntent) },why.error);
+        const heldFailure=agreement && !storageWrite && failedNonceFence!==undefined
+          && (keepUsed!==undefined || paymentLaneHeld(capability,address,r.nonce));
         if(inclusionOnly && !verifiedInclusion(status)) return pending(r);
         const unsent=unsentRow(r);
         const laneConflict=() => sameLane && ((!RESENDABLE_STAGES.has(latest.stage) && latest.stage!=='failed') ||
@@ -1896,6 +2090,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // A native payment that the node calls failed in a named block is judged by its body and that block, as one it calls included is.
         const failedTransfer=agreement && r.signedTransaction.content.type==='native' && failedInBlock(status);
         if (!verifiedInclusion(status) && !failedTransfer) {
+          if(heldFailure) return pending(r);
           // A withheld broadcast waits for the result while closing or listed in a block.
           if (['included','failed'].includes(status?.state)) return pending(r);
           const stopped=r.stage==='broadcast-started' && !r.closing?.stage && (!kept || r.closing!==undefined) && await unissuedWrite(address,hash,stoppedAtItsRows);
@@ -1942,11 +2137,19 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         if(agreement && r.signedTransaction.content.type==='native' && tx?.status==='failed'){
           if(!Number.isSafeInteger(status.blockNumber) || status.blockNumber<0 || tx.hash!==hash || tx.blockNumber!==status.blockNumber || !(await nativeExecutionMatches(tx,r.signedTransaction,hash)))fail('readback_unverified','the failed native transfer differs from the retained signed transaction');
           if(failedNonceFence!==undefined && (!Number.isSafeInteger(failedNonceFence) || failedNonceFence<0 || r.nonce!==failedNonceFence+1))fail('invalid_params','the failed transfer must match the saved nonce fence');
-          if(failedNonceFence!==undefined || consumedByHash!==undefined) return releaseFailedPayment({ address,r,status,binding,latest });
+          if(heldFailure){
+            // A used number is a warning. Never read past it without saving it or close on that evidence.
+            // The payment ends only by the full proof of its own failure, which must also explain a used number.
+            if(typeof keepUsed!=='function') return pending(r);
+            const nonce=nonceFromNode(await node('getAddressNonce',{address})),used=nonce>failedNonceFence;
+            if(used) await keepUsed(nonce);
+            if(!ended) return releaseFailedPayment({ address,r,status,binding,latest,used });
+          } else if(failedNonceFence!==undefined || consumedByHash!==undefined) return releaseFailedPayment({ address,r,status,binding,latest });
           if(!await listedInBlock(hash,status.blockNumber,r.closing?.failure ?? r.failure))return {disposition:'pending',hash,nonce:r.nonce,noResend:true};
           if(ended && latest?.hash===hash && !closedEnd(latest))await retain(lane(address),r);
           return finalEnd(r);
         }
+        if(heldFailure) return pending(r);
         const receipt=reused?clone(cached.receipt):await inclusionReceipt(address,hash,r,binding,status,tx);
         if(retirement) return { disposition:'included',receipt,noResend:true };
         if(!reused)step(r.signedTransaction,'readback-verified','complete',proofStarted);
@@ -1955,6 +2158,32 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         // A confirmed execution of these exact bytes supersedes the earlier
         // unsent mark. Keeping it would block the next evidence claim forever.
         if(r.signedTransaction.content.type==='native' && r.failure?.unsent===true) delete observed.failure;
+        const twoSided=agreement && !storageWrite && await isTwoSidedPayment(capability,address,hash,
+          { ...await identityOf(r.signedTransaction.content), network:pinned.network, chainIdentity:pinned.chainIdentity });
+        if (twoSided) {
+          // A held lane keeps its row until the payment is proven. A later reading of the same network and node differs in its
+          // time only, so keep the reading the payment was sent under. Both rows then still name one binding.
+          if (sameLane && latest.networkBinding?.bindingId === binding.bindingId) observed.networkBinding = latest.networkBinding;
+          // A two-sided observed payment must pass the strict receipt shape check.
+          if (r.stage === 'failed') delete observed.failure;
+          const matches = () => matchesNativePayment(r, receipt, journal, { allowRotatedEndpoint: true })
+            && matchesNativePayment(observed, receipt, journal)
+            && (!sameLane || matchesNativePayment(latest, receipt, journal, { allowRotatedEndpoint: true }));
+          if (!matches()) {
+            if (!activeRig() && !(journalDomains.get(journal)?.has(receipt.chainIdentity))
+              && (!Object.hasOwn(r, 'signatureChainId') || (sameLane && !Object.hasOwn(latest, 'signatureChainId')))) {
+              await loadActiveDomain(binding);
+            }
+            if (!matches()) fail('readback_unverified','the receipt does not match the retained payment');
+          }
+          // The intent can be observed while the lane still holds the dispatch.
+          // A fresh readback connection must not split their original binding.
+          if (sameLane && kept && RESENDABLE_STAGES.has(kept.stage) && isDeepStrictEqual(kept, latest)) {
+            const retained = { ...observed, networkBinding: kept.networkBinding };
+            if (!matchesNativePayment(retained, receipt, journal)) fail('readback_unverified','the receipt does not match the retained payment');
+            observed = retained;
+          }
+        }
         if(lostArtifact && kept?.stage==='observed' && kept.receipt) {
           const comparable={ ...kept,networkBinding:binding,receipt:{ ...kept.receipt,blockHash:receipt.blockHash } };
           if(canonicalize(observed)!==canonicalize(comparable))
@@ -1971,31 +2200,65 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           else if(journal.usage?.(()=>null).rows.some(row=>row.key===intent(hash) && row.archived===true))
             return { disposition:'included',receipt,noResend:true };
         }
-        await retain(intent(hash),observed);
-        if(latest?.hash === hash)await retain(lane(address),observed);
+        const held = () => agreement && !storageWrite && paymentLaneHeld(capability,address,r.nonce);
+        if (!twoSided && held()) return { disposition:'included',receipt,noResend:true };
+        if (twoSided) {
+          if (kept?.stage !== 'observed') await retain(intent(hash),observed);
+          if (sameLane && !paymentLaneHeld(capability,address,r.nonce) && latest.stage !== 'observed') await retain(lane(address),observed);
+        } else {
+          await retain(intent(hash),observed);
+          if(sameLane && !held())await retain(lane(address),observed);
+        }
         if(agreement) await pruneClaims(address,nativeTransferTerms(r.signedTransaction.content));
+        const clock = standaloneClock(journal,address);
+        if (clock && r.signedTransaction.content.type === 'native' && clock.payloadDigest === await nativePayloadDigest(r.signedTransaction.content))
+          clock.finished = true;
         return { disposition:'included',receipt,noResend:true };
     }));
   }
+  async function requireOpenPayment(address, hash, transfer, message) {
+    const open = await paymentLaneReopenable(capability, address, hash, transfer);
+    if (!open) fail('outcome_unknown', message);
+  }
   // Consume one grant. Each request uses its original operation and checks the rows under the wallet lock.
-  async function reopenWithheldBroadcast({ capability, signRpc } = {}) {
-    const { operationId, lane:laneKey, hash, privateContext, kind }=reopenGrants.consume(capability);
+  async function reopenWithheldBroadcast({ capability: grant, signRpc } = {}) {
+    const { operationId, lane:laneKey, hash, privateContext, kind }=reopenGrants.consume(grant);
     if(typeof signRpc !== 'function') fail('invalid_params','a reopen signs its RPC authentication with signRpc');
     const named=Object.freeze({ operationId,lane:laneKey,hash }), message='the retained native broadcast cannot be reopened';
     const held=kind === LISTING_SIGNED_HELD ? await requireHeldListingUnsent(named,HELD_SEND_RECORDS.start,message) : null;
     const scope=held ? Object.freeze({ ...named,heldPass:held.heldPass }) : named;
     const tx=held?.tx ?? await requireNeverTransmitted(scope,message), address=tx.content.from;
+    const payment = tx.content.type === 'native', bound = paymentStoreBound(capability);
+    // A store bound later cannot have checked this attempt. Retry with a fresh grant.
+    const checkStore = () => {
+      if (payment && !bound && paymentStoreRequiredForReopen(capability)) {
+        fail('outcome_unknown', 'not known yet: no purchase store is bound for this payment');
+      }
+    };
+    checkStore();
     if(tx.content.type==='native') requirePaymentPair(journal);
     const authenticate=async () => {
+      checkStore();
       const identity=`ed25519:${address}`,timestamp=String(stamps.next(identity));
       return { identity,timestamp,signature:await signRpc(sha(`${identity}:${timestamp}`)) };
     };
-    return reopening.run(scope,() => runInPassContext(privateContext,async () => {
+    // Without a store there is no purchase to match. Do not start a digest
+    // before waiting for the Phase 0 connection fence.
+    const transfer = bound ? await identityOf(tx.content) : null;
+    const guarded = transfer && await twoSidedPayment(capability, address, transfer);
+    if (guarded) await requireOpenPayment(address, hash, transfer, message);
+    // Only a two-sided payment names its transfer. A null transfer keeps the CREATE locking path. Every payment proves
+    // again under the wallet lock that nothing was sent, and rows seen here may not be missing there.
+    const paired = payment && Boolean(await journal.get(intent(hash)));
+    const retainedScope = Object.freeze({ ...scope, transfer:guarded ? transfer : null, payment, paired, checkStore });
+    if (guarded) await requireNeverTransmitted(retainedScope,message);
+    return reopening.run(retainedScope,() => runInPassContext(privateContext,async () => {
       const { binding }=await implementation.binding({ phase:'bind',address });
       const { leaseId }=await implementation.binding({ phase:'signature',address,binding });
       try {
         const confirmation=await implementation.rpc({ method:'execute',params:[{ extra:'confirmTx',data:clone(tx) }] },await authenticate());
         if(confirmation?.result !== 200 || confirmation.response?.data?.valid !== true) fail('native_confirmation_required','the node did not confirm the retained transaction');
+        if (guarded) await requireOpenPayment(address, hash, transfer, message);
         await implementation.binding({ phase:'broadcast',address,leaseId,hash });
         return await implementation.rpc({ method:'execute',params:[{ extra:'broadcastTx',data:confirmation }] },await authenticate());
       } finally { await implementation.binding({ phase:'release',address,leaseId }); }
@@ -2003,7 +2266,17 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   }
   // Report eligibility without exposing the retained transaction.
   async function reopenEligibility(scope) {
-    const { status, message, cause }=await nativeEligibility(scope ?? {});
+    const { operationId, lane, hash }=scope ?? {};
+    const named={ operationId,lane,hash };
+    let result=await nativeEligibility(named);
+    if(result.status==='never-transmitted' && result.tx.content.type==='native' && paymentStoreBound(capability)) {
+      const transfer=await identityOf(result.tx.content);
+      let paired;
+      try { paired=transfer && await twoSidedPayment(capability,result.tx.content.from,transfer); }
+      catch(cause) { result=unavailable('the saved payment cannot be checked',cause); }
+      if(paired) result=await nativeEligibility(named,true);
+    }
+    const { status, message, cause }=result;
     return Object.freeze({ status,message,...(cause === undefined ? {} : { cause }) });
   }
   // Only retained seller CREATEs may be tried again. Payment evidence allows one resend and reports no reason.
@@ -2170,7 +2443,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     async binding(request, signal, wallet = false) {
       const { phase,address }=request ?? {};
       if (!ADDRESS.test(address ?? '')) fail('invalid_params','the native wallet address is required');
-      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.closingPair); }
+      if (phase === 'readback') { network.assertSame(); return readback(address,request.hash,request.writeProof,request.failedNonceFence,request.consumedByHash,request.closingPair,request.keepUsed); }
       // A release sends nothing and must free the connection even after its network scope has closed.
       if (phase === 'release') { const l=byAddress.get(address); if(l?.id === request.leaseId) await releaseLease(l); return { released:true }; }
       network.assertWrite();
@@ -2179,15 +2452,20 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
         const reopen=reopening.getStore();
         const transfer=declaredTransfer(request.transfer);
         if(transfer || !agreement) requirePaymentPair(journal);
+        // A standalone wallet clock may accompany a CREATE. Its lease must never carry a native transaction.
+        const unnamed = transfer || reopen?.transfer ? null : await timedPayment(journal,address,null);
+        if (unnamed !== null && request.transfer !== undefined) fail('transfer_unreadable',TRANSFER_REFUSALS.transfer_unreadable);
+        const storageOnly = unnamed === true && wallet && agreement && request.storageOnly === true;
+        if (unnamed !== null && !storageOnly) fail('pay_time_over',TRANSFER_REFUSALS.pay_time_over);
         // A seller job's pass names the job's own operation id; any other lease is its own operation.
         const leaseId=randomBytes(16).toString('hex'), operationId=currentPassContext().operationId ?? leaseId;
         const { fence, prior } = await connectionWait(address,phase,signal,wallet,async stop => {
           if (byAddress.has(address)) fail('wallet_fenced','a signature connection lease already exists');
           const previous=await journal.get(lane(address));
           await refuseUnfinished(previous,'the retained native transfer must be read back; it is never resent',reopen);
-          const cancelled=await cancelledTransfer(address,transfer);
+          const cancelled=await cancelledTransfer(address,transfer ?? reopen?.transfer);
           stop.throwIfAborted();
-          if (cancelled) return refuseCancelled(address,transfer,'signature');
+          if (cancelled) return refuseCancelled(address,transfer ?? reopen?.transfer,'signature');
           return acquireLeaseFence(address,operationId,stop);
         });
         let l;
@@ -2199,18 +2477,46 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           const binding=await binder.beforeSignature(await binder.recover(request.binding));
           const grant=async () => {
             if (byAddress.has(address)) fail('wallet_fenced','a signature connection lease already exists');
+            if (reopen?.transfer && await cancelledTransfer(address,reopen.transfer)) await refuseCancelled(address,reopen.transfer,'signature');
             const latest=await journal.get(lane(address));
-            await refuseUnfinished(latest,'an issued native transfer appeared while acquiring the connection fence',reopen);
-            if (await cancelledTransfer(address,transfer)) await refuseCancelled(address,transfer,'signature');
+            // Native-only transports have no transfer claim. They need the same locked proof before RPC signing.
+            if (reopen?.payment) {
+              reopen.checkStore();
+              await requireNeverTransmitted(reopen,'the retained native broadcast cannot be reopened');
+            } else {
+              await refuseUnfinished(latest,'an issued native transfer appeared while acquiring the connection fence',reopen);
+            }
+            if (reopen?.transfer) {
+              await requireOpenPayment(address, reopen.hash, reopen.transfer, 'the retained native payment is no longer open for reopening');
+            }
+            if (await cancelledTransfer(address,transfer ?? reopen?.transfer)) await refuseCancelled(address,transfer ?? reopen?.transfer,'signature');
+            // A reopen names its transfer in its scope: another operation's start on the same terms holds it too.
+            const named=transfer ?? reopen?.transfer;
+            if (named && await interruptedDispatch(address,named)) fail('outcome_unknown','the native payment has an unanswered dispatch');
             // Manual sellers have no policy reservation. The durable lane still owns an unsent job's number.
             if (demo && !approveConfirmedWrite && !reopen && currentPassContext().operationClass==='job-create') {
               const kept=await keepsUnsentNumber({journal,lane:lane(address)});
               if(kept) fail('signer_lane_busy',`an unsent transaction ${kept===true?'whose hash is unknown':kept} still holds the seller number`);
             }
-            const lease={ id:leaseId,operationId,address,fence,binding,laneAtGrant:latest && sha(JSON.stringify(latest)),expiresAt:now()+leaseMs,confirmed:null,readyHash:null,signStarted:monotonicNow(),busy:0,transfer:null };
+            let signWithinMs = null;
+            if (named && named.to !== address) {
+              try {
+                const timed = reopen?.transfer ? await retainedPayment(journal,address,named) : await timedPayment(journal,address,named);
+                if (timed === true) signWithinMs = paymentTimeLeft(journal,address,named.payloadDigest,leaseMs);
+                else if (timed !== null) {
+                  signWithinMs = 0;
+                  if (timed && await nativePayloadDigest(JSON.parse(timed.row.payload).content) === named.payloadDigest) {
+                    const left = timed.read(timed.row, named);
+                    if (Number.isSafeInteger(left) && left > 0) signWithinMs = Math.min(left,leaseMs);
+                  }
+                }
+              } catch { signWithinMs = 0; }
+            }
+            if (signWithinMs === 0) fail('pay_time_over',TRANSFER_REFUSALS.pay_time_over);
+            const lease={ id:leaseId,operationId,address,fence,binding,laneAtGrant:latest && sha(JSON.stringify(latest)),expiresAt:now()+leaseMs,confirmed:null,readyHash:null,signStarted:monotonicNow(),busy:0,transfer:null,storageOnly };
             // Claimed durably before it is returned: a cancellation in any
             // process sees it (transferClaimed).
-            if (transfer) await claimTransfer(lease,transfer);
+            if (transfer || reopen?.transfer?.readable) await claimTransfer(lease,transfer ?? reopen.transfer);
             // Expiry refuses further actions. Its connection is freed by the next
             // fence acquisition (releaseExpiredLeases) or by the
             // lease's own timer, and when the last running call ends, never
@@ -2219,14 +2525,16 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             l=lease; leases.set(l.id,l); byAddress.set(address,l);
             // Other operations take the owner's fence directly, so an abandoned lease frees it at its expiry.
             l.expiryTimer=setTimeout(() => { void releaseExpiredLeases().catch(() => {}); },leaseMs+LEASE_EXPIRY_MARGIN_MS).unref();
-            return { binding,leaseId:l.id,expiresAt:l.expiresAt };
+            return { binding,leaseId:l.id,expiresAt:l.expiresAt,...(signWithinMs === null ? {} : { timedPayment: true, signWithinMs }) };
           };
           // A lease that names its transfer is granted under the lane lock: a
           // cancellation (cancelNativeTransfer) either sees its claim or the
           // lease sees the cancellation's record. One that names none (an
           // Agreement CREATE, a seller write, an older page) claims nothing
           // until its confirmTx, so it is granted as before, without the lock.
-          return await (transfer ? journal.withWalletLock(lane(address),grant) : grant());
+          if (transfer || (agreement && reopen?.payment && !reopen.transfer)) return await journal.withWalletLock(lane(address),grant);
+          // A two-sided reopen may already run inside its own nonce lane.
+          return await (reopen?.transfer !== undefined && !reopen.heldPass ? laneLock(address,grant) : grant());
         } catch(error) { if(!l) await fence?.release?.(); throw error; }
       }
       if (phase === 'broadcast') {
@@ -2242,6 +2550,10 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           // A CREATE's chain read ran before its confirmation; under a rig profile recheck before broadcast too.
           if(l.confirmed.content.type !== 'storageProgram' || activeRig())l.binding=await binder.beforeBroadcast(l.binding);
           if(!sameContext(await context(),l.fence.context)) fail('connection_changed','the connection changed before broadcast');
+          if (l.domain && sameContext(l.binding, l.domain.connection)) {
+            const domains = journalDomains.get(journal) ?? new Map();
+            journalDomains.set(journal, noteDomain(domains, l.binding.chainIdentity, l.domain.chainId));
+          }
           l.readyHash=request.hash;
           return { binding:l.binding,leaseId:l.id };
         } finally { await release(); }
@@ -2258,10 +2570,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       const tx=signedTransaction(body,headers), { l, release }=await claimLease(tx.content.from);
       let settle;
       try {
-      await verifyTransactionSignature(tx);
+      const priorDomain = signatureDomainEvidence;
+      const signatureChainId = await verifyTransactionSignature(tx);
       const create=tx.content.type === 'storageProgram';
+      if (l.storageOnly && !create) fail('pay_time_over',TRANSFER_REFUSALS.pay_time_over);
       if(!create) requirePaymentPair(journal);
       if(call.extra === 'confirmTx') {
+        const domain = signatureDomainEvidence;
+        l.domain = domain !== priorDomain && signatureChainId !== null && !Object.is(signatureChainId, -0)
+          && domain?.chainId === signatureChainId && sameContext(l.binding, domain.connection) ? { connection:l.binding, chainId:signatureChainId } : null;
         l.confirmed=null;l.readyHash=null;l.confirmedAgain=false;
         // Read before the issued intent, so uncertain bytes refuse with this code even when an intent exists too.
         await refuseUnsureConfirm(tx);
@@ -2283,10 +2600,15 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
           if(await cancelledTransfer(tx.content.from,transfer))await refuseCancelled(tx.content.from,transfer,'confirmTx');
           if((await journal.get(intent(tx.hash)))?.closing!==undefined) fail('outcome_unknown','the signed write is closed');
         };
-        if(transfer)await journal.withWalletLock(lane(tx.content.from),async()=>{
-          await refuseIfCancelled();
-          await claimTransfer(l,transfer,true);
-        });
+        if(transfer) {
+          const claim=async()=>{
+            await refuseIfCancelled();
+            if(await interruptedDispatch(tx.content.from,transfer)) fail('outcome_unknown','the native payment has an unanswered dispatch');
+            await claimTransfer(l,transfer,true);
+          };
+          if(reopen?.transfer) await laneLock(tx.content.from,claim);
+          else await journal.withWalletLock(lane(tx.content.from),claim);
+        }
         step(tx,'sign','complete',l.signStarted);
         await guardHeldSend(reopen,tx,HELD_SEND_RECORDS.start);
         await continueSignedOperation(l,tx);
@@ -2365,6 +2687,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             // Under the lock of the journal claim below: a cancelled transfer is never claimed.
             const claiming=await identityOf(tx.content);
             if(await cancelledTransfer(tx.content.from,claiming)) await refuseCancelled(tx.content.from,claiming,'broadcast');
+            // Another process may have started a dispatch of this payment since the confirmation, and stopped without an answer.
+            if(claiming && await interruptedDispatch(tx.content.from,claiming)) fail('outcome_unknown','the native payment has an unanswered dispatch');
             // One lease carries one broadcast: another one that waited for it does not go out, also when the first was refused.
             requireOpenLease(l);
             const binding=create && !activeRig() ? l.binding : await binder.beforeBroadcast(l.binding);
@@ -2372,6 +2696,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
             if(!sameContext(await context(),l.fence.context)) fail('connection_changed','the fenced connection changed');
             if(tx.content.type==='native' && nonceFromNode(await node('getAddressNonce',{address:tx.content.from}))>=tx.content.nonce) fail('nonce_consumed','the bound sender nonce was already consumed; no native intent was issued');
             const issued=rowsKept ? clone(previous) : { stage:'broadcast-started',hash:tx.hash,nonce:tx.content.nonce,signedTransaction:clone(tx),networkBinding:clone(binding) };
+            if(!rowsKept && signatureChainId!==null) issued.signatureChainId=signatureChainId;
             let referenceUpdated=false;
             if(!rowsKept && create) {
               issued.storageWriteGas=clone(call.data?.response?.data?.gas_operation ?? null);
@@ -2490,7 +2815,7 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
     // they may pass the lane proofs failedNonceFence and consumedByHash.
     async walletBinding(request, headers, options) {
       const signal=waitSignal(request,options);
-      if (request && typeof request === 'object' && ['failedNonceFence','consumedByHash'].some((k) => Object.hasOwn(request,k))) fail('invalid_params','server-only lane proofs are not accepted from a wallet relay');
+      if (request && typeof request === 'object' && ['failedNonceFence','keepUsed','consumedByHash'].some((k) => Object.hasOwn(request,k))) fail('invalid_params','server-only lane proofs are not accepted from a wallet relay');
       if (['bind','signature'].includes(request?.phase)) senderAuth(request.address, headers);
       return implementation.binding(request,signal,true);
     },
@@ -2843,5 +3168,12 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
       for(const l of [...leases.values()]) await stopLease(l);
     },
   });
+  const readActiveDomain = target => target !== journal ? undefined : (network.assertSame(), sourceRead(undefined, async () => {
+    const b = makeBinder(false), before = await b.bind();
+    await recordActiveDomain(b, before);
+  }));
+  if (agreement) authorizations.set(capability, new Map());
+  domainReaders.set(capability, readActiveDomain);
+  if (agreement) registerPaymentLane(capability, { journal, laneLock, lane, intent, retain });
   (demo?demoCapabilities:delivery?deliveryCapabilities:settlement?settlementCapabilities:agreement?agreementCapabilities:capabilities).add(capability); return capability;
 }

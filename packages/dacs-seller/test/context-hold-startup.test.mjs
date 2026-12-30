@@ -53,8 +53,8 @@ for (const startup of [false, true]) test(`ready admission preserves reserve-bef
 
 test('startup releases orphan holds across jobs and exact arbitrary hold identities', async t => {
   const f = await fixture(t);
-  f.config.sellerApproval.maxWritesPerHour = 10;
-  f.config.sellerApproval.maxTotalOsPerHour = '40';
+  f.config.sellerApproval.maxWritesPerHour = 20;
+  f.config.sellerApproval.maxTotalOsPerHour = '80';
   const policy = createSellerContextAdmission(f.config), other = nextHold(f);
   await policy.reserve(f.hold); await policy.reserve(other);
   assert.deepEqual(await f.restart().ready, [f.hold.hold, other.hold]);

@@ -101,7 +101,7 @@ test('signed 409 peer_operation_mismatch is definite and stops the purchase with
   assert.equal(classOf(signed(409, { error: 'peer_operation_mismatch' }), ctx(PATHS.payments)), CLASS.DEFINITE);
   const outcome = await viaPost(s, PATHS.commitments, 409, { error: 'peer_operation_mismatch', message: 'the job is bound elsewhere' });
   refusedAs(outcome, CLASS.DEFINITE, 'peer_operation_mismatch', 409);
-  assert.equal(outcome.error.message, 'the job is bound elsewhere');
+  assert.equal(outcome.error.message, 'the seller refused this request: peer_operation_mismatch');
   assert.equal(outcome.fetches, 1);
 });
 
@@ -415,11 +415,12 @@ test('a restart with a re-ordered or changed caller scope sends the stored bytes
 });
 
 
-test('a signed bootstrap refusal keeps its bounded seller cause', async (t) => {
+test("a signed bootstrap refusal keeps its code and shows none of the seller's own words", async (t) => {
   const s = await sellerWorld(t), cause = 'TEST-seller-cause-'.repeat(20);
   const outcome = await viaPost(s, PATHS.state, 409, { error: 'context_challenge_failed', message: 'TEST seller validation failed', cause });
   refusedAs(outcome, CLASS.FAILED_BOOTSTRAP, 'context_challenge_failed', 409);
-  assert.equal(outcome.error.cause, cause.slice(0, 240));
+  assert.equal(outcome.error.message, 'the seller refused this request: context_challenge_failed');
+  assert.equal('cause' in outcome.error, false);
   assert.equal(outcome.fetches, 1);
 });
 

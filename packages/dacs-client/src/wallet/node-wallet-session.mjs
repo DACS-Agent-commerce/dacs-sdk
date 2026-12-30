@@ -544,7 +544,7 @@ function nodeDemosClass(Demos, { transport, rpcUrl, stamps, attempts, gate, boun
           const active = value?.forks?.signatureDomain?.activated;
           if ((message === 'getNetworkInfo' && (value?.forks?.osDenomination?.activated !== true || typeof active !== 'boolean'
               || (active && (!Number.isSafeInteger(value.chainId) || value.chainId < 0))))
-            || (message === 'getNetworkParameters' && (typeof value?.networkFee !== 'number' || typeof value?.rpcFee !== 'number'))
+            || (message === 'getNetworkParameters' && (!Number.isFinite(value?.networkFee) || !Number.isFinite(value?.rpcFee)))
             || (['getAddressNonce', 'getLastBlockNumber'].includes(message) && (!Number.isSafeInteger(value) || value < 0))) noteSigningReadFailure();
         }
         // The SDK unwraps nodeCall replies to data.response, losing the status before the final height check.

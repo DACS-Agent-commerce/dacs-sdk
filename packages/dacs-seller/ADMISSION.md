@@ -39,16 +39,18 @@ pre-payment write, except where the approved testnet's Listing admission applies
 | Invalid identity/scope/time/authentication, including multiple claims | Refused before an effect or provider call; an issued challenge is consumed on an attempted presentation | This profile admits one authenticated Demos claim | d5-limits-before-effects.test.mjs B7–B8 |
 | Authenticated or unauthenticated traffic over byte, rate, concurrency or body-time limits | Refused before authentication, journaling or provider work | Bound resource use even when no peer identity is available | d5-limits-before-effects.test.mjs B9–B13 |
 
-The handler defaults to 120 general requests per minute and eight concurrent general requests.
+The handler defaults to 120 general requests per minute and eight concurrent general requests, public status checks included.
 Its limit options are `maxRequestsPerWindow`, `rateWindowMs`, `maxConcurrent` and `bodyTimeoutMs`.
-On a delegated host, each order with a signed Agreement has its own request allowance. After approval
-expires, its buyer can still report a payment, look up the report's answer and retrieve the delivery. The seller reads the bounded body and its own records to recognize the purchase. The usual
-request and purchase checks apply.
+On a delegated host, a request with a live claim or purchase code uses the allowance of its own order, replies included. After approval
+expires, the buyer of a signed Agreement can still report a payment, look up the report's answer and retrieve the delivery. The seller
+reads the bounded body and its own records to recognize the purchase. The usual request and purchase checks apply.
 
 The default limits are 64 KiB per body, 4 KiB per authentication header and five seconds per
-body read. Authenticated responses are capped at 512 KiB. Context starts are
-limited to five per buyer and twelve globally per rolling hour; only accepted
-starts count, durably, including after restart. A start exactly one hour old is
+body read. The host reads up to 256 bodies at once and ends the one that has waited longest with 408 when another arrives.
+Authenticated responses are capped at 512 KiB. Context starts are
+limited to five per buyer per rolling hour. The default seller-wide limit is twelve
+in either mode. Only accepted starts count,
+including after restart. A start exactly one hour old is
 outside that window. New work needs generatedAt within ten minutes inclusive.
 The host defaults to 10,000 active jobs (`maxJobs`) and 10,000 retained accounting rows (`maxRecords`).
 The reservation budget (`maxReservationUnits`) defaults to `maxRecords`. A job counts once across its Agreement row, context admission and accounting
@@ -261,9 +263,14 @@ composed with `context` and `wire`) with the scope hash as the envelope's
 `agreementHash`. The signed response contains `sessionNonce` (256 random bits
 in lowercase hex) and `expiresAt` (ten minutes). Copy that nonce into the buyer
 bundle before producing its presentation, then hash the bundle and send the
-normal context scope. Issuance is limited to five per buyer and twelve globally
-per rolling hour by default, and is also subject to unpaid-start limits. An
-identical outstanding issuance request reads the same challenge. Consumption commits on every authenticated presentation attempt carrying
+normal context scope. Challenge issuance has its own rolling count with the
+same limits as starts (five per buyer and twelve overall by default). Issuance
+also requires room for an unpaid start.
+A host with delegated sessions draws among wallets that hold the price. With
+an hourly budget of four starts, one is available immediately and the next
+after 18.75 minutes. A buyer receiving an unsigned `context_challenge_limit`
+response (HTTP 429) can send the same bytes again. An identical outstanding
+issuance request reads the same challenge. Consumption commits on every authenticated presentation attempt carrying
 an issued nonce, before access, job, capacity, scope, expiry or proof checks.
 A different presenter consumes the recognized nonce and is refused. Only a
 read of an exact retained effect bypasses consumption. Non-string or
@@ -324,7 +331,7 @@ D12 must supply `contextSessionState({jobId})` to the transport store as a synch
 
 VPC-4 answers carry `errorClass`: fail maps to counterparty; exhausted error or indeterminate maps to permanent. The SDK mapper supplies the solely counterparty-malformed-presentation exception; this parsed single-claim profile has no credential parser and does not infer that cause from CVR text. The client treats missing/unknown classes as indeterminate. VPC4 and B21/B31/B35 cover initial, retained, recovered and consumed answers, plus pass and unknown-decision controls.
 
-The default twelve challenges can exhaust the global hourly allowance with zero accepted starts. No policy hold is recorded for such issuance. A fourth buyer after a 5/5/2 issuance pattern waits until the hourly window moves, even though the challenges expire after one minute. T23 in d5-challenge-retention.test.mjs pins this behavior. A separate issuance allowance or outstanding-challenge policy requires D12 host qualification; this profile uses the five/twelve defaults.
+Twelve unused challenges can exhaust the default hourly allowance with zero accepted starts. Issuance creates no policy hold. Expired challenges still count until they leave the rolling hour. With a limit of twelve, three buyers can use the allowance by requesting five, five and two challenges, as T23 in d5-challenge-retention.test.mjs shows. A host with delegated sessions spaces new starts so that a buyer holding the price can win the next one. A host without delegated sessions uses the hourly limits alone.
 
 Context starts have an independent active-record cap, maxContextRecords, defaulting to maxRecords (10,000).
 A job counts once across its context admissions and accounting hold. Active work retains its slots until it is absent

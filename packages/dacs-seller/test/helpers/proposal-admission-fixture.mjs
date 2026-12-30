@@ -1,5 +1,7 @@
+import {EXPECTED_KIT_VET_MODE as ORCHESTRATOR_MODE} from './seller-vet-mode.mjs';
+export {ORCHESTRATOR_MODE};
 import {randomBytes} from 'node:crypto';
-import {mkdtemp,rm} from 'node:fs/promises';
+import {mkdir,mkdtemp,rm} from 'node:fs/promises';
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import ts from 'typescript';
@@ -15,6 +17,8 @@ import {railSteward} from './rail-authority-fixture.mjs';
 import {createSessionAdmissionFixture} from './session-admission-fixture.mjs';
 import {integrityRoleOf,readOnlyRoleOf,testEffectBoundary} from './agent-signing.mjs';
 import {createSellerTransportStore} from './bound-transport-store.mjs';
+import {sellerStoreInternals} from '../../src/dacs/seller-transport-auth.mjs';
+import {FIXTURE_PROFILE} from './wire-authority-fixture.mjs';
 import {createDemDeliveryContext} from '../../src/dacs/dem-delivery-context-consumer.mjs';
 import {HOST_CONTEXT_CALLBACKS,presentContextAnswer} from './host-context-callbacks.mjs';
 import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment-evidence-consumer.mjs';
@@ -22,12 +26,13 @@ import {createNativePaymentEvidenceConsumer} from '../../src/dacs/native-payment
 // `vetMode` selects the records and capability the fixture builds: the TP-1 G3
 // orchestrator mode has the seller verify its own record (default: counterparty).
 // `seller` is the seller's `{ claim, signBytes }` (the protocol fixture's by default): it signs the Listing and the agent's records.
-// `notAfter`, when given, is the end of the Listing's window (by default a week after NOW). `schemaUrl`, when given, is the
-// deliverable's schema address in the Listing, which the Agreement copies.
-export const ORCHESTRATOR_MODE='tp1-g3-orchestrator';
-export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter,schemaUrl}={}){
- const dir=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));t.after(()=>rm(dir,{recursive:true,force:true}));let time=NOW;const signed=[];const contexts=new Map();
- let store=null,generations=0;const storeDirectory=await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));
+// `notAfter`, when given, is the end of the Listing's window (by default a week after NOW).
+export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expectedSizeBytes=1024,buyerRequirement=null,ledger=null,publicEndpoint=null,vetMode,seller:sellerWallet=seller,notAfter,schemaUrl,profile=FIXTURE_PROFILE,realStoreLayout=false}={}){
+ const root=realStoreLayout?await mkdtemp(join(tmpdir(),'TEST-proposal-admission-')):null;
+ const dir=root?join(root,'seller'):await mkdtemp(join(tmpdir(),'TEST-proposal-admission-'));let time=NOW;const signed=[];const contexts=new Map();
+ let store=null,generations=0;const storeDirectory=root?join(root,'transport'):await mkdtemp(join(tmpdir(),'TEST-proposal-admission-ledger-'));
+ if(root){await mkdir(dir,{mode:0o700});await mkdir(storeDirectory,{mode:0o700});t.after(()=>rm(root,{recursive:true,force:true}));}
+ else{t.after(()=>rm(dir,{recursive:true,force:true}));t.after(()=>rm(storeDirectory,{recursive:true,force:true}));}
  const openStore=()=>store=createSellerTransportStore({path:join(storeDirectory,'transport.sqlite'),now:()=>time,generation:'TEST-generation-'+ ++generations});
  if(ledger===null){openStore();t.after(()=>store.close());}
  const unreachable=()=>{throw new Error('TEST external effect');};
@@ -69,7 +74,7 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
    if(!signing)throw new Error('TEST signing stage missing');
    source=source.slice(0,signing.getStart(file))+"\nthrow new SellerAgentError('proposal_not_assembled','TEST isolated admission boundary',503);\n"+source.slice(method.body.end-1);
   }
-  if(!source.includes('  return api;'))throw new Error('TEST internal factory missing');return source.replace('  return api;','  return {...api,stagedProposal:receiveProposal,retainedVetEvidenceProblem};');
+  if(!source.includes('  return api;'))throw new Error('TEST internal factory missing');return source.replace('  return api;','  return {...api,stagedProposal:receiveProposal,retainedVetEvidenceProblem,checkPair};');
  });
  // The agent's closed-bootstrap gate lets every job on: no K1 admission row exists in this fixture, and the gate's own answers have their tests.
  const open=async(overrides={})=>{const agent=await api.createSellerAgent({...config,...signingNow(),closedBootstrapGate:()=>null,...overrides});t.after(()=>agent.close());return agent;};
@@ -79,12 +84,13 @@ export async function proposalAdmissionFixture(t,{assembled=false,maxJobs,expect
  // A first admission as the context route makes it, over the ledger the agent reads: a challenge issued for the job, the one attempt on the
  // context path, the agent's session admission read and the acceptance. `amend(bundle)` changes the presentation before it is signed and admitted.
  const admit=async(agent,jobId,party,amend,challengeBuyer=party.claim)=>{
-  const ledger=config.challengeLedger,scopeHash=sha256Hex('TEST challenge scope '+jobId),{sessionNonce}=ledger.issue({jobId,buyer:challengeBuyer},scopeHash);
+  const activeLedger=config.challengeLedger,scopeHash=sha256Hex('TEST challenge scope '+jobId),{sessionNonce}=activeLedger.issue({jobId,buyer:challengeBuyer},scopeHash);
   const bundle=fixtureIdentityBundle(party,time);bundle.sessionNonce=sessionNonce;amend?.(bundle);sign(party,bundle);
-  const attempt=ledger.attempt({path:'context',nonce:sessionNonce,jobId,buyer:party.claim,challengeScopeHash:scopeHash,presentationHash:sha256Hex(canonicalize(bundle))});
+  const attempt=activeLedger.attempt({path:'context',nonce:sessionNonce,jobId,buyer:party.claim,challengeScopeHash:scopeHash,presentationHash:sha256Hex(canonicalize(bundle))});
   const answer=await agent.admitSessionPresentation({jobId,bundle,nonce:sessionNonce});
-  const record={buyerBundleText:canonicalize(bundle),buyerBundleHash:identityBundleHash(bundle),admission:structuredClone(answer),admittedAt:time,firstAdmission:{challengeExpiresAt:ledger.retained(sessionNonce).expiresAt,generatedAt:time,checkedAt:time}};
-  if(!ledger.accept(attempt.owner,sessionNonce,record))throw new Error('TEST the acceptance was refused');
+  const record={buyerBundleText:canonicalize(bundle),buyerBundleHash:identityBundleHash(bundle),admission:structuredClone(answer),admittedAt:time,firstAdmission:{challengeExpiresAt:activeLedger.retained(sessionNonce).expiresAt,generatedAt:time,checkedAt:time}};
+  if(!activeLedger.accept(attempt.owner,sessionNonce,record))throw new Error('TEST the acceptance was refused');
+  if(realStoreLayout&&ledger===null){const{transaction,keepPurchaseProfileWithin}=sellerStoreInternals(store);transaction(()=>keepPurchaseProfileWithin(jobId,profile,time));}
   return bundle;
  };
  // A started host admits the presentation over its wire: the signed challenge route, then the context route; an agent is admitted through its ledger.

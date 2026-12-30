@@ -39,7 +39,7 @@ export const GUARD_SITES = {
   'src/cli/testnet-admission.mjs': ['createTestnetAdmission'],
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
   'src/dacs/seller-directed-vet.mjs': ['sellerDirectedVet'],
-  'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
+  'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate', 'recheckBuyer'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
   'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
   'src/dacs/seller-http.mjs': ['createSellerHttpHandler', 'createSellerAgentClient', ...CLIENT_METHODS],

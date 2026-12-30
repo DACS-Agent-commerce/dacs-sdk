@@ -29,6 +29,8 @@ export async function spiedWorld(t, options) {
     w.innerSigns.push(message);
     return Reflect.apply(innerSign, this, [algorithm, message]);
   });
+  // Use the fixture wallet that owns the address for relay authentication.
+  w.signBinding = message => instance.signMessage(message, { algorithm: 'ed25519', raw: true });
   w.nodeDemosPrototype = Object.getPrototypeOf(instance);
   w.signsInsideSign = 0;
   const sign = w.nodeDemosPrototype.sign;

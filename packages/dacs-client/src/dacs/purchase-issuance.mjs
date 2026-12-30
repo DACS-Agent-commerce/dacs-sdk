@@ -1,3 +1,4 @@
+import { validStart } from './payment-inclusion.mjs';
 import { isDeepStrictEqual as same } from 'node:util';
 import { contentHash, createFixedPriceAgreementSigningPlan, finalityCommitmentAddress, fixedPriceAgreementSignedBytes } from '@kynesyslabs/dacs';
 import { agreementTerms, contributionVerifier } from './purchase-protocol.mjs';
@@ -81,7 +82,10 @@ function unpaidEvents(operation, events, coords, committed, approved) {
         break;
       case 'payment_handoff':
         // assertHandoff below verifies the recheck and both commitments.
-        if (!approval || !handed || handoff || Object.keys(data).length !== 6) return false;
+        if (!approval || !handed || handoff) return false;
+        if (Object.hasOwn(data, 'proofStart')) {
+          if (terms.protocol?.partyCheck !== 'two-sided' || !validStart(data.proofStart) || Object.keys(data).length !== 7) return false;
+        } else if (Object.keys(data).length !== 6) return false;
         handoff = true;
         break;
       case 'handoff_readback_only':

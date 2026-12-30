@@ -48,6 +48,7 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext, dat
     if (!source.includes(lookup)) throw new Error('TEST the command module no longer has its row lookup');
     return source.replace(lookup, `${lookup}\n    await globalThis[Symbol.for('TEST-command-barrier')]?.();`);
   } : undefined;
+  let at = 0;
   const w = await beginWorld(t, {
     ...(dataDirectory === undefined ? {} : { dataDirectory }),
     commandSource,
@@ -84,7 +85,7 @@ export async function commandWorld(t, { barrier = false, onAgent, onContext, dat
       agent.transportAgreementOf = (jobId) => { spy.sources++; return read(jobId); };
       onAgent?.(agent);
       seen.option = options.delegatedCommands;
-      return onContext === undefined ? options : { ...options, context: onContext(options.context) };
+      return { ...options, now: () => (at += 6_000), context: onContext === undefined ? options.context : onContext(options.context) };
     },
   });
   await w.start();
@@ -156,6 +157,7 @@ export const commandRows = (w) => withDatabase(w.path, (db) => (db.prepare('SELE
  * `begin` the begin body, `claim` the session claim, `sessionNonce` the bootstrap's nonce and `bundle` the identity bundle presented.
  */
 export async function mint(w, n = 1, { sessionMs = LIFETIME_MS, delegationMs = LIFETIME_MS } = {}) {
+  if (n > 3) w.clock.time += 450_000;
   const jobId = jobOf(n), begin = w.body({ requestId: `TEST-begin-${n}`, jobId, scope: { expiresAt: w.clock.time + sessionMs } });
   const { json: { claim } } = await w.post(begin);
   const delegation = w.delegation({ claim, jobId, lifetimeMs: delegationMs });

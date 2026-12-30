@@ -46,8 +46,9 @@ function releasedPayment(session, settlement, answer, { seller, listingPin, sign
   if (JSON.stringify(projection) !== work.publicSignedProjectionJson || projection.hash !== nativeReceipt.transactionRef.value ||
       JSON.stringify(projection.content) !== JSON.stringify(answer.signedProjection.content) ||
       !same(projection, answer.signedProjection)) return false;
+  if (!Array.isArray(session.phaseResults)) return false;
   const phase = session.phaseResults[index];
-  return Array.isArray(session.phaseResults) && phase.index === index && phase.invokedAt === evidence.observedAt &&
+  return phase !== undefined && phase !== null && phase.index === index && phase.invokedAt === evidence.observedAt &&
     same(phase.contextDelta, {}) &&
     same(phase.step, { kind: 'pay-dem', parameters: { rail } }) &&
     same(phase.result, { ok: true, txRefs: evidence.paymentTxRefs, attestationRef: reference(address, intake.evidenceHash, seller),

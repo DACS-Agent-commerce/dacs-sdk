@@ -4,7 +4,6 @@ import { existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { keptCreates } from '../devnet-demo/artifact-projection-check.mjs';
 import { SELLER_ISSUANCE_JOURNALS } from '../devnet-demo/operator-approval.mjs';
-import { withEvidenceWait } from './payment-evidence-wait.mjs';
 import { heldConfirmation } from '../devnet-demo/job-create-continuation.mjs';
 import { approvalsOf } from '../devnet-demo/retained-resume.mjs';
 import { readLedger, readStatusApprovals } from './approvals.mjs';
@@ -65,6 +64,7 @@ export async function readHeldWrite(dataDirectory) {
   }
   const pending = await heldConfirmation(sourceRows, artifactRows, matchingApprovals, (row, hash) => signed.set(row, hash));
   const held = report.state === 'held' ? report : pending ?? report;
+  const { withEvidenceWait } = await import('./payment-evidence-wait.mjs');
   const result = withEvidenceWait(dataDirectory, held, evidenceRows, isNativeWalletLaneKey, artifactRows);
   const released = new Set(sourceRows.filter(([, row]) => isReleasedRow(row)).map(([, row]) => row.hash));
   const rows = [];

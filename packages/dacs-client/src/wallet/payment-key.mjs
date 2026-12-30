@@ -3,6 +3,8 @@ import { randomUUID } from 'node:crypto';
 import { isDeepStrictEqual as same } from 'node:util';
 import { sha256Hex } from '@kynesyslabs/dacs';
 import { requestHashOf } from '../client-errors.mjs';
+import { buildNativeTransferPayload } from '../dacs/wallet-transactions.mjs';
+import { noPaymentCopy } from '../devnet-demo/issued-readback.mjs';
 import { checkPaymentEvents, held, noCopies, openOutcome } from './payment-proof.mjs';
 import { HOST_STOP_CODES } from '../host-stop.mjs';
 import { paymentSignTooShortMessage } from './approval-hold.mjs';
@@ -10,10 +12,10 @@ import { nativeTransferTerms } from './devnet-native-transport.mjs';
 import { requirePaymentPair } from './not-sent-refusal.mjs';
 import { createJournals, registeredJournal } from './journal-identity.mjs';
 import { signingReadFailed, uncalledRequest } from './key-calls.mjs';
-import { paymentLane, REFUSED } from './payment-key-end.mjs';
+import { PAYMENT_KEY_PREFIX, paymentLane, REFUSED } from './payment-key-end.mjs';
 import { walletLane, walletLaneKey } from './wallet-lane.mjs';
 
-const causes = new Set(['payload_mismatch', 'upstream_unavailable', 'sdk_error', ...HOST_STOP_CODES]);
+const causes = new Set(['payload_mismatch', 'upstream_unavailable', 'sdk_error', 'buyer_cancelled', ...HOST_STOP_CODES]);
 const retryable = new Set(['user_rejected', 'busy', 'locked', 'stale_plan', 'network_binding_unavailable',
   'paid_approval_height', 'paid_approval_mismatch', 'tp1_authority_timeout', 'effect_pass_required']);
 // The saved order statuses that prove how a payment ended.
@@ -32,10 +34,48 @@ async function save(journal, key, row) {
   if (!same(await journal.get(key), row)) held();
 }
 
+// Only a host with one durable journal for the wallet and its purchases keeps a key row for each payment.
+const keepsKeyRows = (journal, store) => Boolean(registeredJournal(journal) && registeredJournal(store)) && createJournals(store, journal).stores.length === 1;
+
+// The payment of this order's terms at `nonce` and the signed content's time, or null when that content is of another transfer.
+function builtPayment({ buyer, seller, price }, nonce, content) {
+  if (!Number.isSafeInteger(nonce) || nonce < 1 || !Number.isSafeInteger(content?.timestamp)) return null;
+  const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs, nonce, timestamp: content.timestamp, encoding: 'os-string' });
+  return same(nativeTransferTerms(content), nativeTransferTerms(payload.content)) ? payload : null;
+}
+
+/**
+ * What the wallet's own store knows of a payment handed out for `operation`, whose coordinates the purchase database does not have. Null when
+ * no record names the order. Otherwise `{ payload, requestHash }`: the exact original payment, or a null payload when the records cannot give it.
+ * A key row names its order and the hash of its payload. Without one the signed transfers decide: a payment needs its own Agreement CREATE to be
+ * the wallet's last one (readLane), so the last CREATE before a transfer names its order. An unreadable store or a damaged row throws.
+ */
+export async function readEarlierHandoff({ journal }, store, operation) {
+  const rows = await journal.entries(), createHash = operation.state?.protocol?.agreement?.anchorReceipt?.transactionRef?.value;
+  const under = prefix => rows.filter(([key]) => key.startsWith(prefix)).map(([, row]) => row), { terms } = operation;
+  const keyRows = under(PAYMENT_KEY_PREFIX), unnamed = keyRows.filter(row => same(row, { stage: 'key-called' }));
+  if (keyRows.some(row => typeof row?.operationId !== 'string' && !unnamed.includes(row))) held();
+  const own = keyRows.filter(row => row.operationId === operation.id);
+  if (!own.length && (!createHash || (!unnamed.length && keepsKeyRows(journal, store)))) return null;
+  const sent = under('devnet/native-transfer/').map(row => row?.signedTransaction);
+  if (sent.some(tx => !Number.isSafeInteger(tx?.content?.nonce))) held();
+  if (own.length) {
+    const [row] = own, contents = sent.map(tx => tx.content);
+    try { if (row.contentJson !== undefined) contents.push(JSON.parse(row.contentJson)); } catch { held(); }
+    const payload = own.length === 1 && row.createHash === createHash
+      ? contents.map(content => builtPayment(terms, row.nonce, content)).find(built => built && requestHashOf(built) === row.requestHash) : null;
+    return { payload: payload ?? null, requestHash: row.requestHash };
+  }
+  const creates = sent.filter(({ content }) => content.from === terms.buyer.wallet && content.data?.[1]?.metadata?.artifactKind === 'Agreement');
+  const found = sent.map(({ content }) => builtPayment(terms, content.nonce, content)).filter(built => built
+    && creates.filter(tx => tx.content.nonce < built.content.nonce).sort((a, b) => b.content.nonce - a.content.nonce)[0]?.hash === createHash);
+  return found.length ? { payload: found.length === 1 ? found[0] : null, requestHash: null } : null;
+}
+
 // Called only while issuing the original guard. A retry of that step may find its own prepared row.
 export async function armPayment(source, store, operation, coords) {
   const { journal } = source;
-  if (!registeredJournal(journal) || !registeredJournal(store) || createJournals(store, journal).stores.length !== 1) return {};
+  if (!keepsKeyRows(journal, store)) return {};
   requirePaymentPair(journal);
   const { payload, payloadHash, expectedNonce, from, target, amountOs } = coords;
   const terms = nativeTransferTerms(payload.content), where = paymentLane(source, payload.content);
@@ -85,6 +125,30 @@ const refusal = ({ code, causeCode, operationId, requestHash }) => ({
 
 function withLocks(journal, { lane, key }, work) {
   return journal.withWalletLock(lane, () => journal.withWalletLock(key, work));
+}
+
+/**
+ * Ends the payment of `operation` that readEarlierHandoff names without its content, while its key row shows that the key was never called.
+ * Under the payer and key locks the closed row is saved and read back first, so no process can call the key for that request any more. Then the
+ * source refuses its terms. Resolves false for any other row, a signed copy at its number or a source that does not send its own payments.
+ */
+export async function closeUncalledPayment(source, store, operation, handedHash) {
+  const { journal } = source, { id: operationId, terms: { buyer, seller, price }, state: { protocol } } = operation;
+  if (typeof source.rpc !== 'function' || !keepsKeyRows(journal, store)) return false;
+  const [[key, row] = [], ...more] = (await journal.entries()).filter(([name, value]) => name.startsWith(PAYMENT_KEY_PREFIX) && value?.operationId === operationId);
+  const createHash = protocol?.agreement?.anchorReceipt?.transactionRef?.value, { requestHash, nonce, call, causeCode } = row ?? {};
+  if (more.length || !createHash || !/^[0-9a-f]{64}$/.test(requestHash) || [handedHash, protocol.nativePaymentRequestHash].some(hash => hash !== undefined && hash !== requestHash)) return false;
+  const own = { operationId, createHash, requestHash, nonce }, ended = causes.has(causeCode) && same(row, closed(own, causeCode));
+  if (!ended && !same(row, { ...own, stage: 'prepared' }) && !(same(row, { ...own, call }) && uncalledRequest(call, requestHash, nonce))) return false;
+  // The original time is not known. The key row and the source's refusal are both bound to the terms alone.
+  const payload = buildNativeTransferPayload({ from: buyer.wallet, to: seller.payee, amountOs: price.amountOs, nonce, timestamp: 1, encoding: 'os-string' });
+  if (paymentLane(source, payload.content)?.key !== key) return false;
+  const unissued = () => journal.withWalletLock(key, async () => {
+    if (!same(await journal.get(key), row) || !await noPaymentCopy(source, { from: buyer.wallet, payload, operationId })) return false;
+    if (!ended) await save(journal, key, closed(own, 'buyer_cancelled'));
+    return true;
+  });
+  return (await source.cancelNativeTransfer({ address: buyer.wallet, operationId, payload, unissued })).cancelled === true;
 }
 
 // Both wallet replay and the passive reader require the same closed request under both locks.

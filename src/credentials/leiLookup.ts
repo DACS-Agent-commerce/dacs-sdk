@@ -51,9 +51,9 @@ function optionalPlainText(
 // Only the fields used for decisions and display are retained, bounded to plain text.
 function registerData(bytes: Uint8Array, id: string): Record<string, string | null> | null {
   const body = admitRawJson(bytes);
-  if (!isRecord(body) || Object.hasOwn(body, "errors") ||
-      !Array.isArray(body.data) || body.data.length !== 1) return null;
-  const record: unknown = body.data[0];
+  if (!isRecord(body) || Object.hasOwn(body, "errors")) return null;
+  // A JSON:API answer about one record holds that record itself. The example of DACS-2 §7.4.1 shows a list of one.
+  const record: unknown = Array.isArray(body.data) && body.data.length === 1 ? body.data[0] : body.data;
   if (!isRecord(record) || record.id !== id || !isRecord(record.attributes)) return null;
   const { lei, registration, entity } = record.attributes;
   if ((lei !== undefined && lei !== id) || !isRecord(registration)) return null;

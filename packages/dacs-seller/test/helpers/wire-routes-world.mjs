@@ -124,7 +124,7 @@ export function stubAgent() {
 // With `allocatedStages`, the wire context reads the purchase capacity, so a stage of a purchase with a live allocation and a settled
 // successful context is retained work (`allocated`), as on the host. `keyed(built)` gives the wire's `signer` its seller key object.
 export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, readAuthority = authorityReader(), fixture = null, leaseMs = JOURNAL_LEASE_MS, commitOnSignature = true, existingDirectory = null,
-  allocatedStages = false, keyed = (built) => built } = {}) {
+  allocatedStages = false, keyed = (built) => built, readPaymentState, wireOperationView, readOnly = false } = {}) {
   const pin = fixture ? listingPin(fixture.listing) : PIN;
   // A world over an existing directory reopens its store and journal; whoever made the directory removes it.
   const directory = existingDirectory ?? await mkdtemp(join(tmpdir(), 'TEST-wire-routes-'));
@@ -185,12 +185,12 @@ export async function world(t, { maxJobs, maxRecords, maxNoncesPerBuyerPerWindow
   const handle = { store: null, handler: null, finishFails: false, wireOverrides: {} };
   const mount = () => {
     if (fixture) fixture.admittedListing = admitWireArtifact(Buffer.from(JSON.stringify(fixture.listing)));
-    const store = createUnboundStore({ path: storePath, maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, now: clock, contextSessionState: () => state.session });
+    const store = createUnboundStore({ path: storePath, maxJobs, maxRecords, maxNoncesPerBuyerPerWindow, now: clock, contextSessionState: () => state.session, readPaymentState, wireOperationView });
     const capacity = createPurchaseCapacity({ store, now: clock, maxRecords, commitOnSignature, sessionState: sellerStoreInternals(store).sessionState });
     // A restart reopens the same journal.
     const journalDirectory = join(directory, 'wire-journal');
     if (state.journals.length === 0) { mkdirSync(journalDirectory, { mode: 0o700, recursive: true }); state.journals.push(journalDirectory); }
-    const journal = openWireRequestJournal(journalDirectory, { leaseMs, clock });
+    const journal = readOnly ? Object.freeze({}) : openWireRequestJournal(journalDirectory, { leaseMs, clock });
     const reservations = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: (target) => inspectWireOperation(journal, target) });
     // The journal's reservation re-checks authority with one more read, right after the coordinator is entered.
     const reserveCoordinated = reservations.reserveCoordinated.bind(reservations);

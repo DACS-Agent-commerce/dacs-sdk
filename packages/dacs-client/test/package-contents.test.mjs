@@ -43,6 +43,12 @@ test('npm pack ships every package entry point, their reviewed import closure an
   assert.ok(!files.some(path => path.endsWith('scripted-approval-channel.mjs')), 'the scripted approval channel stays in the checkout');
 });
 
+test('the client packs the buyer record writer and the lazily required seller replies with their dependencies', () => {
+  const { files } = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
+  const required = closureOf(['src/wallet/buyer-record-create.mjs', 'src/dacs/seller-replies.mjs']);
+  assert.deepEqual(required.filter(path => !files.includes(path)), []);
+});
+
 test('the packed client ships the purchase wallet bridge entry and its reviewed closure', () => {
   const manifest = JSON.parse(readFileSync(join(packageDir, 'package.json'), 'utf8'));
   assert.equal(manifest.exports['./purchase/wallet-bridge'], './src/purchase/wallet-bridge.mjs');

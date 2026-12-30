@@ -56,7 +56,9 @@ export function entryFor(claim, evidence = 'registry row 41 at block 120300') {
   return {
     claim,
     profile: { id: TP1_PROFILE_ID, revision: TP1_PROFILE_REVISION, base: TP1_BASE_REVISION,
-      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion },
+      chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion,
+      // Only the private profile says how records are written; the public entry keeps its five fields.
+      ...(TESTNET_PROFILE_TP1.recordWrites !== undefined && { recordWrites: TESTNET_PROFILE_TP1.recordWrites }) },
     modules: { ...TESTNET_PROFILE_TP1.tuple },
     evidence,
     revoked: false,

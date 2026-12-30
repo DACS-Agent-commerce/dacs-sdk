@@ -2,12 +2,12 @@ import { signedBuyerCreate } from '../wallet/buyer-record-create.mjs';
 import { validClosing } from '../wallet/native-dispatch-history.mjs';
 import { endedCall } from '../wallet/create-end.mjs';
 import { isDacs5SessionTransitionAllowed } from '@kynesyslabs/dacs';
-import { isTp1WireProfile, TP1_APPROVED_IDENTITY_RECORD as identity, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
+import { isTp1WireProfile, TP1_BASE_REVISION, TP1_PROFILE_ID } from '@kynesyslabs/dacs/wire';
 import { STORAGE_WRITE_SUBMISSION_PROFILE, storageWriteAccountNonce } from '../devnet-demo/storage-write-recovery.mjs';
 import { OperationError } from '../client-errors.mjs';
 import { verifyDemosSignature } from '../signatures.mjs';
 import { sha256Hex } from '../util/ids.mjs';
-import { activeRig, selectedNodeEndpoint } from '../util/network-selection.mjs';
+import { activeRig, networkIdentityRecord, selectedNodeEndpoint } from '../util/network-selection.mjs';
 import { isNativeWalletLaneKey, nativeWalletLaneKey } from '../wallet/effect-history.mjs';
 import { hasKeys } from '../wallet/payload-helpers.mjs';
 import { FEE_MEMBERS, signedFeeOs, signedFeesOs } from '../wallet/signed-write-fees.mjs';
@@ -359,6 +359,7 @@ function readPurchase(db, id) {
 }
 
 export function releasedProfile(profile) {
+  const identity = networkIdentityRecord();
   return profile?.revision === 'TP-1' && !Object.hasOwn(profile, 'modules') && isTp1WireProfile(profile) &&
     profile.id === TP1_PROFILE_ID && profile.base === TP1_BASE_REVISION &&
     profile.chainIdentity === identity.chainIdentity && profile.pinVersion === identity.pinVersion;
@@ -372,8 +373,8 @@ export function ordinaryOrder(terms, protocol) {
   return releasedProfile(terms?.protocol?.wireProfile) && isRecord(protocol) &&
     !hasAny(terms.protocol, LATER_TERMS) && !hasAny(protocol, LATER_ROWS);
 }
-/** The same rule over a stored row: true for a TP-1 order that does not have the form phase 0 saved. */
-export const HELD_TP1_ROW = `CASE WHEN json_valid(terms) THEN json_extract(terms, '$.protocol.wireProfile.revision') IS 'TP-1' AND (NOT json_valid(state)
+/** The same rule over a stored row, on the network selected now: true for a TP-1 order that does not have the form phase 0 saved. */
+export const heldTp1Row = (identity = networkIdentityRecord()) => `CASE WHEN json_valid(terms) THEN json_extract(terms, '$.protocol.wireProfile.revision') IS 'TP-1' AND (NOT json_valid(state)
   OR json_type(CASE WHEN json_valid(state) THEN state END, '$.protocol') IS NOT 'object' OR json_type(terms, '$.protocol.wireProfile.modules') IS NOT NULL
   ${Object.entries({ id: TP1_PROFILE_ID, base: TP1_BASE_REVISION, chainIdentity: identity.chainIdentity, pinVersion: identity.pinVersion })
     .map(([key, value]) => `OR json_extract(terms, '$.protocol.wireProfile.${key}') IS NOT '${value}'`).join(' ')}

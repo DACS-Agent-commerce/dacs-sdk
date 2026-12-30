@@ -263,3 +263,30 @@ test("a handed-out payment needs two minutes of approval after the session key e
     assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
   });
 });
+
+
+
+
+test("a handed payment needs the inclusion margin and is never offered again after the approval ends", async t => {
+  t.mock.method(performance, 'now', () => 0);
+  for (const [name, wait, payments] of [['inside the signing window', 239999, 1], ['in the last minute', 360001, 0], ['at the end', 420000, 0]]) await t.test(name, async row => {
+    const w = await openWorld(row), challenge = w.inputs.purchaseService.issueApprovalChallenge, authorize = w.inputs.authorizePaidSend;
+    const inputs = { ...w.replace('issueApprovalChallenge', async (...args) => { w.advanceTime(APPROVAL_MS - 420000); return challenge(...args); }),
+      authorizePaidSend: async (request, ...rest) => { if (request.params[0].content.type === 'native') w.advanceTime(wait); return authorize(request, ...rest); } };
+    if (payments) await drive(inputs);
+    else {
+      await assert.rejects(drive(inputs), wait === 420000 ? { code: 'session_key_expired', message: /may have been sent: do not pay again/ }
+        : { code: 'pay_time_over', message: /the time to sign this payment is over/ });
+      assert.equal(w.operation().status, 'payment_handoff');
+      await w.reopen();
+      await assert.rejects(drive(w.inputs), { code: 'payment_unresolved', message: /may have been sent, so do not pay again/ });
+    }
+    assert.equal(effects(w).payments, payments);
+    if (payments) return;
+    const { id } = w.operation(), { accountId, purchaseService } = w.inputs;
+    assert.equal((await purchaseService.cancel({ accountId, operationId: id })).cancelled, true, 'the wallet proves that it signed nothing');
+    await w.nextListing();
+    await drive(w.inputs);
+    assert.equal(effects(w).payments, 1, 'the wallet pays the next purchase');
+  });
+});

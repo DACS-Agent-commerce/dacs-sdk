@@ -1,5 +1,8 @@
 import { activeRig, readEvidence } from '@kynesyslabs/dacs/rig';
-import { rememberNetwork } from '@kynesyslabs/dacs/wire';
+import { rememberNetwork, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
+import { PHASE1_PROFILE_REVISION } from '@kynesyslabs/dacs/ingress/v1';
+import { twoSidedProfile } from '../dacs/session-admission.mjs';
+import { endedVetWrite } from '../dacs/two-sided-host.mjs';
 import { vetDecisionHistory } from './unsigned-vet.mjs';
 import { addressHistory } from './approval-history.mjs';
 import { appendApprovalLedgerLine, assertApprovalLedgerDirectoryCreatable, syncApprovalLedger as syncContextLedger } from './approval-ledger-append.mjs';
@@ -91,6 +94,8 @@ export function sellerApprovalSettings(value){
   if(!Number.isSafeInteger(limits.maxWritesPerHour)||limits.maxWritesPerHour<1||limits.maxWritesPerHour>1000)throw new TypeError('sellerApproval.maxWritesPerHour must be an integer from 1 to 1000');
   if(typeof limits.maxTotalOsPerHour!=='string'||!POSITIVE_OS.test(limits.maxTotalOsPerHour)||BigInt(limits.maxTotalOsPerHour)<BigInt(limits.maxWriteTotalOs))throw new TypeError('sellerApproval.maxTotalOsPerHour must be a positive canonical OS string of at least maxWriteTotalOs');
   const cap=BigInt(limits.maxWriteTotalOs),total=BigInt(limits.maxTotalOsPerHour);
+  if(TP1_PROFILE_REVISION===PHASE1_PROFILE_REVISION&&sellerStartsPerHour(limits)<1)
+    throw new TypeError('sellerApproval.maxWritesPerHour and sellerApproval.maxTotalOsPerHour must allow six writes per hour for one whole purchase');
   const configured=Object.keys(SELLER_POLICY_DEFAULTS).some(key=>Object.hasOwn(value,key));
   beforeLimits.set(limits,{
     limitStarts:!Object.hasOwn(value,'maxWritesPerHour'),
@@ -98,6 +103,18 @@ export function sellerApprovalSettings(value){
     maxTotalOsPerHour:configured&&total>=cap*BigInt(SELLER_POLICY_MAX_WRITES)?total-3n*cap:total,
   });
   return Object.freeze(limits);
+}
+
+/** Writes after observed payment get half of each hourly limit, rounded up. */
+export function hourlyShare({maxWritesPerHour,maxTotalOsPerHour},paid){
+  const total=BigInt(maxTotalOsPerHour),writes=Math.floor(maxWritesPerHour/2),totalOs=total/2n;
+  return paid?{writes:maxWritesPerHour-writes,totalOs:total-totalOs}:{writes,totalOs};
+}
+
+/** Each start needs room for two Vet writes and a commitment at the per-write ceiling. */
+export function sellerStartsPerHour(limits){
+  const{writes,totalOs}=hourlyShare(limits,false),byDem=totalOs/(3n*BigInt(limits.maxWriteTotalOs));
+  return byDem<BigInt(Math.floor(writes/3))?Number(byDem):Math.floor(writes/3);
 }
 
 // A held write is one attempt with one durable attemptId: its hold line (a
@@ -403,8 +420,14 @@ export function heldPolicyBudget(ledger,at,phase){
   return {writes:held.length,totalOs:held.reduce((sum,row)=>sum+BigInt(row.totalOs),0n)};
 }
 
+// A null lookup uses the smaller share. Phase 0 can run without a reader.
+function budgetProfile(policy,jobId,mode){
+  const profile=policy.purchaseProfile?.(jobId);
+  return profile===undefined&&mode==='counterparty'?null:profile;
+}
+
 // A manual yes waives one limit. All other job and phase limits apply.
-function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,waived=null}){
+function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,waived=null,profile}){
   const{rows:ledger,attempts}=snapshot;
   // A released attempt counts towards neither limit, nor does the operator's answer to a retained waiver, the manual
   // line that names its refusal (its write is the retained sign line, counted by its own outcome).
@@ -418,8 +441,18 @@ function budgetRefusal({jobId,totalOs,at,limits,writes,snapshot,converting=null,
   if(waived!=='job-write-limit'&&jobRows.filter(row=>!row.attemptId).length+new Set(jobRows.map(row=>row.attemptId).filter(Boolean)).size+writes>SELLER_POLICY_MAX_WRITES)return 'job-write-limit';
   const phase=converting===null?'before':paymentPhase(converting.artifactKind);
   const recent=heldPolicyBudget(live,at,phase);
+  // The split is an additional ceiling for this saved order. A manual
+  // exception cannot spend the other half. Count the same ledger snapshot.
+  if(profile===null||twoSidedProfile(profile)){
+    const share=hourlyShare(limits,phase==='after');
+    if(recent.writes+writes>share.writes)return 'hourly-write-limit';
+    if(recent.totalOs+BigInt(totalOs)>share.totalOs)return 'hourly-dem-limit';
+  }
   // A converted Vet replaces a counted slot at its actual debit.
-  const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=phase==='before'&&!converted?beforeLimits.get(limits):limits;
+  // Phase 1 splits each hourly limit between the two phases, as its start pace assumes. TP-1 keeps a full limit for each.
+  const share=TP1_PROFILE_REVISION===PHASE1_PROFILE_REVISION?hourlyShare(limits,phase==='after'):null;
+  const {maxWritesPerHour,maxTotalOsPerHour,limitStarts}=share?{maxWritesPerHour:share.writes,maxTotalOsPerHour:share.totalOs}
+    :phase==='before'&&!converted?beforeLimits.get(limits):limits;
   if(waived!=='hourly-write-limit'&&recent.writes+writes>maxWritesPerHour)return 'hourly-write-limit';
   if(waived!=='hourly-dem-limit'&&recent.totalOs+BigInt(totalOs)>BigInt(maxTotalOsPerHour))return 'hourly-dem-limit';
   if(converting===null&&writes===2&&limitStarts){
@@ -793,7 +826,8 @@ export function createExactOperatorApproval({maxTotalOs,evidencePath,authorize,s
     if(await numberTaken(snapshot,c))return 'sign-authorization-open';
     return limitRefusal(copy,snapshot,waiver)??reason;
   };
-  const budgetLimit=(copy,snapshot,waived)=>budgetRefusal({jobId:copy.content.jobId,totalOs:declaredOs(copy),at:clock(),limits:settings,writes:1,snapshot,converting:copy.content,waived});
+  const budgetLimit=(copy,snapshot,waived)=>budgetRefusal({jobId:copy.content.jobId,totalOs:declaredOs(copy),at:clock(),limits:settings,writes:1,snapshot,
+    converting:copy.content,waived,profile:budgetProfile(policy,copy.content.jobId,policy.vetMode)});
   // Only the limit named by the waiver is set aside.
   const limitRefusal=(copy,snapshot,waived)=>waived!=='write-fee-cap'&&declaredOs(copy)>BigInt(settings.maxWriteTotalOs)?'write-fee-cap':budgetLimit(copy,snapshot,waived);
   // What each paid write that is not signed for now waits for (by job and kind): waitsTold has the last reason, until the write no longer
@@ -1722,6 +1756,10 @@ function stateRefusal(state,p,c,held){
 // when every other check passes.
 async function purchaseRefusal(row,c,artifact,policy,held){
   const p=await policy.resolvePurchase(c.jobId),state=purchaseState(p,policy,c.jobId,c),reason=stateRefusal(state,p,c,held);
+  if((state==='none'||state==='closed')&&c.artifactKind==='CompositeVerificationRecord'
+    &&artifact.signature?.signer===policy.seller&&endedVetWrite(artifact)){
+    return BigInt(c.debit.totalOs)<=50n*OS_PER_DEM?null:'write-fee-cap';
+  }
   if(reason&&!HOLD_REASONS.has(reason))return reason;
   return (state==='none'?null:row.bound(artifact,p,c,policy))??reason;
 }

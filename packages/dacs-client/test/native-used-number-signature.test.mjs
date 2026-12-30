@@ -1,3 +1,5 @@
+import { networkInfo } from './helpers/network-info.mjs';
+import { assertReleased as assertStorageReleased } from './helpers/used-number-node.mjs';
 // A retained write beside another transaction of the same account number: in whatever form that one is signed, shown or kept, the write stays
 // held, and it ends once its own blocks show that it can never run. The real transport and durable journal run against a scripted TEST
 // node. No network, chain or funds.
@@ -355,3 +357,239 @@ for (const write of Object.keys(WRITES)) {
     await assertHeld(world, world.node.hash, 'a retained signature of another account');
   });
 }
+
+
+async function checkOther(c, tx, node, message) {
+  if (tx.content.type === 'native') return assertHeld({ c, tx }, node.hash, message);
+  return assertStorageReleased(c, tx, node, message);
+}
+// Proves the retained write finished by the other transaction, and held while the node shows that one with another receiver, another reference
+// block or none. `kept`: the wallet keeps the other transaction itself.
+async function assertFinishedOnlyByItself(world, kept, message) {
+  const { c, tx, node } = world;
+  if (kept) await keepOwn(world, node.signed());
+  for (const change of [contentChange(() => ({ to: `0x${'6'.repeat(64)}` })), (answer) => ({ ...answer, attrs: { reference_block: 6 } }), (answer) => ({ ...answer, attrs: {} })]) {
+    node.serve = change;
+    await assertHeld(world, node.hash, message);
+  }
+  node.serve = (answer) => answer;
+  await checkOther(c, tx, node, message);
+}
+
+
+for (const write of Object.keys(WRITES)) {
+  test(`${write} stays held until the node shows the signed content and the signature of the other transaction`, async (t) => {
+    for (const [name, change] of Object.entries(WRONG_ANSWERS)) await t.test(name, async (t) => {
+      const world = await retained(t, write), { c, tx, node, signHex } = world, { hash } = node;
+      node.serve = (answer) => change(answer, signHex);
+      await assertHeld(world, hash, name);
+      node.serve = (answer) => answer;
+      await checkOther(c, tx, node, 'the same call after the right answer');
+    });
+  });
+
+  test(`${write} stays held when the node shows another transaction with changed content`, async (t) => {
+    for (const [name, { genuine, shown, signature }] of Object.entries(WRONG_TRANSACTIONS)) await t.test(name, async (t) => {
+      const world = await retained(t, write), { c, tx, node } = world;
+      Object.assign(node.content, genuine);
+      node.serve = (answer) => ({ ...answer, ...signature?.(answer), content: { ...answer.content, ...shown(node.address) } });
+      await assertHeld(world, node.hash, name);
+      await checkOther(c, tx, usedNumber(c), 'a transaction that used the number');
+    });
+  });
+
+  test(`${write} ${write === 'a payment' ? 'remains held despite' : 'is finished by'} another transaction the wallet signed in the same form`, async (t) => {
+    for (const [form, prefix] of [['over the hash', BARE], ['over the chain id and the hash', PREFIXED]]) {
+      const { c, tx, node } = await retained(t, write, { held: prefix });
+      await checkOther(c, tx, node, form);
+      assert.deepEqual(node.requests.slice(0, 5), write === 'a payment' ? [] : ['identity', 'status other', 'body other', 'block', 'network'], form);
+    }
+  });
+
+  test(`${write} ${write === 'a payment' ? 'remains held despite' : 'is finished by'} an approved payment the wallet signed at its number, kept or not, and never by a changed answer about it`, async (t) => {
+    for (const held of [BARE, PREFIXED]) for (const kept of [false, true]) {
+      const world = await retained(t, write, { held }), { node } = world;
+      node.content = inOrder(APPROVED_ORDER, { ...node.content, reference_block: 5 });
+      await assertFinishedOnlyByItself(world, kept, `held '${held}', kept ${kept}`);
+    }
+  });
+
+  test(`${write} ${write === 'a payment' ? 'remains held despite' : 'is finished by'} a transaction the wallet keeps itself, however that one is signed`, async (t) => {
+    for (const held of [BARE, PREFIXED]) for (const other of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held, other }), { c, tx, node } = world, name = `held '${held}', other '${other}'`;
+      node.serve = (answer) => ({ ...answer, signature: null });
+      await assertHeld(world, node.hash, `${name}, without the own row`);
+      await keepOwn(world, node.signed());
+      node.requests.length = 0;
+      await checkOther(c, tx, node, name);
+      assert.equal(node.requests.includes('network'), false, `${name}: no chain id is needed`);
+    }
+  });
+
+  // The form that proves the other transaction follows from the activation height and its own block, BLOCK.
+  const PROVEN_FORM = {
+    'the signature domain is not active': [INACTIVE, BARE],
+    'its block is the last before the activation height': [activeFrom(BLOCK + 1), BARE],
+    'its block is the activation height': [activeFrom(BLOCK), PREFIXED],
+    'its block is the last of the activation window': [activeFrom(BLOCK - 50), PREFIXED],
+    'its block is the first after the activation window': [activeFrom(BLOCK - 51), PREFIXED],
+  };
+  test(`${write} ${write === 'a payment' ? 'remains held even when' : 'is finished by signature proof only when'} both signatures match the other transaction's block`, async (t) => {
+    for (const [place, [network, proven]] of Object.entries(PROVEN_FORM)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held, other: proven, network }), { c, tx, node } = world;
+      if (held !== proven) await assertHeld(world, node.hash, `${place}, held '${held}'`);
+      else await checkOther(c, tx, node, `${place}, held '${held}'`);
+    }
+  });
+
+  test(`${write} stays held when the other transaction is not signed in the form of its own block and the wallet does not keep it under the same binding`, async (t) => {
+    const otherNetwork = (row) => ({ ...row, networkBinding: { ...row.networkBinding, network: 'TEST-other-network' } });
+    const otherChain = (row) => ({ ...row, networkBinding: { ...row.networkBinding, chainIdentity: 'f'.repeat(64) } });
+    for (const [place, [network, proven]] of Object.entries(PROVEN_FORM)) for (const held of [BARE, PREFIXED]) {
+      const other = proven === BARE ? PREFIXED : BARE;
+      const world = await retained(t, write, { held, other, network }), { c, tx, node } = world, name = `${place}, held '${held}', other '${other}'`;
+      await assertHeld(world, node.hash, name);
+      for (const change of [otherNetwork, otherChain, withoutBinding]) {
+        await keepOwn(world, node.signed(), change);
+        await assertHeld(world, node.hash, `${name}, a row of another binding`);
+      }
+      await keepOwn(world, node.signed());
+      await checkOther(c, tx, node, `${name}, a row of the same binding`);
+    }
+  });
+
+  test(`${write} stays held while the wallet keeps the other transaction under another binding, also when both are signed in the same form`, async (t) => {
+    const bindings = { 'another network': { network: 'TEST-other-network' }, 'another chain': { chainIdentity: 'f'.repeat(64) }, 'no binding': null };
+    for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held }), { c, tx, node } = world;
+      for (const [name, change] of Object.entries(bindings)) {
+        await keepOwn(world, node.signed(), (row) => (change ? { ...row, networkBinding: { ...row.networkBinding, ...change } } : withoutBinding(row)));
+        await assertHeld(world, node.hash, `both over '${held}', a row of ${name}`);
+      }
+      await keepOwn(world, node.signed());
+      await checkOther(c, tx, node, `both over '${held}', a row of the same binding`);
+    }
+  });
+
+  test(`${write} stays held while the wallet's own row of the other transaction has other bytes`, async (t) => {
+    const world = await retained(t, write), { c, tx, node } = world, signed = node.signed();
+    for (const change of [{ signedTransaction: { ...signed, content: { ...signed.content, amount: '3' } } }, { signedTransaction: { hash: signed.hash } }, { signedTransaction: null }]) {
+      await keepOwn(world, signed, (row) => ({ ...row, ...change }));
+      await assertHeld(world, node.hash, JSON.stringify(change).slice(0, 60));
+    }
+    await keepOwn(world, signed);
+    await checkOther(c, tx, node, 'the row holds the signed bytes');
+  });
+
+  test(`${write} signed for one chain id stays held when the other transaction is signed for another`, async (t) => {
+    const world = await retained(t, write, { held: PREFIXED, other: domainPrefix(OTHER_CHAIN_ID) }), { c, tx, node, signHex } = world;
+    // A further row of the wallet carries a signature for the other chain id.
+    await keepOwn(world, signedTransaction(nativePaymentContent({ from: node.address, to: STRANGER, amount: '9', nonce: NUMBER - 1, timestamp: NOW }), signHex, domainPrefix(OTHER_CHAIN_ID)));
+    for (const chainId of [CHAIN_ID, OTHER_CHAIN_ID]) {
+      node.network = envelope(200, networkInfo(true, chainId), null);
+      await assertHeld(world, node.hash, `the node names ${chainId}`);
+    }
+    node.prefix = PREFIXED;
+    await assertHeld(world, node.hash, 'the node names another chain id than the retained write was signed for');
+    node.network = envelope(200, networkInfo(true, CHAIN_ID), null);
+    await checkOther(c, tx, node, 'the same chain id');
+  });
+
+  test(`${write} signed for a chain id stays held until the node names it`, async (t) => {
+    const { chainId, ...unnamed } = networkInfo(true, CHAIN_ID);
+    const world = await retained(t, write, { held: PREFIXED }), { c, tx, node } = world, right = node.network;
+    for (const response of [unnamed, { ...unnamed, chainId: String(chainId) }, { ...unnamed, chainId: null }, { ...unnamed, chainId: -1 }, { ...unnamed, chainId: 1.5 }, null]) {
+      node.network = envelope(200, response, null);
+      for (const prefix of [PREFIXED, BARE]) {
+        node.prefix = prefix;
+        await assertHeld(world, node.hash, `the node names ${response?.chainId}, the other over '${prefix}'`);
+      }
+    }
+    node.prefix = PREFIXED;
+    node.network = envelope(503, 'TEST-unavailable', null);
+    await assertHeld(world, node.hash, 'the network information cannot be read', 'upstream_unavailable');
+    node.network = right;
+    await checkOther(c, tx, node, 'the node names the chain id');
+  });
+
+  test(`${write} stays held while the node's network information names no signature form`, async (t) => {
+    const active = networkInfo(true, CHAIN_ID), otherForks = { ...active.forks };
+    delete otherForks.signatureDomain;
+    const answers = { 'no form': { ...active, forks: otherForks }, 'no forks': { chainId: CHAIN_ID } };
+    for (const [name, info] of Object.entries(answers)) for (const held of [BARE, PREFIXED]) {
+      const world = await retained(t, write, { held }), { c, tx, node } = world;
+      node.network = envelope(200, info, null);
+      for (const other of [BARE, PREFIXED]) {
+        node.prefix = other;
+        await assertHeld(world, node.hash, `the node names ${name}, held '${held}', other '${other}'`);
+      }
+      node.network = activeFrom(0);
+      if (held === BARE) {
+        await assertHeld(world, node.hash, 'the node names the chain id and the held write covers the bare hash');
+        node.network = activeFrom(BLOCK + 1);
+        node.prefix = BARE;
+      }
+      await checkOther(c, tx, node, `held '${held}', the node names the form again`);
+    }
+  });
+
+  test(`${write} whose own signature does not verify is finished only by a transaction the wallet keeps`, async (t) => {
+    const world = await retained(t, write), { c, tx, node } = world;
+    tx.signature = ed25519(stranger.signHex(tx.hash));
+    await c.world.retain(tx, 'broadcast-accepted', write === 'a payment' ? { tries: null } : {});
+    // Each other transaction is signed in the form of its own block, so only the retained write's own signature is wrong.
+    for (const [prefix, network] of [[BARE, INACTIVE], [PREFIXED, activeFrom(0)]]) {
+      Object.assign(node, { prefix, network });
+      await assertHeld(world, node.hash, `the other over '${prefix}'`);
+    }
+    await keepOwn(world, node.signed());
+    await checkOther(c, tx, node, 'the wallet keeps the other one');
+  });
+}
+
+test('a storage CREATE is finished by a later storage CREATE of the wallet as a wallet signs it', async (t) => {
+  for (const addressLast of [false, true]) {
+    const { c, tx, node } = await retained(t, 'a storage CREATE', { held: PREFIXED }), create = structuredClone(tx.content);
+    delete create.gcr_edits;
+    const to = `stor-${'5'.repeat(40)}`;
+    Object.assign(create.data[1], { programName: 'TEST-other', storageAddress: to, metadata: { logicalAddress: 'TEST-other' } });
+    node.content = signedCreateContent({ ...create, to }, { referenceBlock: 5, addressLast });
+    await checkOther(c, tx, node, `the address last: ${addressLast}`);
+  }
+});
+
+test('a storage CREATE is finished by a payment evidence the wallet signed at its number, kept or not, and never by a changed answer about it', async (t) => {
+  for (const held of [BARE, PREFIXED]) for (const kept of [false, true]) {
+    const world = await retained(t, 'a storage CREATE', { held }), { c, tx, node } = world, [{ networkBinding: { network, chainIdentity } }] = await rowsOf(c, tx);
+    const create = structuredClone(tx.content), to = `stor-${'5'.repeat(40)}`;
+    Object.assign(create.data[1], { programName: 'TEST-other', storageAddress: to, metadata: { logicalAddress: 'TEST-other' } });
+    node.content = inOrder(EVIDENCE_ORDER, { ...signedCreateContent({ ...create, to }, { referenceBlock: 5 }), network, chainIdentity });
+    await assertFinishedOnlyByItself(world, kept, `held '${held}', kept ${kept}`);
+  }
+});
+
+test('a payment remains held even when another signing key has a signature of the wallet itself', async (t) => {
+  const refused = {
+    'no signature of the wallet': (answer) => ({ ...answer, ed25519_signature: null }),
+    'a signature by another wallet': (answer) => ({ ...answer, ed25519_signature: stranger.signHex(answer.hash) }),
+    'a signature over another hash': (answer, signHex) => ({ ...answer, ed25519_signature: signHex('f'.repeat(64)) }),
+    'the signature of the wallet in the place of the other key': ({ ed25519_signature: data, ...answer }) => ({ ...answer, signature: ed25519(data) }),
+    'an ed25519 signature of the other key': (answer) => ({ ...answer, signature: ed25519(stranger.signHex(answer.hash)) }),
+    'no signature of the other key': (answer) => ({ ...answer, signature: null }),
+  };
+  for (const held of [BARE, PREFIXED]) for (const [name, change] of Object.entries(refused)) await t.test(`${name}, held '${held}'`, async (t) => {
+    const world = await retained(t, 'a payment', { held }), { c, tx, node, signHex } = world;
+    node.content.from = stranger.address;
+    node.serve = (answer) => change(answer, signHex);
+    await assertHeld(world, node.hash, name);
+    node.serve = (answer) => answer;
+    await checkOther(c, tx, node, 'the same call after the right answer');
+    assert.deepEqual(node.requests, [], 'a competing payment requires no reads');
+  });
+  for (const [held, other, network] of [[BARE, PREFIXED, activeFrom(BLOCK + 1)], [PREFIXED, BARE, activeFrom(BLOCK)]]) {
+    const world = await retained(t, 'a payment', { held, other, network }), { node } = world;
+    node.content.from = stranger.address;
+    await keepOwn(world, node.signed());
+    await assertHeld(world, node.hash, 'a kept row does not replace the form of its block for another signing key');
+  }
+});

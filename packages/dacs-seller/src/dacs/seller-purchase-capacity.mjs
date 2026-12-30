@@ -45,14 +45,15 @@ export function ownsPurchaseCapacity(store, capacity) {
 /**
  * Creates the purchase capacity on `store`'s SQLite owner (one per store and `maxRecords`); `sessionState` must be that store's own
  * observation adapter (`sellerStoreInternals(store).sessionState`) and `now` its clock. With `journalRoom` (createWalletJournalRoom) it
- * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. It binds the store's terminal cleanup, so a
+ * gives that room its open orders, each live allocation's job and open routes, and a new purchase must fit there too. The cleanup closes a job
+ * that `finishedOrder(jobId)` answers true for as `finalised`; its reads stay answered while its profile is kept. It binds the store's terminal cleanup, so a
  * terminal job's closure and the release of its allocation commit together. `terminalSession(jobId)` and `flushTerminalObservations()`
  * forward to the store's check and pending-observation barrier. Throws TypeError for an option it cannot use, or a store that already has
  * a capacity. The `Within` methods run in the
  * store's open transaction and throw TypeError outside it; every snapshot is detached and frozen. A return is a compare-and-swap on the
  * allocation's one revision: it answers the units it freed, and 0 for a stale, repeated or unknown one. Refusals are SellerTransportErrors.
  */
-export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState, journalRoom = null }) {
+export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RECORDS, commitOnSignature = false, sessionState, journalRoom = null, finishedOrder = null }) {
   const internals = sellerStoreInternals(store), { db, transaction } = internals;
   if (!isUint(maxRecords) || maxRecords === 0 || typeof commitOnSignature !== 'boolean' || typeof now !== 'function' || sessionState !== internals.sessionState) {
     throw new TypeError("purchase capacity needs a positive maxRecords, a boolean commitOnSignature, a clock and the store's own session-state adapter");
@@ -127,6 +128,11 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     if (inspection.state === 'completed' && exactBinding && free <= 0) return Object.freeze({ class: 'completed-at-capacity', outcome: Object.freeze(structuredClone(inspection.outcome)) });
     const allocation = byJob(jobId);
     if (purchaseStage(input, allocation, exactBinding)) return Object.freeze({ class: 'purchase-stage', allocationId: allocation.allocationId, allocationRev: allocation.rev, route });
+    // Old four-slot orders have no early-commitment slot and must use the ordinary commitment route.
+    if (commitOnSignature && route === PATHS.commitmentSignature && inspection.state === 'none'
+      && allocation?.state === 'live' && sameParties(allocation, input) && !Object.hasOwn(allocation.slots, route)) {
+      fail('signature_commitment_disabled', 422);
+    }
     if (free < 1) fail(STORE_CAPACITY_CODE, 503);
     return GENERAL;
   }
@@ -137,7 +143,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     if (cause !== STORE_CAPACITY_CODE || !HASH.test(operationId) || !isCanonicalJobId(jobId) || !routes.includes(route)) throw new TypeError('an exhaustion record names a capacity refusal of an enabled route');
     transaction(() => {
       const allocation = byJob(jobId);
-      if (allocation?.state !== 'live' || allocation.slots[route].state !== 'open' || operationId !== wireOperationId({ seller: allocation.seller, jobId, path: route }) || totals().free >= 1) return;
+      if (allocation?.state !== 'live' || allocation.slots[route]?.state !== 'open' || operationId !== wireOperationId({ seller: allocation.seller, jobId, path: route }) || totals().free >= 1) return;
       if (!db.prepare('SELECT 1 FROM kit_reservations WHERE jobId = ? AND route = ? AND operationId = ? AND buyer = ? LIMIT 1').get(jobId, route, operationId, allocation.buyer)) return;
       db.prepare(`INSERT INTO kit_capacity_exhaustion (allocationId, route, operationId, jobId, cause, refusals) VALUES (?, ?, ?, ?, ?, 1)
         ON CONFLICT (allocationId, route) DO UPDATE SET refusals = refusals + 1`).run(allocation.allocationId, route, operationId, jobId, cause);
@@ -145,11 +151,12 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   }
 
   // The one compare-and-swap behind both returns: `route` closes that slot, no route closes every open slot and releases the allocation.
-  function returnWithin({ allocationId, allocationRev }, route) {
+  function returnWithin({ allocationId, allocationRev, refused = false }, route) {
     requireWithin();
     if (typeof allocationId !== 'string' || !isUint(allocationRev)) throw new TypeError('a return names the allocation id and its revision');
     const held = byId(allocationId);
     if (held?.state !== 'live' || held.rev !== allocationRev || (route !== undefined && held.slots[route]?.state !== 'open')) return 0;
+    if (route === undefined && refused !== true && !internals.finishedOrUnpaid(held.jobId, { allowUncharged: true })) return 0;
     const closing = Object.entries(held.slots).filter(([name, slot]) => slot.state === 'open' && (route === undefined || name === route));
     const closed = new Set(closing.map(([name]) => name));
     const record = { allocationId, jobId: held.jobId, buyer: held.buyer, seller: held.seller, listingPin: held.listingPin,
@@ -176,7 +183,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     if (db.inTransaction) throw new TypeError('terminal cleanup opens its own transaction');
     for (const { jobId, seller } of liveAllocations()) {
       if (keepOpen({ jobId, seller })) continue;
-      try { sessionState({ jobId }, 'cleanup'); }
+      try { sessionState({ jobId }, 'cleanup', finishedOrder?.(jobId) === true ? 'finalised' : null); }
       catch (error) {
         if (error?.code !== 'session_admission_unavailable' || error.status !== 503) throw error;
       }
@@ -187,7 +194,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
     requirePurchase(input);
     if (typeof input.stageAuthorized !== 'boolean') throw new TypeError('the retained-stage flag needs the host\'s stageAuthorized boolean');
     const allocation = input.stageAuthorized && routes.includes(input.route) ? byJob(input.jobId) : null;
-    return allocation?.state === 'live' && sameParties(allocation, input);
+    return allocation?.state === 'live' && sameParties(allocation, input) && Object.hasOwn(allocation.slots, input.route);
   }
   function capacityReport() {
     const { used, allotted, free } = totals();
@@ -198,7 +205,7 @@ export function createPurchaseCapacity({ store, now, maxRecords = DEFAULT_MAX_RE
   }
 
   // The coordinator's checks, which the store owns: its closure, its observer and its pending-observation barrier.
-  const terminalSession = (jobId) => internals.terminalSession(jobId);
+  const terminalSession = (jobId, route) => internals.terminalSession(jobId, route, finishedOrder !== null);
   const flushTerminalObservations = () => internals.flushTerminalObservations();
 
   const capacity = Object.freeze({ allotment, fitsNewPurchase, allocateWithin, allocationWithin, classify, recordExhaustion,

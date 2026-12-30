@@ -88,7 +88,7 @@ async function admissionGroup(context) {
     contextSessionState: ({ jobId }) => (jobId === terminalJob ? 'finalised' : null) });
   const store = f.store(), internals = sellerStoreInternals(store), counts = { signs: 0, sends: 0 };
   const capacity = createPurchaseCapacity({ store, now: f.now, sessionState: internals.sessionState });
-  const admission = createContextAdmissionTransaction({ store, policy: { reserve: async () => null, release: async () => {} }, capacity,
+  const admission = createContextAdmissionTransaction({ store, buyerCredentials: {}, policy: { reserve: async () => null, release: async () => {} }, capacity,
     effectEvidence: async (row) => [row.vetAddresses.buyer, row.vetAddresses.seller].map((address) => ({ address, kind: 'no-intent' })),
     inspectContextOutcome: () => ({ state: 'none' }), completeWire: () => {}, now: f.now, ready: () => true, stopped: () => false, deadlines: { policyMs: 10000 } });
   const coordinator = createReservationCoordinator({ accounting: store.reservationAccounting, capacity, inspectOperation: (operation) => inspectWireOperation(f.journal, operation) });
@@ -121,6 +121,22 @@ async function admissionGroup(context) {
     call: async ({ input, capability }) => { await capability.complete({ status: 200, text: '{"disposition":"present"}' }); return { state: stateOf(input.jobId) }; } });
   entries.compensate = await target(context, counts, { issued: true, prepare: () => begun(0x55),
     call: async (input) => { await admission.compensate(input.jobId, 'd'); return { state: stateOf(input.jobId) }; } });
+  entries.recheckBuyer = await target(context, counts, { issued: true, prepare: () => begun(0x56),
+    call: async input => { await admission.recheckBuyer(input.jobId, input.accepted.buyerBundleHash); return { state: stateOf(input.jobId) }; } });
+  const { createSellerDirectedVet } = await import('../../src/dacs/seller-directed-vet.mjs');
+  const { createOwnRecord } = await import('../../../../dist/agent/directedVet/ownRecord.js');
+  const { expectedEvaluations } = await import('../../../../dist/identity/presentationContract.js');
+  const { createInMemoryPartyVetStore } = await import('../../src/devnet-demo/party-vet-store.mjs');
+  entries.sellerDirectedVet = await target(context, counts, { issued: true, prepare: () => running(0x66), call: async ({ input }) => {
+    const session = { job: input.jobId, parties: { buyer, seller }, profile: sha256Hex('profile'), chain: sha256Hex('chain') };
+    const empty = { requirementVersion: '1', required: [] }, requirements = { sellerAboutBuyer: empty, buyerAboutSeller: empty };
+    const evaluation = expectedEvaluations(session, requirements).evaluations.sellerAboutBuyer;
+    const vet = createSellerDirectedVet({ createOwnRecord, store: createInMemoryPartyVetStore(), admission, purchaseOpen() {}, buyerListed() {}, now: f.now });
+    const bundle = { bundleVersion: '1', presentedBy: buyer, presentedAt: f.now(), sessionNonce: input.nonce, claims: [{ ref: buyer }],
+      presentation: { kind: 'per-claim', signatures: [{ ref: buyer, signature: 'A'.repeat(86) }] } };
+    const result = await vet.decide({ session, requirements, presented: { for: evaluation, challenge: sha256Hex('challenge'), bundle } });
+    return { decision: result.row.body.overallDecision };
+  } });
   entries.reserveAccounted = await target(context, counts, { call: async () => ({ state: (await f.reserve(f.args())).state }) });
   entries.reserveCoordinated = await target(context, counts, { prepare: async () => ({ ...(await f.admit(f.payload({ jobId: fixture.JOB2 }))), newJob: true, contextStart: false,
     paymentTx: null, retainedWork: false }), call: async (request) => ({ state: (await coordinator.reserveCoordinated(request)).state }) });
@@ -435,7 +451,7 @@ async function delegatedKeyGroup(context) {
 /** The guard's valid worlds by group, each `{ entries, run }`; `run(context)` resolves `{ <entry>: { refusal, outcome, signs, sends } }`. */
 export const ADMITTED_GROUPS = Object.freeze({
   host: { entries: ['startSellerHost', 'createSellerAgent', 'createSellerHttpHandler', 'createSellerAgentClient'], run: hostGroup },
-  admission: { entries: ['issue', 'begin', 'runningCheck', 'reserveContext', 'complete', 'compensate', 'reserveAccounted', 'reserveCoordinated', 'terminalSession'], run: admissionGroup },
+  admission: { entries: ['issue', 'begin', 'runningCheck', 'reserveContext', 'complete', 'compensate', 'recheckBuyer', 'sellerDirectedVet', 'reserveAccounted', 'reserveCoordinated', 'terminalSession'], run: admissionGroup },
   state: { entries: ['signOnce', 'anchor'], run: stateGroup },
   journal: { entries: ['anchorEvidence', 'reconcilePaymentEvidence', 'ensureEvidence', 'guardedCreate'], run: journalGroup },
   evidence: { entries: ['createNativePaymentEvidenceConsumer', 'submitNativeDemDelivery', 'createDevnetDemoDeliveryCapability.submit', 'signatureCommitmentAnchor', 'signAnchorWrite'],

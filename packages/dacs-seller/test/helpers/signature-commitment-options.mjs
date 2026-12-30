@@ -3,10 +3,17 @@
 import { withSignatureCommitmentOptions } from './signature-commitment-host-hook.mjs';
 
 let enabled = false;
+let ownNetwork = false;
+
+/** Selects the in-process chain for the host's route check. */
+export function selectShopNetwork(t) {
+  ownNetwork = true;
+  t.after(() => { ownNetwork = false; });
+}
 
 /** The options the hooked host adds to each composition call: `{ commitOnSignature: true }` while enabled, otherwise none. */
 export function signatureCommitmentOptions() {
-  return enabled ? { commitOnSignature: true } : {};
+  return { ownNetwork: enabled || ownNetwork, ...(enabled ? { commitOnSignature: true } : {}) };
 }
 
 /** Hosts started from now until the end of test `t` mount the signature route. */

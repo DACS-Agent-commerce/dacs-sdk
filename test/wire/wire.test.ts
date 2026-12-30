@@ -64,9 +64,9 @@ describe("dacs-seller-http/v1 routes and limits", () => {
     expect(findDacsSellerHttpRoute("POST", DACS_SELLER_DISCOVERY_PATH)).toBeNull();
   });
 
-  it("only the four POST session targets are admitted as session transport routes", () => {
-    const sessionPaths = ["/dacs/v1/sessions/begin", "/dacs/v1/sessions/bootstrap", "/dacs/v1/sessions/identity", "/dacs/v1/sessions/commands"];
-    expect(DACS_SELLER_SESSION_PATHS).toEqual({ begin: sessionPaths[0], bootstrap: sessionPaths[1], identity: sessionPaths[2], commands: sessionPaths[3] });
+  it("only the five POST session targets are admitted as session transport routes", () => {
+    const sessionPaths = ["/dacs/v1/sessions/begin", "/dacs/v1/sessions/bootstrap", "/dacs/v1/sessions/identity", "/dacs/v1/sessions/commands", "/dacs/v1/sessions/replies"];
+    expect(DACS_SELLER_SESSION_PATHS).toEqual({ begin: sessionPaths[0], bootstrap: sessionPaths[1], identity: sessionPaths[2], commands: sessionPaths[3], replies: sessionPaths[4] });
     expect(Object.isFrozen(DACS_SELLER_SESSION_PATHS)).toBe(true);
     expect(DACS_SELLER_HTTP_ROUTES.filter((r) => r.auth === "session")).toEqual(sessionPaths.map((path) =>
       ({ path, method: "POST", auth: "session", effect: "read", option: null, maxRequestBodyBytes: 65536 })));
@@ -156,8 +156,8 @@ describe("TESTNET_PROFILE_TP1", () => {
   });
 
   it("records the approved identity binding: the tuple (identifier, revision, base) in every signed message", () => {
-    expect(TESTNET_PROFILE_TP1.revision).toBe("TP-1");
-    expect(TP1_PROFILE_REVISIONS).toEqual(["TP-1"]);
+    expect(TESTNET_PROFILE_TP1.revision).toBe(wireExports.TP1_PROFILE_REVISION);
+    expect(TP1_PROFILE_REVISIONS).toEqual([wireExports.TP1_PROFILE_REVISION]);
     expect(Object.isFrozen(TP1_PROFILE_REVISIONS)).toBe(true);
     expect(TP1_WIRE_PROFILE_KEYS).toEqual(["id", "revision", "base", "chainIdentity", "pinVersion"]);
     expect(TESTNET_PROFILE_TP1.identityBinding.tuple).toEqual(["id", "revision", "base"]);
@@ -165,9 +165,9 @@ describe("TESTNET_PROFILE_TP1", () => {
     expect(TESTNET_PROFILE_TP1.identityBinding.rule).toMatch(/no fallback to identifier and base alone\.$/);
     const text = (path: string) => readFileSync(new URL(`../../${path}`, import.meta.url), "utf8");
     const declaration = text("docs/testnet-profile-tp1.md"), wireDoc = text("docs/dacs-seller-http-v1.md"), page = text("docs/about-the-testnet-release.md");
-    expect(declaration).toContain("| Revision | `TP-1`");
+    expect(declaration).toContain("| Revision | `" + TESTNET_PROFILE_TP1.revision + "`");
     expect(declaration).toContain("This binding was approved on 2026-10-15 at 21:23Z, as proposed");
-    expect(wireDoc).toContain('`profile: {id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a29…0f20", chainIdentity, pinVersion}`');
+    expect(wireDoc).toContain('`profile: {id: "dacs-testnet-tp1", revision: "' + TESTNET_PROFILE_TP1.revision + '", base: "d45c0a29…0f20", chainIdentity, pinVersion}`');
     expect(wireDoc).toContain("identity binding is approved, on 2026-10-15 at 21:23Z, as proposed");
     expect(page).toContain("This rule was approved on 2026-10-15.");
     // The pre-revision profile member appears only where it is named as refused.
@@ -334,9 +334,8 @@ describe("import closure", () => {
     visit(new URL("../../src/wire/index.ts", import.meta.url));
     // Node built-ins only. The rig context uses node:async_hooks for per-call profile lookup.
     // node:child_process qualifies journal restart publication; node:fs and node:path
-    // access the local journal and its restart probe (journal.ts, journalRestart.ts). node:net
-    // and node:url only parse claim hosts (identity/domainHost.ts: isIP, domainToASCII) for the Agreement validator (CA-7).
-    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:net", "node:path", "node:url", "node:util"]);
+    // access the local journal and its restart probe (journal.ts, journalRestart.ts).
+    expect([...external].sort()).toEqual(["node:async_hooks", "node:child_process", "node:crypto", "node:fs", "node:path", "node:util"]);
     // The boundary, not an exact file list: a pure module main adds under these directories (as #357's
     // canonical/jid1Addressing.ts) stays inside it; a rail, substrate, storage or negotiation module does not.
     // The one exception is the SDK's own DACS-3 §8.5.2 verifier (validateFixedPriceAgreementBinding) a continuation
@@ -344,8 +343,11 @@ describe("import closure", () => {
     // built-in list above is unchanged.
     const modules = [...seen].map((href) => href.replace(/^.*\/src\//, ""));
     // internal/rig-evidence.ts stamps and verifies the outer networkProfile field on wire journal records.
-    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^internal\/(?:deepFreeze|arrayBufferView|isRecord|rig-context|rig-evidence)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^errors\.ts$/;
-    expect(modules.filter((module) => !allowed.test(module))).toEqual([]);
+    const allowed = /^(?:artifacts|canonical|crypto|identity|wire)\/[A-Za-z0-9]+\.ts$|^wire\/node-endpoint\.ts$|^ingress\/v1\/(?:bytes|contract|profile)\/[A-Za-z0-9]+\.ts$|^internal\/(?:deepFreeze|arrayBufferView|hexBytes|isRecord|rig-context|rig-evidence|schema)\.ts$|^negotiate\/(?:jobId|commitment|fixedPrice|rfq|channel)\.ts$|^rails\/payAlternative\.ts$|^(?:errors|version)\.ts$/;
+    expect(modules.filter((module) => !allowed.test(module)).sort()).toEqual([
+      "ingress/v1/signing/record-signing-bytes.ts",
+      "ingress/v1/signing/signing-bytes.ts",
+    ]);
     for (const module of ["wire/index.ts", "wire/journal.ts", "wire/commitment.ts", "canonical/rawJson.ts", "artifacts/validators.ts", "negotiate/jobId.ts", "negotiate/commitment.ts"]) {
       expect(modules, module).toContain(module);
     }
@@ -360,7 +362,7 @@ describe("package export", () => {
     expect(pkg.exports["./wire"]).toEqual({ types: "./dist/wire/index.d.ts", import: "./dist/wire/index.js" });
     expect(pkg.exports["./wire/node-endpoint"]).toEqual({ types: "./dist/wire/node-endpoint.d.ts", import: "./dist/wire/node-endpoint.js" });
     expect(pkg.exports["./rig"]).toEqual({ types: "./dist/wire/rig.d.ts", import: "./dist/wire/rig.js" });
-    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard"]);
+    expect(Object.keys(pkg.exports)).toEqual([".", "./canonical", "./crypto", "./artifacts", "./identity", "./discovery", "./negotiate", "./rails", "./seller", "./commerce", "./registry", "./cli", "./substrate", "./wire", "./rig", "./wire/node-endpoint", "./listing/read-only", "./seller/pay-dem-observer", "./write-attempt-guard", "./ingress/v1", "./evidence"]);
   });
 
   it("ships no approval injection: approval.ts holds only the frozen approval list, and only profile.ts reads it", () => {

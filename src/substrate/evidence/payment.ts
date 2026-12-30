@@ -73,7 +73,9 @@ export async function paymentInCheckedBlock({ txHash, blockNumber, raw, trust }:
   if ("verdict" in blocks) return { state: "not-checked", verdict: blocks.verdict, reason: blocks.reason };
   const block = blocks.find(b => b.number === blockNumber);
   if (block) {
-    const times = block.transactions?.filter(hash => hash === txHash).length;
+    // Without a readable list the block says nothing about the payment.
+    if (block.transactions === null) return notChecked("proof-unverified");
+    const times = block.transactions.filter(hash => hash === txHash).length;
     if (times === 1 && result) {
       try {
         const room = EVIDENCE_HARD_LIMITS.maxInputBytes - new TextEncoder().encode(JSON.stringify(raw)).byteLength;

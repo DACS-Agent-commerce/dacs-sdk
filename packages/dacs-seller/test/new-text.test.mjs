@@ -28,7 +28,12 @@ test('operator settings and restored Listing helpers accept more than thirty mar
   assert.throws(() => buildListingDraft({ description: marks(31) }), refused);
   assert.equal(rebuildListingDraft({ description: marks(31), tags: [], identityBundle: fixtureIdentityBundle({ claim: producer, signBytes: () => Buffer.alloc(64) }, 0), listingId: 'item', listingVersion: 1, displayName: 'd', publicEndpoint: 'https://s.invalid', title: marks(31), category: 'cat', priceDem: '1', deadlineSecAfterCommit: 60, notBefore: 0, notAfter: 1000 }).offering.description, marks(31));
   storedListingMessage({ offering: { description: marks(31) } });
-  listingSigningMessage({ offering: { description: marks(30) } });
+  const draft = buildListingDraft({ description: marks(30), title: 'Title', tags: [], listingId: 'item', listingVersion: 1,
+    identityBundle: fixtureIdentityBundle({ claim: producer, signBytes: () => Buffer.alloc(64) }, 0, { sessionBound: false }),
+    displayName: 'd', publicEndpoint: 'https://s.invalid', category: 'cat', priceDem: '1',
+    notBefore: 0, notAfter: 1000, deadlineSecAfterCommit: 60 });
+  listingSigningMessage(draft);
+  assert.throws(() => listingSigningMessage({ offering: { description: marks(30) } }), /cannot be signed \(SIGNING-RECORD-INVALID\)/);
   assert.throws(() => listingSigningMessage({ offering: { description: marks(31) } }), refused);
 });
 

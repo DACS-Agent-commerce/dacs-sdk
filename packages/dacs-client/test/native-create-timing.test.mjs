@@ -234,3 +234,21 @@ test('a CREATE resend keeps the highest confirmed reference block', async t => {
     for (const row of await rows(c, tx)) assert.equal(row.storageWriteReferenceBlock, LATER_REFERENCE_BLOCK);
   }
 });
+
+test('late storage inclusion keeps its unsent evidence across repeat and restart', async t => {
+  const { c, tx } = await droppedCommitment(t);
+  const keys = [`devnet/native-transfer/${tx.hash}`, c.world.laneKey];
+  const failure = { unsent: true };
+  for (const key of keys) {
+    await c.journal.put(key, { ...await c.journal.get(key), stage: 'failed', failure });
+  }
+  const calls = { ...c.calls };
+  for (const restart of [false, true]) {
+    if (restart) await c.restart();
+    for (let attempt = 0; attempt < 2; attempt++) {
+      await assertIncluded(c, tx, FIRST_REFERENCE_BLOCK + 1);
+      for (const key of keys) assert.deepEqual((await c.journal.get(key)).failure, failure);
+      assert.deepEqual(c.calls, calls);
+    }
+  }
+});

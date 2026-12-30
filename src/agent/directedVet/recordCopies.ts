@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from "node:util";
 import { ARTIFACT_SEPARATORS } from "../../artifacts/registry.js";
 import { verifyComponentSignature } from "../../artifacts/signatures.js";
 import type { AnchorReceipt } from "../../artifacts/types.js";
+import { isAnchorReceipt } from "../../artifacts/validators.js";
 import { canonicalize, contentHash, sha256Hex } from "../../canonical/index.js";
 import { MAX_NESTING_DEPTH } from "../../canonical/jcs.js";
 import { isProxy } from "../../canonical/snapshot.js";
@@ -91,7 +92,7 @@ const countedReceipt = (found: FoundReceipt | null, evaluator: string): Readonly
     : null;
 
 const isReceiptOf = (content: string, receipt: Readonly<AnchorReceipt>, { evaluation }: CopyQuestion): boolean =>
-  receipt.state === "finalized" &&
+  isAnchorReceipt(receipt) && receipt.state === "finalized" &&
   receipt.observationDisposition === "established" &&
   receipt.contentHash === content &&
   receipt.logicalAddress === partyVetCompositeAddress(evaluation.session.job, evaluation.subject) &&

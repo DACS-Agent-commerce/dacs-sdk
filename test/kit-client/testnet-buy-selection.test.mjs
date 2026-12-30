@@ -94,7 +94,7 @@ for (const field of ['listing-id', 'listing-version', 'seller-claim']) {
       rpc: seller.config.rpcUrl, 'transport-authority': 'TEST-buyer', keystore: join(root, 'keystore.json'),
       'buyer-address': buyer.walletAddress, 'directory-origin': DIRECTORY, 'listing-id': selection.listingId,
       'listing-version': String(selection.version), 'seller-claim': selection.seller, 'seller-enrollment-file': enrollment,
-      'fee-ceiling-os': '18000000000', 'purchase-policy': policy, result, [field]: changed[field] };
+      'fee-ceiling-os': '18000000000', 'payment-inclusion-margin-ms': '180000', 'purchase-policy': policy, result, [field]: changed[field] };
     const exitCode = await runTestnetBuy({ argv: ['buy', ...Object.entries(args).flatMap(([key, value]) => [`--${key}`, value])],
       io: { stdin: input, stdout: output, stderr: output, now: () => T0 },
       clock: { now: () => 0, setTimer: setTimeout, clearTimer: clearTimeout } });

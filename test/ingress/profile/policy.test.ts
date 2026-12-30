@@ -36,6 +36,7 @@ const makeProfile = (overrides: Partial<Profile> = {}): Profile => ({
   chainIdentity: CHAIN,
   pinVersion: "pin-v1",
   modules: { ...PHASE1_MODULE_VERSIONS },
+  recordWrites: "before-agreement/v1",
   ...overrides,
 });
 
@@ -61,7 +62,7 @@ const OLD_PROFILE: Profile = makeProfile({ revision: "R1", modules: OLD_MODULES 
 const NEW_PROFILE: Profile = makeProfile({ revision: "R2", modules: NEW_MODULES });
 
 const TWO_VERSION_POLICY: ProfilePolicy = {
-  active: { id: NEW_PROFILE.id, revision: NEW_PROFILE.revision, base: NEW_PROFILE.base, modules: NEW_PROFILE.modules },
+  active: { id: NEW_PROFILE.id, revision: NEW_PROFILE.revision, base: NEW_PROFILE.base, modules: NEW_PROFILE.modules, recordWrites: NEW_PROFILE.recordWrites },
   declared: [NEW_PROFILE],
   kept: [OLD_PROFILE],
   earlierRevisions: ["TP-1"],

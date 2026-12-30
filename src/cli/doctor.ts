@@ -6,11 +6,11 @@ import { capture } from "../ingress/v1/bytes/capture.js";
 import type { Cause, NextStep } from "../ingress/v1/contract/types.js";
 import { profileGate } from "../ingress/v1/profile/gate.js";
 import {
-  MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_PROFILE_ID, PHASE1_PROFILE_REVISION,
+  MODULE_NAMES, PHASE1_MODULE_VERSIONS, PHASE1_POLICY, PHASE1_PROFILE_ID, PHASE1_PROFILE_REVISION, PHASE1_RECORD_WRITES,
   type ModuleVersions, type Profile,
 } from "../ingress/v1/profile/policy.js";
 import {
-  TP1_APPROVED_IDENTITY_RECORD, TP1_PROFILE_REVISION, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
+  TP1_APPROVED_IDENTITY_RECORD, TP1_REFUSED_CHAIN_IDENTITIES, TP1_REFUSED_FIXTURE_CHAIN_IDENTITIES,
 } from "../wire/profile.js";
 import nodeBuildPin from "../substrate/demosNodeBuild.json" with { type: "json" };
 import { readFileSync } from "node:fs";
@@ -260,7 +260,7 @@ function profileRefusal(
   status: "fail" | "unsupported" = "fail",
 ): { readonly summary: DoctorProfileSummary; readonly check: DoctorCheck; readonly passed: boolean } {
   const summary: DoctorProfileSummary = {
-    id: active.id, revision: TP1_PROFILE_REVISION, standardRevision: DACS_STANDARD_PIN,
+    id: active.id, revision: active.revision, standardRevision: DACS_STANDARD_PIN,
     versions: PHASE1_MODULE_VERSIONS, state: "refused", enabled: false, refusal,
   };
   const detail = `code=${refusal.code} cause=${refusal.cause} effect=none next=${refusal.next}${refusal.field ? ` field=${refusal.field}` : ""}`;
@@ -316,7 +316,7 @@ function checkLocalProfileBlock(
     return conflict("profile_policy_mismatch", "profile.policyDigest", "operator");
   }
   if (enabled === true && !active.enabled) {
-    return { code: "profile_candidate_not_enabled", cause: "denied", effect: "none", next: "stop", field: "profile.enabled" };
+    return { code: "PROFILE-CANDIDATE-NOT-ENABLED", cause: "denied", effect: "none", next: "stop", field: "profile.enabled" };
   }
   return null;
 }
@@ -360,6 +360,7 @@ export function evaluateDoctorProfile(
       chainIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity,
       pinVersion: TP1_APPROVED_IDENTITY_RECORD.pinVersion,
       modules: PHASE1_MODULE_VERSIONS as ModuleVersions,
+      recordWrites: PHASE1_RECORD_WRITES,
     };
     const peerRes = profileGate.checkPeer(captured.value, expected);
     if (!peerRes.ok) {
@@ -372,7 +373,7 @@ export function evaluateDoctorProfile(
   }
 
   const summary: DoctorProfileSummary = {
-    id: active.id, revision: TP1_PROFILE_REVISION, standardRevision: DACS_STANDARD_PIN,
+    id: active.id, revision: active.revision, standardRevision: DACS_STANDARD_PIN,
     versions: PHASE1_MODULE_VERSIONS,
     state: active.enabled ? "qualified-testnet" : "candidate",
     enabled: active.enabled,

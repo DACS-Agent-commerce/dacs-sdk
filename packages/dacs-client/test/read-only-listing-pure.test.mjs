@@ -3,7 +3,7 @@
 // transport marks an over-limit body with one code a caller can map.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { contentHash, encodeAddressSegment, signedBytes } from '@kynesyslabs/dacs';
+import { canonicalize, contentHash, encodeAddressSegment, isListing, signedBytes } from '@kynesyslabs/dacs';
 import { createEphemeralWallet } from './fixtures/wallet.mjs';
 import { fixtureListing, fixtureLocator, summaryFor } from './fixtures/listings.mjs';
 import { installPurchaseAdmissionHook, loadAdmissionDouble } from './helpers/purchase-admission-hook.mjs';
@@ -110,6 +110,63 @@ test('pure Listing validation retains the existing signature revocation and purc
   assert.equal(result.transactable, false);
   assert.equal(result.eligibility, 'not-transactable');
   assert.equal(result.listing, undefined);
+});
+
+/** The fixture's draft with an extension padded to `bytes` canonical bytes. */
+function draftOf(bytes) {
+  const unsigned = structuredClone(listing);
+  delete unsigned.signature;
+  const padded = (text) => ({ ...unsigned, futureOptionalMetadata: text });
+  return padded('x'.repeat(bytes - Buffer.byteLength(canonicalize(padded('')), 'utf8')));
+}
+/** Signs `draft` as a wallet does over the client's message, and counts how often the wallet is asked. */
+function signThroughWallet(draft) {
+  let asked = 0;
+  const sign = (message) => { asked += 1; return wallet.signBytes(Buffer.from(message)).toString('base64url'); };
+  try { return { listing: listingModule.attachListingSignature(draft, sign(listingModule.listingSigningMessage(draft))), asked }; } catch (error) { return { error, asked }; }
+}
+
+test('a wallet is asked once for a Listing draft of 16,384 canonical bytes, which readers accept once signed', () => {
+  const draft = draftOf(16_384), signed = signThroughWallet(draft);
+  assert.equal(signed.asked, 1);
+  assert.deepEqual(signed.listing, signWith('dacs-listing:v1:', draft));
+  assert.equal(isListing(signed.listing), true);
+});
+
+test('a wallet is never asked for a Listing draft of 16,385 canonical bytes, and its signature is not attached', () => {
+  const draft = draftOf(16_385), message = 'the Listing draft has 16385 canonical bytes without its signature, over the 16384 bytes of DACS-1 §6.3.4; shorten its text, or publish the long text elsewhere '
+    + 'and name it in offering.extendedDescriptionUrl with offering.extendedDescriptionHash';
+  const { error, asked } = signThroughWallet(draft);
+  assert.deepEqual([error.message, asked], [message, 0]);
+  assert.throws(() => listingModule.attachListingSignature(draft, signWith('dacs-listing:v1:', draft).signature.value), { message });
+});
+
+test('a wallet is never asked for a value that is not a Listing draft, and its signature is not attached', () => {
+  for (const draft of [{ ...draftOf(2_000), listingVersion: 0 }, { ...listing, listingVersion: 0 }, null]) {
+    const { error, asked } = signThroughWallet(draft);
+    assert.deepEqual([error.message, asked], ['the pinned SDK rejected this listing draft', 0]);
+    assert.throws(() => listingModule.attachListingSignature(draft, listing.signature.value), { message: error.message });
+  }
+});
+
+test('a signature the draft already has is replaced and does not count towards its size', () => {
+  const draft = draftOf(16_384), signed = signWith('dacs-listing:v1:', draft);
+  assert.deepEqual(signThroughWallet(signed), { listing: signed, asked: 1 });
+  assert.deepEqual(signThroughWallet({ ...draft, signature: { value: 'A'.repeat(16_384) } }), { listing: signed, asked: 1 });
+});
+
+test('buildListingDraft names the size of a draft over 16,384 canonical bytes', () => {
+  const build = (category) => listingModule.buildListingDraft({ identityBundle: listing.seller.identity, displayName: 'TEST seller', publicEndpoint: 'https://seller.example.test', listingId: 'TEST-size',
+    listingVersion: 1, title: 'TEST title', description: 'TEST description', category, tags: ['test'], priceDem: '1', notBefore: CHECKED_AT });
+  const padding = 16_384 - Buffer.byteLength(canonicalize(build('test.a')), 'utf8') + 1;
+  assert.equal(Buffer.byteLength(canonicalize(build(`test.${'a'.repeat(padding)}`)), 'utf8'), 16_384);
+  assert.throws(() => build(`test.${'a'.repeat(padding + 1)}`), /^Error: the Listing draft has 16385 canonical bytes/);
+});
+
+test('a signed Listing on chain counts as whole at any size', () => {
+  for (const bytes of [2_000, 16_384, 16_385]) assert.equal(listingModule.isSignedListing(signWith('dacs-listing:v1:', draftOf(bytes))), true);
+  assert.equal(listingModule.isSignedListing({ ...listing, listingVersion: 0 }), false);
+  assert.equal(listingModule.isSignedListing(draftOf(16_385)), false);
 });
 
 test('bounded JSON transport marks declared and streamed oversized responses response_byte_limit', async () => {

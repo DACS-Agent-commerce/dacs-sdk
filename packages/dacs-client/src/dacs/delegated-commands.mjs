@@ -3,6 +3,7 @@
 // purchase row keeps per request ID. An entry is saved 'pending' with the exact body before the body is sent, and becomes
 // 'answered' when the seller's authenticated answer, or its authenticated refusal, is saved on it.
 import { canonicalize, identityBundleHash, sha256Hex } from '@kynesyslabs/dacs';
+import { capture, peerCode, peerRefusalText } from '@kynesyslabs/dacs/ingress/v1';
 import { DACS_SELLER_HTTP_LIMITS, DACS_SELLER_HTTP_PATHS, WireError } from '@kynesyslabs/dacs/wire';
 import { OperationError } from '../client-errors.mjs';
 import { isRecord } from './chain.mjs';
@@ -234,11 +235,13 @@ const APPROVAL_HOLDS = {
 };
 /** What a refusal `code` of the approval check says of the paid purchase it holds. */
 export const approvalHoldText = (code) => paidHeldText(APPROVAL_HOLDS[code]);
+/** What is said of a paid purchase whose saved begin request record is missing. */
+export const BEGIN_REQUEST_MISSING = paidHeldText('the saved begin request for this approval is missing');
 /** What is said of a paid purchase whose payment has to be read again from the chain before it goes on, and does not read back. */
 export const PAYMENT_NOT_READ_BACK = paidHeldText('the payment does not read back as the approved one with the result of its block recorded; ask again later');
 /** What is said of a paid purchase whose saved commitment of the seller does not read back before the payment is reported. */
 export const COMMITMENT_NOT_READ_BACK = paidHeldText('the commitment of the seller does not read back from the chain as it was saved; ask again later');
-const HOLD_TEXTS = new Set([...Object.keys(APPROVAL_HOLDS).map(approvalHoldText), PAYMENT_NOT_READ_BACK, COMMITMENT_NOT_READ_BACK]);
+const HOLD_TEXTS = new Set([...Object.keys(APPROVAL_HOLDS).map(approvalHoldText), BEGIN_REQUEST_MISSING, PAYMENT_NOT_READ_BACK, COMMITMENT_NOT_READ_BACK]);
 /**
  * What the last check of a paid purchase, the last of its saved `attempts`, says when it held it, or undefined when it did not. The
  * reason of a failed read may carry the words of the node, so it is only pointed to.
@@ -259,10 +262,10 @@ export function paidText(p, why = 'the seller has not confirmed the delivery; as
 }
 
 const answerInvalid = () => { throw new OperationError('seller_command_answer_invalid', 'the seller command answer does not match the saved command'); };
-// The signed CREATE that `text`, its exact signed JSON text, holds; JSON.parse keeps the key order it was signed in.
+// Read each signed CREATE from its exact JSON text in the key order it was signed in.
 function signedCreateOf(text) {
-  let create = null;
-  try { create = typeof text === 'string' ? JSON.parse(text) : null; } catch { /* refused below */ }
+  const taken = typeof text === 'string' ? capture(Buffer.from(text, 'utf8')) : null;
+  const create = taken?.ok ? taken.value.value : null;
   return isRecord(create) ? create : answerInvalid();
 }
 // `answer` with its signed CREATEs read from their text: each `publicSignedCreates` value and a `signedProjection` that is not null.
@@ -295,20 +298,27 @@ export function answeredHandoffEntry(entry, request, bodyBytes, status) {
   if (answer === undefined || (refused && !(members === 'error,message' && named) && !withheld)) answerInvalid();
   withSignedCreates(answer);
   const { answerClass } = classifySellerAnswer({ status, signed: true, body: answer }, { path: entry.route, dispatched: true, continuation: false, newPurchase: false });
+  const code = refused ? peerCode(answer.error) : undefined;
   const kept = { ...request, listingPin: { ...request.listingPin } };
   return { ...entry, request: kept, wireBodyHash: kept.wireBodyHash, answer: { request: outer.request, result: { answer } },
-    ...(refused ? { refusal: { status, error: answer.error, message: answer.message, ...(withheld ? { cause: answer.cause } : {}) } } : {}), answerClass, stage: 'answered' };
+    ...(refused ? { refusal: { status, error: code, message: peerRefusalText(code), ...(withheld ? { cause: answer.cause } : {}) } } : {}), answerClass, stage: 'answered' };
+}
+
+/** Build the displayed error from a saved seller refusal and the buyer's own payment hash, when present. */
+export function savedRefusalError({ status, error }, txHash) {
+  const code = peerCode(error);
+  return new OperationError(code, peerRefusalText(code), { ...(Number.isInteger(status) ? { status } : {}), ...(txHash ? { txHash } : {}) });
 }
 
 /**
  * The answer saved on answered handoff entry `entry`, with each signed CREATE read from its text; a saved seller refusal is thrown
- * as OperationError with its code, message and `{status}`, and a signed CREATE that is not the JSON text of an object as
- * seller_command_answer_invalid.
+ * as OperationError with its plain code, fixed message and `{status}`. A two-sided command naming a payment also supplies `txHash`
+ * from the buyer's saved command. A signed CREATE outside the JSON object profile throws seller_command_answer_invalid.
  */
-export function savedAnswer(entry) {
+export function savedAnswer(entry, operation) {
   if (entry.refusal) {
-    const { status, error, message } = entry.refusal;
-    throw new OperationError(error, message, { status });
+    const hash = operation?.terms?.protocol?.partyCheck === 'two-sided' ? savedCommandBody(entry).body.payload.txHash : undefined;
+    throw savedRefusalError(entry.refusal, hash);
   }
   return withSignedCreates(entry.answer.result.answer);
 }

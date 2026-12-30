@@ -13,7 +13,7 @@ function readProof(proof, logicalAddress = 'dacs3:commit:' + JOB) {
 
 test('saving the unsigned session and releasing its early reservation commit together', async t => {
   let stopping = false;
-  const f = await durableFixture(t, { integritySigner: { claim: seller.claim, sign(bytes) {
+  const f = await durableFixture(t, { profileJob: JOB, integritySigner: { claim: seller.claim, sign(bytes) {
     if (stopping && Buffer.from(bytes).toString().includes('"kind":"session"')) throw new Error('TEST stop');
     return seller.signBytes(bytes);
   } } });

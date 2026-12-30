@@ -1,4 +1,4 @@
-// Each of the nine reads checks the pinned chain identity before its first answer.
+// Each of the ten reads checks the pinned chain identity before its first answer.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { OperationError } from '../src/client-errors.mjs';
@@ -19,11 +19,12 @@ const READS = {
   observeTransfer: { args: [HASH], request: 'getTransactionStatus' },
   getTransaction: { args: [HASH], request: 'getTxByHash' },
   findTransferAtNonce: { args: [WALLET, 7], request: 'getTransactionHistory' },
+  getIdentities: { args: [WALLET], request: 'getIdentities' },
 };
 function readAnswers({ message, path }) {
   if (path) return jsonResponse({ success: true, data: { title: 'TEST' }, owner: WALLET, programName: 'TEST' });
   return { getAddressInfo: { balance: '5' }, getNetworkParameters: { networkFee: 1, rpcFee: 1 }, getAddressNonce: 3,
-    getTransactionStatus: { state: 'pending' }, getTxByHash: { hash: HASH, status: 'confirmed' }, getTransactionHistory: [] }[message];
+    getTransactionStatus: { state: 'pending' }, getTxByHash: { hash: HASH, status: 'confirmed' }, getTransactionHistory: [], getIdentities: { xm: {}, web2: {}, pqc: {} } }[message];
 }
 const mismatch = (error) => error instanceof OperationError && error.code === 'network_identity_mismatch';
 
@@ -118,6 +119,19 @@ test('networkIdentity observes afresh on every call and a later mismatch makes t
   await assert.rejects(reader.getAddressNonce(WALLET), mismatch);
   assert.deepEqual(node.requests, ['getBlockByNumber']);
 });
+
+for (const during of ['getBlockByNumber', 'getIdentities']) {
+  test(`a caller's signal ends getIdentities during ${during}`, async () => {
+    const stop = new AbortController(), reason = new Error('TEST stop');
+    const node = fakeNode({ answer: (call) => {
+      if (call.message !== during) return readAnswers(call);
+      stop.abort(reason);
+      return new Promise(() => {});
+    } });
+    await assert.rejects(node.reader().getIdentities(WALLET, { signal: stop.signal }), (error) => error === reason);
+    assert.equal(node.requests.at(-1), during);
+  });
+}
 
 test('a read still open when another read gets a marked answer is refused too', async () => {
   let release;

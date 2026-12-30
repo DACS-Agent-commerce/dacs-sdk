@@ -1,7 +1,6 @@
 // The gate that keeps a purchase from starting anywhere but the context route: a proposal, commitment, payment or bundle step
 // goes ahead only for a job whose context admission settled with a success outcome and whose purchase tuple is kept.
-import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { canonicalize } from './listing.mjs';
+import { DACS_SELLER_HTTP_PATHS, isKnownProfile } from '@kynesyslabs/dacs/wire';
 
 const LIVE_ADMISSION_STATES = new Set(['intent', 'admitted', 'running']);
 const CLOSED = Object.freeze({ code: 'context_admission_closed', status: 409 });
@@ -20,14 +19,12 @@ export function createClosedBootstrapGate({ admission, purchaseProfile, profile 
   if (typeof admission !== 'function' || typeof purchaseProfile !== 'function' || profile === null || typeof profile !== 'object') {
     throw new TypeError('the closed-bootstrap gate needs the admission and purchase tuple readers and the host profile');
   }
-  const hostProfile = canonicalize(profile);
   return ({ route, jobId }) => {
     if (route === DACS_SELLER_HTTP_PATHS.context) return null;
     const row = admission(jobId);
     if (row === null) return CLOSED;
     if (LIVE_ADMISSION_STATES.has(row.state)) return STILL_ADMITTING;
     if (row.state !== 'settled' || row.contextOutcome !== 'success') return CLOSED;
-    const kept = purchaseProfile(jobId);
-    return kept !== null && canonicalize(kept) === hostProfile ? null : TUPLE_MISSING;
+    return isKnownProfile(purchaseProfile(jobId), profile) ? null : TUPLE_MISSING;
   };
 }

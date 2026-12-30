@@ -2,7 +2,8 @@ import { verifyComponent } from '../dacs/listing.mjs';
 import { isDevnetPurchasedReport } from './deliverable.mjs';
 import { signedListingValid } from './listing.mjs';
 import { isNativeDeliveryEvidence } from '../dacs/delivery-evidence.mjs';
-import { ARTIFACT_SEPARATORS, FINALITY_COMMITMENT_SEPARATOR, signedBytes, canonicalize, sameCanonicalClaimIdentity, contentHash,
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
+import { canonicalize, sameCanonicalClaimIdentity,
   isCompositeVerificationRecord, isFinalityCommitmentRecord, isCanonicalJobId, SELLER_FULFILMENT_VET_MODES } from '@kynesyslabs/dacs';
 
 // A retained intent names one publication target. A retry that provably signed
@@ -25,15 +26,21 @@ export const restampedOnly=(retainedInput,input)=>{
 // orchestrator mode the writer signs both records, so only the writer is
 // accepted as signer. The anchor's own mode is passed, never a caller's.
 export function artifactValid(kind,value,writer,expectedSigner=writer,vetMode=SELLER_FULFILMENT_VET_MODES.counterparty) {
-  if(kind!=='Listing' && !isCanonicalJobId(value?.jobId)) return false;
-  const signed=(separator,signer)=>sameCanonicalClaimIdentity(value?.signature?.signer,signer)
-    && verifyComponent({signedBytes:signedBytes(separator,contentHash(value)),signature:value.signature});
+  const signed=(passes,signer,check)=>{
+    const input=signingBytesFor(value,kind,passes);
+    if(!input.ok) return false;
+    const record=input.value.record;
+    return isCanonicalJobId(record.jobId) && (!check||check(record)) && sameCanonicalClaimIdentity(record.signature.signer,signer)
+      && verifyComponent({signedBytes:input.value.bytes,signature:record.signature});
+  };
   if(kind==='Listing') return signedListingValid(value,writer);
-  if(kind==='CompositeVerificationRecord') return isCompositeVerificationRecord(value)
-    && (vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(value.evaluatedParty,writer)
-      ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer))
-    && signed(ARTIFACT_SEPARATORS.CompositeVerificationRecord,expectedSigner);
-  if(kind==='FinalityCommitmentRecord') return isFinalityCommitmentRecord(value) && signed(FINALITY_COMMITMENT_SEPARATOR,expectedSigner);
+  if(kind==='CompositeVerificationRecord') return signed(isCompositeVerificationRecord,expectedSigner,(record)=>
+    vetMode===SELLER_FULFILMENT_VET_MODES.tp1G3Orchestrator||!sameCanonicalClaimIdentity(record.evaluatedParty,writer)
+      ? sameCanonicalClaimIdentity(expectedSigner,writer) : !sameCanonicalClaimIdentity(expectedSigner,writer));
+  if(kind==='FinalityCommitmentRecord') return signed(isFinalityCommitmentRecord,expectedSigner);
+  if(kind!=='SettlementEvidence' && kind!=='Deliverable') return false;
+  try { canonicalize(value); value=structuredClone(value); } catch { return false; }
+  if(!isCanonicalJobId(value?.jobId)) return false;
   if(kind==='SettlementEvidence')return isNativeDeliveryEvidence(value,writer,`dacs4:evidence:${value.jobId}`);
   return kind==='Deliverable' && isDevnetPurchasedReport(value,{producer:writer});
 }

@@ -89,7 +89,7 @@ export async function createPassiveBuyerWorld(t, { verifierCell }) {
   setPurchaseAdmission('testnet-tp1');
   t.after(() => setPurchaseAdmission('held'));
   const buyer = await composeTestnetBuyer({ stateDir, mode: 'buy', rpcUrl: RPC_ENDPOINT, transportAuthority: TRANSPORT_AUTHORITY,
-    keystorePath: keystore, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '50000000000', latch: createRunLatch(),
+    keystorePath: keystore, passphrase: PASSPHRASE, buyerAddress, feeCeilingOs: '50000000000', paymentInclusionMarginMs: 180_000, latch: createRunLatch(),
     approval: { approve: async () => false }, clock: RUN_CLOCK, now: () => now, fetchImpl: directoryAwareFetch(node, summary, listing),
     directoryOrigin: DIRECTORY_ORIGIN, purchasePolicy: policy, sellerEnrollmentFile,
     selection: { listingId: listing.listingId, version: listing.listingVersion, seller: SELLER.claim } });

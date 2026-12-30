@@ -69,6 +69,21 @@ export function countKeySignatures(t, onSign = () => {}) {
 /** The test context a child process gives the world: nothing runs after it, and a mocked method is replaced for good. */
 export const childContext = Object.freeze({ after() {}, mock: Object.freeze({ method(object, name, implementation) { object[name] = implementation; } }) });
 
+/**
+ * Makes `node` answer the seller's account record with the domain links in `links`, or not at all while they are null. Returns
+ * `{ links, reads }`: the links may be changed, and `reads` counts the reads of the record.
+ */
+export function serveDomainLinks(node, links) {
+  const served = { links, reads: 0 }, fetch = node.fetch;
+  node.fetch = async (url, init) => {
+    if (typeof init?.body !== 'string' || JSON.parse(init.body).params?.[0]?.method !== 'getIdentities') return fetch(url, init);
+    served.reads += 1;
+    if (served.links === null) throw new Error('TEST-no-account-record');
+    return Response.json({ result: 200, response: { web2: { domain: served.links } } });
+  };
+  return served;
+}
+
 /** The file the world's node keeps its chain in, beside the data directory, so a later process sees what an earlier one sent. */
 export const chainFile = (dataDirectory) => join(dirname(dataDirectory), 'chain.json');
 
@@ -125,7 +140,7 @@ export async function commandWorld(t, { dataDirectory: existing = null, listing:
 
 /** Publishes `w`'s stage 1 for `version` as the command does for a new Listing presented at `presentedAt`; resolves the record. */
 export async function storeIntent(w, { version = 1, presentedAt = Date.now() } = {}) {
-  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt, sessionSeed: `dacs-seller-listing:${w.config.listing.listingId}:${version}` });
+  const { bundle, bundleHash, message } = buildUnsignedIdentityBundle({ address: w.address, presentedAt });
   const notBefore = presentedAt - NOT_BEFORE_MARGIN_MS;
   return publishListingStage(w.dataDirectory, w.config.listing.listingId, 1, { listingVersion: version, terms: listingTermsFromConfig(w.config, w.claim, version), presentedAt, notBefore,
     notAfter: notBefore + NEW_LISTING_VALIDITY_MS, unsignedIdentityBundle: bundle, bundleHash, message });

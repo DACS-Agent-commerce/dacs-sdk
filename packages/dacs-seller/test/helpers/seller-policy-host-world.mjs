@@ -47,14 +47,15 @@ function purchaseOf(state, jobId, sellerClaim, sourceBinding, payment) {
  * - `restart()`: closes the host and starts it again over the same files.
  * `limits` are the host's policy limits and `operator(request)` its operator's answer to each hold.
  */
-export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority(), limits = {}, operator = () => true } = {}) {
+export async function policyHostWorld(t, { railAuthority = railSteward().railAuthority(), limits = {}, operator = () => true, files = null, stateFile, saved } = {}) {
   setPurchaseAdmission('testnet-tp1');
   const readDeploymentEvidence = shippedEvidenceReader({ endpoint: ENDPOINT, clock: { now: () => T0 } });
   const connection = await nodeConnection();
   t.after(() => connection.owner.close());
   const label = api.tp1AuthorityLabel(connection.admission.binding), claim = await fixtureClaim();
-  const files = { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t) }, node = replayNode(), paid = paidState(), anchored = new Map();
-  const clock = { at: T0, now: () => clock.at }, delivery = [], payments = new Map(), deliverableHashes = new Map(), kept = new Map(), state = { world: null, cut: null };
+  files ??= { dataDirectory: privateDataDirectory(t), vetDirectory: privateDataDirectory(t) };
+  const node = replayNode(stateFile), paid = paidState(saved?.paid), anchored = new Map(saved?.anchored);
+  const clock = { at: saved?.at ?? T0, now: () => clock.at }, delivery = [], payments = new Map(saved?.payments), deliverableHashes = new Map(saved?.hashes), kept = new Map(saved?.kept), state = { world: null, cut: null };
   // The buyer's driven state of a job, which a restart keeps: the new host world's driver starts without it.
   const driven = (jobId) => (state.world?.driver.state(jobId)?.agreement ? state.world.driver.state(jobId) : kept.get(jobId));
   const ledgerPath = join(files.dataDirectory, SELLER_APPROVAL_LEDGER_FILE);
@@ -108,9 +109,10 @@ export async function policyHostWorld(t, { railAuthority = railSteward().railAut
         return { ...members, nativeDemDelivery: createDevnetDemoDeliveryCapability({ authority: token, binding, anchor: opened.artifactAnchor, deliveryEvidenceEnabled: true }) };
       } });
   };
-  state.world = await start('create');
+  state.world = await start(saved ? 'open' : 'create');
   const world = () => state.world;
   return { get world() { return world(); }, ledgerPath, files, node, clock, delivery, label,
+    snapshot: () => ({ at: clock.at, paid: paid.saved(), anchored: [...anchored], payments: [...payments], hashes: [...deliverableHashes], kept: [...kept] }),
     commit: async () => {
       const { job, outcome } = await world().job.runTo('commitment');
       const { agreement, agreementHash, amountOs } = world().driver.state(job.jobId);

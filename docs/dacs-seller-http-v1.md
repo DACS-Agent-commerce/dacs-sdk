@@ -81,8 +81,9 @@ route (`findDacsSellerHttpRoute`).
 | `POST /dacs/v1/sessions/bootstrap` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
 | `POST /dacs/v1/sessions/identity` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
 | `POST /dacs/v1/sessions/commands` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
+| `POST /dacs/v1/sessions/replies` | session: no request envelope, no wire journal operation | seller host option `delegatedSessions` |
 
-The four session routes (`DACS_SELLER_SESSION_PATHS`) take a JSON body of at
+The five session routes (`DACS_SELLER_SESSION_PATHS`) take a JSON body of at
 most 64 KiB. The seller's session handlers authenticate them, not the wire.
 
 A `payments` answer `indeterminate` with reason `demos-amount-unreadable` says that
@@ -90,6 +91,36 @@ the node shows the reported transfer as included without an amount the seller ca
 read. It says neither paid, rejected nor failed. The operator finds the transfer
 in `dacs-seller status`; a person must check it on the chain and settle it with
 the buyer.
+
+A seller with delegated sessions can include `nextStartFreeInMs` in its
+public `GET /status` response. Zero means a start is free now. A positive
+value gives the wait in milliseconds, rounded up to whole minutes. This
+unsigned hint reserves no place and promises no admission.
+
+### Session replies
+
+`POST /dacs/v1/sessions/replies` carries a seller question back to the buyer
+during the context step. The buyer sends canonical JSON with exactly
+`requestId`, `jobId`, `capability`, `delegation` and `answer`. Use the live
+identity capability and signed delegation for that job. Append `-reply-1` to
+the begin request ID and increment the number by one after each question.
+The first answer is null. Each later answer has `to` (the preceding request
+ID), `status` and `body` (up to 61,440 bytes). Send 200 with the result or
+a refusal status with `{ "error": "code" }`. The whole request must fit in 64 KiB.
+
+A 200 response is canonical JSON of at most 64 KiB. Check the
+`x-dacs-session-answer` proof against the exact request and response bytes.
+Every response has `kind` and `jobId`. Each question also names `buyer` and
+`seller`. A `challenge` adds `idempotencyKey`. Both `identity` (check the
+presentation) and `record` (read the saved result) add `identityBundle`
+and `requirement`.
+
+After five seconds without a question, or when another request takes its
+place, the request returns `none`. Repeat the same bytes after `none` or
+a lost response. The seller saves the last question before signing it and
+signs it again on a repeat. An old request, changed bytes under the same ID
+or an answer to a different question gets an unsigned 409. A provider call
+waits up to ten seconds for its answer.
 
 ### Context challenge
 
@@ -106,8 +137,8 @@ answered as readback, under an expired delegation or otherwise
   signed like any answer (`signWireResponse`) and checked with
   `verifyWireResponse`. A refusal is `{"error":"<code>","message":"…"}`.
 - Lifetime: a seller host gives every challenge one lifetime, 600,000 ms
-  (10 minutes). A challenge used at or after its `expiresAt` is refused with
-  `context_challenge_expired` (409).
+  (10 minutes). A challenge used at or after its `expiresAt`, or after a newer
+  challenge replaced it, is refused with `context_challenge_expired` (409).
 - Issuing and consuming nonces is the seller host's ledger. The wire signs and
   authenticates the envelope; it does not compare the scope with the Listing.
 - Hosts admit challenge and context requests through
@@ -719,6 +750,17 @@ expiry, and the original command's payment body.
 
 ### Looking up a delegated payment
 
+After a purchase's code has ended, the seller counts its requests separately
+if the code belongs to the live session generation and the Agreement is signed.
+The purchase has 12 requests a minute and 2 at once. Until the seller records
+payment, the first two requests a minute are the purchase's own. Further
+requests share a limit of 60 a minute across those purchases.
+
+Keep the capability, live session generation, command requests, purchase
+profile, durable session, settlement and journals for at least 90 days after
+the code ends. Keep them for as long as a purchase is open, awaiting delivery
+after payment or held for review.
+
 A payment command sent with `x-dacs-replay-only: 1` asks only for what the
 seller stored for it. It is the exact command the buyer sent during its
 session, with the same request ID and body, and it is also answered after the
@@ -760,21 +802,28 @@ under `dacs-seller-http:v1:discovery:`.
 | `publicEndpoint` | an HTTPS origin: the literal `https://` and an authority, then at most one `/`; no credentials, path, query or fragment; no backslash, tab or line break, and no trailing space or control character (spellings the URL parser would repair into another URL). Other spellings the parser normalizes (letter case, a default port) are kept as written and compared byte for byte, so a Listing must name the endpoint exactly as the document does. A request goes to the origin followed by the route path (`new URL(path, publicEndpoint)`, the same as dropping a trailing `/` and appending the path), and discovery to the origin's `/.well-known/dacs-seller.json` (RFC 8615); a seller behind a path-prefix proxy serves these paths at its origin |
 | `transport` | `["dacs-seller-http/v1"]` |
 | `listings` | 1-32 Listing pins served here |
-| `capabilities` | exactly `TP1_CAPABILITIES` (listed below) |
+| `capabilities` | exactly `TP1_CAPABILITIES` for fixed Listings or `TP1_RFQ_CAPABILITIES` for range Listings |
 | `ready` | whether the seller accepts new purchases |
 | `issuedAt`, `expiresAt` | Unix ms, at most 10 minutes apart; `issuedAt` may be at most 60 s after the verifier's clock |
+
+`signDiscoveryDocument(payload, signer, binding, local, readListingEligibility)`
+requires the fifth argument for range discovery. For each advertised pin the
+seller reads its retained signed Listing to check the terms and service.
+It can keep serving discovery with `ready: false` after the Listing expires
+or is revoked so committed purchases can continue. For fixed Listings the
+reader is optional. When supplied, the wire also checks the Listing window
+at `issuedAt`.
 
 The **endpoint proof** is this document checked against the verified Listing
 (`verifyEndpointProof`): the signer must be the Listing's seller, the
 signature must verify, `publicEndpoint` must equal the Listing's
 `publicEndpoint` byte for byte (never normalized), the Listing's pin must be
-listed, the capabilities must be exactly TP-1's, and the document must be
-current. The buyer runs it before preparing or signing anything for a
-purchase; it stops a Listing from aiming buyer traffic at a server its seller
-does not control.
+listed, and the document must be current. On receipt and each reuse the
+capabilities must match the Listing's pricing and negotiation pair. The
+buyer checks the proof before preparing or signing a purchase request.
 
-`verifyEndpointProof` also requires `readListingEligibility`, a trusted,
-synchronous buyer integration that authenticates the full Listing and its
+For a new purchase `verifyEndpointProof` requires `readListingEligibility`,
+a trusted buyer integration that authenticates the full Listing and its
 content hash and resolves its selected pipeline, accepted rail and locally
 configured service. It returns `VerifiedListingEligibility` for that exact
 seller, byte-exact endpoint and Listing pin, with its validity window. It must
@@ -783,15 +832,17 @@ Do not construct this decision from discovery capabilities or other
 unverified seller input. Any network reads belong to the authenticated reader
 and require byte/list limits and deadlines before decoding.
 
-The wire checks fixed pricing, `negotiate-fixed-price`, the commit phase
+The wire accepts fixed pricing with `negotiate-fixed-price` or negotiable
+pricing with `negotiate-rfq`. It checks the commit phase
 `commitPhase: "commit-payee-bound-agreement"` (DACS-3 §8.5.2 check 9: the only phase TP-1
 commits, whose artifact is a PayeeBoundAgreementDocument), `pay-dem`, Demos
 storage delivery, the bounded synchronous report output and absence of buyer
 request input. The service must be `fixed-text` or an explicitly configured,
-pure, deterministic, synchronous text module. The reader is called at proof
-creation and again immediately before every request signature; retaining an
-endpoint proof does not retain an authoritative eligibility verdict. A reader
-must return a current decision or throw; a Promise is refused.
+pure, deterministic, synchronous text module. For new purchases the wire
+awaits the reader's decision and checks the current Listing window at proof
+creation and again before each request signature. For a verified commitment
+the wire takes both pair members from the pinned signed Listing and checks
+its window at commitment time.
 
 `ready: false` and the end of the Listing's window stop new purchases only.
 Retained purchase work still signs under a `ready: false` proof when
@@ -920,16 +971,18 @@ requires the job's finalized commitment instead, checked the same way with
 the seller's own receipt reader. Read routes enforce retained request scope
 without repeating CA-7, bar `bundles/buyer-copy`, which needs the same commitment evidence; successful readback authentication does not attest an Agreement.
 
-`capabilities` states the TP-1 restrictions: FP-DEM; `negotiate-fixed-price`;
-`pay-dem`; `did:demos:agent` claims; delivery through Demos storage at
-`dacs4:deliverable:{jobId}`; `fixed-text` and configured pure, synchronous text
-modules only; the existing bounded report envelope
+The two discovery capability sets differ only in `capability` and `negotiation`.
+`TP1_CAPABILITIES` uses `FP-DEM` and `["negotiate-fixed-price"]`.
+`TP1_RFQ_CAPABILITIES` uses `RFQ-DEM` and `["negotiate-rfq"]`.
+Both require `pay-dem`, `did:demos:agent` claims, delivery through Demos storage at
+`dacs4:deliverable:{jobId}`, and either `fixed-text` or a configured pure,
+deterministic, synchronous text module. Both use the bounded report envelope
 (`dacs-chatgpt-plugin/devnet-purchased-report`, report version `"1"`,
-`text/plain; charset=utf-8`, at most 16,384 characters, synchronous:
-`TP1_CAPABILITIES` in `src/wire/profile.ts`; that the plugins' producer accepts
-only this is taken from the plugin implementation); no buyer request input. A
-document stating anything else is refused. `FP-DEM` and the delivery channel
-name `demos-storage` are SDK labels, not Standard identifiers. The Standard
+`text/plain; charset=utf-8`, at most 16,384 characters, synchronous) and
+exclude buyer request input. The wire refuses other capability sets.
+The buyer and seller purchase flows and the commitment receipt check require
+fixed pricing. `FP-DEM`, `RFQ-DEM` and the delivery channel name
+`demos-storage` are SDK labels. The Standard
 calls this delivery phase `deliver-storage-program`
 (`spec/DACS-4-SETTLE.md:831` at `d45c0a2`).
 
@@ -941,9 +994,27 @@ its signed bytes,
 `id`, `revision` and `base` (the full 40-hex Standard base commit) are the
 profile tuple; `chainIdentity` and `pinVersion` are the approved record's pins. This
 identity binding is approved, on 2026-10-15 at 21:23Z, as proposed: each party
-requires an exact match with the tuple it selected locally and with the tuple
-kept for that purchase, and a missing, unknown or mismatched value is refused
+requires its current profile for new purchases. A missing, unknown or mismatched value is refused
 before any effect, with no fallback to admission on identifier and base alone.
+
+This build uses TP-1. Before opening an existing store it checks each
+TP-1 purchase for verified completion or proof of nonpayment. If the
+proof is incomplete, finish the purchase with the previous version first.
+
+The local authority checks each participant’s module versions separately
+`"modules":{"CORE":"0.3","DACS-1":"0.7","DACS-2":"0.6","DACS-3":"0.5","DACS-4":"0.8","DACS-5":"0.5"}`.
+The signed TP-1 profile contains exactly the five fields above, including in a nested delegation.
+
+In the Phase 1 build (`phaseOneWire = true`), the signed profile adds `modules`
+and the closed member `recordWrites: "before-agreement/v1"` (seven fields total).
+Both sides send and compare `recordWrites`; any other value, a missing
+`recordWrites`, or an extra member is refused before anything is signed.
+`recordWrites` is part of `Policy.versions` and is covered by `policyDigest`.
+The Phase 1 revision means both sides understand early commitment; it is not a
+promise to use it (a missing route, refusal, or shop limit uses the ordinary
+commitment). An open purchase keeps the profile form it was opened with,
+including after a restart. With `phaseOneWire = false`, every TP-1 byte stays
+unchanged.
 
 When a payload has exactly the wire's members, a receiver checks its profile
 before every other payload check and before the signature (a payload with
@@ -954,29 +1025,28 @@ identifier and base alone; a revision this SDK does not define
 (`tp1_profile_revision_unknown`), compared exactly against
 `TP1_PROFILE_REVISIONS` (only `"TP-1"`), so `"tp-1"`, `" TP-1"`, `"TP-1 "`, a
 number, `null`, a list, and a later revision's name such as `"TP-1.1"` are all
-unknown; and any other difference from its own bound profile, an extra member
+unknown; and any other difference from the expected profile, an extra member
 included (`tp1_profile_mismatch`). A revision given twice in the received bytes
 is refused at admission (`wire_json_rejected`, `DUPLICATE-MEMBER`), so a second
 value cannot hide behind the signed one. Signers apply the same check to the
-payload they are given and sign only their own exact tuple. Endpoints are
+payload they are given and sign only the expected tuple. Endpoints are
 deliberately not in the profile: two parties may use different RPC endpoints
 for the same approved chain.
 
 **The tuple kept for the purchase.** Each party also holds the tuple it kept
-for the purchase, and requires it to be exactly its own bound profile, and so
-exactly the profile of every message for that purchase (`assertPurchaseProfile`;
+for the purchase. It must be a known profile on the bound chain and match
+every message for that purchase (`assertPurchaseProfile`;
 `tp1_purchase_profile_mismatch`).
 
 - Buyer: `WireJobContext.profile` (required) is the tuple the buyer selected and
-  kept for the job. `signWireRequest` signs nothing unless it is exactly the
-  binding's profile. `verifyWireResponse` refuses, before it opens the answer,
-  a kept request that names another tuple, and opens the answer under that
-  tuple; the answer must then carry the same tuple as both the request and the
-  buyer's binding. The buyer always has a kept tuple: `null` is refused.
+  kept for the job. `signWireRequest` signs under that known profile.
+  `verifyWireResponse` checks the saved request's profile before opening the
+  answer and requires the answer to match it exactly. The buyer always has a
+  kept tuple and refuses `null`.
 - Seller: `openWireEnvelope`, `checkWireRequest` and `signWireResponse` each
   take a required `purchaseProfile`: the tuple the seller kept for the job, or
   `null` for a job with none kept yet (a new purchase; the seller then keeps
-  the request's). Omitted, or any value but the seller's own bound profile, is
+  the request's). An omitted or unknown profile is
   refused before the header, the request or the body is read: no request is
   opened, and the seller's signer is not called. The opened request must then
   carry that same profile (`assertPeerProfile`), and `checkWireRequest` checks
@@ -994,11 +1064,8 @@ exactly the profile of every message for that purchase (`assertPurchaseProfile`;
   fault) instead of returning a header that would be refused. A malformed
   signature from the signer is refused the same way.
 
-With one revision defined, a message naming any other revision is unknown.
-When a later SDK defines another revision, a party that selected or kept
-`TP-1` refuses a message or purchase naming the other as `tp1_profile_mismatch`
-or `tp1_purchase_profile_mismatch`; nothing is admitted on identifier and base
-alone.
+The refusal for revision `TP-1` names that revision and the one required.
+The identifier and base alone never establish a match.
 
 `chainIdentity` and `pinVersion` come from the approved immutable testnet
 identity record. The integrator supplies the record; the SDK approves it.
@@ -1060,7 +1127,12 @@ override different authenticated module evidence.
 
 The reader must consult current authenticated transport and participant/session
 state on every call and refuse revoked, missing, ambiguous or unavailable
-evidence. It must not echo the query or populate decisions from peer messages.
+evidence. For an open payment or verified settlement, the buyer's reader uses
+the seller in the saved Listing for that wallet and job without consulting
+the host's list. The wire checks the seller's signed profile against the
+build's profile. For any other status, a purchase marked `two-sided` returns
+no participants, even if the host lists the seller.
+The reader must not echo the query or populate decisions from peer messages.
 The query with `sessionId: null` and an empty participant list checks only the
 connection, including at binding. It is not participant authorization. Every
 use rechecks authority, including admission of an already opened request and
@@ -1165,8 +1237,8 @@ against callers, including a record, connection, payload, request, delegation
 or options object whose answers change between reads, at binding, signing and
 verifying alike. It is not a boundary against other code in the process: only
 those set and list lookups are captured at load, so code that patches other
-runtime methods after the SDK loads (for example `node:crypto` hashing, which
-digests the identity record), replaces SDK modules through the loader or
+runtime methods after the SDK loads (for example `TextEncoder`, which the hash
+of the identity record uses), replaces SDK modules through the loader or
 patches the runtime before the SDK loads can open the gate, and could equally
 call a signer directly.
 
@@ -1210,9 +1282,9 @@ buyer's own delegation in `signWireRequest` (its code kept, such as
 | `response_json_rejected` (detail: admission code) | response body failed admission |
 | `outgoing_body_rejected` (detail: admission code) | a signer was given a body its peer would refuse |
 | `seller_configuration_invalid` (500) | `checkWireRequest`'s `maxLifetimeMs` outside 1-60,000 ms; `signWireResponse`'s `lifetimeMs` outside 1-30,000 ms, or a `maxLifetimeMs` given to it |
-| `tp1_profile_missing`, `tp1_profile_mismatch` | profile absent, or not the receiver's own |
+| `tp1_profile_missing`, `tp1_profile_mismatch` | profile absent or different from the expected profile |
 | `tp1_profile_revision_missing`, `tp1_profile_revision_unknown` | profile without a revision, or naming a revision this SDK does not define (exact comparison) |
-| `tp1_purchase_profile_mismatch` (500) | the tuple kept for the purchase is absent, `null` where only a seller's new purchase allows it, or not the actor's own bound profile |
+| `tp1_purchase_profile_mismatch` (500) | the purchase tuple is absent, `null` where only a seller's new purchase allows it, or unknown on the bound chain |
 | `tp1_identity_record_missing`, `tp1_identity_pin_missing`, `tp1_identity_record_invalid`, `tp1_identity_fixture`, `tp1_identity_refused`, `tp1_identity_unapproved` | identity gate |
 | `tp1_binding_required`, `tp1_local_binding_changed`, `tp1_local_binding_invalid` | signing or verifying without a binding from `bindTp1Profile`, or on a changed connection |
 | `tp1_authority_required`, `tp1_connection_unverified`, `tp1_participant_profile_mismatch` | missing trusted reader, unauthenticated/changed active connection, or mismatched authenticated participant/session profile and module evidence |

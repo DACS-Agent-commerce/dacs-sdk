@@ -7,7 +7,7 @@ export const PURCHASE_STATUS_HELP = {
   approved: 'Approved; the portal is preparing the wallet transaction (re-open the link to continue). A purchase prepared without the Agreement mode is refused with agreement_required: cancel it and prepare a new one with that mode.',
   payment_handoff: 'The exact transfer was handed to your wallet once. Confirm it there; the portal reports the result. It is only read back from now on and never handed out again.',
   broadcast_reported: 'Your wallet reported a transaction. Waiting for the configured Demos RPC node to report it included (call verify_deal).',
-  payment_uncertain: 'The payment is unresolved. Retry is blocked; provide the transaction hash from your wallet history to verify_deal.',
+  payment_uncertain: 'The payment is unresolved. Retry is blocked; look for the payment with this purchase ID.',
   settled_verified: 'The configured Demos RPC node reports an included transfer matching the approved payer, payee, amount and reserved nonce slot. One node’s view only: not finality, not a purchase-specific receipt (a native DEM transfer carries no purchase commitment), and it does not trigger service fulfillment.',
   payment_failed: 'The chain reports the transfer failed. Prepare a new purchase if you still want it.',
   payment_mismatch: 'A transaction was found but it does not match the approved terms. Nothing was accepted as settlement.',

@@ -137,7 +137,9 @@ async function writeStartConfig(input) {
 // Refuses a signing input value outside its form, naming the field.
 function assertSigningInput(input) {
   const integer = (value, minimum) => Number.isSafeInteger(value) && value >= minimum;
-  const fields = { presentedAt: integer(input.presentedAt, 0), sessionNonce: SESSION_NONCE.test(input.sessionNonce ?? ''), listingVersion: integer(input.listingVersion, 1),
+  const fields = { presentedAt: integer(input.presentedAt, 0),
+    ...(Object.hasOwn(input, 'sessionNonce') ? { sessionNonce: SESSION_NONCE.test(input.sessionNonce ?? '') } : {}),
+    listingVersion: integer(input.listingVersion, 1),
     notBefore: integer(input.notBefore, 0), notAfter: integer(input.notAfter, 0) && input.notAfter > input.notBefore,
     createNonce: integer(input.createNonce, 1), timestamp: integer(input.timestamp, 0) };
   const refused = Object.keys(fields).find((field) => !fields[field]);
@@ -162,7 +164,7 @@ async function signHeldListing(input) {
     // The draft takes every term but the seller, whose identity is the presented bundle.
     const terms = listingTermsFromConfig(config, claim, listingVersion);
     delete terms.seller;
-    const unsigned = buildUnsignedIdentityBundle({ address, presentedAt, sessionNonce });
+    const unsigned = buildUnsignedIdentityBundle({ address, presentedAt, ...(sessionNonce === undefined ? {} : { sessionNonce }) });
     const identityBundle = attachIdentityPresentation(unsigned, sign(unsigned.message).toString('base64url'));
     const draft = buildListingDraft({ ...terms, identityBundle, listingVersion, notBefore, notAfter });
     const listing = attachListingSignature(draft, sign(listingSigningMessage(draft)).toString('base64url'));
@@ -218,8 +220,8 @@ export const SELLER_CHILD_OPERATIONS = Object.freeze({
   writeSellerConfig: Object.freeze({ inputFields: ['dataDirectory', 'config'], resultFields: ['configStat'], run: writeSellerConfig }),
   writeStartConfig: Object.freeze({ inputFields: ['dataDirectory', 'enrollmentAttestationKey', 'receiptFeeCeilings'], resultFields: ['configPath', 'mode', 'config'],
     run: writeStartConfig }),
-  signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'sessionNonce', 'listingVersion', 'notBefore', 'notAfter',
-    'createNonce', 'timestamp'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
+  signHeldListing: Object.freeze({ inputFields: ['dataDirectory', 'presentedAt', 'listingVersion', 'notBefore', 'notAfter',
+    'createNonce', 'timestamp'], optionalInputFields: ['sessionNonce'], resultFields: ['listing', 'signedTransaction', 'claim'], run: signHeldListing }),
   inspectSellerState: Object.freeze({ inputFields: ['dataDirectory', 'listingId'], resultFields: ['publication', 'keyStat', 'configStat', 'directoryStat'], run: inspectSellerState }),
   readPaymentEvidenceProjection: Object.freeze({ inputFields: ['dataDirectory', 'logicalAddress'], resultFields: ['signedTransaction', 'txHash'],
     run: readPaymentEvidenceProjection }),
@@ -247,7 +249,10 @@ async function readRequest() {
   const entry = Object.hasOwn(SELLER_CHILD_OPERATIONS, operation ?? '') ? SELLER_CHILD_OPERATIONS[operation] : null;
   if (entry === null || extra.length > 0) throw new ChildRefusal('TEST-seller-child:argv');
   const input = await readInput();
-  if (!hasExactFields(input, entry.inputFields)) throw new ChildRefusal('TEST-seller-child:input-fields');
+  const optional = entry.optionalInputFields ?? [];
+  if (!hasExactFields(input, entry.inputFields) && !(optional.length > 0 && hasExactFields(input, [...entry.inputFields, ...optional]))) {
+    throw new ChildRefusal('TEST-seller-child:input-fields');
+  }
   return { entry, input };
 }
 

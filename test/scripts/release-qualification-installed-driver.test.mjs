@@ -783,6 +783,11 @@ caseTest("invalid child input or config fails before opening the store", async t
     w.configure(change);
     refusal(await w.run(), "client_config_invalid");
   }
+  for (const paymentInclusionMarginMs of [undefined, 0, -1, 420_000, 180_000.5, "180000"]) {
+    w.configure({ paymentInclusionMarginMs });
+    const run = await w.run();
+    refusal(run, "payment_margin_unmeasured");
+  }
   assert.deepEqual(readdirSync(w.store), []);
   assert.ok(!w.trace().some(row => row.name === "openBuyerEnrollment"));
 });

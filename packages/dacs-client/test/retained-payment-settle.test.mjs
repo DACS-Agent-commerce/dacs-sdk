@@ -249,6 +249,97 @@ test('a confirmed body cannot substitute for execution on the observation itself
   assert.equal(w.db.prepare('SELECT count(*) AS n FROM wallet_nonce_consumptions WHERE operation_id = ?').get(p.operationId).n, 0);
 });
 
+for (const [label, fields] of [
+  ['closing', { closing: { block: null, stage: 'broadcast-started' }, storageWriteReferenceBlock: 6 }],
+  ['reference block only', { storageWriteReferenceBlock: 6 }],
+]) {
+  test(`a reported payment included late from the lane alone (${label}) settles once and admits the next purchase`, async t => {
+    const { w, p } = await issued(t, { useProfileIdentity: true }), request = await signPayment(w, p);
+    await w.recordPasses(request.tx, SENDING);
+    await putRows(w, request, { stage: 'broadcast-started', laneOnly: true });
+    const lane = laneOf(w), intent = intentOf(request);
+    await w.durable.put(lane, { ...await w.durable.get(lane), ...fields });
+    assert.equal(await w.durable.get(intent), undefined);
+    includes(w, p, request);
+    const result = await w.reportPortal(p, request.hash);
+    assert.equal(result.verification.outcome, 'verified');
+    const observed = await w.durable.get(intent);
+    assert.equal(observed.stage, 'observed');
+    assert.equal(observed.receipt.hash, request.hash);
+    assert.deepEqual(observed.closing, fields.closing);
+    assert.equal(observed.storageWriteReferenceBlock, fields.storageWriteReferenceBlock);
+    assert.deepEqual(await w.durable.get(lane), observed);
+    const before = await saved(w);
+    for (const restart of [false, true]) {
+      if (restart) await w.restart();
+      assert.equal(w.service.status(w.accountId, p.operationId, p.token).operation.status, 'settled_verified');
+      await settlesAs(w, p, request.hash);
+      assert.equal(await saved(w), before);
+      assert.equal(w.sends(), 0);
+    }
+    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce + 1 }, p);
+    assert.equal(w.operation(next).status, 'payment_handoff');
+    assert.equal(next.expectedNonce, next.createNonce + 1);
+    const payment = await signPayment(w, next);
+    await w.recordPasses(payment.tx, SENDING);
+    await putRows(w, payment);
+    includes(w, next, payment);
+    assert.equal((await w.reportPortal(next, payment.hash)).verification.outcome, 'verified');
+    assert.equal(coordsOf(w, next).reportedTxHash, payment.hash);
+    assert.equal(coordsOf(w, p).reportedTxHash, request.hash);
+    assert.deepEqual(await w.durable.get(intent), observed);
+    assert.equal(w.sends(), 0);
+  });
+}
+
+for (const kind of ['failed unsent', 'failed with proof', 'only the lane failed']) {
+  test(`ordinary late inclusion: ${kind} across repeat, restart and the next purchase`, async t => {
+    const { w, p } = await issued(t, { useProfileIdentity: true }), request = await signPayment(w, p);
+    await w.recordPasses(request.tx, SENDING);
+    await putRows(w, request);
+    const intent = intentOf(request), lane = laneOf(w);
+    const active = await w.durable.get(intent);
+    const proof = { blockNumber: 7, nonceFence: active.nonce - 1 };
+    const failure = kind === 'failed unsent' ? { unsent: true } : proof;
+    const failed = { ...active, stage: 'failed', failure };
+    const expected = kind === 'failed with proof' ? proof : undefined;
+    assert.notEqual(w.operation(p).terms.protocol.partyCheck, 'two-sided');
+    if (kind !== 'only the lane failed') await w.durable.put(intent, failed);
+    await w.durable.put(lane, failed);
+    for (const restart of [false, true]) {
+      if (restart) await w.restart();
+      includes(w, p, request);
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await w.native.source.binding({ phase: 'readback', address: w.wallet.address, hash: request.hash });
+        assert.equal(result.disposition, 'included');
+        assert.equal(result.noResend, true);
+        const row = await w.durable.get(intent);
+        assert.equal(row.stage, 'observed');
+        assert.equal(row.receipt.hash, request.hash);
+        assert.deepEqual(row.signedTransaction, request.tx);
+        assert.equal(Object.hasOwn(row, 'failure'), expected !== undefined);
+        assert.deepEqual(row.failure, expected);
+        assert.deepEqual(await w.durable.get(lane), row);
+        // Model a stop after saving the intent and before replacing the failed lane.
+        if (!attempt) await w.durable.put(lane, failed);
+      }
+    }
+    assert.equal((await w.reportPortal(p, request.hash)).verification.outcome, 'verified');
+    const before = await w.durable.get(intent);
+    const next = await w.issue(nextKey(), { createNonce: p.expectedNonce + 1 }, p);
+    assert.equal(w.operation(next).status, 'payment_handoff');
+    const payment = await signPayment(w, next);
+    await w.recordPasses(payment.tx, SENDING);
+    await putRows(w, payment);
+    includes(w, next, payment);
+    assert.equal((await w.reportPortal(next, payment.hash)).verification.outcome, 'verified');
+    assert.equal(coordsOf(w, next).reportedTxHash, payment.hash);
+    assert.equal(coordsOf(w, p).reportedTxHash, request.hash);
+    assert.deepEqual(await w.durable.get(intent), before);
+    assert.equal(w.sends(), 0);
+  });
+}
+
 test('a lane row without its intent row is released by settling', async (t) => {
   const { w, p } = await issued(t), request = await signPayment(w, p);
   await w.recordPasses(request.tx, SENDING);

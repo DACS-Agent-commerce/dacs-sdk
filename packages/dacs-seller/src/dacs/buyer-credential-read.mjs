@@ -17,7 +17,7 @@ export function timedRequirement(requirement) {
   return { ...requirement, required: timed ? required : [], ...(groups && { oneOf: timed ? groups : [] }) };
 }
 
-// Ask for the same methods and per-scheme limits on the first read and a legacy retry.
+// Ask for the same methods and per-scheme limits on the first read and a repeat read.
 export function buyerReadOptions(requirement, defaults) {
   const groups = (requirement.oneOf ?? []).filter(group => group.every(verified));
   const members = [...requirement.required.filter(verified), ...groups.flat()];
@@ -155,7 +155,7 @@ export function buyerDecisionPorts(createOwnRecord, credentials, listing) {
 
 // A successful context already owns its agreement capacity. A missing date can be
 // restored from a new seller read of its authenticated presentation, never from
-// the legacy mark or an incoming request. The caller still refuses this attempt.
+// the earlier mark or an incoming request. The caller still refuses this attempt.
 export async function freshBuyerDecision(policy, row, job, accepted, now) {
   const { seller, listing } = policy;
   const { jobId } = row;

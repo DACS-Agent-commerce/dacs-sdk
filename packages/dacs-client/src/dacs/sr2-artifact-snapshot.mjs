@@ -1,5 +1,5 @@
+import { BUYER_RECORD, signedBuyerRecord } from '../wallet/buyer-record-create.mjs';
 import {
-  ARTIFACT_SEPARATORS,
   canonicalize,
   contentHash,
   isPayeeBoundAgreementDocument,
@@ -7,8 +7,8 @@ import {
   createFixedPriceAgreementSigningPlan,
   fixedPriceAgreementSignedBytes,
   paymentEvidenceAddress,
-  signedBytes,
 } from '@kynesyslabs/dacs';
+import { signingBytesFor } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim, verifyDemosSignature } from '../signatures.mjs';
 import { DEVNET_DELIVERY_POLICY } from '../wallet/devnet-native-transport.mjs';
 
@@ -24,8 +24,10 @@ export const exactKeys = (value, keys) => object(value) && JSON.stringify(Object
 // than the SDK's forward-readable validator: this bridge binds the seller
 // writer, phase, rail, phase index, job, address and original component
 // signature, but never rewrites the signed artifact.
-function settlementEvidenceMatches(input, value, hash) {
-  if (input.artifactKind !== 'SettlementEvidence' || Object.hasOwn(value, 'artifactType') || !isSettlementEvidence(value)
+function settlementEvidenceMatches(input, evidence) {
+  if (!evidence) return false;
+  const { record: value, bytes } = evidence.value;
+  if (Object.hasOwn(value, 'artifactType')
     || !exactKeys(value, ['evidenceVersion', 'jobId', 'phase', 'outcome', 'paymentTxRefs', 'paymentAmount', 'settlementFinality', 'observedAt', 'signature'])
     || value.phase !== 'pay-dem' || value.outcome !== 'success'
     || input.logicalAddress !== paymentEvidenceAddress(value.jobId, settlementRail, settlementPhaseIndex)
@@ -36,7 +38,7 @@ function settlementEvidenceMatches(input, value, hash) {
     || !exactKeys(value.settlementFinality, ['model', 'finalityObservedAt']) || value.settlementFinality.model !== 'bft-final'
     || !Number.isSafeInteger(value.observedAt) || value.observedAt < 0 || value.settlementFinality.finalityObservedAt !== value.observedAt
     || !exactKeys(value.signature, ['algorithm', 'signer', 'value']) || value.signature.algorithm !== 'ed25519' || value.signature.signer !== input.writer) return false;
-  const message = Buffer.from(signedBytes(ARTIFACT_SEPARATORS.SettlementEvidence, hash)).toString('utf8');
+  const message = Buffer.from(bytes).toString('utf8');
   return verifyDemosSignature({ address: addressForClaim(input.writer), message, signature: value.signature.value });
 }
 
@@ -56,14 +58,23 @@ function deliverableMatches(input, value, hash) {
 }
 
 export function snapshot(input, fail) {
-  const value = JSON.parse(canonicalize(input.artifact));
+  // Capture evidence before canonicalization can discard undefined or turn -0 into 0.
+  const evidence = input.artifactKind === 'SettlementEvidence'
+    ? signingBytesFor(input.artifact, 'SettlementEvidence', isSettlementEvidence) : null;
+  if (evidence && !evidence.ok) fail('invalid', 'SettlementEvidence must be a stable signed record');
+  const value = evidence ? evidence.value.record : JSON.parse(canonicalize(input.artifact));
   const bytes = canonicalize(value);
   if (!object(value) || typeof value.jobId !== 'string' || !value.jobId || (input.jobId !== undefined && input.jobId !== value.jobId)) fail('invalid', 'artifact kind and matching job are required');
   if (Buffer.byteLength(bytes) > 24 * 1024) fail('artifact-bound', 'the unchanged wallet relay supports at most 24 KiB of anchor data');
   if (/[^\x00-\x7f]/.test(bytes)) fail('non-ascii-held', 'the pinned SDK non-ASCII signing-hash mismatch remains held');
-  const hash = contentHash(value);
+  const hash = evidence?.value.recordHash ?? contentHash(value);
   if (input.receiptContentHash !== undefined && input.receiptContentHash !== hash) fail('hash-profile-held', 'this frozen wallet supports only SDK contentHash signed scope');
-  if (Object.hasOwn(value, 'artifactType')) {
+  if (input.artifactKind === BUYER_RECORD) {
+    if (input.deliveryBinding !== undefined || !signedBuyerRecord(value, input.writer, input.logicalAddress))
+      fail('invalid', 'the buyer record, subject address or signature differs');
+  } else if (Object.hasOwn(value, 'artifactType')) {
+    if (value.artifactType === BUYER_RECORD) fail('invalid', 'the buyer record requires an explicit out-of-band kind');
+    if (Object.hasOwn(value, 'derivedFromPattern') && value.derivedFromPattern !== 'fixed-price') fail('invalid', 'only fixed-price artifacts are supported');
     if (input.artifactKind === 'SettlementEvidence') fail('invalid', 'SettlementEvidence kind is out-of-band and must not be injected into its signed artifact');
     if (typeof value.artifactType !== 'string' || !value.artifactType || (input.artifactKind !== undefined && input.artifactKind !== value.artifactType)) fail('invalid', 'artifact kind differs from its declared type');
   } else {
@@ -79,7 +90,7 @@ export function snapshot(input, fail) {
       const { signatures, ...draft } = value;
       const message = Buffer.from(fixedPriceAgreementSignedBytes(createFixedPriceAgreementSigningPlan(draft))).toString('utf8');
       if (signatures.some((s) => s.algorithm !== 'ed25519' || !verifyDemosSignature({ address: addressForClaim(s.party), message, signature: s.value }))) fail('invalid', 'Agreement signatures do not authorize these exact signed bytes');
-    } else if (!settlementEvidenceMatches(input, value, hash) && !deliverableMatches(input,value,hash)) {
+    } else if (!settlementEvidenceMatches(input, evidence) && !deliverableMatches(input,value,hash)) {
       fail('invalid', 'explicit SettlementEvidence/Deliverable kind or bound bytes differ');
     }
   }

@@ -61,7 +61,8 @@ async function beforeAdmission(t) {
 
 // The commands path: the seller's answer to a payment that the buyer reports after its access has ended.
 const COMMANDS = '/dacs/v1/sessions/commands', PAYMENTS = '/dacs/v1/payments', COMMAND_HASH = sha256Hex('TEST-command');
-const reportOf = ({ body, ...change } = {}) => requestBytesOf({ requestId: REQUEST_ID, bodyHash: COMMAND_HASH, body: { route: PAYMENTS, jobId: JOB, payload: {}, ...body }, ...change });
+const reportOf = ({ body, ...change } = {}) => requestBytesOf({ requestId: REQUEST_ID, bodyHash: COMMAND_HASH, delegation: { payload: { profile: FIXTURE_PROFILE } },
+  body: { route: PAYMENTS, jobId: JOB, payload: {}, ...body }, ...change });
 const PROGRESS = { answer: { status: 'held', reason: 'payment_in_progress' } };
 const reportAnswer = (change = {}, result = PROGRESS) => canonicalize({ request: { requestId: REQUEST_ID, route: PAYMENTS, jobId: JOB, bodyHash: COMMAND_HASH, ...change }, result });
 // Signs `body` as the answer to `requestBytes` through the seller's own answer signer.
@@ -115,6 +116,7 @@ test('on the commands path the seller key signs only the payment answer to the p
   state.scope = scope;
   assert.equal(JSON.parse(await signReport(wire)).status, 200, 'the payment answer to its own command');
   const refused = {
+    'a delegation without a profile': { requestBytes: reportOf({ delegation: { payload: {} } }) },
     'a command for another route': { requestBytes: reportOf({ body: { route: '/dacs/v1/commitments' } }), body: reportAnswer({ route: '/dacs/v1/commitments' }) },
     'a request without a command': { requestBytes: REQUEST_BYTES },
     'a command of another job': { requestBytes: reportOf({ body: { jobId: 'TEST-other-job' } }), body: reportAnswer({ jobId: 'TEST-other-job' }) },

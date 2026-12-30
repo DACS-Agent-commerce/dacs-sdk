@@ -54,7 +54,7 @@ export function watchSql(t) {
 
 // `resume` is `{ directory, generation }` of an earlier world whose store and journal are closed: this world opens the same files, as a restart does.
 // sellerRoles: the seller key's roles the wire signs answers with, in place of the fixture seller's.
-export async function challengeWorld(t, { store: storeOptions = {}, requireDelegation = false, resume = null, sellerRoles = null, expectedSizeBytes } = {}) {
+export async function challengeWorld(t, { store: storeOptions = {}, requireDelegation = false, resume = null, sellerRoles = null, challengeOnly = false, expectedSizeBytes } = {}) {
   const directory = resume?.directory ?? await mkdtemp(join(tmpdir(), 'TEST-challenge-route-'));
   t.after(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, 'transport.sqlite'), journalDirectory = join(directory, 'wire-journal');
@@ -77,7 +77,7 @@ export async function challengeWorld(t, { store: storeOptions = {}, requireDeleg
   const route = createSellerContextRoute({ listing, now,
     assertBuyerAccess: async (buyer) => { calls.access++; return policy.access(buyer); },
     knownJob: async (...input) => { calls.known++; return policy.known(...input); } });
-  const journal = openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: now });
+  const journal = challengeOnly ? Object.freeze({}) : openWireRequestJournal(journalDirectory, { leaseMs: 300_000, clock: now });
   t.after(() => journal.close?.());
   const agent = { claim: SELLER.claim, listingPin: pin, transportAgreementOf: () => { calls.transportAgreementOf++; return null; },
     continuationEvidenceOf: () => { calls.continuationEvidenceOf++; return null; }, retainsPaymentClaim: () => true, retainsPaymentWork: () => true, assertSettlementCredit: () => {} };

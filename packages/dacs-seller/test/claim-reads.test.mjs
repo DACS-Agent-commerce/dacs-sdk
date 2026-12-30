@@ -25,26 +25,67 @@ async function timesRead(text, call) {
   return times;
 }
 
-// The seller's Listing after `change` to its identity bundle, whose presenter signs it behind OTHERS other entries.
-function listingWith(change, signer) {
+// The seller's Listing after `change` to its identity bundle, whose presenter signs it behind `otherCount` other entries.
+function listingWith(change, signer, otherCount = OTHERS) {
   const draft = fixtureListing(wallet, { now: NOW }), bundle = draft.seller.identity;
   delete draft.signature;
   delete bundle.presentation;
   change(bundle);
-  const others = Array.from({ length: OTHERS }, () => ({ ref: 'x:a', signature: 's' }));
+  const others = Array.from({ length: otherCount }, () => ({ ref: 'x:a', signature: 's' }));
   const proof = { ref: wallet.claim, signature: signed('dacs-bundle-presentation:v1:', sha256Hex(canonicalize(bundle))) };
   draft.seller.identity = { ...bundle, presentation: { kind: 'per-claim', signatures: [...others, proof] } };
   return { ...draft, signature: { algorithm: 'ed25519', signer, value: signed('dacs-listing:v1:', contentHash(draft)) } };
 }
 
-test('a presentation check reads the presenter once for all signature entries', async () => {
-  const bundle = listingWith(value => { value.presentedBy = QUALIFIED; }, wallet.claim).seller.identity;
-  const hash = identityBundleHash(bundle);
-  let valid;
-  const times = await timesRead(QUALIFIED, () => { valid = identityPresentationValid(bundle, hash); });
-  assert.equal(valid, true);
-  // Once for the entries and once for the key.
-  assert.ok(times <= 2, `read ${times} times`);
+test('a presentation check reads the presenter the same number of times for 1 and 600 signatures', async () => {
+  const count = async (total) => {
+    const bundle = listingWith(value => { value.presentedBy = QUALIFIED; }, wallet.claim, total - 1).seller.identity;
+    const hash = identityBundleHash(bundle);
+    let valid;
+    const times = await timesRead(QUALIFIED, () => { valid = identityPresentationValid(bundle, hash); });
+    assert.equal(valid, true);
+    return times;
+  };
+  const one = await count(1), many = await count(600);
+  // 1: signingBytesFor canonicalize(record); 2: canonicalize(copy); 3: isIdentityBundle carriesClaim;
+  // 4: capture canonicalize; 5: identityBundleHash canonicalize; 6: claimIdentityMatcher; 7: verifyComponent canonicalDemosAgentPublicKey.
+  assert.equal(many, one, `read ${one} times for 1 signature and ${many} times for 600`);
+  assert.ok(one <= 7, `read ${one} times`);
+});
+
+test('a presentation check judges the captured copy even if the caller mutates the bundle after hashing', () => {
+  const otherSeed = new Uint8Array(32).fill(19), otherKey = privateKeyFromSeed(otherSeed);
+  const otherClaim = `did:demos:agent:${Buffer.from(rawPublicKey(publicKeyFromSeed(otherSeed))).toString('hex')}`;
+  const validBundle = listingWith(value => { value.presentedBy = QUALIFIED; }, wallet.claim, 0).seller.identity;
+  const hash = identityBundleHash(validBundle);
+  const otherSig = Buffer.from(ed25519Sign(signedBytes('dacs-bundle-presentation:v1:', hash), otherKey)).toString('base64url');
+
+  const mutateAfterHash = (mutate, run) => {
+    const original = JSON.stringify;
+    let mutated = false;
+    JSON.stringify = function (...args) {
+      if (!mutated && new Error().stack.includes('identityBundleHash')) {
+        mutated = true;
+        mutate();
+      }
+      return original.apply(this, args);
+    };
+    try { return { result: run(), mutated }; } finally { JSON.stringify = original; }
+  };
+
+  const swappedPresenter = structuredClone(validBundle);
+  swappedPresenter.presentation = { kind: 'per-claim', signatures: [{ ref: otherClaim, signature: otherSig }] };
+  assert.deepEqual(
+    mutateAfterHash(() => { swappedPresenter.presentedBy = otherClaim; }, () => identityPresentationValid(swappedPresenter, hash)),
+    { result: false, mutated: true },
+  );
+
+  const swappedPresentation = structuredClone(validBundle);
+  swappedPresentation.presentation = { kind: 'per-claim', signatures: [{ ref: 'x:a', signature: 's' }] };
+  assert.deepEqual(
+    mutateAfterHash(() => { swappedPresentation.presentation = structuredClone(validBundle.presentation); }, () => identityPresentationValid(swappedPresentation, hash)),
+    { result: false, mutated: true },
+  );
 });
 
 test('a Listing validation reads the presenter a fixed number of times for all signature entries', async () => {

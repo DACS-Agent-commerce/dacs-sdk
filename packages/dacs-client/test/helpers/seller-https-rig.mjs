@@ -12,6 +12,7 @@ import { createLoopbackTestCa } from './loopback-test-ca.mjs';
 export const SELLER_HOST = 'seller.example.test';
 const PUBLIC_ADDRESS = '8.8.8.8';
 const HOUR_MS = 3_600_000;
+const REAL_NOW = Date.now;
 
 /**
  * Starts a TLS seller on loopback that answers each request through `respond(req, res, record)`, where
@@ -23,7 +24,7 @@ export async function startHttpsSeller(t, respond, { host = SELLER_HOST } = {}) 
   const root = mkdtempSync(join(tmpdir(), 'seller-https-rig-'));
   const pki = createLoopbackTestCa(root);
   const seen = { requests: [], connections: 0, sockets: new Set() };
-  const server = https.createServer(pki.issue(Date.now() + HOUR_MS, { san: `DNS:${host}` }), (req, res) => {
+  const server = https.createServer(pki.issue(REAL_NOW() + HOUR_MS, { san: `DNS:${host}`, startMs: REAL_NOW() - 3 * HOUR_MS }), (req, res) => {
     const chunks = [];
     req.on('data', (chunk) => chunks.push(chunk));
     req.on('end', () => {

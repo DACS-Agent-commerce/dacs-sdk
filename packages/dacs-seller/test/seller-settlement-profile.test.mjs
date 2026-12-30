@@ -4,7 +4,7 @@ const nativeStage=false; // This part deliberately stages native settlement.
 // Native delivery is part of this profile and requires guarded submission.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { createHash, sign, verify } from 'node:crypto';
+import { createHash, verify } from 'node:crypto';
 import { copyFileSync, mkdtempSync, readdirSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -15,7 +15,6 @@ import { sellerApi as seller } from './helpers/seller-internal-api.mjs';
 import { createDemDeliveryContext } from '../src/dacs/dem-delivery-context-consumer.mjs';
 import { createNativeDemDeliveryCapability } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { createNativePaymentEvidenceConsumer, NATIVE_PAYMENT_EVIDENCE } from '../src/dacs/native-payment-evidence-consumer.mjs';
-import { SELLER_PRE_EFFECT_REFUSALS } from '../src/dacs/seller-http.mjs';
 import { SESSION_CHALLENGE_LIFETIME_MS, vetAnchorReceiptProblem } from '../src/dacs/session-admission.mjs';
 import { railAuthorityConfig } from '../src/dacs/rail-authority.mjs';
 import { railSteward } from './helpers/rail-authority-fixture.mjs';
@@ -34,16 +33,12 @@ function key(){const tag=nextWallet++,privateKey=core.privateKeyFromSeed(new Uin
 const identityFor = (party, presentedAt) => signedIdentityFor(party, presentedAt, 'settlement-profile');
 // A presentation carrying a given session nonce, signed by the party.
 const presentWith = (party, presentedAt, sessionNonce) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'settlement-profile' });
+  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt });
   const bundle = { ...unsigned.bundle, sessionNonce }, bundleHash = core.sha256Hex(core.canonicalize(bundle));
   return seller.attachIdentityPresentation({ bundle, bundleHash }, party.signWallet(unsigned.message.replace(unsigned.bundleHash, bundleHash)));
 };
 // A presentation that carries no session nonce at all, signed by the party.
-const presentWithout = (party, presentedAt) => {
-  const unsigned = seller.buildUnsignedIdentityBundle({ address: party.address, presentedAt, sessionSeed: 'settlement-profile' });
-  const { sessionNonce: _nonce, ...bundle } = unsigned.bundle, bundleHash = core.sha256Hex(core.canonicalize(bundle));
-  return seller.attachIdentityPresentation({ bundle, bundleHash }, party.signWallet(unsigned.message.replace(unsigned.bundleHash, bundleHash)));
-};
+const presentWithout = identityFor;
 
 async function world(t, { listingChanges = () => {}, sellerRequirement = null } = {}) {
   const sellerKey = key(), buyerKey = key(), now = 1780000000000, reached = [], steward = railSteward();
@@ -313,7 +308,8 @@ test('an in-flight session keeps its pinned rail across a restart; a pin the ste
 test('the standalone host refuses to start without the whole chain to delivery', async (t) => {
   const w = await world(t);
   const { nativeArtifactAnchor: artifactAnchor, ...rest } = w.capabilities;
-  const { now: _now, ...required } = rest;
+  const required = { ...rest };
+  delete required.now;
   for (const missing of ['nativePaymentEvidence', 'reconcilePaymentEvidence', 'demDeliveryContext', 'nativeDemDelivery', 'railAuthority', 'sessionAdmission']) {
     const dataDirectory = w.dir({ empty: true });
     const options = { ...required, artifactAnchor, ...hostAuthority(), listener: proxyListener(), nativePaymentEvidence: w.chain.nativePaymentEvidence(), reconcilePaymentEvidence: w.chain.reconcilePaymentEvidence, demDeliveryContext: w.chain.demDeliveryContext(), nativeDemDelivery: w.chain.nativeDemDelivery() };
@@ -481,7 +477,8 @@ test('over HTTP a rail refusal of a proposal has no effect: the same proposal is
 });
 test('a native agent without the seller\'s session admission opens no session', async (t) => {
   const w = await world(t);
-  const { sessionAdmission: _none, ...capabilities } = complete(w, { durableDirectory: w.dir() });
+  const capabilities = { ...complete(w, { durableDirectory: w.dir() }) };
+  delete capabilities.sessionAdmission;
   const agent = await w.agent(capabilities);
   t.after(() => agent.close());
   assert.deepEqual(await refused(async () => agent.receiveProposal(await w.proposalFor(w.vetted))), { code: 'session_admission_required', status: 503 });
@@ -509,14 +506,15 @@ test('a Vet reference is signed only through the passing record of this job, par
     'a seller record the seller signed as its own verifier': ['seller', await w.admission.vetRecord(w.jobId, sellerClaim, sellerBundle, { requirement: w.listing.buyerRequirement, verifier: w.sellerKey }), notCounterparty],
     'a buyer record the buyer signed as its own verifier': ['buyer', await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement: w.listing.buyerRequirement, verifier: w.buyerKey }), notCounterparty],
     'a seller record the seller signed, under a reference naming the buyer': ['seller', await w.admission.vetRecord(w.jobId, sellerClaim, sellerBundle, { requirement: w.listing.buyerRequirement, signer: w.sellerKey }),
-      /^VET_RECORD_UNVERIFIED: seller: the Vet record is not signed by its counterparty verifier$/],
+      /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/],
   };
+  const unknown = new Set(['no record behind the hash', 'another signer', 'another job', 'a seller record the seller signed, under a reference naming the buyer']);
   for (const [label, [role, ref, reason]] of Object.entries({ ...refs, ...counterpartyRefs })) {
     const input = { ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } }, reads = w.admission.calls.filter(([call]) => call === 'resolveVetRecord').length;
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input) }));
     const answer = await agent.receiveProposal(await w.proposalFor(input));
     agent.close();
-    assert.equal(answer.disposition,label==='no record behind the hash'?'indeterminate':'rejected',label);
+    assert.equal(answer.disposition,unknown.has(label)?'indeterminate':'rejected',label);
     assert.equal(answer.contribution, undefined, `${label}: no seller contribution is issued`);
     if (reason) assert.match(answer.reason, reason, label);
     if (reason === notCounterparty) assert.equal(w.admission.calls.filter(([call]) => call === 'resolveVetRecord').length, reads, `${label}: no Vet record is read`);
@@ -534,7 +532,7 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
   const requirement = w.listing.buyerRequirement, other = core.sha256Hex('another record');
   const preserved = { preservedReceiptHash: core.sha256Hex('preserved receipt') };
   const spoiled = {
-    'no receipt (the reader has none)': [null, /^VET_RECORD_UNVERIFIED: the (buyer|seller) Vet record read or authentication is unavailable$/],
+    'no receipt (the reader has none)': [null, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/],
     'an accepted Demos receipt': [{ state: 'accepted' }, /Demos.*included or finalized/],
     'a submitted receipt': [{ state: 'submitted' }, /not accepted or later/],
     'a rejected receipt': [{ state: 'rejected' }, /not accepted or later/],
@@ -547,6 +545,7 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
     'a receipt for another hash': [{ contentHash: other }, /for another address or hash/],
     'a malformed receipt': [{ writer: '' }, /not a CORE receipt/],
   };
+  const unknownReceipt = new Set(['no receipt (the reader has none)', 'an accepted Demos receipt', 'a submitted receipt', 'a rejected receipt', 'a dropped receipt', 'a replaced receipt', 'an expired receipt', 'a reorged receipt', 'an indeterminate observation', 'a malformed receipt']);
   const sign = async (input, sessionAdmission) => {
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input), ...(sessionAdmission ? { sessionAdmission } : {}) }));
     try { return await agent.receiveProposal(await w.proposalFor(input)); } finally { agent.close(); }
@@ -554,10 +553,13 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
   for (const [label, [receipt, reason]] of Object.entries(spoiled)) {
     for (const [role, party, bundle] of [['buyer', buyer, w.buyerBundle], ['seller', sellerClaim, sellerBundle]]) {
       const ref = await w.admission.vetRecord(w.jobId, party, bundle, { requirement, receipt });
-      const answer = await sign({ ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } });
-      assert.equal(answer.disposition,receipt===null?'indeterminate':'rejected', `${role}: ${label}`);
+      const fresh = createSessionAdmissionFixture({ seller: w.sellerKey, buyer: w.buyerKey, now: () => w.now });
+      fresh.restore(w.admission.retain());
+      const answer = await sign({ ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } }, fresh.sessionAdmission);
+      const isUnknown = unknownReceipt.has(label);
+      assert.equal(answer.disposition, isUnknown ? 'indeterminate' : 'rejected', `${role}: ${label}`);
       assert.equal(answer.contribution, undefined, `${role}: ${label}: no seller contribution is issued`);
-      assert.match(answer.reason, reason, `${role}: ${label}`);
+      assert.match(answer.reason, isUnknown ? /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/ : reason, `${role}: ${label}`);
     }
   }
   // A reader that answers nothing at all.
@@ -567,10 +569,15 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
   assert.equal(none.contribution, undefined);
   assert.match(none.reason, /^VET_RECORD_UNVERIFIED: the buyer Vet record has no SR-2 receipt$/);
   assert.deepEqual(w.reached.filter((name) => name !== 'resolveSeller'), []);
-  // The receipt states from which a record is relied on pass.
+  // Only a finalized receipt is relied on; an included receipt stays indeterminate with nothing signed.
   for (const state of ['included', 'finalized']) {
     const input = { ...w.vetted, buyer: { ...w.vetted.buyer, vetRecordRef: await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement, receipt: { state } }) } };
-    assert.equal((await sign(input)).disposition, 'complete', state);
+    const answer = await sign(input);
+    assert.equal(answer.disposition, state === 'finalized' ? 'complete' : 'indeterminate', state);
+    if (state !== 'finalized') {
+      assert.equal(answer.contribution, undefined, `${state}: no seller contribution is issued`);
+      assert.match(answer.reason, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/, state);
+    }
   }
 });
 
@@ -578,7 +585,7 @@ test('a Demos Vet record is relied on only with an included or finalized SR-2 re
 // proof". A shape-valid receipt at `finalized` that the operator's verifier does
 // not authenticate (a fabricated transaction and evidence) is refused before the
 // Agreement is signed; only a 'valid' verdict passes.
-test('a Vet record whose SR-2 receipt is well formed but not authenticated is not signed over; an authenticated one passes whatever its writer', async (t) => {
+test('a Vet record whose SR-2 receipt is well formed but not authenticated is not signed over; an authenticated one passes only when written by the evaluator', async (t) => {
   const w = await world(t), buyer = w.buyerKey.claim, sign = async (input = w.vetted) => {
     const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input) }));
     try { return await agent.receiveProposal(await w.proposalFor(input)); } finally { agent.close(); }
@@ -592,14 +599,20 @@ test('a Vet record whose SR-2 receipt is well formed but not authenticated is no
     assert.equal(answer.contribution,undefined);assert.match(answer.reason,/^VET_RECORD_UNVERIFIED:/);
   }
   assert.deepEqual(w.reached.filter((name) => name !== 'resolveSeller'), []);
-  // The verifier is asked about the exact record and receipt, and an authenticated one passes,
-  // whoever the receipt names as writer (SR2-5 binds the writer it names; no rule ties it to the record's signer).
+  // The verifier is asked about the exact record and receipt; only a receipt whose writer is the evaluator counts.
   const asked = [];
   w.admission.verifyReceiptWith(({ ref, record, receipt }) => { asked.push({ ref, record, receipt }); return 'valid'; });
   for (const writer of [buyer, w.sellerKey.claim]) {
     asked.length = 0;
     const ref = await w.admission.vetRecord(w.jobId, buyer, w.buyerBundle, { requirement: w.listing.buyerRequirement, receipt: { writer } });
-    assert.equal((await sign({ ...w.vetted, buyer: { ...w.vetted.buyer, vetRecordRef: ref } })).disposition, 'complete', `writer ${writer}`);
+    const answer = await sign({ ...w.vetted, buyer: { ...w.vetted.buyer, vetRecordRef: ref } });
+    if (writer === buyer) {
+      assert.equal(answer.disposition, 'indeterminate', `writer ${writer}`);
+      assert.equal(answer.contribution, undefined, `writer ${writer}: no seller contribution is issued`);
+      assert.match(answer.reason, /^VET_RECORD_UNVERIFIED: both Vet checks have not passed$/, `writer ${writer}`);
+      continue;
+    }
+    assert.equal(answer.disposition, 'complete', `writer ${writer}`);
     const mine = asked.find((entry) => entry.ref.contentHash === ref.contentHash);
     assert.equal(core.contentHash(mine.record), ref.contentHash);
     assert.equal(mine.receipt.writer, writer);
@@ -669,7 +682,9 @@ test('a passing, counterparty-signed Vet record over another requirement is not 
   };
   for (const [label, [role, ref]] of Object.entries(records)) {
     const input = { ...w.vetted, [role]: { ...w.vetted[role], vetRecordRef: ref } };
-    const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input) }));
+    const fresh = createSessionAdmissionFixture({ seller: w.sellerKey, buyer: w.buyerKey, now: () => w.now });
+    fresh.restore(w.admission.retain());
+    const agent = await w.agent(complete(w, { durableDirectory: w.dir(), demDeliveryContext: w.chain.demDeliveryContext(input), sessionAdmission: fresh.sessionAdmission }));
     const answer = await agent.receiveProposal(await w.proposalFor(input));
     agent.close();
     assert.equal(answer.disposition, 'rejected', label);
@@ -804,14 +819,17 @@ test('a presentation nonce the seller did not issue, issued for another job or b
   const request = await w.proposalFor(w.vetted), admits = () => w.admission.calls.filter(([call]) => call === 'admit').length;
   const NOT_ADMITTED = { code: 'session_not_admitted', status: 409 };
   let presented = 0;
-  const bundle = async (jobId, buyer) => presentWith(w.buyerKey, w.now - 1 - presented++, w.ledgerFor(durableDirectory, () => clock).store.challenges.issue({ jobId, buyer }, FIRST_ADMISSION_SCOPE).sessionNonce);
+  const bundle = async (jobId, buyer, directory = durableDirectory) => presentWith(w.buyerKey, w.now - 1 - presented++, w.ledgerFor(directory, () => clock).store.challenges.issue({ jobId, buyer }, FIRST_ADMISSION_SCOPE).sessionNonce);
   const attempt = (on, presentation) => refused(() => on.receiveProposal({ ...request, buyerIdentityBundle: presentation }));
   // The first attempt on a job closes it to new challenges, so the other challenges are issued before any attempt.
   const otherJob = await bundle(core.generateCanonicalJobId(), w.buyerKey.claim);
-  const otherBuyer = await bundle(w.jobId, key().claim);
-  assert.deepEqual(await attempt(agent, identityFor(w.buyerKey, w.now - 1 - presented++)), { code: 'context_admission_closed', status: 409 }, 'a nonce the seller never issued names no accepted presentation');
+  // The job's own challenge is open at this seller, so the one for another buyer is issued and answered at a seller that has none.
+  const elsewhere = w.dir({ empty: true }), otherSeller = await open(elsewhere, () => clock);
+  t.after(() => otherSeller.close());
+  const otherBuyer = await bundle(w.jobId, key().claim, elsewhere);
+  assert.deepEqual(await attempt(agent, presentWith(w.buyerKey, w.now - 1 - presented++, core.sha256Hex('TEST a nonce the seller never issued'))), { code: 'context_admission_closed', status: 409 }, 'a nonce the seller never issued names no accepted presentation');
   assert.deepEqual(await attempt(agent, otherJob), NOT_ADMITTED, 'a challenge issued for another job');
-  assert.deepEqual(await attempt(agent, otherBuyer), NOT_ADMITTED, 'a challenge issued to another buyer');
+  assert.deepEqual(await attempt(otherSeller, otherBuyer), NOT_ADMITTED, 'a challenge issued to another buyer');
   // An expired challenge, on its own fork of the issued one, also after a restart.
   const lateAt = w.now + SESSION_CHALLENGE_LIFETIME_MS, lateDirectory = w.dir();
   let late = await open(lateDirectory, () => lateAt);
@@ -911,7 +929,8 @@ test('the seller decides revocation itself: a verified marker refuses a new sess
   const refusal = async (work) => { try { await work(); return null; } catch (error) { return { code: error.code, status: error.status, message: error.message }; } };
   const revoked = await revocationOf(w), forged = await revocationOf(w, { signerKey: w.buyerKey, locator: 'TEST-forged-marker' });
   const active = { kind: 'catalog', status: 'active', readStatus: 'ok', catalogObservedAt: w.now };
-  const { catalogObservedAt: _observed, ...revokedIndex } = { ...revoked.surface, kind: 'well-known', integrity: 'verified' };
+  const revokedIndex = { ...revoked.surface, kind: 'well-known', integrity: 'verified' };
+  delete revokedIndex.catalogObservedAt;
   const REVOKED = ['session_not_admitted', 409, /the Listing is revoked \(verified-revocation-marker\)/];
   const unknown = (cause) => ['session_admission_unavailable', 503, new RegExp(`revocation check is indeterminate: ${cause}`)];
   const readings = {
@@ -1263,7 +1282,7 @@ test('an admitted unsigned proposal resumes after challenge expiry, including ac
  const done = await agent.receiveProposal(request);
  assert.equal(done.disposition, 'complete');
  assert.deepEqual((await agent.receiveProposal(request)).contribution, done.contribution);
- const other = await world(t), lateDirectory = other.dir(), late = await other.agent(complete(other, { durableDirectory: lateDirectory, now: () => clock }));
+ const other = await world(t), lateDirectory = other.dir({ empty: true }), late = await other.agent(complete(other, { durableDirectory: lateDirectory, now: () => clock }));
  t.after(() => late.close());
  const expired = presentWith(other.buyerKey, other.now, other.ledgerFor(lateDirectory, () => clock).store.challenges.issue({ jobId: other.jobId, buyer: other.buyerKey.claim }, FIRST_ADMISSION_SCOPE).sessionNonce);
  clock += SESSION_CHALLENGE_LIFETIME_MS;

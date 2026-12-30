@@ -1,5 +1,5 @@
-// The buyer's pinned connector admits the four seller session routes by exact method and path, and the buyer's
-// request policy lists the same four paths as durable session requests. A refused call makes no DNS lookup and
+// The buyer's pinned connector admits the five seller session routes by exact method and path, and the buyer's
+// request policy lists the same five paths as durable session requests. A refused call makes no DNS lookup and
 // no request. The session paths below are written out on purpose: they are the oracle, not the product's list.
 import assert from 'node:assert/strict';
 import test from 'node:test';
@@ -7,7 +7,7 @@ import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_PATHS, DACS_SELLER_HTTP_RO
 import { SELLER_REQUEST_POLICY } from '../src/dacs/seller-http.mjs';
 import { createSellerHttpsConnector, SellerHttpsConnectorError } from '../src/dacs/seller-https-connector.mjs';
 
-const SESSION_PATHS = ['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', '/dacs/v1/sessions/commands'];
+const SESSION_PATHS = ['/dacs/v1/sessions/begin', '/dacs/v1/sessions/bootstrap', '/dacs/v1/sessions/identity', '/dacs/v1/sessions/commands', '/dacs/v1/sessions/replies'];
 const ORIGIN = 'https://seller.example.test';
 // Every option passes its own connector check, so only the varied path or method can refuse a call.
 const SEND = Object.freeze({
@@ -123,14 +123,14 @@ for (const path of SESSION_PATHS) {
   });
 }
 
-test('the request policy and the route table list the same four session paths and no others', () => {
+test('the request policy and the route table list the same five session paths and no others', () => {
   const sessionRows = Object.keys(SELLER_REQUEST_POLICY).filter((path) => SELLER_REQUEST_POLICY[path].session);
   assert.deepEqual(sessionRows.sort(), [...SESSION_PATHS].sort());
   const sessionRoutes = DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth === 'session');
   assert.deepEqual(sessionRoutes.map((route) => route.path).sort(), [...SESSION_PATHS].sort());
   assert.ok(sessionRoutes.every((route) => route.method === 'POST'));
   assert.deepEqual(Object.values(DACS_SELLER_SESSION_PATHS), SESSION_PATHS);
-  assert.equal(Object.keys(SELLER_REQUEST_POLICY).length, 14);
+  assert.equal(Object.keys(SELLER_REQUEST_POLICY).length, 15);
   const P = DACS_SELLER_HTTP_PATHS;
   const signedRows = [
     [P.context, true, true, false, 240000], [P.contextChallenge, true, true, false, 15000], [P.proposals, true, false, false, 15000],
@@ -141,6 +141,6 @@ test('the request policy and the route table list the same four session paths an
   for (const [path, durable, bootstrap, retained, timeoutMs] of signedRows) {
     assert.deepEqual(SELLER_REQUEST_POLICY[path], { durable, bootstrap, retained, timeoutMs }, path);
   }
-  assert.equal(DACS_SELLER_HTTP_ROUTES.length, 15);
-  assert.deepEqual(['signed', 'discovery', 'session'].map((auth) => DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth === auth).length), [10, 1, 4]);
+  assert.equal(DACS_SELLER_HTTP_ROUTES.length, 16);
+  assert.deepEqual(['signed', 'discovery', 'session'].map((auth) => DACS_SELLER_HTTP_ROUTES.filter((route) => route.auth === auth).length), [10, 1, 5]);
 });

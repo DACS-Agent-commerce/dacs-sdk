@@ -101,7 +101,7 @@ export function createSellerEndpointProof({ wire, listing, publicEndpoint, readD
         if (!(bytes instanceof Uint8Array) || Buffer.compare(bytes, wireEnvelopeSigningBytes(request)) !== 0) throw new TypeError('the session key signs only the request\'s own signing bytes');
         return handle.signDelegatedRequest({ jobId: session.scope.jobId, request, generation: session.generation, lease: hostLease }).signature;
       } };
-      const header = await signWireEnvelope(request, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: wire.binding.profile, endpointProof,
+      const header = await signWireEnvelope(request, { signer, binding: wire.binding, local: wire.local(), purchaseProfile: request.profile, endpointProof,
         publicEndpoint, now: wire.now(), ...evidenceFor(call), ...continuationOf(endpointProof, request, retry) }, delegation);
       return { header, envelope: JSON.parse(Buffer.from(header, 'base64url').toString('utf8')) };
     } finally { scope?.end(); }

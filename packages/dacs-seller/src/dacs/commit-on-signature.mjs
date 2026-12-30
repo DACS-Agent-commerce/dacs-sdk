@@ -1,21 +1,23 @@
 import { canonicalize, contentHash, finalizeFixedPriceAgreementContributions, logicalToStorageProgramName, sha256Hex } from '@kynesyslabs/dacs';
+import { capture } from '@kynesyslabs/dacs/ingress/v1';
 import { addressForClaim } from './demos-claims.mjs';
 import { assertNoCallerSignatureDomain } from './signature-domain.mjs';
 import { verifyTransactionSignature } from './transaction-signature.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 import { deriveStorageAddress } from './wallet-transactions.mjs';
+import { sameSharedTuple } from './sr2-live-identity.mjs';
+import { activeRig, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 const plainJson = value => JSON.parse(canonicalize(value));
 
 /**
  * The buyer's signed CREATE a signature commitment carries as `signedProjectionText`, the JSON text of the CREATE as the wallet
- * built it. It is parsed with its key order kept, because the CREATE's hash covers that order. Returns the plain object, or
- * undefined when `text` is not a string or does not parse to a plain object.
+ * built it. Its exact bytes are admitted before use, and its key order is kept, because the CREATE's hash covers that order.
+ * Returns the frozen plain object, or undefined when `text` is not a string, is refused or holds anything else.
  */
 export function signedProjectionOfText(text) {
   if (typeof text !== 'string') return undefined;
-  let value;
-  try { value = JSON.parse(text); } catch { return undefined; }
+  const taken = capture(Buffer.from(text, 'utf8')), value = taken.ok ? taken.value.value : undefined;
   return value !== null && typeof value === 'object' && !Array.isArray(value) ? value : undefined;
 }
 
@@ -58,6 +60,9 @@ export function verifyAgreementCreateAuthorization(signed, agreement, logicalAdd
   const programName = logicalToStorageProgramName(logicalAddress);
   if (!c || !/^[0-9a-f]{64}$/.test(signed.hash) || sha256Hex(JSON.stringify(c)) !== signed.hash
     || signed.signature?.type !== 'ed25519' || !verifyTransactionSignature({ address: owner, hash: signed.hash, signature: signed.signature.data, domain })
+    || (activeRig() && !sameSharedTuple(op?.metadata?.networkBinding, networkIdentityRecord()))
+    || ((activeRig() || Object.hasOwn(c, 'network')) && c.network !== networkIdentityRecord().network)
+    || ((activeRig() || Object.hasOwn(c, 'chainIdentity')) && c.chainIdentity !== networkIdentityRecord().chainIdentity)
     || c.from !== owner || c.from_ed25519_address !== owner || c.type !== 'storageProgram'
     || !Number.isSafeInteger(c.nonce) || c.nonce < 1 || ![0, '0'].includes(c.amount)
     || c.data.length !== 2 || c.data[0] !== 'storageProgram' || op?.operation !== 'CREATE_STORAGE_PROGRAM'

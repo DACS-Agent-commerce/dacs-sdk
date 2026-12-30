@@ -1,3 +1,21 @@
+import { mkdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { canonicalize, contentHash, generateCanonicalJobId } from '@kynesyslabs/dacs';
+import { checkSellerStart } from '../../packages/dacs-seller/src/dacs/seller-start.mjs';
+import { createSellerDurableState } from '../../packages/dacs-seller/src/dacs/seller-durable-state.mjs';
+import { createSellerTransportStore, sellerStoreInternals } from '../../packages/dacs-seller/src/dacs/seller-transport-auth.mjs';
+import { finish } from '../../packages/dacs-client/test/helpers/purchase-start-delivery.mjs';
+import { saveBuyer } from '../../packages/dacs-client/test/helpers/purchase-start-buyer.mjs';
+import { digest, directory, edit, paths as startPaths, refusal, transport as sellerTransport } from '../../packages/dacs-client/test/helpers/purchase-start-files.mjs';
+import { seller as fixtureSeller } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
+import { FIXTURE_PROFILE } from '../../packages/dacs-seller/test/helpers/wire-authority-fixture.mjs';
+import { writeFiles, writeRows } from './released-purchase.mjs';
+import { readFileSync } from 'node:fs';
+import { brotliDecompressSync } from 'node:zlib';
+import { checkBuyerFiles } from '../../packages/dacs-client/src/dacs/buyer-start.mjs';
+import { advancePastRetry, holdInclusions } from './restart-steps.mjs';
+import { FIXTURE } from './released-purchase.mjs';
 // A purchase saved by 0.1.0-alpha.2 has no digest of the terms and fee limits. After the transfer reads back, a new
 // report needs the approved wallet journal, buyer, network and node connection. A saved answer needs no new report.
 import test from 'node:test';
@@ -362,4 +380,287 @@ test('a paid purchase of this client is held without its digest of the terms and
   const again = await openProgram(t, setup);
   await again.service.protocolRecheck(requestOf(purchase));
   assert.deepEqual([stateOf(again, purchase), writesOf(setup.node)], [['settled_verified', 'delivery-ready'], { agreements: 1, payments: 1 }], 'the purchase as saved goes on');
+});
+
+
+
+async function waitForEvidence(node, timeoutMs = 15_000) {
+  const until = performance.now() + timeoutMs;
+  while (performance.now() < until) {
+    const kinds = node.snapshot().creates.map(({ artifactKind }) => artifactKind);
+    if (kinds.includes('SettlementEvidence') && kinds.includes('DeliveryEvidence')) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
+async function recheckToReady(world, purchase, setup) {
+  await world.service.protocolRecheck(requestOf(purchase));
+  for (let turn = 0; turn < 12 && stateOf(world, purchase)[1] === 'delivered-evidence-pending'; turn++) {
+    await waitForEvidence(setup.node);
+    advancePastRetry(world, purchase);
+    await world.service.protocolRecheck(requestOf(purchase));
+  }
+}
+
+/** Builds a closed store of this client (TP-2 profile) at `state` for continuation tests. */
+async function tp2Purchase(t, state) {
+  const setup = await firstProgram(t), { world, fixture, node } = setup, purchase = await prepareCompletedPurchase(world);
+  await run(world, purchase);
+  await submitCompletedAgreement(world, purchase);
+  if (state === 'handed out') {
+    const release = holdInclusions(node);
+    await payCompletedPurchase(world, purchase);
+    release();
+  } else if (state === 'paid') {
+    const lost = loseAnswers(fixture, payments), { sent } = await payCompletedPurchase(world, purchase);
+    await world.service.reportWalletResult({ ...requestOf(purchase), txHash: sent.data.hash });
+    lost.stop();
+  }
+  await world.close();
+  return { ...setup, purchase, setupBroadcasts: node.broadcasts.length };
+}
+
+function setSavedRevision(file, revision) {
+  edit(file, (db) => {
+    const row = db.prepare("SELECT id, terms FROM operations WHERE kind = 'purchase'").get();
+    const terms = JSON.parse(row.terms);
+    if (revision === null) delete terms.protocol.wireProfile.revision;
+    else terms.protocol.wireProfile.revision = revision;
+    db.prepare('UPDATE operations SET terms = ?, terms_hash = ? WHERE id = ?').run(JSON.stringify(terms), contentHash(terms), row.id);
+  });
+}
+
+const releasedData = () => JSON.parse(brotliDecompressSync(readFileSync(FIXTURE)));
+const checkBuyerDir = (dir) => {
+  const [file, wallet] = startPaths(dir);
+  return checkBuyerFiles(file, wallet, DatabaseSync, () => [], undefined, () => Date.now());
+};
+
+
+test('TP-1 paid: buyer and seller refuse start with the exact line and leave every byte unchanged', (t) => {
+  const data = releasedData(), dir = directory(t), [file, wallet] = startPaths(dir), sellerDir = join(dir, 'seller');
+  writeRows(file, data.states.paid.database);
+  writeRows(wallet, data.states.paid.journal);
+  writeFiles(sellerDir, data.seller.files);
+  const before = digest(dir);
+  assert.throws(() => checkBuyerDir(dir), refusal);
+  assert.throws(() => checkSellerStart(sellerDir), refusal);
+  assert.deepEqual(digest(dir), before);
+});
+
+for (const [label, key] of [['handed out', 'handed out'], ['unreadable alpha.2 awaiting approval', 'awaiting approval']]) {
+  test(`TP-1 ${label}: buyer refuses start with the exact line and leaves every byte unchanged`, (t) => {
+    const data = releasedData(), dir = directory(t), [file, wallet] = startPaths(dir);
+    writeRows(file, data.states[key].database);
+    writeRows(wallet, data.states[key].journal);
+    const before = digest(dir);
+    assert.throws(() => checkBuyerDir(dir), refusal);
+    assert.deepEqual(digest(dir), before);
+  });
+}
+
+test('TP-1 proven unpaid starts and stays readable; missing version is refused byte for byte', async (t) => {
+  const dir = directory(t), [file] = startPaths(dir), sellerDir = join(dir, 'seller');
+  await saveBuyer(dir, ['unpaid']);
+  setSavedRevision(file, 'TP-1');
+  const job = generateCanonicalJobId(), tp1Profile = { ...FIXTURE_PROFILE, revision: 'TP-1' };
+  const durable = await createSellerDurableState({ dir: join(sellerDir, 'seller'),
+    integritySigner: { claim: fixtureSeller.claim, sign: fixtureSeller.signBytes },
+    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+  durable.close();
+  mkdirSync(join(sellerDir, 'transport'), { recursive: true, mode: 0o700 });
+  const store = createSellerTransportStore({ path: sellerTransport(sellerDir) });
+  const { transaction, keepPurchaseProfileWithin } = sellerStoreInternals(store);
+  transaction(() => keepPurchaseProfileWithin(job, tp1Profile));
+  store.close();
+  const before = digest(dir);
+  checkBuyerDir(dir);
+  checkSellerStart(sellerDir);
+  assert.deepEqual(digest(dir), before);
+  edit(file, (db) => {
+    const row = db.prepare("SELECT terms FROM operations WHERE kind = 'purchase'").get();
+    assert.equal(JSON.parse(row.terms).protocol.wireProfile.revision, 'TP-1');
+  });
+  edit(sellerTransport(sellerDir), (db) => {
+    const row = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(job);
+    assert.equal(JSON.parse(row.profile).revision, 'TP-1');
+  });
+  setSavedRevision(file, null);
+  edit(sellerTransport(sellerDir), (db) => {
+    const missing = structuredClone(tp1Profile);
+    delete missing.revision;
+    db.prepare('UPDATE kit_purchase_profiles SET profile = ? WHERE job = ?').run(canonicalize(missing), job);
+  });
+  const missingBefore = digest(dir);
+  assert.throws(() => checkBuyerDir(dir), refusal);
+  assert.throws(() => checkSellerStart(sellerDir), refusal);
+  assert.deepEqual(digest(dir), missingBefore);
+});
+
+test('TP-1 finished starts and stays readable', async (t) => {
+  const dir = directory(t), [file] = startPaths(dir), sellerDir = join(dir, 'seller');
+  await saveBuyer(dir, ['finished']);
+  setSavedRevision(file, 'TP-1');
+  const job = generateCanonicalJobId();
+  mkdirSync(join(sellerDir, 'transport'), { recursive: true, mode: 0o700 });
+  const store = createSellerTransportStore({ path: sellerTransport(sellerDir) });
+  store.close();
+  const durable = await createSellerDurableState({ dir: join(sellerDir, 'seller'),
+    integritySigner: { claim: fixtureSeller.claim, sign: fixtureSeller.signBytes },
+    listingPin: { contentHash: contentHash({ test: 'listing' }) } });
+  try {
+    const bytes = Buffer.from('TEST-proposal-' + job), key = 'signature:' + sha256Hex(bytes);
+    await durable.withJob(job, () => {
+      durable.signOnce(key, bytes, fixtureSeller.signBytes);
+      finish(sellerDir, durable, job, key, 'delivered');
+    });
+  } finally { durable.close(); }
+  edit(sellerTransport(sellerDir), (db) => {
+    db.prepare('INSERT INTO kit_purchase_profiles VALUES (?, ?, ?)').run(job, canonicalize({ ...FIXTURE_PROFILE, revision: 'TP-1' }), Date.now());
+  });
+  const before = digest(dir);
+  checkBuyerDir(dir);
+  checkSellerStart(sellerDir);
+  assert.deepEqual(digest(dir), before);
+  edit(file, (db) => {
+    const row = db.prepare("SELECT status, terms FROM operations WHERE kind = 'purchase'").get();
+    assert.equal(row.status, 'settled_verified');
+    assert.equal(JSON.parse(row.terms).protocol.wireProfile.revision, 'TP-1');
+  });
+  edit(sellerTransport(sellerDir), (db) => {
+    const row = db.prepare('SELECT profile FROM kit_purchase_profiles WHERE job = ?').get(job);
+    assert.equal(JSON.parse(row.profile).revision, 'TP-1');
+  });
+});
+
+test('a changed fee limit holds a paid purchase until the approved values match', async (t) => {
+  const setup = await tp2Purchase(t, 'paid'), { node, purchase } = setup, kinds = kindsOf(node);
+  for (const name of Object.keys(FEE_LIMITS)) {
+    await t.test(name, async (t) => {
+      const files = copyFiles(setup, name), { world: changed } = await changedProgram(t, files, purchase, name);
+      await refuses(changed, files, purchase, HELD);
+      assert.deepEqual([stateOf(changed, purchase), writesOf(node)], [['settled_verified', 'payment-observed'], { agreements: 1, payments: 1 }]);
+      const world = await restart(t, files, changed);
+      await recheckToReady(world, purchase, files);
+      const doneAsked = askedOf(world, setup, purchase);
+      assert.deepEqual([stateOf(world, purchase), doneAsked.signatures, doneAsked.sends, doneAsked.routes.every((r) => r === payments), doneAsked.routes.length > 0],
+        [['settled_verified', 'delivery-ready'], 0, 0, true, true]);
+      assert.ok(doneAsked.seller.every((kind) => ['Deliverable', 'SettlementEvidence', 'DeliveryEvidence'].includes(kind)), JSON.stringify(doneAsked.seller));
+      assert.deepEqual([writesOf(node), kindsOf(node).filter((kind) => !['SettlementEvidence', 'DeliveryEvidence'].includes(kind))], [{ agreements: 1, payments: 1 }, kinds.filter((kind) => !['SettlementEvidence', 'DeliveryEvidence'].includes(kind))]);
+      assert.equal(kindsOf(node).filter((kind) => kind === 'Deliverable').length, 1);
+      assert.ok(kindsOf(node).includes('SettlementEvidence'), 'payment evidence is recorded');
+      await world.close();
+    });
+  }
+});
+
+test('paid: held while a value of the approval differs or a saved field is not as this client writes it', async (t) => {
+  const setup = await tp2Purchase(t, 'paid'), { purchase } = setup;
+  const changes = { 'wallet journal': HELD, network: HELD, 'network node': HELD, 'transport authority': HELD, amount: HELD, payee: HELD };
+  for (const [name, reason] of Object.entries(changes)) {
+    await t.test(`another ${name}`, async (t) => {
+      const files = copyFiles(setup, name);
+      if (name === 'network') {
+        const { sellerClaim, listing } = files.fixture;
+        const subject = `${sellerClaim}/${listing.listingId}/v${listing.listingVersion}`;
+        await assert.rejects(() => changedProgram(t, files, purchase, name), { code: 'previous_purchase_open',
+          message: `Open purchase ${purchase.operationId} (${subject}) must be finished or ended with the previous version first. Nothing was changed.` });
+        return;
+      }
+      const { world } = await changedProgram(t, files, purchase, name);
+      try { await refuses(world, files, purchase, reason); } finally { await world.close(); }
+    });
+  }
+  await t.test('another wallet', async (t) => {
+    const files = copyFiles(setup, 'another wallet'), approval = snapshotIn(files, purchase);
+    const world = await openProgram(t, { ...files, fixture: { ...files.fixture, ...await anotherBuyer() } });
+    const { operation } = await world.service.protocolRecheck(requestOf(purchase));
+    assert.match(operation.state.protocol.attempts.at(-1).reason, HELD);
+    assert.deepEqual(askedOf(world, setup, purchase), NOTHING);
+    await world.close();
+    assert.deepEqual(snapshotIn(files, purchase), approval);
+  });
+
+  // The row as saved, but for one field: another buyer, or a missing or altered approval field.
+  const edits = {
+    'another buyer': ({ snapshot }) => { snapshot.buyer = `did:demos:agent:${OTHER_HASH}`; },
+    'another recovery digest': ({ snapshot }) => { snapshot.recoveryDigest = OTHER_HASH; },
+    'no recovery digest': ({ snapshot }) => { snapshot.recoveryDigest = null; },
+    'the digest of the terms and fee limits there and null': ({ snapshot }) => { snapshot.valuesDigest = null; },
+    'the digest there and empty': ({ snapshot }) => { snapshot.valuesDigest = ''; },
+    'the digest there and unreadable': ({ snapshot }) => { snapshot.valuesDigest = { digest: OTHER_HASH }; },
+    'the digest there and different': ({ snapshot }) => { snapshot.valuesDigest = OTHER_HASH; },
+    'a field of the snapshot missing': ({ snapshot }) => { delete snapshot.approved; },
+    'no begin request': ({ state }) => { const { sellerRequests, sessionBegin } = state.protocol; for (const key of Object.keys(sellerRequests)) if (key.endsWith(sessionBegin.requestId)) delete sellerRequests[key]; },
+  };
+  for (const [name, edit] of Object.entries(edits)) {
+    await t.test(name, async (t) => {
+      const restore = editSaved(setup, purchase, edit), world = await openProgram(t, setup);
+      try { await refuses(world, setup, purchase, HELD); } finally { await world.close(); restore(); }
+    });
+  }
+
+});
+
+test('paid: same revision reopening sends the report once without a new chain status read', async (t) => {
+  const setup = await tp2Purchase(t, 'paid'), { node, purchase } = setup, [payment] = node.snapshot().payments;
+  let buyerReadsBeforeReport = 0, reportSeen = false;
+  const { fetchAsHost } = setup.fixture;
+  setup.fixture.fetchAsHost = (options) => async (url, init) => {
+    if (sellerRoutesOf([{ url, init }])[0] === payments) reportSeen = true;
+    return fetchAsHost(options)(url, init);
+  };
+  node.reply = ({ body }) => {
+    const { message, data } = body?.params?.[0] ?? {};
+    if (!reportSeen && message === 'getTransactionStatus' && data.hash === payment) buyerReadsBeforeReport++;
+    return undefined;
+  };
+  const world = await openProgram(t, setup);
+  try {
+    await world.service.protocolRecheck(requestOf(purchase));
+    assert.deepEqual([buyerReadsBeforeReport, askedOf(world, setup, purchase).routes, writesOf(node).payments], [0, [payments], 1]);
+  } finally { node.reply = null; setup.fixture.fetchAsHost = fetchAsHost; await world.close(); }
+});
+
+test('not yet paid: missing begin request is refused at approval and handoff with nothing signed or sent', async (t) => {
+  const setup = await tp2Purchase(t, 'awaiting approval'), { purchase, node } = setup;
+  editSaved(setup, purchase, ({ state }) => {
+    const { sellerRequests, sessionBegin } = state.protocol;
+    for (const key of Object.keys(sellerRequests)) if (key.endsWith(sessionBegin.requestId)) delete sellerRequests[key];
+  });
+  const world = await openProgram(t, setup), saved = snapshotOf(world, purchase);
+  await assert.rejects(world.service.issueApprovalChallenge({ ...requestOf(purchase), address: purchase.address }), (error) => error?.code === 'approval_scope_changed' && /saved begin request.*missing/.test(error.message));
+  const db = new DatabaseSync(setup.paths.dbPath);
+  try { db.prepare("UPDATE operations SET status = 'approved' WHERE id = ?").run(purchase.operationId); } finally { db.close(); }
+  const handoff = await world.service.prepareHandoff(requestOf(purchase));
+  assert.equal(handoff.payload, null);
+  assert.equal(handoff.refused, 'approval_scope_changed');
+  assert.match(handoff.refusal, /saved begin request.*missing/);
+  assert.deepEqual([snapshotOf(world, purchase), world.coordinates.get(purchase.operationId)], [saved, null]);
+  assert.deepEqual([askedOf(world, setup, purchase), writesOf(node)], [NOTHING, { agreements: 1, payments: 0 }]);
+  await world.close();
+});
+
+test('paid: a first report that lost its answer does not hold the purchase, and a missing approval digest does', async (t) => {
+  const setup = await tp2Purchase(t, 'paid'), { purchase, node } = setup, first = await openProgram(t, setup), lost = loseAnswers(setup.fixture, payments);
+  await first.service.protocolRecheck(requestOf(purchase));
+  lost.stop();
+  const { transfer, sellerRequests, delegatedCommandHandoffs = {} } = savedOperation(first, purchase.operationId).state.protocol;
+  const paymentKeys = new Set(Object.entries(delegatedCommandHandoffs).filter(([, entry]) => entry.route === payments).map(([requestId]) => sessionRequestKey(requestId)));
+  const reports = Object.entries(sellerRequests).filter(([key, request]) => paymentKeys.has(key) && Object.hasOwn(request, 'sentAt')).map(([, request]) => request);
+  assert.deepEqual([stateOf(first, purchase), lost.count > 0, reports.length > 0, reports.every(({ stage }) => stage === 'payment-observed')], [['settled_verified', 'payment-observed'], true, true, true], 'a report left and its answer was lost');
+  assert.deepEqual([Object.keys(transfer).sort(), writesOf(node)], [['blockNumber', 'includedAt', 'txHash'], { agreements: 1, payments: 1 }]);
+  await first.close();
+  for (const [name, edit] of Object.entries({
+    'with a missing approval digest': ({ snapshot }) => { delete snapshot.valuesDigest; },
+    'with a changed recovery digest': ({ snapshot }) => { snapshot.recoveryDigest = OTHER_HASH; },
+  })) {
+    await t.test(name, async (t) => {
+      const restore = editSaved(setup, purchase, edit), world = await openProgram(t, setup);
+      try { await refuses(world, setup, purchase, HELD); } finally { await world.close(); restore(); }
+    });
+  }
+  const again = await openProgram(t, setup);
+  await recheckToReady(again, purchase, setup);
+  assert.deepEqual([stateOf(again, purchase), askedOf(again, setup, purchase).signatures, writesOf(node)], [['settled_verified', 'delivery-ready'], 0, { agreements: 1, payments: 1 }], 'the row as saved goes on and is delivered once');
 });

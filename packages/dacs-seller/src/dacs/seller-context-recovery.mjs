@@ -32,6 +32,7 @@ export function resumeContext(provider, body) {
     const cut = await provider.resumableBuyer(structuredClone(body), keptStart ? { ...options, keptStart } : options);
     const held = () => new SellerTransportError('operation_uncertain', 503, { cause: 'context_recovery_held' });
     if (keptStart && cut?.kept === 'refused') throw Object.assign(held(), { vetWriteRefused: true });
+    if (cut?.again === true) return provider.resolveBuyer(structuredClone(body), options);
     const landed = keptStart && cut?.kept === 'landed';
     if (!landed && (!Number.isSafeInteger(cut?.writes) || cut.writes < 1 || cut.writes > VET_WRITES)) throw held();
     return provider.resolveBuyer(structuredClone(body), options);

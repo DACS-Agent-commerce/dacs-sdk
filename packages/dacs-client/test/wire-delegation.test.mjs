@@ -44,8 +44,8 @@ test("the delegation payload carries the binding's profile and notBefore 30 s be
   assert.deepEqual(p.get().state.protocol.sessionDelegation.payload, r.delegation.payload);
   assert.equal(r.delegation.payload.expiresAt, BEGIN_EXPIRES_AT, "the expiry is the saved begin scope's");
   const vector = await wire.sellerSessionDelegationSigningBytes({ ...w.payload, expiresAt: T0 + 3600000 }, w.binding, w.local);
-  assert.equal(vector.length, 821);
-  assert.equal(sha256Hex(vector), '5d43ce506fd18689880b65a345eadd9b1f0767d0103460e54e358e464bccf922');
+  assert.equal(vector.length, 944);
+  assert.equal(sha256Hex(vector), '6059f1ca53e3e0b9d80923ebbaeb24d7d04b32e90c7d2690e9883b13bd5da9e3');
 });
 test("wallet signatures in hex, 0x-prefixed hex and base64url are accepted and stored as canonical base64url (K2-DEL-16)", async (t) => {
   for (const encoding of ['hex', 'prefixed', 'base64url']) {

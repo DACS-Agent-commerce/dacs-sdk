@@ -733,3 +733,73 @@ test('signed-only release reads the current unknown status with its checked heig
   await assert.rejects(check(-1), uncertain);
   assert.deepEqual(await check(7), { proof: 'signed-never-released', hash: (await signPayment(w, p)).hash });
 });
+
+const acceptedPayment = tx => ({ result: 200, response: { data: { valid: true, gas_operation: null, transaction: tx } } });
+
+for (const [stop, history, retained = false] of [
+  ['signed', () => SIGNED],
+  ['confirm-withheld', () => [...CONFIRMING, ['p1', 'confirm-withheld']]],
+  ['confirm-withheld then confirmed', tx => [...CONFIRMING, ['p1', 'confirm-withheld'], ['p2', 'signed'],
+    ['p2', 'confirm-started'], ['p2', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['confirm-acknowledged', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]]],
+  ['dispatch-withheld', () => [...SENDING, ['p2', 'dispatch-withheld']]],
+  ['another envelope', () => [...SIGNED, ['p1', 'dispatch-started'], ['p1', 'dispatch-withheld']], true],
+  ['missing fee view', tx => [...CONFIRMING, ['p1', 'confirm-acknowledged', acceptedPayment(tx)]], true],
+]) {
+  test('a refused payment reopen needs independent proof to end the hold after ' + stop, async t => {
+    const { w, p } = await issued(t);
+    const { tx, hash } = await signPayment(w, p);
+    const lane = laneOf(w), operationId = 'TEST-lease', grants = createReopenGrants();
+    const intent = `devnet/native-transfer/${hash}`;
+    await w.recordPasses(tx, history(tx), { operationId });
+    if (retained) {
+      const row = { stage: 'broadcast-started', hash, nonce: tx.content.nonce, signedTransaction: tx, networkBinding: await w.native.source.observeBinding() };
+      await w.durable.put(lane, row);
+      await w.durable.put(intent, row);
+      if (stop === 'another envelope') await w.recordPasses({ ...tx, extra: true }, SENDING, { operationId: 'other' });
+    } else {
+      assert.equal(await w.durable.get(intent), undefined);
+      assert.notEqual((await w.durable.get(lane))?.hash, hash);
+    }
+    const relay = openPaymentRelay(w.durable, { nonce: () => w.chainNonce, reopenGrants: { consume: grants.consume } });
+    t.after(() => relay.transport.close());
+    const scope = { operationId, lane, hash };
+    assert.equal((await relay.transport.reopenEligibility(scope)).status, 'unavailable');
+    await assert.rejects(relay.transport.reopenWithheldBroadcast({
+      capability: grants.register(scope), signRpc: () => assert.fail('unexpected RPC signature'),
+    }), { code: 'outcome_unknown', eligibility: 'unavailable' });
+    w.node.set(p, { hash, mode: 'not-found' });
+    const result = await cancel(w, p);
+    if (stop === 'signed') {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [true, 'cancelled']);
+    } else {
+      assert.deepEqual([result.cancelled, w.operation(p).status], [false, 'payment_uncertain']);
+      // Only a separate, verified receipt can establish inclusion. Waiting creates no receipt.
+      w.node.set(p, { ...tx, mode: 'executed' });
+      w.chainNonce = p.expectedNonce;
+      assert.equal((await verifyDeal(w, p, hash)).verification.outcome, 'verified');
+      assert.equal(w.operation(p).status, 'settled_verified');
+      assert.equal(w.coordinates.get(p.operationId).reportedTxHash, hash);
+    }
+    assert.deepEqual([relay.confirms, relay.broadcasts, w.sends()], [[], [], 0]);
+  });
+}
+
+test('a proven cancellation still refuses the reopen as cancelled when both payment rows are missing', async t => {
+  const { w, p } = await issued(t);
+  const { hash, tx } = await signPayment(w, p);
+  const lane = laneOf(w), grants = createReopenGrants();
+  await w.recordPasses(tx, SIGNED);
+  w.node.set(p, { hash, mode: 'not-found' });
+  assert.equal((await cancel(w, p)).cancelled, true);
+  const view = { ...w.durable, get: key => key === lane ? undefined : w.durable.get(key) };
+  assert.equal(await view.get(`devnet/native-transfer/${hash}`), undefined);
+  const relay = openPaymentRelay(view, { reopenGrants: { consume: grants.consume } });
+  t.after(() => relay.transport.close());
+  const scope = { operationId: 'TEST-lease', lane, hash };
+  assert.equal((await relay.transport.reopenEligibility(scope)).status, 'unavailable');
+  await assert.rejects(relay.transport.reopenWithheldBroadcast({
+    capability: grants.register(scope), signRpc: () => assert.fail('unexpected RPC signature'),
+  }), { code: 'payment_cancelled' });
+  assert.deepEqual([relay.confirms, relay.broadcasts, w.operation(p).status], [[], [], 'cancelled']);
+});
