@@ -5,7 +5,7 @@ import { closingVersion, storageWriteAccountNonce } from '@kynesyslabs/dacs/subs
 import { createEffectHistory, nativeWalletLaneKey } from './effect-history.mjs';
 import { destinationOnly, endedCall, endedWrite, provedCreateEnd } from './create-end.mjs';
 import { createJournals } from './journal-identity.mjs';
-import { nonceLock } from './key-calls.mjs';
+import { closedCreate, nonceLock } from './key-calls.mjs';
 import { failureUsesNumber, neverAppliesAgain } from './reference-block-window.mjs';
 import { signedContentOf } from './used-number-proof.mjs';
 import { keyCallLane, walletLane, walletLaneKey } from './wallet-lane.mjs';
@@ -45,7 +45,7 @@ async function matchingCalls(stores, source, signed, requestHash, decided) {
           await check(tx);
         }
       } else if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))) {
-        if (row?.stage === 'key-closed' && hashOf(row.requestHash) && Object.keys(row).length === 2) continue;
+        if (closedCreate(row)) continue;
         if (Number.isSafeInteger(row?.nonce) && row.nonce > 0 && row.nonce !== nonce) continue;
         const own = key === call || key === walletLaneKey(call);
         if (!own && decided) continue;

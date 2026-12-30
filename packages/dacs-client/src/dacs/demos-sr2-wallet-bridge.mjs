@@ -20,7 +20,7 @@ export { agreementRequestHash } from './agreement-create-delivery.mjs';
 import { agreementRequestHash, planRequestHash, sendRequest, hostSignedCreate, preparedRequest, preparedRetirement, signedCreateChargeMatches, verificationPlan } from './agreement-create-delivery.mjs';
 import { retireSignedCreate } from '../wallet/signed-create-retirement.mjs';
 import { endedWrite } from '../wallet/create-end.mjs';
-import { closeKeyCall, createNonceRefusal, retireKeyCall } from '../wallet/key-calls.mjs';
+import { closedCreate, closeKeyCall, createNonceRefusal, retireKeyCall } from '../wallet/key-calls.mjs';
 import { createWalletLaneView, keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { deepFreeze } from '../util/deep-freeze.mjs';
 import { DemosSr2Error, createDemosSr2Adapter, createInMemoryDemosSr2Journal, demosSr2Contradiction, demosSr2LookupCause, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './demos-sr2-adapter.mjs';
@@ -66,7 +66,7 @@ const REFUSED_BEFORE_KEY_CODES = Object.freeze(['write-fee-cap', 'paid_approval_
   'node_window_unknown', 'paid_approval_stale', 'stale_plan', 'unsupported', 'not_configured', 'wrong_wallet', 'held_for_review']);
 // A direct request needs its own saved key record for answers that can also come after signing.
 const needsRequestProof = code => typeof code === 'string' && (code === 'upstream_unavailable' || code === 'payload_mismatch' || code.startsWith('network_binding_'));
-const needsPermitProof = code => typeof code === 'string' && (code === 'create_number_held' || /^journal[-_]/.test(code));
+const needsPermitProof = code => typeof code === 'string' && (code === 'paid_approval_not_taken' || code === 'create_number_held' || /^journal[-_]/.test(code));
 
 // The refused CREATEs whose proof did not pass in the call that saw the refusal, by journal: plan id -> the call that asks for the whole
 // proof again. Later bridge calls can retry it in this process. After restart the next purchase can retire an ended purchase
@@ -161,10 +161,11 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
       const row = saved ?? await journal.get(rowKey(plan)) ?? null;
       if (!saved) seen.set(plan, canonicalize(row));
       if (retryUnfetched && plan.stage === 'handoff-issued' && (ownClosed || row !== null)
-        && canonicalize(row) !== canonicalize(closedRow(plan))) throw new DemosSr2Error('agreement_handoff_issued', 'The saved purchase outcome needs its exact closed request.');
+        && !closedCreate(row, requestHash(plan))) throw new DemosSr2Error('agreement_handoff_issued', 'The saved purchase outcome needs its exact closed request.');
       if (row === null) return 'none';
       if (!Object.hasOwn(KEY_CALL_ROWS, row.stage) || typeof row.requestHash !== 'string' || !/^[0-9a-f]{64}$/.test(row.requestHash)) return 'unknown';
       const fields = [...KEY_CALL_ROWS[row.stage]];
+      if (row.stage === 'key-closed' && row.reason === 'key-never-called') fields.push('reason');
       if (row.stage === 'key-called') {
         // An earlier release did not save every member. The signed bytes that the row's hash names then supply it.
         for (const name of signed ? SIGNED_MEMBERS : []) if (!Object.hasOwn(row, name)) fields.splice(fields.indexOf(name), 1);
@@ -233,7 +234,7 @@ function planLane({ network, journal, sourceCapability, retryUnfetched = false, 
       return retireCall(plan, call, callRequest(plan, checkDelivery));
     },
     // The row of a request the key was not called for, and never will be.
-    async isClosed(plan) { return canonicalize(await journal.get(rowKey(plan)) ?? null) === canonicalize(closedRow(plan)); },
+    async isClosed(plan) { return closedCreate(await journal.get(rowKey(plan)), requestHash(plan)); },
     beforeHandoff: (plan, record) => closeCreateRow({ ...closure(plan), before: record }),
     close: (plan, before) => closeCreateRow({ ...closure(plan), closed: closedRow(plan), before }),
   };
@@ -291,10 +292,23 @@ async function readBackSource(source, address, hash, kind) {
 
 // Keep the evidence private to this read. The passive protocol answer contains only the hash and nonce.
 const claimedCreates = new WeakMap();
+const closedByHost = plan => plan?.stage === 'denied-unsigned' && plan.retirement?.reason === 'host-closed-unused';
+
+export async function pendingClosedPlan({ journal }, claim) {
+  return Boolean(claim?.hostDeliveryId && closedByHost(await journal.get('sr2/adapter/' + claim.planId)));
+}
 
 async function retainedCreate({ rpcUrl, network, journal, sourceCapability }, intent, claim, keepHash, signal) {
   const expected = snapshot(intent, fail), { adapterJournal } = planLane({ network, journal, sourceCapability });
   const saved = await createDemosSr2Adapter({ rpcUrl, journal: adapterJournal, sourceCapability }).retainedPlan(claim.planId, expected) && await adapterJournal.get(claim.planId);
+  // Verify a late inclusion like a prepared host claim. Only the reader's private copy changes.
+  const interrupted = saved?.stage === 'handoff-issued' && claim.hostDeliveryId && saved.handoffMark === 1
+    && saved.authorizationProfile === 'embedded-storage-anchor-create' && !('transactionHash' in saved)
+    && planRequestHash(network, saved) === claim.requestHash;
+  if ((closedByHost(saved) || interrupted) && claim.hostDelivery) {
+    saved.stage = 'prepared';
+    delete saved.authorizationProfile;
+  }
   const held = saved?.stage === 'prepared' && claim.hostDelivery, plan = held ? preparedRequest(saved, claim, sourceCapability.pins, request => planRequestHash(network, request)) : saved;
   if (!plan || (!held && !['handoff-issued', 'authorization-issued', 'verified'].includes(plan.stage)) || plan.nonce !== claim.nonce || plan.nativeAddress !== claim.nativeAddress
     || planRequestHash(network, plan) !== claim.requestHash) return null;
@@ -362,8 +376,8 @@ async function restoredRecord(network, source, plan, signedTransaction, signal) 
   return { lane, stage: 'broadcast-started', hash, nonce: plan.nonce, approved, signedTransaction, signatureDomain };
 }
 
-/** Finish a proven Agreement under its wallet lock using only the signed bytes in dispatch history. */
-export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check }) {
+/** Finish the authenticated CREATE under the wallet lock, rechecking the retained plan and signed bytes. */
+export async function settleClaimedAgreementCreate(config, intent, claim, { found, signal, now, check, saveClosed }) {
   const { network, journal, rpcUrl, sourceCapability } = config;
   const { plan, signedProjection, receipt } = claimedCreates.get(found);
   const { lane: laneFor, adapterJournal, exactPut } = planLane(config);
@@ -373,7 +387,9 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
     if (!retained || plan.planId !== claim.planId || canonicalize(retained.plan) !== canonicalize(plan)
       || JSON.stringify(retained.signedProjection) !== JSON.stringify(signedProjection)
       || (plan.stage === 'verified' && (plan.transactionHash !== hash || JSON.stringify(plan.authorizedTransaction) !== JSON.stringify(signedProjection)))) fail('journal-error', 'the claimed CREATE changed during readback');
-    const lane = await journal.get(key);
+    // Authenticate a released plan independently of any later wallet lane. Never write that lane back.
+    const released = plan.stage === 'prepared' && plan.retirement?.reason === 'host-closed-unused';
+    const lane = released ? null : await journal.get(key);
     check();
     if (lane != null && Object.hasOwn(lane, 'lane') && lane.lane !== expectedLane) fail('journal-error', 'the wallet lane differs from the included CREATE');
     const other = lane && lane.hash !== hash && /^[0-9a-f]{64}$/.test(lane.hash) && Number.isSafeInteger(lane.nonce) && lane.nonce >= 0;
@@ -389,6 +405,20 @@ export async function settleClaimedAgreementCreate(config, intent, claim, { foun
     await adapter.adoptWalletAuthorization({ planId: plan.planId, walletRecord: record, domain: keptSignatureDomain(record) });
     const adopted = staged.get(plan.planId);
     const anchorReceipt = await adapter.write({ ...intent, transactionHash: hash });
+    if (released) {
+      if (!claim.hostDeliveryId || claim.hostDeliveryId !== plan.retirement.mark?.deliveryId) fail('journal-error', 'the saved host release differs');
+      check();
+      const kept = saveClosed(anchorReceipt);
+      if (kept?.transactionRef?.value !== hash) fail('journal-error', 'the purchase did not retain the included CREATE');
+      if (canonicalize(kept) !== canonicalize(anchorReceipt)) {
+        if (await adapter.verifyReceipt({ ...intent, expectedWriter: plan.writer, receipt: kept }) !== 'valid') fail('journal-error', 'the saved CREATE receipt differs');
+        check();
+      }
+      const verified = staged.get(plan.planId);
+      delete verified.retirement;
+      await adapterJournal.put({ ...verified, anchorReceipt: kept });
+      return kept;
+    }
     const accepted = record.stage === 'broadcast-accepted' && !Object.hasOwn(record, 'lane')
       ? { ...record, lane: expectedLane }
       : { ...record, lane: expectedLane, stage: 'broadcast-accepted', anchorReceipt, observation: 'native-read-visible' };
@@ -714,14 +744,15 @@ export function createDemosSr2WalletBridge({ rpcUrl, network, journal, readAgree
   // Reads a claimed CREATE back from its retained plan alone: it never plans, asks the wallet or sends. A plan that is missing,
   // changed or not issued is indeterminate. `neverSigned` is the wallet's own proof: its row for this request is closed and no signed copy exists.
   // A prepared host request can be visible before the journal records its handoff.
-  async function observe(planId, raw, claim, check) {
+  async function observe(planId, raw, claim, check, saveClosed) {
     const input = snapshot(raw, fail);
     await retryUnproven();
     const plan = await adapter.retainedPlan(planId, input);
-    if (plan?.stage === 'prepared' && claim?.hostDelivery) {
+    if (claim?.hostDelivery && (plan?.stage === 'prepared' || (plan?.stage === 'handoff-issued' && claim.hostDeliveryId)
+      || (plan?.stage === 'denied-unsigned' && closedByHost(await adapterJournal.get(planId))))) {
       const config = { rpcUrl, network, journal, sourceCapability }, found = await readClaimedAgreementCreate(config, input, claim, { now });
       if (!found) return result('indeterminate', { code: 'agreement_delivery_unproven' });
-      const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check });
+      const receipt = await settleClaimedAgreementCreate(config, input, claim, { found, now, check, saveClosed });
       return result(visible, { plan: { ...plan, stage: 'verified', transactionHash: found.txHash }, artifact: input.artifact,
         receipt, signedProjection: claimedCreates.get(found).signedProjection });
     }

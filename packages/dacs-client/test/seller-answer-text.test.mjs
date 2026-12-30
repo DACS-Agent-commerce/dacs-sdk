@@ -328,3 +328,17 @@ test('stored commands use the retained reply and session lookups and resumes req
   }
   assert.deepEqual({ starts, sends }, { starts: 1, sends: 0 });
 });
+
+test('buyer and seller count the same escaped double marks in a new context challenge', async () => {
+  const { DACS_SELLER_HTTP_PATHS } = await import('@kynesyslabs/dacs/wire');
+  const { checkRequestText } = await import('../../dacs-seller/src/dacs/request-text.mjs');
+  // Each U+0344 contributes two marks. Keep the escapes on the wire and check both decoded views.
+  const path = DACS_SELLER_HTTP_PATHS.contextChallenge;
+  const challenge = extra => Buffer.from('{"scope":{"listingId":"item' + '\\u0344'.repeat(15) + extra + '"}}');
+  const acceptRequest = rawBody => checkRequestText({ path, rawBody, body: JSON.parse(rawBody) });
+  const allowed = challenge(''), over = challenge('\\u0315');
+  acceptRequest(allowed);
+  checkSellerAnswer(allowed);
+  assert.throws(() => acceptRequest(over), { code });
+  assert.throws(() => checkSellerAnswer(over), { code });
+});

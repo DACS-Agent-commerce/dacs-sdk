@@ -235,11 +235,13 @@ for (const fault of ['lists the signed hash', 'never answers']) test(`an asked c
   node.blocks.length = 0;
 
   const deadline = new AbortController(), { timeout } = AbortSignal;
+  let blocked;
   if (fault === 'never answers') {
     t.mock.method(AbortSignal, 'timeout', ms => ms === 30_000 ? deadline.signal : timeout(ms));
     chain.source.fetchImpl = (url, options) => {
       const { message, data } = JSON.parse(options.body).params[0];
       if (message !== 'getBlockByNumber' || data.blockNumber !== 106) return source.fetchImpl(url, options);
+      blocked = options.signal;
       setImmediate(() => deadline.abort(new DOMException('proof deadline', 'TimeoutError')));
       return new Promise(() => {});
     };
@@ -249,8 +251,11 @@ for (const fault of ['lists the signed hash', 'never answers']) test(`an asked c
   });
   const held = await Promise.race([check(), overdue]);
   assert.deepEqual([held.reason, held.outcome, held.numberUsed], ['chain-unproven', undefined, undefined]);
-  if (fault === 'never answers') assert.equal(deadline.signal.aborted, true);
-  else assert.ok(node.blocks.some(read => read.number === 106));
+  if (fault === 'never answers') {
+    assert.equal(deadline.signal.aborted, true);
+    assert.equal(blocked.aborted, true);
+    assert.equal(blocked.reason, deadline.signal.reason);
+  } else assert.ok(node.blocks.some(read => read.number === 106));
 
   t.mock.restoreAll();
   chain.source.fetchImpl = source.fetchImpl;

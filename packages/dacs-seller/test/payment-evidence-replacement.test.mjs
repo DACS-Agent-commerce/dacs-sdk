@@ -563,22 +563,22 @@ const ONE_SIGNED = { signatures: 1, sends: 1, records: 0, deliveries: 0 };
 const HELD = 'wallet_journal_conflict', THREE_SIGNED = { signatures: 3, sends: 3, records: 0, deliveries: 0 }, DELIVERED = { signatures: 4, sends: 4, records: 1, deliveries: 1 };
 
 /**
- * A seller whose order had its record replaced twice, with the third one over too: still live, or ended when `live` is false. Other writes
+ * A seller with `copies` signed records, the last one over too, still live or ended when `live` is false. Other writes
  * took the numbers of the first `used` records. `claim(atAsk)` is one payment claim, with the agent's own reads around the journal's and
  * `atAsk()` run while the operator is asked. It resolves `{ answer, ms, afterAskMs }`: how long it ran, and how long after the operator's
  * answer (null when the operator was not asked).
  */
-async function slowClaims(t, { live = true, used = 0, legacy = false }) {
+async function slowClaims(t, { live = true, used = 0, legacy = false, copies = 3 }) {
   const s = await evidenceSeller(t, { readTimeoutMs: WALLET_READ_MS }), node = slowNode(t, s, SLOW_READ_MS);
   const runPaymentClaim = createPaymentAskTurns({ keepMs: LEASE_MS, monotonic: () => node.now });
   drops(s.chain);
-  for (let signed = 1; signed <= 3; signed += 1) {
+  for (let signed = 1; signed <= copies; signed += 1) {
     await s.ask();
     await closeAndAdvance(s);
-    if (signed <= used || (signed === 3 && !live)) await s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt: { outcome: 'sent', answer: s.order('a').answer } });
+    if (signed <= used || (signed === copies && !live)) await s.journal.reconcilePaymentEvidence({ ...evidenceOf('a'), attempt: { outcome: 'sent', answer: s.order('a').answer } });
     if (signed <= used) s.chain.spend();
   }
-  assert.deepEqual(s.counts(), THREE_SIGNED);
+  assert.deepEqual(s.counts(), { signatures: copies, sends: copies, records: 0, deliveries: 0 });
   if (legacy) {
     // All three rows ended. With today's saved proofs the short hash checks
     // fit at 1.4 s per read. An older journal has to prove each window again.
@@ -657,6 +657,23 @@ for (const [third, live, refusal] of [['live', true, HELD], ['ended', false, HEL
     assert.deepEqual([lapsedAttempts(wire, operation), s.counts()], [0, DELIVERED]);
   });
 }
+
+test('two saved records at 2.1 s per read hold before approval and a faster retry delivers once', async t => {
+  const { s, node, claim } = await slowClaims(t, { copies: 2 });
+  const held = s.counts(), asks = s.approval.prepared.length;
+  node.readMs = 3_000;
+  assert.equal((await claim()).answer, HELD);
+  await s.restart();
+  node.readMs = 2_100;
+  const slow = await claim();
+  assert.deepEqual([slow.answer, slow.afterAskMs, s.approval.prepared.length, s.counts()], [HELD, null, asks, held]);
+  node.readMs = SLOWER_READ_MS;
+  const retry = await claim();
+  assert.equal(retry.answer, 'submitted');
+  assert.ok(retry.afterAskMs > 0 && retry.afterAskMs <= ASK_MARGIN_MS);
+  assert.equal((await claim()).answer, 'recorded');
+  assert.deepEqual(s.counts(), { signatures: 3, sends: 3, records: 1, deliveries: 1 });
+});
 
 test('with three saved proofs a held claim can deliver at 1.4 s per read', async (t) => {
   const { s, node, claim } = await slowClaims(t, { live: false });

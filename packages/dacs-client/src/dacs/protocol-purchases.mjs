@@ -30,6 +30,7 @@ import { CLOSED_BEFORE_SIGNING, isDevnetAgreementTransport, DEVNET_AGREEMENT_KIN
 import { NOT_AUTHORIZED, PAYMENT_SIGN_MIN_LEFT_MS, approvalDate, paymentSignTooShortMessage } from '../wallet/approval-hold.mjs';
 import { boundJournalId, journalHolders } from '../wallet/journal-identity.mjs';
 import { ownWalletDelivery } from './own-wallet-delivery.mjs';
+import { readClosedDelivery } from './agreement-delivery-mark.mjs';
 import { NotWiredError, OperationError, requestHashOf } from '../client-errors.mjs';
 import { verifyDemosSignature, claimForAddress, decodeSignature } from '../signatures.mjs';
 import { attachIdentityPresentation, buildUnsignedIdentityBundle } from './listing.mjs';
@@ -45,8 +46,8 @@ import { registerIssuanceReader, readForPayment } from './purchase-issuance.mjs'
 import { registerAgreementSettlement } from './retained-agreement.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { TOO_LATE_FOR_AGREEMENT, createAgreementCreateClaim, createReadbackDue, endedCreateHelp, failedCreateHelp } from './agreement-create-claim.mjs';
-import { missingDelivery } from './prepared-create-end.mjs';
-import { createDemosSr2WalletBridge, createPathOf, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
+import { missingDelivery, pendingDelivery } from './prepared-create-end.mjs';
+import { createDemosSr2WalletBridge, createPathOf, pendingClosedPlan, preparedAgreementPlans, readClaimedAgreementCreate, retireUnsentAgreementCreate, DemosSr2BridgeError, PAID_WRITE_NOT_ISSUED_CODES, SR2_WALLET_KIND } from './demos-sr2-wallet-bridge.mjs';
 import { DemosSr2Error, DENIED_UNSIGNED, isDemosSr2Contradiction } from './demos-sr2-adapter.mjs';
 import {
   agreementTerms,
@@ -1336,6 +1337,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     if (!p.sessionCommandCapability || !p.sessionDelegation?.signature) throw new OperationError('invalid_state', `this purchase has no saved seller capability; ${paymentSoFar(operation, 'nothing was sent')}`);
     if (restoreResumeSuspension(holder)) throw withheldPaymentError();
     const paid = {}, { client, requestRecords } = delegatedClientOf(holder, selection, paid), pipe = { holder, client, requestRecords, failures: commandFailures() };
+    const checkPayment = async () => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); };
     const send = (route) => contextCommand(pipe, route), effect = (route, payload) => effectCommand(pipe, route, payload);
     const { commitments, payments, bundleRequest, bundleCountersignature, bundleBuyerCopy } = DACS_SELLER_HTTP_PATHS;
     return { origin: new URL(selection.endpoint).origin, contextChallenge: () => send(DACS_SELLER_HTTP_PATHS.contextChallenge), request: send,
@@ -1347,7 +1349,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
           : runCommand(pipe, admitCommand(pipe, DACS_SELLER_HTTP_PATHS.state, { transportIdentity }));
       },
       commit: (jobId, { signedProjection } = {}) => effect(commitments, { jobId, ...(signedProjection === undefined ? {} : { signedProjectionText: JSON.stringify(signedProjection) }) }), // P303B02B-AMEND-1216 A1: preserve the signed CREATE bytes.
-      submitPayment: async (body) => { await assertPaymentCommitment(holder.get()); paid.txHash = await readPaidAgain(holder.get()); return paymentCommand(pipe, payments, body); },
+      submitPayment: async (body) => { await checkPayment(); return paymentCommand({ ...pipe, checkPayment }, payments, body); },
       bundleRequest: (jobId) => bundleCommand(pipe, bundleRequest, { jobId }),
       countersign: (jobId, buyerSignature) => bundleCommand(pipe, bundleCountersignature, { jobId, buyerSignature }),
       confirmBuyerCopy: async (jobId) => runCommand(pipe, admitCommand(pipe, bundleBuyerCopy, { jobId })),
@@ -1411,6 +1413,16 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       lateReports.add(id);
       try {
         const answer = await reportLate(pipe, payload, timeoutMs ?? sellerRequestTimeoutMs, selected, { now, minimum: SELLER_TIMEOUT_MIN_MS, paymentOpen, admit: () => admitCommand(pipe, route, payload, { late: true }),
+          reload: async () => {
+            const seen = pipe.holder.get(), row = ops.get(seen.accountId, id);
+            if (!row || !sameProgress(seen, row) || revisionOf(row) !== revisionOf(seen)
+              || !sessionEnded(row.state.protocol) || row.state.protocol.transfer?.txHash !== payload.txHash) throw new StaleRequestRecords(seen);
+            pipe.holder.set(row);
+            pipe.requestRecords.assertNotStopped(DACS_SELLER_SESSION_PATHS.commands, route, true);
+            assertBuyerAccess(row.terms.buyer.wallet, row);
+            assertStoredBinding(row);
+            await pipe.checkPayment();
+          },
           remember: (paymentProgress) => pipe.holder.set(save(pipe.holder.get(), { paymentProgress }, { event: 'protocol_payment_progress' })),
           rebase: (_patch, time) => pipe.holder.set(save(pipe.holder.get(), (base) => rebaseLatePayment(base, payload, time), { event: 'protocol_payment_progress' })) });
         if (late && !paymentOpen(answer)) pipe.holder.set(saveHandoffEntry(pipe.holder.get(), late[0], { ...late[1], lateReported: true }, { sellerSuspension: undefined }, 'protocol_seller_resume_reported'));
@@ -1887,9 +1899,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   const noteLost = (operation, step, outcome, reason, { written, data, causeCode, dispatched } = {}) => {
     try { ops.record(operation.id, `protocol_${step}`, { ...recordedAttempt(outcome, reason, written, causeCode, dispatched), ...data }); } catch { /* the caller's error stands */ }
   };
-  // data: extra event fields only; the protocol attempt view is unchanged.
+  // Only the unsigned late report hint also belongs in the saved attempt.
   const note = (operation, step, outcome, reason, patch = {}, { data, written, causeCode, dispatched, ...options } = {}) => {
     const recorded = recordedAttempt(outcome, reason, written, causeCode, dispatched);
+    if (step === 'native-evidence' && data?.retryLateReport) recorded.retryLateReport = data.retryLateReport;
     try {
       return save(operation, patch, { event: `protocol_${step}`, data: { ...recorded, ...data }, attempt: { at: new Date(now()).toISOString(), step, ...recorded }, ...options });
     } catch (error) {
@@ -2591,53 +2604,65 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     const agreementHash = planned?.plan?.agreementHash, intent = protocol?.walletAnchor;
     const events = ops.history(operation.id).filter(e => e.type === ANCHOR_INTENT || e.type === ANCHOR_NOT_ISSUED);
     const last = events.at(-1), recorded = last?.type === ANCHOR_NOT_ISSUED;
+    const hostDeliveryId = recorded ? last.data?.hostDeliveryId : undefined;
     if (!agreementHash || planned.anchorAddress !== logicalAddress || !events.length
       || events.some(e => e.data?.logicalAddress !== logicalAddress || e.data.agreementHash !== agreementHash)
-      || (recorded ? intent !== null : intent?.logicalAddress !== logicalAddress || intent.receiptContentHash !== agreementHash)) {
+      || (recorded && !hostDeliveryId ? intent !== null : intent?.logicalAddress !== logicalAddress || intent.receiptContentHash !== agreementHash)) {
       throw new OperationError('agreement_anchor_unproven', 'the stored wallet intent and anchor history do not establish this Agreement');
     }
     // `unfetched`: the event was saved on the host's record, which a retry whose plan is still open reads again.
     const savedReason = recorded && last.data.reason;
     return { writer: buyerClaim(operation), logicalAddress, agreementHash, recorded, savedReason, hostClaim: createClaim.hostClaimOf(operation),
-      ownClosed: savedReason === 'handoff-never-signed', unfetched: ['request-not-fetched', 'handoff-never-signed'].includes(savedReason) };
+      hostDeliveryId, ownClosed: savedReason === 'handoff-never-signed' && !hostDeliveryId, unfetched: ['request-not-fetched', 'handoff-never-signed'].includes(savedReason) };
   }
 
   // Passes only when the host's record, read in this transaction, says the request of this ended purchase never left the host, or that it
   // was fetched and retired: never signed, with no signature possible any more. For a retired one it returns `confirmed`, whether the
   // wallet journal and the chain agreed. With `closed`, the wallet's own closed row is the proof, unless the host retired this request.
-  function assertRequestUnfetched({ accountId, id }, requestHash, confirmed, closed, prepared) {
+  function assertRequestUnfetched(operation, requestHash, confirmed, closed, prepared, plan) {
+    const { accountId, id } = operation;
     let record, cause;
     try { record = readAgreementDelivery({ accountId, operationId: id }); } catch (error) { cause = error; }
     if (typeof record?.then === 'function') Promise.resolve(record).catch(() => {});
     const delivery = hasExactly(record, DELIVERY_RECORD_NAMES) && record.complete === true && record.operationId === id ? record.delivery : undefined;
     const matches = hasExactly(delivery, DELIVERY_NAMES);
     if (matches && delivery.state === 'retired' && delivery.requestHash === requestHash) return confirmed;
+    if (!matches && !closed && !confirmed) {
+      const mark = readClosedDelivery(record, operation, createClaim.hostClaimOf(operation), plan, requestHash, sourceCapability.pins);
+      if (mark) return mark;
+    }
     if (!confirmed && closed) return true;
-    if (matches && delivery.state === 'claimed') throw new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host');
+    if (matches && delivery.state === 'claimed') throw pendingDelivery(new OperationError('agreement_handoff_issued', 'the Agreement request was fetched from the host'));
     if (confirmed || !matches || !(prepared || ['issued']).includes(delivery.state) || delivery.requestHash !== requestHash) {
-      throw new OperationError('agreement_delivery_unproven', prepared ? missingDelivery(matches || delivery === null ? delivery : undefined, requestHash) : 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause });
+      throw pendingDelivery(new OperationError('agreement_delivery_unproven', prepared ? missingDelivery(matches || delivery === null ? delivery : undefined, requestHash) : 'the host\'s delivery record does not prove that this Agreement request was never fetched or never signed', undefined, { cause }));
     }
   }
 
   // Recheck delivery and any wallet proof in the saving transaction. `prepared` lists acceptable states for a marked claim.
-  function recordMissingAnchor(current, proof, requestHash, refused, confirmed = false, called = false, prepared = false) {
+  function recordMissingAnchor(current, proof, requestHash, refused, confirmed = false, called = false, prepared = false, plan, checked) {
     assertPurchaseOpen();
     if (proof.recorded && !proof.unfetched && requestHash === undefined) return undefined;
     return transaction(db, () => {
       assertPurchaseOpen();
       const latest = ops.get(current.accountId, current.id);
       if (!latest) throw new OperationError('not_found', 'purchase not found for this account');
-      const { recorded, savedReason, logicalAddress, agreementHash, writer, hostClaim } = unsentAnchorProof(latest);
+      const { recorded, savedReason, logicalAddress, agreementHash, writer, hostClaim, hostDeliveryId } = unsentAnchorProof(latest);
       if (logicalAddress !== proof.logicalAddress || agreementHash !== proof.agreementHash || writer !== proof.writer || (prepared && hostClaim?.requestHash !== requestHash)) {
         throw new OperationError('agreement_anchor_unproven', 'the stored Agreement changed before retirement');
       }
-      const answer = called ? Boolean(readAgreementDelivery) && ownWalletDelivery(readAgreementDelivery, latest, requestHash) : requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed, refused, prepared);
+      const answer = called ? Boolean(readAgreementDelivery) && ownWalletDelivery(readAgreementDelivery, latest, requestHash) : requestHash === undefined ? refused : assertRequestUnfetched(latest, requestHash, confirmed, refused, prepared, plan);
+      if (checked && (!answer?.deliveryId || canonicalize(answer) !== canonicalize(checked))) {
+        throw pendingDelivery(new OperationError('agreement_delivery_unproven', 'The host changed its answer during the storage read.'));
+      }
       if (typeof called === 'function' && (!answer || !called())) return false;
       if (requestHash !== undefined && answer === false) return false;
       const reason = called && !refused ? 'key-call-ended' : answer ? 'handoff-never-signed' : requestHash === undefined ? 'handoff-not-issued' : 'request-not-fetched';
-      if (recorded && savedReason !== reason) throw new OperationError('agreement_anchor_unproven', 'The saved Agreement outcome needs its matching proof.');
+      if (recorded && (savedReason !== reason || hostDeliveryId !== answer?.deliveryId)) throw new OperationError('agreement_anchor_unproven', 'The saved Agreement outcome needs its matching proof.');
+      // The first pass asks for the storage read. Keep this claimed intent available for passive readback even after closure.
+      if (answer?.deliveryId && !checked) return answer;
       if (called && !confirmed) return answer;
-      if (!recorded) save(latest, { walletAnchor: null }, { event: ANCHOR_NOT_ISSUED, data: { logicalAddress, agreementHash, reason } });
+      if (!recorded) save(latest, checked ? {} : { walletAnchor: null }, { event: ANCHOR_NOT_ISSUED,
+        data: { logicalAddress, agreementHash, reason, ...(checked && { hostDeliveryId: checked.deliveryId }) } });
       return true;
     });
   }
@@ -2679,7 +2704,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
 
   // The rejection is final. A retry can still finish its unsigned handoff proof.
   async function retryRejectedAgreement(operation) {
-    if (operation.status !== 'agreement_rejected' || !walletAvailable || !createReadbackDue(operation)) return;
+    if (operation.status !== 'agreement_rejected' || !walletAvailable || !createReadbackDue(operation) || operation.state.protocol.walletAnchorReceipt) return;
     assertPurchaseOpen();
     const claim = createClaim.soleClaimOf(operation);
     if (!claim || !(await preparedAgreementPlans(walletConfig, buyerClaim(operation))).some(plan =>
@@ -2740,7 +2765,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     return continueWalletAgreement(current, createFeeCeilingOs);
   }
 
-  const createClaim = createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
+  const createClaim = createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, unsentAnchorProof, now, withAttempt, pins: sourceCapability?.pins, isStopped: () => stopRefuses({ assert: assertPurchaseOpen }),
     isSuspended: (row) => Boolean(row?.state?.protocol?.sellerSuspension), isTooLate: tooLateForAgreement, isEnded: (row) => ENDED_STATUSES.has(row.status), sameProgress, nextProgress: (row) => ({ revision: revisionOf(row) + 1, progressGeneration: progressGenerationOf(row) + 1 }), bridgeFor: bridgeOf,
     preparedPlans: (writer) => preparedAgreementPlans(walletConfig, writer),
     // The running submission holds its own purchase's Agreement lock already.
@@ -2750,7 +2775,10 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
   async function readBackOnly(operation) {
     const withdrawn = operation.status === 'agreement_pending' && operation.state?.protocol?.walletAnchorClaimed === true
       && db.prepare('SELECT withdrawn_at FROM operations WHERE id = ?').get(operation.id).withdrawn_at !== null;
-    if (createReadbackDue(operation, withdrawn)) return createClaim.readBackClosed(operation, withdrawn);
+    if (createReadbackDue(operation, withdrawn)) {
+      if (operation.state.protocol.walletAnchorReceipt && !await pendingClosedPlan(walletConfig, createClaim.readbackClaimOf(operation))) return operation;
+      return createClaim.readBackClosed(operation, withdrawn);
+    }
     return withdrawn ? operation : createClaim.readBackPrepared(operation, intentFits, note);
   }
 
@@ -3246,7 +3274,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
       // An Agreement readback that is not a definite rejection is indeterminate.
       if (holding && !(error?.code === 'agreement_unverified' && error.readbackDisposition === 'rejected' && error.readbackAuthenticated === true)) return keepVerified(`the Agreement did not read back (${why.slice(0, 120)})`);
       // Only the plugin's own codes are recorded (e.g. agreement_unverified); a seller refusal's code is seller-chosen.
-      const recorded = error instanceof OperationError ? { code: error.code } : sellerFailureCause(error.causeCode) ? sellerFailureAttempt(error) : undefined;
+      const recorded = error instanceof OperationError ? { code: error.code, ...(error.retryLateReport ? { retryLateReport: error.retryLateReport } : {}) } : sellerFailureCause(error.causeCode) ? sellerFailureAttempt(error) : undefined;
       return settle('native-evidence', 'held', asking ? paidText(operation.state.protocol, why) : paidHeldText(why), { stage: unavailableStage(), delivery: null, ...marked }, null, recorded);
     }
     if (holding && !['delivery-ready', 'delivered'].includes(answer?.delivery?.status)) return asking ? withoutSeller('the seller answer carries no delivery-ready pointer') : keepVerified('the retained answer carries no delivery-ready pointer');
@@ -3507,7 +3535,7 @@ export function createProtocolPurchases({ db, ops, coordinates, dacsProtocol, fe
     readClaimedCreate: async (operation, { signal } = {}) => {
       if (!sourceCapability || !isOfflineWalletAgreement(operation)) return null;
       if (!buyerAccess) assertBuyerAccess(operation.terms.buyer.wallet, operation);
-      const claim = createClaim.soleClaimOf(operation), { terms, state: { protocol } } = operation, { pins } = sourceCapability;
+      const claim = createClaim.readbackClaimOf(operation), { terms, state: { protocol } } = operation, { pins } = sourceCapability;
       if (!claim || !intentFits(operation, protocol.walletAnchor) || !sourceTerms(operation) || terms.network !== pins.network
         || terms.domain?.mode !== 'public-chain-read' || terms.domain.chainIdentity !== pins.chainIdentity) return null;
       const { walletAnchor: intent, agreement, commitment, walletAnchorReceipt } = protocol;

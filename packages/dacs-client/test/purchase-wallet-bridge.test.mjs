@@ -52,6 +52,7 @@ const { buildCountingSigns, inPlainPass, keystoreDir, keystoreWorld } = await im
 const { agreementRequestHash, PAID_WRITE_FEE_CEILING_OS } = await import('../src/index.mjs');
 const { bindRequestFeeCeiling, requestFeeCeilingOf } = await import('../src/wallet/signed-write-fees.mjs');
 const { createEffectHistory, nativeWalletLaneKey } = await import('../src/wallet/effect-history.mjs');
+const { withCheckedOperationHistory } = await import('../src/wallet/effect-history-public.mjs');
 const { OPERATOR_CLOSING } = await import('../src/devnet-demo/operator-approval.mjs');
 const { DEVNET_DELIVERY_POLICY } = await import('../src/wallet/devnet-native-transport.mjs');
 
@@ -1224,6 +1225,75 @@ test('a second process retires a cancelled direct request and the first cannot u
   const wallet = p.w.session.walletFactory({ anchorJournal: createWalletLaneView({ journal: p.w.journal }) });
   assert.equal((await wallet.request(request)).error.code, 'paid_approval_used');
   assert.deepEqual([await keyRow(p), countsOf(p)], [closedRow(requestHashOf(request)), NONE]);
+});
+
+// The wallet approves 1 and the SDK finalizes with 2. Leave the node at the fee the SDK just cached.
+function raiseNetworkFee({ w, reads }) {
+  let fee = 0;
+  const reset = insteadOf(w, 'getNetworkParameters', () => reply(ok({ networkFee: ++fee, rpcFee: 0, additionalFee: 0 })));
+  return () => { reset(); reads.networkFee = fee; };
+}
+
+for (const code of ['upstream_unavailable', 'stale_plan', 'payload_mismatch', 'network_binding_required', 'network_binding_unavailable']) {
+  test(`a purchase retries the unsigned proof after ${code} and only its successor sends`, async t => {
+    const world = await walletWorld(t), { w } = world;
+    let restore, answer;
+    function refuse() {
+      if (code.startsWith('network_binding_')) {
+        const fence = t.mock.method(w.owner, 'acquireConnectionFence', async () => { throw Object.assign(new Error('TEST binding'), { code }); });
+        return () => fence.mock.restore();
+      }
+      if (code === 'stale_plan') return insteadOf(w, 'getAddressNonce', () => reply(ok(1)));
+      if (code === 'payload_mismatch') return raiseNetworkFee(world);
+      return insteadOf(w, 'getNetworkParameters', noAnswer);
+    }
+    const p = await endablePurchase(t, world, { unpaid: true, sending: { respond: async send => {
+      const reset = refuse();
+      try { answer = await send(); } finally { reset(); }
+      restore = insteadOf(w, 'searchStoragePrograms', noAnswer);
+      return answer;
+    } } });
+    await p.submit();
+    assert.equal(answer.error.code, code);
+    const hash = requestHashOf(p.operation.requests[0]);
+    assert.deepEqual([p.purchase.get().status, (await p.plan()).stage, (await keyRow(p)).stage, countsOf(p)],
+      ['agreement_pending', 'handoff-issued', 'request-taken', NONE]);
+    restore();
+    await p.submit();
+    assert.deepEqual([p.purchase.get().status, (await p.plan()).retirement?.reason, await keyRow(p), p.operation.requests.length, countsOf(p)],
+      ['agreement_rejected', 'refused-before-signature', closedRow(hash), 1, NONE]);
+    const next = await endablePurchase(t, world, { jobId: SECOND_JOB, unpaid: true, store: p.purchase.share });
+    await next.submit();
+    assert.deepEqual([next.operation.requests.length, countsOf(next)], [1, ONE_SEND]);
+  });
+}
+
+test('when the fee falls back the wallet refuses another purchase until the SDK refreshes its fee', async t => {
+  const world = await walletWorld(t);
+  let now = Date.now(), answer;
+  t.mock.method(Date, 'now', () => now);
+  const p = await endablePurchase(t, world, { unpaid: true, sending: { respond: async send => {
+    const reset = raiseNetworkFee(world);
+    try { return await send(); } finally { reset(); }
+  } } });
+  await p.submit();
+  assert.match(attemptReason(p), /payload_mismatch/);
+  const store = p.purchase.share;
+  world.reads.networkFee = 1;
+  // The SDK reuses the signing fee for 30 seconds from its read, even across purchases.
+  now += 29_999;
+  const next = await endablePurchase(t, world, { jobId: SECOND_JOB, unpaid: true, store,
+    sending: { respond: async send => { answer = await send(); return answer; } } });
+  await next.submit();
+  assert.equal(answer.error.code, 'payload_mismatch');
+  assert.match(attemptReason(next), /payload_mismatch/);
+  assert.deepEqual([next.purchase.get().status, await keyRow(next), countsOf(next)],
+    ['agreement_rejected', closedRow(requestHashOf(next.operation.requests[0])), NONE]);
+  now++;
+  await assert.rejects(next.submit(), { code: 'invalid_state' });
+  const fresh = await endablePurchase(t, world, { jobId: THIRD_JOB, unpaid: true, store });
+  await fresh.submit();
+  assert.deepEqual([p.operation.requests.length, next.operation.requests.length, fresh.operation.requests.length, countsOf(fresh)], [1, 1, 1, ONE_SEND]);
 });
 
 test('a purchase whose refused CREATE the node could not prove ends, and frees its wallet, once the node answers', async t => {
@@ -3024,6 +3094,51 @@ test('a keyless purchase reader requires a readable uncalled request and exclusi
   for (const read of [undefined, p.host.claimed, p.host.neverFetched]) {
     await p.refused('agreement_handoff_issued', hostedRetire(t, p, read, { ...p.config, sourceCapability }));
   }
+});
+
+test('after a stop at request-taken the keyless reader proves the purchase claim and the next Agreement sends once', async t => {
+  const world = await walletWorld(t), { w } = world, put = w.journal.put;
+  const p = await endablePurchase(t, world, { unpaid: true });
+  const stop = t.mock.method(w.journal, 'put', async (key, row) => {
+    await put(key, row);
+    if (row.stage === 'request-taken') throw new DurableWalletJournalError('journal-error', 'TEST stopped after take');
+  });
+  try { await p.submit(); } finally { stop.mock.restore(); }
+  const plan = await p.plan(), row = await keyRow(p), [request] = p.operation.requests;
+  const requestHash = requestHashOf(request), { operationId } = p.request;
+  assert.deepEqual([plan.stage, row.stage, row.requestHash, countsOf(p)], ['handoff-issued', 'request-taken', requestHash, NONE]);
+  assert.equal((await p.cancel()).cancelled, true);
+  const { db, path, op } = p.purchase.share, lane = nativeWalletLaneKey(w.session.transport.pins, plan.owner);
+  const expected = { ...p.request, walletJournalId: w.journal.journalId, network: p.config.network, wallet: plan.owner,
+    nonce: plan.nonce, logicalAddress: plan.logicalAddress, requestHash, originalRequestHash: sha256Hex(canonicalize(request)) };
+  db.close();
+  await w.close();
+
+  const share = { ...openPurchase(t, path), op };
+  const journal = openDurableWalletJournal({ path: w.path, mode: 'open' });
+  t.after(() => journal.close());
+  const key = keyRowKey(p, plan), before = await journal.entries();
+  const proof = await withCheckedOperationHistory({ journal, lane, operationId }, async history => {
+    assert.equal(await history.readTakenAgreement({ ...expected, originalRequestHash: OTHER_HASH }), null);
+    return history.readTakenAgreement(expected);
+  });
+  assert.deepEqual(proof, { ...expected, stage: 'request-taken', keyMarked: false });
+  assert.deepEqual(await journal.entries(), before);
+  const retiredPlan = await retiredTake(journal, plan, row.requestId);
+  const retire = await exclusiveRetirement(t, p, proof.requestHash, journal, share);
+  for (let attempt = 0; attempt < 2; attempt++) assert.deepEqual(await retire(), retired);
+  assert.deepEqual([await journal.get(key), await journal.get(planKey(plan)), countsOf(p)], [closedRow(requestHash), retiredPlan, NONE]);
+  assert.deepEqual(droppedIntents(share, op), ['handoff-never-signed']);
+  journal.close();
+
+  const nextWallet = await finalizedWorld(t, { path: w.path, node: w.node });
+  const counts = await buildCountingSigns(t, nextWallet);
+  const next = await endablePurchase(t, { w: nextWallet, counts, walletAgreement: agreementConfiguration(nextWallet) },
+    { unpaid: true, jobId: SECOND_JOB, store: share });
+  await next.submit();
+  await next.submit();
+  assert.deepEqual([next.operation.requests.length, countsOf(next), (await next.plan()).stage], [1, ONE_SEND, 'verified']);
+  assert.deepEqual(await nextWallet.journal.get(key), closedRow(requestHash));
 });
 
 test('a process killed between the handoff and the key call leaves a wallet that can be freed', async t => {

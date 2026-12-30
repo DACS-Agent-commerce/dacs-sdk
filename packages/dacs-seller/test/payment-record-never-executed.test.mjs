@@ -139,6 +139,42 @@ test('a permanently dropped payment record is replaced once after closing, resta
   assert.notEqual(chain.broadcasts[1].hash, first);
   assert.deepEqual(seller.records(), [chain.broadcasts[1].hash]);
 });
+
+test('a dropped payment record still named in wallet history holds the paid order across restart', async t => {
+  setPurchaseAdmission('testnet-tp1');
+  t.after(() => setPurchaseAdmission('held'));
+  const seller = await evidenceSeller(t), { chain } = seller;
+  const closing = closeAt(FIRST_BLOCK);
+  let at = Date.now(), searches = 0;
+  t.mock.method(Date, 'now', () => at);
+  drop(chain);
+  assert.equal(await seller.ask(), 'submitted');
+  const { hash } = chain.broadcasts[0];
+  chain.onBroadcast = () => {};
+  chain.reply = (message, data) => {
+    if (message === 'getTransactionStatus' && data.hash === hash)
+      return { result: 200, response: { state: 'dropped' }, extra: null, require_reply: false };
+    if (message === 'getTransactionHistory') {
+      searches++;
+      return { result: 200, response: [{ hash, status: 'dropped' }], extra: null, require_reply: false };
+    }
+  };
+  chain.head = closing;
+  at += 25 * 60 * 60_000;
+  await seller.ask();
+  assert.equal((await seller.wallet.reservation()).active.signed.closed.block.number, closing);
+  chain.head = overAt(closing);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const before = searches;
+    at += 25 * 60 * 60_000;
+    await seller.ask();
+    assert.ok(searches > before);
+    assert.deepEqual(seller.counts(), { signatures: 1, sends: 1, records: 0, deliveries: 0 });
+    assert.equal(chain.broadcasts[0].hash, hash);
+    if (!attempt) await seller.restart();
+  }
+});
+
 const fail = (chain) => { chain.onBroadcast = () => 'fails'; chain.failedState = 'failed'; };
 const WAYS = [
   { title: 'was refused at its confirmation', fault: refuseFirstRecord, bounded: refuse, sends: 0 },

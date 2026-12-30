@@ -539,13 +539,13 @@ test('native approval returns a permit only if writes stay enabled through the r
     release.resolve(Response.json(networkInfo(w.node)));
     if (stopAt === 'never') {
       const permit = await pending;
-      assert.equal(reads, 2);
+      assert.equal(reads, 3);
       const sent = await sendInPass(w, view, request, { paidApproval: permit });
       assert.equal(sent.success, true, JSON.stringify(sent));
       assert.deepEqual(countsOf(w), ONE_SEND);
     } else {
       await assert.rejects(pending, hasCode('writes_stopped'));
-      assert.equal(reads, stopAt === 'approval' ? 1 : 2);
+      assert.equal(reads, stopAt === 'approval' ? 1 : 3);
       assert.deepEqual(marks(w), { keys: 0, signed: 0, effects: 0, broadcasts: 0 });
     }
     assert.deepEqual(asked, ['1']);
@@ -1008,29 +1008,29 @@ test('signature domain changing between enter check and provider read refuses pa
   const inactiveDomain = () => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: false } }, chainId: 1, nodeVersion: { version: '0.9.8' } });
   const activeDomain = chainId => ({ forks: { osDenomination: { activated: true }, signatureDomain: { activated: true, activationHeight: 0 } }, chainId, nodeVersion: { version: '0.9.8' } });
 
-  // 1. Native payment: prepare (read 1), the check before the permit (read 2) and enter (read 3) see inactive; provider's read (read 4+) sees active.
+  // 1. Native payment: prepare (read 1), the check before the permit (reads 2 and 3) and enter (read 4) see inactive; provider's read (read 5+) sees active.
   {
     const w = await paidWorld(t);
     let infoReads = 0;
     w.node.intercept = row => {
       if (row.body?.params?.[0]?.message !== 'getNetworkInfo') return null;
       infoReads += 1;
-      return jsonReply(ok(infoReads <= 3 ? inactiveDomain() : activeDomain(7)));
+      return jsonReply(ok(infoReads <= 4 ? inactiveDomain() : activeDomain(7)));
     };
     const request = w.request();
     const { permit } = await permitFor(w.session.wallet, request);
-    assert.equal(infoReads, 2, 'preparePaidWrite and authorizePaidWrite performed one getNetworkInfo read each');
+    assert.equal(infoReads, 3, 'preparePaidWrite performed one getNetworkInfo read and authorizePaidWrite two');
     const refused = await sendInPass(w, w.session.wallet, request, { paidApproval: permit });
     assert.equal(refused.success, false, `payment: ${JSON.stringify(refused)}`);
     assert.equal(refused.error?.code, 'paid_approval_mismatch', `payment: ${JSON.stringify(refused)}`);
     assert.equal(w.counts.inSign, 0, 'payment: 0 signatures');
     assert.equal(w.effects().length, 0, 'payment: 0 execute calls');
     assert.equal(w.node.broadcasts.length, 0, 'payment: 0 broadcasts');
-    assert.ok(infoReads >= 4, 'provider read getNetworkInfo after enter');
+    assert.ok(infoReads >= 5, 'provider read getNetworkInfo after enter');
   }
 
-  // 2. Storage CREATE through the bridge: bridge pre-check (read 1), prepare (read 2), the check before the permit (read 3) and enter (read 4) see inactive;
-  //    provider's read (read 5+) sees active. Must refuse paid_approval_mismatch with 0 signatures and retire the handoff.
+  // 2. Storage CREATE through the bridge: bridge pre-check (read 1), prepare (read 2), the check before the permit (reads 3 and 4) and enter (read 5) see inactive;
+  //    provider's read (read 6+) sees active. Must refuse paid_approval_mismatch with 0 signatures and retire the handoff.
   {
     const w = await paidWorld(t);
     readableNode(w.node, w.session.transport.pins.chainIdentity);
@@ -1039,7 +1039,7 @@ test('signature domain changing between enter check and provider read refuses pa
     w.node.intercept = async row => {
       if (row.body?.params?.[0]?.message === 'getNetworkInfo') {
         infoReads += 1;
-        return jsonReply(ok(infoReads <= 4 ? inactiveDomain() : activeDomain(7)));
+        return jsonReply(ok(infoReads <= 5 ? inactiveDomain() : activeDomain(7)));
       }
       return baseIntercept(row);
     };
@@ -1062,7 +1062,7 @@ test('signature domain changing between enter check and provider read refuses pa
     assert.equal(w.counts.inSign, 0, 'CREATE: 0 signatures');
     assert.equal(w.effects().length, 0, 'CREATE: 0 execute calls');
     assert.equal(w.node.broadcasts.length, 0, 'CREATE: 0 broadcasts');
-    assert.ok(infoReads >= 5, 'provider read getNetworkInfo after enter');
+    assert.ok(infoReads >= 6, 'provider read getNetworkInfo after enter');
     const plan = (await w.journal.entries()).find(([key, value]) => key.startsWith('sr2/adapter/') && value.logicalAddress === input.logicalAddress)?.[1];
     assert.equal(plan.stage, 'denied-unsigned', 'CREATE handoff retired by existing proof');
     assert.deepEqual(plan.retirement, { reason: 'refused-before-signature', observedAccountNonce: 0 });

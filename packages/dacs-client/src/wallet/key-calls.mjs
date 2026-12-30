@@ -38,6 +38,9 @@ export function uncalledRequest(row, requestHash, nonce) {
     && typeof row.requestId === 'string' && row.requestId.length > 0 && Object.keys(row).length === 4;
 }
 
+export const closedCreate = (row, requestHash = row?.requestHash) => row?.stage === 'key-closed' && hashOf(requestHash)
+  && row.requestHash === requestHash && (Object.keys(row).length === 2 || (row.reason === 'key-never-called' && Object.keys(row).length === 3));
+
 const namesLane = (key, lane) => key === lane || key === walletLaneKey(lane);
 // Direct and scoped calls can be in separate journals. The transport must prove
 // inclusion or a permanent end for this call on the same chain.
@@ -55,7 +58,7 @@ export async function createNonceRefusal(store, intents, pins, { from, nonce, to
       found = true;
     }
     if (height(row?.nonce) && row.nonce > 0 && row.nonce !== nonce) continue;
-    if (row?.stage === 'key-closed' && hashOf(row.requestHash) && Object.keys(row).length === 2) continue;
+    if (closedCreate(row)) continue;
     if (row?.stage === 'request-taken' && row.requestId && hashOf(row.requestHash) && row.nonce === nonce && Object.keys(row).length === 4) continue;
     if (row?.stage !== 'key-called' || !hashOf(row.hash)) return { code: 'create_number_held' };
     const unnumbered = destinationOnly(row);
@@ -198,6 +201,11 @@ export async function retireKeyCall(journal, source, key, request, signedCopy) {
 // process has no such handle, so every path also reads both durable views for a closing mark.
 const currentRequest = new AsyncLocalStorage();
 export const duringPaidRequest = (record, work) => currentRequest.run(record, work);
+export function noteSigningReadFailure() {
+  const record = currentRequest.getStore();
+  if (record && !record.direct) record.readFailed = true;
+}
+export const signingReadFailed = () => currentRequest.getStore()?.readFailed === true;
 
 // A direct Agreement owns its request row. Other writes with a separate anchor check both histories.
 export function directKeyCall(content, check) {

@@ -1,13 +1,20 @@
 // A retirement mark names the request. It cannot identify a signed transaction.
 import { OperationError } from '../client-errors.mjs';
 
-const awaiting = new WeakSet();
+const awaiting = new WeakMap();
 /** Whether `error` says only that the proof is not complete. The hold stays, and the next submission asks for the proof again. */
 export const awaitsProof = (error) => awaiting.has(error);
 
-function hold(missing, cause) {
+export const awaitsDelivery = (error) => awaiting.get(error) === 'delivery';
+
+export function pendingDelivery(error) {
+  awaiting.set(error, 'delivery');
+  return error;
+}
+
+export function hold(missing, cause) {
   const error = new OperationError('agreement_delivery_unproven', `The wallet stays held: the host retired this request, but ${missing}`, undefined, { cause });
-  awaiting.add(error);
+  awaiting.set(error, 'retirement');
   throw error;
 }
 

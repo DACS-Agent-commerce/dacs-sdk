@@ -355,7 +355,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
   }
 
   const put = (key, value) => store(key, value);
-  const compareAndPut = (key, expected, value) => store(key, value, { expected });
+  const compareAndPut = (key, expected, value, locks) => store(key, value, { expected, locks });
 
   // An answer replaces only the two exact starts. A start compares the prior
   // lane and intent, which can independently be absent, under the same lock.
@@ -378,6 +378,10 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
     const lane = condition?.pairLane ?? broadcastLane(key, value);
     const write = () => tx('BEGIN IMMEDIATE', () => {
       const state = writes.read();
+      for (const name of condition?.locks ?? []) {
+        const mine = held.getStore()?.get(name);
+        if (!mine || db.prepare('SELECT token FROM locks WHERE key = ?').get(name)?.token !== mine) fail('journal-fenced', 'the request lock was lost');
+      }
       if (condition?.pairLane) {
         if (JSON.stringify({ lane: readRecord(lane), intent: readRecord(key) }) !== condition.expected) fail('journal-fenced', 'the payment rows changed before commit');
       } else if (condition && !isDeepStrictEqual(readRecord(key), condition.expected)) {
@@ -389,6 +393,7 @@ export function openDurableWalletJournal({ path, mode, expectedJournalId, lockTi
         if (mine ? lock?.token !== mine : lock) fail('journal-fenced', mine ? 'this holder no longer owns the wallet lane lock; nothing was written' : 'another holder owns this key; nothing was written');
         writeRecord(state, target, text, bytes);
       }
+      if (condition?.locks && !isDeepStrictEqual(readRecord(key), value)) fail('journal-fenced', 'the exact request end was not retained');
     });
     // Without a profile the write ends inside this call, so the journal can be closed right after it.
     if (!rigSelection) return void write();

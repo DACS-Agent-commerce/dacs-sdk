@@ -49,7 +49,7 @@ function approvalBeforeSigning(approve) {
   } };
 }
 
-test('a live buyer keeps the approval retry when the sweep reaches the job with a stale review', async t => {
+for (const restart of [false, true]) test(`a live buyer keeps the approval retry when the sweep reaches the job with a stale review${restart ? ' after restart' : ''}`, async t => {
   let asks = 0, finished = false, approve = false;
   const w = await expiryWorld(t, {
     nativeOptions: approvalBeforeSigning(() => {
@@ -65,6 +65,13 @@ test('a live buyer keeps the approval retry when the sweep reaches the job with 
     },
   });
   await w.pay('first');
+  if (restart) {
+    await w.restart();
+    // The host starts its own payment pass as it returns. While that one runs, a sweep starts none.
+    const startup = w.agent().initialPaymentPass;
+    assert.equal(typeof startup?.then, 'function');
+    await startup;
+  }
   w.advance(PAST_LEASE_MS);
   assert.equal(await w.agent().openDeliveryProblem(w.s.jobId), 'the buyer can still request payment approval');
   // Model a sweep whose first read preceded the unanswered request.

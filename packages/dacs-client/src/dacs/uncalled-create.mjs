@@ -3,7 +3,7 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { nativeWalletLaneKey } from '../wallet/effect-history.mjs';
 import { createJournals, registeredJournal } from '../wallet/journal-identity.mjs';
 import { closedPrefix } from '../wallet/later-agreements.mjs';
-import { nonceLock, uncalledRequest } from '../wallet/key-calls.mjs';
+import { closedCreate, nonceLock, uncalledRequest } from '../wallet/key-calls.mjs';
 import { keyCallLane, walletLane, walletLaneKey } from '../wallet/wallet-lane.mjs';
 import { savedCreateCall } from './create-call-journal.mjs';
 import { reject } from './sr2-program-lookup.mjs';
@@ -20,7 +20,7 @@ export async function closeCreateRow({ plan, journal, sourceCapability, expected
     if (call && (call.direct || call.store !== journal || call.row.stage === 'key-called')) hold();
     if (expected !== canonicalize(call?.row ?? null)) hold();
     if (before && before() === false) return false;
-    if (closed && expected !== canonicalize(closed)) await write();
+    if (closed && !closedCreate(call?.row, closed.requestHash)) await write();
     return true;
   });
 }
@@ -34,7 +34,7 @@ export async function closeUncalledCreate({ plan, journal, sourceCapability, req
   return journal.withWalletLock(nonceLock(pins, { from: address, nonce }), async () => {
     const taken = await journal.get(key);
     if (canonicalize(taken ?? null) !== expected) hold();
-    const closed = { stage: 'key-closed', requestHash };
+    const closed = closedCreate(taken, requestHash) ? taken : { stage: 'key-closed', requestHash };
     // Closure can precede the purchase event. Once the event exists, only its exact closed row can finish the plan.
     const alreadyClosed = expected === canonicalize(closed);
     if (!alreadyClosed && (ownClosed || !uncalledRequest(taken, requestHash, nonce))) hold();

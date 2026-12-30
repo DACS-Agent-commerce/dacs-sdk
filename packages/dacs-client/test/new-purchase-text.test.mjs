@@ -79,3 +79,18 @@ test('a discovery answer with thirty-one marks is refused before it is normalize
   await assert.rejects(obtainEndpointProof({ listing, binding: {}, local: {}, now: () => 0, readListingEligibility: async () => {} }), refused);
   assert.equal(normalize.mock.calls.some((call) => String(call.this) === over), false);
 });
+
+test('correcting a Listing id with a precomposed accent uses the original purchase key exactly once', async t => {
+  const w = world(t);
+  // The accent contributes one mark after decomposition, even though it is part of the first character.
+  const allowed = { listingId: 'é' + marks(29) }, over = { listingId: 'é' + marks(30) };
+  await assert.rejects(w.prepare(over), refused);
+  assert.deepEqual([w.seen.verified, w.stored()], [0, 0]);
+  const first = await w.prepare(allowed);
+  assert.equal(first.created, true);
+  await assert.rejects(w.prepare(over), refused);
+  const retry = await w.prepare(allowed);
+  assert.equal(retry.created, false);
+  assert.equal(retry.operation.id, first.operation.id);
+  assert.deepEqual([w.seen.verified, w.stored()], [1, 1]);
+});

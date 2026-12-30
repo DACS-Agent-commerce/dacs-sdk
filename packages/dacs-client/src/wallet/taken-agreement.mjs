@@ -4,7 +4,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { canonicalize, sha256Hex } from '@kynesyslabs/dacs/canonical';
 import { createJournals, registeredJournal } from './journal-identity.mjs';
 import { laterAgreements, laterWalletCopy } from './later-agreements.mjs';
-import { nonceLock, uncalledRequest } from './key-calls.mjs';
+import { closedCreate, nonceLock, uncalledRequest } from './key-calls.mjs';
 import { keyCallLane, walletLane, walletLaneKey } from './wallet-lane.mjs';
 
 const text = value => typeof value === 'string' && value.length > 0;
@@ -119,7 +119,7 @@ async function onlyLocalCall(rows, plan, q, lane, records) {
       continue;
     }
     if (key.startsWith(prefix) || key.startsWith(walletLaneKey(prefix))) {
-      if (row?.stage === 'key-closed' && hash(row.requestHash) && Object.keys(row).length === 2) continue;
+      if (closedCreate(row)) continue;
       if (!Number.isSafeInteger(row?.nonce) || row.nonce < 1 || row.nonce === q.nonce) return false;
     } else if (key.startsWith(adapter)) {
       if (!row || !text(row.owner) || row.nativeAddress === plan.nativeAddress

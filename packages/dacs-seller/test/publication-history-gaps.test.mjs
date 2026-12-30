@@ -344,7 +344,7 @@ test('Listing history verifies the CREATE hash and signature before reporting it
   }
 });
 
-test('Listing history authenticates the domain saved only on the artifact intent before transport', async () => {
+test('Listing history authenticates the domain saved only on the artifact intent before transport', async t => {
   const w = await anchorFixture(), lane = nativeWalletLaneKey(w.source.pins, w.owner), operationId = 'demo/artifact/TEST';
   const logicalAddress = 'dacs1:listing:TEST:1', metadata = { logicalAddress, artifactKind: 'Listing' };
   const tx = signedTransaction({ from: w.owner, nonce: 1, type: 'storageProgram',
@@ -366,4 +366,22 @@ test('Listing history authenticates the domain saved only on the artifact intent
   assert.equal(history.submission, null);
   assert.equal((await read(saved, 'dacs1:listing:OTHER:1')).signed, null);
   await assert.rejects(read(async () => [], 'dacs1:listing:OTHER:1'), refused);
+
+  const dir = await mkdtemp(join(tmpdir(), 'listing-domain-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const reopen = async (name, records) => {
+    const path = join(dir, name + '.sqlite');
+    const writer = openDurableWalletJournal({ path, mode: 'create' });
+    try { for (const [key, record] of records) await writer.put(key, record); }
+    finally { writer.close(); }
+    return openDurableWalletJournal({ path, mode: 'open' });
+  };
+  const journal = await reopen('transport', rows), artifactJournal = await reopen('artifacts', await saved());
+  try {
+    const recovered = await readListingCreateHistory({ transport: { journal }, artifactJournal, address: w.owner, logicalAddress });
+    assert.deepEqual(recovered.signed.tx, tx);
+    assert.equal(recovered.submission, null);
+    assert.deepEqual(await artifactJournal.entries(), await saved());
+    assert.deepEqual(await journal.entries(), rows);
+  } finally { journal.close(); artifactJournal.close(); }
 });

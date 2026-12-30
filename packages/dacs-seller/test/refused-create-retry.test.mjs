@@ -2,6 +2,10 @@
 // replaced by one new signature once the chain proves for its own hash that it can never run; a used nonce replaces nothing.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import {finalityCommitmentAddress, sha256Hex} from '@kynesyslabs/dacs';
 import { proveCreateEnded } from '../src/devnet-demo/create-end-proof.mjs';
 import {recoveryFixture,signSdkCreate} from './helpers/anchor-isolated-fixture.mjs';
@@ -9,25 +13,34 @@ import {countTries,provableEnds} from './helpers/transport-tries.mjs';
 import {isDeadRefusedCreate} from '../src/dacs/native-dem-delivery-consumer.mjs';
 
 test('the CREATE proof deadline holds the write even when the binding reader ignores cancellation', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'create-proof-'));
+  const journal = openDurableWalletJournal({ path: join(dir, 'wallet.sqlite'), mode: 'create' });
+  t.after(() => { journal.close(); rmSync(dir, { recursive: true, force: true }); });
   t.mock.timers.enable({ apis: ['setTimeout'] });
   const content = { nonce: 1, reference_block: 1 }, hash = sha256Hex(JSON.stringify(content));
   const row = { hash, storageWriteReferenceBlock: 1, closing: { build: '1.0.0-rc.33', block: 12 } };
   let binding, finish, calls = 0;
   const source = {
-    pins: {},
+    pins: {}, journal,
     observeBinding: limits => new Promise(resolve => { binding = limits; finish = resolve; }),
     readRpc: async () => { calls++; },
   };
-  const outcome = proveCreateEnded({ source, address: 'seller', row, signed: { hash, content } })
+  const key = 'devnet/native-transfer/' + hash;
+  await journal.put(key, row);
+  const outcome = journal.withWalletLock(key, () => proveCreateEnded({ source, address: 'seller', row, signed: { hash, content } }))
     .then(() => 'ended', error => error.code);
   await new Promise(setImmediate);
   assert.equal(typeof finish, 'function');
+  assert.deepEqual(journal.inspectLocks().map(lock => lock.key), [key]);
   t.mock.timers.tick(30_000);
   assert.equal(await Promise.race([outcome, new Promise(resolve => setImmediate(resolve, 'pending'))]), 'indeterminate');
+  assert.deepEqual(journal.inspectLocks(), []);
+  await journal.withWalletLock(key, async () => assert.deepEqual(await journal.get(key), row));
   assert.equal(binding.signal.aborted, true);
   finish({ connectionId: 'late' });
   await new Promise(setImmediate);
   assert.equal(calls, 0);
+  assert.deepEqual(await journal.get(key), row);
 });
 const JOBS=['01ARZ3NDEKTSV4RRFFQ69G5FAW','01ARZ3NDEKTSV4RRFFQ69G5FAX'];
 // A resend is on only where the caller passes the check in.

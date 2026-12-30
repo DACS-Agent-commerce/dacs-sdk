@@ -8,7 +8,7 @@ import { claimForAddress } from '../signatures.mjs';
 import { SELLER_SR2_PUBLIC_PROJECTION } from './seller-sr2-agreement-consumer.mjs';
 import { failedCreates } from './failed-agreement.mjs';
 import { createPathOf, DemosSr2BridgeError } from './demos-sr2-wallet-bridge.mjs';
-import { awaitsProof } from './prepared-create-end.mjs';
+import { awaitsDelivery, awaitsProof } from './prepared-create-end.mjs';
 import { agreementTerms, fixedPriceAgreementLogicalAddress, plainJson } from './purchase-protocol.mjs';
 
 // The event that records a purchase's one claim on its Agreement CREATE.
@@ -27,7 +27,8 @@ const recordedRefusal = (error) => error instanceof OperationError && !awaitsPro
  * read back or proven unsent.
  */
 export const createReadbackDue = ({ status, state }, withdrawn = false) => (withdrawn || status !== 'agreement_pending') && state?.protocol?.walletAnchorClaimed === true
-  && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorReceipt && !state.protocol.walletAnchorFailure;
+  && Boolean(state.protocol.walletAnchor) && !state.protocol.agreement && !state.protocol.walletAnchorFailure
+  && (!state.protocol.walletAnchorReceipt || (status !== 'agreement_pending' && state.protocol.walletAnchorDelivery === true));
 
 // A saved receipt and a cleared intent each have their own next step. A missing
 // field alone says nothing about whether the wallet signed the request.
@@ -47,7 +48,7 @@ export function endedCreateHelp(p) {
  * purchase's wallet bridge, `preparedPlans(writer)` lists that wallet's candidates for release, and `retire(row, currentId, check)` checks and releases
  * the unsent plan of a closed purchase or rejects; `currentId` names the purchase whose submission is running.
  */
-export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
+export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCreateClaimed, now, withAttempt, pins, unsentAnchorProof, isStopped, isSuspended = (row) => Boolean(row.state?.protocol?.sellerSuspension), isTooLate = () => false, isEnded, sameProgress, nextProgress, bridgeFor, preparedPlans, retire }) {
   const { run, hookRefused } = createClaimTransaction(db, transaction, onAgreementCreateClaimed);
   // The host can inspect its own cause on the submission that failed. It is
   // attached after persistence and stays out of JSON and subsequent reads.
@@ -69,6 +70,14 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   };
   // Undefined means no host request. A missing or ambiguous claim cannot establish delivery.
   const hostClaimOf = row => needsDelivery(row) && (row.state.protocol.walletAnchorClaimed || claimOf(row)) ? soleClaimOf(row) : undefined;
+  // Only an ended purchase with the saved host release may look for an issued CREATE outside the wallet's history.
+  function readbackClaimOf(row) {
+    const claim = soleClaimOf(row);
+    if (!claim?.hostDelivery || !isEnded(row) || !ops.history(row.id).some(event => event.type === 'protocol_wallet_anchor_not_issued' && event.data?.hostDeliveryId)) return claim;
+    const { hostDeliveryId, savedReason, logicalAddress, agreementHash } = unsentAnchorProof(row);
+    return typeof hostDeliveryId === 'string' && hostDeliveryId && savedReason === 'handoff-never-signed' && claim.logicalAddress === logicalAddress && claim.agreementHash === agreementHash
+      ? { ...claim, hostDeliveryId } : claim;
+  }
   // A stop or suspension check that throws or answers anything other than boolean false refuses.
   const checkRefuses = (check, arg) => {
     try {
@@ -136,8 +145,10 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   });
 
   // One state refusal on a purchase with changed terms allows the evidence checks to run once.
-  const mayRetire = (row, plan) => {
-    const refusals = ops.history(row.id).filter(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId);
+  // Earlier versions recorded temporary delivery answers. The per-submission set still limits each plan to one attempt.
+  const mayRetire = (row, plan, savingCode) => {
+    const refusals = ops.history(row.id).filter(({ type, data }) => type === RELEASE_REFUSED && data?.planId === plan.planId
+      && (!needsDelivery(row) || data.code === savingCode || !['agreement_handoff_issued', 'agreement_delivery_unproven'].includes(data.code)));
     return !refusals.length || (row.status === 'terms_changed' && refusals.length === 1 && refusals[0].data.code === 'invalid_state');
   };
 
@@ -157,10 +168,12 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
       await retire(row, currentId, async work => {
         if (stopped() || !mayCheck(latest(row))) return;
         try { await work(); } catch (error) {
+          // Leave the plan in place for the wallet fence, without caching a temporary host answer.
+          if (awaitsDelivery(error)) return;
           if (!recordedRefusal(error)) throw error;
           transaction(db, () => {
             const current = latest(row);
-            if (mayRetire(current, plan)) saveStep(current, {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code });
+            if (mayRetire(current, plan, error.code)) saveStep(current, {}, RELEASE_REFUSED, { planId: plan.planId, code: error.code });
           });
         }
       });
@@ -169,18 +182,21 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
 
   // Reads the claimed CREATE of `operation` back from its retained plan and the chain. It never plans, asks or sends.
   function progressCheck(operation) {
-    const hostClaim = hostClaimOf(operation), intent = operation.state.protocol.walletAnchor;
+    const hostClaim = readbackClaimOf(operation), intent = operation.state.protocol.walletAnchor;
     return () => {
       const row = latest(operation);
-      if (stopped() || !sameProgress(operation, row) || canonicalize(hostClaimOf(row)) !== canonicalize(hostClaim)
+      if (stopped() || !sameProgress(operation, row) || canonicalize(readbackClaimOf(row)) !== canonicalize(hostClaim)
         || canonicalize(row.state.protocol.walletAnchor) !== canonicalize(intent)) {
         throw new OperationError('agreement_anchor_unproven', 'the claimed request changed during readback');
       }
     };
   }
+  // Commit the ended purchase first. The wallet can then replace its unused proof without losing the receipt on a stop.
+  const saveClosed = (operation, check) => receipt => saveReceipt(operation, { status: 'native-read-visible', receipt }, { check }).state.protocol.walletAnchorReceipt;
   async function observe(path, operation) {
     if (!path) return { status: 'indeterminate', code: 'this wallet bridge cannot read the claimed CREATE back' };
-    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, soleClaimOf(operation), progressCheck(operation));
+    const check = progressCheck(operation);
+    return path.observe(claimOf(operation).planId, operation.state.protocol.walletAnchor, readbackClaimOf(operation), check, saveClosed(operation, check));
   }
 
   // Read a prepared host claim before resuming the exchange. This call ends at
@@ -213,7 +229,7 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
   // An inconclusive read changes nothing and can be repeated without a wallet or seller request.
   async function readBackClosed(operation, withdrawn = false) {
     let result;
-    try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return operation; }
+    try { result = await observe(createPathOf(bridgeFor(operation)), operation); } catch { return latest(operation); }
     // A stop can close the key request before the rejected purchase can retire
     // its handoff. On ordinary recheck, run the full proof under its Agreement lock.
     if (operation.status === 'agreement_rejected' && result.neverSigned === true
@@ -253,5 +269,5 @@ export function createAgreementCreateClaim({ db, ops, transaction, onAgreementCr
     });
   }
 
-  return { claimOf, soleClaimOf, hostClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt };
+  return { claimOf, soleClaimOf, hostClaimOf, readbackClaimOf, isWithdrawn, claim, hookRefused, withHookCause, dropUnissuedIntent, releaseUnusedPlans, observe, readBackClosed, readBackPrepared, saveReceipt, saveClosed };
 }

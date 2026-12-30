@@ -3,9 +3,9 @@ import { canonicalize } from '@kynesyslabs/dacs';
 import { OperationError } from '../client-errors.mjs';
 import { agreementRequestHash } from '../dacs/demos-sr2-wallet-bridge.mjs';
 import { saveEarlierEnds } from './earlier-agreements.mjs';
-import { createJournals } from './journal-identity.mjs';
+import { createJournals, registeredJournal } from './journal-identity.mjs';
 import { createNonceRefusal, nonceLock, withOpenCreate } from './key-calls.mjs';
-import { keyCallLane, walletLane } from './wallet-lane.mjs';
+import { keyCallLane, walletLane, walletLaneKey } from './wallet-lane.mjs';
 
 // Both wallet views take the request under the wallet lock and replace only that exact row under the number locks.
 export function createKeyRows(transport, refuse, canonicalOrNull) {
@@ -23,7 +23,7 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     }
   }
   // A new request id gives only its holder the right to record the key call.
-  async function takeRow(record, store, { from, to, nonce }) {
+  async function takeRow(record, store, { from, to, nonce }, takeRefusal) {
     const row = { stage: 'request-taken', requestHash: agreementRequestHash(record.copy.params[0]), nonce, requestId: randomUUID() };
     // Only the selected journal holds this request. Both histories can hold the number.
     record.rowStore = keyCallLane.store(store, transport.journal);
@@ -37,6 +37,8 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
       if (admitted.has(previous?.requestId)) throw refuse('busy');
       await checkNonce(record, { from, to, nonce }, previous);
       if (!previous && store !== record.rowStore) await saveEarlierEnds(record, transport.pins, lane, row, to, saveRow);
+      const error = takeRefusal?.();
+      if (error) throw error;
       await saveRow(store, lane, row);
     };
     await store.withWalletLock(walletLane({ network: laneNetwork, chainIdentity, address: from }), () =>
@@ -52,7 +54,21 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     if (!own) throw refuse('paid_approval_used');
   }
   const leave = record => { admitted.delete(record.row?.requestId); };
+  // Closes this request's own row when the key was never called. A durable journal checks the row and both locks in the same
+  // transaction. Another journal compares and writes under those locks, through the view that saved the row.
+  async function closeUnread(record, view, content) {
+    const { rowStore, row } = record, taken = rowLane(content), closed = { stage: 'key-closed', requestHash: row.requestHash };
+    const lane = walletLane({ ...transport.pins, address: content.from }), number = nonceLock(transport.pins, content);
+    const key = name => view === rowStore ? name : walletLaneKey(name);
+    await view.withWalletLock(lane, () => record.journals.withLock(number, async () => {
+      if (record.keyCallBegun) return;
+      if (registeredJournal(rowStore) && keyCallLane.store(view) === rowStore) await rowStore.compareAndPut(key(taken), row, closed, [key(lane), number]);
+      else if (canonicalOrNull(await view.get(taken)) === canonicalize(row)) await saveRow(view, taken, closed);
+    }));
+  }
   async function saveKeyCall(record, journal, content) {
+    if (record.state === 'closed' || record.keyCallBegun) throw refuse('paid_approval_used');
+    record.keyCallBegun = true;
     const lane = rowLane(content), { row } = record;
     // Entry can precede another provider's key call. The direct and scoped wallet locks
     // have different names, so serialize the final check and write across both views.
@@ -60,11 +76,11 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
     await record.journals.withLock(lock, async () => {
       if (canonicalOrNull(await journal.get(lane)) !== canonicalOrNull(row)) throw refuse('paid_approval_used');
       await checkNonce(record, content, row);
-      record.keyCallBegun = true;
       const contentJson = JSON.stringify(content);
       const hash = createHash('sha256').update(contentJson).digest('hex');
-      record.savedCall = { ...row, stage: 'key-called', contentJson, hash, referenceBlock: content.reference_block };
-      await saveRow(journal, lane, record.savedCall);
+      const called = { ...row, stage: 'key-called', contentJson, hash, referenceBlock: content.reference_block };
+      await saveRow(journal, lane, called);
+      record.savedCall = called;
     });
   }
   function withKeyCall(record, content, start) {
@@ -74,10 +90,10 @@ export function createKeyRows(transport, refuse, canonicalOrNull) {
   async function abandon(record, journal, content) {
     await record.rowStore.withWalletLock(nonceLock(transport.pins, content), async () => {
       const lane = rowLane(content), saved = await journal.get(lane);
-      if (saved && (canonicalOrNull(saved) === canonicalOrNull(record.savedCall) || canonicalOrNull(saved) === canonicalOrNull(record.row))) {
+      if (saved && canonicalOrNull(saved) === canonicalOrNull(record.savedCall)) {
         await saveRow(journal, lane, { stage: 'key-closed', requestHash: record.row.requestHash });
       }
     }).catch(() => {});
   }
-  return { takeRow, admit, leave, saveKeyCall, withKeyCall, abandon };
+  return { takeRow, admit, leave, saveKeyCall, withKeyCall, abandon, closeUnread };
 }

@@ -30,7 +30,9 @@ import { DemosSr2Error, createSr2ProgramLookup, demosSr2LookupCause, isLookupFai
 import { contradict, creationProvenanceMatches, integer, isDemosSr2Contradiction, object, signedCreateMatchesPlan, sourceBoundStorageComparison, wireInteger } from './sr2-create-comparison.mjs';
 export { creationProvenanceMatches, demosSr2Contradiction, isDemosSr2Contradiction, signedCreateMatchesPlan, verifyReceiptWithCause } from './sr2-create-comparison.mjs';
 import { isDevnetAgreementTransport } from '../wallet/devnet-native-transport.mjs';
-import { RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
+import { OutboundError, RESPONSE_BYTE_LIMIT } from '../util/http.mjs';
+import { hold as awaitDeliveryProof } from './prepared-create-end.mjs';
+import { unsignedRequest } from './agreement-delivery-mark.mjs';
 
 import { DEMOS_SR2_EVIDENCE_MODE, descriptor, planReaders } from './sr2-plan.mjs';
 export { DemosSr2Error, demosSr2LookupCause, DEMOS_SR2_EVIDENCE_MODE };
@@ -461,10 +463,11 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
     const checkDelivery = hostRecord ? recordNotIssued : undefined;
     const signed = (issuedCreate(saved) || authorized) && await keyCallRow?.retireSigned?.(saved, checkDelivery);
     const proof = !signed && issuedCreate(saved) && await keyCallRow?.retire?.(saved, checkDelivery);
-    return journal.withWalletLock(walletKey(writer), async () => {
+    const retire = checked => journal.withWalletLock(walletKey(writer), async () => {
       const current = await readPlan();
+      if (checked && exactHash(current) !== exactHash(checked.plan)) reject('agreement_handoff_unproven', 'the plan changed during the storage read');
       if (current.stage === NEVER_INCLUDED || (current.stage === DENIED_UNSIGNED && ['purchase-ended-before-signature',
-        PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_KEY_NEVER_CALLED].includes(current.retirement?.reason))) {
+        PURCHASE_ENDED, PURCHASE_ENDED_UNFETCHED, PURCHASE_ENDED_KEY_NEVER_CALLED, 'host-closed-unused'].includes(current.retirement?.reason))) {
         if (await held(current, writer)) reject('agreement_handoff_issued', current.stage === DENIED_UNSIGNED
           ? 'The wallet needs the saved proof for this Agreement request.' : 'The wallet needs the transaction hash of this CREATE and its closing block with the node build it was read on.');
         return { retired: true };
@@ -510,26 +513,53 @@ export function createDemosSr2Adapter({ rpcUrl, journal, fetchImpl = globalThis.
         if (copy) reject('agreement_signed_record_present', 'the wallet journal holds a signed write for this Agreement');
       }
       const open = () => holders(writer);
+      if (checked && !await unsignedRequest(current, journal.wallet, sourceCapability, checked.mark.requestHash)) {
+        reject('agreement_signed_record_present', 'the wallet cannot exclude a signature for this request');
+      }
       if ((await open()).some(plan => plan.planId !== planId)) reject('agreement_lane_held', 'another plan holds the wallet lane');
       const own = local ? current : uncalled?.();
+      if (checked && (own || neverCalled)) reject('agreement_handoff_unproven', 'a key request appeared during the storage read');
       const retirement = {};
       let takenRequestId;
       if (own) takenRequestId = await keyCallRow.closeUncalled(own, recordNotIssued, retirement, persist);
       else if (neverCalled) await keyCallRow.close(current);
-      const recordOutcome = () => recordNotIssued(heldByHost ? clone(current) : undefined, refused || neverCalled);
+      let mark;
+      const recordOutcome = () => {
+        const answer = recordNotIssued(heldByHost ? clone(current) : undefined, refused || neverCalled, false, false, checked?.mark);
+        if (!answer?.deliveryId) return answer;
+        mark = answer;
+        return false; // Neither the key row nor the purchase closes before the address check.
+      };
       const fetched = !own && (heldByHost ? await keyCallRow.close(current, recordOutcome)
         : current.stage === 'prepared' ? await keyCallRow.beforeHandoff(current, recordOutcome) : recordOutcome()) === false;
       if (fetched) {
+        if (mark) return { mark, plan: current };
         if (current.stage === 'prepared') await proveEnd(current, persist);
         await refuseUnknownHash(current, signedInJournal);
       }
       const reason = own || neverCalled ? PURCHASE_ENDED_KEY_NEVER_CALLED : heldByHost ? PURCHASE_ENDED_UNFETCHED : PURCHASE_ENDED;
       retirement.reason = reason;
+      if (checked) Object.assign(retirement, { reason: 'host-closed-unused', mark: checked.mark, markHash: exactHash(checked.mark) });
       if (current.agreementClaim && takenRequestId) retirement.takenRequestId = takenRequestId;
       if (!refused) await persist({ ...current, stage: DENIED_UNSIGNED, retirement });
       if ((await open()).length) reject('journal-error', 'the wallet lane is still occupied after retirement');
       return { retired: true };
     });
+    const pending = await retire();
+    if (!pending.mark) return pending;
+    // No transaction or wallet lock spans the source reads. Repeat every locked check before saving.
+    try {
+      await chainIdentity();
+      try {
+        await rawNativeRead(pending.plan.nativeAddress);
+        reject('indeterminate', 'the Agreement address returned a record');
+      } catch (error) {
+        const cause = demosSr2LookupCause(error);
+        if (!(cause instanceof OutboundError && cause.kind === 'not-found' && cause.status === 404)) throw error;
+      }
+      await assertNoneListed(pending.plan);
+    } catch (cause) { awaitDeliveryProof('the Agreement storage address is not proven empty.', cause); }
+    return retire(pending);
   }
 
   async function takeWalletHandoff({ planId, walletAddress }) {
