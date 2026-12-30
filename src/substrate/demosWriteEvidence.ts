@@ -519,6 +519,20 @@ export function demosWriteEvidenceToAnchorReceipt(
 export function decodeDemosAnchorReceiptProof(
   receipt: Readonly<AnchorReceipt>,
 ): DemosAnchorReceiptProof {
+  return readDemosAnchorReceiptProof(receipt, (value) => {
+    const bytes = Buffer.from(value, "base64url");
+    if (bytes.toString("base64url") !== value) {
+      throw new DacsError("Demos write evidence is not canonical Base64URL");
+    }
+    return bytes.toString("utf8");
+  });
+}
+
+/** Shared field and canonical JSON checks for the native and browser readers. */
+export function readDemosAnchorReceiptProof(
+  receipt: Readonly<AnchorReceipt>,
+  decode: (value: string) => string,
+): DemosAnchorReceiptProof {
   if (
     receipt.receiptVersion !== "1" ||
     receipt.substrate !== "demos" ||
@@ -545,13 +559,9 @@ export function decodeDemosAnchorReceiptProof(
   ) {
     throw new DacsError("AnchorReceipt does not contain Demos write evidence");
   }
-  const bytes = Buffer.from(receipt.evidence.value, "base64url");
-  if (bytes.toString("base64url") !== receipt.evidence.value) {
-    throw new DacsError("Demos write evidence is not canonical Base64URL");
-  }
+  const json = decode(receipt.evidence.value);
   let proof: unknown;
   try {
-    const json = bytes.toString("utf8");
     proof = JSON.parse(json) as unknown;
     if (canonicalize(proof) !== json) throw new Error();
   } catch {
