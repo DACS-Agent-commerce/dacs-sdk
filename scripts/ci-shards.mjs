@@ -558,20 +558,25 @@ export const WEIGHTS = {
     "seller-producers.test.mjs": 84,
     "stored-request.test.mjs": 1,
     "testnet-buy-buyer.test.mjs": 5,
+    // The cancel, guard, orders, proof, recovery and transfer weights come from a later complete hosted run and a run on
+    // our own server, where none of these files took more than 26 s.
+    "testnet-buy-cancel.test.mjs": 10,
     "testnet-buy-cli.test.mjs": 2,
     "testnet-buy-command.test.mjs": 13,
-    "testnet-buy-guard.test.mjs": 247,
+    "testnet-buy-guard.test.mjs": 40,
     "testnet-buy-guards.test.mjs": 1,
     "testnet-buy-network-profile.test.mjs": 5,
     // The run was cancelled here. Estimates until a complete run is available: allow 22 s per
     // purchase (block-clock), 72 s for the installed seller (installed-delegated-purchase),
     // and the usual 30 s for other files.
     "testnet-buy-network-purchase.test.mjs": 286,
+    "testnet-buy-orders.test.mjs": 30,
     "testnet-buy-paid-cli.test.mjs": 30,
     "testnet-buy-paid-run.test.mjs": 154,
     "testnet-buy-paid-wallet.test.mjs": 30,
     "testnet-buy-passive.test.mjs": 30,
-    "testnet-buy-proof.test.mjs": 89,
+    "testnet-buy-proof.test.mjs": 15,
+    "testnet-buy-recovery.test.mjs": 10,
     "testnet-buy-resume.test.mjs": 1,
     "testnet-buy-run.test.mjs": 30,
     "testnet-buy-selection.test.mjs": 30,
@@ -579,7 +584,7 @@ export const WEIGHTS = {
     "testnet-buy-seller-orders.test.mjs": 350,
     "testnet-buy-seller-world.test.mjs": 44,
     "testnet-buy-seller.test.mjs": 72,
-    "testnet-buy-transfer.test.mjs": 143,
+    "testnet-buy-transfer.test.mjs": 20,
     // An estimate until a complete run is available: 17 purchases, some of them started twice.
     "testnet-buy-world-resume.test.mjs": 120,
     "vet-signer.test.mjs": 30,
