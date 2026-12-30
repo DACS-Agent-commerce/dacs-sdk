@@ -202,7 +202,8 @@ describe("DEM chain rule for the testnet wallet-spend authority", () => {
     await refusedWith(fee, { claim: settled(CONFIRMED_HASH, "1000000001") });
     await refusedWith(fee, { reservation: demHold("job-dem", { fee: false }), claim: settled(CONFIRMED_HASH, null) });
     const rollback = signedDebit(undefined, undefined, true, true);
-    await refusedWith(fee, { transfer: rollback, reservation: { ...hold, wallet: rollback.content.from } });
+    // A record whose balance entries are marked as rolled back shows no executed transfer, so its fee is never read.
+    await refusedWith(pending, { transfer: rollback, reservation: { ...hold, wallet: rollback.content.from } });
 
     for (const evidenceHash of [`0x${CONFIRMED_HASH}`, CONFIRMED_HASH.toUpperCase()]) {
       const subject = await refusedWith("wallet-spend-dem-evidence-invalid", { claim: { ...settled(), evidenceHash } });
