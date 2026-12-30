@@ -71,6 +71,7 @@ import paymentReviewCodes from './payment-evidence-review-codes.mjs';
 import { paymentEvidenceProblem, saveAnchorError } from './payment-evidence-retry.mjs';
 import { sellerDiagnostic, writeDiagnosticLine } from '../seller-diagnostics.mjs';
 import { assertNewText } from '../util/combining.mjs';
+import { printable } from '../util/printable.mjs';
 import { cutText } from '../util/text.mjs';
 import { assertUnsavedText, savedAgreementOf } from '../util/saved-text.mjs';
 /** A seller refusal with its stable code and HTTP status (422 by default). */
@@ -199,7 +200,7 @@ const MAX_HELD_REASON_LENGTH = 360;
  * not a string of 1 to 512 characters. */
 export function buildReport({ agreement, listing, settlementId }) {
   if (!isCanonicalJobId(agreement?.jobId)) throw new SellerAgentError('job_invalid', 'jobId is not canonical');
-  readAgreement(agreementTerms, agreement);
+  const terms = readAgreement(agreementTerms, agreement);
   // The Agreement's pin names the Listing three ways; the report prints its ID and version, so all must match.
   const pinned = agreement.listingRef;
   if (!isListing(listing) || contentHash(listing) !== pinned?.contentHash
@@ -209,7 +210,6 @@ export function buildReport({ agreement, listing, settlementId }) {
   if (typeof settlementId !== 'string' || settlementId.length < 1 || settlementId.length > MAX_SETTLEMENT_ID_LENGTH) {
     throw new SellerAgentError('settlement_invalid', `settlementId must be a string of 1 to ${MAX_SETTLEMENT_ID_LENGTH} characters`);
   }
-  const terms = agreementTerms(agreement);
   return {
     reportVersion: '1',
     kind: 'dacs-chatgpt-plugin/fixture-test-report',
@@ -2085,7 +2085,7 @@ export async function createSellerAgent(options) {
       read = await readNativeDemDelivery(nativeDelivery, { jobId: session.jobId, logicalAddress: deliverableAddress(session.jobId), report,
         receiptContentHash: sha256Hex(canonicalize(report)), deliveryBinding: binding }, deliverableResendFor(session.jobId));
     } catch (error) {
-      if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${cutText(error?.code ?? 'unknown', 64)}: ${cutText(error?.message ?? error, 180)}` };
+      if (!isDeliverableMiss(error)) return { status: 'held', reason: `native delivery reconciliation readback is unavailable: ${cutText(printable(error?.code ?? 'unknown'), 64)}: ${cutText(printable(error?.message ?? error), 180)}` };
       read = { status: 'absent' };
     }
     if (mayPublishAgain(read) || canContinueCreate(read)) return { status: 'askable' };

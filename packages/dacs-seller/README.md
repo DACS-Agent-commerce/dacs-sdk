@@ -1858,6 +1858,9 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   PROFILE.json; CORE §11.1.2). It carries nothing else: an answer with a
   revocation reading or a challenge is refused.
 
+  The rules in this paragraph are those of the `counterparty` Vet mode.
+  `startSellerHost` does not run that mode: it runs the orchestrator mode,
+  whose own rules are under **TP-1 G3 orchestrator mode (W)** below.
   Anything missing, malformed, duplicated or different is refused
   (`session_not_admitted`), and an `admit` that throws is refused too
   (`session_admission_unavailable`). Neither refusal keeps an effect. Each Vet

@@ -318,6 +318,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/util/http.mjs': { effect: {  }, pure: ['OutboundError', 'fetchBoundedJson'] },
   'src/util/immutable-readbacks.mjs': { effect: {  }, pure: ['createImmutableReadbacks'] },
   'src/util/plain-values.mjs': { effect: {  }, pure: ['deepFreeze', 'isRecord'] },
+  'src/util/printable.mjs': { effect: {  }, pure: ['printable'] },
   'src/util/saved-text.mjs': { effect: {  }, pure: ['assertUnsavedText', 'isSavedText', 'savedAgreementOf'] },
   'src/util/text.mjs': { effect: {  }, pure: ['cutText'] },
 });

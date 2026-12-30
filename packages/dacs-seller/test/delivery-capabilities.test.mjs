@@ -361,8 +361,8 @@ test('purchased-report reader answers a malformed Listing or binding and a faile
   assert.equal((await read({ listing })).status, 'rejected');
   assert.equal((await read({ deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
   assert.equal((await read({ listing, deliveryBinding: { ...deliveryBinding, listing } })).status, 'rejected');
-  assert.equal(reads, 0);
   assert.equal((await read({ deliveryBinding: { ...deliveryBinding, extra: '\ud800' } })).status, 'rejected');
+  assert.equal(reads, 0);
   readRetained = async () => ({ ...present, deliveryBinding: { ...deliveryBinding, extra: '\ud800' } });
   assert.equal((await read({})).status, 'rejected');
   readRetained = async () => { throw Object.assign(new Error(`TEST read failed ${'x'.repeat(500)}`), { code: 'TEST_TIMEOUT' }); };
@@ -370,6 +370,8 @@ test('purchased-report reader answers a malformed Listing or binding and a faile
   assert.equal(failed.status, 'indeterminate');
   assert.match(failed.reason, /^native purchased-report read failed: TEST_TIMEOUT: TEST read failed x+$/);
   assert.ok(failed.reason.length < 300);
+  readRetained = async () => { throw { code: { toString: null }, message: { toString: null } }; };
+  assert.deepEqual(await read({}), { status: 'indeterminate', reason: 'native purchased-report read failed: unprintable value: unprintable value' });
 });
 
 test('native delivery refuses a null or non-object input before reaching the anchor', async () => {

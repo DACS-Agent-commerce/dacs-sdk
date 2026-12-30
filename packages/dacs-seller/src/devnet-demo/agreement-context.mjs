@@ -514,6 +514,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
     for(;;){
       const read=await callCounterparty('readRecord',request);
       if(read?.status!=='indeterminate'||monotonicNow()>=deadline)return read;
+      guard(job,'further Vet record read');
       await sleep(READ_POLL_MS);
       guard(job,'further Vet record read');
     }
