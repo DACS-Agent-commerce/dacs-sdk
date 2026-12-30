@@ -915,6 +915,8 @@ export const WEIGHTS = {
   // Duration per file in the Vitest report of `npm test` in a node 22 build-test-main job (merge queue, 2026-12-02),
   // for files of at least one second; every other file gets DEFAULT_WEIGHTS.unit.
   unit: {
+    "test/agent/directedVet/recordCopies.test.ts": 32.2,
+    "test/agent/directedVet/recordCopiesCourses.test.ts": 101.4,
     "test/agent/durableBuyerBundleFinalization.test.ts": 1.5,
     "test/agent/durableTerminalBundleFinalization.test.ts": 1.1,
     "test/agent/fencedSessionStoreFs.test.ts": 5.0,
