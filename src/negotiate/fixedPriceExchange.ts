@@ -12,8 +12,10 @@ import {
 import { isAgreementArtifact } from "../artifacts/validators.js";
 import { ARTIFACT_SEPARATORS } from "../artifacts/registry.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
+import { isNfc } from "../canonical/combining.js";
 import { signedBytes as domainSignedBytes } from "../crypto/index.js";
 import { DacsError } from "../errors.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import type {
   AgreementSigner,
   UnsignedAgreementArtifact,
@@ -87,7 +89,7 @@ const isCanonicalString = (value: unknown): value is string =>
   typeof value === "string" &&
   value.length > 0 &&
   value.trim() === value &&
-  value.normalize("NFC") === value;
+  isNfc(value);
 
 function exactKeys(
   value: DataRecord,
@@ -255,15 +257,29 @@ function placeholderAgreement(
   draft: Readonly<UnsignedAgreementArtifact>,
   requiredSigners: readonly Readonly<FixedPriceAgreementRequiredSigner>[],
 ): AgreementArtifact {
-  const placeholder = Buffer.alloc(64).toString("base64url");
   return {
     ...draft,
     signatures: requiredSigners.map(({ party }) => ({
       party,
       algorithm: "ed25519" as const,
-      value: placeholder,
+      value: PLACEHOLDER_SIGNATURE_VALUE,
     })),
   } as AgreementArtifact;
+}
+
+function agreementSigningInput(
+  draft: Readonly<UnsignedAgreementArtifact>,
+  requiredSigners: readonly FixedPriceAgreementRequiredSigner[],
+) {
+  const separator = separatorFor(draft);
+  if ("agreementVersion" in draft) {
+    const agreementHash = contentHash(draft as unknown as Record<string, unknown>);
+    return { agreementHash, separator, signedBytes: domainSignedBytes(separator, agreementHash) };
+  }
+  const input = signingBytesFor(draft, "PayeeBoundAgreementDocument", (value) =>
+    isAgreementArtifact(placeholderAgreement(value as UnsignedAgreementArtifact, requiredSigners)));
+  if (!input.ok) throw new DacsError(`agreement draft cannot be signed (${input.error.code})`);
+  return { agreementHash: input.value.recordHash, separator, signedBytes: input.value.bytes };
 }
 
 function capturePlan(value: unknown): Readonly<FixedPriceAgreementSigningPlan> {
@@ -302,13 +318,11 @@ function capturePlan(value: unknown): Readonly<FixedPriceAgreementSigningPlan> {
   ) {
     throw new DacsError("fixed-price agreement signing plan has a substituted party roster");
   }
-  const agreementHash = contentHash(draft as unknown as Record<string, unknown>);
-  const separator = separatorFor(draft);
-  const bytes = [...domainSignedBytes(separator, agreementHash)];
+  const { agreementHash, separator, signedBytes } = agreementSigningInput(draft, requiredSigners);
   if (
     captured.agreementHash !== agreementHash ||
     captured.separator !== separator ||
-    canonicalize(captured.signedBytes) !== canonicalize(bytes)
+    canonicalize(captured.signedBytes) !== canonicalize([...signedBytes])
   ) {
     throw new DacsError("fixed-price agreement signing plan does not bind its exact draft bytes");
   }
@@ -434,16 +448,13 @@ export function createFixedPriceAgreementSigningPlan(
   if (!isAgreementArtifact(placeholderAgreement(capturedDraft, requiredSigners))) {
     throw new DacsError("agreement draft failed exact DACS-3 validation");
   }
-  const agreementHash = contentHash(
-    capturedDraft as unknown as Record<string, unknown>,
-  );
-  const separator = separatorFor(capturedDraft);
+  const { agreementHash, separator, signedBytes } = agreementSigningInput(capturedDraft, requiredSigners);
   const base = {
     planVersion: "1" as const,
     draft: capturedDraft,
     agreementHash,
     separator,
-    signedBytes: Object.freeze([...domainSignedBytes(separator, agreementHash)]),
+    signedBytes: Object.freeze([...signedBytes]),
     requiredSigners: Object.freeze(requiredSigners.map((entry) => Object.freeze(entry))),
   };
   return capturePlan({
