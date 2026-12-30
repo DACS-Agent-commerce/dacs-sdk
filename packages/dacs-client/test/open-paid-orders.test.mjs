@@ -1001,6 +1001,8 @@ test('a saved non-execution check must match the cancelled payment and its fence
 
 test('only a close checked for this transfer with no sign of payment clears the order after restart', async t => {
   const w = world(t, true);
+  // Start the purchase before seeding more orders than the hourly start limit.
+  const { operation } = await w.prepare();
   const txHash = hashOf('TEST-transfer');
   function closed(key, check = {}, event) {
     const id = previous(w, key, 'payment_handoff');
@@ -1028,7 +1030,7 @@ test('only a close checked for this transfer with no sign of payment clears the 
     previous(w, 'TEST-paid'),
   ];
   w.restart();
-  const { operation, openPaidOrders } = await w.prepare();
+  const openPaidOrders = createPaidOrderCheck(w).list(w.get(operation.id));
   assert.deepEqual(openPaidOrders.map(order => order.operationId), ids);
   assert.equal(openPaidOrders.at(-1).payment, 'paid');
   await warning(w.plan(operation.id), ids);
