@@ -155,7 +155,8 @@ async function movedAt(t, kind, moment, move, { every = false } = {}) {
   const run = (network) => { moves++; move(network); };
   const own = await paidWorldOf(t, { onCall: (call, network) => {
     if (moment === 'confirmation' && call.extra === 'confirmTx' && kindOf(call.data) === kind && moves === 0) run(network);
-    if (moment === 'signature' && approved && isHeightRead(call) && ++reads % 2 === 0 && (every || moves === 0)) run(network);
+    // The wallet reads the height once before its pass. Each try then reads it twice: the SDK chooses its height, and the wallet checks it for the key.
+    if (moment === 'signature' && approved && isHeightRead(call) && ++reads > 1 && reads % 2 === 1 && (every || moves === 0)) run(network);
   } });
   world.beforeApprove = async (prompt) => {
     if (!isPromptFor(kind, prompt)) return;
