@@ -84,7 +84,8 @@ test('a payment whose send answer was lost is read back and reported to the sell
   const buyer = await composeTestnetBuyer({ ...world.options, clock, mode: 'resume', latch, approval: createTerminalApproval({ ...world.terminal, latch }) });
   t.after(() => buyer.close());
   buyer.registerVerifiedSeller(world.verification, { publicOrigin: world.config.publicOrigin });
-  await assert.rejects(buyer.service.protocolRecheck(retained), { code: 'not_found' }, 'the handoff token has ended');
+  // An ended token still reads a payment back. It continues nothing.
+  await assert.rejects(buyer.service.protocolRecheck({ ...retained, resumeSuspensionId: 'none' }), { code: 'not_found' }, 'the handoff token has ended');
   const record = createRunRecord(new Date().toISOString());
   await resumePurchase({ buyer, passiveReadback: createInRunPassiveReadback(buyer), latch, record, selection: { ...world.selection(buyer), idempotencyKey: 'resume' },
     clock, retained: buyer.soleRetainedOperation(), tokenWindowEnd: clock.now() + TOKEN_WINDOW_MS, late: true });
