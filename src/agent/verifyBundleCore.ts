@@ -36,7 +36,7 @@ import {
   isAttestationRef,
   isChainTxRef,
   isCompositeVerificationRecord,
-  isListingDraft,
+  hasListingDraftShape,
   isRatingRecord,
   isSettlementEvidence,
 } from "../artifacts/validators.js";
@@ -799,7 +799,7 @@ async function authenticateAgreementReference(
 /** DACS-1 §6.3.4 bundles pin the unsigned normative Listing scope. */
 function isNormativeListingScope(v: Record<string, unknown>): boolean {
   const scope = stripSignature(v);
-  return isListingDraft(scope);
+  return hasListingDraftShape(scope);
 }
 
 function isAgreementCommitPhase(kind: string): boolean {
@@ -1338,7 +1338,7 @@ export async function verifyBundleCore(
         string,
         unknown
       >;
-      const publisher = isListingDraft(scope)
+      const publisher = hasListingDraftShape(scope)
         ? scope.seller.identity.presentedBy
         : null;
       earlyListingCheck = attachSignatureCheck(
@@ -1352,7 +1352,7 @@ export async function verifyBundleCore(
       );
       const containsAlternative =
         earlyListingCheck.verdict === "ok" &&
-        isListingDraft(scope) &&
+        hasListingDraftShape(scope) &&
         scope.pipeline.some((phase) => phase.kind === "pay-alternative");
       if (containsAlternative) {
         let aprDecision: AlternativePaymentBundleVerificationResult = {
@@ -1652,7 +1652,7 @@ export async function verifyBundleCore(
     }
     if (listingCheck.verdict === "ok" && listing) {
       const listingScope = stripSignature(listing) as Record<string, unknown>;
-      const publisher = isListingDraft(listingScope)
+      const publisher = hasListingDraftShape(listingScope)
         ? listingScope.seller.identity.presentedBy
         : null;
       listingCheck = attachSignatureCheck(

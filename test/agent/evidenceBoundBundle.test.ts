@@ -494,7 +494,10 @@ describe("DACS-5 v0.4 EvidenceBoundFaultAttestationBundle", () => {
     }
   });
 
-  it("accepts the SDK's normative signed Listing shape, including inert extensions", async () => {
+  it.each([
+    ["inert extensions", { preserved: true }],
+    ["an inert extension over the size limit of a draft", { text: "x".repeat(16_384) }],
+  ])("accepts the SDK's normative signed Listing shape, including %s", async (_name, auditExtension) => {
     const seed = (label: string) =>
       Uint8Array.from(createHash("sha256").update(label).digest());
     const buyerSeed = seed("ebfab-full-listing-buyer");
@@ -559,7 +562,7 @@ describe("DACS-5 v0.4 EvidenceBoundFaultAttestationBundle", () => {
       ],
       terms: { deadlineSecAfterCommit: 600 },
       validity: { notBefore: 1_780_000_000_000 },
-      auditExtension: { preserved: true },
+      auditExtension,
     };
     const listingHash = contentHash(listingScope);
     const listing = {

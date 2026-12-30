@@ -145,6 +145,16 @@ describe("claims read while a bundle with a claim that is not canonical is check
     expect(reads).toBeLessThan(20);
   });
 
+  it("reads a rating target once for all candidate parties", async () => {
+    const rating = ratingOf(`x:other?${ascendingParameters(3_000)}`);
+    const { result, reads } = await check({ ratingRefs: [refTo(rating)] }, rating);
+    expect(result.refs).toContainEqual(expect.objectContaining({
+      kind: "dacs-5-rating",
+      verdict: "invalid-binding",
+    }));
+    expect(reads).toBeLessThan(20);
+  });
+
   it("rejects a rating whose target is not a bundle party", async () => {
     const rating = ratingOf("x:other");
     const { result } = await check({ ratingRefs: [refTo(rating)] }, rating);

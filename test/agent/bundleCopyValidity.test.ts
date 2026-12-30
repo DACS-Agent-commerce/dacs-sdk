@@ -362,6 +362,24 @@ describe("verifyBundleCopy (§10.4.3(b) copy validity)", () => {
     expect(result.valid).toBe(false);
     if (!result.valid) expect(result.reason).toMatch(/canonical unpadded base64url/);
   });
+
+  test("gives each signature check its own copy of the signed bytes", async () => {
+    const copy = sign(body(), [BUYER, SELLER], "buyer");
+    const seen: Buffer[] = [];
+    const mutatingDeps: BundleCopyDeps = {
+      ...deps,
+      verify: async (bytes, sig, pub) => {
+        seen.push(Buffer.from(bytes));
+        const ok = await deps.verify(bytes, sig, pub);
+        bytes.fill(0);
+        return ok;
+      },
+    };
+    const result = await verifyBundleCopy(copy, "buyer", mutatingDeps);
+    expect(result.valid).toBe(true);
+    expect(seen).toHaveLength(2);
+    expect(seen[1]!.equals(seen[0]!)).toBe(true);
+  });
 });
 
 describe("bundleConsistency wired to the async validator (no fail-open)", () => {

@@ -2044,6 +2044,28 @@ describe("verifyBundleCore refuses old shapes", () => {
     });
   });
 
+  test("verifies a bundle whose pinned Listing is over the size limit of a draft", async () => {
+    const fx = await buildFixture(buyerDid, signBuyer);
+    const scope: Record<string, unknown> = { ...fx.listing, futureOptionalMetadata: "x".repeat(16_384) };
+    delete scope.signature;
+    const listing = {
+      ...scope,
+      signature: await componentSignature(scope, ARTIFACT_SEPARATORS.Listing, sellerDid, signSeller),
+    };
+    (fx.agreement.listingRef as { contentHash: string }).contentHash = contentHash(listing);
+    (fx.bundle.listingRef as { contentHash: string }).contentHash = contentHash(listing);
+    await resignAgreement(fx);
+    (fx.bundle.agreementRef as { contentHash: string }).contentHash = contentHash(fx.agreement);
+    await resignFixture(fx, [
+      { party: buyerDid, sign: signBuyer },
+      { party: sellerDid, sign: signSeller },
+    ]);
+
+    const result = await verifyBundleCore("ref", depsFor(fx, { listing }));
+    expect(result.refs.find((ref) => ref.kind === "dacs-1-listing")).toMatchObject({ verdict: "ok" });
+    expect(result.ok).toBe(true);
+  });
+
   test("refuses a current bundle whose agreement ref resolves to an old-shape agreement", async () => {
     const fx = await buildFixture(buyerDid, signBuyer);
     const oldAgreement = {

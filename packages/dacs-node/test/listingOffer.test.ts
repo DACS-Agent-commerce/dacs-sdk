@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
-import { isListing, type Listing } from "@kynesyslabs/dacs/artifacts";
+import { isListing, type Listing, type ListingDraft } from "@kynesyslabs/dacs/artifacts";
+import { contentHash } from "@kynesyslabs/dacs/canonical";
 
 import {
   createDacsListingOfferManifestV1,
@@ -85,6 +86,27 @@ describe("one-click Listing offer siblings", () => {
       variants: [
         { profile: "pay-dem", listingId: "bounded-result-pay-dem" },
         { profile: "x402", listingId: "bounded-result-x402" },
+      ],
+    });
+  });
+
+  it("offers Listings whose identity has a session nonce as any other", () => {
+    const [payDem, x402] = (["pay-dem", "x402"] as const).map((profile) => {
+      const value = listing(profile);
+      value.seller.identity.sessionNonce = "ab".repeat(32);
+      expect(isListing(value)).toBe(true);
+      return value;
+    }) as [Listing, Listing];
+    const draft = structuredClone(payDem) as Partial<Listing>;
+    delete draft.signature;
+    expect(dacsListingRailProfileV1(draft as ListingDraft)).toBe("pay-dem");
+    expect(dacsListingOfferGroupV1(draft as ListingDraft)).toBe(dacsListingOfferGroupV1(payDem));
+    expect(dacsListingRailProfileV1(payDem)).toBe("pay-dem");
+    expect(createDacsListingOfferManifestV1([x402, payDem])).toMatchObject({
+      offerGroup: dacsListingOfferGroupV1(payDem),
+      variants: [
+        { profile: "pay-dem", listingContentHash: contentHash(payDem as unknown as Record<string, unknown>) },
+        { profile: "x402", listingContentHash: contentHash(x402 as unknown as Record<string, unknown>) },
       ],
     });
   });

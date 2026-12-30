@@ -6,6 +6,7 @@ import type {
   IdentityBundle,
   Listing,
   ListingDraft,
+  ListingEnvelope,
   PaymentRailRef,
   RevocationBinding,
   RevocationMarker,
@@ -13,11 +14,13 @@ import type {
 } from "../artifacts/types.js";
 import {
   isListing,
+  isIdentityBundle,
   isListingEnvelope,
   isListingPipelineValid,
   isPaymentRailRef,
   isRevocationBinding,
   isRevocationMarker,
+  listingEnvelopeRefusal,
 } from "../artifacts/validators.js";
 import {
   canonicalize,
@@ -32,7 +35,7 @@ import {
   snapshotCanonicalJsonRead,
 } from "../canonical/snapshot.js";
 import { DacsError } from "../errors.js";
-import { identityBundleHash } from "../identity/bundle.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import { claimIdentityKey } from "../identity/claimReference.js";
 import { isDacsPublicAddressV1 } from "./publicAddress.js";
 
@@ -382,7 +385,9 @@ async function checkRevokedSurface(
     return { disposition: "indeterminate", reason: "marker-unreadable" };
   }
   const marker: RevocationMarker = raw;
-  if (contentHash(raw) !== binding.markerContentHash) {
+  const input = signingBytesFor(raw, "RevocationMarker", isRevocationMarker);
+  if (!input.ok) return { disposition: "indeterminate", reason: "marker-unreadable" };
+  if (input.value.recordHash !== binding.markerContentHash) {
     return { disposition: "indeterminate", reason: "marker-content-hash-mismatch" };
   }
   if (
@@ -398,7 +403,7 @@ async function checkRevokedSurface(
   let signatureValid: unknown;
   try {
     signatureValid = await deps.verifyMarkerSignature({
-      signedBytes: signedBytes("dacs-revocation:v1:", contentHash(raw)),
+      signedBytes: input.value.bytes,
       signature: snapshotCanonicalJson(
         marker.signature,
         "revocation marker signature",
@@ -1170,10 +1175,9 @@ function captureListingValidationDeps(
 }
 
 const identityPresentationBytes = (bundle: IdentityBundle): Uint8Array => {
-  return signedBytes(
-    "dacs-bundle-presentation:v1:",
-    identityBundleHash(bundle),
-  );
+  const input = signingBytesFor(bundle, "IdentityBundle", isIdentityBundle);
+  if (!input.ok) throw new DacsError(`identity presentation cannot be checked (${input.error.code})`);
+  return input.value.bytes;
 };
 
 /**
@@ -1193,10 +1197,11 @@ export async function validateListingArtifact(
   } catch {
     return { disposition: "rejected", step: 1, reason: "schema-invalid" };
   }
-  if (!isListingEnvelope(capturedRaw)) {
-    return { disposition: "rejected", step: 1, reason: "schema-invalid" };
+  const refusal = listingEnvelopeRefusal(capturedRaw);
+  if (refusal !== null) {
+    return { disposition: "rejected", step: 1, reason: refusal };
   }
-  const envelope = capturedRaw;
+  const envelope = capturedRaw as ListingEnvelope;
   const candidateCanonical = canonicalize(capturedRaw);
   if (envelope.dacsVersion !== "1") {
     return {
@@ -1217,11 +1222,13 @@ export async function validateListingArtifact(
     return { disposition: "rejected", step: 3, reason: "outside-validity-window", listing };
   }
 
-  const listingContentHash = contentHash(capturedRaw);
+  const input = signingBytesFor(capturedRaw, "Listing", isListingEnvelope);
+  if (!input.ok) return { disposition: "rejected", step: 1, reason: "schema-invalid" };
+  const listingContentHash = input.value.recordHash;
   let listingSignatureValid: unknown;
   try {
     listingSignatureValid = await deps.verifyListingSignature({
-      signedBytes: signedBytes("dacs-listing:v1:", listingContentHash),
+      signedBytes: input.value.bytes,
       signature: snapshotCanonicalJson(
         listing.signature,
         "Listing signature verification input",

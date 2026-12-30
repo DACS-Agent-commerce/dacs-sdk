@@ -32,7 +32,7 @@ import {
   isEvidenceBoundFaultBundleExtendedPointer,
   isFaultAttestationBundle,
   isFaultBundleExtendedPointer,
-  isListingDraft,
+  hasListingDraftShape,
   isSettlementEvidence,
 } from "../artifacts/validators.js";
 import { signedBytes } from "../crypto/signing.js";
@@ -349,7 +349,7 @@ function listingScopeAndSigner(listing: Record<string, unknown>): {
   const signature = listing.signature;
   const pipeline = listing.pipeline;
   const scope = stripSignature(listing);
-  const normativeSeller = isListingDraft(scope)
+  const normativeSeller = hasListingDraftShape(scope)
     ? scope.seller.identity.presentedBy
     : null;
   const compactSeller = typeof listing.sellerPrimaryClaim === "string"

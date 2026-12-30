@@ -195,7 +195,7 @@ export async function verifyBundleCopy(
     if (sigBytes.length !== 64) {
       return { valid: false, reason: `signature by ${party} is not 64 bytes` };
     }
-    if (!(await deps.verify(message, sigBytes, key))) {
+    if (!(await deps.verify(Uint8Array.from(message), sigBytes, key))) {
       // A signature that resolves but does NOT verify taints the copy (§10.4.1).
       return { valid: false, reason: `signature by ${party} failed verification` };
     }
