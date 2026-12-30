@@ -585,6 +585,11 @@ test('a manual yes for a fee-cap hold with room under the hourly limit is signed
  const f=await fixture(t,purchase);await spentWrites(f,1);const p=policyWith(f,{maxWritesPerHour:2,maxWriteTotalOs:'1000000000'}),r=payDem();
  assert.equal((await p.decide(r)).reason,'write-fee-cap');assert.equal(await p.authorizeHeld(r,true),'signed');
 });
+test('a manual yes for a job-write-limit hold with room under the hourly limits is signed',async t=>{
+ const f=await fixture(t,purchase);await spentWrites(f,6);const p=policyWith(f,{maxWritesPerHour:7}),r=payDem(),signed=await signLines(f);
+ assert.equal((await p.decide(r)).reason,'job-write-limit');assert.equal(await p.authorizeHeld(r,true),'signed');
+ assert.equal(await signLines(f),signed+1);
+});
 for(const [label,limits,expected] of [
  ['hourly write limit',{maxWritesPerHour:1},'hourly-write-limit'],
  ['hourly DEM limit',{maxWritesPerHour:2,maxWriteTotalOs:TOTAL_OS.toString(),maxTotalOsPerHour:(TOTAL_OS+1n).toString()},'hourly-dem-limit']])

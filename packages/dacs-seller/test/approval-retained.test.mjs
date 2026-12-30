@@ -654,6 +654,20 @@ test('settle(id, unknown) needs an open retained authorization, and a confirm or
 // A refusal the operator may waive: 5 DEM against the fixture's 4 DEM fee cap, so the policy refuses only write-fee-cap.
 const waivable=(options={})=>evidence({rpcFeeDem:'2',...options});
 
+for(const [reason,limits] of [['hourly-write-limit',{maxWritesPerHour:1}],['hourly-dem-limit',{maxTotalOsPerHour:'5000000000'}]]){
+ test(`a manual yes for a ${reason} refusal with room under every other limit is signed`,async t=>{
+  const fixture=await ledgerFixture(t,{limits}),asked=[];
+  const manual=manualApprover(fixture,{authorize:async()=>{asked.push(1);return true;}}),{retained}=fixture.compose(fixture.restart(),manual);
+  await retained.prepare(evidence());
+  assert.equal(asked.length,0,'the first write is within the limit');
+  assert.equal((await fixture.restart().authorizeRetained(secondEvidence())).waiver!==undefined,true);
+  assert.equal(typeof (await retained.prepare(secondEvidence())).ledgerId,'string');
+  assert.equal(asked.length,1);assert.equal((await signLines(fixture.evidencePath)).length,2);
+  const refused=(await lines(fixture.evidencePath)).filter(line=>line.decision==='rejected').map(line=>line.policyReason);
+  assert.deepEqual([...new Set(refused)],[reason]);
+ });
+}
+
 for(const [cap,prior,request] of [['fee',1,waivable],['job',6,evidence]]){
  for(const [reason,limits] of [['hourly-write-limit',{maxWritesPerHour:prior}],['hourly-dem-limit',{maxTotalOsPerHour:String(prior*4_000_000_000+1_000_000_000)}]]){
   test(`retained sweeps wait for ${reason} before asking once about the ${cap} cap`,async t=>{
