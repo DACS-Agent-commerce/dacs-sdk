@@ -59,6 +59,14 @@ function directLeaf(version: string, { field = "dependencies", alias }: { field?
 }
 
 describe("advisory applicability from the lock", () => {
+  it("records only the known severity counts of a report", () => {
+    const audit = auditReport({});
+    Object.assign(audit.metadata.vulnerabilities, { unknown: 7, note: "extra" });
+    const policy = registryAuditPolicy(audit, auditLock({}), baseline);
+    expect(policy.observed).toEqual(counts);
+    expect(Object.keys(policy.observed)).toEqual(Object.keys(counts));
+  });
+
   it("preserves the original audit-version error as the unevaluated cause", () => {
     const cause = new Error("cannot read the installed version");
     const lock = { lockfileVersion: 3, packages: {

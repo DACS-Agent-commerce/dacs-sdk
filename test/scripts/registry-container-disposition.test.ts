@@ -3519,13 +3519,15 @@ describe("acceptance failure class", () => {
     expectClass("audit-policy", 1, audit === undefined ? {} : { "npm-audit.json": audit }, "functional");
   });
   const dependencyReport = (passed: boolean) => JSON.stringify({ schema: "dacs-registry-dependency-policy/v1", passed,
-    violations: passed ? [] : ["candidate package did not resolve through the isolated registry: node_modules/x"] });
+    violations: passed ? [] : [{ location: "node_modules/x", field: "resolved", value: null }] });
   it.each([
     ["no report", "functional", {}],
     ["an unparsable report", "functional", { "dependency-policy.json": "{" }],
     ["a report of another schema", "functional", { "dependency-policy.json": JSON.stringify({ schema: "x", passed: false, violations: ["v"] }) }],
     ["a report whose verdict contradicts its violations", "functional", { "dependency-policy.json": JSON.stringify({
       schema: "dacs-registry-dependency-policy/v1", passed: false, violations: [] }) }],
+    ["a report with a malformed violation", "functional", { "dependency-policy.json": JSON.stringify({
+      schema: "dacs-registry-dependency-policy/v1", passed: false, violations: ["node_modules/x"] }) }],
     ["a passing report", "functional", { "dependency-policy.json": dependencyReport(true) }],
     ["a rejecting report", "policy", { "dependency-policy.json": dependencyReport(false) }],
   ])("classifies a dependency-policy stop with %s as %s", (_label, failureClass, files) => {

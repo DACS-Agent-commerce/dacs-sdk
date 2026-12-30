@@ -2,7 +2,7 @@
 // Inert until the rehearsal calls it: the host's only way to read files that a
 // container could have written. Nothing here follows a link or replaces a file.
 import { createHash, randomUUID } from "node:crypto";
-import { closeSync, chmodSync, constants, existsSync, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { closeSync, chmodSync, constants, existsSync, fchmodSync, fsyncSync, linkSync, lstatSync, mkdirSync, opendirSync, openSync, readdirSync, realpathSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, posix } from "node:path";
 import { fileURLToPath } from "node:url";
 import { readBoundedFile } from "./acceptance-evidence-io.mjs";
@@ -133,14 +133,18 @@ export function sealProject(project, context, names, { reuseExisting = false } =
   const directories = new Set([...listed].flatMap(ancestors));
   requireDirectory(project);
   requireDirectory(dirname(context));
-  // readdir reports a link as a link, so only real directories are entered.
+  // A directory entry reports a link as a link, so only real directories are entered. Entries are
+  // read a few at a time, so a directory of any size is refused at its first unexpected entry.
   const visit = relative => {
-    for (const entry of readdirSync(join(project, relative), { withFileTypes: true })) {
-      const name = relative ? `${relative}/${entry.name}` : entry.name;
-      if (name === "node_modules") continue;
-      if (entry.isDirectory() && directories.has(name)) visit(name);
-      else if (!entry.isFile() || !listed.has(name)) throw new Error("unexpected project entry: " + name);
-    }
+    const directory = opendirSync(join(project, relative));
+    try {
+      for (let entry; (entry = directory.readSync()) !== null;) {
+        const name = relative ? `${relative}/${entry.name}` : entry.name;
+        if (name === "node_modules") continue;
+        if (entry.isDirectory() && directories.has(name)) visit(name);
+        else if (!entry.isFile() || !listed.has(name)) throw new Error("unexpected project entry: " + name);
+      }
+    } finally { directory.closeSync(); }
   };
   visit("");
   const orderedDirectories = [...directories].sort();
