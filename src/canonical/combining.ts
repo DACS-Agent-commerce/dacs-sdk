@@ -1,4 +1,3 @@
-import { types } from "node:util";
 import { DacsError } from "../errors.js";
 import { ranges } from "./combiningData.js";
 
@@ -21,6 +20,7 @@ for (const [count, group] of ranges) {
 const limitError = (message: string) => new DacsError(message, { code: "canonical.combining_mark_limit" });
 
 export function assertCombiningMarkLimit(text: string): void {
+  if (typeof text !== "string") throw new TypeError("expected a primitive string");
   let run = 0;
   for (let i = 0; i < text.length; i++) {
     const point = text.codePointAt(i)!;
@@ -35,6 +35,10 @@ export function assertCombiningMarkLimit(text: string): void {
 
 /** Check JSON data before its first NFC operation. Leave shape validation to the caller. */
 export function assertNewText(input: unknown): void {
+  if (typeof input === "string") return assertCombiningMarkLimit(input);
+  // Only inspect object trees on a host that can identify proxies without invoking traps.
+  const types = globalThis.process?.getBuiltinModule?.("node:util")?.types;
+  if (!types) throw new TypeError("only strings can be checked without host proxy detection");
   const pending = [input];
   const seen = new WeakSet<object>();
   while (pending.length) {
@@ -50,4 +54,21 @@ export function assertNewText(input: unknown): void {
       }
     }
   }
+}
+export function normalizeNfc(value: string): string {
+  assertCombiningMarkLimit(value);
+  return value.normalize("NFC");
+}
+
+export function tryNormalizeNfc(value: string): string | null {
+  try {
+    return normalizeNfc(value);
+  } catch (error) {
+    if (error instanceof DacsError) return null;
+    throw error;
+  }
+}
+
+export function isNfc(value: string): boolean {
+  return tryNormalizeNfc(value) === value;
 }
