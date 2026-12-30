@@ -5,11 +5,12 @@
 import test, { after, beforeEach, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, rm, chmod, symlink, writeFile, readFile, stat, open } from 'node:fs/promises';
+import { mkdtemp, mkdir, rm, readdir, chmod, symlink, writeFile, readFile, stat, open } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { PassThrough } from 'node:stream';
-import { canonicalize } from '@kynesyslabs/dacs-client';
+import { canonicalize, PURCHASE_STATE_SCHEMA } from '@kynesyslabs/dacs-client';
 import { TESTNET_PROFILE_TP1, TP1_APPROVED_IDENTITY_RECORD, TP1_BASE_REVISION, TP1_PROFILE_ID, TP1_PROFILE_REVISION } from '@kynesyslabs/dacs/wire';
 import { SELLER } from './fixtures.mjs';
 
@@ -99,15 +100,18 @@ function passiveService() {
   };
 }
 
+const BUYER_WALLET = '0x' + '12'.repeat(32);
+const BUYER_ACCOUNT = 'local:' + BUYER_WALLET;
+
 function fakeBuyer({ verified = verifiedListing(), fee = 2_000_000_000n, verifyError, registerError } = {}) {
   const calls = { verify: [], register: [], fees: 0, close: 0 };
   const passive = passiveService();
   return {
-    accountId: 'local:TEST-buyer-address', walletAddress: 'TEST-buyer-address', calls, passive,
+    accountId: BUYER_ACCOUNT, walletAddress: BUYER_WALLET, calls, passive,
     verifier: { async verify(request) { calls.verify.push(request); if (verifyError) throw verifyError; return verified; } },
     async readTransactionFees() { calls.fees += 1; return fee; },
     registerVerifiedSeller(listing, options) { calls.register.push({ listing, options }); if (registerError) throw registerError; },
-    soleRetainedPurchase: () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained' }),
+    soleRetainedPurchase: () => ({ accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained' }),
     service: {}, wallet: { request: async () => ({ success: true, data: {} }) },
     openPassiveService: () => passive,
     async close() { calls.close += 1; },
@@ -167,7 +171,7 @@ async function setup(t, { policy = POLICY, entries = [ENTRY], approval } = {}) {
 
 function options(overrides = {}, omit = []) {
   const all = { 'state-dir': undefined, 'seller-data-dir': undefined, rpc: 'https://rpc.example.com/', 'transport-authority': 'TEST-authority',
-    keystore: undefined, 'buyer-address': 'TEST-buyer-address', 'directory-origin': 'https://directory.example.com', 'listing-id': LISTING_ID,
+    keystore: undefined, 'buyer-address': BUYER_WALLET, 'directory-origin': 'https://directory.example.com', 'listing-id': LISTING_ID,
     'listing-version': String(LISTING_VERSION), 'seller-claim': SELLER.claim, 'seller-enrollment-file': undefined, 'fee-ceiling-os': '18000000000',
     'purchase-policy': undefined, result: undefined, ...overrides };
   return Object.entries(all).filter(([name, value]) => value !== undefined && !omit.includes(name));
@@ -193,7 +197,7 @@ beforeEach(() => {
   cells.buyerError = null;
   cells.seller = async () => { throw refusal('seller_start_failed'); };
   cells.runPurchase = passingRunPurchase;
-  cells.readback = async () => ({ service: passiveService(), accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 800_000, close: async () => {} });
+  cells.readback = async () => ({ service: passiveService(), accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 800_000, close: async () => {} });
   cells.readbackOptions = null;
   cells.writer = realResult.writeResultRecord;
   policyOpens.count = 0;
@@ -222,11 +226,23 @@ test('the command records listing verification and selector refusals before prep
   assert.equal(changedRecord.steps.some((row) => row.step === 'prepare'), false);
 });
 
+test('bad buyer and missing state parent both fail before the payment guard creates files', async t => {
+  for (const [invalid, code] of [[true, 'wallet_address_invalid'], [false, 'state_dir_invalid']]) {
+    const world = await setup(t);
+    const overrides = invalid ? { 'buyer-address': 'invalid' } : { 'state-dir': join(world.dir, 'missing', 'state') };
+    const argv = buyArgv(world, overrides);
+    assert.equal(await runTestnetBuy({ argv, io: terminal().io, clock: cliClock() }), 1);
+    assert.equal((await readRecord(world.resultPath)).stop.code, code);
+    assert.deepEqual((await readdir(world.dir)).filter(name => name.startsWith('.testnet-buy-')), []);
+    await assert.rejects(stat(world.stateDir), { code: 'ENOENT' });
+  }
+});
+
 test('with no keystore the script prints no wallet configured, exits 2 and opens no file, process or socket', async () => {
   const directory = await mkdtemp(join(tmpdir(), 'testnet-buy-cli-'));
   const state = join(directory, 'state'), result = join(directory, 'result.json');
   const terminalState = terminal();
-  const argv = ['buy', '--state-dir', state, '--result', result, '--buyer-address', 'TEST-buyer-address'];
+  const argv = ['buy', '--state-dir', state, '--result', result, '--buyer-address', BUYER_WALLET];
   assert.equal(await runTestnetBuy({ argv, io: terminalState.io, clock: cliClock() }), 2);
   assert.match(terminalState.errors(), /no wallet configured/);
   await assert.rejects(stat(state), /ENOENT/);
@@ -600,7 +616,7 @@ test('a passive readback that exceeds `READBACK_DEADLINE_MS` records `incomplete
   await mkdir(world.stateDir, { mode: 0o700 });
   await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
   const passive = { calls: 0, verifyDeal() { this.calls += 1; return new Promise(() => {}); }, status() { return { operation: { status: 'broadcast_reported', terms: { seller: { claim: SELLER.claim } } } }; } };
-  cells.readback = async () => ({ service: passive, accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained',
+  cells.readback = async () => ({ service: passive, accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained',
     tokenWindowEnd: 900_000, close: async () => {} });
   const clock = cliClock({ auto: [300_000] });
   assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock }), 1);
@@ -640,12 +656,12 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
   const savedTerms = {
     listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
     seller: { claim: SELLER.claim, payee: 'TEST-payee' },
-    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    buyer: { accountId: BUYER_ACCOUNT, wallet: BUYER_WALLET },
     price: { amountOs: PRICE_OS },
     preparedAt: new Date(EPOCH - 60_000).toISOString(),
   };
   const makeState = (operation) => ({
-    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
+    retained: { accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved' },
     ops: { get: () => operation },
     close() {},
   });
@@ -660,12 +676,12 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
   // Open purchase continues via resumePurchase with mode 'resume'.
   const openWorld = await setup(t);
   await seedDir(openWorld);
-  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'agreement-anchored', signatures: { agreement: 's' } } } };
+  const openOp = { id: RETAINED_ID, accountId: BUYER_ACCOUNT, status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'agreement-anchored', signatures: { agreement: 's' } } } };
   cells.buyerState = () => makeState(openOp);
   let composedMode = null, resumedCalls = 0, runCalls = 0;
   cells.buyer = (options) => {
     composedMode = options.mode;
-    return { ...fakeBuyer(), soleRetainedOperation: () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved', operation: openOp }) };
+    return { ...fakeBuyer(), soleRetainedOperation: () => ({ accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved', operation: openOp }) };
   };
   cells.seller = sellerStub;
   cells.runPurchase = async () => { runCalls += 1; };
@@ -736,7 +752,7 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
   ]) {
     const endedWorld = await setup(t);
     await seedDir(endedWorld);
-    cells.buyerState = () => makeState({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status, terms: savedTerms, state: { protocol: { stage } } });
+    cells.buyerState = () => makeState({ id: RETAINED_ID, accountId: BUYER_ACCOUNT, status, terms: savedTerms, state: { protocol: { stage } } });
     let started = 0;
     cells.buyer = () => { started += 1; return fakeBuyer(); };
     cells.seller = () => { started += 1; return sellerStub(); };
@@ -780,6 +796,251 @@ test('a second `buy` on a state dir with one open purchase resumes it without st
   assert.equal((await readRecord(busyWorld.resultPath)).stop.code, 'state_dir_busy');
 });
 
+const payer = '0x' + 'ab'.repeat(32);
+async function savedPayment(world, status) {
+  const accountId = 'local:' + payer;
+  const terms = {
+    listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH }, seller: { claim: SELLER.claim, payee: 'TEST-payee' },
+    buyer: { accountId, wallet: payer }, price: { amountOs: PRICE_OS }, preparedAt: new Date(EPOCH - 86_400_000).toISOString(),
+  };
+  await mkdir(world.stateDir, { mode: 0o700 });
+  await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  const db = new DatabaseSync(join(world.stateDir, 'purchases.sqlite'));
+  try {
+    db.exec(PURCHASE_STATE_SCHEMA);
+    db.prepare("INSERT INTO accounts (id, auth_issuer, auth_subject, created_at) VALUES (?, 'local', ?, 'now')").run(accountId, payer);
+    db.prepare("INSERT INTO operations (id, account_id, kind, idempotency_key, request_hash, status, terms, terms_hash, handoff_token_hash, expires_at, created_at, updated_at) VALUES (?, ?, 'purchase', 'one', 'request', ?, ?, 'terms', 'token', 'later', 'now', 'now')")
+      .run(RETAINED_ID, accountId, status, JSON.stringify(terms));
+  } finally { db.close(); }
+  return { id: RETAINED_ID, accountId, status, terms, state: { protocol: { stage: 'seller-committed' } } };
+}
+
+test('a reservation before approval recognizes the same wallet without its prefix in another state parent', async (t) => {
+  const world = await setup(t);
+  const { accountId, terms } = await savedPayment(world, 'awaiting_approval');
+  const { acquirePaymentGuard } = await import('../../scripts/testnet-buy/resume.mjs');
+  const guard = await acquirePaymentGuard({ stateDir: world.stateDir, keystore: world.keystore, intent: { accountId, terms } });
+  try { guard.reserve(RETAINED_ID); } finally { guard.release(); }
+  const parent = join(world.dir, 'other');
+  await mkdir(parent);
+  const argv = buyArgv(world, { 'state-dir': join(parent, 'next'), 'buyer-address': payer.slice(2).toUpperCase() });
+  let composed;
+  cells.buyer = options => { composed = options.buyerAddress; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  assert.equal(await runTestnetBuy({ argv, io: terminal().io, clock: cliClock() }), 0);
+  assert.equal(composed, payer);
+});
+
+test('a new purchase is refused beside a payment that may have been sent, and that payment is resumed after the token window', async (t) => {
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+  const world = await setup(t);
+  const operation = await savedPayment(world, 'payment_handoff');
+  let composed = 0, runs = 0;
+  cells.buyer = () => { composed += 1; return fakeBuyer(); };
+  cells.seller = sellerStub;
+  cells.runPurchase = async (options) => { runs += 1; return passingRunPurchase(options); };
+
+  const second = { 'state-dir': join(world.dir, 'second'), result: join(world.dir, 'second.json'), 'buyer-address': payer }, term = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, second), io: term.io, clock: cliClock() }), 1);
+  assert.equal((await readRecord(second.result)).stop.code, 'unresolved_payment');
+  assert.match(term.written(), /may already have been sent.*"state"/);
+  assert.doesNotMatch(term.written(), /could not be checked/);
+  assert.match(term.written(), /Do not pay again/);
+  await assert.rejects(stat(second['state-dir']), { code: 'ENOENT' });
+  assert.deepEqual([composed, runs], [0, 0]);
+
+  // The same check stands before a new purchase in a directory whose purchase store is empty.
+  const empty = { 'state-dir': join(world.dir, 'empty'), result: join(world.dir, 'empty.json'), 'buyer-address': payer };
+  await mkdir(empty['state-dir'], { mode: 0o700 });
+  await writeFile(join(empty['state-dir'], 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
+  await writeFile(join(empty['state-dir'], 'purchases.sqlite'), '');
+  cells.buyerState = () => ({ emptyPurchase: true, close() {} });
+  const emptyTerm = terminal();
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, empty), io: emptyTerm.io, clock: cliClock() }), 1);
+  assert.match(emptyTerm.written(), /Do not pay again/);
+  assert.doesNotMatch(emptyTerm.written(), /could not be checked/);
+  assert.equal((await readRecord(empty.result)).stop.code, 'unresolved_payment');
+  assert.deepEqual([composed, runs], [0, 0]);
+
+  const retained = { accountId: operation.accountId, operationId: RETAINED_ID, token: 'tok-ended' };
+  cells.buyerState = () => ({ retained, ops: { get: () => operation }, close() {} });
+  cells.buyer = () => ({ ...fakeBuyer(), accountId: operation.accountId, walletAddress: payer, soleRetainedOperation: () => ({ ...retained, operation }) });
+  let resumed;
+  cells.resumePurchase = async (options) => { resumed = options; options.record.stop = { reason: 'none' }; options.record.success = true; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world, { 'buyer-address': payer.toUpperCase() }), io: terminal().io, clock: cliClock({ start: 5_000 }) }), 0);
+  assert.equal(resumed.late, true);
+  assert.equal(resumed.tokenWindowEnd, 845_000);
+  assert.equal(runs, 0);
+});
+
+for (const scenario of ['lane interrupted', 'reported', 'late reported', 'stopped key', 'late decline', 'held', 'refused', 'wrong order', 'unconfirmed']) {
+  test(`restart checks the payment before the unavailable seller and never sends again after a handoff (${scenario})`, async t => {
+    const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+    t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+    const world = await setup(t), term = terminal(), calls = [];
+    const reported = scenario.endsWith('reported'), late = scenario.startsWith('late');
+    const operation = await savedPayment(world, reported ? 'broadcast_reported' : 'payment_handoff');
+    const { accountId } = operation, operationId = operation.id, token = 'tok-saved';
+    const retained = { accountId, operationId, token, operation };
+    const hostStop = scenario === 'lane interrupted', key = scenario === 'stopped key';
+    if (hostStop) operation.state.protocol.sellerSuspension = { cause: 'writes_stopped', id: 'saved' };
+    if (!late) operation.terms.preparedAt = new Date(EPOCH - 60_000).toISOString();
+    const unexpected = () => { calls.push('unexpected'); throw refusal('unexpected'); };
+    const txHash = 'ab'.repeat(32);
+    const neverExecuted = { operation: { ...operation, status: 'payment_uncertain' }, verification: { outcome: 'never_executed', txHash } };
+    const held = 'The payment is still unresolved. The wallet remains held.';
+    const service = {
+      prepare: unexpected, approve: unexpected, prepareHandoff: unexpected, nativePaymentLane: unexpected, reportWalletResult: unexpected,
+      async protocolRecheck(request) {
+        calls.push(['recheck', request]);
+        if (key) throw refusal('payment_recovery_uncertain');
+        return reported ? neverExecuted : { operation, verification: { outcome: 'no_transaction_reported' } };
+      },
+      async settleRetainedPayment(request) {
+        calls.push(['settle', request]);
+        return { operation, verification: { outcome: 'chain_unavailable' } };
+      },
+      async verifyDeal(request) { calls.push(['verify', request]); return neverExecuted; },
+      async cancel(request) {
+        calls.push(['cancel', request]);
+        if (scenario === 'refused') throw refusal('payment_recovery_uncertain', 'private error text');
+        if (scenario === 'unconfirmed') return { cancelled: false, operation, message: 'private error text' };
+        if (key || scenario === 'held') return { cancelled: false, operation, message: held };
+        return { cancelled: true, operation: { ...operation, id: scenario === 'wrong order' ? 'other' : operationId, status: 'cancelled' } };
+      },
+      async verifyDealPassive() { return { status: 'unavailable' }; },
+    };
+    cells.buyerState = () => ({ retained, ops: { get: () => operation }, close() {} });
+    cells.buyer = () => ({ ...fakeBuyer(), accountId, walletAddress: payer, soleRetainedOperation: () => retained, service,
+      cancelUnissuedPayment() { calls.push('check'); return service.cancel({ accountId, operationId }); },
+      verifier: { verify: unexpected }, wallet: { request: unexpected } });
+    cells.seller = () => { calls.push('seller'); throw refusal('seller_not_ready'); };
+    cells.runPurchase = unexpected;
+    cells.resumePurchase = realSteps.resumePurchase;
+    const argv = buyArgv(world, { 'buyer-address': payer.slice(2).toUpperCase() });
+    assert.equal(await runTestnetBuy({ argv, io: term.io, clock: cliClock(), fetchImpl: unexpected, spawnImpl: unexpected }), 1);
+    const request = { accountId, operationId };
+    assert.deepEqual(calls, [
+      late ? ['settle', request] : ['recheck', { operationId, token, ...(hostStop && { resumeSuspensionId: 'saved' }) }],
+      ...(late && reported ? [['verify', request]] : []), 'check', ['cancel', request],
+    ]);
+    const record = await readRecord(world.resultPath);
+    const uncertain = key || ['held', 'refused', 'wrong order', 'unconfirmed'].includes(scenario);
+    assert.equal(record.stop.reason, uncertain ? 'unknown-outcome' : 'refused');
+    assert.equal(record.stop.code, uncertain ? 'payment_recovery_uncertain' : 'purchase_cancelled');
+    if (reported) assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: txHash }]);
+    if (uncertain) assert.ok(term.written().includes(held + ' Do not pay again.'));
+    else assert.doesNotMatch(term.written(), /wallet remains held/i);
+    if (scenario === 'refused') {
+      assert.match(term.written(), /wallet remains held/i);
+      assert.ok(term.errors().includes(record.stop.code));
+    }
+    assert.doesNotMatch(term.written() + term.errors() + JSON.stringify(record), /private error text/);
+  });
+}
+
+for (const scenario of ['still reported', 'late still reported', 'late unverified readback', 'still reported at window end']) {
+  test(`restart waits for inclusion and delivery without another payment (${scenario})`, async t => {
+    const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+    t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+    const world = await setup(t), term = terminal(), calls = [], heldAt = [];
+    const late = scenario.startsWith('late'), expires = scenario.endsWith('window end');
+    const unverified = scenario === 'late unverified readback';
+    const clock = cliClock({ auto: [2_000] }), write = term.io.stdout.write;
+    term.io.stdout.write = chunk => {
+      if (/wallet remains held/i.test(chunk)) heldAt.push(clock.now());
+      return write(chunk);
+    };
+    const operation = await savedPayment(world, 'broadcast_reported');
+    if (!late) operation.terms.preparedAt = new Date(EPOCH - realSteps.TOKEN_WINDOW_MS + 5_000).toISOString();
+    const { accountId } = operation, operationId = operation.id, token = 'tok-saved';
+    const retained = { accountId, operationId, token, operation };
+    const txHash = 'ab'.repeat(32), awaiting = { operation, verification: { outcome: 'awaiting_inclusion', txHash } };
+    const unexpected = () => { calls.push('unexpected'); throw refusal('unexpected'); };
+    const service = {
+      prepare: unexpected, approve: unexpected, prepareHandoff: unexpected, nativePaymentLane: unexpected, reportWalletResult: unexpected,
+      async cancel() { calls.push('cancel'); throw refusal('invalid_state'); },
+      async protocolRecheck(request) { calls.push(['recheck', request]); return awaiting; },
+      async settleRetainedPayment(request) { calls.push(['settle', request]); return awaiting; },
+      async verifyDeal({ signal, ...request }) {
+        if (!signal) { calls.push(['verify', request]); return awaiting; }
+        calls.push(['poll', request, clock.now()]);
+        if (expires && clock.now() === 9_000) setImmediate(() => clock.advance(1_000));
+        if (expires || clock.now() === 5_000) return awaiting;
+        return { operation: { ...operation, status: 'settled_verified', state: { protocol: { stage: 'delivered' } } },
+          verification: { outcome: 'verified', txHash } };
+      },
+      async verifyDealPassive() { return { status: unverified ? 'unavailable' : 'verified' }; },
+    };
+    cells.buyerState = () => ({ retained, ops: { get: () => operation }, close() {} });
+    cells.buyer = () => ({ ...fakeBuyer(), accountId, walletAddress: payer, soleRetainedOperation: () => retained, service,
+      wallet: { request: unexpected } });
+    cells.seller = () => { calls.push('seller'); return sellerStub(); };
+    cells.runPurchase = unexpected;
+    cells.resumePurchase = realSteps.resumePurchase;
+    const argv = buyArgv(world, { 'buyer-address': payer.slice(2).toUpperCase() });
+    assert.equal(await runTestnetBuy({ argv, io: term.io, clock, fetchImpl: unexpected, spawnImpl: unexpected }), expires || unverified ? 1 : 0);
+    const request = { accountId, operationId }, poll = late ? request : { ...request, token };
+    assert.deepEqual(calls, [
+      ...(late ? [['settle', request], ['verify', request]] : [['recheck', { operationId, token }]]),
+      'seller', ['poll', poll, 5_000], ['poll', poll, 7_000], ...(expires ? [['poll', poll, 9_000]] : []),
+    ]);
+    const record = await readRecord(world.resultPath);
+    assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: txHash }]);
+    assert.deepEqual(heldAt, expires ? [10_000] : unverified ? [7_000] : []);
+    assert.equal(record.stop.reason, expires || unverified ? 'unknown-outcome' : 'none');
+    if (expires || unverified) {
+      assert.equal(record.stop.code, expires ? 'token_window_elapsed' : 'payment_read_unverified');
+      assert.equal(record.stop.action, 'readback_same_state_dir_before_new_buy');
+      assert.match(term.written(), /wallet remains held.*Do not pay again/i);
+      assert.ok(term.errors().includes(record.stop.code));
+    } else assert.ok(record.steps.some(step => step.code === 'authenticated_deliverable'));
+    assert.doesNotMatch(term.written() + term.errors() + JSON.stringify(record), /private error text|invalid_state/);
+  });
+}
+
+test('a recheck that reached delivery before seller startup continues only the verified payment', async t => {
+  const prevState = cells.buyerState, prevResume = cells.resumePurchase;
+  t.after(() => { cells.buyerState = prevState; cells.resumePurchase = prevResume; });
+  const world = await setup(t), calls = [];
+  const operation = await savedPayment(world, 'payment_handoff');
+  operation.terms.preparedAt = new Date(EPOCH - 60_000).toISOString();
+  const { accountId } = operation, operationId = operation.id, token = 'tok-saved';
+  const retained = { accountId, operationId, token, operation };
+  const settled = { ...operation, status: 'settled_verified' };
+  const verification = { outcome: 'verified', txHash: 'ab'.repeat(32) };
+  const unexpected = () => { calls.push('unexpected'); throw refusal('unexpected'); };
+  const service = {
+    prepare: unexpected, cancel: unexpected, reportWalletResult: unexpected,
+    async protocolRecheck() { calls.push('recheck'); throw refusal('selection_unbound'); },
+    async settleRetainedPayment(request) { calls.push(['settle', request]); return { operation: settled, verification }; },
+    async verifyDeal() {
+      calls.push('delivery');
+      return { operation: { ...settled, state: { protocol: { stage: 'delivered' } } }, verification };
+    },
+  };
+  cells.buyerState = () => ({ retained, ops: { get: () => operation }, close() {} });
+  cells.buyer = () => ({ ...fakeBuyer(), accountId, walletAddress: payer, soleRetainedOperation: () => retained, service,
+    wallet: { request: unexpected } });
+  cells.seller = () => { calls.push('seller'); return sellerStub(); };
+  cells.resumePurchase = realSteps.resumePurchase;
+  const argv = buyArgv(world, { 'buyer-address': payer });
+  assert.equal(await runTestnetBuy({ argv, io: terminal().io, clock: cliClock(), fetchImpl: unexpected, spawnImpl: unexpected }), 0);
+  assert.deepEqual(calls, ['recheck', ['settle', { accountId, operationId }], 'seller', 'delivery']);
+});
+
+test('a failed close keeps the readback instruction of a payment that may have been sent', async (t) => {
+  const world = await setup(t);
+  cells.buyer = () => ({ ...fakeBuyer(), close: async () => { throw refusal('test_close'); } });
+  cells.seller = sellerStub;
+  const original = { reason: 'unknown-outcome', code: 'token_window_elapsed', action: 'readback_same_state_dir_before_new_buy' };
+  cells.runPurchase = async ({ record, latch }) => { latch.stop('operator-interrupt'); record.stop = { ...original }; };
+  assert.equal(await runTestnetBuy({ argv: buyArgv(world), io: terminal().io, clock: cliClock() }), 1);
+  const { stop } = await readRecord(world.resultPath);
+  assert.deepEqual(stop, { ...original, closeCode: 'buyer_close_failed' });
+});
+
 test('an `agreement_commit_pending` stop prints the clear continue sentence on stdout and writes the fixed code and action in the result record', async (t) => {
   const world = await setup(t);
   cells.buyer = () => fakeBuyer();
@@ -801,7 +1062,7 @@ test('a non-host suspension refuses before starting the seller with purchase_sus
   const savedTerms = {
     listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
     seller: { claim: SELLER.claim, payee: 'TEST-payee' },
-    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    buyer: { accountId: BUYER_ACCOUNT, wallet: BUYER_WALLET },
     price: { amountOs: PRICE_OS },
     preparedAt: new Date(EPOCH - 60_000).toISOString(),
   };
@@ -812,8 +1073,8 @@ test('a non-host suspension refuses before starting the seller with purchase_sus
   const prevState = cells.buyerState;
   t.after(() => { cells.buyerState = prevState; });
   cells.buyerState = () => ({
-    retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' },
-    ops: { get: () => ({ id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms,
+    retained: { accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved' },
+    ops: { get: () => ({ id: RETAINED_ID, accountId: BUYER_ACCOUNT, status: 'agreement_pending', terms: savedTerms,
       state: { protocol: { stage: 'agreement-anchored', sellerSuspension: { id: 'susp_1', cause: 'seller_stopped' } } } }) },
     close() {},
   });
@@ -836,7 +1097,7 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   const savedTerms = {
     listing: { listingId: LISTING_ID, version: LISTING_VERSION, contentHash: LISTING_HASH },
     seller: { claim: SELLER.claim, payee: 'TEST-payee' },
-    buyer: { accountId: 'local:TEST-buyer-address', wallet: 'TEST-buyer-address' },
+    buyer: { accountId: BUYER_ACCOUNT, wallet: BUYER_WALLET },
     price: { amountOs: PRICE_OS },
     preparedAt: new Date(EPOCH - 60_000).toISOString(),
   };
@@ -866,8 +1127,8 @@ test('policy mismatch on a paid purchase reports saved status, listing mismatch 
   await mkdir(listingMismatchWorld.stateDir, { mode: 0o700 });
   await writeFile(join(listingMismatchWorld.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
   await writeFile(join(listingMismatchWorld.stateDir, 'purchases.sqlite'), '');
-  const openOp = { id: RETAINED_ID, accountId: 'local:TEST-buyer-address', status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'identity' } } };
-  cells.buyerState = () => ({ retained: { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-saved' }, ops: { get: () => openOp }, close() {} });
+  const openOp = { id: RETAINED_ID, accountId: BUYER_ACCOUNT, status: 'agreement_pending', terms: savedTerms, state: { protocol: { stage: 'identity' } } };
+  cells.buyerState = () => ({ retained: { accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved' }, ops: { get: () => openOp }, close() {} });
   cells.buyer = () => fakeBuyer({ verified: verifiedListing({ contentHash: '0'.repeat(64) }) });
   cells.seller = sellerStub;
   const listTerm = terminal();
@@ -943,7 +1204,7 @@ test('an incomplete restart readback keeps the same-directory recovery action wh
   await mkdir(world.stateDir, { mode: 0o700 });
   await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
   cells.readback = async () => ({
-    accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 0,
+    accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 0,
     service: passiveService(), close: async () => { throw new Error('close failed'); },
   });
   assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);
@@ -966,7 +1227,7 @@ for (const scenario of ['in-progress', 'expired', 'invalid-window', 'run-stopped
     cells.readback = async () => {
       if (scenario === 'invalid-window') throw refusal('buyer_readback_window_invalid');
       if (scenario === 'run-stopped') clock.advance(1_800_000);
-      return { accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: scenario === 'expired' ? 0 : 2_000_000,
+      return { accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: scenario === 'expired' ? 0 : 2_000_000,
         close: async () => { closed += 1; }, service: {
           status: () => ({ operation: { status: 'agreement_pending', terms: { seller: { claim: scenario === 'different-seller' ? 'did:demos:agent:TEST-other' : SELLER.claim } } } }),
           verifyDeal: async () => { reads += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
@@ -1004,7 +1265,7 @@ for (const [status, reads] of [['approved', 0], ['payment_handoff', 1], ['broadc
       await mkdir(world.stateDir, { mode: 0o700 });
       await writeFile(join(world.stateDir, 'purchase-policy.json'), `${canonicalize(POLICY)}\n`, { mode: 0o600 });
       let read = 0;
-      cells.readback = async () => ({ accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 2_000_000,
+      cells.readback = async () => ({ accountId: BUYER_ACCOUNT, operationId: RETAINED_ID, token: 'tok-retained', tokenWindowEnd: 2_000_000,
         close: async () => {}, service: {
           status: () => ({ operation: { status, terms: { seller: { claim: SELLER.claim } } } }),
           verifyDeal: async () => { read += 1; return { verification: { outcome: 'readback_only', authority: 'unqualified_host' } }; },
@@ -1091,7 +1352,7 @@ for (const state of ['incomplete', 'invalid-window']) {
     cells.readback = async () => {
       process.emit('SIGINT');
       if (state === 'invalid-window') throw refusal('buyer_readback_window_invalid');
-      return { service: passiveService(), accountId: 'local:TEST-buyer-address', operationId: RETAINED_ID,
+      return { service: passiveService(), accountId: BUYER_ACCOUNT, operationId: RETAINED_ID,
         token: 'tok-retained', tokenWindowEnd: 800_000, close: async () => {} };
     };
     assert.equal(await runTestnetBuy({ argv: readbackArgv(world), io: terminal().io, clock: cliClock() }), 1);

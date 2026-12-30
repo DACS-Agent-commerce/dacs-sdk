@@ -347,6 +347,10 @@ test('the result writer writes one bounded line of allowlisted fields, closed va
   }
   await accepts(valid({ stop: { reason: 'none' } }), 'success');
   const action = 'readback_same_state_dir_before_new_buy';
+  const stopped = { reason: 'unknown-outcome', code: 'token_window_elapsed', action, closeCode: 'seller_stop_failed' };
+  assert.deepEqual((await accepts(valid({ stop: stopped }), 'separate close failure')).stop, stopped);
+  const unsafe = { ...stopped, closeCode: 'private error text' };
+  assert.equal((await accepts(valid({ stop: unsafe }), 'close code token')).stop.closeCode, 'unknown_error');
   assert.deepEqual((await accepts(valid({ stop: { reason: 'unknown-outcome', code: 'outcome_unknown', action } }), 'unknown outcome')).stop,
     { reason: 'unknown-outcome', code: 'outcome_unknown', action });
   assert.equal((await accepts(valid({ stop: { reason: 'unknown-outcome' } }), 'the fixed action is supplied')).stop.action, action);

@@ -239,6 +239,31 @@ test('the effect pass deadline is accepted only inside the gate window of the se
   }
 });
 
+test('the paid buyer releases an unused Agreement request when the pass expires before signing', async t => {
+  const w = await paidWorld(t), wallet = w.factory()(), before = w.marks();
+  const { put } = w.journal;
+  let taken;
+  t.mock.method(w.journal, 'put', async (key, row) => {
+    await put(key, row);
+    if (!taken && row.stage === 'request-taken') {
+      taken = { key, requestHash: row.requestHash };
+      w.clock.advance(10_001);
+    }
+  });
+  const answer = await wallet.request(await agreementRequest(w));
+  assert.equal(answer.success, false);
+  assert.ok(taken);
+  const closed = { stage: 'key-closed', requestHash: taken.requestHash };
+  assert.deepEqual(await w.journal.get(taken.key), closed);
+  assert.deepEqual(w.marks(), before);
+
+  const next = await agreementRequest(w, { jobId: '01M5YKPJG0248H248H248H248J' });
+  assert.equal((await wallet.request(next)).success, true);
+  assert.deepEqual(await w.journal.get(taken.key), closed);
+  assert.equal(w.marks().signed, before.signed + 1);
+  assert.equal(w.marks().broadcasts, before.broadcasts + 1);
+});
+
 test('a storage CREATE through the paid factory refuses user_rejected for no answer or another digest, sends once on the exact approval, and keeps the bounded clock window', async (t) => {
   const w = await paidWorld(t), calls = [];
   const blockReads = () => w.node.calls.filter((row) => row.body?.params?.[0]?.message === 'getBlockByNumber').length;

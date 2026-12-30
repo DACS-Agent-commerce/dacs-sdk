@@ -139,9 +139,9 @@ function happyBuyer({ prepareHook = () => {}, verifyAnswers } = {}) {
   return buyer;
 }
 
-async function drive({ buyer, passiveReadback, latch = createRunLatch(), clock = testClock() } = {}) {
+async function drive({ buyer, passiveReadback, latch = createRunLatch(), clock = testClock(), onHeld } = {}) {
   const record = createRunRecord('2026-11-01T12:00:00.000Z');
-  await runPurchase({ buyer, passiveReadback: passiveReadback ?? { service: passiveService() }, latch, record, selection: SELECTION, clock });
+  await runPurchase({ buyer, passiveReadback: passiveReadback ?? { service: passiveService() }, latch, record, selection: SELECTION, clock, onHeld });
   return { record, latch, clock };
 }
 
@@ -629,6 +629,59 @@ for (const boundary of ['report-error', 'report-deadline', 'send-deadline', 'sen
     assert.equal(record.success, false);
   });
 }
+
+const writtenStop = async (record) => {
+  record.endedAt = record.startedAt;
+  let written;
+  await writeResultRecord({ writeFile: async (line) => { written = JSON.parse(line); }, sync: async () => {} }, record);
+  return written.stop;
+};
+const coded = (code, extra = {}) => Object.assign(new Error('TEST ' + code), { code, ...extra });
+const NAMED = { hash: PAY_HASH, nonce: 2 };
+for (const [name, arrange, hashes, code] of [
+  ['the wallet refuses', (buyer) => buyer.on('send', () => ({ success: false, data: null, error: { code: 'user_rejected' } })), 0, 'user_rejected'],
+  ['the node rejects the broadcast', (buyer) => buyer.on('send', () => ({ success: false, data: NAMED, error: { code: 'broadcast_rejected' } })), 1, 'broadcast_rejected'],
+  ['the wallet reports a lost answer', (buyer) => buyer.on('send', () => ({ success: false, data: NAMED, error: { code: 'outcome_unknown' } })), 1, 'outcome_unknown'],
+  ['the wallet throws with the transaction', (buyer) => buyer.on('send', () => { throw coded('test_lost', { data: NAMED }); }), 1, 'test_lost'],
+  ['the wallet names no transaction', (buyer) => buyer.on('send', () => ({ success: true, data: {} })), 0, 'wallet_result_invalid'],
+  ['the report is refused', (buyer) => buyer.on('reportWalletResult', () => { throw coded('profile_not_admitted'); }), 1, 'profile_not_admitted'],
+  ['a delivery read is refused', (buyer) => buyer.on('verifyDeal', () => { throw coded('profile_not_admitted'); }), 1, 'profile_not_admitted'],
+  ['the operator interrupts', (buyer, latch) => buyer.on('send', () => { latch.stop('operator-interrupt'); return { success: true, data: NAMED }; }), 1, 'run_stopped'],
+  ['the token window ends', (buyer, latch, clock) => buyer.on('send', () => { clock.setNow(845_000); return { success: true, data: NAMED }; }), 1, 'token_window_elapsed'],
+]) {
+  test(`once the wallet was asked to send, the record says the payment may be out when ${name}`, async () => {
+    const buyer = happyBuyer(), latch = createRunLatch(), clock = testClock();
+    let send = () => ({ success: true, data: NAMED });
+    const on = buyer.on;
+    buyer.on = (method, handler) => (method === 'send' ? (send = handler, buyer) : on(method, handler));
+    buyer.on('wallet', (request) => (request.method === 'sendTransaction' ? send() : { success: true, data: { signature: 'TEST-signature' } }));
+    arrange(buyer, latch, clock);
+    const { record } = await drive({ buyer, latch, clock });
+    assert.equal(record.success, false);
+    assert.deepEqual(record.transactions.filter((row) => row.step === 'payment-report'), Array(hashes).fill({ step: 'payment-report', hash: PAY_HASH }));
+    assert.deepEqual(await writtenStop(record), { reason: 'unknown-outcome', code, action: 'readback_same_state_dir_before_new_buy' });
+    assert.equal(buyer.requestCount('sendTransaction'), 1);
+  });
+}
+
+test('a send followed by an unverified readback warns even after the active service saw settlement', async () => {
+  const buyer = happyBuyer(), messages = [];
+  const service = { ...passiveService(), verifyDeal: async () => ({ verification: { outcome: 'unverified' } }) };
+  const { record } = await drive({ buyer, passiveReadback: { service }, onHeld: message => messages.push(message) });
+  assert.equal(record.stop.reason, 'unknown-outcome');
+  assert.equal(record.stop.code, 'payment_read_unverified');
+  assert.equal(buyer.requestCount('sendTransaction'), 1);
+  assert.deepEqual(messages, ['The payment is still unresolved. The wallet remains held. Do not pay again.']);
+});
+
+test('a refusal before the wallet is asked to send stays refused', async () => {
+  const buyer = happyBuyer(), messages = [];
+  buyer.on('nativePaymentLane', () => { throw coded('native_payment_lane_held'); });
+  const { record } = await drive({ buyer, onHeld: message => messages.push(message) });
+  assert.deepEqual(messages, ['The payment is still unresolved. The wallet remains held. Do not pay again.']);
+  assert.deepEqual(await writtenStop(record), { reason: 'refused', code: 'native_payment_lane_held' });
+  assert.equal(buyer.requestCount('sendTransaction'), 0);
+});
 
 for (const method of ['agreementIdentity', 'agreementDelegation', 'agreementPlan']) {
   for (const stage of ['bootstrap-failed', 'unexpected']) {

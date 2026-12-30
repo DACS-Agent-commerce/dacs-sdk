@@ -11,6 +11,7 @@ import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { canonicalize, parseDemosAgentClaimReference, sha256Hex } from '@kynesyslabs/dacs';
+import { contentHash } from '@kynesyslabs/dacs/canonical';
 import { activeRig, assertRigWrite, networkIdentityRecord } from '@kynesyslabs/dacs/rig';
 import { DACS_SELLER_DISCOVERY_PATH, DACS_SELLER_HTTP_LIMITS, TESTNET_PROFILE_TP1, isPublicEndpoint, isTp1WireProfile, verifyEndpointProof } from '@kynesyslabs/dacs/wire';
 import { PAID_WRITE_FEE_CEILING_OS, PURCHASE_STATE_SCHEMA, createCoordinateStore, createDelegatedPurchaseApprovalReader, createDemDeliveryContextRouteCaller, createDevnetNativeCommitmentCapability,
@@ -23,8 +24,11 @@ import { TP1_DELIVERY_SOURCE_OPTIONS } from '@kynesyslabs/dacs-client/wallet/dev
 import { openDurableWalletJournal } from '@kynesyslabs/dacs-client/wallet/durable-journal';
 import { DEVNET_DELIVERY_POLICY, DEVNET_SETTLEMENT_POLICY, createNodeTransportOwner, openKeystoreWalletSession } from '@kynesyslabs/dacs-client/node-wallet';
 import { checkSqlitePurchaseDatabase, stampSqlitePurchaseDatabase } from '../../packages/dacs-client/src/util/sqlite-purchase-admission.mjs';
+import { usesNativeAgreementPayment } from '../../packages/dacs-client/src/dacs/native-agreement-payment-consumer.mjs';
+import { paymentToClose } from '../../packages/dacs-client/src/devnet-demo/issued-readback.mjs';
 import { createPaidApprovedWalletFactory } from './approval.mjs';
 import { assertWalletJournalAllowsEmptyStore, classifyPurchaseStoreEmptiness } from './empty-store.mjs';
+import { PAID_PURCHASE_STATUSES, resumableHostSuspensionId } from './resume.mjs';
 
 const SECRET_FILE = 'handoff-secret';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -219,7 +223,7 @@ function verifiedEndpointOf(selection, verified) {
  */
 export function createSelectionBinder({ selection }) {
   const { listingId, version, seller } = selection;
-  let registered = null, bound = null;
+  let registered = null, bound = null, paid = null;
   const unbound = (what) => refusal('selection_unbound', `no ${what} is held for this seller`);
   const mismatch = (why) => refusal('selection_mismatch', why);
   const proofNames = (proof, endpoint) => proof?.payload?.seller === endpoint.seller && proof.payload.publicEndpoint === endpoint.publicEndpoint
@@ -233,6 +237,19 @@ export function createSelectionBinder({ selection }) {
       registered = Object.freeze({ ...endpoint, listingPin: Object.freeze(endpoint.listingPin) });
       return registered;
     },
+    // A retained Listing is evidence for this order's delegated commands only. It cannot register a new purchase or discovery.
+    retainPaidSeller(operation, { publicOrigin }) {
+      const { id, status, terms, termsHash } = operation, listing = operation.state?.protocol?.listing;
+      if (registered || paid || !id || !PAID_PURCHASE_STATUSES.has(status) || !isPublicEndpoint(publicOrigin)
+        || listing?.seller?.publicEndpoint !== publicOrigin || terms.protocol?.sellerAgent !== new URL(publicOrigin).origin
+        || terms.seller?.claim !== seller || listing.seller.identity?.presentedBy !== seller
+        || terms.listing?.listingId !== listingId || listing.listingId !== listingId
+        || terms.listing.version !== version || listing.listingVersion !== version
+        || contentHash(terms) !== termsHash || contentHash(listing) !== terms.listing.contentHash) {
+        throw mismatch('the retained purchase does not identify this seller and Listing');
+      }
+      paid = { id, termsHash, publicOrigin };
+    },
     bindVerifiedSelection(verified, endpointProof) {
       if (bound) throw refusal('selection_already_bound', 'the selection is already bound');
       if (!registered) throw unbound('registered seller');
@@ -244,7 +261,9 @@ export function createSelectionBinder({ selection }) {
       return bound;
     },
     boundSelection: () => bound,
-    sellerEndpoint(claim) {
+    sellerEndpoint(claim, operation) {
+      if (paid && claim === seller && operation?.id === paid.id && operation.termsHash === paid.termsHash
+        && PAID_PURCHASE_STATUSES.has(operation.status) && contentHash(operation.terms) === paid.termsHash) return paid.publicOrigin;
       if (!registered || claim !== registered.seller) throw unbound('registered seller');
       return registered.publicEndpoint;
     },
@@ -446,7 +465,41 @@ function networkSourceOptions() {
  * refusal propagates unchanged for any other seller, so no endpoint is returned and nothing is signed or sent.
  */
 export function sellerCommandsResolver(binder) {
-  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim) });
+  return (operation) => ({ endpoint: binder.sellerEndpoint(operation?.terms?.seller?.claim, operation) });
+}
+
+// These actions are available only on a retained purchase in the buyer's own account.
+export function paidRecovery({ service, protocol, accountId, operationId, db, ops, coordinates, sourceCapability }) {
+  return {
+    async cancelUnissuedPayment() {
+      const operation = ops.get(accountId, operationId), coords = coordinates.get(operationId);
+      if (!usesNativeAgreementPayment(operation) || contentHash(operation.terms) !== operation.termsHash
+        || !['payment_handoff', 'payment_uncertain'].includes(operation.status)
+        || coords?.kind !== 'dem-transfer' || coords.verifiedAt || coords.reportedTxHash) return null;
+      // Check the exact approved handoff before asking the client to prove non-issue again under the wallet lock.
+      paymentToClose({ sourceCapability, operation, coordinates: coords, original: coords, events: ops.history(operationId),
+        approval: db.prepare('SELECT * FROM approvals WHERE operation_id = ?').get(operationId) });
+      try {
+        if ((await protocol.readIssuedPaymentForHandoff(operation)).status !== 'none') return null;
+      } catch (error) {
+        // Only the client's own cancellation can prove that a called key never ran. Every other doubt stays held.
+        if (error?.code !== 'payment_recovery_uncertain' || error.details?.keyCalled !== true) throw error;
+      }
+      // The final check can find a payment. Let the driver verify the full reply and continue that purchase.
+      return service.cancel({ accountId, operationId });
+    },
+    async resumePaidHostStop(resumeSuspensionId) {
+      // The local account authenticates the retained payment. The protocol checks admission, buyer access and the exact id again.
+      const checked = await service.settleRetainedPayment({ accountId, operationId });
+      const { operation, verification } = checked;
+      if (verification?.outcome !== 'verified' || operation?.status !== 'settled_verified'
+        || operation.id !== operationId || operation.accountId !== accountId
+        || !resumeSuspensionId || resumableHostSuspensionId(operation) !== resumeSuspensionId) {
+        throw refusal('purchase_suspended', 'the saved paid host stop could not be verified');
+      }
+      return { verification, operation: await protocol.recheck(operation, coordinates.get(operation.id), { resumeSuspensionId }) };
+    },
+  };
 }
 
 // The fee answer of the held chain, read once within FEE_READ_DEADLINE_MS of the monotonic clock and frozen.
@@ -585,7 +638,9 @@ export async function composeTestnetBuyer(options) {
       service: { kind: 'fixed-text' }, buyerAccess,
       dacsProtocol: { walletAgreement: { rpcUrl, network: networkIdentityRecord().network, sourceCapability, journal, walletFactory: paidFactory },
         nativeSellerCommitment, nativeAgreementPayment: sourceCapability, nativePaymentEvidence, sellerTransport, demDeliveryContext, nativeDemDelivery } });
-    const service = createPurchaseService({ db, ops, coordinates, store, accounts: localAccounts, challenges, config, purposes, verifier,
+    // A resumed purchase's account was checked against the wallet above; its late payment readback is addressed by that account.
+    const accounts = localAccounts ?? createLocalPurchaseAccount({ db, store, wallet: buyerAddress, now });
+    const service = createPurchaseService({ db, ops, coordinates, store, accounts, challenges, config, purposes, verifier,
       chain: sourceCapability.chainReader(), protocol, admission, stopped: latch.stopped, feeCeilingOs, now });
     const innerWallet = paidFactory();
     const wallet = Object.freeze({ ...innerWallet, request(call, callOptions) {
@@ -596,7 +651,8 @@ export async function composeTestnetBuyer(options) {
     } });
     return Object.freeze({
       service, protocol, verifier, wallet, binding, accountId, walletAddress,
-      registerVerifiedSeller: binder.registerVerifiedSeller,
+      registerVerifiedSeller: binder.registerVerifiedSeller, retainPaidSeller: binder.retainPaidSeller,
+      ...(retained && paidRecovery({ service, protocol, accountId, operationId: retained.operationId, db, ops, coordinates, sourceCapability })),
       soleRetainedPurchase: () => soleRetainedPurchase({ db, ops }),
       soleRetainedOperation: () => {
         const found = soleRetainedPurchase({ db, ops });

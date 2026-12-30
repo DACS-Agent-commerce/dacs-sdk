@@ -1,5 +1,6 @@
 import { ordersForReview } from '../../packages/dacs-client/test/helpers/order-review.mjs';
 import assert from 'node:assert/strict';
+import { contentHash } from '@kynesyslabs/dacs/canonical';
 import { installRetainedReadbackStandIns } from '../../packages/dacs-client/test/helpers/retained-native-readback-stand-ins.mjs';
 import { FIXTURE_RECEIPT_LIMITS } from '../../packages/dacs-client/test/helpers/wire-client-fixture.mjs';
 
@@ -18,6 +19,7 @@ const { paymentAgreement, checkBuyerSignature } = await import('../../packages/d
 const { EXECUTION_WINDOW_BLOCKS, SAFETY_MARGIN_BLOCKS } = await import('../../packages/dacs-client/src/wallet/storage-write-fate.mjs');
 const { walletLaneKey } = await import('../../packages/dacs-client/src/wallet/wallet-lane.mjs');
 const { walletPaymentContent, signedTransfer } = await import('../../packages/dacs-client/test/helpers/signed-transfer.mjs');
+const { paidRecovery } = await import('../../scripts/testnet-buy/buyer.mjs');
 const { createRunLatch } = await import('../../scripts/testnet-buy/limits.mjs');
 const { createRunRecord, resumePurchase, TOKEN_WINDOW_MS } = await import('../../scripts/testnet-buy/steps.mjs');
 
@@ -42,7 +44,7 @@ function compose(w) {
       nativeAgreementPayment: source,
     },
   });
-  return { source, service: w.serviceWith(protocol) };
+  return { source, protocol, service: w.serviceWith(protocol) };
 }
 
 function proofNode(w, readBlock = value => value) {
@@ -72,13 +74,15 @@ export async function driverPayment(t, stop = 'after-key', prior) {
   const idempotencyKey = prior ? 'TEST-next' : 'TEST-driver';
   const { operationId, token, key } = await w.seedCommitted(idempotencyKey, { deadline, createNonce: prior ? 2 : 1 });
   const current = () => w.ops.get(accountId, operationId);
+  // The seeded row carries a stand-in terms hash. The script's recovery compares the real one, which the client saves on prepare.
+  w.db.prepare('UPDATE operations SET terms_hash = ? WHERE id = ?').run(contentHash(current().terms), operationId);
   const { jobId } = current().terms.protocol;
   const laneKey = walletLaneKey(key), lane = await w.durable.get(laneKey);
   const terms = { deadline, payoutBindings: [{ payeeAddress: w.seller.address }] };
   lane.signedTransaction.content.data = ['storageProgram', { metadata: { artifactKind: 'Agreement' }, data: { jobId, terms } }];
   await w.durable.put(laneKey, lane);
 
-  let { source, service } = compose(w);
+  let { source, protocol, service } = compose(w);
   if (prior) {
     // The earlier order ended with proof that its payment can no longer land, so nothing is left to acknowledge.
     assert.deepEqual(ordersForReview(w, operationId), []);
@@ -112,6 +116,7 @@ export async function driverPayment(t, stop = 'after-key', prior) {
     requests.push({ guard: current().state.protocol.nativePaymentRequestHash, prepared: (await keyRow())?.[1] });
     return duringPayment(source, purchases, request, async () => {
       if (stop === 'before-key') throw new Error('TEST-stop before key');
+      if (stop === 'closed-unused') return { success: false, data: null, error: { code: 'upstream_unavailable' } };
       const content = { ...walletPaymentContent(request.params[0].content), reference_block: REFERENCE };
       const options = { ...source, purchases, stopped: () => false, requirePass: true };
       const observed = await paymentAgreement(options, content);
@@ -138,26 +143,30 @@ export async function driverPayment(t, stop = 'after-key', prior) {
       latch.stop('TEST-end-of-payment');
       return result;
     } };
-    return resumePurchase({ buyer: { service: active, wallet, accountId, walletAddress: signer.address, soleRetainedPurchase: retained },
+    // The script's own recovery over the real client, as composeTestnetBuyer adds it for a retained purchase.
+    const recovery = paidRecovery({ service, protocol, accountId, operationId, db: w.db, ops: w.ops, coordinates: w.coordinates, sourceCapability: source });
+    return resumePurchase({ buyer: { service: active, wallet, accountId, walletAddress: signer.address, soleRetainedPurchase: retained, ...recovery },
       passiveReadback: w.compose({ passiveOnly: true }), latch, record: createRunRecord(new Date(w.clock).toISOString()),
       selection, clock, retained: retained(), tokenWindowEnd: w.clock + TOKEN_WINDOW_MS });
   };
   const record = await run();
   assert.equal(requests.length, 1, JSON.stringify(record.steps));
-  assert.equal(signatures.length, Number(stop !== 'before-key'), JSON.stringify(record.steps));
+  assert.equal(signatures.length, Number(!['before-key', 'closed-unused'].includes(stop)), JSON.stringify(record.steps));
   const restart = async () => {
     await w.restart();
-    ({ source, service } = compose(w));
+    ({ source, protocol, service } = compose(w));
     bindHistory();
   };
-  const cancel = async (head, readBlock) => {
+  const atHead = async (head, readBlock, call) => {
     proofNode(w, readBlock);
     w.head = head;
-    try { return (await service.cancel({ accountId, operationId })).cancelled; }
+    try { return await call(); }
     finally { delete w.readNode; delete w.head; }
   };
+  const cancel = async (head, readBlock) => (await atHead(head, readBlock, () => service.cancel({ accountId, operationId }))).cancelled;
+  const runAt = head => atHead(head, undefined, run);
   const events = type => w.ops.history(operationId).filter(event => event.type === type);
   const counts = () => ({ requests: requests.length, signatures: signatures.length, sends: sends.length + w.sends(),
     payments: events('settled_verified').length, guards: events('protocol_native_wallet_guard_issued').length });
-  return { w, current, history, requests, signatures, sends, keyRow, counts, record, restart, cancel, run, dispatch, operationId };
+  return { w, current, history, requests, signatures, sends, keyRow, counts, record, restart, cancel, run, runAt, dispatch, operationId };
 }

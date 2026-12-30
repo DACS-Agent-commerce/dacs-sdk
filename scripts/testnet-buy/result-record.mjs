@@ -10,8 +10,8 @@ const CODE_TOKEN = /^[a-z][a-z0-9_-]{0,63}$/;
 const UNKNOWN_CODE = 'unknown_error';
 const TRANSACTION_HASH = /^[0-9a-f]{64}$/;
 const ISO_TIME = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
-// The one next step after an unknown outcome: read back from the same state directory before any new buy.
-const UNKNOWN_OUTCOME_ACTION = 'readback_same_state_dir_before_new_buy';
+/** The one next step after an unknown outcome: read back from the same state directory before any new buy. */
+export const UNKNOWN_OUTCOME_ACTION = 'readback_same_state_dir_before_new_buy';
 /** Fixed stop action when waiting for the seller's commitment reaches its limit without paying. */
 export const CONTINUE_SAME_COMMAND_ACTION = 'continue_same_command';
 const STEPS = new Set([
@@ -71,7 +71,7 @@ function stopEntry(stop) {
     if (stop.action !== undefined) throw invalid('stop action is only for an unknown outcome');
     return { reason, ...codes };
   }
-  const codes = codesOf(stop);
+  const codes = { ...codesOf(stop), ...codeField('closeCode', stop.closeCode) };
   if (codes.code === 'token_window_elapsed' && stop.action === undefined) return { reason, ...codes };
   if (stop.action !== undefined && stop.action !== UNKNOWN_OUTCOME_ACTION) throw invalid(`stop action must be ${UNKNOWN_OUTCOME_ACTION}`);
   return { reason, ...codes, action: UNKNOWN_OUTCOME_ACTION };
@@ -97,7 +97,7 @@ function buildRecord(record) {
 
 /**
  * writeResultRecord(handle, record) writes the run's result as one UTF-8 JSON line to a `node:fs/promises` FileHandle
- * and syncs it. The line is built fresh from the allowlisted fields of `record` only; `code` and `causeCode` that are
+ * and syncs it. The line is built fresh from the allowlisted fields of `record` only; `code`, `causeCode` and `closeCode` that are
  * not code tokens are written as `unknown_error`, and an unknown outcome carries the fixed readback action except for
  * `token_window_elapsed`, where this version can no longer read the purchase. Under a
  * rig profile the line also carries the profile's stamp, `networkProfile`. Throws TypeError `result_record_invalid`, before

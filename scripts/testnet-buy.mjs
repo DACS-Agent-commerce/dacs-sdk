@@ -17,7 +17,7 @@ import { startSellerProcess, fetchSellerReady } from './testnet-buy/seller-proce
 import { createTerminalApproval } from './testnet-buy/approval.mjs';
 import { composeTestnetBuyer, createInRunPassiveReadback, openBuyerReadback, openBuyerState, readSellerEnrollment, soleRetainedPurchase } from './testnet-buy/buyer.mjs';
 import { TOKEN_WINDOW_MS, AGREEMENT_COMMIT_PENDING_MESSAGE, createRunRecord, readbackPurchase, resumePurchase, runPurchase } from './testnet-buy/steps.mjs';
-import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
+import { PAID_PURCHASE_STATUSES, PURCHASE_SUSPENDED_MESSAGE, acquirePaymentGuard, acquireRunLock, buyerWallet, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage, hasRunLockFile, hasSavedPurchaseDb, paymentPending, readSavedPurchaseMeta } from './testnet-buy/resume.mjs';
 
 /** RUN_USAGE_EXIT and RUN_REFUSAL_EXIT are the two failure exits; 0 is `--help`, a delivered buy, or a delivered re-run from saved status. */
 export const RUN_USAGE_EXIT = 2;
@@ -51,11 +51,14 @@ const USAGE_LINES = [
   'using the absolute path to the key in that directory.',
   '  "delegatedSessions": { "encryptionKeyPath": "<seller-data-dir>/seller-session-key.json" }',
   '',
-  'After an unknown-outcome, recover this same state directory with readback before any new buy: a new directory has a new',
-  'journal and idempotency key, so it cannot protect against a second payment.',
-  'Re-running buy with the same --state-dir continues its single open purchase from its saved stage without re-signing',
-  'saved signatures or repeating a payment. A new purchase requires a new state directory, or one whose purchase store',
-  'and wallet journal are both empty.',
+  'After an unknown-outcome, check this same state directory before any new buy. The passive readback command works',
+  'only within the original 14-minute token window. A new directory has a separate journal and idempotency key.',
+  'Re-running buy with the same --state-dir and a new --result continues its single open purchase without re-signing',
+  'saved signatures or repeating a payment, also after the 14-minute token window once a payment may have been sent.',
+  'A declined handoff stays open until the same command can prove no payment was issued and cancel it.',
+  'A new purchase requires a new state directory, or one whose purchase store and wallet journal are both empty. It is',
+  'refused for an unresolved wallet payment or a matching open order. Keep the same keystore directory and state',
+  'directories. The purchase lock beside the keystore records where to check earlier handoffs, even across parents.',
 ].join('\n');
 const NO_WALLET_MESSAGE = 'no wallet configured: pass --keystore <absolute path to the wallet keystore> and --buyer-address <its Demos address>';
 
@@ -105,6 +108,7 @@ function checkArguments(command, values) {
   if (!values.keystore || !values['buyer-address']) {
     return { exitCode: RUN_USAGE_EXIT, message: NO_WALLET_MESSAGE };
   }
+  values['buyer-address'] = buyerWallet(values['buyer-address']);
   if (command === 'buy' && values['fee-ceiling-os'] !== undefined) assertFeeCeiling(values['fee-ceiling-os']);
   checkSelector(command, values);
   const required = command === 'buy'
@@ -198,6 +202,11 @@ function refusalRecord(record, step, error, latch) {
   record.success = false;
   const { code, causeCode, unknown } = classifyStepError(error);
   record.step(step, unknown ? 'unknown' : 'refused', code, causeCode);
+  // Keep the first close failure on the stop. Each failure also has its own step.
+  if (record.stop?.reason === 'unknown-outcome') {
+    record.stop.closeCode ??= code;
+    return;
+  }
   const reason = latch.reason() ?? error?.stopReason ?? (unknown ? 'unknown-outcome' : 'refused');
   record.stop = { reason, ...(code === undefined ? {} : { code }), ...(causeCode === undefined ? {} : { causeCode }) };
 }
@@ -251,9 +260,21 @@ async function prepareBuyState(stateDir, output) {
 async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, wallNow, enrollment }) {
   const stateDir = values['state-dir'], sellerDataDir = values['seller-data-dir'];
   const selection = { listingId: values['listing-id'], version: Number(values['listing-version']), seller: values['seller-claim'] };
-  const { mode, runLock } = await prepareBuyState(stateDir, io.stdout);
-  let buyer = null, seller = null;
+  const wallet = values['buyer-address'];
+  const onHeld = message => io.stdout.write(`${message}\n`);
+  const intent = { accountId: `local:${wallet}`, terms: { buyer: { wallet }, seller: { claim: selection.seller }, listing: { listingId: selection.listingId } } };
+  const showBlocked = (error) => {
+    if (error?.code === 'unresolved_payment') io.stdout.write(`${error.message}\n`);
+    throw error;
+  };
+  const guard = () => acquirePaymentGuard({ stateDir, keystore: values.keystore, intent }).catch(showBlocked);
+  let buyer = null, seller = null, paymentGuard = null, runLock = null;
   try {
+    // Refuse new directories before creation. For an existing store first identify paid recovery, which cannot pay.
+    if (!(await hasSavedPurchaseDb(stateDir))) paymentGuard = await guard();
+    const prepared = await prepareBuyState(stateDir, io.stdout);
+    runLock = prepared.runLock;
+    const { mode } = prepared;
     let policy;
     try {
       policy = await openPurchasePolicy({ stateDir, mode: mode === 'buy' ? 'buy' : 'readback', policy: values.policy });
@@ -264,7 +285,7 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       }
       throw error;
     }
-    let resumeOp = null, tokenWindowEnd = null, resumingExisting = false;
+    let resumeOp = null, tokenWindowEnd = null, resumingExisting = false, late = false;
     if (mode === 'resume') {
       let preState;
       try {
@@ -318,8 +339,10 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         throw Object.assign(new Error('the selected seller is not enrolled'), { code: 'seller_not_enrolled', step: 'seller-start' });
       }
       const windowState = computeTokenWindowEnd(resumeOp, { clock, now: wallNow, tokenWindowMs: TOKEN_WINDOW_MS });
-      tokenWindowEnd = windowState.tokenWindowEnd;
-      if (windowState.remainingMs <= 0) {
+      // A payment that was handed out is still read back and reported after the window, for one more window and without its token.
+      late = windowState.remainingMs <= 0 && PAID_STATUSES.has(resumeOp.status);
+      tokenWindowEnd = late ? clock.now() + TOKEN_WINDOW_MS : windowState.tokenWindowEnd;
+      if (windowState.remainingMs <= 0 && !late) {
         io.stdout.write(`${formatTokenWindowElapsedMessage({ status: resumeOp.status })}\n`);
         record.step('readback', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');
@@ -328,6 +351,8 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       }
     }
 
+    const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
+    if (!isPaidResume && !paymentGuard) paymentGuard = await guard();
     const passphrase = await readPassphrase({ input: io.stdin, output: io.stdout, latch });
     stopIfLatched(latch, 'seller-start');
     const approval = createTerminalApproval({ input: io.stdin, output: io.stdout, latch });
@@ -335,21 +360,37 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       transportAuthority: values['transport-authority'], keystorePath: values.keystore, passphrase, buyerAddress: values['buyer-address'],
       feeCeilingOs: values['fee-ceiling-os'], latch, approval, clock, now: wallNow, fetchImpl, directoryOrigin: values['directory-origin'],
       purchasePolicy: policy, sellerEnrollmentFile: values['seller-enrollment-file'], selection }));
-    try {
-      seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
-    } catch (error) {
-      // The seller had started and reported its listener; only its readiness answer is missing.
-      if (error?.code === 'seller_not_ready') {
-        record.step('seller-start', 'ok');
-        error.step = 'seller-ready';
+    const startSeller = async () => {
+      stopIfLatched(latch, 'seller-start');
+      try {
+        seller = await atStep('seller-start', () => startSellerProcess({ sellerDataDir, stateDir, spawnImpl, clock, fetchImpl: fetchSellerReady }));
+      } catch (error) {
+        // The seller had started and reported its listener; only its readiness answer is missing.
+        if (error?.code === 'seller_not_ready') {
+          record.step('seller-start', 'ok');
+          error.step = 'seller-ready';
+        }
+        throw error;
       }
-      throw error;
-    }
-    record.step('seller-start', 'ok');
-    record.step('seller-ready', 'ok');
-    stopIfLatched(latch, 'seller-ready');
+      record.step('seller-start', 'ok');
+      record.step('seller-ready', 'ok');
+      stopIfLatched(latch, 'seller-ready');
+      if (!isPaidResume) return;
+      try {
+        const verified = await buyer.verifier.verify({ ...selection, fresh: true }).catch(() => null);
+        if (verified?.transactable === true) {
+          checkResumeListingMatch({ operation: resumeOp, verified });
+          await buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin });
+        } else buyer.retainPaidSeller(resumeOp, { publicOrigin: seller.publicOrigin });
+      } catch {
+        // Paid purchases can still use the wallet journal and chain if Listing verification fails.
+      }
+      return seller.publicOrigin;
+    };
+    // A handed-out payment can be checked and cancelled even if the seller is offline.
+    const pending = paymentPending(resumeOp?.status);
+    if (!pending) await startSeller();
 
-    const isPaidResume = resumingExisting && PAID_STATUSES.has(resumeOp.status);
     if (!isPaidResume) {
       const verified = await atStep('listing-verify', () => buyer.verifier.verify({ listingId: selection.listingId, version: selection.version,
         seller: selection.seller, fresh: true }));
@@ -378,29 +419,24 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
       await atStep('discovery-verify', () => buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin }));
       record.step('discovery-verify', 'ok');
       stopIfLatched(latch, 'discovery-verify');
-    } else {
-      try {
-        const verified = await buyer.verifier.verify({ listingId: selection.listingId, version: selection.version, seller: selection.seller, fresh: true });
-        if (verified?.transactable === true) {
-          checkResumeListingMatch({ operation: resumeOp, verified });
-          await buyer.registerVerifiedSeller(verified, { publicOrigin: seller.publicOrigin });
-        }
-      } catch {
-        // Paid purchases continue recovery from the wallet journal and chain even if listing verification fails.
-      }
     }
 
     const passiveReadback = createInRunPassiveReadback(buyer);
     if (resumingExisting) {
       const retained = buyer.soleRetainedOperation();
+      if (retained.operationId !== resumeOp.id || retained.accountId !== resumeOp.accountId || retained.operation.status !== resumeOp.status) {
+        throw Object.assign(new Error('the retained purchase changed during startup'), { code: 'retained_purchase_mismatch' });
+      }
       const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
-        publicEndpoint: seller.publicOrigin, idempotencyKey: 'resume', protocol: OFFLINE_AGREEMENT_MODE };
-      await resumePurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock, retained, tokenWindowEnd });
+        publicEndpoint: seller?.publicOrigin, idempotencyKey: 'resume', protocol: OFFLINE_AGREEMENT_MODE };
+      await resumePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, retained, tokenWindowEnd, late,
+        startSeller: pending ? startSeller : undefined, onHeld });
     } else {
       const handoff = { ...selection, accountId: buyer.accountId, walletAddress: buyer.walletAddress,
         publicEndpoint: seller.publicOrigin, idempotencyKey: randomUUID(), protocol: OFFLINE_AGREEMENT_MODE };
-      await runPurchase({ buyer, passiveReadback, latch, record, selection: handoff, clock });
+      await runPurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection: handoff, clock, onHeld });
     }
+    if (record.success) paymentGuard?.delivered(record.purchaseId);
   } finally {
     try {
       if (seller !== null) {
@@ -408,13 +444,15 @@ async function runBuy({ values, io, clock, fetchImpl, spawnImpl, latch, record, 
         record.seller.exitCode = Number.isInteger(stopped.exitCode) ? stopped.exitCode : null;
         if (stopped.code === 'seller_stop_timeout') {
           record.step('seller-stop', 'refused', stopped.code);
+          if (record.stop?.reason === 'unknown-outcome') record.stop.closeCode ??= stopped.code;
           record.success = false;
         } else record.step('seller-stop', 'ok');
       }
     } catch (cause) { refusalRecord(record, 'seller-stop', { code: 'seller_stop_failed', cause }, latch); }
     try { if (buyer !== null) await buyer.close(); }
     catch (cause) { refusalRecord(record, 'seller-stop', { code: 'buyer_close_failed', cause }, latch); }
-    runLock.release();
+    paymentGuard?.release();
+    runLock?.release();
   }
 }
 
