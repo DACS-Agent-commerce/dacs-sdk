@@ -32,8 +32,7 @@ const STORE_TABLES = Object.freeze({
   jobs: 'CREATE TABLE jobs (key TEXT PRIMARY KEY, value TEXT NOT NULL, bytes INTEGER NOT NULL, digest TEXT NOT NULL) STRICT',
 });
 // A row holds one job until its purchase ends (or its approval window passed).
-// A planned job's row is about 26 KB (docs/DEVNET-FIXED-PRICE-DEMO.md), so the
-// job cap binds first.
+// A planned job's row is about 26 KB, so the job cap binds first.
 export const PARTY_VET_STORE_LIMITS = Object.freeze({ maxJobs: 4096, maxValueBytes: 256 * 1024, maxTotalBytes: 256 * 1024 * 1024 });
 
 class PartyVetStoreError extends Error {

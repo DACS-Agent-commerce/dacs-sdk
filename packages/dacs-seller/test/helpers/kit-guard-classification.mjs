@@ -116,6 +116,7 @@ export const EXPORT_CLASSIFICATION = Object.freeze({
   'src/dacs/host-stages.mjs': { effect: {}, pure: ['openSellerStages'] },
   'src/dacs/kit-answer-text.mjs': { effect: {}, pure: ['assertKitAnswerText', 'isPaymentOrLaterRoute'] },
   'src/dacs/storage-text.mjs': { effect: {}, pure: ['checkStorageText'] },
+  'src/dacs/coded-error.mjs': { effect: {}, pure: ['codedError'] },
   'src/dacs/kit-data-format.mjs': { effect: {  }, pure: ['assertKitDataFormat', 'kitFormatRefusal'] },
   'src/dacs/listing.mjs': { effect: {  }, pure: ['assertListingFitsStorage', 'attachIdentityPresentation', 'attachListingSignature', 'buildListingDraft', 'buildUnsignedIdentityBundle', 'canonicalize', 'contentHash', 'identityBundleAtSignedSize', 'isReportableTitle', 'listingSigningMessage', 'logicalListingAddress', 'normalizeDemAmount', 'purchaseSupport', 'signedListingBytes', 'utf8', 'validateListing', 'verifyComponent', 'rebuildListingDraft', 'storedListingMessage'] },
   'src/dacs/native-dem-delivery-consumer.mjs': { effect: { submitNativeDemDelivery: ['submitNativeDemDelivery'], createNativeDemDeliveryCapability: ['createNativeDemDeliveryCapability'] }, pure: ['deadRefusedCreate', 'hasGuardedNativeDemDelivery', 'isDeadRefusedCreate', 'isProvenUnsignedAbsence', 'mayPublishAgain', 'nativeDemDeliveryConfig', 'nativeDemDeliverySubmitsOf', 'provenUnsignedAbsence', 'readNativeDemDelivery', 'reconcileNativeDemDelivery', 'verifyNativeDemDeliveryReceipt'] },

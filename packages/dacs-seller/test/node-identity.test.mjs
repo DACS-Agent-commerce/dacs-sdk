@@ -117,3 +117,19 @@ test('generating and deriving through the wallet identity prints nothing and loa
   assert.equal(child.stderr, '');
   assert.equal(child.stdout, '[]');
 });
+
+test('the wallet identity leaves no demosdk instance connected, also when reading the wallet fails', async t => {
+  const { generateWalletMnemonic, deriveWalletIdentity } = await loadIdentity();
+  const mnemonic = await generateWalletMnemonic();
+  const { Demos } = await import('@kynesyslabs/demosdk/websdk');
+  let connected = 0;
+  const { connectWallet, disconnect } = Demos.prototype;
+  t.mock.method(Demos.prototype, 'connectWallet', async function (...args) { const out = await connectWallet.apply(this, args); connected++; return out; });
+  t.mock.method(Demos.prototype, 'disconnect', function () { connected--; return disconnect.call(this); });
+  const { privateKey } = await deriveWalletIdentity(mnemonic);
+  assert.equal(connected, 0);
+  assert.ok(privateKey.some(byte => byte !== 0), 'the returned key is a copy the disconnect does not clear');
+  t.mock.method(Demos.prototype, 'getAddress', () => { throw new Error('TEST address read failed'); });
+  await assert.rejects(deriveWalletIdentity(mnemonic), /TEST address read failed/);
+  assert.equal(connected, 0);
+});

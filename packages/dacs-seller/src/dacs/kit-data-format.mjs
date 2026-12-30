@@ -4,6 +4,7 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { assertRigWrite, readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
+import { codedError } from './coded-error.mjs';
 import { DURABLE_SYNC, publishFileExclusive } from '../devnet-demo/durable-file.mjs';
 
 /** The data-directory format this kit reads and writes. */
@@ -14,8 +15,7 @@ const MAX_MARKER_BYTES = 256;
 const STATE_ENTRIES = Object.freeze(['seller', 'transport', 'wire-journal']);
 const FORMAT_REFUSED = 'kit_store_format_unsupported';
 
-const refuse = (reason, detail, cause) => Object.assign(
-  new Error(`${FORMAT_REFUSED}: ${detail}`, cause === undefined ? undefined : { cause }), { code: FORMAT_REFUSED, reason });
+const refuse = (reason, detail, cause) => codedError(FORMAT_REFUSED, detail, { cause, reason });
 /** Makes the Error with code `kit_store_format_unsupported`, the `reason` and `detail` given, and `cause` when one is passed. */
 export { refuse as kitFormatRefusal };
 

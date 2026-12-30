@@ -686,7 +686,8 @@ If startup refuses with `seller_state_missing_database`, stop the seller, restor
 
 Signed effect routes reserve through one reservation coordinator, which commits
 accounting before the wire journal publishes their attempt. A final answer
-completes the operation and returns its route slot; a later request is answered
+completes the operation and returns its route slot when its reservation holds one (a
+general unit has no slot to return); a later request is answered
 from it, after the existing source checks. A `waiting` proposal that kept no work
 ends the attempt without an outcome, and the next request recovers at once, the
 agent reconciling first. A payment answer that says the payment is in progress,
@@ -1246,7 +1247,9 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   that no operator process runs, then remove `seller-state.lock` by hand.
   Holding that lock, the host recovers what a holder that is gone left before it
   serves: it releases every job lock row `releaseAbandonedLock` would release
-  (never a live holder, nor one on this boot whose lease cannot be checked),
+  (never a live holder, nor one it reads as of this boot whose lease cannot be
+  checked; after the clock step above, a holder of this boot reads as of another
+  boot, so its row can be released),
   logging one `seller-state: released the lock on job ...` line per row, closes
   the challenge validations it left as lost, and ends every context admission it
   left running: a row whose outcome the wire journal holds is settled from it,
@@ -1761,6 +1764,10 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   the fixture substrate (`anchors`) only with `simulatedFixture: true`: that
   test profile signs over not-performed Vet references and an unsigned
   in-code rail, and is not covered by PROFILE.json.
+- `createSellerAgent` with `sessionAdmission` also needs `challengeLedger`, the
+  ledger that issues and admits the sessions' nonces, and throws a `TypeError`
+  without it. The ledger must provide `retained(nonce)` and `jobBinding(jobId)`;
+  `startSellerHost` passes its transport store's own.
 - It selects its rail only from `railAuthority` (DACS-4 9.4.3-9.4.4, DACS-1
   LRR-6): the complete `demos-native:DEM` RailDefinition signed by the steward
   key the operator gives, with `governance.anchoring: "in-code"` (PA-1). The
