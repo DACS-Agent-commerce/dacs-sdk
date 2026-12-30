@@ -14,6 +14,7 @@ import { readEvidence, stampEvidence } from '@kynesyslabs/dacs/rig';
 import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { anchorWriteMessage, canonicalSignature, verifyFixtureRecord } from './fixture-anchors.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
+import { cutText } from '../util/text.mjs';
 import { leaseFile, leaseHolderState, PROCESS_LEASE_ID as PROCESS, PROCESS_NAMESPACE as NAMESPACE, ProcessLeaseError, takeLease as takeProcessLease } from './process-lease.mjs';
 
 // The transport store's job reader identifies this open host. Only its wallet's
@@ -28,7 +29,7 @@ export const SELLER_STATE_SIGNING_DOMAIN = 'dacs-chatgpt-plugin:offline-seller-s
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
 const droppedByJson = (v) => v === undefined || typeof v === 'function' || typeof v === 'symbol';
-const fail = (code, cause) => { throw new SellerRecoveryError(code, { cause }); };
+const fail = (code, cause, detail) => { throw new SellerRecoveryError(code, { cause, detail }); };
 // A job lock row's owner is `<pid>:<process>:<acquired ms>:<acquisition>`,
 // then `:<namespace>` where this host names this process's boot and start.
 // `<process>` is made once per realm and shared by every copy of this module
@@ -65,7 +66,7 @@ const privateEntry = (stat, kind) => stat[kind]() && !stat.isSymbolicLink() && s
 // Takes this process's lifetime lease on `dir` (process-lease.mjs), refusing as
 // a recovery error when it can't be taken.
 function takeLease(dir) {
-  try { takeProcessLease(dir); } catch (error) { if (error instanceof ProcessLeaseError) fail(error.code); throw error; }
+  try { takeProcessLease(dir); } catch (error) { if (error instanceof ProcessLeaseError) fail(error.code, error); throw error; }
 }
 // Why a row is, or is not, reclaimable. Only 'exited' is: its holder ran on
 // this boot of this kernel, so its lease is in this kernel's lock table, that
@@ -101,8 +102,23 @@ let identityWarned = false;
 // The acquisition running in this async context: { api, jobId, owner }.
 const running = new AsyncLocalStorage();
 
+/** A refused seller store: `code` names the refusal, and the message is that code, then any `detail` for the operator. */
 export class SellerRecoveryError extends Error {
-  constructor(code, options) { super(code, options); this.code = code; this.status = 503; }
+  constructor(code, { cause, detail } = {}) { super(detail ? `${code}: ${detail}` : code, { cause }); this.code = code; this.status = 503; }
+}
+
+// Names the first few entries of a directory that holds no seller database, each quoted and cut.
+const MAX_NAMED_ENTRIES = 3, MAX_ENTRY_NAME = 64;
+const namedEntries = (names) => names.slice(0, MAX_NAMED_ENTRIES).map(name => JSON.stringify(cutText(name, MAX_ENTRY_NAME))).join(', ')
+  + (names.length > MAX_NAMED_ENTRIES ? ` and ${names.length - MAX_NAMED_ENTRIES} more` : '');
+// The Listing pin every record is signed with: a JSON object with canonical bytes.
+function pinCopy(listingPin) {
+  try {
+    const copy = clone(listingPin);
+    if (copy === null || typeof copy !== 'object' || Array.isArray(copy)) throw new TypeError('listingPin must be a JSON object');
+    canonicalize(copy);
+    return copy;
+  } catch (error) { return fail('seller_state_configuration_invalid', error); }
 }
 
 // Callback adapters must enforce maxBytes before decoding their wire reply.
@@ -116,17 +132,20 @@ const MAX_ANCHOR_ADDRESS_LENGTH = 512, MAX_BUYER_LENGTH = 512;
 
 // The store signs only its own journal records, with `integritySigner` (the key's integrity role). It holds no
 // signer that can sign an effect: signOnce's fresh signature comes from the effect boundary pass's signer.
+// `integritySigner.sign(bytes)` must be synchronous and return the 64 signature bytes. A Promise, or anything else
+// that is not a valid signature, is refused as seller_state_signer_invalid at the first record it signs. That is
+// after `dir` exists; every other configuration error is refused before the filesystem is touched.
 export async function createSellerDurableState({ dir, integritySigner, listingPin, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased = () => false }) {
   if (typeof dir !== 'string' || !isAbsolute(dir) || !/^did:demos:agent:[0-9a-f]{64}$/.test(integritySigner?.claim) || typeof integritySigner.sign !== 'function' || !Number.isSafeInteger(maxJobs) || maxJobs < 1) fail('seller_state_configuration_invalid');
-  const sellerClaim = integritySigner.claim;
+  const sellerClaim = integritySigner.claim, pin = pinCopy(listingPin);
   // A worker shares the process's leases but not its realm: keep seller state on the main thread.
   if (!isMainThread) fail('seller_state_main_thread_required');
   mkdirSync(dir, { recursive: true, mode: 0o700 });
   const network = rememberNetwork();
+  if (realpathSync(dir) !== dir) fail('seller_state_directory_unsafe', undefined, 'dir must be the real path, without symbolic links, `.` or `..` parts or a trailing slash');
   const stat = lstatSync(dir);
-  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077) || realpathSync(dir) !== dir) fail('seller_state_directory_unsafe');
+  if (!stat.isDirectory() || stat.isSymbolicLink() || stat.uid !== process.getuid?.() || (stat.mode & 0o077)) fail('seller_state_directory_unsafe');
   const key = createPublicKey({ key: Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from(sellerClaim.slice(16), 'hex')]), format: 'der', type: 'spki' });
-  const pin = clone(listingPin);
   // A store with only the session tables is upgraded once on open (below). The
   // upgrade is one way: an earlier build refuses the upgraded store as corrupt.
   const effectsSchema = [
@@ -148,7 +167,10 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
     if (error.code !== 'ENOENT') throw error;
     // Only unfinished initializers may precede the final database. Recheck
     // the path because another process may have published while we listed.
-    if (readdirSync(dir).some(name => !/^seller-state-[0-9a-f-]{36}\.init(?:-journal)?$/.test(name)) && !existsSync(path)) fail('seller_state_missing_database');
+    const unexpected = readdirSync(dir).filter(name => !/^seller-state-[0-9a-f-]{36}\.init(?:-journal)?$/.test(name)).sort();
+    if (unexpected.length && !existsSync(path)) {
+      fail('seller_state_missing_database', undefined, `the directory has no seller-state.sqlite but holds ${namedEntries(unexpected)}; restore the database, or use an empty directory for a new store`);
+    }
     if (!existsSync(path)) {
       network.assertWrite();
       const pending = join(dir, `seller-state-${randomUUID()}.init`);
@@ -177,27 +199,40 @@ export async function createSellerDurableState({ dir, integritySigner, listingPi
   takeLease(dir);
   const db = new DatabaseSync(path);
   const owned = new Map(); // jobId -> { owner, revision } for this store's held locks
-  db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
   // The known schema the store has, from one read: 'effects', 'sessions' or null.
   function storedSchema() {
     const stored = db.prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'").all().map(row => row.sql).sort();
     return same(stored, [...schema].sort()) ? 'effects' : same(stored, [...sessionSchema].sort()) ? 'sessions' : null;
   }
   try {
+    db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
     if (storedSchema() === null) fail('seller_state_corrupt');
-  } catch (error) { db.close(); throw error; }
+  } catch (error) {
+    db.close();
+    if (error.code === 'SQLITE_NOTADB') fail('seller_state_corrupt', error);
+    throw error;
+  }
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function transaction(fn) {
     network.assertWrite();
     db.exec('BEGIN IMMEDIATE');
-    try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) {
+      // SQLite rolls some failures back itself (a full disk, an I/O error); a second ROLLBACK would replace their error.
+      try { if (db.inTransaction) db.exec('ROLLBACK'); } catch { /* the first error stands */ }
+      throw error;
+    }
   }
   function authenticated(kind, id, body) {
     network.assertWrite();
     const payload = stampEvidence({ version: '1', kind, id, seller: sellerClaim, listingPin: pin, body: clone(body) });
     const bytes = Buffer.from(`${SELLER_STATE_SIGNING_DOMAIN}${canonicalize(payload)}`);
-    const signature = Buffer.from(integritySigner.sign(bytes));
+    const signed = integritySigner.sign(bytes);
+    if (!ArrayBuffer.isView(signed)) {
+      if (typeof signed?.then === 'function') Promise.resolve(signed).catch(() => {}); // Refused here, so its own rejection must not end the process.
+      fail('seller_state_signer_invalid', undefined, 'integritySigner.sign must return the signature bytes synchronously');
+    }
+    const signature = Buffer.from(signed);
     if (signature.length !== 64 || !verify(null, bytes, key, signature)) fail('seller_state_signer_invalid');
     return JSON.stringify({ payload, signature: signature.toString('base64url') });
   }

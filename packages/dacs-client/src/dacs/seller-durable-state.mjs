@@ -11,10 +11,11 @@ import { isMainThread } from 'node:worker_threads';
 import { canonicalize, contentHash, createFsFencedSessionStore, createFsSellerReceiptStore, isCanonicalJobId, sha256Hex } from '@kynesyslabs/dacs';
 import { verifyFixtureRecord } from '../seams/seller-integration-not-wired.mjs';
 
+const SQLITE_NOTADB = 26;
 const DOMAIN = 'dacs-chatgpt-plugin:offline-seller-state:v1:';
 const clone = (v) => JSON.parse(JSON.stringify(v));
 const same = (a, b) => canonicalize(a) === canonicalize(b);
-const fail = (code) => { throw new SellerRecoveryError(code); };
+const fail = (code, cause) => { throw new SellerRecoveryError(code, { cause }); };
 // A job lock row's owner is `<pid>:<process>:<acquired ms>:<acquisition>`,
 // then `:<namespace>` where this host names this process's boot and start.
 // `<process>` is made once per realm and shared by every copy of this module
@@ -181,7 +182,7 @@ let identityWarned = false;
 const running = new AsyncLocalStorage();
 
 export class SellerRecoveryError extends Error {
-  constructor(code) { super(code); this.code = code; this.status = 503; }
+  constructor(code, options) { super(code, options); this.code = code; this.status = 503; }
 }
 
 export async function createSellerDurableState({ dir, signer, listingPin, maxJobs = 1000 }) {
@@ -207,17 +208,28 @@ export async function createSellerDurableState({ dir, signer, listingPin, maxJob
   const db = new DatabaseSync(path);
   const owned = new Map(); // jobId -> { owner, revision } for this store's held locks
   const pin = clone(listingPin);
-  db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
-  db.exec(`CREATE TABLE IF NOT EXISTS seller_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+  try {
+    db.exec('PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL; PRAGMA busy_timeout=1000');
+    db.exec(`CREATE TABLE IF NOT EXISTS seller_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seller_jobs (job TEXT PRIMARY KEY, revision INTEGER NOT NULL, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seller_effects (id TEXT PRIMARY KEY, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seller_settlements (id TEXT PRIMARY KEY, job TEXT NOT NULL, value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS seller_locks (job TEXT PRIMARY KEY, owner TEXT NOT NULL, pid INTEGER NOT NULL);`);
+  } catch (error) {
+    db.close();
+    if (error.errcode === SQLITE_NOTADB) fail('seller_state_corrupt', error);
+    throw error;
+  }
   const get = (sql, ...args) => db.prepare(sql).get(...args);
   const run = (sql, ...args) => db.prepare(sql).run(...args);
   function transaction(fn) {
     db.exec('BEGIN IMMEDIATE');
-    try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) { db.exec('ROLLBACK'); throw error; }
+    try { const result = fn(); db.exec('COMMIT'); return result; } catch (error) {
+      // SQLite rolls some failures back itself; this ROLLBACK then fails, and must not replace their error.
+      // (`db.isTransaction` would tell, but not every supported Node has it.)
+      try { db.exec('ROLLBACK'); } catch { /* the first error stands */ }
+      throw error;
+    }
   }
   function authenticated(kind, id, body) {
     const payload = { version: '1', kind, id, seller: signer.claim, listingPin: pin, body: clone(body) };

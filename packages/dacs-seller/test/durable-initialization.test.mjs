@@ -2,11 +2,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtemp, readdir, rm } from 'node:fs/promises';
+import { mkdtemp, readdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import Database from 'better-sqlite3';
-import { createSellerDurableState } from '../src/dacs/seller-durable-state.mjs';
+import { createSellerDurableState, SellerRecoveryError } from '../src/dacs/seller-durable-state.mjs';
 import { JOB, seller } from './helpers/protocol-fixture.mjs';
 
 const directory = async t => {
@@ -78,4 +78,68 @@ test('a missing initial signed context in an empty established database still re
   const db = new Database(join(dir, 'seller-state.sqlite'));
   try { db.exec("DELETE FROM seller_meta WHERE key='context'"); } finally { db.close(); }
   await assert.rejects(createSellerDurableState(config(dir)), e => e.code === 'seller_state_corrupt');
+});
+
+const recoveryError = (code, detail) => error => {
+  assert.ok(error instanceof SellerRecoveryError, String(error?.stack));
+  assert.equal(error.code, code);
+  assert.match(error.message, detail);
+  return true;
+};
+
+test('a directory without a database names the entries it holds, a few at a time and cut', async t => {
+  const dir = await directory(t);
+  await writeFile(join(dir, 'lost+found'), '');
+  await assert.rejects(createSellerDurableState(config(dir)), recoveryError('seller_state_missing_database', /^seller_state_missing_database: .* holds "lost\+found"; restore the database/));
+  for (const name of ['a'.repeat(200), 'line\nbreak', 'z1', 'z2']) await writeFile(join(dir, name), '');
+  await assert.rejects(createSellerDurableState(config(dir)), recoveryError('seller_state_missing_database', /holds "a{64}", "line\\nbreak", "lost\+found" and 2 more;/));
+  assert.equal((await readdir(dir)).includes('seller-state.sqlite'), false);
+});
+
+test('a path that is not the real path of its directory is refused with that reason', async t => {
+  const dir = await directory(t), parent = await directory(t), link = join(parent, 'link');
+  await symlink(dir, link);
+  for (const path of [link, `${dir}/`, join(link, 'below')]) {
+    await assert.rejects(createSellerDurableState(config(path)), recoveryError('seller_state_directory_unsafe', /dir must be the real path/));
+  }
+});
+
+test('a Listing pin that is not a JSON object is refused before the directory is made', async t => {
+  const parent = await directory(t), dir = join(parent, 'state'), cyclic = {}; cyclic.self = cyclic;
+  for (const listingPin of [undefined, null, 'pin', ['pin'], cyclic, { contentHash: '\ud800' }]) {
+    await assert.rejects(createSellerDurableState({ ...config(dir), listingPin }), error => recoveryError('seller_state_configuration_invalid', /^seller_state_configuration_invalid$/)(error) && error.cause instanceof Error);
+  }
+  assert.deepEqual(await readdir(parent), []);
+});
+
+test('an asynchronous integrity signer is refused by name, leaves no database, and its rejection ends nothing', async t => {
+  for (const sign of [async bytes => seller.signBytes(bytes), async () => { throw new Error('TEST signer failed'); }, () => undefined]) {
+    const dir = await directory(t);
+    await assert.rejects(createSellerDurableState({ ...config(dir), integritySigner: { claim: seller.claim, sign } }), recoveryError('seller_state_signer_invalid', /signature bytes synchronously/));
+    await new Promise(resolve => setImmediate(resolve));
+    assert.deepEqual(await readdir(dir), []);
+  }
+});
+
+test('a state file that is not SQLite is corrupt, keeps the cause and leaves no open connection', async t => {
+  const dir = await directory(t), close = Database.prototype.close;
+  let closed = 0;
+  await writeFile(join(dir, 'seller-state.sqlite'), 'TEST not a database '.repeat(100), { mode: 0o600 });
+  Database.prototype.close = function () { closed += 1; return close.call(this); };
+  try {
+    await assert.rejects(createSellerDurableState(config(dir)), error => error.code === 'seller_state_corrupt' && error.cause?.code === 'SQLITE_NOTADB');
+  } finally { Database.prototype.close = close; }
+  assert.equal(closed, 1);
+});
+
+test('a failure SQLite rolls back itself keeps its own error, and the store stays usable', async t => {
+  const dir = await directory(t), store = await createSellerDurableState(config(dir));
+  const other = new Database(join(dir, 'seller-state.sqlite'));
+  t.after(() => { other.close(); store.close(); });
+  other.exec("CREATE TRIGGER TEST_rollback BEFORE INSERT ON seller_jobs BEGIN SELECT RAISE(ROLLBACK, 'TEST rolled back by SQLite'); END");
+  const save = () => store.withJob(JOB, () => store.saveSession({ jobId: JOB, TEST: 'saved' }));
+  await assert.rejects(save(), /TEST rolled back by SQLite/);
+  other.exec('DROP TRIGGER TEST_rollback');
+  await save();
+  assert.equal(store.loadSession(JOB).TEST, 'saved');
 });

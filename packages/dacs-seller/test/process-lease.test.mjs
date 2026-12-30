@@ -225,6 +225,15 @@ test('a starter still entering the takeover section does not stop another from t
   lock.release();
 });
 
+test("takeLease keeps SQLite's own error as the cause when it can't lock the new lease file", async t => {
+  const dir = await directory(t), exec = Database.prototype.exec, busy = Object.assign(new Error('TEST database is locked'), { code: 'SQLITE_BUSY' });
+  Database.prototype.exec = function (sql) { if (sql.includes('BEGIN EXCLUSIVE')) throw busy; return exec.call(this, sql); };
+  try {
+    assert.throws(() => takeLease(dir), error => error instanceof ProcessLeaseError && error.code === 'seller_state_lease_unavailable' && error.cause === busy);
+  } finally { Database.prototype.exec = exec; }
+  assert.equal(takeLease(dir), PROCESS_LEASE_ID);
+});
+
 test('leases that cannot be checked are never free', async t => {
   const dir = await directory(t), dead = await worker(t, dir, 'lease');
   await kill(dead.child);
@@ -243,7 +252,7 @@ test('takeLease refuses an unsafe holders directory, an existing lease file or a
   const taken = await directory(t);
   await mkdir(join(taken, 'holders'), { mode: 0o700 });
   await writeFile(join(taken, 'holders', `${PROCESS_LEASE_ID}.sqlite`), '', { mode: 0o600 });
-  for (let round = 0; round < 2; round++) assert.throws(() => takeLease(taken), { code: 'seller_state_lease_unavailable' });
+  for (let round = 0; round < 2; round++) assert.throws(() => takeLease(taken), error => error.code === 'seller_state_lease_unavailable' && error.cause?.code === 'EEXIST');
   await writeFile(join(open, 'TEST-file'), '');
   assert.throws(() => takeLease(join(open, 'TEST-file')), { code: 'seller_state_directory_unsafe' });
 });
