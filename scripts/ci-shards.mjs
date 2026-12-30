@@ -259,6 +259,7 @@ export const WEIGHTS = {
     "native-payment-stage.test.mjs": 137,
     "native-retry-seam.test.mjs": 0.9,
     "negotiate-phase-after-readback.test.mjs": 3.2,
+    "negotiation-rules.test.mjs": 1.6,
     "never-signed-line.test.mjs": 0.5,
     "new-text.test.mjs": 5,
     "no-network-trap.test.mjs": 0.9,
