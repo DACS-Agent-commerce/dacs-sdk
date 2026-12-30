@@ -50,8 +50,8 @@ function checkNetworkProfile(selected) {
 }
 
 // The three seller.json fields the driver checks itself, read bounded and without following a link. Only those fields are
-// parsed; the seller's own reader admits the rest when it starts.
-function readStartupModes(sellerDataDir) {
+// parsed; the seller's own reader admits the rest when it starts. scripts/rig/testnet-buy.mjs also calls it before the driver.
+export function readStartupModes(sellerDataDir) {
   const path = join(sellerDataDir, SELLER_CONFIG_FILE);
   let fd, bytes;
   try {

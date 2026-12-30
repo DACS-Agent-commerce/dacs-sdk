@@ -577,11 +577,11 @@ function writeErrorCode(output, code) {
   output.write(`${typeof code === 'string' && /^[a-z][a-z0-9_-]{0,63}$/.test(code) ? code : 'unknown_error'}\n`);
 }
 
-/** main(argv) runs the driver on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
-export async function main(argv = process.argv.slice(2)) {
+/** main(argv, run) runs the driver, or `run` around it, on the real terminal, clocks, fetch, spawn and wall clock, and sets the process exit code. */
+export async function main(argv = process.argv.slice(2), run = runTestnetBuy) {
   let exitCode;
   try {
-    exitCode = await runTestnetBuy({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
+    exitCode = await run({ argv, io: { stdin: process.stdin, stdout: process.stdout, stderr: process.stderr, now: Date.now },
       clock: { now: () => performance.now(), setTimer: (fire, ms) => setTimeout(fire, ms), clearTimer: (timer) => clearTimeout(timer) },
       fetchImpl: globalThis.fetch, spawnImpl: spawn });
   } catch (error) {
