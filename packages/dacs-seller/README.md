@@ -1230,7 +1230,9 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   Two private stores also check the ancestors of their own paths: the party
   Vet store requires each ancestor to be owned by root or by this user and not
   be group- or world-writable (a sticky root scratch directory is allowed),
-  and the wallet journal refuses a non-sticky ancestor that others can write. The host
+  and the wallet journal refuses a non-sticky ancestor that others can write. In a rootless
+  container `/` can show an unmapped owner such as uid 65534; these stores then refuse to open and
+  name that uid. The host
   checks only the data directory itself — a private, real, 0700 directory
   owned by this user — not its ancestors, so place it where no other user can
   replace it.

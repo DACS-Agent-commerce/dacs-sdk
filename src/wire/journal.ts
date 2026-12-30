@@ -115,7 +115,7 @@ function publish(store: Store, name: string, contents: string): boolean {
   assertSameDirectory(store);
   const temporary = join(store.directory, `tmp-${randomBytes(16).toString("hex")}`);
   const fd = openSync(temporary, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
-  let published = true, primary: unknown;
+  let published = true;
   try {
     try {
       const bytes = Buffer.from(rig ? canonicalize(stampEvidence(JSON.parse(contents) as JsonRecord)) : contents, "utf8");
@@ -128,13 +128,13 @@ function publish(store: Store, name: string, contents: string): boolean {
     } finally { closeSync(fd); }
     try { linkSync(temporary, join(store.directory, name)); }
     catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; published = false; }
-  } catch (error) { primary = error; throw error; } finally {
+  } catch (error) {
+    // The first failure is the one thrown; a failed removal is only attached to it.
     try { unlinkSync(temporary); }
-    catch (cleanup) {
-      if (primary instanceof Error) Object.defineProperty(primary, "cleanupError", { value: cleanup });
-      else throw cleanup;
-    }
+    catch (cleanup) { if (error instanceof Error) Object.defineProperty(error, "cleanupError", { value: cleanup }); }
+    throw error;
   }
+  unlinkSync(temporary);
   syncDirectory(store.directory);
   assertSameDirectory(store); // the path was not swapped while this was written: a record in a replacement directory is no record
   return published;

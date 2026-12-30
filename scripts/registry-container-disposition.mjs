@@ -8,7 +8,7 @@ import { collectAuditVersions } from "./check-npm-advisories.mjs";
 import { ARCHIVE_LIMITS, cachedArchive, npmCliPath, packedFileSets } from "./installation-closure.mjs";
 import { referenceInstallation, installationDifferences, npmInstallContract } from "./reference-installation.mjs";
 import { RUNTIME_IMAGE_INVENTORY_SCHEMA } from "./runtime-image-inventory.mjs";
-import { atomicWriteJson, boundedEvidenceText, evidenceLines, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
+import { atomicWriteJson, boundedEvidenceText, evidenceLines, readBoundedFile, readEvidence, readRequiredEvidence } from "./acceptance-evidence-io.mjs";
 export const ACCEPTANCE_SUMMARY_SCHEMA = "dacs-registry-container-acceptance/v1";
 export const RUNTIME_IMAGE_POLICY_SCHEMA = "dacs-runtime-image-policy/v1";
 export const POLICY_FINDINGS_SCHEMA = "dacs-registry-policy-findings/v1";
@@ -62,6 +62,8 @@ const AUDIT_SEVERITIES = ["info", "low", "moderate", "high", "critical"];
 const DIRECT_BLOCKING_SEVERITIES = ["high", "critical"];
 const MAX_AUDIT_PACKAGES = 100_000;
 const MAX_ADVISORY_EDGES = 1000;
+/** The most `via` edges one npm audit report may hold over all its packages. */
+export const MAX_TOTAL_ADVISORY_EDGES = 200_000;
 /** How npm tests an installed version against an advisory's range (@npmcli/metavuln-calculator). */
 export const NPM_ADVISORY_SEMVER = Object.freeze({ includePrerelease: true, loose: true });
 const ROOT_FIELDS_AUDITED_AS_DIRECT = ["dependencies", "optionalDependencies", "devDependencies", "peerDependencies"];
@@ -130,6 +132,7 @@ export function auditAdvisories(audit) {
     throw new Error("npm audit graph disagrees with vulnerability counts");
   }
   const advisories = [];
+  let edges = 0;
   const own = new Map();
   const dependents = new Map();
   for (const [name, value] of entries) {
@@ -137,6 +140,8 @@ export function auditAdvisories(audit) {
     if (!Array.isArray(value.via) || value.via.length === 0 || value.via.length > MAX_ADVISORY_EDGES) {
       throw new Error("incomplete npm audit advisory graph");
     }
+    edges += value.via.length;
+    if (edges > MAX_TOTAL_ADVISORY_EDGES) throw new Error(`npm audit advisory graph exceeds ${MAX_TOTAL_ADVISORY_EDGES} edges`);
     for (const via of value.via) {
       if (typeof via === "string" && Object.hasOwn(audit.vulnerabilities, via)) {
         if (!dependents.has(via)) dependents.set(via, []);
@@ -481,7 +486,7 @@ function installedCandidateModules(project, closure) {
       else if (item.name === "package.json") {
         const scope = { ...modules.get(directory), owner, generated: item.isSymbolicLink() };
         try {
-          const text = npmText(readFileSync(join(project, path)));
+          const text = npmText(readPresentFile(join(project, path)));
           scope.manifest = JSON.parse(text);
           scope.unreadable = !isPlainObject(scope.manifest) || repeatsTopLevelKey(text);
         } catch (error) {
@@ -898,6 +903,13 @@ function candidateIntegrityErrors({ manifestText, manifest, lock, registry, cand
   ];
 }
 
+// The bytes of a consumer file, at most the evidence budget. A link is followed: npm reads one the same way.
+function readPresentFile(path) {
+  const file = readBoundedFile(path);
+  if (file === undefined) throw Object.assign(new Error(`ENOENT: consumer file missing: ${path}`), { code: "ENOENT" });
+  return file.bytes;
+}
+
 // Checks the consumer at `projectPath`, installed by npm install --ignore-scripts
 // and unused by any package code so far (such code could change the tree
 // after extraction), and writes its registry dependency report. Every
@@ -905,10 +917,10 @@ function candidateIntegrityErrors({ manifestText, manifest, lock, registry, cand
 // release in `releaseSet`; otherwise it throws listing each difference.
 function writeDependencyPolicyReport({ projectPath, registry, report, releaseSet, version }) {
   const project = realpathSync(projectPath);
-  const manifestBytes = readFileSync(join(project, "package.json"));
+  const manifestBytes = readPresentFile(join(project, "package.json"));
   const manifestText = npmText(manifestBytes);
   const manifest = parseJsonFile(manifestText, join(project, "package.json"));
-  const lock = parseJsonFile(npmText(readFileSync(join(project, "package-lock.json"))), join(project, "package-lock.json"));
+  const lock = parseJsonFile(npmText(readPresentFile(join(project, "package-lock.json"))), join(project, "package-lock.json"));
   const missing = DUAL_RAIL_DEPENDENCIES.filter(name => typeof manifest.dependencies?.[name] !== "string");
   if (missing.length) throw new Error("dual-rail consumer is missing " + missing.join(", "));
   const candidates = releaseCandidates(releaseSet, version);
@@ -1383,7 +1395,8 @@ export function classifyPolicyChecks(summary, baseline) {
   };
 }
 
-const exited = ({ exitCode, code }) => `exited ${JSON.stringify(exitCode)} with error code ${JSON.stringify(code)}`;
+// A record without an exit code or error code prints null, not undefined.
+const exited = ({ exitCode, code }) => `exited ${JSON.stringify(exitCode ?? null)} with error code ${JSON.stringify(code ?? null)}`;
 
 // Why engineState blocks other than by a listed violation; [] when only the violations decide.
 function engineBlockers(engine) {

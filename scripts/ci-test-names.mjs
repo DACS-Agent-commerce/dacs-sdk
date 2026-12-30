@@ -2,8 +2,8 @@
 //
 //   node scripts/ci-test-names.mjs <file>     prints the file's top-level test names as a JSON array
 //
-// listTests lists the names without running any test; runSome runs the file with every other test skipped by exact
-// name and reports whether exactly the given tests ran (scripts/ci-test-reporter.mjs is the reporter that records them).
+// listTests lists the names without running any test; runSome runs the file with every other test left out by
+// exact name and reports whether exactly the given tests ran (scripts/ci-test-reporter.mjs is the reporter that records them).
 //
 // The file is loaded in a child process in which "node:test" resolves to this module, whose test() only records the
 // name; it is both the named and the default export, so `import { test } from "node:test"` and
@@ -29,6 +29,7 @@ export async function resolve(specifier, context, next) {
 // The stand-in node:test export.
 export function test(name) {
   if (typeof name !== "string" || name === "") throw new Error(`ci-test-names: a test name is not a non-empty string: ${String(name)}`);
+  if (name === "<root>") throw new Error('ci-test-names: a test is named "<root>", the name node gives the parent of all tests');
   process.stdout.write(`${MARK}${JSON.stringify(name)}\n`);
 }
 
@@ -50,23 +51,33 @@ export function listTests(file, cwd = process.cwd()) {
   return child.stdout.split("\n").filter((line) => line.startsWith(MARK)).map((line) => JSON.parse(line.slice(MARK.length)));
 }
 
-/** A --test-skip-pattern value that matches exactly this test name. */
-export const exactPattern = (name) => `^${name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&")}$`;
+const escaped = (name) => name.replace(/[\\^$.*+?()[\]{}|/]/g, "\\$&");
 
 /**
- * Runs file (relative to cwd) with node --test, every test of all that is not in given skipped by exact name.
+ * A --test-name-pattern value that matches every test name except exactly these. Node runs every test below one that
+ * matches, and the parent of all top-level tests has the names "<root>" and "", so those two never match either.
+ * A real test of either name could not be told from that parent and would be left out without a word: listTests refuses both.
+ */
+export const allExcept = (names) => `^(?!(?:${["", "<root>", ...names].map(escaped).join("|")})$)`;
+
+/**
+ * Runs file (relative to cwd) with node --test, every test of all that is not in given left out by exact name.
  * Returns the child result and wrong: null when the tests that ran are exactly given (each once) and the TAP count
- * agrees, else why not. A test that listTests missed is not skipped, so it runs and makes wrong non-null.
+ * agrees, else why not. A test that listTests missed is not left out, so it runs and makes wrong non-null.
+ * --test-skip-pattern would also drop, without a word, a subtest with the name of a test that is left out. With a name
+ * pattern node runs all subtests of a test that runs, however they are registered or named. TAP counts them, so a
+ * test with subtests makes wrong non-null too. Throws when listTests refuses the file, whatever all and given hold.
  */
 export function runSome(file, all, given, { cwd, env = process.env, args = [] } = {}) {
+  listTests(file, cwd);
   const out = mkdtempSync(join(tmpdir(), "ci-test-names-"));
   // A node --test process started under another node --test run (NODE_TEST_CONTEXT set) reports to that parent and
   // ignores its own reporters, so the record of what ran would never be written.
   const childEnv = { ...env };
   delete childEnv.NODE_TEST_CONTEXT;
   try {
-    const skip = all.filter((name) => !given.includes(name)).map((name) => `--test-skip-pattern=${exactPattern(name)}`);
-    const result = spawnSync(process.execPath, ["--test", ...args, ...skip, "--test-reporter=tap", "--test-reporter-destination=stdout",
+    const pattern = allExcept(all.filter((name) => !given.includes(name)));
+    const result = spawnSync(process.execPath, ["--test", ...args, `--test-name-pattern=${pattern}`, "--test-reporter=tap", "--test-reporter-destination=stdout",
       `--test-reporter=${fileURLToPath(new URL("./ci-test-reporter.mjs", self))}`, `--test-reporter-destination=${join(out, "ran.jsonl")}`, file],
     { cwd, env: childEnv, encoding: "utf8", maxBuffer: 16 << 20 });
     let ran;
@@ -81,7 +92,7 @@ export function runSome(file, all, given, { cwd, env = process.env, args = [] } 
     const parts = [];
     if (extra.length > 0) parts.push(`ran but not given, or ran twice: ${extra.join(" | ")}`);
     if (missing.length > 0) parts.push(`given but not run: ${missing.join(" | ")}`);
-    if (parts.length === 0 && Number(count?.[1]) !== given.length) parts.push(`TAP says # tests ${count?.[1] ?? "(none)"}`);
+    if (parts.length === 0 && Number(count?.[1]) !== given.length) parts.push(`TAP says # tests ${count?.[1] ?? "(none)"}, subtests included`);
     return { result, wrong: parts.length ? `not exactly this shard's ${given.length} tests: ${parts.join("; ")}` : null };
   } finally {
     rmSync(out, { recursive: true, force: true });

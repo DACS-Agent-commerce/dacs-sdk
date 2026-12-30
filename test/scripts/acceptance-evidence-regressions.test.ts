@@ -252,6 +252,8 @@ describe("complete acceptance evidence regressions", () => {
         'npm ci reported package "b@1.0.0", which the lock scan does not list'],
       [{ exitCode: 1, code: "EBADENGINE" }, "npm ci reported package null, which the lock scan does not list"],
       [{ scanComplete: false }, "engine scan of the lock incomplete"],
+      [{ exitCode: undefined }, "npm ci exited null with error code null"],
+      [{ exitCode: undefined, code: undefined }, "npm ci exited null with error code null"],
     ])("names why engineStrict blocks for %j", (change, reason) => {
       const summary = withFindings({ engine: { ...engine, ...change } });
       expect(classifyPolicyChecks(summary, listed).engineStrict).toBe("blocked");

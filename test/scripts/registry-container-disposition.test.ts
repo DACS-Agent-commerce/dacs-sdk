@@ -1,7 +1,7 @@
 import { canonicalize, sha256Hex } from "../../src/canonical/index.js";
 import { projectTemplates } from "../../packages/create-dacs-agent/src/templates.js";
 import { createRequire } from "node:module";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { spawn, spawnSync } from "node:child_process";
 import { chmodSync, cpSync, existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
@@ -16,6 +16,7 @@ import { runBash, stubBin, workflowJob, workflowStepLines as stepLines, workflow
 // Keep the classifier executable as plain Node ESM.
 const dispositionModulePath = "../../scripts/registry-container-disposition.mjs";
 const { registryContainerDisposition, registryAuditDriftDisposition, classifyRegistryAudit, extractPolicyFindings, classifyPolicyChecks, classifyAcceptanceFailure, failureSummary, satisfiesEngineRange, scanLockEngines, registryDependencyViolations, runtimeImageInventoryFindings, RELEASE_VERSION } = await import(dispositionModulePath);
+const { EVIDENCE_MAX_BYTES } = await import("../../scripts/acceptance-evidence-io.mjs" as string) as { EVIDENCE_MAX_BYTES: number };
 const inventoryModulePath = "../../scripts/runtime-image-inventory.mjs";
 const { runtimeImageInventory } = await import(inventoryModulePath);
 const archiveModulePath = "../../scripts/installation-closure.mjs";
@@ -1146,6 +1147,27 @@ describe("registry/container evidence", () => {
     expect(result.stderr).toContain("ambient");
     expect(result).toMatchObject({ status: 0, report: { passed: true, violations: [] } });
   });
+
+  it("reports a package.json over the evidence byte limit as unreadable", () => {
+    const oversized = JSON.stringify({ name: "@kynesyslabs/dacs", padding: randomBytes(EVIDENCE_MAX_BYTES / 2).toString("hex") });
+    const result = dependencyPolicyHarness({}, { "carried/package.json": oversized }).run();
+    expect(result.status).not.toBe(0);
+    expect(result.stderr).toMatch(/cannot read package\.json carried in the archive of [^\n]*carried\/package\.json: evidence byte limit exceeded/);
+  }, 60_000);
+
+  it("fails closed on a consumer file over the evidence byte limit", () => {
+    for (const [file, message] of [
+      ["package.json", "evidence byte limit exceeded: "],
+      ["package-lock.json", "evidence byte limit exceeded: "],
+      ["node_modules/@kynesyslabs/dacs/package.json", "installed tree is not the locked archives"],
+    ] as const) {
+      const fixture = dependencyPolicyHarness();
+      const result = fixture.run(project => truncateSync(join(project, file), EVIDENCE_MAX_BYTES + 1));
+      expect(result.status, file).not.toBe(0);
+      expect(result.stderr, file).toContain(message);
+      expect(result.stderr, file).toContain(file);
+    }
+  }, 60_000);
 
   it("invalidates a previous success report before a rejected repeat", () => {
     const fixture = dependencyPolicyHarness();
