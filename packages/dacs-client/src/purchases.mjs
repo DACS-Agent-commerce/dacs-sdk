@@ -69,7 +69,7 @@ import { approvalWindowElapsed, expireElapsed, expiryClock } from './host/purcha
 import { retainedPaymentWindow, settleAgreement, settlementRequest } from './dacs/retained-agreement.mjs';
 import { createReadbackDue } from './dacs/agreement-create-claim.mjs';
 import { resumeReadbackDue } from './dacs/delegated-payment-resume.mjs';
-import { purchaseShowsPayment } from './devnet-demo/issued-readback.mjs';
+import { purchaseShowsPayment, usedOnRecord } from './dacs/payment-history.mjs';
 import { checkPurchaseInput, verifyNewListing } from './util/purchase-text.mjs';
 // A wrapped protocol call that refuses admission never ran its original: it is no
 // protocol outcome, so the catches below neither record nor convert it.
@@ -2220,9 +2220,6 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
 
   // The highest payer nonce any check read, or the one saved at the handoff.
   const highestRead = ({ nonceFence }, events) => Math.max(nonceFence, ...events.flatMap(({ data }) => [data?.nonce, data?.usedNonce]).filter(Number.isSafeInteger));
-
-  // Whether that number is on record, so that an older answer of the node ends nothing.
-  const usedOnRecord = ({ nonceFence }, events) => events.some(({ data }) => data?.usedNonce > nonceFence);
 
   // Mark the store reads alone. Ownership and host checks keep their own refusals.
   const purchaseForCancel = (accountId, id) => ownedPurchase(accountId, id, undefined, getForCancel);

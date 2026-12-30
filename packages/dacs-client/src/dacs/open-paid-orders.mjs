@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import { OperationError } from '../client-errors.mjs';
-import { purchaseShowsPayment } from '../devnet-demo/issued-readback.mjs';
+import { purchaseShowsPayment, usedOnRecord } from './payment-history.mjs';
 import { maybeSameDemosAddress, sameDemosAddress } from './read-only-address.mjs';
 
 const unresolved = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain']);
@@ -29,15 +29,14 @@ function couldLand(row, events, terms) {
     && (events.some(event => event.type === 'payment_failure_checked' && event.data.txHash === end.txHash && event.data.nonceFence === row.fence)
       || (row.failed === 'failed' && row.observedHash === end.txHash))) return false;
   // The check and the cancellation are written together. A later report, even one since detached, still counts.
-  const check = events[index - 1];
+  const check = events[index - 1], transfer = { nonceFence: row.fence };
   if (check?.type === 'payment_close_checked' && row.transfer === 'dem-transfer'
     && Number.isSafeInteger(row.fence) && row.fence >= 0 && row.expected === row.fence + 1
     && end?.nonceFence === row.fence && check.data?.nonceFence === row.fence
     && row.payloadHash && check.data.payloadHash === row.payloadHash
     && row.txHash === null && row.reportedAt === null && row.observation === null && row.paidAt === null
-    && !purchaseShowsPayment({ nonceFence: row.fence }, events)
-    && !events.some(({ type, data }) => paymentOrUse.has(type) || paymentOrUse.has(data?.status)
-      || data?.usedNonce > row.fence || data?.consumedBy)) return false;
+    && !purchaseShowsPayment(transfer, events) && !usedOnRecord(transfer, events)
+    && !events.some(({ type, data }) => paymentOrUse.has(type) || paymentOrUse.has(data?.status) || data?.consumedBy)) return false;
   if (!end || row.transfer !== null || end.nonceFence != null) return true;
   if (!events.some(event => event.type === 'created' && ['agreement_pending', 'awaiting_approval', 'approved'].includes(event.data?.status))) return true;
   return events.some(event => unresolved.has(event.type) || unresolved.has(event.data?.status));
