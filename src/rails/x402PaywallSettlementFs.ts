@@ -16,6 +16,7 @@ import { types as nodeTypes } from "node:util";
 
 import { canonicalize, sha256Hex } from "../canonical/index.js";
 import { DacsError } from "../errors.js";
+import { requireCanonicalJobId } from "../negotiate/jobId.js";
 import {
   atomicWritePrivateFile,
   preparePrivateStoreDirectory,
@@ -38,6 +39,14 @@ const FILE_MODE = 0o600;
 const DEFAULT_LOCK_TIMEOUT_MS = 5_000;
 const DEFAULT_LOCK_STALE_MS = 30_000;
 const DEFAULT_LOCK_POLL_MS = 5;
+const OPEN_ORDER_REASONS = new Map([
+  ["access-term-passed-while-waiting", "the access term passed while waiting"],
+  ["access-start-before-session-update", "the access term starts before the latest session update"],
+  ["access-start-in-future", "the access term starts after the current clock"],
+  ["delivery-block-before-access-start", "the delivery block precedes the access term"],
+]);
+class LockTimeout extends DacsError {}
+const reasonSaves = new Map<string, { range: { first: number; last: number }; done: Promise<void> }>();
 const HASH_RE = /^[0-9a-f]{64}$/;
 const EVM_ADDRESS_RE = /^0x[0-9a-fA-F]{40}$/;
 
@@ -665,7 +674,7 @@ export async function createFsX402PaywallSettlementStore(
         if (await publishLockCandidate(candidate, path)) break;
         await maybeReclaimStale(path);
         if (performance.now() >= deadline) {
-          throw new DacsError("timed out acquiring x402 paywall settlement lock");
+          throw new LockTimeout("timed out acquiring x402 paywall settlement lock");
         }
         await wait(options.lockPollMs);
       } finally {
@@ -740,6 +749,70 @@ export async function createFsX402PaywallSettlementStore(
   }
 
   return {
+    async saveOpenOrderReason({ jobId, code, observedAt }) {
+      requireCanonicalJobId(jobId);
+      const reason = OPEN_ORDER_REASONS.get(code);
+      if (reason === undefined || !Number.isSafeInteger(observedAt) || observedAt < 0) {
+        throw new DacsError("invalid open order observation");
+      }
+      const name = `${jobId}.${code}.json`;
+      const path = join(root, name);
+      const active = reasonSaves.get(path);
+      if (active) {
+        active.range.first = Math.min(active.range.first, observedAt);
+        active.range.last = Math.max(active.range.last, observedAt);
+        return active.done;
+      }
+      const range = { first: observedAt, last: observedAt };
+      const encode = (firstObservedAt: number, lastObservedAt: number) => JSON.stringify({
+        jobId, code, reasons: [reason], firstObservedAt, lastObservedAt,
+      });
+      const save = () => withLock(name, async () => {
+        let { first: firstObservedAt, last: lastObservedAt } = range;
+        let text: string | undefined;
+        try {
+          text = await readPrivateFile(path);
+          const prior = JSON.parse(text) as unknown;
+          if (!isPlainRecord(prior) || prior.jobId !== jobId || prior.code !== code ||
+              typeof prior.firstObservedAt !== "number" || typeof prior.lastObservedAt !== "number" ||
+              !Number.isSafeInteger(prior.firstObservedAt) || prior.firstObservedAt < 0 ||
+              !Number.isSafeInteger(prior.lastObservedAt) || prior.lastObservedAt < prior.firstObservedAt ||
+              text !== encode(prior.firstObservedAt, prior.lastObservedAt)) {
+            throw new DacsError("invalid open order record");
+          }
+          firstObservedAt = Math.min(firstObservedAt, prior.firstObservedAt);
+          lastObservedAt = Math.max(lastObservedAt, prior.lastObservedAt);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+        }
+        const next = encode(firstObservedAt, lastObservedAt);
+        if (next !== text) await atomicWritePrivateFile(path, next);
+        return { firstObservedAt, lastObservedAt };
+      });
+      async function drain() {
+        try {
+          // A killed writer's lock or gate must age before normal reclamation.
+          const owners = await Promise.all([readLockOwner(lockPath(name)), readFileOwner(reclaimGatePath)]);
+          let retries = owners.some(owner => owner && !processIsAlive(owner.pid)) ? 2 : 0;
+          if (retries) await wait(options.lockStaleMs);
+          for (;;) {
+            try {
+              const saved = await save();
+              if (saved.firstObservedAt <= range.first && saved.lastObservedAt >= range.last) return;
+            } catch (error) {
+              if (!(error instanceof LockTimeout) || retries === 0) throw error;
+              retries--;
+            }
+          }
+        } finally {
+          reasonSaves.delete(path);
+        }
+      }
+      const done = drain();
+      reasonSaves.set(path, { range, done });
+      return done;
+    },
+
     async load(rawSettlementKey) {
       const settlementKey = nonEmptyString(rawSettlementKey, "x402 paywall settlement key");
       const read = await readRecord(settlementKey);
