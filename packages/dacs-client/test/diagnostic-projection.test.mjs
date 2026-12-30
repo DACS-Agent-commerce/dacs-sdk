@@ -51,6 +51,19 @@ test('projection replaces a record with too many fields', () => {
   assert.equal(projectDiagnostic({ record }).record, DIAGNOSTIC_OMITTED);
 });
 
+test('fields that are never written do not count towards the record limits', () => {
+  const fields = Object.fromEntries(Array.from({ length: collectionItems }, (_, index) => [`field${index}`, index]));
+  const signed = { ...fields, payload: REPLAY, ...Object.fromEntries(Array.from({ length: 5 }, (_, index) => [`signature${index}`, REPLAY])) };
+  const read = { ...fields };
+  for (const key of [OVERLONG_KEY, 'other']) Object.defineProperty(read, key, { enumerable: true, get: () => assert.fail('an accessor ran') });
+  for (const [label, project, whole] of THROUGH) {
+    assert.deepEqual(whole(project(signed)), fields, `${label}: signing material`);
+    assert.deepEqual(whole(project(read)), fields, `${label}: accessors`);
+    assert.deepEqual(whole(project({ ...fields, one: 1 })), DIAGNOSTIC_OMITTED, `${label}: one field too many`);
+    assert.deepEqual(whole(project({ keep: 1, [OVERLONG_KEY]: 1 })), { keep: 1, [DIAGNOSTIC_OMITTED]: DIAGNOSTIC_OMITTED }, `${label}: a data field with an overlong key`);
+  }
+});
+
 test('projection replaces a string over the string limit and keeps one at the limit', () => {
   const projected = projectDiagnostic({ atLimit: 'a'.repeat(stringChars), over: 'a'.repeat(stringChars + 1) });
   assert.deepEqual(projected, { atLimit: 'a'.repeat(stringChars), over: DIAGNOSTIC_OMITTED });

@@ -160,6 +160,8 @@ for (const [label, observation] of [
   ['different hash', { ...INCLUDED, txHash: '2'.repeat(64) }],
   ['missing hash', { ...INCLUDED, txHash: undefined }],
   ['invalid hash', { ...INCLUDED, txHash: 'TEST-hash' }],
+  ['hash with a leading space', { ...INCLUDED, txHash: ` ${INCLUDED.txHash}` }],
+  ['hash with a trailing newline', { ...INCLUDED, txHash: `${INCLUDED.txHash}\n` }],
   ['long hash', { ...INCLUDED, txHash: '1'.repeat(1000000) }],
   ['non-string reason', { status: 'failed', reason: 7 }],
   ['undefined reason', { status: 'failed', reason: undefined }],
@@ -179,6 +181,13 @@ for (const [label, observation] of [
     assert.equal(next.operation.status, 'settled_verified');
     assert.equal(next.verification.observer, 'TEST-host-reader');
     assert.equal(w.consumed(), 1);
+  });
+}
+
+for (const [label, txHash] of [['a prefix', `0x${INCLUDED.txHash}`], ['upper-case digits', INCLUDED.txHash.toUpperCase()]]) {
+  test(`an included observation may name the requested hash with ${label}`, async t => {
+    const w = world(t, { ...INCLUDED, txHash });
+    assert.equal((await w.verify()).verification.outcome, 'verified');
   });
 }
 

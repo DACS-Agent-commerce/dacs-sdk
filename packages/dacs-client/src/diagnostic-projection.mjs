@@ -58,7 +58,8 @@ function writeList(writer, list, depth, prefix) {
 }
 
 function writeRecord(writer, record, depth, prefix) {
-  const keys = Object.keys(record);
+  // Only fields that can be written count towards the limits; accessors and signing material are dropped first.
+  const keys = Object.keys(record).filter(key => Object.hasOwn(Object.getOwnPropertyDescriptor(record, key) ?? {}, 'value') && !isSigningMaterial(key));
   if (keys.length > DIAGNOSTIC_LIMITS.collectionItems) return writeToken(writer, prefix + MARKER);
   if (!write(writer, `${prefix}{`, RECORD_TAIL)) return 'refused';
   let separator = '';
@@ -68,7 +69,6 @@ function writeRecord(writer, record, depth, prefix) {
     // A marker field is never copied in place: it is carried to the close, so a projected diagnostic keeps
     // its one marker and no other value can take the marker's name.
     if (key === DIAGNOSTIC_OMITTED) { if (value === DIAGNOSTIC_OMITTED) status = 'over'; continue; }
-    if (isSigningMaterial(key)) continue;
     if (key.length > DIAGNOSTIC_LIMITS.stringChars) { status = 'over'; break; }
     const field = writeValue(writer, value, depth + 1, `${separator}${JSON.stringify(key)}:`);
     if (field === 'written' || field === 'cut') separator = ',';

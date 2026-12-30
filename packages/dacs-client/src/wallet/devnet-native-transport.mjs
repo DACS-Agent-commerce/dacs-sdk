@@ -2521,8 +2521,8 @@ function constructTransport({ expected, transportOwner, journal, fallback = null
   // read. close() does not wait for an ended lock or fence wait, which goes on
   // until the lock or fence is granted or the journal gives up on the lock
   // with 'journal-busy'.
-  async function observePassiveTransfer(hash, options={}) {
-    return readWithDeadline(hash,options);
+  async function observePassiveTransfer(hash, options) {
+    return readWithDeadline(hash,options ?? {});
   }
   function readWithDeadline(hash,options,issued,purchase=false) {
     if(typeof hash!=='string' || !HASH.test(hash)) fail('invalid_params','a canonical native transaction hash is required');
