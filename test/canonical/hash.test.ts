@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { describe, expect, test } from "vitest";
 
-import { contentHash, stripSignature } from "../../src/canonical/index.js";
+import { contentHash, sha256Hex, stripSignature } from "../../src/canonical/index.js";
 
 describe("signed-scope hashing", () => {
   test("preserves an own __proto__ field as signed data without changing the prototype", () => {
@@ -41,4 +42,41 @@ describe("signed-scope hashing", () => {
     Object.defineProperty(hidden, "extension", { value: "unsigned" });
     expect(() => contentHash(hidden)).toThrow(/not stable canonical JSON/);
   });
+
+  test("never returns the empty-input digest for non-empty bytes near the stack limit", () => {
+    const emptyHash = createHash("sha256").update("").digest("hex");
+    const sample = Uint8Array.from({ length: 200 }, (_, index) => (index * 17 + 3) & 0xff);
+    const expected = createHash("sha256").update(sample).digest("hex");
+    const views: (Uint8Array | DataView)[] = [sample, new DataView(sample.buffer, sample.byteOffset, sample.byteLength)];
+    const hash = sha256Hex;
+
+    for (const view of views) {
+      let threw = 0;
+      const digests: string[] = [];
+      const unwind = (): void => {
+        try {
+          unwind();
+        } catch (error) {
+          if (!(error instanceof RangeError)) throw error;
+          try {
+            digests.push(hash(view as Uint8Array));
+          } catch (inner) {
+            if (!(inner instanceof RangeError)) throw inner;
+            threw += 1;
+            throw inner;
+          }
+        }
+      };
+      unwind();
+      expect(threw).toBeGreaterThan(0);
+      expect(digests).toEqual([expected]);
+      expect(digests).not.toContain(emptyHash);
+    }
+  });
+
+  test("matches node:crypto SHA-256 above 512 MiB", () => {
+    const bytes = new Uint8Array(0x2000_0000 + 3);
+    bytes[bytes.length - 1] = 1;
+    expect(sha256Hex(bytes)).toBe(createHash("sha256").update(bytes).digest("hex"));
+  }, 30_000);
 });
