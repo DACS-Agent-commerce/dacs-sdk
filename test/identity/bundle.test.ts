@@ -147,6 +147,14 @@ describe("SIWD bundle-resource binding — DACS-1 §6.3.2", () => {
     expect(siwdResourcesBindBundleHash(forged, hash)).toBe(false);
   });
 
+  it.each([
+    ["a list", [hash]],
+    ["an object that reads as the hash", { toString: (): string => hash }],
+    ["undefined", undefined],
+  ])("does not bind %s in place of the bundle hash", (_label, value) => {
+    expect(siwdResourcesBindBundleHash([resource], value as never)).toBe(false);
+  });
+
   it("gives a refused bundle hash its catalog code", () => {
     let thrown: unknown;
     try {

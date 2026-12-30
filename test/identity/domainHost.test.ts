@@ -74,7 +74,7 @@ describe("IDNA2008 domain hosts (#592)", () => {
 
   test.each([
     "example.com/path", "user@example.com", "example.com:443",
-    "127.0.0.1", "[::1]", "bad_host.example", "example.com.",
+    "127.0.0.1", "1。2。3。4", "[::1]", "bad_host.example", "example.com.",
     "Ａgent.example", " example.com", "a\u200db.example", "a\u200cb.example",
   ])("keeps the existing rejection of %s", (host) => {
     expect(canonicalizeNativeDomainHostname(host)).toBeNull();
