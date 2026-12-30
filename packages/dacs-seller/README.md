@@ -1309,9 +1309,12 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   is released. For delivery evidence, any failed read (past a limit or not) holds
   the delivery as `evidencePublication: 'held-readback-only'` with the failure
   in `reason`, and the next claim reads it back again. A replay
-  admitted only by an expired delegation also signs nothing and saves no
-  session or anchor state: it answers for a commitment the seller already retained and holds
-  (`commitment_readback_required`) rather than adopting one.
+  on any route but payments is read-only once its delegation or the request itself has
+  expired, also when that happens while it waits for the job. It signs only its answer, sends no
+  CREATE and saves no session state: it answers for a commitment the seller already retained and holds
+  (`commitment_readback_required`) rather than adopting one. The readback can still save in the
+  seller's wallet journal what the chain shows of a CREATE signed earlier: that it was
+  included, and its verified receipt.
   Agreement state reads use isolated retained snapshots. A signed 200 on these
   routes is sent only after it is signed and the agent's settlement-credit
   check has passed (10 s deadline); otherwise the answer is `503

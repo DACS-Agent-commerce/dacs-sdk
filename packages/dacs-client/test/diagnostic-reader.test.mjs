@@ -35,7 +35,7 @@ function diagnostic(t, chain, { native = false, hash = HASH, chainReadTimeoutMs 
 }
 for (const code of ['network_identity_mismatch', 'not_found', 'refused', 'timeout']) {
   test(`public diagnostic preserves OperationError code ${code}`, async t => {
-    const chain = { networkIdentity: async () => { throw new OperationError(code,'TEST refused'); } };
+    const chain = { networkIdentity: async () => { throw new OperationError(code,'TEST refused'); }, observePassiveTransfer: async () => assert.fail('the transfer was read under a refused identity') };
     const w = diagnostic(t,chain);
     const result = await w.verify();
     assert.equal(result.verification.observation.code, code);
@@ -195,6 +195,23 @@ for (const marked of [false, true]) {
     assert.equal(calls, 0); assert.deepEqual(w.snapshot(), state);
   });
 }
+for (const [label, networkIdentity] of [['an unreachable node', async () => { throw new OperationError('timeout', 'TEST node unreachable'); }],
+  ['another chain', async () => ({ identity: 'f'.repeat(64), mode: 'public-chain-read' })]]) test(`diagnostics name a missing passive reader before ${label}`, async t => {
+  let calls = 0;
+  const w = diagnostic(t, { network: 'testnet', pinnedIdentity: IDENTITY, networkIdentity: (...args) => { calls++; return networkIdentity(...args); } });
+  const state = w.snapshot(), result = await w.verify();
+  assert.equal(result.verification.observation.code, 'passive_reader_unavailable');
+  assert.equal(calls, 0); assert.deepEqual(w.snapshot(), state);
+});
+const observed = async (t, value) => (await diagnostic(t, { network: 'testnet', pinnedIdentity: IDENTITY,
+  networkIdentity: async () => ({ identity: IDENTITY, mode: 'public-chain-read' }), observePassiveTransfer: async () => value }).verify()).verification.observation;
+for (const length of [241, 5000]) test(`a ${length}-character observation reason is cut to 240 and keeps its status`, async t => {
+  const observation = await observed(t, { status: 'failed', reason: 'x'.repeat(length) });
+  assert.deepEqual([observation.status, observation.reason], ['failed', 'x'.repeat(240)]);
+});
+test('another observation field past its bound stays malformed', async t => {
+  assert.equal((await observed(t, { status: 'failed', payer: 'x'.repeat(1025) })).status, 'malformed');
+});
 test('status projects saved coordinate and nested observation extensions', t=>{
   const w=diagnostic(t,{});
   w.saveObservation({status:'pending',payload:{signThis:'TEST-unsigned-payment'},extra:{payload:'TEST-secret'},
