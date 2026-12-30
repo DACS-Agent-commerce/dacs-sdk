@@ -132,7 +132,7 @@ import { rememberNetwork } from '@kynesyslabs/dacs/wire';
 import { assertNoCallerSignatureDomain, BARE_HASH_DOMAIN, signatureDomainFromNetworkInfo } from './signature-domain.mjs';
 import { assertKitOperationAdmitted } from '../kit-operation-guard.mjs';
 import { preparedDelivery } from './prepared-delivery.mjs';
-import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, unresolvedSend } from './payment-create-markers.mjs';
+import { admittedScope, assertMarkerBound, createPaymentCreateMarkers, refusedBeforeSend, unresolvedSend } from './payment-create-markers.mjs';
 import { createReplacements, NEVER_EXECUTED, neverExecutedAnswer, neverExecutedFate } from './payment-evidence-replacements.mjs';
 import { evidenceConfirmation, confirmationTiming, confirmationWait } from './confirmation-wait.mjs';
 import { paymentScopeRefused } from './seller-payment-resume.mjs';
@@ -640,7 +640,7 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   }
   // The answer for what liveFor found: nothing live is `unsigned`, applied
   // and pending evidence at a used number stays with its own readback.
-  async function answerFor(input, named, { live: signed, superseded, applied, pending, reason: unread }, permit = allow, marked = null) {
+  async function answerFor(input, named, { live: signed, superseded, applied, pending, reason: unread }, permit = allow, marked = null, recheck) {
     if (!signed) {
       // Replay the transaction-bound decision after a crash between this
       // journal's supersession and the agent's checkpoint of that answer.
@@ -649,9 +649,10 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     }
     if (applied) return { status: 'applied', txHash: signed.txHash };
     if (pending) return { status: 'pending', txHash: signed.txHash, reason: pending };
-    try { await sendSigned(signed, permit, input, undefined, marked); }
+    try { await sendSigned(signed, permit, input, recheck, marked); }
     catch (error) {
-      if (error?.code === 'wallet_not_authorized') throw error;
+      // A refused check sent nothing. `pending` would say that the outcome of a send is unknown.
+      if (error?.code === 'wallet_not_authorized' || refusedBeforeSend(error)) throw error;
       return { status: 'pending', txHash: signed.txHash, reason: `the same signed CREATE was not broadcast again: ${reason(error)}` };
     }
     return { status: 'rebroadcast', txHash: signed.txHash, ...(unread ? { reason: unread } : {}) };
@@ -661,9 +662,10 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
   // and authorize() must answer true, synchronously, under the lease and before each signature and broadcast (else wallet_not_authorized;
   // a kept row stays). `paymentCreateAdmission` must be this call's and job's private admission (admittedScope), checked at entry and
   // before each signature and broadcast; the saved admission and marker govern sends (payment-create-markers.mjs). `resume` never signs.
-  async function guardedCreate({ expectedJournalId, authorize, paymentCreateAdmission: mode, ...input }, { resume }) {
+  async function guardedCreate({ expectedJournalId, authorize, recheck, paymentCreateAdmission: mode, ...input }, { resume }) {
     assertKitOperationAdmitted('guardedCreate');
     if (typeof authorize !== 'function') throw new TypeError('a guarded wallet journal call needs its authorization callback');
+    if (recheck !== undefined && typeof recheck !== 'function') throw new TypeError('delivery re-check must be a function');
     assertOwner(expectedJournalId);
     assertMarkerBound(mode, input.jobId); admittedScope(mode, input.jobId);
     const permit = () => { admittedScope(mode, input.jobId); permitted(authorize); };
@@ -683,8 +685,8 @@ export function createSignedCreateJournal({ table, path, signCreate, broadcast, 
     });
     const marked = kept.send?.marker ?? null;
     if (kept.send?.readback) { if (!resume) throw unresolvedSend(kept.live.txHash); return { status: 'pending', txHash: kept.live.txHash, reason: unresolvedSend(kept.live.txHash).message }; }
-    if (resume) return answerFor(input, undefined, kept, permit, marked);
-    if (!kept.applied) await sendSigned(kept.live, permit, input, undefined, marked);
+    if (resume) return answerFor(input, undefined, kept, permit, marked, recheck);
+    if (!kept.applied) await sendSigned(kept.live, permit, input, recheck, marked);
     return { status: kept.applied ? 'applied' : 'submitted', txHash: kept.live.txHash };
   }
 

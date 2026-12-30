@@ -6,6 +6,7 @@
 // that request is made after the wait. It then only reads what the payment stored; it never starts or recovers the work.
 import { DACS_SELLER_HTTP_PATHS, inspectWireOperation } from '@kynesyslabs/dacs/wire';
 import { refusalIdentity, writeDiagnosticLine } from '../seller-diagnostics.mjs';
+import { watchDelivery, pendingDelivery } from './payment-phase.mjs';
 import { paymentTxHash } from './seller-agent.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
 
@@ -19,6 +20,13 @@ const CLOCK_CHECK_MS = 250;
 export const SELLER_BACKGROUND_PAYMENTS_MAX = 8;
 /** The answer of a payment that is still running: a held payment answer, so the buyer asks again. */
 export const PAYMENT_IN_PROGRESS = Object.freeze({ status: 'held', reason: 'payment_in_progress' });
+// Progress is a projection of the durable job for this exact payment. No route or journal is opened.
+export function paymentProgress(agent, jobId, body) {
+  const session = agent.durableSessionOf?.(jobId), work = session?.nativeEvidenceWork;
+  if (!work || work.txHash !== paymentTxHash(body.txHash) || work.payerPayingKey !== body.payerPayingKey) return PAYMENT_IN_PROGRESS;
+  if (work.deliveryFirst === true && work.evidenceDiffers) return { status: 'held', reason: 'payment_evidence_differs', evidenceAddress: work.address, evidenceHash: work.intake.evidenceHash };
+  return pendingDelivery(session) ?? PAYMENT_IN_PROGRESS;
+}
 /** Whether a payment answer is the one above. */
 export const isPaymentInProgress = (answer) => answer?.status === PAYMENT_IN_PROGRESS.status && answer.reason === PAYMENT_IN_PROGRESS.reason;
 
@@ -67,7 +75,7 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
     if (!unread && !(error === 'seller_effect_pending' && reserved === null)) return own;
     const later = new DispatchedAnswer();
     try {
-      if (ownsPayment(opened.jobId, body)) await send(later, 200, PAYMENT_IN_PROGRESS, opened);
+      if (ownsPayment(opened.jobId, body)) await send(later, 200, paymentProgress(agent, opened.jobId, body), opened);
       else await send(later, 409, { error: 'payment_already_recorded', message: 'payment_already_recorded' }, opened);
     } catch { return own; }
     if (unread) writeDiagnosticLine(`seller-payment: a payment's sources could not be read again: ${error}`);
@@ -84,7 +92,7 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
     let timer = null;
     waiting++;
     try {
-      await Promise.race([live.ended, new Promise((resolve) => {
+      await Promise.race([live.ended, live.delivered, new Promise((resolve) => {
         const look = () => { if (stopped() || performance.now() - started >= wait || now() >= from + wait) resolve(); else timer = setTimeout(look, Math.min(CLOCK_CHECK_MS, Math.ceil(wait - (performance.now() - started)))); };
         look();
       })]);
@@ -106,6 +114,8 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
     const met = { opened: null, reserved: null, body: options.body };
     let timer = null, due;
     const waited = new Promise((resolve) => { due = resolve; });
+    let delivered;
+    claim.delivered = new Promise((resolve) => { delivered = resolve; });
     const onOpened = (request) => { met.opened = request; options.onOpened(request); };
     const onReserved = (request) => {
       met.reserved = request;
@@ -115,7 +125,8 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
       const look = () => { if (now() >= from + wait) due(); else timer = setTimeout(look, CLOCK_CHECK_MS); };
       timer = setTimeout(look, wait);
     };
-    const work = trackWork(() => runRoute(own, { ...options, onOpened, beforeReserve, onReserved }).finally(() => {
+    const notify = () => { delivered(); due(); };
+    const work = trackWork(() => watchDelivery(notify, () => runRoute(own, { ...options, onOpened, beforeReserve, onReserved })).finally(() => {
       clearTimeout(timer);
       if (met.reserved !== null && running.get(met.reserved.jobId) === claim) running.delete(met.reserved.jobId);
       end();
@@ -130,7 +141,7 @@ export function createPaymentDispatch({ agent, now, journal, trackWork, runRoute
     void work.catch((error) => { writeDiagnosticLine(`seller-payment: a running payment stopped: ${JSON.stringify(refusalIdentity(error))}`); })
       .finally(() => { detached--; });
     const early = new DispatchedAnswer();
-    try { await send(early, 200, PAYMENT_IN_PROGRESS, met.reserved); } catch { if (!early.headersSent) await send(early, 503, uncertain, met.reserved); }
+    try { await send(early, 200, paymentProgress(agent, met.reserved.jobId, options.body), met.reserved); } catch { if (!early.headersSent) await send(early, 503, uncertain, met.reserved); }
     return own.headersSent ? answerOf(own, met) : early;
   };
 }

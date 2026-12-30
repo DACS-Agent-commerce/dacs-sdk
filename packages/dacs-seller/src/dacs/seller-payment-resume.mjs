@@ -29,3 +29,20 @@ export function withDirectPaymentCreate({ jobId }, work) { return admitted(Objec
 export function readPaymentCreateAdmission() { const current = admissions.getStore(); return current === undefined ? null : Object.freeze({ mode: current.mode, jobId: current.jobId }); }
 /** The delegated admission of the call running now, frozen `{ jobId, explicitResumeScope }`, or null outside one. */
 export function readDelegatedPaymentCreate() { const current = admissions.getStore(); return current?.mode === 'delegated' ? Object.freeze({ jobId: current.jobId, explicitResumeScope: current.explicitResumeScope }) : null; }
+
+// The native anchor's job pass covers both a fresh Deliverable and an explicit resume.
+const deliveryChecks = new AsyncLocalStorage();
+const refusals = new WeakSet();
+/** Runs `work` with `check`, the payment check asked right before a Deliverable is signed or sent (undefined for none). */
+export function withDeliveryCheck(check, work) {
+  return deliveryChecks.run(check && (async () => {
+    try { await check(); }
+    catch (error) { if (error !== null && typeof error === 'object') refusals.add(error); throw error; }
+  }), work);
+}
+/** Whether that check refused: `error` or one of its first eight causes is its refusal. */
+export function deliveryCheckRefused(error) {
+  for (let link = error, depth = 0; link !== null && typeof link === 'object' && depth < 8; link = link.cause, depth += 1) if (refusals.has(link)) return true;
+  return false;
+}
+export function deliveryCheck() { return deliveryChecks.getStore(); }

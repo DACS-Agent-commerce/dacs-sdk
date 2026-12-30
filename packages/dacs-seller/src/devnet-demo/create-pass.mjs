@@ -1,3 +1,4 @@
+import { deliveryCheck } from '../dacs/seller-payment-resume.mjs';
 // The one way the seller's artifact anchor runs a wallet CREATE or its resend, and the seller's Listing, Vet and identity
 // presentation signatures are made: the kit effect boundary's checks and fence first, then one effect pass of the wallet
 // session whose steps are the boundary's own refresh, the host's stop check and the boundary's synchronous tail, with the
@@ -111,10 +112,14 @@ export function createSellerCreatePass({ effectBoundary, session, stopped, feeCe
       // closing gracefully suspends nothing: after this pass's latest final stop refused with the host-closed reason, or when the
       // request's refusal carries that reason within MAX_REFUSAL_CAUSE_DEPTH causes, the request's refusal is not recorded.
       let closedAtFinalStop = false;
-      const checkFinalStop = () => finalStop().then(() => { closedAtFinalStop = false; }, (refusal) => {
-        closedAtFinalStop = isHostClosed(refusal);
-        return effectBoundary.recordFinalStop(held, refusal);
-      });
+      const checkFinalStop = async () => {
+        const check = deliveryCheck();
+        if (check) await check();
+        return finalStop().then(() => { closedAtFinalStop = false; }, (refusal) => {
+          closedAtFinalStop = isHostClosed(refusal);
+          return effectBoundary.recordFinalStop(held, refusal);
+        });
+      };
       const handle = session.effectPass({ fence: lease, deadline, refreshAuthority: () => effectBoundary.refresh(held),
         finalStop: checkFinalStop, synchronousChecks: [() => effectBoundary.checkNow(held)], feeCeilingOs, context: passContext({ operationClass, operationId, currentAuthorization }),
         onRequestRefusal: (error) => (closedAtFinalStop || hasHostClosedCause(error) ? undefined : effectBoundary.recordClientStop(held, error)) });
