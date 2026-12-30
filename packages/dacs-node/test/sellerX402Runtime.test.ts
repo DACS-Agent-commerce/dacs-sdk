@@ -1,6 +1,6 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 
 import {
   FIXED_PRICE_X402_COMMERCE_PROFILE,
@@ -27,6 +27,7 @@ vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
   getDeliveryFinalisationStatus: getFinalisationStatus,
 }));
 
+import { createFsX402PaywallSettlementStore, type X402SellerSpineOptions } from "@kynesyslabs/dacs";
 import { DACS_NODE_LIVE_PROFILE } from "../src/config.js";
 import { putDacsLiveOrderInputV1 } from "../src/orderInput.js";
 import type { DacsLiveRoleOperationContextV1 } from "../src/roleRuntime.js";
@@ -178,7 +179,7 @@ describe("seller x402 coordinator projection runtime", () => {
     return database;
   }
 
-  it("projects retained settlement, delivery-ready and final evidence", async () => {
+  it("projects retained settlement, delivery-ready and final evidence", { timeout: 60_000 }, async () => {
     const database = await open();
     const sellerOrder = order();
     await database.createLiveCoordinatorStore("seller").create({
@@ -196,7 +197,9 @@ describe("seller x402 coordinator projection runtime", () => {
     if (loaded.status !== "ok") throw new Error();
 
     const exactAuthorization = authorization();
+    const dir = join(dirname(database.databasePath), "x402-seller-settlements");
     const settlementStore = {
+      ...await createFsX402PaywallSettlementStore({ dir }),
       load: vi.fn(async () => ({
         status: "settled" as const,
         intent: {},
@@ -302,7 +305,7 @@ describe("seller x402 coordinator projection runtime", () => {
       .mockRejectedValueOnce(new Error("fixture authority temporarily unavailable"))
       .mockReturnValueOnce({ paymentPhaseIndex: 2, deliveryPhaseIndex: 2 })
       .mockReturnValue({ paymentPhaseIndex: 2, deliveryPhaseIndex: 3 });
-    const runtime = await createDacsSellerX402RuntimeV1({
+    const createRuntime = () => createDacsSellerX402RuntimeV1({
       context,
       workerId: "seller-worker",
       paywall: {
@@ -329,6 +332,7 @@ describe("seller x402 coordinator projection runtime", () => {
       authorizePaymentComplete: () => true,
       createPaywall: createPaywall as never,
     });
+    const runtime = await createRuntime();
 
     await expect(runtime.payment(trackOperation(loaded, "payment"))).resolves.toMatchObject({
       status: "pending-retry",
@@ -347,6 +351,24 @@ describe("seller x402 coordinator projection runtime", () => {
       disposition: "authorized",
     });
     expect(capturedSpineOptions).toBeDefined();
+    const save = capturedSpineOptions!.saveOpenOrderReason as X402SellerSpineOptions["saveOpenOrderReason"];
+    expect(save).toBeTypeOf("function");
+    const code = "access-term-passed-while-waiting";
+    for (const observedAt of [200, 300, 100, 200]) {
+      await save!({ jobId: JOB_ID, code, observedAt, reasons: ["request text"] });
+    }
+    const path = join(dir, JOB_ID + "." + code + ".json");
+    const reason = readFileSync(path, "utf8");
+    expect(JSON.parse(reason)).toEqual({
+      jobId: JOB_ID, code, reasons: ["the access term passed while waiting"],
+      firstObservedAt: 100, lastObservedAt: 300,
+    });
+    for (const text of [reason + " ", reason.replace("{", '{"extra":true,'), reason.replace("access term", "term")]) {
+      writeFileSync(path, text);
+      await expect(save!({ jobId: JOB_ID, code, observedAt: 400, reasons: [] })).rejects.toThrow("invalid open order record");
+      expect(readFileSync(path, "utf8")).toBe(text);
+    }
+    writeFileSync(path, reason);
     const deliveryReadyRenderer = (capturedSpineOptions!.deliveryReady as {
       renderResponse(input: unknown): Promise<unknown>;
     }).renderResponse;
@@ -379,5 +401,8 @@ describe("seller x402 coordinator projection runtime", () => {
     });
     expect(runDeliveryReady).toHaveBeenCalledOnce();
     expect(resumeFinalisation).toHaveBeenCalledOnce();
+    Object.assign(settlementStore, { saveOpenOrderReason: false });
+    await createRuntime();
+    expect(capturedSpineOptions!.saveOpenOrderReason).toBeUndefined();
   });
 });

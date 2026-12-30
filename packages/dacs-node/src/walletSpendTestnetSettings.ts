@@ -1,3 +1,4 @@
+import { isNfc } from "./nfc.js";
 import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { isAbsolute, relative, resolve, sep } from "node:path";
@@ -171,7 +172,7 @@ function isWithin(outer: string, inner: string): boolean {
 }
 
 function exactIdentity(value: string, setting: string): string {
-  return value.trim() !== value || value.normalize("NFC") !== value
+  return value.trim() !== value || !isNfc(value)
     ? refuse("setting-invalid", setting)
     : value;
 }

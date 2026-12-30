@@ -514,6 +514,8 @@ export async function createDacsSellerX402RuntimeV1<T = unknown>(
 
   const spine = createX402SellerSpine<T>({
     ...options.spine,
+    saveOpenOrderReason: options.spine.saveOpenOrderReason ??
+      (typeof settlementStore.saveOpenOrderReason === "function" ? settlementStore.saveOpenOrderReason.bind(settlementStore) : undefined),
     settlementStore,
     receiptStore,
     fulfilmentDurability,

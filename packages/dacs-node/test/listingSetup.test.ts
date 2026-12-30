@@ -11,7 +11,8 @@ vi.mock("@kynesyslabs/dacs", async (importOriginal) => ({
 
 import { rawPublicKey, signedBytes } from "@kynesyslabs/dacs/crypto";
 import { demosAgentClaimRef, identityBundleHash } from "@kynesyslabs/dacs/identity";
-import type { ListingDraft } from "@kynesyslabs/dacs/artifacts";
+import { isListing, type ListingDraft } from "@kynesyslabs/dacs/artifacts";
+import { canonicalize, contentHash } from "@kynesyslabs/dacs/canonical";
 
 import {
   createDacsListingSetupExecutorV1,
@@ -351,6 +352,150 @@ describe("guarded Listing setup", () => {
       reasonCode: "listing-setup-prewrite-failed",
     });
     expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
+  });
+
+  /** The fixture with a signer that counts its calls, and its draft padded in an extension to `bytes` canonical bytes. */
+  function countingFixture(bytes?: number) {
+    const value = fixture();
+    const signComponent = vi.fn(value.seller.signComponent);
+    const seller = { ...value.seller, signComponent };
+    const draft = value.draft as Record<string, unknown>;
+    if (bytes !== undefined) {
+      draft.futureOptionalMetadata = "";
+      draft.futureOptionalMetadata = "x".repeat(bytes - Buffer.byteLength(canonicalize(draft), "utf8"));
+    }
+    const prepare = () => prepareDacsListingSetupV1({
+      draft,
+      buyerAuthority: value.buyerAuthority,
+      seller: seller as never,
+      sellerPublicEndpoint: RESOURCE,
+      sellerPayee: PAYEE,
+      network: "eip155:84532",
+      demosNetwork: "demos:testnet",
+      rail: value.rail as never,
+      maximumServiceAmount: "1",
+      actionMaximumSpendDem: "2",
+      safetyMarginDem: "1",
+      maximumSpendDem: "10",
+      now: 1_000,
+    });
+    return { value, seller, draft, signComponent, prepare };
+  }
+
+  it("prepares a draft of 16,384 canonical bytes with one signature for the Listing and one for its preflight", async () => {
+    const { signComponent, prepare } = countingFixture(16_384);
+    const { listing } = await prepare();
+    expect(isListing(listing)).toBe(true);
+    expect(signComponent).toHaveBeenCalledTimes(2);
+  });
+
+  it("refuses a draft of 16,385 canonical bytes before it asks the signer or reads the history", async () => {
+    const { value, signComponent, prepare } = countingFixture(16_385);
+    await expect(prepare()).rejects.toMatchObject({
+      name: "DacsListingSetupError",
+      reasonCode: "listing-candidate-too-large",
+      message: "listing-candidate-too-large: the Listing draft has 16385 canonical bytes without its signature, " +
+        "over the 16384 bytes of DACS-1 §6.3.4; shorten its text, or publish the long text elsewhere and name it in " +
+        "offering.extendedDescriptionUrl with offering.extendedDescriptionHash",
+    });
+    expect(signComponent).not.toHaveBeenCalled();
+    expect(value.adapter.scanOwnAnchorsByNamePrefix).not.toHaveBeenCalled();
+  });
+
+  it.each(["an oversized draft", "another seller"])("executes no signature for a prepared Listing with %s", async (change) => {
+    const { value, seller, draft, signComponent, prepare } = countingFixture();
+    const prepared = await prepare();
+    signComponent.mockClear();
+    const executor = createDacsListingSetupExecutorV1({
+      prepared: change === "an oversized draft"
+        ? { ...prepared, draft: { ...draft, futureOptionalMetadata: "x".repeat(16_384) } as never }
+        : prepared,
+      seller: (change === "another seller" ? { ...seller, authority: fixture().seller.authority } : seller) as never,
+      rail: value.rail as never,
+      discovery: { publishActive: vi.fn() },
+    });
+    await expect(executor({
+      plan: prepared.plan,
+      consent: {} as never,
+      fence: {
+        mode: "perform",
+        effectId: prepared.plan.effectId,
+        planHash: prepared.plan.planHash,
+        generation: 1,
+        idempotencyKey: "setup",
+        assertCurrent: async () => undefined,
+      },
+    })).resolves.toEqual({
+      status: "operator-action",
+      reasonCode: "listing-setup-prewrite-failed",
+    });
+    expect(signComponent).not.toHaveBeenCalled();
+    expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
+  });
+
+  it("signs, reads and writes nothing for a draft whose identity carries a session nonce", async () => {
+    const value = fixture();
+    const signComponent = vi.fn(value.seller.signComponent);
+    const seller = { ...value.seller, signComponent };
+    const prepare = (draft: object) => prepareDacsListingSetupV1({
+      draft,
+      buyerAuthority: value.buyerAuthority,
+      seller: seller as never,
+      sellerPublicEndpoint: RESOURCE,
+      sellerPayee: PAYEE,
+      network: "eip155:84532",
+      demosNetwork: "demos:testnet",
+      rail: value.rail as never,
+      maximumServiceAmount: "1",
+      actionMaximumSpendDem: "2",
+      safetyMarginDem: "1",
+      maximumSpendDem: "10",
+      now: 1_000,
+    });
+    const prepared = await prepare(value.draft);
+    const withNonce = <T extends { seller: { identity: object } }>(artifact: T): T => ({
+      ...artifact,
+      seller: { ...artifact.seller, identity: { ...artifact.seller.identity, sessionNonce: "ab".repeat(32) } },
+    });
+    const listing = withNonce(prepared.listing);
+    const plan = {
+      ...prepared.plan,
+      listingContentHash: contentHash(listing as unknown as Record<string, unknown>),
+    };
+    const publishActive = vi.fn();
+    const executor = createDacsListingSetupExecutorV1({
+      prepared: { draft: withNonce(prepared.draft), listing, plan } as never,
+      seller: seller as never,
+      rail: value.rail as never,
+      discovery: { publishActive },
+    });
+    signComponent.mockClear();
+    value.adapter.scanOwnAnchorsByNamePrefix.mockClear();
+
+    await expect(prepare(withNonce(value.draft))).rejects.toMatchObject({
+      reasonCode: "listing-candidate-session-nonce",
+    });
+    const assertCurrent = vi.fn(async () => undefined);
+    await expect(executor({
+      plan: plan as never,
+      consent: {} as never,
+      fence: {
+        mode: "perform",
+        effectId: plan.effectId,
+        planHash: plan.planHash,
+        generation: 1,
+        idempotencyKey: "setup",
+        assertCurrent,
+      },
+    })).resolves.toEqual({
+      status: "operator-action",
+      reasonCode: "listing-candidate-session-nonce",
+    });
+    expect(signComponent).not.toHaveBeenCalled();
+    expect(assertCurrent).not.toHaveBeenCalled();
+    expect(value.adapter.scanOwnAnchorsByNamePrefix).not.toHaveBeenCalled();
+    expect(value.adapter.anchorWriteOnce).not.toHaveBeenCalled();
+    expect(publishActive).not.toHaveBeenCalled();
   });
 
   it("rejects a rail whose authenticated provenance has been lost", async () => {

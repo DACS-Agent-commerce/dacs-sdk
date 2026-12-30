@@ -1,3 +1,4 @@
+import { isNfc } from "./nfc.js";
 import { randomBytes, randomUUID } from "node:crypto";
 
 import {
@@ -667,8 +668,8 @@ export async function createDacsRemoteWalletSpendAuthorityV2(input: Readonly<{
   const timeoutMs = input.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs <= 0 || timeoutMs > 60_000 ||
       input.authorityId.length === 0 || input.authorityId.trim() !== input.authorityId ||
-      input.authorityId.normalize("NFC") !== input.authorityId || input.epoch.length === 0 ||
-      input.epoch.trim() !== input.epoch || input.epoch.normalize("NFC") !== input.epoch ||
+      !isNfc(input.authorityId) || input.epoch.length === 0 ||
+      input.epoch.trim() !== input.epoch || !isNfc(input.epoch) ||
       !/^[A-Za-z0-9_-]{43}$/.test(input.witnessVerificationKey)) {
     throw new DacsWalletSpendRemoteError("wallet-spend-authority-continuity-config-invalid");
   }
@@ -911,9 +912,9 @@ function captureRequestV2(value: unknown): RemoteRequestV2 {
       typeof value.clientNonce !== "string" || !HASH_RE.test(value.clientNonce) ||
       typeof value.authorityId !== "string" || value.authorityId.length === 0 ||
       value.authorityId.trim() !== value.authorityId ||
-      value.authorityId.normalize("NFC") !== value.authorityId ||
+      !isNfc(value.authorityId) ||
       typeof value.epoch !== "string" || value.epoch.length === 0 ||
-      value.epoch.trim() !== value.epoch || value.epoch.normalize("NFC") !== value.epoch ||
+      value.epoch.trim() !== value.epoch || !isNfc(value.epoch) ||
       typeof value.lineageKey !== "string" || !HASH_RE.test(value.lineageKey) ||
       typeof value.policyHash !== "string" || !HASH_RE.test(value.policyHash) ||
       typeof value.wallet !== "string" ||
@@ -1160,7 +1161,7 @@ export function createDacsWalletSpendAuthorityServiceV1(input: Readonly<{
       }
       const roleId = await input.authenticate(token);
       if (roleId === null || roleId.length === 0 || roleId.trim() !== roleId ||
-          roleId.normalize("NFC") !== roleId) {
+          !isNfc(roleId)) {
         return jsonResponse({ reasonCode: "wallet-spend-authority-authentication-invalid" }, 403);
       }
       const queryMatch = /^\/v1\/wallet-spend\/operations\/([0-9a-f-]+)$/i.exec(
@@ -1493,7 +1494,7 @@ export function createDacsWalletSpendAuthorityServiceV2(input: Readonly<{
       }
       const roleId = await input.authenticate(token);
       if (roleId === null || roleId.length === 0 || roleId.trim() !== roleId ||
-          roleId.normalize("NFC") !== roleId) {
+          !isNfc(roleId)) {
         return jsonResponse({ reasonCode: "wallet-spend-authority-authentication-invalid" }, 403);
       }
       const queryMatch = /^\/v2\/wallet-spend\/operations\/([0-9a-f-]+)$/i.exec(

@@ -1,3 +1,4 @@
+import { canonicalize } from "@kynesyslabs/dacs/canonical";
 import {
   EIP3009_AUTHORIZATION_CANCELED_TOPIC,
   ERC20_TRANSFER_TOPIC,
@@ -96,6 +97,7 @@ const topicOf = (address: string): string => `0x${address.slice(2).padStart(64, 
 
 /** The SDK's EIP-3009 nonce for one job phase. */
 function nonceFor(jobId: string, phaseIndex: number): Hex {
+  canonicalize(jobId.replace(/\p{Cs}/gu, "\ufffd"));
   return `0x${sha256Hex(`dacs-sb3:v1:${jobId.normalize("NFC")}:${phaseIndex}`)}`;
 }
 

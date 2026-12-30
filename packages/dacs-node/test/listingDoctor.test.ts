@@ -251,6 +251,22 @@ describe("x402 Listing candidate doctor", () => {
     );
   });
 
+  it("fails a candidate of either rail whose identity carries a session nonce", () => {
+    const expected = { status: "fail", reasonCode: "listing-candidate-session-nonce" };
+    for (const sessionNonce of ["ab".repeat(32), "", "a".repeat(128)]) {
+      const x402 = fixture();
+      Object.assign(x402.draft.seller.identity, { sessionNonce });
+      expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
+      Object.assign(x402.draft, { futureOptionalMetadata: "x".repeat(16_385) });
+      expect(inspectDacsX402ListingDraftV1(x402.options as never)).toEqual(expected);
+      const payDem = payDemFixture();
+      Object.assign(payDem.draft.seller.identity, { sessionNonce });
+      expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
+      Object.assign(payDem.draft, { futureOptionalMetadata: "x".repeat(16_385) });
+      expect(inspectDacsPayDemListingDraftV1(payDem.options as never)).toEqual(expected);
+    }
+  });
+
   it("blocks a well-formed candidate outside its live interval", () => {
     const value = fixture();
     expect(inspectDacsX402ListingDraftV1({ ...value.options, now: 3_000 } as never))
@@ -306,6 +322,43 @@ describe("pay-dem Listing candidate doctor", () => {
       });
     await expect(inspectDacsPayDemExistingListingV1(value.options as never)).resolves
       .toMatchObject({ status: "pass", facts: { railId: "demos-native:DEM" } });
+  });
+});
+
+describe("Listing candidate size", () => {
+  beforeEach(() => { authenticated.value = true; });
+
+  it.each([
+    ["x402", fixture, inspectDacsX402ListingDraftV1],
+    ["pay-dem", payDemFixture, inspectDacsPayDemListingDraftV1],
+  ])("admits a %s draft of 16,384 canonical bytes and names the size of one of 16,385", (_name, build, inspect) => {
+    const { draft, options } = build();
+    const padded = (text: string) => ({ ...draft, futureOptionalMetadata: text });
+    const padding = 16_384 - Buffer.byteLength(canonicalize(padded("")), "utf8");
+    const answer = (candidate: object) => inspect({ ...options, draft: candidate } as never);
+
+    expect(answer(padded("x".repeat(padding)))).toMatchObject({ status: "pass" });
+    expect(answer(padded("x".repeat(padding + 1)))).toEqual({
+      status: "fail",
+      reasonCode: "listing-candidate-too-large",
+      facts: {
+        unsignedBytes: 16_385,
+        limitBytes: 16_384,
+        detail: "the Listing draft has 16385 canonical bytes without its signature, over the 16384 bytes of " +
+          "DACS-1 §6.3.4; shorten its text, or publish the long text elsewhere and name it in " +
+          "offering.extendedDescriptionUrl with offering.extendedDescriptionHash",
+      },
+    });
+  });
+
+  it.each([
+    ["a malformed draft", (draft: object) => ({ ...draft, listingId: "" })],
+    ["a signed Listing over 16,384 bytes", (draft: object) => ({ ...draft, signature: { value: "A".repeat(16_384) } })],
+    ["a value that is no object", () => null],
+  ])("answers schema-invalid for %s", (_name, change) => {
+    const { draft, options } = fixture();
+    expect(inspectDacsX402ListingDraftV1({ ...options, draft: change(draft) } as never))
+      .toEqual({ status: "fail", reasonCode: "listing-candidate-schema-invalid" });
   });
 });
 

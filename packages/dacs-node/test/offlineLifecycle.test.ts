@@ -281,6 +281,14 @@ describe("offline verifier simulation", () => {
     expect(firstNonce).toMatch(/^[0-9a-f]{32}$/);
     expect(secondNonce).toMatch(/^[0-9a-f]{32}$/);
     expect(firstNonce).not.toBe(secondNonce);
+
+    const artifacts = join(firstDirectory, "simulation-artifacts");
+    const { value: listing } = JSON.parse(
+      await readFile(join(artifacts, "dacs-1-listing.simulation.json"), "utf8"),
+    ) as { value: { seller: { identity: object } } };
+    expect(Object.keys(listing.seller.identity).sort()).toEqual(
+      ["bundleVersion", "claims", "presentation", "presentedAt", "presentedBy"],
+    );
   });
 
   test("rejects a symlink output target without writing through it", async () => {

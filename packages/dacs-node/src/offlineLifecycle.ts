@@ -335,7 +335,7 @@ async function withExclusiveSimulationOutput<T>(
 
 function roleIdentity(
   seed: Uint8Array,
-  sessionNonce: string,
+  sessionNonce: string | undefined,
   nowMs: number,
 ): RoleIdentity {
   const claim = claimFor(seed);
@@ -346,7 +346,7 @@ function roleIdentity(
     bundleVersion: "1",
     presentedBy: claim,
     presentedAt: nowMs - 10_000,
-    sessionNonce,
+    ...(sessionNonce === undefined ? {} : { sessionNonce }),
     claims: [{ ref: claim }, { ref: keyClaim }],
     presentation: {
       kind: "per-claim",
@@ -531,7 +531,7 @@ function listingDraft(
     listingVersion: 1,
     listingId: context.listingId,
     seller: {
-      identity: structuredClone(seller.bundle),
+      identity: roleIdentity(seller.seed, undefined, context.nowMs).bundle, // A Listing belongs to no session.
       displayName: "DACS verifier simulation seller fixture",
       publicEndpoint: "https://simulation.invalid/not-a-live-endpoint",
     },
@@ -607,7 +607,7 @@ function listingValidationDeps(
     verifySellerControl: ({ bundle, signer }) =>
       signer === seller.claim &&
       bundle.presentedBy === seller.claim &&
-      identityBundleHash(bundle) === identityBundleHash(seller.bundle),
+      identityBundleHash(bundle) === identityBundleHash(listingDraft(seller, context).seller.identity),
   };
 }
 
