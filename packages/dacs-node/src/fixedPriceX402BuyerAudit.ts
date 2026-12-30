@@ -1,4 +1,5 @@
 import {
+  paymentTimeIsInOrder,
   ARTIFACT_SEPARATORS,
   FINALITY_COMMITMENT_SEPARATOR,
   baseUnits,
@@ -907,13 +908,13 @@ export function createDacsFixedPriceBuyerAuditV1(
           observation.txHash.toLowerCase() !== `0x${event.settlementTxHash}` ||
           observation.logIndex !== event.logIndex ||
           observation.includedAt > paymentEvidence.observedAt ||
-          observation.includedAt < committedAt ||
           observation.includedAt > agreement.terms.deadline ||
           observation.payer.toLowerCase() !== evm.address.toLowerCase() ||
           observation.asset.contract.toLowerCase() !== asset.contract.toLowerCase() ||
           observation.amountBaseUnits !== expectedAmountBaseUnits ||
           observation.sessionBinding.kind !== "eip3009" ||
           observation.sessionBinding.nonce !== x402Eip3009Nonce(order.jobId, 2) ||
+          !paymentTimeIsInOrder("evm", "established", observation.includedAt, committedAt) ||
           observation.confirmations < paymentFinality.finalityBlocks ||
           observation.finalityObservedAt < paymentFinality.finalityObservedAt) {
         throw new DacsFixedPriceX402BuyerAuditError("buyer-audit-native-finality-invalid");
@@ -1005,7 +1006,6 @@ export function createDacsFixedPriceBuyerAuditV1(
             fresh.txHash.toLowerCase() !== `0x${event.settlementTxHash}` ||
             fresh.logIndex !== event.logIndex ||
             fresh.includedAt > paymentEvidence.observedAt ||
-            fresh.includedAt < committedAt ||
             fresh.includedAt > agreement.terms.deadline ||
             fresh.payer.toLowerCase() !== settlementContext.payer.payingKey.toLowerCase() ||
             fresh.payee.toLowerCase() !== settlementContext.payee.receivingKey.toLowerCase() ||
@@ -1014,7 +1014,8 @@ export function createDacsFixedPriceBuyerAuditV1(
             fresh.confirmations < paymentFinality.finalityBlocks ||
             fresh.finalityObservedAt < paymentFinality.finalityObservedAt ||
             fresh.sessionBinding.kind !== "eip3009" ||
-            fresh.sessionBinding.nonce !== x402Eip3009Nonce(order.jobId, 2)) {
+            fresh.sessionBinding.nonce !== x402Eip3009Nonce(order.jobId, 2) ||
+            !paymentTimeIsInOrder("evm", "established", fresh.includedAt, committedAt)) {
           return { disposition: "fail" as const,
             reason: "buyer-audit-native-settlement-conflict" };
         }

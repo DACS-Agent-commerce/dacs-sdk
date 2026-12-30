@@ -29,7 +29,7 @@ import {
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
-import { deliveryBlockIsInOrder } from "./deliveryBlockOrder.js";
+import { deliveryBlockIsInOrder, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
 import {
   isSellerFulfilmentHandoff,
   isValidSellerReceiptClaim,
@@ -1445,7 +1445,8 @@ function sessionRecordViolation(
   const expectedPaymentAddress =
     `dacs4:payment:${authorization.jobId}:${logicalAddressSegment(authorization.railId)}:${authorization.phaseIndex}`;
   if (!paymentStep || !paymentEntry ||
-      (paymentEntry.invokedAt as number) < authorization.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        paymentEntry.invokedAt as number, authorization.commitment.finalizedAt) ||
       paymentStep.kind !== authorization.evidenceInput.phase ||
       paymentStep.parameters?.rail !== authorization.railId || !isRecord(paymentResult) ||
       !exact(paymentResult.txRefs, authorization.evidenceInput.paymentTxRefs) ||
@@ -1676,7 +1677,8 @@ export function sellerFulfilmentAuditSourceViolation(
       agreement.commitment.recordContentHash !== authorization.commitment.contentHash ||
       agreement.commitment.finalizedAt !== authorization.commitment.finalizedAt ||
       agreement.commitment.signer !== authorization.commitment.signer ||
-      authorization.evidenceInput.observedAt < agreement.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        authorization.evidenceInput.observedAt, agreement.commitment.finalizedAt) ||
       !pinsEqual(agreement.listingPin, authorization.listingRef)) {
     return "Agreement does not bind the exact authorization and finalized commitment";
   }
@@ -3230,7 +3232,8 @@ async function runFulfilmentCoreInner(
       agreement.commitment.recordContentHash !== authorization.commitment.contentHash ||
       agreement.commitment.finalizedAt !== authorization.commitment.finalizedAt ||
       agreement.commitment.signer !== authorization.commitment.signer ||
-      authorization.evidenceInput.observedAt < agreement.commitment.finalizedAt ||
+      !paymentTimeIsInOrder(authorization.settlementIdentity.kind, authorization.sessionBinding,
+        authorization.evidenceInput.observedAt, agreement.commitment.finalizedAt) ||
       !isSafeUint(agreement.commitment.finalizedAt)) {
     return rejected("agreement-commitment-mismatch", "agreement is not the exact finalized payee-bound artifact");
   }

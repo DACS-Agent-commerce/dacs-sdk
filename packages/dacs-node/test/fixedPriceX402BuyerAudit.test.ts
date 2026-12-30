@@ -250,7 +250,7 @@ function payDemProtocol() {
   };
 }
 
-async function fixture(agreementTime = NOW - 15_000) {
+async function fixture(agreementTime = NOW - 15_000, paymentTime = NOW - 3_000) {
   const buyerIdentity = identity(BUYER, BUYER_EVM);
   const sellerIdentity = identity(SELLER, SELLER_EVM);
   const listingUnsigned = {
@@ -380,8 +380,8 @@ async function fixture(agreementTime = NOW - 15_000) {
     paymentTxRefs: [event],
     paymentAmount: { amount: "1", currency: "USDC" },
     settlementFinality: { model: "block-depth" as const, finalityBlocks: 2,
-      finalityObservedAt: NOW - 3_000 },
-    observedAt: NOW - 3_000,
+      finalityObservedAt: paymentTime },
+    observedAt: paymentTime,
   }, ARTIFACT_SEPARATORS.SettlementEvidence, SELLER);
   const paymentLogicalAddress = `dacs4:payment:${JOB_ID}:x402%3Atest:2`;
   const paymentRef = ref(paymentLogicalAddress, paymentEvidence, SELLER);
@@ -656,8 +656,8 @@ async function payDemFixture() {
     preliminaryRequest, rail, receipts };
 }
 
-async function x402AuditHarness(agreementTime?: number) {
-  const f = await fixture(agreementTime);
+async function x402AuditHarness(agreementTime?: number, paymentTime?: number) {
+  const f = await fixture(agreementTime, paymentTime);
   const root = mkdtempSync(join(tmpdir(), "dacs-buyer-audit-"));
   roots.push(root);
   const database = await openDacsNodeSqliteDatabase({
@@ -726,7 +726,7 @@ async function x402AuditHarness(agreementTime?: number) {
     asset: { contract: ASSET, symbol: "USDC", decimals: 6 },
     confirmations: 3,
     includedAt: NOW - 5_000,
-    finalityObservedAt: NOW - 3_000,
+    finalityObservedAt: f.paymentEvidence.observedAt,
     sessionBinding: { kind: "eip3009" as const,
       nonce: x402Eip3009Nonce(JOB_ID, 2) },
   };
@@ -808,6 +808,31 @@ describe("fixed-price x402 buyer audit reconstruction", () => {
     for (const database of databases.splice(0).reverse()) database.close();
     for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
   });
+
+  it.each([[400, false], [60_000, false], [60_000, true]] as const)(
+    "verifies bound inclusion %i ms earlier with earlier depth %s on initial and resumed review",
+    async (offset, earlyDepth) => {
+      const includedAt = NOW - 11_000 - offset;
+      const { audit, authenticated, f, observation } = await x402AuditHarness(
+        undefined, earlyDepth ? includedAt + 1_000 : undefined,
+      );
+      mocks.observeX402Transfer.mockResolvedValue({ ...observation, includedAt });
+      const preliminary = await audit.bundleTransport.resolveVerification({
+        authenticated, request: f.preliminaryRequest,
+      });
+      const request = prepareCompletedSellerBundleCounterSignatureRequest({
+        ...preliminary.input,
+        seller: { ...preliminary.input.seller,
+          signer: async (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)) },
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const exact = await audit.bundleTransport.resolveVerification({ authenticated, request });
+        await expect(verifyCompletedSellerBundleCounterSignatureRequest(
+          exact.input, request, exact.provider,
+        )).resolves.toEqual(request);
+      }
+    },
+  );
 
   it("independently reconstructs and verifies the exact seller review request", async () => {
     const { audit, authenticated, f, observation, pair } = await x402AuditHarness();

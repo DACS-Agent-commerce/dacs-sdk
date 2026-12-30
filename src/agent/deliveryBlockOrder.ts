@@ -1,6 +1,21 @@
 import { isAnchorReceipt } from "../artifacts/validators.js";
 import { isRecord } from "../internal/isRecord.js";
 
+/**
+ * True when a payment may count for this commitment. Two chains share no clock, so an EVM payment is tied to its order by
+ * the established session binding, not by time. A DEM payment is on the commitment's own chain and keeps the comparison.
+ *
+ * Known limit: without an established binding (also on a receipt saved without the field) time is the only lower bound.
+ */
+export function paymentTimeIsInOrder(
+  kind: "evm" | "demos",
+  binding: "established" | "not-established" | undefined,
+  paymentTime: number,
+  committedAt: number,
+): boolean {
+  return (kind === "evm" && binding === "established") || paymentTime >= committedAt;
+}
+
 /** The chain facts of a verified payment that order its delivery. */
 interface PaidPurchase {
   commitment: { finalizedAt: number };
