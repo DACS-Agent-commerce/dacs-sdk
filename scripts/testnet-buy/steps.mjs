@@ -8,8 +8,8 @@ import { paymentPossibleUntil, sellerSessionEnd, SELLER_DELEGATION_SAFETY_MARGIN
 import { sessionRequestKey } from '../../packages/dacs-client/src/dacs/seller-session-records.mjs';
 import { walletLane } from '../../packages/dacs-client/src/wallet/wallet-lane.mjs';
 import { classifyStepError } from './limits.mjs';
-import { CONTINUE_SAME_COMMAND_ACTION } from './result-record.mjs';
-import { HOST_STOP_SUSPENSION_CAUSES, hasNonHostSuspension, resumableHostSuspensionId } from './resume.mjs';
+import { CONTINUE_SAME_COMMAND_ACTION, UNKNOWN_OUTCOME_ACTION } from './result-record.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, PAID_PURCHASE_STATUSES, hasNonHostSuspension, paymentPending, resumableHostSuspensionId } from './resume.mjs';
 
 /** READBACK_DEADLINE_MS bounds one whole readback: 5 minutes, or less when the run's token window ends sooner. */
 export const READBACK_DEADLINE_MS = 300_000;
@@ -204,6 +204,7 @@ export function createRunRecord(startedAt) {
 }
 
 const CREATE_HASH = /^[0-9a-f]{64}$/;
+const PAYMENT_HELD = 'The payment is still unresolved. The wallet remains held. Do not pay again.';
 const SLEEP = Symbol('purchase poll wait');
 
 const sleep = (clock, ms, latch) => new Promise((resolve) => {
@@ -290,8 +291,7 @@ function planResumeEntry(operation) {
   }
   if (status === 'awaiting_approval' && stage === 'seller-committed') return { completed: 'agreementSubmit' };
   if (status === 'approved' && stage === 'seller-committed') return { action: 'resumeApproved' };
-  if (status === 'payment_handoff' || status === 'payment_uncertain') return { action: 'recoverPayment' };
-  if (status === 'broadcast_reported') return { action: 'recoverReported' };
+  if (paymentPending(status)) return { action: 'recoverPayment' };
   if (status === 'settled_verified') return { completed: 'verify-deal-poll', forcePoll: true };
   return bad('unexpected_purchase_state', 'the saved purchase state cannot be resumed', true);
 }
@@ -351,25 +351,32 @@ export function runPurchase(options) {
  * resumePurchase({ buyer, passiveReadback, latch, record, selection, clock, retained, tokenWindowEnd }) continues one
  * already-saved open purchase from its persisted stage without re-signing saved signatures, re-asking approval after
  * `approved`, or calling the wallet again once payment reached `payment_handoff`. Shares the original 14-minute token
- * window via `tokenWindowEnd`.
+ * window via `tokenWindowEnd`. With `late`, for a payment handed out before that window ended, `tokenWindowEnd` only bounds
+ * the run: the payment is read back through the buyer's account, because the handoff token no longer authenticates.
+ * For an unsettled payment the CLI defers the seller and its endpoint until recovery needs delivery.
  */
-export function resumePurchase({ buyer, passiveReadback, latch, record, selection, clock, retained, tokenWindowEnd }) {
+export function resumePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, retained, tokenWindowEnd, late = false, startSeller, onHeld }) {
   if (!retained?.operation || typeof retained.operationId !== 'string' || typeof retained.token !== 'string' || retained.accountId !== buyer?.accountId) {
     throw new TypeError('resumePurchase needs retained { accountId, operationId, token, operation } for the composed buyer');
   }
   if (typeof tokenWindowEnd !== 'number' || Number.isNaN(tokenWindowEnd)) {
     throw new TypeError('resumePurchase needs a numeric tokenWindowEnd');
   }
-  return drivePurchase({ buyer, passiveReadback, latch, record, selection, clock, resumed: { retained, tokenWindowEnd } });
+  if (late && !PAID_PURCHASE_STATUSES.has(retained.operation.status)) throw new TypeError('a late resume needs a payment that was handed out');
+  return drivePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, onHeld, resumed: { retained, tokenWindowEnd, late, startSeller } });
 }
 
-async function drivePurchase({ buyer, passiveReadback, latch, record, selection, clock, resumed }) {
+async function drivePurchase({ buyer, paymentGuard, passiveReadback, latch, record, selection, clock, resumed, onHeld }) {
   if (typeof buyer?.service?.prepare !== 'function' || typeof buyer?.wallet?.request !== 'function' || typeof buyer?.soleRetainedPurchase !== 'function') {
     throw new TypeError('runPurchase needs the composed buyer with a service, wallet and soleRetainedPurchase');
   }
-  for (const name of ['accountId', 'listingId', 'version', 'seller', 'publicEndpoint', 'idempotencyKey', 'walletAddress', 'protocol']) {
+  const requireEndpoint = endpoint => {
+    if (endpoint === undefined || endpoint === null) throw new TypeError('runPurchase needs selection.publicEndpoint');
+  };
+  for (const name of ['accountId', 'listingId', 'version', 'seller', 'idempotencyKey', 'walletAddress', 'protocol']) {
     if (selection?.[name] === undefined || selection[name] === null) throw new TypeError(`runPurchase needs selection.${name}`);
   }
+  if (!resumed?.startSeller || !paymentPending(resumed.retained.operation.status)) requireEndpoint(selection.publicEndpoint);
   if (selection.accountId !== buyer.accountId || selection.walletAddress !== buyer.walletAddress || selection.protocol !== OFFLINE_AGREEMENT_MODE) {
     throw new TypeError('runPurchase selection must match the composed buyer and offline Agreement mode');
   }
@@ -385,6 +392,8 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   let savedBeginProofSignature = null, savedDelegationSignature = null;
   let waitBeforeCommitCheck = true;
   let deliveryVerified = false;
+  // True once a payment may have been sent: the wallet was asked to send, or the resumed purchase had handed its payment out.
+  let maySent = false;
   let lastCodes = {}, currentStep = 'prepare';
   let pendingResumeSuspensionId = null, commitLiftTried = false, pollLiftTried = false;
   const attempted = new Set();
@@ -397,12 +406,12 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     return false;
   };
 
-  const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown ? 'unknown-outcome' : 'refused'); };
+  const stopWith = (codes) => { lastCodes = codes; latch.stop(codes.unknown || maySent ? 'unknown-outcome' : 'refused'); };
   const stepOf = (step) => record.step(step, 'ok');
   const refuseStep = (step, error) => {
     if (error?.code === 'token_window_elapsed' || error?.code === 'active_verification_deadline') {
       record.step(step, 'incomplete', error.code);
-      lastCodes = { code: error.code };
+      lastCodes = { code: error.code, ...(maySent ? { action: UNKNOWN_OUTCOME_ACTION } : {}) };
       latch.stop('unknown-outcome');
       return;
     }
@@ -423,6 +432,11 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     assertActive();
     return answer;
   };
+  const recordPaymentHash = (hash) => {
+    const valid = typeof hash === 'string' && CREATE_HASH.test(hash);
+    if (valid && !record.transactions.some(tx => tx.step === 'payment-report')) record.transaction('payment-report', hash);
+    return valid;
+  };
   const acceptDelivery = () => {
     deliveryVerified = true;
     record.step('verify-deal-poll', 'ok', 'authenticated_deliverable');
@@ -433,30 +447,75 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     return answer.data?.signature ?? answer.data;
   };
   const readback = async (passiveService) => {
-    record.readback = await readbackPurchase({ service: passiveService, accountId: selection.accountId, operationId, token, clock, tokenWindowEnd });
+    if (resumed?.late) {
+      // The passive service's own reads need the token that ended; this one reads for the account and writes nothing.
+      const { status } = await buyer.service.verifyDealPassive({ accountId: selection.accountId, operationId, stage: 'payment' });
+      record.readback = [{ read: 'verify-deal', ...(status === 'verified' ? { result: 'verified', code: 'payment_only' } : { result: 'unknown' }) }];
+    } else record.readback = await readbackPurchase({ service: passiveService, accountId: selection.accountId, operationId, token, clock, tokenWindowEnd });
     const verified = !record.readback.some((row) => row.result === 'incomplete')
       && record.readback.some((row) => row.read === 'verify-deal' && row.result === 'verified');
     record.step('readback', verified ? 'ok' : 'incomplete');
     return verified;
   };
-  const recoverFromHandoff = async (reportedOnly) => {
+  const stillReported = () => resumed && maySent && operation?.status === 'broadcast_reported';
+  const recoverFromHandoff = async () => {
     currentStep = 'payment-report';
-    const id = pendingResumeSuspensionId;
-    const answer = await activeCall(() => buyer.service.protocolRecheck({ operationId, token, ...(id ? { resumeSuspensionId: id } : {}) }));
+    maySent = true;
+    const id = pendingResumeSuspensionId, request = { accountId: selection.accountId, operationId };
+    const settle = () => buyer.service.settleRetainedPayment(request);
+    const samePurchase = row => row?.id === operationId && row.accountId === request.accountId;
+    // Both recheck and cancel may discover inclusion and try to reach the seller before it is bound.
+    const readBeforeSeller = async call => {
+      try { return await activeCall(call); }
+      catch (error) {
+        if (error?.code !== 'selection_unbound') throw error;
+        return activeCall(settle);
+      }
+    };
+    let answer;
+    try {
+      answer = resumed.late ? await activeCall(settle)
+        : await readBeforeSeller(() => buyer.service.protocolRecheck({ operationId, token, ...(id ? { resumeSuspensionId: id } : {}) }));
+      // The late settlement read proves inclusion only. A reported transfer may instead have proved non-execution.
+      if (resumed.late && answer?.operation?.status === 'broadcast_reported') {
+        if (!samePurchase(answer.operation)) throw refusalError('retained_purchase_mismatch', 'the payment read returned a different purchase');
+        recordPaymentHash(answer.verification?.txHash);
+        answer = await readBeforeSeller(() => buyer.service.verifyDeal(request));
+      }
+    } catch (error) {
+      // An uncertain recheck still needs proof from the buyer that no transfer was issued.
+      if (error?.code !== 'payment_recovery_uncertain' || !buyer.cancelUnissuedPayment) throw error;
+    }
     operation = answer?.operation ?? operation;
+    if (!samePurchase(operation)) throw refusalError('retained_purchase_mismatch', 'the payment read returned a different purchase');
+    recordPaymentHash(answer?.verification?.txHash);
+    if (operation.status === 'payment_handoff' || operation.status === 'payment_uncertain') {
+      const result = await readBeforeSeller(() => buyer.cancelUnissuedPayment?.());
+      const matched = samePurchase(result?.operation);
+      if (matched && !result.release && result.cancelled === true && result.operation.status === 'cancelled') {
+        maySent = false;
+        record.step('payment-report', 'refused', 'purchase_cancelled');
+        lastCodes = { code: 'purchase_cancelled' };
+        latch.stop('refused');
+        return { done: true };
+      }
+      // The client's final check under the wallet lock can find the payment instead of closing it.
+      const paid = matched && result.operation.status === 'settled_verified' && result.verification?.outcome === 'verified';
+      const reported = matched && result.operation.status === 'broadcast_reported';
+      if ((!paid && !reported) || result.cancelled === true || result.release) {
+        record.step('payment-report', 'unknown', 'payment_recovery_uncertain');
+        stopWith({ code: 'payment_recovery_uncertain', unknown: true });
+        return { done: true };
+      }
+      answer = result;
+      operation = result.operation;
+      recordPaymentHash(result.verification?.txHash);
+    }
     clearLifted();
-    if (id && operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) {
+    if (!resumed.late && id && operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) {
       pollLiftTried = true; stopSuspended(); return { done: true };
     }
     const verification = answer?.verification;
-    if (typeof verification?.txHash === 'string' && CREATE_HASH.test(verification.txHash)) {
-      record.transaction('payment-report', verification.txHash);
-    }
-    if (!reportedOnly && ['payment_handoff', 'payment_uncertain'].includes(operation?.status)) {
-      record.step('payment-report', 'unknown', 'payment_recovery_uncertain');
-      stopWith({ code: 'payment_recovery_uncertain', unknown: true });
-      return { done: true };
-    }
     if (operation?.status === 'settled_verified' && verification?.outcome === 'verified'
       && ['delivery-ready', 'delivered'].includes(operation?.state?.protocol?.stage)) {
       stepOf('payment-report');
@@ -516,6 +575,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       token = resumed.retained.token;
       record.purchaseId = operationId;
       if (hasNonHostSuspension(operation)) { stopSuspended(); return await finish(); }
+      maySent = PAID_PURCHASE_STATUSES.has(operation?.status);
       pendingResumeSuspensionId = resumableHostSuspensionId(operation);
       const entry = planResumeEntry(operation);
       if (entry.error) { refuseStep('prepare', entry.error); return await finish(); }
@@ -527,7 +587,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       waitBeforeCommitCheck = entry.waitBeforeCommitCheck ?? true;
       resumeAction = entry.action ?? null;
       forcePoll = entry.forcePoll === true;
-      if (pendingResumeSuspensionId !== null && completed !== 'agreementSubmit'
+      if (!resumed.late && pendingResumeSuspensionId !== null && completed !== 'agreementSubmit'
         && (operation?.status === 'agreement_pending' || operation?.status === 'settled_verified')) {
         if (typeof buyer.service.protocolRecheck !== 'function') { stopSuspended(); return await finish(); }
         currentStep = forcePoll ? 'verify-deal-poll' : 'prepare';
@@ -555,6 +615,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     if (resumeAction === 'resumeApproved') {
       try {
         currentStep = 'payment-approval';
+        paymentGuard?.reserve(operationId);
         const answer = await activeCall(() => buyer.service.prepareHandoff({ operationId, token }));
         if (answer?.refused === 'native_payment_already_issued') {
           resumeAction = 'recoverPayment';
@@ -569,12 +630,13 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       } catch (error) { refuseStep(currentStep, error); return await finish(); }
     }
 
-    if (resumeAction === 'recoverPayment' || resumeAction === 'recoverReported') {
+    if (resumeAction === 'recoverPayment') {
       try {
-        const outcome = await recoverFromHandoff(resumeAction === 'recoverReported');
+        const outcome = await recoverFromHandoff();
         if (outcome.done) return await finish();
+        if (resumed.startSeller) requireEndpoint(await activeCall(resumed.startSeller));
         forcePoll = outcome.forcePoll === true;
-      } catch (error) { refuseStep(currentStep, error); return await finish(); }
+      } catch (error) { refuseStep(error?.step ?? currentStep, error); return await finish(); }
     }
 
     if (forcePoll) {
@@ -688,6 +750,7 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
           break;
         } else if (next === 'approval') {
           currentStep = 'payment-approval';
+          paymentGuard?.reserve(operationId);
           const challenge = await activeCall(() => buyer.service.issueApprovalChallenge({ operationId, token, address: selection.walletAddress }));
           const signature = await sign(challenge.message);
           handoff = await activeCall(() => buyer.service.approve({ operationId, token, challengeId: challenge.challengeId, signature }));
@@ -700,12 +763,16 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
           const { network, domain, buyer: payer } = operation.terms;
           const key = walletLane({ network, chainIdentity: domain.chainIdentity, address: payer.wallet });
           await activeCall(() => buyer.service.nativePaymentLane({ operationId, token, key }));
-          const sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoff.payload] },
-            { agreedAmountOs: operation?.terms?.price?.amountOs, feeCeilingOs: handoff.paymentFeeCeilingOs });
-          if (sent?.success !== true) throw refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not send the payment');
-          const txHash = sent.data?.hash;
-          if (typeof txHash !== 'string' || !CREATE_HASH.test(txHash)) throw refusalError('wallet_result_invalid', 'the wallet reported no transaction hash');
-          record.transaction('payment-report', txHash);
+          maySent = true;
+          let sent;
+          try {
+            sent = await buyer.wallet.request({ method: 'sendTransaction', params: [handoff.payload] },
+              { agreedAmountOs: operation?.terms?.price?.amountOs, feeCeilingOs: handoff.paymentFeeCeilingOs });
+          } catch (error) { recordPaymentHash(error?.data?.hash); throw error; }
+          // A failed answer can name the transaction too; its data makes a rejected broadcast an unknown outcome.
+          const txHash = sent?.data?.hash, named = recordPaymentHash(txHash);
+          if (sent?.success !== true) throw Object.assign(refusalError(sent?.error?.code ?? 'wallet_send_refused', 'the wallet did not confirm the payment'), { data: sent?.data });
+          if (!named) throw refusalError('wallet_result_invalid', 'the wallet reported no transaction hash');
           assertActive();
           stepOf('payment-handoff');
           currentStep = 'payment-report';
@@ -848,9 +915,10 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
     while (!latch.stopped() && clock.now() < tokenWindowEnd) {
       if (operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) {
         if (pollLiftTried || pendingResumeSuspensionId === null || resumableHostSuspensionId(operation) !== pendingResumeSuspensionId
-          || typeof buyer.service.protocolRecheck !== 'function') { stopSuspended(); return false; }
+          || typeof (resumed?.late ? buyer.resumePaidHostStop : buyer.service.protocolRecheck) !== 'function') { stopSuspended(); return false; }
         pollLiftTried = true;
-        const lifted = await activeCall(() => buyer.service.protocolRecheck({ operationId, token, resumeSuspensionId: pendingResumeSuspensionId }));
+        const lifted = await activeCall(() => resumed?.late ? buyer.resumePaidHostStop(pendingResumeSuspensionId)
+          : buyer.service.protocolRecheck({ operationId, token, resumeSuspensionId: pendingResumeSuspensionId }));
         operation = lifted?.operation ?? operation; clearLifted();
         if (operation?.state?.protocol?.sellerSuspension) { stopSuspended(); return false; }
         if (lifted?.verification?.outcome === 'verified' && resolveNextStep(operation, 'verify-deal-poll') === 'success') { acceptDelivery(); return true; }
@@ -864,12 +932,13 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       let answer;
       try {
         answer = await activeCall(() => Promise.race([
-          Promise.resolve().then(() => buyer.service.verifyDeal({ accountId: selection.accountId, operationId, token, signal: controller.signal })), expired,
+          Promise.resolve().then(() => buyer.service.verifyDeal({ accountId: selection.accountId, operationId, ...(!resumed?.late && { token }), signal: controller.signal })), expired,
         ]));
         if (answer === DEADLINE || clock.now() >= end) throw refusalError('active_verification_deadline', 'the active verification deadline ended');
       } finally { clock.clearTimer(timer); }
 
       const verification = accept(answer) ?? {};
+      if (resumed && maySent) recordPaymentHash(verification.txHash);
       clearLifted();
       const next = resolveNextStep(operation, 'verify-deal-poll');
       if (verification.outcome === 'verified' && next === 'success') { acceptDelivery(); return true; }
@@ -881,6 +950,11 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
       if (next !== 'poll') { completed = 'verify-deal-poll'; return false; }
       if (operation?.status === 'settled_verified' && operation?.state?.protocol?.sellerSuspension) continue;
       if (clock.now() + POLL_INTERVAL_MS >= tokenWindowEnd) {
+        if (stillReported()) {
+          await sleep(clock, tokenWindowEnd - clock.now(), latch);
+          if (latch.stopped() && latch.reason() !== 'unknown-outcome') return false;
+          lastCodes = { code: 'token_window_elapsed', action: UNKNOWN_OUTCOME_ACTION };
+        }
         record.step('verify-deal-poll', 'incomplete', 'token_window_elapsed');
         latch.stop('unknown-outcome');
         return false;
@@ -891,16 +965,24 @@ async function drivePurchase({ buyer, passiveReadback, latch, record, selection,
   }
 
   async function finish() {
+    const heldBeforeReadback = (maySent && paymentPending(operation?.status)) || lastCodes.code === 'native_payment_lane_held';
+    if (heldBeforeReadback) onHeld?.(PAYMENT_HELD);
     let success = false;
     if (token !== null) {
       try {
         const paymentVerified = await readback(passiveReadback?.service);
+        if (maySent && !paymentVerified && !latch.stopped()) {
+          stopWith({ code: 'payment_read_unverified', action: UNKNOWN_OUTCOME_ACTION, unknown: true });
+        }
         if (clock.now() >= tokenWindowEnd || record.readback.some((row) => row.result === 'incomplete')) latch.stop('unknown-outcome');
         success = paymentVerified && deliveryVerified && !latch.stopped();
       }
       catch (error) { refuseStep('readback', error); }
     }
-    record.stop = { reason: latch.reason() ?? 'none', ...(lastCodes.code === undefined ? {} : { code: lastCodes.code }),
+    if (maySent && !success && !heldBeforeReadback) onHeld?.(PAYMENT_HELD);
+    // An interrupt or the run deadline after the send leaves the payment just as unknown.
+    const reason = maySent && ['operator-interrupt', 'deadline'].includes(latch.reason()) ? 'unknown-outcome' : latch.reason() ?? 'none';
+    record.stop = { reason, ...(lastCodes.code === undefined ? {} : { code: lastCodes.code }),
       ...(lastCodes.causeCode === undefined ? {} : { causeCode: lastCodes.causeCode }),
       ...(lastCodes.action === undefined ? {} : { action: lastCodes.action }) };
     record.success = success;

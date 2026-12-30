@@ -1,9 +1,15 @@
 // Continuation checks and exclusive run lock for `testnet-buy.mjs buy` on an existing state directory.
-// Uses only Node built-ins; touches no package code.
+import { createHash } from 'node:crypto';
 import { constants } from 'node:fs';
 import * as nodeFs from 'node:fs/promises';
-import { join } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
+import { normalizeDemosAddress } from '../../packages/dacs-client/src/dacs/read-only-address.mjs';
+
+// Preserve invalid input for the existing mismatch and wallet checks.
+export function buyerWallet(value) {
+  try { return normalizeDemosAddress(value); } catch { return value; }
+}
 
 const LOCK_FILE = 'run.lock.sqlite';
 const DATABASE_FILE = 'purchases.sqlite';
@@ -11,6 +17,7 @@ const POSITIVE_OS = /^[1-9][0-9]*$/;
 const FINAL_DELIVERY_STAGES = new Set(['delivery-ready', 'delivered']);
 /** PAID_PURCHASE_STATUSES names saved statuses at or past the payment handoff. */
 export const PAID_PURCHASE_STATUSES = new Set(['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']);
+export const paymentPending = status => PAID_PURCHASE_STATUSES.has(status) && status !== 'settled_verified';
 // Matches HOST_STOP_CODES in packages/dacs-client/src/host-stop.mjs.
 /** HOST_STOP_SUSPENSION_CAUSES names the host-stop causes that a new start of this command may lift once. */
 export const HOST_STOP_SUSPENSION_CAUSES = new Set([
@@ -31,14 +38,17 @@ const PAID_ENDED_STATUSES = new Set(['payment_failed', 'payment_mismatch', 'supe
 const endedPaymentNote = (status) => PAID_ENDED_STATUSES.has(status)
   ? ' A payment was handed out for it; check the wallet\'s payments before starting any new purchase.' : '';
 
-/** formatTokenWindowElapsedMessage({ status }) explains that this version can no longer read the purchase after 14 minutes. */
+const LATE_RECOVERY = 'Run buy with the matching options, the same --state-dir and a new --result to check the saved payment. Only a verified payment can be reported to the seller. Do not pay again.';
+
+/** formatTokenWindowElapsedMessage({ status }) distinguishes passive reads from recovery of a handed-out payment. */
 export function formatTokenWindowElapsedMessage({ status } = {}) {
   const paymentLine = PAID_PURCHASE_STATUSES.has(status) || PAID_ENDED_STATUSES.has(status)
     ? 'A payment was handed out for the saved purchase.'
     : (UNPAID_OPEN_STATUSES.has(status) || status === 'expired' || UNPAID_REFUSED_STATUSES.has(status)
       ? 'No payment was handed out for the saved purchase.'
       : 'Whether a payment was handed out could not be determined from the saved state.');
-  return `The 14-minute token window has ended; this version can no longer read this purchase. This start signed and sent nothing. ${paymentLine} Check the wallet's payments before starting any new purchase.`;
+  const recovery = PAID_PURCHASE_STATUSES.has(status) ? ` ${LATE_RECOVERY}` : '';
+  return `The 14-minute token window has ended. The passive command can no longer read this purchase. This start signed and sent nothing. ${paymentLine}${recovery} Check the wallet's payments before starting any new purchase.`;
 }
 
 /** TOKEN_WINDOW_ELAPSED_MESSAGE is the fallback elapsed-window message when no saved status is supplied. */
@@ -59,6 +69,50 @@ async function isRegularFile(path, fsOps = nodeFs) {
 /** hasSavedPurchaseDb(stateDir) returns true when `<stateDir>/purchases.sqlite` is a regular file. */
 export const hasSavedPurchaseDb = (stateDir, fsOps = nodeFs) => isRegularFile(join(stateDir, DATABASE_FILE), fsOps);
 
+async function checkPurchaseStore(dir, fsOps, intent, requiredId) {
+  const path = join(dir, DATABASE_FILE), name = JSON.stringify(basename(dir));
+  let db, found, previous;
+  try {
+    let info;
+    try { info = await fsOps.lstat(path); }
+    catch (error) {
+      if (!requiredId && ['ENOENT', 'ENOTDIR'].includes(error?.code)) return;
+      throw error;
+    }
+    if (!info.isFile()) throw new TypeError('invalid purchase store');
+    db = new DatabaseSync(path, { readOnly: true });
+    db.exec('BEGIN');
+    const started = db.prepare("SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'operations'").get();
+    if (requiredId) {
+      const row = db.prepare("SELECT status, terms FROM operations WHERE kind = 'purchase' AND id = ?").get(requiredId);
+      previous = JSON.parse(row.terms);
+      if (buyerWallet(previous.buyer.wallet) !== buyerWallet(intent.terms.buyer.wallet) || classifySavedPurchase({ status: row.status }).state === 'unsupported') {
+        throw new TypeError('the saved payer or purchase state could not be verified');
+      }
+    }
+    if (started) {
+      const { blocksPurchase } = await import('./paid-orders.mjs');
+      found = await blocksPurchase(db, dir, intent);
+    }
+  } catch (cause) {
+    throw refusal('unresolved_payment', `The purchase store could not be checked. A payment may already have been sent in ${name}. Inspect that state directory before starting a new purchase.`, { cause });
+  } finally { db?.close(); }
+  if (found) {
+    throw refusal('unresolved_payment', `A payment may already have been sent or delivery may still be pending in ${name}. Do not pay again. Inspect that purchase. If the handoff is open, run buy in its original state directory with a new --result to check it.`);
+  }
+  return previous;
+}
+
+/** Check sibling payments, and with an intent also open paid orders for this buyer, seller and Listing. */
+export async function assertNoUnresolvedPayment(stateDir, fsOps = nodeFs, intent) {
+  const shared = dirname(resolve(stateDir));
+  const names = await fsOps.readdir(shared).catch((cause) => {
+    if (cause?.code === 'ENOENT') return [];
+    throw refusal('state_dir_invalid', 'the directory of the state directories could not be read', { cause });
+  });
+  for (const name of names) await checkPurchaseStore(join(shared, name), fsOps, intent);
+}
+
 /** hasRunLockFile(stateDir) returns true when `<stateDir>/run.lock.sqlite` is a regular file. */
 export const hasRunLockFile = (stateDir, fsOps = nodeFs) => isRegularFile(join(stateDir, LOCK_FILE), fsOps);
 
@@ -73,7 +127,11 @@ function isBusyError(error) {
  * cannot be opened safely. Returns `{ release() }`, which is idempotent.
  */
 export async function acquireRunLock(stateDir) {
-  const path = join(stateDir, LOCK_FILE);
+  const { release } = await lockFile(join(stateDir, LOCK_FILE));
+  return Object.freeze({ release });
+}
+
+async function lockFile(path, shared = false) {
   let handle;
   try {
     handle = await nodeFs.open(path, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
@@ -86,7 +144,10 @@ export async function acquireRunLock(stateDir) {
   try {
     db = new DatabaseSync(path);
     db.exec('PRAGMA busy_timeout = 0');
-    db.exec('BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY);');
+    if (shared) {
+      // Hold the lock across COMMIT so a crash leaves a durable reference before the client can hand out the payment.
+      db.exec('PRAGMA locking_mode = EXCLUSIVE; PRAGMA synchronous = EXTRA; BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS purchases (dir TEXT PRIMARY KEY, id TEXT NOT NULL)');
+    } else db.exec('BEGIN EXCLUSIVE; CREATE TABLE IF NOT EXISTS run_lock (id INTEGER PRIMARY KEY);');
     locked = true;
   } catch (cause) {
     db?.close();
@@ -94,6 +155,7 @@ export async function acquireRunLock(stateDir) {
     throw refusal('state_dir_invalid', 'the run lock could not be acquired', { cause });
   }
   return Object.freeze({
+    db,
     release() {
       if (released) return;
       released = true;
@@ -104,6 +166,52 @@ export async function acquireRunLock(stateDir) {
       try { if (db.isOpen) db.close(); } catch { /* already closed */ }
     },
   });
+}
+
+// Serialize unpaid starts sharing a state parent or a keystore directory. The keystore directory also remembers
+// handoffs across parents. A reference is never itself evidence of payment or of a safe release.
+export async function acquirePaymentGuard({ stateDir, keystore, intent }) {
+  let payer;
+  try { payer = normalizeDemosAddress(intent.terms.buyer.wallet).slice(2); }
+  catch { throw refusal('wallet_address_invalid', 'the buyer address must be a Demos address'); }
+  const dir = await nodeFs.realpath(stateDir).catch(async (error) => {
+    if (error?.code === 'ENOTDIR') throw refusal('state_dir_invalid', 'the state directory parent is not a directory', { cause: error });
+    if (error?.code !== 'ENOENT') throw error;
+    const root = await nodeFs.realpath(dirname(resolve(stateDir))).catch(cause => {
+      throw refusal('state_dir_invalid', 'the state directory parent could not be resolved', { cause });
+    });
+    return join(root, basename(stateDir));
+  });
+  const home = await nodeFs.realpath(dirname(keystore));
+  const parent = dirname(dir);
+  const file = '.testnet-buy-' + createHash('sha256').update(payer).digest('hex') + '.sqlite';
+  const locks = [];
+  const release = () => { for (const lock of locks) lock.release(); };
+  try {
+    for (const root of new Set([parent, home])) locks.push(await lockFile(join(root, file), true));
+    await assertNoUnresolvedPayment(dir, nodeFs, intent);
+    const { db } = locks.at(-1);
+    const forget = db.prepare('DELETE FROM purchases WHERE dir = ? AND id = ?');
+    for (const saved of db.prepare('SELECT dir, id FROM purchases').all()) {
+      const terms = await checkPurchaseStore(saved.dir, nodeFs, intent, saved.id);
+      // The order check applies to this seller and Listing. Never forget a different open order.
+      if (terms.seller.claim === intent.terms.seller.claim && terms.listing.listingId === intent.terms.listing.listingId) {
+        forget.run(saved.dir, saved.id);
+      }
+    }
+    return {
+      reserve(id) {
+        if (typeof id !== 'string' || !id) throw refusal('state_dir_invalid', 'a retained purchase is required');
+        db.prepare('INSERT INTO purchases (dir, id) VALUES (?, ?)').run(dir, id);
+        db.exec('COMMIT');
+      },
+      delivered(id) { forget.run(dir, id); },
+      release,
+    };
+  } catch (error) {
+    release();
+    throw error;
+  }
 }
 
 /**
@@ -200,7 +308,7 @@ export function checkResumeMatch({ operation, selection, buyerAddress, feeCeilin
   if (terms?.seller?.claim !== selection.seller) {
     throw mismatch('seller', 'the command line seller differs from the saved purchase');
   }
-  if (terms?.buyer?.wallet !== buyerAddress) {
+  if (buyerWallet(terms?.buyer?.wallet) !== buyerWallet(buyerAddress)) {
     throw mismatch('buyerAddress', 'the command line buyerAddress differs from the saved purchase');
   }
   const savedPrice = terms?.price?.amountOs;
@@ -271,7 +379,7 @@ export function formatMismatchMessage(field, { status, requested = false, window
   const thisStart = requested ? 'This start paid nothing.' : 'This start requested and paid nothing.';
   if (PAID_PURCHASE_STATUSES.has(status)) {
     const followUp = windowElapsed
-      ? 'This version can no longer read this purchase; check the wallet\'s payments before starting any new purchase.'
+      ? `The passive command can no longer read this purchase. ${LATE_RECOVERY}`
       : 'Run readback on this same state directory before starting any new purchase.';
     return `The saved purchase differs on: ${field}. ${thisStart} A payment may already have been sent for the saved purchase. ${followUp}`;
   }

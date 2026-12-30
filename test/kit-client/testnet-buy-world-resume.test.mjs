@@ -16,7 +16,7 @@ import { canonicalize, sha256Hex } from '@kynesyslabs/dacs';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
 import { OFFLINE_AGREEMENT_MODE, PAID_WRITE_FEE_CEILING_OS } from '@kynesyslabs/dacs-client';
 import { createRunLatch, openPurchasePolicy, validatePurchasePolicy } from '../../scripts/testnet-buy/limits.mjs';
-import { composeTestnetBuyer, openBuyerState } from '../../scripts/testnet-buy/buyer.mjs';
+import { composeTestnetBuyer, openBuyerState, paidRecovery } from '../../scripts/testnet-buy/buyer.mjs';
 import { createTerminalApproval } from '../../scripts/testnet-buy/approval.mjs';
 import { COMMIT_WAIT_DEADLINE_MS, createRunRecord, resumePurchase, runPurchase, TOKEN_WINDOW_MS } from '../../scripts/testnet-buy/steps.mjs';
 import { acquireRunLock } from '../../scripts/testnet-buy/resume.mjs';
@@ -42,7 +42,7 @@ registerHooks({
     if (url.endsWith('/completed-purchase-world.mjs')) {
       out.source = hooked(hooked(out.source, 'const stopped = () => false;', 'const stopped = () => globalThis.__testnetBuyStopped?.() === true;'),
           'return { inputs, db, protocol, operation:',
-          'return { inputs, db, protocol, service, ops, passive: api.createPurchaseService({ ...common, passiveOnly: true, protocol: protocol("demDeliveryContext", true), verifier, accounts, challenges, config: { demAmountEncoding: "os-string", publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } }), operation:',
+          'return { inputs, db, protocol, service, ops, coordinates, source, passive: api.createPurchaseService({ ...common, passiveOnly: true, protocol: protocol("demDeliveryContext", true), verifier, accounts, challenges, config: { demAmountEncoding: "os-string", publicOrigin: origin }, purposes: { APPROVE_PURCHASE: purpose } }), operation:',
         );
     }
     return out;
@@ -125,6 +125,9 @@ function makeBuyerAdapter(w, tracker, { stopAfter } = {}) {
     wallet,
     accountId: w.inputs.accountId,
     walletAddress,
+    // The script's own recovery over the real client, as composeTestnetBuyer adds it for a retained purchase.
+    cancelUnissuedPayment: () => paidRecovery({ service, protocol: w.inputs.protocolPurchases, accountId: w.inputs.accountId, operationId: w.operation().id,
+      db: w.db, ops: w.ops, coordinates: w.coordinates, sourceCapability: w.source }).cancelUnissuedPayment(),
     soleRetainedPurchase() {
       const op = w.operation();
       if (!op) throw Object.assign(new Error('no retained purchase'), { code: 'retained_purchase_not_singular' });
@@ -284,10 +287,10 @@ for (const stopAfter of STOP_STAGES) {
     });
     const counts = observeCounts(w, tracker);
     if (stopAfter === 'approve') {
-      // `approve()` moves to `payment_handoff`; without a signed transfer in the journal, resume stops unknown and pays nothing.
+      // `approve()` moves to `payment_handoff`. The wallet was never asked, so the real client proves that nothing was signed and cancels.
       assert.equal(resumeRecord.success, false, `approve stop stays safe: ${JSON.stringify(resumeRecord.steps)}`);
-      assert.equal(resumeRecord.stop.reason, 'unknown-outcome');
-      assert.equal(resumeRecord.stop.code, 'payment_recovery_uncertain');
+      assert.deepEqual(resumeRecord.stop, { reason: 'refused', code: 'purchase_cancelled' });
+      assert.equal(w.operation().status, 'cancelled');
       assert.equal(counts.agreementSignatures, 1);
       assert.equal(counts.agreementWrites, 1);
       assert.equal(counts.paymentSignatures, 0);

@@ -24,6 +24,21 @@ test('stop before the key leaves a registered, uncalled request that can be canc
   assert.deepEqual(p.counts(), { ...stopped, signatures: 0 });
 });
 
+test('resume lets the client cancel a closed unused payment request without asking the wallet again', async t => {
+  const p = await driverPayment(t, 'closed-unused');
+  assertRegistered(p);
+  const [, row] = await p.keyRow();
+  assert.equal(row.stage, 'key-closed');
+  assert.equal(row.requestHash, p.requests[0].guard);
+  assert.equal(row.causeCode, 'upstream_unavailable');
+  assert.equal(p.record.stop.reason, 'unknown-outcome');
+  await p.restart();
+  const resumed = await p.run();
+  assert.deepEqual(resumed.stop, { reason: 'refused', code: 'purchase_cancelled' });
+  assert.equal(p.current().status, 'cancelled');
+  assert.deepEqual(p.counts(), { ...stopped, signatures: 0 });
+});
+
 test('signing timeout leaves the exact call for the wallet to prove after restart', async t => {
   const p = await driverPayment(t);
   assertRegistered(p);
@@ -47,6 +62,26 @@ test('signing timeout leaves the exact call for the wallet to prove after restar
   const [, ended] = await p.keyRow();
   assert.deepEqual(ended, { ...called, closing: ended.closing });
   assert.deepEqual(ended.closing.proof, { numberUsedBy: null, sameLogicalAddress: false });
+  assert.deepEqual(p.counts(), stopped);
+});
+
+test('resume after a called key reaches the client cancellation and ends only with its proof', async t => {
+  const p = await driverPayment(t);
+  const [, called] = await p.keyRow();
+  assert.equal(called.stage, 'key-called');
+  await p.restart();
+  for (const height of [FIRST, END - 1]) {
+    const { stop } = await p.runAt(height);
+    assert.deepEqual([stop.reason, stop.code], ['unknown-outcome', 'payment_recovery_uncertain']);
+    assert.notEqual(p.current().status, 'cancelled');
+    // Only the client's own cancellation saves this closing block.
+    assert.equal((await p.keyRow())[1].closing?.block.number, FIRST);
+    await p.restart();
+  }
+  const ended = await p.runAt(END);
+  assert.deepEqual(ended.stop, { reason: 'refused', code: 'purchase_cancelled' });
+  assert.equal(p.current().status, 'cancelled');
+  assert.deepEqual((await p.keyRow())[1].closing.proof, { numberUsedBy: null, sameLogicalAddress: false });
   assert.deepEqual(p.counts(), stopped);
 });
 

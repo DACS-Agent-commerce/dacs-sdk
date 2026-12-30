@@ -2,12 +2,18 @@
 // selector/price/policy mismatch refusals, ended purchase classification and the original token window.
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtemp, rm } from 'node:fs/promises';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+import { NATIVE_AGREEMENT_PAYMENT } from '../../packages/dacs-client/src/dacs/native-agreement-payment-consumer.mjs';
+import { SELLER_SR2_PUBLIC_PROJECTION } from '../../packages/dacs-client/src/dacs/seller-sr2-agreement-consumer.mjs';
+import { payloadHash } from '../../packages/dacs-client/src/dacs/wallet-transactions.mjs';
+import { contentHash } from '@kynesyslabs/dacs/canonical';
+import { createSelectionBinder, paidRecovery, sellerCommandsResolver } from '../../scripts/testnet-buy/buyer.mjs';
 import { createRunLatch } from '../../scripts/testnet-buy/limits.mjs';
 import { createRunRecord, resumePurchase } from '../../scripts/testnet-buy/steps.mjs';
-import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage } from '../../scripts/testnet-buy/resume.mjs';
+import { HOST_STOP_SUSPENSION_CAUSES, PURCHASE_SUSPENDED_MESSAGE, acquireRunLock, assertNoUnresolvedPayment, checkResumeListingMatch, checkResumeMatch, classifySavedPurchase, computeTokenWindowEnd, formatMismatchMessage, formatTokenWindowElapsedMessage } from '../../scripts/testnet-buy/resume.mjs';
 
 const ACCOUNT = 'local:TEST-buyer-address';
 const WALLET = 'TEST-buyer-address';
@@ -63,7 +69,7 @@ function passiveService() {
   };
 }
 
-function makeBuyer() {
+function makeBuyer(getOperation) {
   const calls = [], signs = [], sends = [], handlers = new Map();
   const track = (name, args) => calls.push({ name, args });
   const methods = [
@@ -72,6 +78,12 @@ function makeBuyer() {
     'issueApprovalChallenge', 'approve', 'prepareHandoff', 'nativePaymentLane', 'reportWalletResult', 'verifyDeal',
   ];
   const service = {};
+  if (getOperation) service.cancel = async (request) => {
+    track('cancel', [request]);
+    const operation = getOperation();
+    if (operation.status === 'broadcast_reported') throw Object.assign(new Error('purchase cannot be cancelled'), { code: 'invalid_state' });
+    return { cancelled: false, operation };
+  };
   for (const name of methods) {
     service[name] = async (...args) => {
       track(name, args);
@@ -99,6 +111,7 @@ function makeBuyer() {
     on(name, fn) { handlers.set(name, fn); return buyer; },
     count: (name) => calls.filter((c) => c.name === name).length,
   };
+  if (getOperation) buyer.cancelUnissuedPayment = () => service.cancel({ accountId: ACCOUNT, operationId: RETAINED_ID });
   // Default happy handlers for advancing from any stage to delivery.
   buyer.on('agreementBeginRequest', () => ({ operation: op('agreement_pending', { stage: 'identity' }), message: 'MSG-begin' }));
   buyer.on('agreementBeginAccept', () => ({ operation: op('agreement_pending', { stage: 'identity', sessionBegin: { claim: 'claim-1', scope: { a: 1 }, body: { scope: { a: 1 } } } }) }));
@@ -306,12 +319,14 @@ test('resume from payment_handoff or payment_uncertain never calls the wallet an
     assert.deepEqual(rOk.record.transactions, [{ step: 'payment-report', hash: PAY_HASH }]);
 
     // Still unproven (no_transaction_reported) -> unknown, no payment
-    const unproven = makeBuyer();
-    unproven.on('protocolRecheck', () => ({ operation: op(status, { stage: 'seller-committed' }), verification: { outcome: 'no_transaction_reported' } }));
+    const saved = op(status, { stage: 'seller-committed' });
+    const unproven = makeBuyer(() => saved);
+    unproven.on('protocolRecheck', () => ({ operation: saved, verification: { outcome: 'no_transaction_reported' } }));
     const rUnknown = await runResume(unproven, op(status, { stage: 'seller-committed' }));
     assert.equal(rUnknown.record.success, false);
     assert.equal(unproven.sends.length, 0);
     assert.equal(unproven.signs.length, 0);
+    assert.equal(unproven.count('cancel'), 1);
     assert.deepEqual(rUnknown.record.stop, { reason: 'unknown-outcome', code: 'payment_recovery_uncertain' });
 
     // Throws payment_recovery_uncertain -> unknown, no payment
@@ -324,14 +339,40 @@ test('resume from payment_handoff or payment_uncertain never calls the wallet an
   }
 });
 
+test('a payment found during cancellation continues to delivery under the same account', async () => {
+  for (const result of ['verified', 'selection_unbound', 'broadcast_reported']) {
+    const buyer = makeBuyer(), saved = op('payment_uncertain', { stage: 'seller-committed' });
+    const paid = { operation: { ...saved, status: 'settled_verified' }, verification: { outcome: 'verified', txHash: PAY_HASH } };
+    const calls = [];
+    buyer.on('protocolRecheck', () => ({ operation: saved }));
+    buyer.service.cancel = async request => {
+      calls.push(['cancel', request]);
+      if (result === 'selection_unbound') throw Object.assign(new Error(), { code: result });
+      if (result === 'broadcast_reported') return { cancelled: false, operation: { ...saved, status: result } };
+      return { ...paid, cancelled: false };
+    };
+    buyer.cancelUnissuedPayment = () => buyer.service.cancel({ accountId: ACCOUNT, operationId: RETAINED_ID });
+    buyer.service.settleRetainedPayment = async request => { calls.push(['settle', request]); return paid; };
+    const { record } = await runResume(buyer, saved);
+    const request = { accountId: ACCOUNT, operationId: RETAINED_ID };
+    assert.deepEqual(calls, [['cancel', request], ...(result === 'selection_unbound' ? [['settle', request]] : [])]);
+    assert.equal(record.success, true, JSON.stringify(record.steps));
+    assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: PAY_HASH }]);
+    assert.equal(buyer.count('verifyDeal'), 1);
+    assert.equal(buyer.sends.length + buyer.signs.length + buyer.count('reportWalletResult'), 0);
+  }
+});
+
 test('resume from broadcast_reported and settled_verified completes delivery without touching the wallet', async () => {
-  const reported = makeBuyer();
-  reported.on('protocolRecheck', () => ({ operation: op('broadcast_reported', { stage: 'payment-observed' }) }));
+  const saved = op('broadcast_reported', { stage: 'payment-observed' });
+  const reported = makeBuyer(() => saved);
+  reported.on('protocolRecheck', () => ({ operation: saved }));
   const r1 = await runResume(reported, op('broadcast_reported', { stage: 'seller-committed' }));
   assert.equal(r1.record.success, true);
   assert.equal(reported.sends.length, 0);
   assert.equal(reported.signs.length, 0);
   assert.equal(reported.count('protocolRecheck'), 1);
+  assert.equal(reported.count('cancel'), 0);
   assert.equal(reported.count('verifyDeal'), 1);
 
   const settled = makeBuyer();
@@ -354,6 +395,91 @@ test('resume with an elapsed token window makes zero token-authenticated calls',
   assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'token_window_elapsed' });
 });
 
+test('a late resume reads a handed-out payment back for the account, never with the token or the wallet, and stays unknown when unproven', async () => {
+  const late = async (buyer, operation) => {
+    const latch = createRunLatch(), record = createRunRecord('2026-11-01T12:20:00.000Z'), c = clock();
+    await resumePurchase({ buyer, passiveReadback: { service: passiveService() }, latch, record, selection: SELECTION, clock: c, late: true,
+      retained: { accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-ended', operation }, tokenWindowEnd: c.now() + 840_000 });
+    assert.equal(buyer.sends.length + buyer.signs.length + buyer.count('protocolRecheck') + buyer.count('reportWalletResult'), 0);
+    return record;
+  };
+  for (const status of ['payment_handoff', 'payment_uncertain', 'broadcast_reported']) {
+    const paid = makeBuyer(), asked = [];
+    paid.service.settleRetainedPayment = async (request) => { asked.push(request); return { operation: op('settled_verified', { stage: 'seller-committed' }), verification: { outcome: 'verified', txHash: PAY_HASH } }; };
+    paid.service.verifyDealPassive = async () => ({ status: 'verified' });
+    const record = await late(paid, op(status, { stage: 'seller-committed' }));
+    assert.equal(record.success, true, JSON.stringify(record.steps));
+    assert.deepEqual(asked, [{ accountId: ACCOUNT, operationId: RETAINED_ID }]);
+    assert.equal(paid.count('verifyDeal'), 1, 'the settled payment is reported to the seller through the active read');
+    assert.equal('token' in paid.calls.find((call) => call.name === 'verifyDeal').args[0], false);
+    assert.deepEqual(record.transactions, [{ step: 'payment-report', hash: PAY_HASH }]);
+  }
+  const unproven = makeBuyer(), saved = op('payment_handoff', { stage: 'seller-committed' });
+  unproven.service.settleRetainedPayment = async () => ({ operation: saved, verification: { outcome: 'chain_unavailable' } });
+  unproven.service.verifyDealPassive = async () => ({ status: 'unavailable' });
+  assert.deepEqual((await late(unproven, saved)).stop, { reason: 'unknown-outcome', code: 'payment_recovery_uncertain' });
+  const unavailable = makeBuyer();
+  unavailable.service.verifyDealPassive = async () => ({ status: 'unavailable' });
+  const failed = await late(unavailable, op('settled_verified', { stage: 'seller-committed' }));
+  assert.equal(failed.success, false);
+  assert.deepEqual(failed.stop, { reason: 'unknown-outcome', code: 'payment_read_unverified', action: 'readback_same_state_dir_before_new_buy' });
+  await assert.rejects(async () => late(makeBuyer(), op('approved', { stage: 'seller-committed' })), TypeError);
+});
+
+test('late recovery lifts only the original paid host stop once, including after settlement', async () => {
+  for (const status of ['payment_handoff', 'settled_verified']) {
+    for (const cause of status === 'payment_handoff' ? ['writes_stopped', 'seller_refused', 'changed'] : ['writes_stopped', 'seller_refused']) {
+      const buyer = makeBuyer(), lifted = [], c = clock(), record = createRunRecord('2026-11-01T12:20:00.000Z');
+      const sellerSuspension = { id: 'saved', cause: cause === 'changed' ? 'writes_stopped' : cause };
+      const operation = op(status, { stage: 'seller-committed', sellerSuspension });
+      buyer.service.settleRetainedPayment = async () => ({ operation: op('settled_verified', { stage: 'payment-observed',
+        sellerSuspension: cause === 'changed' ? { ...sellerSuspension, id: 'other' } : sellerSuspension }), verification: { outcome: 'verified' } });
+      buyer.resumePaidHostStop = async (id) => {
+        lifted.push(id);
+        return { operation: op('settled_verified', { stage: 'payment-observed' }) };
+      };
+      buyer.service.verifyDealPassive = async () => ({ status: 'verified' });
+      await resumePurchase({ buyer, latch: createRunLatch(), record, selection: SELECTION, clock: c, late: true,
+        retained: { accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-ended', operation }, tokenWindowEnd: c.now() + 840_000 });
+      const expected = cause === 'writes_stopped';
+      assert.deepEqual(lifted, expected ? ['saved'] : []);
+      assert.equal(record.success, expected);
+      if (!expected) assert.equal(record.stop.code, 'purchase_suspended');
+      assert.equal(buyer.sends.length + buyer.signs.length + buyer.count('protocolRecheck') + buyer.count('reportWalletResult'), 0);
+    }
+  }
+});
+
+test('a refused readback of a resumed payment stays an unknown outcome', async () => {
+  const buyer = makeBuyer();
+  buyer.on('protocolRecheck', () => { throw Object.assign(new Error('TEST'), { code: 'profile_not_admitted' }); });
+  const { record } = await runResume(buyer, op('payment_handoff', { stage: 'seller-committed' }));
+  assert.deepEqual(record.stop, { reason: 'unknown-outcome', code: 'profile_not_admitted' });
+});
+
+test('assertNoUnresolvedPayment refuses only beside a payment that may have been sent or a store it cannot read', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'dacs-beside-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const neighbour = join(root, 'first'), database = join(neighbour, 'purchases.sqlite'), next = join(root, 'next');
+  await mkdir(neighbour);
+  await writeFile(join(root, 'policy.json'), '{}');
+  await assertNoUnresolvedPayment(next);
+  const db = new DatabaseSync(database);
+  t.after(() => { if (db.isOpen) db.close(); });
+  db.exec('CREATE TABLE accounts (id TEXT)');
+  await assertNoUnresolvedPayment(next);
+  db.exec("CREATE TABLE operations (kind TEXT, status TEXT); INSERT INTO operations VALUES ('purchase', 'approved')");
+  for (const [status, refused] of [['approved', false], ['payment_handoff', true], ['payment_uncertain', true], ['broadcast_reported', true],
+    ['settled_verified', false], ['cancelled', false], ['payment_failed', false], ['expired', false]]) {
+    db.prepare('UPDATE operations SET status = ?').run(status);
+    if (refused) await assert.rejects(assertNoUnresolvedPayment(`${next}/`), (error) => error.code === 'unresolved_payment' && error.message.includes('"first"'), status);
+    else await assertNoUnresolvedPayment(next);
+  }
+  db.close();
+  await writeFile(database, 'not a database, and longer than one header of a hundred bytes'.repeat(4));
+  await assert.rejects(assertNoUnresolvedPayment(next), { code: 'unresolved_payment' });
+});
+
 test('formatMismatchMessage scopes statements to the current start and names readback for paid statuses', () => {
   for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified']) {
     const open = formatMismatchMessage('listingId', { status });
@@ -362,6 +488,7 @@ test('formatMismatchMessage scopes statements to the current start and names rea
     assert.match(open, /readback/i);
     const expired = formatMismatchMessage('listingId', { status, windowElapsed: true });
     assert.match(expired, /can no longer read/i);
+    assert.match(expired, /passive command.*Run buy.*same --state-dir.*verified payment/i);
     assert.doesNotMatch(expired, /run readback/i);
   }
   for (const status of ['payment_failed', 'payment_mismatch', 'superseded']) {
@@ -451,6 +578,8 @@ test('a host-stop suspension that remains set after one resume attempt stops wit
 });
 
 test('formatTokenWindowElapsedMessage reports unreadable window, payment state and wallet check without advising readback', () => {
+  assert.match(formatTokenWindowElapsedMessage({ status: 'payment_handoff' }), /passive command.*Run buy.*same --state-dir.*verified payment/i);
+  assert.doesNotMatch(formatTokenWindowElapsedMessage({ status: 'approved' }), /Run buy/i);
   for (const status of ['payment_handoff', 'broadcast_reported', 'payment_uncertain', 'settled_verified', 'payment_failed', 'payment_mismatch', 'superseded']) {
     const msg = formatTokenWindowElapsedMessage({ status });
     assert.match(msg, /can no longer read/i);
@@ -542,7 +671,7 @@ test('resume keeps host-stop suspension id across non-liftable statuses and lift
     let state = structuredClone(initialOp);
     let pollCalls = 0;
     const recheckArgs = [];
-    const buyer = makeBuyer();
+    const buyer = makeBuyer(() => state);
     buyer.on('issueApprovalChallenge', () => ({ challengeId: 'ch-1', message: 'MSG-approve' }));
     buyer.on('approve', () => {
       state = { ...state, status: 'payment_handoff' };
@@ -590,19 +719,24 @@ test('resume keeps host-stop suspension id across non-liftable statuses and lift
     { name: 'approved', status: 'approved', stage: 'seller-committed', approvals: 0, sends: 1, reports: 1, settleOnRecheck: false },
     { name: 'payment_handoff', status: 'payment_handoff', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: true },
     { name: 'payment_uncertain', status: 'payment_uncertain', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: true },
-    { name: 'broadcast_reported_delayed', status: 'broadcast_reported', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: false },
+    { name: 'broadcast_reported_delayed', status: 'broadcast_reported', stage: 'seller-committed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: false, settleOnPoll: 2 },
     { name: 'settled_verified', status: 'settled_verified', stage: 'payment-observed', approvals: 0, sends: 0, reports: 0, settleOnRecheck: false },
   ];
 
   for (const c of cases) {
     const suspId = `susp_${c.name}`;
     const initial = op(c.status, { stage: c.stage, sellerSuspension: { id: suspId, cause: 'writes_stopped' } });
-    const model = makeServiceModel(initial, { settleOnRecheck: c.settleOnRecheck });
+    const model = makeServiceModel(initial, c);
     const { record } = await runResume(model.buyer, initial);
     assert.equal(record.success, true, `${c.name}: ${JSON.stringify(record.steps)}`);
     assert.equal(model.buyer.count('approve'), c.approvals, `${c.name} approvals`);
     assert.equal(model.buyer.sends.length, c.sends, `${c.name} sends`);
     assert.equal(model.buyer.count('reportWalletResult'), c.reports, `${c.name} reports`);
+    assert.equal(model.buyer.count('cancel'), 0, `${c.name} cancellations`);
+    if (c.settleOnPoll) {
+      assert.equal(model.buyer.count('verifyDeal'), c.settleOnPoll);
+      assert.equal(model.buyer.signs.length, 0);
+    }
     assert.equal(model.recheckArgs.some((a) => a.resumeSuspensionId === suspId), true, `${c.name} passed lift id`);
     assert.equal(model.getState().state.protocol.sellerSuspension, undefined, `${c.name} suspension lifted`);
     assert.equal(model.getState().state.protocol.stage, 'delivered', `${c.name} delivered`);
@@ -652,4 +786,169 @@ test('resume passes host-stop id to payment recovery, stops when identity lift s
   assert.equal(nonHostSettled.state, 'ended');
   assert.equal(nonHostSettled.code, 'purchase_suspended');
   assert.equal(nonHostSettled.status, 'settled_verified');
+});
+
+test('without a directory entry only the retained paid order can use the original seller endpoint', () => {
+  const { listingId, version, seller, publicEndpoint } = SELECTION;
+  const listing = { listingId, listingVersion: version, seller: { publicEndpoint, identity: { presentedBy: seller } } };
+  const terms = { ...TERMS, listing: { ...TERMS.listing, contentHash: contentHash(listing) }, protocol: { sellerAgent: publicEndpoint } };
+  const order = { ...op('payment_handoff', { listing }, terms), termsHash: contentHash(terms) };
+  const binder = createSelectionBinder({ selection: SELECTION }), commands = sellerCommandsResolver(binder);
+  for (const invalid of [{ ...order, status: 'approved' }, { ...order, termsHash: LISTING_HASH },
+    { ...order, state: { protocol: { listing: { ...listing, extra: true } } } }]) {
+    assert.throws(() => binder.retainPaidSeller(invalid, { publicOrigin: publicEndpoint }), { code: 'selection_mismatch' });
+  }
+  assert.throws(() => binder.retainPaidSeller(order, { publicOrigin: 'https://other.example.com' }), { code: 'selection_mismatch' });
+  binder.retainPaidSeller(order, { publicOrigin: publicEndpoint });
+  assert.deepEqual(commands({ ...order, status: 'settled_verified' }), { endpoint: publicEndpoint });
+  assert.throws(() => commands({ ...order, id: 'another' }), { code: 'selection_unbound' });
+  assert.throws(() => commands({ ...order, status: 'approved' }), { code: 'selection_unbound' });
+  assert.throws(() => binder.sellerEndpoint(seller), { code: 'selection_unbound' });
+  assert.throws(() => binder.endpointProofFor(seller), { code: 'selection_unbound' });
+});
+
+test('restart consults the buyer even when the client could cancel directly', async () => {
+  const operation = op('payment_uncertain', { stage: 'seller-committed' });
+  for (const outcome of ['unproven', 'release', 'confirmed']) {
+    const buyer = makeBuyer(), calls = [];
+    buyer.on('protocolRecheck', () => ({ operation }));
+    buyer.service.cancel = async () => {
+      calls.push('cancel');
+      return { operation: { ...operation, status: 'cancelled' }, cancelled: true, release: outcome === 'release' };
+    };
+    buyer.cancelUnissuedPayment = async () => {
+      calls.push('check');
+      return outcome === 'unproven' ? null : buyer.service.cancel();
+    };
+    const { record } = await runResume(buyer, operation);
+    assert.deepEqual(calls, outcome === 'unproven' ? ['check'] : ['check', 'cancel']);
+    assert.equal(record.stop.code, outcome === 'confirmed' ? 'purchase_cancelled' : 'payment_recovery_uncertain');
+    assert.equal(buyer.sends.length + buyer.signs.length, 0);
+  }
+});
+
+test('only a proven unissued handoff ends on restart, including after the token window', async () => {
+  for (const late of [false, true]) {
+    for (const proof of [false, true]) {
+      const buyer = makeBuyer(), c = clock(), record = createRunRecord('2026-11-01T12:20:00.000Z');
+      const operation = op('payment_handoff', { stage: 'seller-committed' });
+      let checks = 0;
+      buyer.on('protocolRecheck', () => ({ operation, verification: { outcome: 'no_transaction_reported' } }));
+      buyer.service.settleRetainedPayment = async () => ({ operation, verification: { outcome: 'chain_unavailable' } });
+      buyer.service.verifyDealPassive = async () => ({ status: 'unavailable' });
+      buyer.cancelUnissuedPayment = async () => {
+        checks += 1;
+        return proof ? { cancelled: true, operation: { ...operation, status: 'cancelled' } } : null;
+      };
+      await resumePurchase({ buyer, latch: createRunLatch(), record, selection: SELECTION, clock: c, late, passiveReadback: { service: passiveService() },
+        retained: { accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved', operation }, tokenWindowEnd: c.now() + 840_000 });
+      assert.equal(checks, 1);
+      assert.equal(record.success, false);
+      assert.equal(record.stop.reason, proof ? 'refused' : 'unknown-outcome');
+      assert.equal(record.stop.code, proof ? 'purchase_cancelled' : 'payment_recovery_uncertain');
+      assert.equal(buyer.sends.length + buyer.signs.length + buyer.count('nativePaymentLane') + buyer.count('reportWalletResult'), 0);
+    }
+  }
+});
+
+test('the composed recovery requires an approved native handoff, no issued transfer and a final client cancellation', async () => {
+  const payer = '0x' + 'ab'.repeat(32), payee = '0x' + 'cd'.repeat(32), amount = TERMS.price.amountOs;
+  const accountId = 'local:' + payer, operationId = RETAINED_ID;
+  const sourceCapability = { pins: { network: TERMS.network, ...TERMS.domain }, transportBinding: { network: TERMS.network } };
+  const terms = { ...TERMS, buyer: { accountId, wallet: payer }, seller: { ...TERMS.seller, payee },
+    protocol: { profile: 'dacs-chatgpt-plugin/sr2-wallet-agreement/v1', nativePayment: NATIVE_AGREEMENT_PAYMENT,
+      sellerAgreementProjection: SELLER_SR2_PUBLIC_PROJECTION, transportBinding: sourceCapability.transportBinding } };
+  const operation = { ...op('payment_handoff', { stage: 'seller-committed' }, terms), accountId, termsHash: contentHash(terms) };
+  const payload = { content: { type: 'native', from: payer, to: payee, nonce: 8, amount, data: ['native', { args: [payee, amount] }] } };
+  const handoff = { payloadHash: payloadHash(payload), nonceFence: 7, expectedNonce: 8 };
+  const coords = { ...handoff, payload, network: TERMS.network, kind: 'dem-transfer', from: payer };
+  const events = [{ seq: 1, type: 'payment_handoff', data: handoff }];
+  let issued = 'issued', cancelled = false, doubt = null;
+  const calls = [];
+  const recovery = paidRecovery({ accountId, operationId, sourceCapability,
+    db: { prepare: () => ({ get: () => ({ signer_address: payer, terms_hash: operation.termsHash }) }) },
+    ops: { get: () => operation, history: () => events }, coordinates: { get: () => coords },
+    protocol: { async readIssuedPaymentForHandoff() {
+      if (doubt) throw Object.assign(new Error('test'), doubt);
+      return { status: issued };
+    } },
+    service: { async cancel(request) {
+      calls.push(request);
+      return { operation: { ...operation, status: cancelled ? 'cancelled' : 'payment_uncertain' }, cancelled };
+    } } });
+  assert.equal(await recovery.cancelUnissuedPayment(), null);
+  issued = 'none';
+  coords.reportedTxHash = PAY_HASH;
+  assert.equal(await recovery.cancelUnissuedPayment(), null);
+  coords.reportedTxHash = null;
+  coords.nonceFence = 4;
+  await assert.rejects(recovery.cancelUnissuedPayment(), { code: 'payment_recovery_uncertain' });
+  assert.equal(calls.length, 0);
+  coords.nonceFence = 7;
+  assert.equal((await recovery.cancelUnissuedPayment()).cancelled, false);
+  cancelled = true;
+  assert.equal((await recovery.cancelUnissuedPayment()).cancelled, true);
+  assert.deepEqual(calls, [{ accountId, operationId }, { accountId, operationId }]);
+
+  // Only the refusal for a called key passes on to the client, and only behind the same earlier checks.
+  calls.length = 0;
+  const code = 'payment_recovery_uncertain', called = { code, details: { operationId, keyCalled: true } };
+  for (const other of [{ code }, { code, details: { operationId } }, { code, details: { keyCalled: false } }, { code, details: { keyCalled: 'true' } },
+    { code, details: { usedNonce: 9 } }, { code: 'dacs_protocol_unavailable', details: { keyCalled: true } }]) {
+    doubt = other;
+    await assert.rejects(recovery.cancelUnissuedPayment(), { code: other.code });
+  }
+  doubt = called;
+  coords.reportedTxHash = PAY_HASH;
+  assert.equal(await recovery.cancelUnissuedPayment(), null);
+  coords.reportedTxHash = null;
+  coords.nonceFence = 4;
+  await assert.rejects(recovery.cancelUnissuedPayment(), { code });
+  coords.nonceFence = 7;
+  assert.equal(calls.length, 0);
+  assert.equal((await recovery.cancelUnissuedPayment()).cancelled, true);
+  assert.deepEqual(calls, [{ accountId, operationId }]);
+});
+
+test('the composed host lift requires matching local settlement, buyer and host id before protocol recheck', async () => {
+  const sellerSuspension = { id: 'held', cause: 'writes_stopped' };
+  const operation = op('settled_verified', { stage: 'payment-observed', sellerSuspension });
+  const calls = [], coords = { verifiedAt: TERMS.preparedAt };
+  let outcome = 'chain_unavailable';
+  const recovery = paidRecovery({ accountId: ACCOUNT, operationId: RETAINED_ID, coordinates: { get: () => coords },
+    service: { async settleRetainedPayment(request) {
+      assert.deepEqual(request, { accountId: ACCOUNT, operationId: RETAINED_ID });
+      return { operation, verification: { outcome } };
+    } },
+    protocol: { async recheck(...args) { calls.push(args); return operation; } } });
+  const blocked = { code: 'purchase_suspended' };
+  await assert.rejects(recovery.resumePaidHostStop('held'), blocked);
+  outcome = 'verified';
+  await assert.rejects(recovery.resumePaidHostStop('other'), blocked);
+  sellerSuspension.cause = 'seller_refused';
+  await assert.rejects(recovery.resumePaidHostStop('held'), blocked);
+  sellerSuspension.cause = 'writes_stopped';
+  operation.accountId = 'other';
+  await assert.rejects(recovery.resumePaidHostStop('held'), blocked);
+  operation.accountId = ACCOUNT;
+  assert.equal(calls.length, 0);
+  await recovery.resumePaidHostStop('held');
+  assert.deepEqual(calls, [[operation, coords, { resumeSuspensionId: 'held' }]]);
+});
+
+test('a failed reservation stops both unpaid resume paths before approval or handoff', async () => {
+  for (const status of ['awaiting_approval', 'approved']) {
+    const buyer = makeBuyer(), c = clock(), record = createRunRecord('2026-11-01T12:01:00.000Z'), attempted = [];
+    const paymentGuard = { reserve(id) {
+      attempted.push(id);
+      throw Object.assign(new Error('test'), { code: 'state_dir_busy' });
+    } };
+    const operation = op(status, { stage: 'seller-committed' });
+    await resumePurchase({ buyer, paymentGuard, latch: createRunLatch(), record, selection: SELECTION, clock: c,
+      passiveReadback: { service: passiveService() }, retained: { accountId: ACCOUNT, operationId: RETAINED_ID, token: 'tok-saved', operation },
+      tokenWindowEnd: c.now() + 600_000 });
+    assert.deepEqual(attempted, [RETAINED_ID]);
+    assert.equal(record.stop.code, 'state_dir_busy');
+    assert.equal(buyer.sends.length + buyer.signs.length + buyer.count('prepareHandoff') + buyer.count('issueApprovalChallenge'), 0);
+  }
 });

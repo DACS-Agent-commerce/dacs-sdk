@@ -36,6 +36,7 @@ const { runTestnetBuy } = await import('../../scripts/testnet-buy.mjs');
 after(() => mock.restoreAll());
 
 const DIRECTORY = 'https://directory.example.com';
+const BUYER_WALLET = '0x' + '12'.repeat(32);
 const POLICY = { use: 'live-testnet', origin: 'https://shop.example.com', purpose: 'approve purchase', challengeTtlMs: 300_000, handoffTtlMs: 900_000 };
 const json = (value) => new Response(JSON.stringify(value), { headers: { 'content-type': 'application/json' } });
 
@@ -59,7 +60,7 @@ for (const field of ['listing-id', 'listing-version', 'seller-claim']) {
         pinnedIdentity: TP1_APPROVED_IDENTITY_RECORD.chainIdentity, fetchImpl }),
     });
     let verified, prepares = 0, registrations = 0;
-    buyer = { accountId: 'local:TEST-buyer', walletAddress: 'TEST-buyer',
+    buyer = { accountId: `local:${BUYER_WALLET}`, walletAddress: BUYER_WALLET,
       verifier: { verify: async () => {
         verified = await verifier.verify({ ...selection, fresh: true });
         assert.equal(verified.transactable, true, JSON.stringify(verified.checks));
