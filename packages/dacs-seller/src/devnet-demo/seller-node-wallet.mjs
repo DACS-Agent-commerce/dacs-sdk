@@ -29,8 +29,6 @@ import { announceWalletAsk, recordWalletAsk } from './wallet-asks.mjs';
 import { provenWithheldVet } from './withheld-vet.mjs';
 import { createWalletJournalRoom } from './wallet-journal-room.mjs';
 
-// The two client durable journals are the seller's issuance journals: the composition's own and the artifact anchor's.
-const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
 const JOURNAL_MODES = ['create', 'open'];
 const APPROVAL_MODES = ['policy', 'manual'];
 // The balance read: one getAddressInfo answer, bounded before and after decoding, under one deadline.
@@ -451,6 +449,8 @@ async function composeWallet(options, opened) {
   const { admission, owner, dataDirectory, journalMode, stateLock, signer, keyRecord, approve, approvalMode, clock, publications, stopped, assertLocalEffectAdmission, feeCeilingOs, diagnostics } = options;
   const stateOwnership = { directory: dataDirectory, held: () => stateLock.held() };
   const approvalAttempt = createApprovalAttempt(approve, diagnostics, stopped, clock);
+  // The host imports this wallet while the approval module is still initializing.
+  const [COMPOSITION_JOURNAL, ARTIFACT_JOURNAL] = SELLER_ISSUANCE_JOURNALS;
   const compositionJournal = openJournal(openDurableWalletJournal, dataDirectory, COMPOSITION_JOURNAL, journalMode, opened);
   const artifactJournal = openJournal(openDurableWalletJournal, dataDirectory, ARTIFACT_JOURNAL, journalMode, opened);
   await releaseAbandonedJournalLocks({ journal: artifactJournal, stateOwnership });
@@ -482,7 +482,7 @@ async function composeWallet(options, opened) {
     paymentEvidenceAdapter: kitGuardedAdapter(composition, network),
     withheldReopen: kitGuardedReopen(composition.withheldReopen, network),
     qualify,
-    readBalance: () => readBalanceOf(composition.transport, address),
+    readBalance: (owner = address) => readBalanceOf(composition.transport, owner),
     close: () => closeAll(opened),
   });
 }

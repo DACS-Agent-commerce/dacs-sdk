@@ -129,7 +129,7 @@ export function sellerRecordsPurchaseResolver({sessionOf,buyerAccess,now,observe
 // evidence readback. The seller reached delivery-ready and has not read the
 // evidence back (it would then be delivered).
 export function sellerHeldEvidenceJobs(sessions){
-  return sessions.filter((session)=>session?.settlementCredit!=='indeterminate'&&session?.stage==='delivery-ready'&&session.deliveryReady&&session.nativeEvidenceWork).map((session)=>({jobId:session.jobId}));
+  return sessions.filter((session)=>session?.settlementCredit!=='indeterminate'&&session?.stage==='delivery-ready'&&session.deliveryReady&&session.nativeEvidenceWork&&(!session.nativeEvidenceWork.deliveryFirst||session.nativeEvidenceWork.nativeReceipt)).map((session)=>({jobId:session.jobId}));
 }
 
 // Shown with the manual approval of a pre-payment write the seller policy held.

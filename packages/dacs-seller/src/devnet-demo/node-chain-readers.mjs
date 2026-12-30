@@ -171,7 +171,11 @@ export function createNodeChainReaders(inputs) {
   async function admitted(query, binding, signal) {
     if (query?.seller !== claim() || !sameJson(query.profile, SELLER_PROFILE)) return NOT_ADMITTED;
     const entry = await currentEnrollment(participantImplementations, query.buyer, { sessionId: query.jobId, signal });
-    if (entry === null || !sameJson(entry.profile, binding.profile) || !sameJson(entry.modules, TESTNET_PROFILE_TP1.tuple)) return NOT_ADMITTED;
+    if (entry === null || !sameJson(entry.modules, TESTNET_PROFILE_TP1.tuple)) return NOT_ADMITTED;
+    // Phase 1 also carries the tuple in the binding. Never overwrite an enrollment field.
+    const { modules, ...profile } = binding.profile;
+    if (Object.hasOwn(binding.profile, 'modules') && !sameJson(modules, entry.modules)) return NOT_ADMITTED;
+    if (!sameJson(entry.profile, profile)) return NOT_ADMITTED;
     const participant = (role, party) => ({ role, claim: party, standardRevision: SELLER_PROFILE.standardRevision, documentVersions: { ...SELLER_PROFILE.documentVersions } });
     return { disposition: 'admitted', jobId: query.jobId, buyer: query.buyer, buyerBundleHash: query.buyerBundleHash, listingPin: structuredClone(query.listingPin),
       participants: [participant('buyer', query.buyer), participant('seller', query.seller)] };

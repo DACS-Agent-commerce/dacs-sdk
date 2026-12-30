@@ -4,8 +4,8 @@ import { lstat, mkdir, readFile, realpath, rmdir, unlink } from 'node:fs/promise
 import { dirname, join, resolve } from 'node:path';
 import { publishFileExclusive, syncDirectory, syncFile } from './durable-file.mjs';
 import { acquireSellerStateLock } from './seller-state-lock.mjs';
-import { createSdkWalletSession, createDevnetAgreementWalletTransport } from '../../public/portal/embedded-wallet/sdk-provider.mjs';
-import { claimForAddress } from '../wallet/demos-signature.mjs';
+import { createSdkWalletSession, createDevnetAgreementWalletTransport } from '../../../dacs-client/src/public/portal/embedded-wallet/sdk-provider.mjs';
+import { claimForAddress } from '../dacs/demos-claims.mjs';
 import { OPERATOR_CLOSING } from './operator-approval.mjs';
 
 const FORMAT='dacs-node2-test-wallet/v1';
