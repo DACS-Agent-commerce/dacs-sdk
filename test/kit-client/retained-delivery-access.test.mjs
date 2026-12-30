@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { createOperatorBuyerAccess } from '../../packages/dacs-seller/src/devnet-demo/buyer-access.mjs';
+import { railSteward } from '../../packages/dacs-seller/test/helpers/rail-authority-fixture.mjs';
 import { testWallet } from '../../packages/dacs-seller/test/helpers/protocol-fixture.mjs';
 import { NOW, beginCompletedPurchase, completedWorld, payCompletedPurchase, submitCompletedAgreement } from './client-purchase.mjs';
 import { sharedPurchaseNode } from './shared-purchase-node.mjs';
@@ -20,7 +21,9 @@ test('a paid buyer outside closed access recovers the retained Deliverable after
     }
     return answer;
   };
-  const { world, started } = await completedWorld(t, { clock, node, changes: { now: clock.now } });
+  // One steward signs the rail definition for both seller hosts, as the operator's configuration does across a restart.
+  const railAuthority = railSteward().railAuthority();
+  const { world, started } = await completedWorld(t, { clock, node, changes: { now: clock.now, railAuthority } });
   const purchase = await beginCompletedPurchase(world);
   await submitCompletedAgreement(world, purchase);
   const { sent } = await payCompletedPurchase(world, purchase);
@@ -39,7 +42,7 @@ test('a paid buyer outside closed access recovers the retained Deliverable after
     buyerForJob: id => node.buyerJobs.get(id), paymentObserved: id => id === jobId,
   });
   assert.equal(buyerAccess.allowsWallet(world.wallet.getPublicAccount().address), false);
-  await node.startSellerHost(t, { dataDirectory: started.dataDirectory, journalMode: 'open', now: clock.now, buyerAccess });
+  await node.startSellerHost(t, { dataDirectory: started.dataDirectory, journalMode: 'open', now: clock.now, railAuthority, buyerAccess });
   node.releaseInclusion(held.hash);
   now += 5 * 60_000; // Let the first attempt's lease end.
   const retained = await node.sellerPort.artifactAnchor.readRetained({ logicalAddress: held.logicalAddress, artifactKind: held.artifactKind });
