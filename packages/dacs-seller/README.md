@@ -2130,9 +2130,11 @@ probe every 10 s. A local probe must send the public `Host`, or it is answered 4
   scope against the Listing (`context_scope_invalid`, `context_generated_at`), buyer access
   and the known job (ten seconds each, `session_admission_unavailable` with its cause);
   then the wire's pre-Agreement admission again, so that authority, delegation or readiness
-  that closed during those callbacks refuses before anything is written; then the ledger's
+  that closed during those callbacks refuses before anything is written; then the Listing's
+  validity interval (`context_generated_at` before `notBefore` or after `notAfter`); then the ledger's
   limits and capacity and a last check of the request's and delegation's expiry
-  (`peer_expired`, `peer_delegation_expired`) before the insert. Every refusal after
+  (`peer_expired`, `peer_delegation_expired`) and Listing validity (`context_generated_at`)
+  using the same clock reading inside the transaction, before the insert. Every refusal after
   the envelope is signed. The answer is `{ sessionNonce, expiresAt }`, signed; the same job,
   buyer and scope get the same nonce back, also after a restart. The context step, and the
   challenge of a handler composed without `wire`, stay on the old auth.

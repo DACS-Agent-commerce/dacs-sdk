@@ -14,10 +14,15 @@ export class OutboundError extends Error {
   }
 }
 
+/** Cancel a response body that will not be read. It is not awaited: a body that never finishes cancelling must not hold the caller past its deadline. */
+function cancelResponseBody(response) {
+  response.body?.cancel().catch(() => {});
+}
+
 async function readCapped(response, maxBytes, signal) {
   const declared = response.headers.get('content-length');
   if (declared !== null && Number(declared) > maxBytes) {
-    await response.body?.cancel().catch(() => {});
+    cancelResponseBody(response);
     throw new OutboundError('invalid', 'response exceeds byte limit');
   }
   if (!response.body) return new Uint8Array();
@@ -32,7 +37,7 @@ async function readCapped(response, maxBytes, signal) {
       if (done) break;
       total += value.byteLength;
       if (total > maxBytes) {
-        await reader.cancel().catch(() => {});
+        reader.cancel().catch(() => {});
         throw new OutboundError('invalid', 'response exceeds byte limit');
       }
       chunks.push(value);
@@ -68,20 +73,20 @@ export async function fetchBoundedJson(url, { fetchImpl = globalThis.fetch, meth
     throw new OutboundError('unavailable', error?.name === 'TimeoutError' || signal.reason?.name === 'TimeoutError' ? 'request timed out' : 'request failed', { cause: error });
   }
   if (response.status >= 300 && response.status < 400) {
-    await response.body?.cancel().catch(() => {});
+    cancelResponseBody(response);
     throw new OutboundError('invalid', 'unexpected redirect', { status: response.status });
   }
   if (response.status === 404) {
-    await response.body?.cancel().catch(() => {});
+    cancelResponseBody(response);
     throw new OutboundError('not-found', 'not found', { status: 404 });
   }
   if (!response.ok) {
-    await response.body?.cancel().catch(() => {});
+    cancelResponseBody(response);
     throw new OutboundError('unavailable', `upstream returned HTTP ${response.status}`, { status: response.status });
   }
   const type = response.headers.get('content-type') ?? '';
   if (!/^application\/(?:[\w.+-]+\+)?json\b/i.test(type)) {
-    await response.body?.cancel().catch(() => {});
+    cancelResponseBody(response);
     throw new OutboundError('invalid', 'upstream did not return JSON');
   }
   const text = await readCapped(response, maxBytes, signal);

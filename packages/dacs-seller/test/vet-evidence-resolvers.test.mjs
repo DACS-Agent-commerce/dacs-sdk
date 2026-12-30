@@ -7,6 +7,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import * as core from '@kynesyslabs/dacs';
 import { sessionAdmissionConfig, vetRecordProblem } from '../src/dacs/session-admission.mjs';
+import { readFailureCode } from '../src/dacs/bounded-reads.mjs';
 import { buyer, seller, testWallet, JOB, NOW } from './helpers/protocol-fixture.mjs';
 
 const resultSigner = testWallet(31), recipeSteward = testWallet(32);
@@ -230,6 +231,18 @@ test('a byte-encoded VerifyResult cannot exceed the decoded collection limits', 
     const bytes = Buffer.from(core.canonicalize(fixture.result)).toString('base64url');
     await assert.rejects(fixture.replay({ evidence: { resolveContent: async (input) => (input.anchor.locator === RESULT_LOCATOR ? { encoding: 'bytes', value: bytes } : fixture.contents.get(input.anchor.locator)) } }), RangeError);
   }
+});
+
+test('a byte-encoded VerifyResult past the byte limit is a reply-limit read failure', async () => {
+  const fixture = await verifiedClaimFixture();
+  const value = Buffer.from(JSON.stringify({ padding: 'x'.repeat(65_536) })).toString('base64url');
+  let served = 0;
+  await assert.rejects(fixture.replay({ evidence: { resolveContent: async (input) => {
+    if (input.anchor.locator !== RESULT_LOCATOR) return fixture.contents.get(input.anchor.locator);
+    served++;
+    return { encoding: 'bytes', value };
+  } } }), (error) => readFailureCode(error) === 'reply-limit');
+  assert.ok(served > 0);
 });
 
 test('a canonical-json VerifyResult cannot exceed the decoded collection limits', async () => {

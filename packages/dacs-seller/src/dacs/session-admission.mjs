@@ -427,9 +427,9 @@ function vetEvidenceContent(reply, resultContent = false) {
       let decoded;
       try { decoded = boundedAdmissionValue(admitRawJson(value, { maxBytes: REVOCATION_READ_LIMITS.maxBytes }), REVOCATION_READ_LIMITS); }
       catch (error) {
-        // Only a byte bound says the evidence source could not answer; every
-        // other admission failure is a deterministic malformed document.
-        if (error instanceof RangeError || error?.code === 'BYTE-LIMIT-EXCEEDED') throw error;
+        // Only a reply limit says the evidence source could not answer; every other admission failure is a deterministic malformed
+        // document. The byte limit was already checked on the whole reply, which is longer than the bytes it encodes.
+        if (error instanceof RangeError) throw error;
         throw malformedEvidence(`the Vet evidence content reply is malformed: ${String(error?.message ?? error).slice(0, 120)}`);
       }
       if (object(decoded)) return { encoding: 'canonical-json', value: decoded };

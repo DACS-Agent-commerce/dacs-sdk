@@ -21,6 +21,8 @@ export function nativePaymentEvidenceConfig(value) {
   if (!capabilities.has(value)) throw new TypeError('nativePaymentEvidence requires an explicit constructed loopback consumer capability, not approval or verified-status flags');
   return value;
 }
+/** The observations of a native read that found nothing. A miss is no proof that nothing was executed. */
+export const NATIVE_READ_MISSES = Object.freeze(['name-index-miss', 'native-address-miss']);
 export const usesNativePaymentEvidence = (op) => op?.terms?.protocol?.nativePaymentEvidence === NATIVE_PAYMENT_EVIDENCE;
 
 const isPlainObject = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
@@ -172,7 +174,7 @@ export function createNativePaymentEvidenceConsumer({ rpcUrl, sourceCapability =
           evidenceMode: source ? 'explicit-pinned-source; one-node-included-view; not-independent-finality' : 'simulated-fixture; one-node-included-view; not-independent-finality' };
       } catch (error) { return { disposition: 'indeterminate', nativeReadStatus: error.code ?? 'error',
         ...(error.observation === 'name-index-miss' && error.connectionId ? { connectionId: error.connectionId } : {}),
-        ...(error.code ? { code:error.code } : {}), ...(['name-index-miss','native-address-miss'].includes(error.observation)?{nativeObservation:error.observation}:{}), reason: String(error.message).slice(0,240) }; }
+        ...(error.code ? { code:error.code } : {}), ...(NATIVE_READ_MISSES.includes(error.observation)?{nativeObservation:error.observation}:{}), reason: String(error.message).slice(0,240) }; }
     } });
   capabilities.add(capability);
   return capability;
