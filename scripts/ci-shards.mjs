@@ -579,6 +579,8 @@ export const WEIGHTS = {
     "testnet-buy-proof.test.mjs": 15,
     "testnet-buy-recovery.test.mjs": 10,
     "testnet-buy-resume.test.mjs": 1,
+    // An estimate until a complete run is available: 18 s on our own server.
+    "testnet-buy-rig-launcher.test.mjs": 20,
     "testnet-buy-run.test.mjs": 30,
     "testnet-buy-selection.test.mjs": 30,
     // Five purchase starts in four cases, estimated until a complete CI run.
