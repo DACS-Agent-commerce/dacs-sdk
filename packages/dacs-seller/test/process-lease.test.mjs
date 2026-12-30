@@ -15,7 +15,9 @@ import { acquireSellerStateLock, SELLER_STATE_LOCK_FILE, SELLER_STATE_LOCK_REFUS
 const WORKER = new URL('./helpers/lease-worker.mjs', import.meta.url);
 const directory = async t => { const path = await mkdtemp(join(tmpdir(), 'TEST-seller-lease-')); t.after(() => rm(path, { recursive: true, force: true })); return path; };
 const lockPath = dir => join(dir, SELLER_STATE_LOCK_FILE);
-const refused = reason => error => error.code === 'seller_state_locked' && error.reason === reason && error.message === SELLER_STATE_LOCK_REFUSALS[reason];
+// The message ends with the exact path of the lock file that refused.
+const refusedAt = (dir, reason) => error => error.code === 'seller_state_locked' && error.reason === reason
+  && error.message === `${SELLER_STATE_LOCK_REFUSALS[reason]}; lock file: ${lockPath(fs.realpathSync(dir))}`;
 // Starts a lease-worker child in `mode`; resolves with its report and child.
 async function worker(t, dir, mode, ...args) {
   const child = fork(WORKER, [dir, mode, ...args], { stdio: ['ignore', 'ignore', 'pipe', 'ipc'] });
@@ -53,7 +55,7 @@ test('this host gives the process a boot and namespace identity', () => {
 test('a live holder process keeps the lock; once it is killed the lock is taken over', async t => {
   const dir = await directory(t), holder = await worker(t, dir, 'lock');
   assert.equal(holder.outcome, 'taken');
-  await assert.rejects(acquireSellerStateLock(dir), refused('held'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'held'));
   await kill(holder.child);
   const lock = await acquireSellerStateLock(dir);
   assert.equal(JSON.parse(await readFile(lockPath(dir), 'utf8')).process, PROCESS_LEASE_ID);
@@ -76,7 +78,7 @@ test('a crash inside the takeover section leaves nothing that blocks the next st
   const dir = await directory(t), { text } = await deadHolder(t, dir);
   const section = await worker(t, dir, 'section');
   assert.equal(section.outcome, 'taken');
-  await assert.rejects(acquireSellerStateLock(dir), refused('held'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'held'));
   assert.equal(await readFile(lockPath(dir), 'utf8'), text);
   await kill(section.child);
   (await acquireSellerStateLock(dir)).release();
@@ -84,7 +86,7 @@ test('a crash inside the takeover section leaves nothing that blocks the next st
 
 test('a second acquire in this process is held and leaves the lock bytes unchanged; release frees it', async t => {
   const dir = await directory(t), first = await acquireSellerStateLock(dir), before = await readFile(lockPath(dir));
-  await assert.rejects(acquireSellerStateLock(dir), refused('held'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'held'));
   assert.deepEqual(await readFile(lockPath(dir)), before);
   first.release(); first.release();
   (await acquireSellerStateLock(dir)).release();
@@ -104,7 +106,7 @@ test('an alias path or a trailing slash reaches the same lease and the same lock
   assert.equal(takeLease(`${alias}/`), PROCESS_LEASE_ID);
   const lock = await acquireSellerStateLock(dir); t.after(() => lock.release());
   assert.equal(takeLease(`${dir}/`), PROCESS_LEASE_ID);
-  await assert.rejects(acquireSellerStateLock(alias), refused('held'));
+  await assert.rejects(acquireSellerStateLock(alias), refusedAt(dir, 'held'));
   assert.deepEqual(await readdir(join(dir, 'holders')), [`${PROCESS_LEASE_ID}.sqlite`]);
 });
 
@@ -125,12 +127,12 @@ test('records of another boot, another host, no identity or another shape are do
   for (const [name, variant] of Object.entries(variants)) {
     const text = JSON.stringify(variant);
     await writeFile(lockPath(dir), text);
-    await assert.rejects(acquireSellerStateLock(dir), refused('doubt'), name);
+    await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'doubt'), name);
     assert.equal(await readFile(lockPath(dir), 'utf8'), text, name);
   }
   for (const text of ['', 'TEST not JSON', '[]', 'null']) {
     await writeFile(lockPath(dir), text);
-    await assert.rejects(acquireSellerStateLock(dir), refused('doubt'), JSON.stringify(text));
+    await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'doubt'), JSON.stringify(text));
   }
 });
 
@@ -150,7 +152,7 @@ test('a lock taken with a whole-number clock value records it and is read back a
   for (const at of [0, 1_700_000_000_000, Number.MAX_SAFE_INTEGER]) {
     const dir = await directory(t), lock = await acquireSellerStateLock(dir, { now: () => at });
     assert.equal(JSON.parse(await readFile(lockPath(dir), 'utf8')).acquiredAt, at);
-    await assert.rejects(acquireSellerStateLock(dir), refused('held'));
+    await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'held'));
     lock.release();
   }
 });
@@ -158,7 +160,7 @@ test('a lock taken with a whole-number clock value records it and is read back a
 test('a record whose lease file is missing is doubt, whatever its PID shows', async t => {
   const dir = await directory(t), { record } = await deadHolder(t, dir);
   await writeFile(lockPath(dir), JSON.stringify({ ...record, process: randomUUID() }));
-  await assert.rejects(acquireSellerStateLock(dir), refused('doubt'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'doubt'));
 });
 
 test('a PID or start-time read never proves an exit; it only keeps a holder live', async t => {
@@ -344,7 +346,7 @@ test('a lock that a live holder replaced after it was judged exited is judged ag
   };
   syncBuiltinESMExports();
   t.after(() => { fs.readFileSync = real; syncBuiltinESMExports(); });
-  await assert.rejects(acquireSellerStateLock(dir), refused('held'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'held'));
   assert.equal(real(path, 'utf8'), replaced);
 });
 
@@ -407,7 +409,7 @@ test('a lock released between the failed link and its read gets one fresh attemp
   fs.readFileSync = function (file, ...rest) { if (file === path) throw Object.assign(new Error('TEST gone'), { code: 'ENOENT' }); return real.call(this, file, ...rest); };
   syncBuiltinESMExports();
   await writeFile(path, 'TEST flickering lock');
-  await assert.rejects(acquireSellerStateLock(dir), refused('doubt'));
+  await assert.rejects(acquireSellerStateLock(dir), refusedAt(dir, 'doubt'));
 });
 
 test('both modules import without the Node 22-only SQLite builtin', async () => {

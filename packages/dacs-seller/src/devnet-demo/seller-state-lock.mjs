@@ -23,7 +23,8 @@ export const SELLER_STATE_LOCK_REFUSALS = Object.freeze({
   takeover: 'seller state directory\'s previous operator process has exited, but the takeover section (holders/takeover.sqlite) could not be entered: this error\'s cause says why (for example a damaged or unreadable file); fix that, then start again; seller-state.lock is not the problem and need not be removed',
 });
 
-const refuse = (reason, cause) => Object.assign(new Error(SELLER_STATE_LOCK_REFUSALS[reason], cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
+// The message ends with the lock file's path: the ledger's writer lock has the same file name in another directory.
+const refuse = (reason, path, cause) => Object.assign(new Error(`${SELLER_STATE_LOCK_REFUSALS[reason]}; lock file: ${path}`, cause ? { cause } : undefined), { code: 'seller_state_locked', reason });
 const plainObject = (value, keys) => value !== null && typeof value === 'object' && !Array.isArray(value)
   && Object.keys(value).length === keys.length && keys.every((key) => Object.hasOwn(value, key));
 const exactNamespace = (value) => value === null || (plainObject(value, Object.keys(NAMESPACE_FIELDS))
@@ -92,7 +93,7 @@ export const sellerStateHolderState = (directory, text) => holderState(directory
 
 // The lock's text, or null when there is none.
 const readLock = (path) => { try { return readFileSync(path, 'utf8'); } catch (error) { if (error.code === 'ENOENT') return null; throw error; } };
-const readLockOrRefuse = (path) => { try { return readLock(path); } catch (error) { throw refuse('doubt', error); } };
+const readLockOrRefuse = (path) => { try { return readLock(path); } catch (error) { throw refuse('doubt', path, error); } };
 const removeQuietly = (path) => { try { unlinkSync(path); } catch { /* already gone */ } };
 function syncDirectory(directory) {
   const fd = openSync(directory, 'r');
@@ -150,12 +151,12 @@ function takeOver(directory, path, text) {
     // Not EXCLUSIVE: two starters that both hold the shared lock it begins with would refuse each other.
     try { section.exec('PRAGMA busy_timeout=0; PRAGMA journal_mode=MEMORY; BEGIN IMMEDIATE'); } catch (error) {
       const held = error?.code === 'SQLITE_BUSY' || error?.code === 'SQLITE_LOCKED';
-      throw refuse(held ? 'held' : 'takeover', error);
+      throw refuse(held ? 'held' : 'takeover', path, error);
     }
     const found = readLockOrRefuse(path);
     if (found === null) return false;
     const state = lockState(directory, found);
-    if (state !== 'exited') throw refuse(state);
+    if (state !== 'exited') throw refuse(state, path);
     return publish(directory, path, text, true);
   } finally {
     try { if (section.inTransaction) section.exec('ROLLBACK'); } finally { section.close(); }
@@ -168,7 +169,7 @@ function takeOver(directory, path, text) {
  * process (or this one) holds it, 'doubt' when its holder can't be proven
  * gone, or 'takeover' when its holder is proven gone but the takeover section
  * can't be entered for a reason other than contention (the error's cause says
- * which). Returns `{ path, held(), release() }`; held() is true while the lock is
+ * which). The message names the lock file's path. Returns `{ path, held(), release() }`; held() is true while the lock is
  * not released and the lock file still holds this holder's record (a missing
  * file is false; any other read failure throws). release() is synchronous and idempotent,
  * removes the lock only while it is still this one, and throws if the lock
@@ -188,10 +189,10 @@ export async function acquireSellerStateLock(directory, { now = Date.now } = {})
     const found = readLockOrRefuse(path);
     if (found === null) continue;
     const state = lockState(canonical, found);
-    if (state !== 'exited') throw refuse(state);
+    if (state !== 'exited') throw refuse(state, path);
     if (takeOver(canonical, path, text)) return lockHandle(canonical, path, text);
   }
-  throw refuse('doubt');
+  throw refuse('doubt', path);
 }
 // A store opened under a state lock keeps that handle's proof, even across a later reopen of the directory.
 const currentLocks = new Map();

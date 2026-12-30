@@ -87,7 +87,7 @@ export async function openSellerIssuanceJournals({directory,openJournal,opened=[
   // Binding reads the ledger and may rewrite it, so it holds the ledger's writer lock (which every ledger writer
   // takes) from that read to the rewrite: a writer in another process mid-transaction refuses this start.
   try{return Object.assign(await serializedPolicy(ledgerPath,()=>bindSellerIssuanceJournals({directory,names,evidenceDirectory,bindingPath,ledgerPath,openJournals,now})),{stateLock:lock});}
-  catch(error){for(const close of opened.splice(mark).reverse()){try{close();}catch{}}lock.release();throw error;}
+  catch(error){for(const close of opened.splice(mark).reverse()){try{close();}catch{}}try{lock.release();}catch{/* the start's own error is thrown */}throw error;}
 }
 async function bindSellerIssuanceJournals({directory,names,evidenceDirectory,bindingPath,ledgerPath,openJournals,now}){
   // An empty binding is a first start's write that never completed.

@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { canonicalize, contentHash, sha256Hex, logicalToStorageProgramName, createFixedPriceAgreementSigningPlan, createFixedPriceAgreementSignatureContribution, signComponentArtifact, ARTIFACT_SEPARATORS } from '@kynesyslabs/dacs';
 import { createDevnetPurchasedReportProducer, isDevnetPurchasedReport } from '../src/devnet-demo/deliverable.mjs';
 import { createDevnetDemoDeliveryCapability, hasDevnetDeliveryEvidenceReader, readDevnetDeliveryEvidence, readDevnetPurchasedReport } from '../src/devnet-demo/native-delivery.mjs';
+import { createDevnetDemoDeliveryCapability as clientDeliveryCapability } from '../../dacs-client/src/devnet-demo/native-delivery.mjs';
 import { submitNativeDemDelivery, reconcileNativeDemDelivery, readNativeDemDelivery, verifyNativeDemDeliveryReceipt } from '../src/dacs/native-dem-delivery-consumer.mjs';
 import { verifyAgreementCreateAuthorization, verifySignatureAgreement, signatureCommitmentAnchor } from '../src/dacs/commit-on-signature.mjs';
 import { BARE_HASH_DOMAIN } from '../src/dacs/signature-domain.mjs';
@@ -484,6 +485,14 @@ for (const [label, writer] of [['the buyer', buyer.claim], ['no seller', undefin
   assert.deepEqual(reads, []);
   assert.deepEqual(await readDevnetDeliveryEvidence(capability, { jobId: JOB, seller: seller.claim }), { status: 'absent' });
   assert.deepEqual(reads, [EVIDENCE_ADDRESS]);
+});
+
+for (const [owner, build] of [['seller', createDevnetDemoDeliveryCapability], ['client', clientDeliveryCapability]]) test(`the ${owner} delivery capability requires an anchor writer that is an exact agent claim`, () => {
+  const anchor = { authority: 'TEST-native', writer: seller.claim, publish() {}, read() {}, readRetained() {}, verifyReceipt() {} };
+  assert.doesNotThrow(() => build({ authority: anchor.authority, anchor }));
+  for (const writer of [undefined, null, '', 'TEST-writer', seller.claim.toUpperCase(), `${seller.claim}0`, `${seller.claim}\n`, [seller.claim], {}]) {
+    assert.throws(() => build({ authority: anchor.authority, anchor: { ...anchor, writer } }), /native artifact anchor/, String(writer));
+  }
 });
 
 for (const deliveryEvidenceEnabled of [false, true]) {

@@ -37,7 +37,7 @@ test('lost result save remains indeterminate after real database reopen without 
  const dir=await mkdtemp(join(tmpdir(),'TEST-vet-checkpoint-'));t.after(()=>rm(dir,{recursive:true,force:true}));const path=join(dir,'vet.sqlite');let raw=openPartyVetStore({path,mode:'create'}),crash=true,effects=0;
  const input=request(async()=>{effects++;return{TEST:'landed'};});const key=canonicalize({operationKey:input.operationKey,step:input.step});
  const flaky={...raw,update:(id,change)=>raw.update(id,(old,rows)=>{const next=change(old,rows);if(crash&&next?.ops?.seller?.steps?.[key]?.value!==undefined){crash=false;throw new Error('TEST result save interrupted');}return next;})};
- const f=await fixture(flaky);await assert.rejects(f.store.runOnce(input),/result save interrupted/);raw.close();raw=openPartyVetStore({path,mode:'open'});const again=await fixture(raw,false);
+ const f=await fixture(flaky);await assert.rejects(f.store.runOnce(input),e=>e.code==='indeterminate'&&e.message==='party Vet result could not be durably retained'&&e.cause?.message==='TEST result save interrupted');raw.close();raw=openPartyVetStore({path,mode:'open'});const again=await fixture(raw,false);
  const result=await Promise.allSettled([again.store.runOnce(input)]);assert.equal(result[0].status,'rejected');assert.equal(result[0].reason.code,'indeterminate');assert.equal(effects,1);raw.close();
 });
 test('authorization is serialized with the step and concurrent replay does not reauthorize',async()=>{
@@ -108,6 +108,6 @@ test('a delayed operation cannot save a checkpoint into a replacement lifecycle'
  const pending=f.store.runOnce(request(async()=>{entered.resolve();await resume.promise;return {TEST:'old result'};}));
  const held=pending.catch(error=>error);await entered.promise;
  await f.state.update(JOB,row=>({...row,lifecycle:{...row.lifecycle,incarnation:'TEST replacement incarnation'}}));
- resume.resolve();assert.equal((await held).code,'binding-changed');
+ resume.resolve();const refusal=await held;assert.deepEqual([refusal.code,refusal.cause.code],['indeterminate','binding-changed']);
  assert.equal(Object.values((await f.state.read(JOB)).ops.seller.steps)[0].state,'pending');f.raw.close();
 });
