@@ -65,7 +65,13 @@ for (const restart of [false, true]) test(`a live buyer keeps the approval retry
     },
   });
   await w.pay('first');
-  if (restart) await w.restart();
+  if (restart) {
+    await w.restart();
+    // The host starts its own payment pass as it returns. While that one runs, a sweep starts none.
+    const startup = w.agent().initialPaymentPass;
+    assert.equal(typeof startup?.then, 'function');
+    await startup;
+  }
   w.advance(PAST_LEASE_MS);
   assert.equal(await w.agent().openDeliveryProblem(w.s.jobId), 'the buyer can still request payment approval');
   // Model a sweep whose first read preceded the unanswered request.
