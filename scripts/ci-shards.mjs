@@ -187,6 +187,7 @@ export const WEIGHTS = {
     "delivery-context-capabilities.test.mjs": 0.6,
     "delivery-context-deadline.test.mjs": 0.9,
     "delivery-context-reconstruction.test.mjs": 1.5,
+    "delivery-reads-differ.test.mjs": 20,
     "demos-claims.test.mjs": 0.9,
     "demosdk-bare-hash-signature.test.mjs": 1,
     "denomination-signing.test.mjs": 1.4,

@@ -424,7 +424,7 @@ async function fixture(agreementTime = NOW - 15_000, paymentTime = NOW - 3_000) 
   const sellerVetNative = add(sellerVetRef.anchor.locator, sellerVet, BUYER, NOW - 16_000);
   add(paymentLogicalAddress, paymentEvidence, BUYER, NOW - 3_000);
   add(deliveryLogicalAddress, deliveryEvidence, SELLER, NOW - 2_000);
-  add(deliverableLogicalAddress, deliverable, SELLER, NOW - 2_500);
+  add(deliverableLogicalAddress, deliverable, SELLER, deliveryEvidence.observedAt);
 
   const phaseSummary = [
     { index: 0, kind: "negotiate-fixed-price", outcome: "ok" },
@@ -765,7 +765,7 @@ async function x402AuditHarness(agreementTime?: number, paymentTime?: number) {
   const authenticated = {
     envelope: { sender: SELLER, audience: BUYER, jobId: JOB_ID },
   } as never;
-  return { audit, authenticated, f, observation, pair };
+  return { audit, authenticated, context, f, observation, pair };
 }
 
 function requestWithFinality(
@@ -901,6 +901,28 @@ describe("fixed-price x402 buyer audit reconstruction", () => {
       seller: { ...input.seller, signer: async (bytes) => ed25519Sign(bytes, privateKeyFromSeed(SELLER_SEED)) },
     });
     expect(request.signedScope).toMatchObject({ jobId: JOB_ID, finalisedAt: NOW });
+  });
+
+  it.each([
+    ["one minute before", -60_000, "buyer-audit-delivery-binding-invalid"],
+    ["1 ms before", -1, "buyer-audit-delivery-binding-invalid"],
+    ["1 ms after", 1, "buyer-audit-delivery-binding-invalid"],
+    ["one minute after", 60_000, "buyer-audit-delivery-binding-invalid"],
+    ["without a readable", undefined, "buyer-audit-anchor-unavailable"],
+  ] as const)("does not sign delivery evidence with a time %s the report's block time", async (_label, offset, reasonCode) => {
+    const { audit, authenticated, context, f } = await x402AuditHarness();
+    const native = f.names.get(f.deliveryEvidence.deliverableAnchor.locator)!;
+    const right = f.receipts.get(native)!;
+    const block = { ...right.blockRef! };
+    delete block.timestamp;
+    f.receipts.set(native, { ...right, blockRef: offset === undefined
+      ? block : { ...block, timestamp: f.deliveryEvidence.observedAt - offset } });
+    const verify = () => audit.bundleTransport.resolveVerification({ authenticated, request: f.preliminaryRequest });
+    await expect(verify()).rejects.toMatchObject({ reasonCode });
+    expect(context.demos.adapter.sign).not.toHaveBeenCalled();
+    expect(context.demos.signComponent).not.toHaveBeenCalled();
+    f.receipts.set(native, right);
+    await expect(verify()).resolves.toHaveProperty("input");
   });
 
   it("rejects evidence whose finality echo differs from authenticated policy", async () => {

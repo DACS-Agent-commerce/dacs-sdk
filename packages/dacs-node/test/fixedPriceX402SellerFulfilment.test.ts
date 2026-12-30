@@ -392,7 +392,9 @@ describe("fixed-price x402 seller fulfilment adapter", () => {
       jobId: JOB_ID,
       phaseIndex: 3,
       phase: "deliver-storage-program",
-    })).toMatchObject({ status: "complete", observedAt: NOW, blockNumber: 1 });
+    })).toMatchObject({
+      status: "complete", observedAt: NOW, blockNumber: 1, contentHash: contentHash({ answer: 42 }),
+    });
     expect(await composed.fulfilmentDeps.resolveDelivery({
       logicalAddress: `dacs4:deliverable:${JOB_ID}`,
       jobId: JOB_ID,
@@ -451,6 +453,7 @@ describe("fixed-price x402 seller fulfilment adapter", () => {
     const h = durableHarness(undefined, { authorization });
     h.deps.submitDelivery = (input) => fulfilmentDeps.submitDelivery(input);
     h.deps.reconcileDelivery = (input) => fulfilmentDeps.reconcileDelivery(input);
+    h.deps.resolveDelivery = (input) => fulfilmentDeps.resolveDelivery(input);
     const run = (workerId: string) =>
       runDurableFulfilmentCore(h.fixture.request, h.deps, { ...h.durability, workerId });
     return { h, run, writes: adapter.anchorWriteOnce };

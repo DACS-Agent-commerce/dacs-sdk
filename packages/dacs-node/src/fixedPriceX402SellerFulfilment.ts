@@ -737,6 +737,7 @@ export function createDacsFixedPriceSellerFulfilmentV1(
         status: "complete" as const,
         reconciliationId: nativeAddress,
         observedAt: blockRef?.timestamp ?? observedAt,
+        contentHash: resolved.receipt.contentHash,
         ...(height !== undefined && /^(?:0|[1-9][0-9]{0,14})$/.test(height)
           ? { blockNumber: Number(height) } : {}),
       };

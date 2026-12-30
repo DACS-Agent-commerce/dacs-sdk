@@ -57,6 +57,23 @@ function commitmentBlock(purchase: PaidPurchase, session: SavedSession): BlockPl
 }
 
 /**
+ * True when the receipt of the second read names the block number, block time and content hash of the first read.
+ * A first read without a block number is not compared here: it keeps the check against the seller's clock. One without a
+ * content hash was saved before the hash was passed on; its number and time are compared.
+ */
+export function deliveryReadsAgree(
+  first: { blockNumber?: number; observedAt: number; contentHash?: string },
+  receipt: unknown,
+): boolean {
+  if (first.blockNumber === undefined) return true;
+  if (!isAnchorReceipt(receipt)) return false;
+  const { blockRef, contentHash } = receipt;
+  return blockRef?.height !== undefined && HEIGHT_RE.test(blockRef.height) &&
+    Number(blockRef.height) === first.blockNumber && blockRef.timestamp === first.observedAt &&
+    (first.contentHash === undefined || contentHash === first.contentHash);
+}
+
+/**
  * True when the delivery's block proves no delivery before the commitment or the payment.
  * Only chain values are compared; no clock of this computer decides.
  *

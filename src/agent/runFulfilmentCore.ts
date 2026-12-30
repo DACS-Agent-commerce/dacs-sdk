@@ -29,7 +29,7 @@ import {
 } from "../canonical/index.js";
 import { signedBytes, type DomainSeparator } from "../crypto/index.js";
 import { finalityCommitmentAddress } from "../negotiate/commitment.js";
-import { deliveryBlockIsInOrder, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
+import { deliveryBlockIsInOrder, deliveryReadsAgree, paymentTimeIsInOrder } from "./deliveryBlockOrder.js";
 import {
   isSellerFulfilmentHandoff,
   isValidSellerReceiptClaim,
@@ -266,6 +266,8 @@ export type SellerDeliveryReconciliation =
        * not the seller's clock.
        */
       blockNumber?: number;
+      /** Content hash of the record in that block. `resolveDelivery` must name the same block, time and hash. */
+      contentHash?: string;
     }
   | {
       status: "failed";
@@ -3028,9 +3030,10 @@ async function reconcile(
       return { status: "indeterminate", reason: "delivery reconciler returned an invalid result" };
     }
     if (result.status === "complete" &&
-        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt", "blockNumber"]) &&
+        hasOnlyKeys(result, ["status", "reconciliationId", "observedAt", "blockNumber", "contentHash"]) &&
         isNonEmpty(result.reconciliationId) &&
         isSafeUint(result.observedAt) &&
+        (result.contentHash === undefined || isNonEmpty(result.contentHash)) &&
         (result.blockNumber === undefined || isSafeUint(result.blockNumber))) {
       return result as unknown as SellerDeliveryReconciliation;
     }
@@ -4374,6 +4377,21 @@ async function runFulfilmentCoreInner(
       } catch {
         return indeterminate("delivery-resolution-pending", [
           "delivery resolver returned a non-cloneable verified value",
+        ], {
+          fulfilmentId: id,
+          safeToRetryDelivery: false,
+          recovery: {
+            action: "reconcile-delivery",
+            reconciliationId: reconciliation.reconciliationId,
+          },
+        });
+      }
+      if (!deliveryReadsAgree(
+        reconciliation,
+        isRecord(deliveryValue) ? deliveryValue.anchorReceipt : undefined,
+      )) {
+        return indeterminate("delivery-reads-differ", [
+          "the two reads of the delivery name another block, block time or content",
         ], {
           fulfilmentId: id,
           safeToRetryDelivery: false,

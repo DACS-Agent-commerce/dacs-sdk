@@ -648,6 +648,14 @@ export function createDacsFixedPriceBuyerAuditV1(
       order.seller,
       deliveryEvidence.deliverableContentHash,
     );
+    // The signed time is the block time that the delivered report's own receipt names. Without that time the check waits.
+    const deliveredAt = deliverableAnchor.receipt.blockRef?.timestamp;
+    if (deliveredAt === undefined) {
+      throw new DacsFixedPriceX402BuyerAuditError("buyer-audit-anchor-unavailable");
+    }
+    if (deliveryEvidence.observedAt !== deliveredAt) {
+      throw new DacsFixedPriceX402BuyerAuditError("buyer-audit-delivery-binding-invalid");
+    }
 
     const agreementRef = {
       anchor: { kind: "storage-program" as const,

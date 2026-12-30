@@ -2696,7 +2696,8 @@ The seller checks a signed Deliverable once more right before it is sent. A chec
 the same signed bytes for a later report. A refused check needs an explicit resume by the buyer. Once
 sending begins, only the chain decides, also after a restart.
 
-The seller also lists refused transfers that may have reached it and completed payments whose delivery record is missing.
+The seller also lists refused transfers that may have reached it, completed payments whose delivery record is missing and
+verified payments whose delivery it cannot confirm yet.
 
 | Code | What to check |
 | --- | --- |
@@ -2706,6 +2707,7 @@ The seller also lists refused transfers that may have reached it and completed p
 | `demos-transfer-party-or-identity-mismatch` | Another payer than the order's buyer, or accounts that could not be matched |
 | `late_payment_after_end` | Reported after the session ended and included at or after the end of the approval |
 | `delivery-record-missing` | The payment operation completed, but the saved order lacks its delivery. Stop the seller, restore `seller/`, `transport/` and `wire-journal/` from one consistent copy and start again. The buyer's retry then returns the one delivery. If another order claimed the hash first, this check has no entry for the second order under that hash. |
+| `delivery-reads-differ` | The payment is verified and the delivery was sent once, but two reads of it named different blocks or bytes. The order stays paid and open. Do not refund it or send the delivery again. The buyer's retry reads it again; the entry goes away once both reads agree. If it stays, check the node. |
 
 If the buyer sent another amount to this seller after the commitment, the history check keeps the order
 open even when the transfer is listed. The only exception is a verified payment for another order.
