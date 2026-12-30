@@ -38,6 +38,7 @@ export const GUARD_SITES = {
   'src/cli/start.mjs': ['runStart'],
   'src/cli/testnet-admission.mjs': ['createTestnetAdmission'],
   'src/dacs/seller-agent.mjs': ['createSellerAgent'],
+  'src/dacs/seller-directed-vet.mjs': ['sellerDirectedVet'],
   'src/dacs/seller-admission-transaction.mjs': ['begin', 'runningCheck', 'reserveContext', 'complete', 'compensate'],
   'src/dacs/seller-challenge-ledger.mjs': ['issue'],
   'src/dacs/seller-delegated-keys.mjs': ['sellerDelegatedKey.sign'],
@@ -75,7 +76,7 @@ export const GUARD_SITES = {
  * only on a capability built while the guard is on (seller-effect-paths.test.mjs), and so do the wallet's own `approveAhead`,
  * `approveRecorded` and `releaseRecordedUnsent` (the last two pinned off by kit-operation-switch.test.mjs).
  */
-export const SEPARATELY_PROBED_GUARD_ENTRIES = ['complete', 'terminalSession', 'sellerWalletSession.finalize', ...TOKEN_CONSTRUCTORS, ...PROVIDER_ENTRIES, ...CLIENT_METHODS,
+export const SEPARATELY_PROBED_GUARD_ENTRIES = ['sellerDirectedVet', 'complete', 'terminalSession', 'sellerWalletSession.finalize', ...TOKEN_CONSTRUCTORS, ...PROVIDER_ENTRIES, ...CLIENT_METHODS,
   ...WALLET_ADAPTER_ENTRIES, VET_RESUME_ENTRY, ...WITHHELD_REOPEN_ENTRIES, WALLET_APPROVE_AHEAD, ...RECORDED_APPROVAL_ENTRIES];
 
 /**
