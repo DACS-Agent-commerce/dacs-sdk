@@ -50,7 +50,7 @@ import { COSIGNATURE_ANSWER, createCosignatureAnswer } from './cosignature-answe
 import { effectBoundaryBinding } from './effect-boundary.mjs';
 import { isResumeAnswer, refuseResume, resumeRequired, resumeRouteKinds, resumeRouteOf, runExplicitResume } from './explicit-resume.mjs';
 import { DEFAULT_SELLER_MAX_JOBS } from './seller-capacity-defaults.mjs';
-import { NATIVE_PAYMENT_EVIDENCE, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
+import { NATIVE_PAYMENT_EVIDENCE, NATIVE_READ_MISSES, nativePaymentEvidenceConfig, checkNativePaymentEvidence } from './native-payment-evidence-consumer.mjs';
 import { isPaymentEvidenceWalletJournalPair, paymentEvidenceWalletJournalOf } from './payment-evidence-wallet-journal.mjs';
 import { sellerBundleProblem, sellerRecordVerifier } from './session-admission.mjs';
 import { demDeliveryContextConfig, demDeliveryContextVetMode, resolveDemDeliverySellerContext } from './dem-delivery-context-consumer.mjs';
@@ -164,8 +164,6 @@ export function transportOutcome(path, result = {}, { retained = true, recoverin
 }
 import { proposalTimeProblem } from './seller-proposal-time.mjs';
 import { SellerTransportError } from './seller-transport-auth.mjs';
-  // A miss allows consulting the journal; it is no execution-absence proof.
-const NATIVE_READ_MISSES = Object.freeze(['name-index-miss', 'native-address-miss']);
 // Readback failures of retained native evidence work (the commitment and
 // Agreement readback): a retry answers them as held, with the cause.
 const RETAINED_READBACK_FAILURES = new Set(['commitment_failed', 'commitment_readback_required', 'substrate_unavailable', 'agreement_not_anchored', 'agreement_anchor_invalid', 'agreement_substituted', 'seller_agreement_readback_required']);
@@ -2375,7 +2373,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     assertSettlementCredit(work.intake.jobId);
     return { status: 'payment-evidenced', settlementId: work.intake.settlementId, evidenceAddress: work.address,
       evidenceHash: work.intake.evidenceHash, anchorReceipt: work.nativeReceipt, signedProjection: retainedNativeEvidenceProjection(work),
-      anchorAttempt: work.anchorAttempt, anchorAttempts: work.anchorAttempts, finality: 'one-node-fixture-view-not-independent', delivery };
+      anchorAttempts: work.anchorAttempts, finality: 'one-node-included-view-not-independent', delivery };
   }
 
   // Reduce a retained native-evidence checkpoint only from independently

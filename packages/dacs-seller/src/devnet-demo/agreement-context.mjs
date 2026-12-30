@@ -388,7 +388,7 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
   // identity, that it never signed it and never will under that reservation.
   async function readPresentationSignature(request) {
     if(typeof wallet.reconcilePresentationSignature!=='function')presentationUnknown('the seller presentation signer outcome requires wallet reconciliation');
-    const controller=new AbortController();let timer;
+    const controller=new AbortController();let timer,receipt;
     try{
       const deadline=new Promise((_,reject)=>{timer=setTimeout(()=>{controller.abort();reject(new DOMException('presentation signature lookup deadline expired','TimeoutError'));},PRESENTATION_LOOKUP_TIMEOUT_MS);});
       const raw=await Promise.race([Promise.resolve().then(()=>wallet.reconcilePresentationSignature(Object.freeze({...request}),{
@@ -398,11 +398,12 @@ export function createDevnetDemoAgreementContextProvider({anchor,wallet,listing,
       // brand check is the same one admitRawJson uses.
       if(!nodeTypes.isUint8Array(raw))throw new TypeError('wallet signature lookup must return bounded raw JSON bytes');
       const {status,signature,...identity}=admitRawJson(raw,{maxBytes:PRESENTATION_LOOKUP_MAX_BYTES});
-      const answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
-      if(!answered||!same(identity,request))presentationUnknown('the wallet has no matching seller presentation receipt');
-      return status==='unsigned'?null:signature;
+      receipt={status,signature,matches:same(identity,request)};
     }catch(cause){presentationUnknown('seller presentation signature reconciliation failed',cause);}
     finally{clearTimeout(timer);controller.abort();}
+    const {status,signature,matches}=receipt,answered=status==='signed'?signature!==undefined:status==='unsigned'&&signature===undefined;
+    if(!answered||!matches)presentationUnknown('the wallet has no matching seller presentation receipt');
+    return status==='unsigned'?null:signature;
   }
   function verifiedPresentation(kept,signature) {
     try{return attachIdentityPresentation({bundle:kept.bundle,bundleHash:identityBundleHash(kept.bundle)},signature);}

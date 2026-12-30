@@ -40,9 +40,9 @@ export function createOperatorBuyerAccess({openBuyerAccess,custodyBuyer,custodyS
   },assertSellerJob(jobId){
     // A seller job exists only once its retained buyer can be resolved: open
     // admission changes who may buy, never which job a seller may act on.
-    const wallet=buyerForJob(jobId);
+    // The lookup is read only once it is attached: retainedBuyer checks that first.
     if(!retainedBuyer(jobId))throw new OperationError('buyer_access_closed','the seller job has no retained authorized buyer');
-    capability.assertSellerWallet(wallet,jobId);
+    capability.assertSellerWallet(buyerForJob(jobId),jobId);
   },assertSellerWallet(wallet,jobId){
     // The join with the job's retained buyer precedes every other policy,
     // including open admission: no wallet acts for another buyer's job.

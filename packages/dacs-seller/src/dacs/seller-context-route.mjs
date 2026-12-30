@@ -46,14 +46,15 @@ function requireContextJob(request, body) {
 /**
  * The final check of K1 issue step 16 for a wire request, which the ledger runs inside its transaction after its own guard and
  * stop checks: the admitted request's expiry, then its delegation's (`null` on a direct request), against the seller clock read
- * again, in the wire's order. Returns the `authorization` the ledger takes; its `assertStillLive()` throws `peer_expired` or
- * `peer_delegation_expired` (408).
+ * again, in the wire's order, then `assertAt(at)` with that same reading. Returns the `authorization` the ledger takes; its
+ * `assertStillLive()` throws `peer_expired` or `peer_delegation_expired` (408), or what `assertAt` throws.
  */
-const expiryRecheck = (now, request, delegationExpiresAt) => ({
+const expiryRecheck = (now, request, delegationExpiresAt, assertAt = () => {}) => ({
   assertStillLive: () => {
     const at = now();
     if (!Number.isSafeInteger(at) || at < 0 || request.expiresAt <= at) throw new SellerTransportError('peer_expired', 408);
     if (delegationExpiresAt !== null && delegationExpiresAt <= at) throw new SellerTransportError('peer_delegation_expired', 408);
+    assertAt(at);
   },
 });
 
@@ -156,6 +157,9 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
   // The challenge scope has no bundle hash; the transport has already bound the job and the buyer, so this checks the rest against the seller's own values.
   const challengeScopeProblem = (scope) => scopeTermsProblem(scope, null, { seller, pin, support, now, newOrdersUntil });
   const checkPolicy = buyerPolicyCheck({ assertBuyerAccess, knownJob });
+  // A session under a Listing outside its validity interval would be refused at its proposal, so no challenge is issued for one. Both ends count.
+  const { notBefore, notAfter = Infinity } = listing.validity;
+  const assertListingCurrent = (at) => { if (at < notBefore || at > notAfter) refuse('context_generated_at', 'the Listing is outside its validity interval'); };
   return Object.freeze({
     path: PATHS.context,
     challengePath: PATHS.contextChallenge,
@@ -190,7 +194,8 @@ export function createSellerContextRoute({ listing, assertBuyerAccess, knownJob 
         // The two callbacks above may each take their full deadline, and nothing after this admission awaits: authority, the
         // delegation or readiness that closed meanwhile refuses here, before the ledger's insert.
         const current = await admittedUnlessStopped(admit(), wire.stopped);
-        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt), onIssueWithin);
+        assertListingCurrent(wire.now());
+        return wire.store.challenges.issue(request, scopeHash, expiryRecheck(wire.now, request, current.delegationExpiresAt, assertListingCurrent), onIssueWithin);
       } catch (error) {
         throw error instanceof KitOperationGuardError ? new SellerTransportError(error.code, 503, { cause: error }) : error;
       }

@@ -873,6 +873,7 @@ test('the host takes a native payment to anchored, read-back payment evidence an
   const answer = await p.claim(tx);
   assert.equal(answer.status, 'payment-evidenced', shown(answer));
   assert.equal(answer.evidenceAddress, address);
+  assert.deepEqual([answer.finality, Object.hasOwn(answer, 'anchorAttempt')], ['one-node-included-view-not-independent', false]);
   assertDeliveryStage(answer,w);
   // The evidence CREATE reads back as this payment's seller-signed SettlementEvidence.
   const read = await w.node.reader.read(address, { expectedWriter: w.sellerKey.claim, expectedArtifactKind: 'SettlementEvidence', signedProjection: answer.signedProjection });
@@ -1762,7 +1763,7 @@ for (const throws of [false, true]) test(`a claim on another job made after the 
     const waiting = new Promise((resolve) => {
       Map.prototype.get = function get(key) {
         const value = read.call(this, key);
-        if (value instanceof Promise && typeof key === 'string' && key.includes(tx)) {
+        if (value instanceof Promise && key === `demos:${tx}`) {
           return { then(onFulfilled, onRejected) {
             resolve('waiting');
             return value.then(onFulfilled, onRejected);

@@ -37,6 +37,19 @@ test('HTTP streams stop at their byte budget and preserve successful exact JSON 
   assert.deepEqual(await fetchBoundedJson(URL, { maxBytes: 10, timeoutMs: 1000, fetchImpl: async () => new Response('{"x":1}', { headers: { 'content-type': 'application/json' } }) }), { x: 1 });
 });
 
+// A cancel that never settles must not hold the caller: the refusal is already known.
+const JSON_TYPE = { 'content-type': 'application/json' };
+for (const [label, init, kind] of [['a redirect', { status: 302 }, 'invalid'], ['a 404', { status: 404 }, 'not-found'], ['a 500', { status: 500 }, 'unavailable'],
+  ['a wrong content type', { headers: { 'content-type': 'text/plain' } }, 'invalid'], ['a declared oversize', { headers: { ...JSON_TYPE, 'content-length': '11' } }, 'invalid'],
+  ['a streamed oversize', { headers: JSON_TYPE }, 'invalid']]) test(`HTTP refuses ${label} although its body never finishes cancelling`, async t => {
+  let cancels = 0, timer;
+  t.after(() => clearTimeout(timer));
+  const body = new ReadableStream({ start(controller) { controller.enqueue(new Uint8Array(11)); }, cancel() { cancels++; return new Promise(() => {}); } });
+  const read = fetchBoundedJson(URL, { maxBytes: 10, timeoutMs: 60_000, fetchImpl: async () => new Response(body, init) }).then(() => 'answered', error => error.kind);
+  assert.equal(await Promise.race([read, new Promise(resolve => { timer = setTimeout(resolve, 5_000, 'held'); })]), kind);
+  assert.equal(cancels, 1);
+});
+
 for (const limit of [Infinity, NaN, 0, -1, 1.5, 10001]) test(`immutable cache refuses entry limit ${limit}`, () => { assert.throws(() => createImmutableReadbacks({ limit })); });
 test('immutable cache isolates scope, copies, TTL and capacity', () => {
   let time = 0; const cache = createImmutableReadbacks({ limit: 2, ttlMs: 10, monotonicNow: () => time });
