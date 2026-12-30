@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import {
@@ -225,7 +226,7 @@ function isCanonicalClaimReference(value: unknown): value is string {
   if (
     typeof value !== "string" ||
     value.length === 0 ||
-    value.normalize("NFC") !== value ||
+    !isNfc(value) ||
     /[\s\u0000-\u001f\u007f]/.test(value)
   ) {
     return false;
@@ -234,7 +235,8 @@ function isCanonicalClaimReference(value: unknown): value is string {
   return colon > 0 && /^[a-z][a-z0-9-]*$/.test(value.slice(0, colon));
 }
 
-function exactOwnDataKeys(
+/** @internal Shared by the two recipe readers. */
+export function exactOwnDataKeys(
   value: unknown,
   required: readonly string[],
 ): value is Record<string, unknown> {
@@ -443,9 +445,10 @@ async function readExactJson(
   return immutableSnapshot(raw, `${label} readback`);
 }
 
-async function verifyStewardRecipe(
+/** @internal Check the exact signer and recipe under RA-1. */
+export async function verifyStewardRecipe(
   recipe: Readonly<SignedRecipe>,
-  provider: CapturedProvider,
+  provider: Pick<CapturedProvider, "stewardSigner" | "stewardPublicKey" | "verify">,
 ): Promise<void> {
   const result = await verifyComponentSignature(
     recipe as unknown as Record<string, unknown>,
@@ -475,10 +478,10 @@ async function verifyStewardRecipe(
   }
 }
 
-function assertFamilyGraph(
-  entries: ReadonlyArray<Readonly<AuthenticatedRecipeRegistryEntry>>,
-): Map<string, Readonly<AuthenticatedRecipeRegistryEntry>> {
-  const byVersion = new Map<string, AuthenticatedRecipeRegistryEntry>();
+function assertFamilyGraph<T extends Pick<AuthenticatedRecipeRegistryEntry, "recipe">>(
+  entries: ReadonlyArray<T>,
+): Map<string, T> {
+  const byVersion = new Map<string, T>();
   for (const entry of entries) {
     const key = versionKey(entry.recipe);
     if (byVersion.has(key)) {
@@ -486,7 +489,7 @@ function assertFamilyGraph(
         `recipe registry repeats (${entry.recipe.scheme}, v${entry.recipe.recipeVersion})`,
       );
     }
-    byVersion.set(key, entry as AuthenticatedRecipeRegistryEntry);
+    byVersion.set(key, entry);
   }
 
   // RA-3 allocates versions in one sequence per scheme, including across
@@ -494,10 +497,10 @@ function assertFamilyGraph(
   // is the pinned schema's only authenticated publication-order signal. Equal
   // millisecond timestamps are possible, but a higher version accepted before
   // a lower version is a provable rollback and is therefore rejected.
-  const schemeEntries = new Map<string, AuthenticatedRecipeRegistryEntry[]>();
+  const schemeEntries = new Map<string, T[]>();
   for (const entry of entries) {
     const values = schemeEntries.get(entry.recipe.scheme) ?? [];
-    values.push(entry as AuthenticatedRecipeRegistryEntry);
+    values.push(entry);
     schemeEntries.set(entry.recipe.scheme, values);
   }
   for (const [scheme, values] of schemeEntries) {
@@ -515,15 +518,15 @@ function assertFamilyGraph(
     }
   }
 
-  const families = new Map<string, AuthenticatedRecipeRegistryEntry[]>();
+  const families = new Map<string, T[]>();
   for (const entry of entries) {
     const key = familyKey(entry.recipe);
     const family = families.get(key) ?? [];
-    family.push(entry as AuthenticatedRecipeRegistryEntry);
+    family.push(entry);
     families.set(key, family);
   }
 
-  const heads = new Map<string, Readonly<AuthenticatedRecipeRegistryEntry>>();
+  const heads = new Map<string, T>();
   for (const [key, family] of families) {
     const roots = family.filter(
       (entry) => entry.recipe.governance.supersedes === undefined,
@@ -592,7 +595,7 @@ function assertFamilyGraph(
 
 /** @internal Validate the complete signed family/version graph after durable recovery. */
 export function validateRecipeRegistryEntryGraph(
-  entries: ReadonlyArray<Readonly<AuthenticatedRecipeRegistryEntry>>,
+  entries: ReadonlyArray<Pick<AuthenticatedRecipeRegistryEntry, "recipe">>,
 ): void {
   assertFamilyGraph(entries);
 }

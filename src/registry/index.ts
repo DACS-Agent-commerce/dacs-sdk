@@ -17,6 +17,7 @@ export {
   type RailRegistrySelectionProvider,
   type RegistryResolveDeps,
 } from "./resolve.js";
+export { authenticateInCodeRecipeSnapshot } from "./inCodeRecipe.js";
 export {
   RECIPE_REGISTRY_INDEX_ADDRESS,
   authenticateRecipeRegistrySnapshot,

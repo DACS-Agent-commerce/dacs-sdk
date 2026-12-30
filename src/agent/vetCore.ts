@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { types as nodeTypes } from "node:util";
 
 import { canonicalize, contentHash, encodeAddressSegment, sha256Hex } from "../canonical/index.js";
@@ -29,6 +30,7 @@ import {
 } from "../artifacts/signatures.js";
 import { ed25519Verify, publicKeyFromRaw, signedBytes } from "../crypto/index.js";
 import { DacsError } from "../errors.js";
+import { PLACEHOLDER_SIGNATURE_VALUE, signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 import {
   assertDemosCciResponseBounds,
   identityBundleHash,
@@ -50,6 +52,7 @@ import type {
 } from "../registry/types.js";
 import {
   aggregateCompositeVerification,
+  hasValidResultTimeOrder,
   isCompositeBundleRequirement,
   verifyResultRefFromAnchor,
   type CompositeClaimRequirement,
@@ -347,7 +350,7 @@ function captureVetDeps(source: VetDeps): VetDeps {
       typeof signer !== "string" ||
       signer.length === 0 ||
       signer.trim() !== signer ||
-      signer.normalize("NFC") !== signer
+      !isNfc(signer)
     ) {
       throw new DacsError("Vet component signer identity is not canonical");
     }
@@ -611,7 +614,7 @@ async function persistFinalizedJson(
 }
 
 function parseCanonicalKeyClaim(value: string): { identifier: string } | null {
-  if (value.normalize("NFC") !== value) return null;
+  if (!isNfc(value)) return null;
   const match = KEY_CLAIM.exec(value);
   if (!match) return null;
   const query = match[2];
@@ -683,7 +686,7 @@ export function selfSignedAssertionAddress(
 }
 
 function claimParts(claim: string): { scheme: string; identifier: string } {
-  if (claim.normalize("NFC") !== claim) {
+  if (!isNfc(claim)) {
     throw new DacsError("Vet subject must be NFC-normalised");
   }
   const colon = claim.indexOf(":");
@@ -1058,7 +1061,6 @@ export interface PartyVetNativeCciTlsnEvidence {
   subject: string;
   claimRef: string;
   jobId: string;
-  sessionNonce: string;
   expectedServer: string;
   bundleHash: string;
   proofHash: string;
@@ -1357,7 +1359,7 @@ function captureNativeCciTlsnInputs(
       sessionNonce.length === 0 ||
       sessionNonce.length > 256 ||
       sessionNonce.trim() !== sessionNonce ||
-      sessionNonce.normalize("NFC") !== sessionNonce ||
+      !isNfc(sessionNonce) ||
       /[\u0000-\u001f\u007f]/.test(sessionNonce) ||
       !isCanonicalDomainHostname(expectedServer) ||
       ages.some((age) =>
@@ -1457,7 +1459,6 @@ export function isPartyVetNativeCciTlsnEvidence(
     "subject",
     "claimRef",
     "jobId",
-    "sessionNonce",
     "expectedServer",
     "bundleHash",
     "proofHash",
@@ -1486,12 +1487,6 @@ export function isPartyVetNativeCciTlsnEvidence(
     typeof value.proofHash === "string" &&
     /^[0-9a-f]{64}$/.test(value.proofHash) &&
     value.claimRef === `cci-tlsn:${value.proofHash}` &&
-    typeof value.sessionNonce === "string" &&
-    value.sessionNonce.length > 0 &&
-    value.sessionNonce.length <= 256 &&
-    value.sessionNonce.trim() === value.sessionNonce &&
-    value.sessionNonce.normalize("NFC") === value.sessionNonce &&
-    !/[\u0000-\u001f\u007f]/.test(value.sessionNonce) &&
     isCanonicalDomainHostname(value.expectedServer) &&
     typeof value.bundleHash === "string" &&
     /^[0-9a-f]{64}$/.test(value.bundleHash) &&
@@ -1509,7 +1504,7 @@ export function isPartyVetNativeCciTlsnEvidence(
     value.authority.length > 0 &&
     Buffer.byteLength(value.authority, "utf8") <= 512 &&
     value.authority.trim() === value.authority &&
-    value.authority.normalize("NFC") === value.authority &&
+    isNfc(value.authority) &&
     !/[\u0000-\u001f\u007f]/.test(value.authority) &&
     (value.nativeEvidenceHash === undefined ||
       (typeof value.nativeEvidenceHash === "string" &&
@@ -2179,7 +2174,7 @@ export function compositeVerificationAddress(
   jobId: string,
   evaluatedParty: string,
 ): string {
-  if (!jobId || !evaluatedParty || evaluatedParty.normalize("NFC") !== evaluatedParty) {
+  if (!jobId || !evaluatedParty || !isNfc(evaluatedParty)) {
     throw new DacsError("composite address requires a job and canonical evaluated party");
   }
   return (
@@ -2374,10 +2369,7 @@ async function runVetStep(
   }
 }
 
-function assertResultBindings(
-  result: VerifyResult,
-  context: VetCheckpointContext,
-): void {
+function assertResultBindings(result: VerifyResult, context: VetCheckpointContext): void {
   if (
     result.scheme !== context.scheme ||
     result.identifier !== context.identifier ||
@@ -2385,7 +2377,7 @@ function assertResultBindings(
     result.method !== context.method ||
     result.signature.algorithm !== context.signer.algorithm ||
     result.signature.signer !== context.signer.signer ||
-    result.fetchedAt > result.verifiedAt
+    !hasValidResultTimeOrder(result)
   ) {
     throw new DacsError("Vet operation contains a mismatched VerifyResult");
   }
@@ -2421,7 +2413,7 @@ function assertRecordBindings(
   };
   const { signature: _signature, ...actualUnsigned } = record;
   if (
-    record.generatedAt < result.verifiedAt ||
+    record.generatedAt < Math.max(result.verifiedAt, result.fetchedAt) ||
     record.signature.algorithm !== context.signer.algorithm ||
     record.signature.signer !== context.signer.signer ||
     !canonicalEqual(actualUnsigned, expectedUnsigned)
@@ -3174,7 +3166,7 @@ export async function vetCore(
             generatedAt: readClock(
               deps.nowMs,
               "composite generatedAt",
-              finalizedResult.result.verifiedAt,
+              Math.max(finalizedResult.result.verifiedAt, finalizedResult.result.fetchedAt),
             ),
           };
           return signComponentArtifact(
@@ -3318,6 +3310,10 @@ async function authenticatePartyComponent<TKey>(
   deps: CapturedPartyVetDeps<TKey>,
   expectedSigner?: Readonly<Pick<ComponentSignature, "algorithm" | "signer">>,
 ): Promise<void> {
+  if (separator === "dacs-composite:v1:" &&
+      !signingBytesFor(artifact, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
+    throw new DacsError("party Vet composite cannot be checked");
+  }
   let verdict: Awaited<ReturnType<typeof verifyComponentSignature<TKey>>>;
   try {
     verdict = await verifyComponentSignature(
@@ -3359,7 +3355,7 @@ function assertPartyResultTime(
   label: string,
 ): void {
   if (
-    result.fetchedAt > result.verifiedAt ||
+    !hasValidResultTimeOrder(result) ||
     result.fetchedAt > now ||
     result.verifiedAt > now ||
     (result.validUntil !== undefined && result.validUntil < result.verifiedAt)
@@ -3573,7 +3569,7 @@ function assertPartyRecordBindings(
   );
   const refs = partyAttemptRefs(finalized, plan);
   const latestResultTime = finalized.reduce(
-    (latest, attempt) => Math.max(latest, attempt.result.verifiedAt),
+    (latest, { result }) => Math.max(latest, result.verifiedAt, result.fetchedAt),
     0,
   );
   const expectedUnsigned: Omit<CompositeVerificationRecord, "signature"> = {
@@ -3925,17 +3921,17 @@ async function partyVetCoreCaptured<TKey>(
   if (new Set(claimRefs).size !== claimRefs.length) {
     throw new DacsError("party Vet IdentityBundle repeats a claim reference");
   }
-  const bundleHash = identityBundleHash(request.identityBundle);
+  const presentation = signingBytesFor(request.identityBundle, "IdentityBundle", isIdentityBundle);
+  if (!presentation.ok) {
+    throw new DacsError("party Vet requires a current IdentityBundle and BundleRequirement");
+  }
   let presentationValid = false;
   try {
     presentationValid = (
       await deps.verifyIdentityPresentation(
         deepFreeze({
           bundle: snapshot(request.identityBundle, "party Vet presentation bundle"),
-          signedBytes: signedBytes(
-            "dacs-bundle-presentation:v1:",
-            bundleHash,
-          ),
+          signedBytes: presentation.value.bytes,
         }),
       )
     ) === true;
@@ -4241,7 +4237,7 @@ async function partyVetCoreCaptured<TKey>(
   if (partyCheckpoint.stage === "planned") {
     const refs = partyAttemptRefs(finalizedAttempts, plan);
     const latestResultTime = finalizedAttempts.reduce(
-      (latest, attempt) => Math.max(latest, attempt.result.verifiedAt),
+      (latest, { result }) => Math.max(latest, result.verifiedAt, result.fetchedAt),
       0,
     );
     const compositeInputHash = exactArtifactHash({
@@ -4287,6 +4283,11 @@ async function partyVetCoreCaptured<TKey>(
             ...(plan.warnings !== undefined ? { warnings: plan.warnings } : {}),
             generatedAt,
           };
+          const { algorithm, signer } = compositeEffectDeps.componentSigner;
+          const signature = { algorithm, signer, value: PLACEHOLDER_SIGNATURE_VALUE };
+          const input = signingBytesFor(unsignedRecord, "CompositeVerificationRecord", (value) =>
+            isRecord(value) && isCompositeVerificationRecord({ ...value, signature }));
+          if (!input.ok) throw new DacsError("party Vet composite draft is malformed");
           return signComponentArtifact(
             snapshot(unsignedRecord, "unsigned party Vet composite"),
             "dacs-composite:v1:",
@@ -4534,7 +4535,7 @@ function nativeCciTlsnEvidenceFromDisposition(
     verification.authority.length === 0 ||
     Buffer.byteLength(verification.authority, "utf8") > 512 ||
     verification.authority.trim() !== verification.authority ||
-    verification.authority.normalize("NFC") !== verification.authority ||
+    !isNfc(verification.authority) ||
     /[\u0000-\u001f\u007f]/.test(verification.authority) ||
     !isRecord(binding) ||
     !hasExactKeys(binding, [
@@ -4591,7 +4592,6 @@ function nativeCciTlsnEvidenceFromDisposition(
     subject: request.evaluatedParty,
     claimRef: expectedRef,
     jobId: request.jobId,
-    sessionNonce: input.sessionNonce,
     expectedServer: input.expectedServer,
     bundleHash: expectedBundleHash,
     proofHash: input.proofHash,
@@ -4622,7 +4622,6 @@ function captureDurableNativeCciTlsnEvidence(
     !isPartyVetNativeCciTlsnEvidence(evidence) ||
     evidence.subject !== request.evaluatedParty ||
     evidence.jobId !== request.jobId ||
-    evidence.sessionNonce !== input.sessionNonce ||
     evidence.expectedServer !== input.expectedServer ||
     evidence.bundleHash !== bundleHash ||
     evidence.proofHash !== input.proofHash ||

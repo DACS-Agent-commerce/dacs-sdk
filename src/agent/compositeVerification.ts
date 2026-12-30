@@ -1,3 +1,4 @@
+import { isNfc } from "../canonical/combining.js";
 import { canonicalize, contentHash, sha256Hex } from "../canonical/index.js";
 import type {
   AttestationAnchor,
@@ -32,8 +33,9 @@ import {
   sameCanonicalClaimIdentity,
   type CanonicalClaimReferenceParts,
 } from "../identity/index.js";
-import { sameParsedClaimIdentity } from "../identity/claimReference.js";
+import { claimIdentityKey, sameParsedClaimIdentity } from "../identity/claimReference.js";
 import { deepFreeze } from "../internal/deepFreeze.js";
+import { signingBytesFor } from "../ingress/v1/signing/record-signing-bytes.js";
 
 /** Exact DACS-1 §6.3.3 subset consumed by DACS-2 §7.7.1 aggregation. */
 export interface CompositeClaimRequirement {
@@ -80,14 +82,16 @@ export interface CompositeVerificationExpectations {
   bundleHash: string;
   /** The hash is recomputed from this complete requirement object. */
   requirement: CompositeBundleRequirement;
+  /** Set only for a session pinned to an authenticated in-code recipe list. */
+  acceptedAnchoring?: "in-code";
   /** Verifier identity required on the composite signature; the signer may add parameters. */
   verifier: string;
   freshness: ExpectedVerifyResult[];
   dealSpecific: ExpectedVerifyResult[];
   /**
-   * PCR-6 companion authority. Required whenever the requirement contains a
-   * presence-only member. `bundle: null` represents a temporarily unavailable
-   * exact bundle and therefore produces an unresolved, never valid, replay.
+   * PCR-6 companion authority. Required for presence-only members and for
+   * empty in-code requirements with a selector or a DID presenter.
+   * A null bundle means the exact bundle is unavailable and replay is unresolved.
    */
   presence?: {
     bundle: IdentityBundle | null;
@@ -623,7 +627,7 @@ function expectedListMatches(
             item.requirement.parameters.verificationMethod !== item.method) ||
           typeof item.identifier !== "string" ||
           item.identifier.length === 0 ||
-          item.identifier.normalize("NFC") !== item.identifier
+          !isNfc(item.identifier)
         ) {
           return false;
         }
@@ -642,6 +646,15 @@ function expectedListMatches(
   );
 }
 
+/** @internal An empty in-code requirement supports neither a selector nor a DID presenter. */
+export function emptyRequirementFails(
+  { acceptedAnchoring, requirement }: Pick<CompositeVerificationExpectations, "acceptedAnchoring" | "requirement">,
+  presenter: string,
+): boolean {
+  return acceptedAnchoring === "in-code" && requirement.required.length === 0 && !requirement.oneOf?.length &&
+    (requirement.primaryClaimSelector !== undefined || parseCanonicalClaimReference(presenter)?.identity.scheme === "did");
+}
+
 function isCompositeVerificationExpectations(
   value: unknown,
 ): value is CompositeVerificationExpectations {
@@ -655,7 +668,9 @@ function isCompositeVerificationExpectations(
       "verifier",
       "freshness",
       "dealSpecific",
-    ], ["presence"]) ||
+    ], ["presence", "acceptedAnchoring"]) ||
+    (value.acceptedAnchoring !== undefined &&
+      (!Object.hasOwn(value, "acceptedAnchoring") || value.acceptedAnchoring !== "in-code")) ||
     typeof value.jobId !== "string" ||
     value.jobId.length === 0 ||
     typeof value.evaluatedParty !== "string" ||
@@ -695,7 +710,7 @@ function isCompositeVerificationExpectations(
         !isScheme(item.scheme) ||
         typeof item.identifier !== "string" ||
         item.identifier.length === 0 ||
-        item.identifier.normalize("NFC") !== item.identifier ||
+        !isNfc(item.identifier) ||
         !METHODS.includes(item.method as VerificationMethodKind) ||
         !isClaimRequirement(item.requirement) ||
         item.requirement.verificationRequired !== true ||
@@ -725,6 +740,13 @@ function addSeconds(timestamp: number, seconds: number): number | null {
   return Number.isSafeInteger(result) ? result : null;
 }
 
+/** @internal DGCR-4 dates the inclusion, which can precede the query. */
+export function hasValidResultTimeOrder(result: Readonly<VerifyResult>): boolean {
+  return result.method === "demos-gcr-domain"
+    ? result.verifiedAt <= result.fetchedAt
+    : result.fetchedAt <= result.verifiedAt;
+}
+
 function validateResultTime(
   result: Readonly<VerifyResult>,
   expected: Readonly<ExpectedVerifyResult>,
@@ -732,20 +754,10 @@ function validateResultTime(
   now: number,
   includeRequirementMaxAge = true,
 ): StrictCompositeVerification | null {
-  if (
-    result.method !== "demos-gcr-domain" &&
-    result.fetchedAt > result.verifiedAt
-  ) {
-    return invalid("verify-result-time", "fetchedAt exceeds verifiedAt");
-  }
-  if (
-    result.method === "demos-gcr-domain" &&
-    result.verifiedAt > result.fetchedAt
-  ) {
-    return invalid(
-      "verify-result-time",
-      "persistent GCR verifiedAt exceeds query time",
-    );
+  if (!hasValidResultTimeOrder(result)) {
+    return invalid("verify-result-time", result.method === "demos-gcr-domain"
+      ? "persistent GCR verifiedAt exceeds query time"
+      : "fetchedAt exceeds verifiedAt");
   }
   if (result.fetchedAt > now) {
     return invalid("verify-result-time", "fetchedAt is in the future");
@@ -778,12 +790,9 @@ function validateResultTime(
     );
   }
 
-  let expiry = result.validUntil;
-  if (expiry === undefined) {
-    expiry = addSeconds(result.verifiedAt, recipe.defaultMaxAgeSec) ?? undefined;
-    if (expiry === undefined) {
-      return invalid("verify-result-time", "default freshness window overflows");
-    }
+  let expiry = result.validUntil ?? addSeconds(result.verifiedAt, recipe.defaultMaxAgeSec);
+  if (expiry === null) {
+    return invalid("verify-result-time", "default freshness window overflows");
   }
   if (includeRequirementMaxAge && expected.requirement.maxAge !== undefined) {
     const listingExpiry = addSeconds(result.verifiedAt, expected.requirement.maxAge);
@@ -936,6 +945,11 @@ export interface PresenceAwareAggregationInput {
   presentedClaimControlled?: boolean;
 }
 
+function claimsOfPresenter(bundle: Readonly<IdentityBundle>) {
+  const presenter = claimIdentityKey(bundle.presentedBy);
+  return bundle.claims.filter((claim) => presenter !== null && claimIdentityKey(claim.ref) === presenter);
+}
+
 /** Pure PCR-1..PCR-6 mixed-mode decision after signatures/refs are authenticated. */
 export function aggregatePresenceAwareCompositeVerification(
   input: Readonly<PresenceAwareAggregationInput>,
@@ -962,9 +976,7 @@ export function aggregatePresenceAwareCompositeVerification(
   const selector = input.requirement.primaryClaimSelector;
   if (selector === undefined) return decision;
   const parsedPresented = parseCanonicalClaimReference(input.bundle.presentedBy);
-  const presentedMatches = input.bundle.claims.filter((claim) =>
-    sameParsedClaimIdentity(parseCanonicalClaimReference(claim.ref), parsedPresented)
-  );
+  const presentedMatches = claimsOfPresenter(input.bundle);
   if (
     !parsedPresented ||
     parsedPresented.identity.scheme !== selector ||
@@ -1106,9 +1118,7 @@ async function exactPresenceSelectorAuthorized<TKey>(
   if (selector === undefined) return true;
   const parsedPresented = parseCanonicalClaimReference(bundle.presentedBy);
   if (!parsedPresented || parsedPresented.identity.scheme !== selector) return false;
-  const presentedMatches = bundle.claims.filter((claim) =>
-    sameParsedClaimIdentity(parseCanonicalClaimReference(claim.ref), parsedPresented)
-  );
+  const presentedMatches = claimsOfPresenter(bundle);
   if (presentedMatches.length !== 1) return false;
   const presented = presentedMatches[0]!;
   let controlled = parsedPresented.identity.scheme === "key";
@@ -1487,6 +1497,7 @@ async function qualifyResolvedMember<TKey>(
   expected: Readonly<ExpectedVerifyResult>,
   deps: VerifyCompositeVerificationDeps<TKey>,
   sharedProjection: boolean,
+  failedAt: number | undefined,
 ): Promise<VerificationDecision | StrictCompositeVerification | null> {
   const verificationInput = (): VerifyAuthorityAttestationInput => ({
     result: deepFreeze(structuredClone(resolved.result)),
@@ -1499,6 +1510,10 @@ async function qualifyResolvedMember<TKey>(
           value: deepFreeze(structuredClone(resolved.content.value)),
         },
   });
+  const timeFailure = failedAt === undefined ? null
+    : validateResultTime(resolved.result, expected, resolved.recipe, failedAt);
+  const stale = timeFailure?.status === "invalid" && timeFailure.code === "verify-result-stale";
+  if (timeFailure && !stale) return timeFailure;
   if (
     expected.requirement.recipeVersion === undefined &&
     deps.isImplicitRecipeVersionSelected
@@ -1511,6 +1526,7 @@ async function qualifyResolvedMember<TKey>(
       return unresolved("recipe-resolution", String(error));
     }
   }
+  if (stale) return null;
   if (
     resolved.effectiveDecision !== "pass" ||
     expected.requirement.parameters === undefined
@@ -1579,7 +1595,9 @@ export async function verifyCompositeVerificationRecord<TKey>(
     ...expectedSnapshot.requirement.required,
     ...(expectedSnapshot.requirement.oneOf ?? []).flat(),
   ].filter((member) => member.verificationRequired === false);
-  if (presenceMembers.length > 0) {
+  const checkPresence = presenceMembers.length > 0 ||
+    emptyRequirementFails(expectedSnapshot, expectedSnapshot.evaluatedParty);
+  if (checkPresence) {
     if (expectedSnapshot.presence === undefined) {
       return invalid("expectation-shape", "presence authority is required");
     }
@@ -1649,6 +1667,9 @@ export async function verifyCompositeVerificationRecord<TKey>(
     );
   }
 
+  if (!signingBytesFor(record, "CompositeVerificationRecord", isCompositeVerificationRecord).ok) {
+    return invalid("record-shape");
+  }
   const recordSignature = await verifyComponentSignature(
     record as unknown as Record<string, unknown>,
     "dacs-composite:v1:",
@@ -1664,7 +1685,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
   }
 
   let presenceBundle: IdentityBundle | null = null;
-  if (presenceMembers.length > 0) {
+  if (checkPresence) {
     const presence = expectedSnapshot.presence!;
     if (!capturedDeps.isSessionRecipeRegistrySnapshotAuthenticated) {
       return invalid("recipe-registry", "registry authentication is unavailable");
@@ -1828,13 +1849,16 @@ export async function verifyCompositeVerificationRecord<TKey>(
     });
   }
 
-  for (const entry of [...resolvedFreshness, ...resolvedDealSpecific]) {
+  const failed = record.overallDecision === "fail";
+  const resolved = [...resolvedFreshness, ...resolvedDealSpecific];
+  for (const entry of resolved) {
     for (const memberExpected of entry.members) {
       const decision = await qualifyResolvedMember(
         entry.resolution,
         memberExpected,
         capturedDeps,
         entry.members.length > 1,
+        failed ? record.generatedAt : undefined,
       );
       if (decision === null) continue;
       if (typeof decision !== "string") return decision;
@@ -1862,7 +1886,7 @@ export async function verifyCompositeVerificationRecord<TKey>(
       "acceptance clock must return a non-negative safe integer",
     );
   }
-  for (const entry of [...resolvedFreshness, ...resolvedDealSpecific]) {
+  for (const entry of failed ? [] : resolved) {
     const timeFailure = validateResultTime(
       entry.resolution.result,
       entry.expected,
@@ -1872,14 +1896,15 @@ export async function verifyCompositeVerificationRecord<TKey>(
     );
     if (timeFailure) return timeFailure;
   }
+  const applicable: MixedVerificationEntry[] = [];
   for (const entry of mixedEntries) {
     const maxAge = entry.expected?.requirement.maxAge;
-    if (entry.result === undefined || maxAge === undefined) continue;
-    const expiry = addSeconds(entry.result.verifiedAt, maxAge);
-    if (expiry === null) {
-      return invalid("verify-result-time", "listing freshness window overflows");
+    if (!failed && entry.result && maxAge !== undefined) {
+      const expiry = addSeconds(entry.result.verifiedAt, maxAge);
+      if (expiry === null) return invalid("verify-result-time", "listing freshness window overflows");
+      if (acceptanceTime > expiry) continue;
     }
-    if (acceptanceTime > expiry) entry.effectiveDecision = "fail";
+    applicable.push(entry);
   }
   const latestResultTime = Math.max(
     0,
@@ -1904,26 +1929,24 @@ export async function verifyCompositeVerificationRecord<TKey>(
   const classifyPresence = createPresenceClassifier();
   if (presenceBundle) {
     for (const member of presenceMembers) {
-      mixedEntries.push({
+      applicable.push({
         requirement: member,
         effectiveDecision: classifyPresence(presenceBundle, member, acceptanceTime),
       });
     }
   }
-  let aggregated = aggregateBoundCompositeVerification(
-    mixedEntries,
-    expectedSnapshot.requirement,
-  );
+  let aggregated = aggregateBoundCompositeVerification(applicable, expectedSnapshot.requirement);
   if (
     presenceBundle &&
-    !(await exactPresenceSelectorAuthorized(
-      presenceBundle,
-      expectedSnapshot.requirement,
-      mixedEntries,
-      acceptanceTime,
-      classifyPresence,
-      capturedDeps,
-    ))
+    (emptyRequirementFails(expectedSnapshot, presenceBundle.presentedBy) ||
+      !(await exactPresenceSelectorAuthorized(
+        presenceBundle,
+        expectedSnapshot.requirement,
+        applicable,
+        acceptanceTime,
+        classifyPresence,
+        capturedDeps,
+      )))
   ) {
     aggregated = "fail";
   }
