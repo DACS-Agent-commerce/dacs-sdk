@@ -206,7 +206,7 @@ test('a failed fork read, a fee fallback and a gas-edit error during signing wri
   assert.match(gasEdit.createError, /Error creating gas edit/);
 });
 
-function hookHarness(t, targets, reviewed) {
+function hookHarness(t, targets) {
   const hooks = import(hooksUrl);
   const { port1, port2 } = new MessageChannel();
   t.after(() => { port1.close(); port2.close(); });
@@ -215,7 +215,7 @@ function hookHarness(t, targets, reviewed) {
     const { load: loadHook } = await hooks;
     return loadHook(url, {}, async () => ({ format: 'module', source: text === null ? null : Buffer.from(text) }));
   };
-  const start = async () => (await hooks).initialize({ port: port2, targets, ...(reviewed ? { reviewed } : {}) });
+  const start = async extra => (await hooks).initialize({ port: port2, targets, ...extra });
   return { start, load, ping };
 }
 
@@ -252,6 +252,7 @@ test("each target's source digest and listed statements match a reviewed entry, 
 });
 
 test('an unreviewed source digest, or a reviewed digest whose listed line differs, refuses node_wallet_sdk_unreviewed and loads nothing', async t => {
+  const { transformReviewedSource } = await import(hooksUrl);
   const source = 'first();\nconsole.log("noise");\nlast();\n';
   const output = 'first();\n;\nlast();\n';
   const url = 'file:///fixture/target.js';
@@ -264,16 +265,15 @@ test('an unreviewed source digest, or a reviewed digest whose listed line differ
     'a target with no reviewed entries': { text: source, table: [] },
   };
   for (const [name, { text, table }] of Object.entries(cases)) {
-    const harness = hookHarness(t, [url], { 'target.js': table });
-    await harness.start();
-    await assert.rejects(harness.load(url, text), error => error.code === UNREVIEWED, name);
-    assert.deepEqual(await harness.ping(), [], `${name}: nothing was transformed`);
+    assert.throws(() => transformReviewedSource(url, Buffer.from(text), { 'target.js': table }), error => error.code === UNREVIEWED, name);
   }
-  const harness = hookHarness(t, [url], { 'target.js': [entry()] });
-  await harness.start();
+  assert.equal(transformReviewedSource(url, Buffer.from(source), { 'target.js': [entry()] }), output, 'the reviewed shape itself is accepted');
+  // The registered hook takes no table: a passed one is ignored, so the same source stays unreviewed.
+  const harness = hookHarness(t, [url]);
+  await harness.start({ reviewed: { 'target.js': [entry()] } });
+  await assert.rejects(harness.load(url, source), { code: UNREVIEWED });
   await assert.rejects(harness.load(url, null), { code: UNREVIEWED, message: `${url}: no source to review` });
-  assert.deepEqual(await harness.ping(), [], 'a target without a source is not transformed');
-  assert.equal(String((await harness.load(url, source)).source), output, 'the reviewed shape itself is accepted');
+  assert.deepEqual(await harness.ping(), [], 'a refused target is not reported as transformed');
 
   const tree = copyDemosdkTree(t);
   const refused = child(t, REPORT + `

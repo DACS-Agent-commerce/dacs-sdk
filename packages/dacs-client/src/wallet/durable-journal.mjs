@@ -18,8 +18,10 @@
 // from time; a row nothing proves gone stays busy until an operator explicitly
 // removes it. Lane records are never deleted, so an issued/unknown stage keeps
 // fencing even after a lock row is reclaimed or explicitly removed.
-// Lock order wherever more than one is needed: the actor's connection fence, then
-// the wallet lane, then the per-address claim and refusal keys.
+// Lock order among these three wherever more than one is needed: the actor's
+// connection fence, then the wallet lane, then the per-address claim and refusal
+// keys. A native transport's source-read lock (devnet/source-read/<bindingId>) is
+// outside that order: it is taken first, and the connection fence inside it.
 import { pathToFileURL } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { AsyncLocalStorage } from 'node:async_hooks';
