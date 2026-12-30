@@ -1392,10 +1392,11 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
     if (hash) {
       try {
         observation = await raceWithDeadline(async options => {
-          await assertBoundDomain(operation, options);
-          options.signal.throwIfAborted();
+          // The reader first: a chain without one is a configuration fault, which an unreachable node must not hide.
           const observe = chain.observePassiveTransfer;
           if (typeof observe !== 'function') throw new OperationError('passive_reader_unavailable', 'diagnostics require a passive chain reader');
+          await assertBoundDomain(operation, options);
+          options.signal.throwIfAborted();
           const value = await observe.call(chain, hash, { ...options, allowUnretained: !usesNativeAgreementPayment(operation) });
           options.signal.throwIfAborted();
           // Retain only bounded primitive contract fields. Never traverse or
@@ -1406,10 +1407,10 @@ export function createPurchaseService({ db, config, ops, coordinates, accounts, 
             const field = value[key];
             if (field === undefined) continue;
             if ((!['string', 'number', 'boolean'].includes(typeof field) && field !== null)
-              || (typeof field === 'string' && field.length > (key === 'reason' ? 240 : 1024))) {
+              || (typeof field === 'string' && key !== 'reason' && field.length > 1024)) {
               return { status: 'malformed', reason: 'host observation field exceeds its bounded primitive contract' };
             }
-            projected[key] = field;
+            projected[key] = key === 'reason' && typeof field === 'string' ? field.slice(0, 240) : field;
           }
           return transferObservationRecord(projected, hash);
         }, { timeoutMs: chainReadTimeoutMs, signal });
