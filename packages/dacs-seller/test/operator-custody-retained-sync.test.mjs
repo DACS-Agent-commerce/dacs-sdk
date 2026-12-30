@@ -172,3 +172,18 @@ for (const [name, access] of [['wallets', run => run.custody.bootstrapTestWallet
     assert.ok(run.state.events.includes(`sync ${higher}`));
   });
 }
+
+test('an oversized operator secret is refused before it is read or synced', async (t) => {
+  const { secret, state, directory } = await fixture(t);
+  const path = join(directory, SECRET), limit = 64 * 1024;
+  await secret();
+  const record = await readFile(path, 'utf8');
+  await writeFile(path, record.padEnd(limit, ' '));
+  assert.equal(typeof await secret(), 'string', 'a record at the limit is accepted');
+  const content = record.padEnd(limit + 1, ' ');
+  await writeFile(path, content);
+  state.events.length = 0;
+  await assert.rejects(secret(), /operator secret record is larger than 65536 bytes/);
+  assert.equal(state.events.some((event) => event === `sync ${path}`), false);
+  assert.equal(await readFile(path, 'utf8'), content);
+});

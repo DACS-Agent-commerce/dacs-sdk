@@ -159,3 +159,14 @@ test('retaining the same context again succeeds when it holds a value JSON store
   assert.deepEqual(store.context(), { admittedAt: '1970-01-01T00:00:00.000Z' });
   assert.throws(() => store.retainContext({ admittedAt: new Date(1) }), e => e.code === 'seller_state_context_conflict'); store.close();
 });
+test('a context that is not an object is refused, and leaves the first real context to be kept', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'TEST-durable-context-')); t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = await createSellerDurableState({ dir, integritySigner: { claim: seller.claim, sign: seller.signBytes }, listingPin: { contentHash: 'a'.repeat(64) } });
+  for (const value of [null, undefined, 'TEST', 7, true, ['TEST'], () => {}, { TEST: 1n }, { toJSON: () => null }]) {
+    assert.throws(() => store.retainContext(value), e => e.code === 'seller_state_context_invalid');
+    assert.equal(store.context(), null);
+  }
+  store.retainContext({ TEST: 'kept' });
+  assert.throws(() => store.retainContext(null), e => e.code === 'seller_state_context_invalid');
+  assert.deepEqual(store.context(), { TEST: 'kept' }); store.close();
+});

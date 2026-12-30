@@ -43,7 +43,7 @@ import { deliverySweep } from '../devnet-demo/delivery-sweep.mjs';
 import { unsignedDeliveryEvidence } from './delivery-evidence-retry.mjs';
 import { readRetainedBounded, readFailureCode } from './bounded-reads.mjs';
 import { listingRevocationProblem, sessionAdmissionConfig, sessionAdmissionProblem, readAdmissionCapability, vetAnchorReceiptProblem, vetRecordProblem, SELLER_PROFILE } from './session-admission.mjs';
-import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, fixtureTxRef, canonicalSignature } from './fixture-anchors.mjs';
+import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, writeFixtureAnchor, fixtureTxRef, canonicalSignature } from './fixture-anchors.mjs';
 import { createSellerDurableState } from './seller-durable-state.mjs';
 import { agentEffectOperation, createAgentEffectSigner } from './agent-effect-signer.mjs';
 import { COSIGNATURE_ANSWER, createCosignatureAnswer } from './cosignature-answer.mjs';
@@ -195,6 +195,7 @@ const sellerReceiptOf = (agreement, ceilings) => ({ agreementHash: contentHash(a
  * Throws SellerAgentError for a malformed job or mismatched Listing. */
 export function buildReport({ agreement, listing, settlementId }) {
   if (!isCanonicalJobId(agreement?.jobId)) throw new SellerAgentError('job_invalid', 'jobId is not canonical');
+  readAgreement(agreementTerms, agreement);
   // The Agreement's pin names the Listing three ways; the report prints its ID and version, so all must match.
   const pinned = agreement.listingRef;
   if (!isListing(listing) || contentHash(listing) !== pinned?.contentHash
@@ -206,8 +207,8 @@ export function buildReport({ agreement, listing, settlementId }) {
     reportVersion: '1',
     kind: 'dacs-chatgpt-plugin/fixture-test-report',
     jobId: agreement.jobId,
-    agreementHash: contentHash(agreement),
-    listing: { ...agreement.listingRef },
+    agreementHash: readAgreement(contentHash, agreement),
+    listing: terms.listing,
     title: listing.offering.title,
     settlementId,
     body: [
@@ -216,6 +217,12 @@ export function buildReport({ agreement, listing, settlementId }) {
       'SIMULATED offline fixture content; not a real market report.',
     ],
   };
+}
+
+// `read(agreement)`, refusing an Agreement it cannot read (a missing term, no content hash) as `agreement_invalid` with the cause.
+function readAgreement(read, agreement) {
+  try { return read(agreement); }
+  catch (cause) { throw new SellerAgentError('agreement_invalid', 'the Agreement is malformed', 422, { cause }); }
 }
 
 // The substrate is chosen once, never by fallback. `agreementAnchor` and
@@ -254,8 +261,10 @@ export function buildReport({ agreement, listing, settlementId }) {
 // when the seller durably admitted exactly that context request for the job.
 // What the agent needs of the kit's one challenge ledger (the transport store's `challenges`).
 const CHALLENGE_LEDGER_METHODS = Object.freeze(['retained', 'jobBinding']);
-export async function createSellerAgent({ effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null }) {
+export async function createSellerAgent(options) {
+  // Before the options are read, so a call without any is refused by the guard too.
   assertKitOperationAdmitted('createSellerAgent');
+  let { effectSigner, integritySigner, readOnlyAnswerSigner, effectBoundary, listing, anchors, observeDemosTransfer, afterPaymentObservation = null, now = () => Date.now(), durableDirectory, agreementAnchor = null, nativePaymentEvidence = null, demDeliveryContext = null, nativeDemDelivery = null, nativeArtifactAnchor = null, deliverableProducer = null, deliverySchemaVerifier = null, maxJobs = DEFAULT_SELLER_MAX_JOBS, jobSlotReleased, deliveryEvidenceEnabled = false, buyerAccess = null, readIssued = null, vetMode: vetModeOption, commitOnSignature = false, signatureBuyer = null, signatureCommitmentReady = null, contextRequest = null, closedBootstrapGate = null, railAuthority = null, sessionAdmission = null, challengeLedger = null, reconcilePaymentEvidence = null, resumeDeliverableCreate = null, simulatedFixture = false, receiptFeeCeilings = null } = options;
   const network = rememberNetwork();
   if (!Number.isSafeInteger(maxJobs) || maxJobs < 1) throw new TypeError('maxJobs must be a positive safe integer');
   commitOnSignature = commitOnSignatureConfig(commitOnSignature);
@@ -1658,7 +1667,7 @@ export async function createSellerAgent({ effectSigner, integritySigner, readOnl
     const creditHeld = () => { if(artifact.jobId)assertSettlementCredit(artifact.jobId); };
     const writeSignature = await sign(Buffer.from(anchorWriteMessage(logicalAddress, contentHash(artifact)), 'utf8'), { jobId: artifact.jobId, recheck: creditHeld });
     const authorize = () => { creditHeld(); return signAnchorWrite(() => writeSignature, logicalAddress, contentHash(artifact)); };
-    const receipt = durable ? await durable.anchor({ jobId: artifact.jobId, logicalAddress, artifact, anchors, authorize }) : await anchors.write({ logicalAddress, artifact, writer: claim, writerSignature: authorize() });
+    const receipt = durable ? await durable.anchor({ jobId: artifact.jobId, logicalAddress, artifact, anchors, authorize }) : await writeFixtureAnchor(anchors, { logicalAddress, artifact, writer: claim, writerSignature: authorize() });
     return { ref: fixtureRef(logicalAddress, contentHash(artifact)), receipt };
   }
 

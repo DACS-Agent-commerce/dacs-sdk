@@ -2717,7 +2717,7 @@ test('a replaced wallet-journal file never signs a second evidence CREATE for an
   for (const claim of [1, 2]) {
     const held = await p.claim(tx);
     assert.ok(['held','payment-evidenced'].includes(held.status),shown(held));
-    assert.equal((held.anchorError ?? held.reconcileError)?.code, 'wallet_journal_changed', shown(held));
+    assert.equal(held.anchorError?.code, 'wallet_journal_changed', shown(held));
   }
   // The original bytes can still land after the journal file was replaced.
   w.node.rebroadcast(w.signedCreate(address).hash);

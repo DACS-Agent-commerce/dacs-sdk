@@ -1,5 +1,5 @@
 import { canonicalize, contentHash, identityBundleHash, paymentEvidenceAddress, sameCanonicalClaimIdentity, sha256Hex, verifySellerPaymentIntake, verifySettlementEvidence } from '@kynesyslabs/dacs';
-import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord } from './fixture-anchors.mjs';
+import { anchorWriteMessage, fixtureRef, signAnchorWrite, verifyFixtureRecord, writeFixtureAnchor } from './fixture-anchors.mjs';
 import { readAdmissionCapability } from './session-admission.mjs';
 import { observedTransferMatches } from './native-payment-evidence-consumer.mjs';
 import { agreementTerms, deliverableAddress, deliveryEvidenceAddress, DEM_RAIL_DEFINITION, ed25519Deps, RAIL_REGISTRY_VERSION, verifyDelivery, verifyPaymentEvidence } from './purchase-protocol.mjs';
@@ -70,7 +70,7 @@ export function createFixtureSettlement({ listing, validation, sellerBundle, cla
             await durable.anchor({ jobId, logicalAddress: address, artifact, anchors, authorize });
         else {
             intents.add(address);
-            await anchors.write({ logicalAddress: address, artifact, writer: claim, writerSignature: authorize() });
+            await writeFixtureAnchor(anchors, { logicalAddress: address, artifact, writer: claim, writerSignature: authorize() });
         }
         const record = await read(address);
         if (record?.status !== 'present' || !same(record.artifact, artifact) || verifyFixtureRecord(record, { logicalAddress: address, expectedWriter: claim }) !== 'valid')

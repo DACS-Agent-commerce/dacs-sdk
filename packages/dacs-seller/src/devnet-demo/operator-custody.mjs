@@ -311,8 +311,11 @@ export async function openTestWalletCustody({directory,role,publicOrigin,transac
 // Returns the stored cookie key once its file is synced, or null when there is no secret file yet.
 async function readOperatorSecret(path){
   let cookieKey;
-  try{await exactPrivateFile(path);const value=JSON.parse(await readFile(path,'utf8'));if(value?.format!==SECRET_FORMAT||typeof value.cookieKey!=='string'||value.cookieKey.length<43)throw new Error('operator secret record is malformed');cookieKey=value.cookieKey;}
-  catch(error){if(error.code!=='ENOENT')throw error;return null;}
+  try{
+    const info=await exactPrivateFile(path);
+    if(info.size>MAX_CUSTODY_RECORD_BYTES)throw new Error(`the operator secret record is larger than ${MAX_CUSTODY_RECORD_BYTES} bytes`);
+    const value=JSON.parse(await readFile(path,'utf8'));if(value?.format!==SECRET_FORMAT||typeof value.cookieKey!=='string'||value.cookieKey.length<43)throw new Error('operator secret record is malformed');cookieKey=value.cookieKey;
+  }catch(error){if(error.code!=='ENOENT')throw error;return null;}
   await syncFile(path);
   return cookieKey;
 }
@@ -324,7 +327,7 @@ async function readOperatorSecret(path){
  * containing-parent opens and syncs must also succeed before credential access.
  * A stored file, including one another writer published first, is validated and
  * then synced before its key is returned; a failed sync throws.
- * Throws when the stored record is not private or is malformed.
+ * Throws when the stored record is not private, is larger than a custody record may be, or is malformed.
  */
 export async function ensureOperatorSecret({directory}){
   directory=await privateDirectory(directory);const path=join(directory,'app-secret.json');

@@ -69,6 +69,22 @@ export function fixtureTxRef(receipt) {
 }
 
 
+const FIXTURE_WRITE_TIMEOUT_MS = 10_000;
+/** One fixture write with a deadline, for a seller without durable state (its durable state bounds its own).
+ * A write with no answer in time throws a TimeoutError: like any failed write its outcome is unknown, so only a readback settles it. */
+export async function writeFixtureAnchor(anchors, request) {
+  const controller = new AbortController();
+  let timer;
+  const deadline = new Promise((_, reject) => { timer = setTimeout(() => {
+    const cause = new DOMException('fixture anchor write timed out', 'TimeoutError');
+    controller.abort(cause);
+    reject(cause);
+  }, FIXTURE_WRITE_TIMEOUT_MS); });
+  try {
+    return await Promise.race([Promise.resolve().then(() => anchors.write({ ...request, signal: controller.signal, timeoutMs: FIXTURE_WRITE_TIMEOUT_MS })), deadline]);
+  } finally { clearTimeout(timer); }
+}
+
 // Local signer helper: a writer authorization from raw signing bytes, in the
 // wallet's 0x-hex form (unambiguous for every signature decoder here).
 export function signAnchorWrite(signBytes, logicalAddress, hash) {
