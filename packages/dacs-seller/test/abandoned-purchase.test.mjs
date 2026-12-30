@@ -7,7 +7,7 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { DACS_SELLER_HTTP_PATHS } from '@kynesyslabs/dacs/wire';
-import { ABANDONED_PURCHASE_MS, createAbandonedPurchaseState } from '../src/dacs/abandoned-purchase.mjs';
+import { ABANDONED_PURCHASE_MS, createAbandonedPurchaseState, operationStateForAbandonment } from '../src/dacs/abandoned-purchase.mjs';
 import { createPurchaseCapacity } from '../src/dacs/seller-purchase-capacity.mjs';
 import { createSellerTransportStore, sellerStoreInternals } from '../src/dacs/seller-transport-auth.mjs';
 import { JOB, buyer, seller } from './helpers/protocol-fixture.mjs';
@@ -264,6 +264,20 @@ test('a known order stays open when a purchase operation has no recognised state
     for (const state of [undefined, null, 'unknown', '']) {
       const operationState = ({ path }) => (path === route ? state : 'none');
       assert.equal(read({ operationState, clock: LONG_AFTER }), null, `${route} ${String(state)}`);
+    }
+  }
+});
+
+test('a final wire payment blocks abandonment even if the known order lost its payment record', () => {
+  for (const clock of [AGREEMENT_DEADLINE, LONG_AFTER]) {
+    for (const state of ['ended', 'completed']) {
+      const view = saved => ({ path }) => operationStateForAbandonment(path, {
+        state: path === payments ? state : 'completed',
+        closed: saved && [commitments, commitmentSignature].includes(path),
+      });
+      assert.equal(read({ operationState: view(false), clock }), null, 'neither commitment has saved closure');
+      const operationState = view(true);
+      assert.equal(read({ operationState, clock }), state === 'ended' ? 'aborted-by-self' : null, state);
     }
   }
 });

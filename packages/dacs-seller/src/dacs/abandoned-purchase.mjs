@@ -1,3 +1,4 @@
+import { types } from "node:util";
 // Without an operator session reader, the host can reclaim a purchase an hour after admission
 // and after any Agreement deadline for an unpaid purchase. A paid order needs a final answer or saved proof of delivery.
 // A lapsed commitment or signature attempt counts as ended only with proof that the commitment ended.
@@ -26,6 +27,69 @@ const answeredState = (path) => ([commitments, commitmentSignature].includes(pat
  * co-signature and payment) are all known to have stored no answer. An answered commitment step counts only as `'closed'`, never as
  * `'completed'`. Synchronous and read only; an error of a reader is thrown, and it proves nothing.
  */
+export function operationStateForAbandonment(path, operation) {
+  if (operation.closed === true) return 'closed';
+  if (path === payments && operation.state === 'completed') return null;
+  return operation.state;
+}
+
+/** A stored answer needs an order whose commitment and payment records can be checked. */
+export function purchaseStepsEnded(operationState, jobId, known) {
+  return [proposals, commitments, commitmentSignature, payments].every(path => {
+    const state = operationState({ jobId, path });
+    return state === 'none' || state === 'ended' || (known === true && state === answeredState(path));
+  });
+}
+
+function paymentFlags(state) {
+  if (types.isProxy(state)) return null;
+  if (types.isPromise(state)) { void state.catch(() => {}); return null; }
+  if (state === null || typeof state !== 'object' || ![null, Object.prototype].includes(Object.getPrototypeOf(state)) || Reflect.ownKeys(state).length !== 2) return null;
+  const flags = Object.getOwnPropertyDescriptors(state);
+  return ['started', 'paid'].every(name => flags[name]?.enumerable === true && typeof flags[name].value === 'boolean') ? flags : null;
+}
+
+/** Only two explicit false flags prove absence of payment work. */
+export function statesUnpaid(state) {
+  const flags = paymentFlags(state);
+  return flags?.started.value === false && flags.paid.value === false;
+}
+
+/** Keep delivery, nonpayment and unfinished work distinct. An unreadable or outstanding payment blocks both returns. */
+export function createOrderProof({ sellerOf, hasPurchaseEffect, ledgerEnded, wireOperationView, retainsCommitmentWork, holdsPayment, retainsOrder, readPaymentState }) {
+  return (jobId, mayBeUnpaid, { requireJournal = false } = {}) => {
+    try {
+      const flags = readPaymentState && paymentFlags(readPaymentState(jobId));
+      if (readPaymentState && !flags) return null;
+      const seller = sellerOf(jobId);
+      const view = path => wireOperationView({ jobId, seller, path });
+      const payment = view(payments);
+      if (payment?.state === 'completed') return payment.delivered === true ? { payment } : null;
+      if (payment !== null && !['none', 'ended'].includes(payment?.state)) return null;
+      if (payment?.delivered === true) return { payment };
+      if (!mayBeUnpaid || flags?.paid.value || (payment?.delivered !== undefined && payment.delivered !== false)) return null;
+      const held = holdsPayment ? holdsPayment(jobId) : flags?.paid.value;
+      // Finalisation can return units even when commitment work keeps the order open.
+      // Without either payment reader, an ended attempt says nothing about payment.
+      if (held !== false) return null;
+      if (flags?.started.value || hasPurchaseEffect(jobId)) return { unpaid: false };
+      const known = retainsOrder?.(jobId) === true;
+      const readers = {
+        retainsCommitmentWork: retainsCommitmentWork ?? (() => flags?.started.value),
+        holdsPayment: () => held,
+        retainsOrder: () => known,
+      };
+      if (payment === null) {
+        if (requireJournal) return null;
+        if (![proposals, commitments, commitmentSignature].every(path => view(path) === null)) return null;
+        return { unpaid: ledgerEnded(jobId, known) && readers.retainsCommitmentWork(jobId) === false && readers.holdsPayment(jobId) === false };
+      }
+      return { unpaid: provenUnpaid(jobId, { ...readers, operationState: ({ path }) => (path === payments ? payment : view(path))?.state }) };
+    } catch { return null; }
+  };
+}
+
+
 export function provenUnpaid(jobId, { operationState, retainsCommitmentWork, holdsPayment, retainsOrder }) {
   if (retainsCommitmentWork(jobId) !== false || holdsPayment(jobId) !== false) return false;
   const known = retainsOrder(jobId) === true;

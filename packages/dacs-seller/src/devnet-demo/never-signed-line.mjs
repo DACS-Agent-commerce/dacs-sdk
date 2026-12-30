@@ -477,6 +477,15 @@ export async function closedCommitmentProof({ chain, pins, address, tx, referenc
   const observeBlock = listingObserver(hash, onListing ?? (timeoutJournal && (point => { observed ??= point; })));
   const pending = onListing && new Set();
   const reads = chainReads(chain, { pins, address, signal, unpaid: Boolean(unpaid), observeBlock, pending });
+  if (unpaid?.observeBuild) {
+    const { onKnownBuild } = reads;
+    reads.onKnownBuild = async connection => {
+      let build;
+      try { build = await onKnownBuild(connection); }
+      finally { if (!signal.aborted) unpaid.observeBuild(build); }
+      return build;
+    };
+  }
   const create = content.data[1];
   let head;
   // The head sampled after the mark may already have existed when the send ended.

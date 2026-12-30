@@ -70,6 +70,7 @@ export const SPLIT_FILES = { seller: ["seller-delivery-resume.test.mjs", "seller
 //   A split file has no whole-file weight; its tests are in TEST_WEIGHTS.
 export const WEIGHTS = {
   seller: {
+    "abandoned-purchase-two-sided.test.mjs": 1,
     "abandoned-purchase.test.mjs": 1,
     "admission-docs.test.mjs": 0.5,
     "agent-construction.test.mjs": 5.9,

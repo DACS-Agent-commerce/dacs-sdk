@@ -5,12 +5,11 @@
 // a missing or conflicting binding leaves the host not ready. An indexed, retired job with unreadable requests is held separately.
 import { DACS_SELLER_HTTP_PATHS as PATHS, listWireNonceKeys, wireOperationId } from '@kynesyslabs/dacs/wire';
 import { bindReconciledJournal } from './unstarted-reservations.mjs';
-import { lineRequests } from './unpaid-order-line.mjs';
+import { retiredReports, lineRequests, UNPAID_ROUTES } from './unpaid-order-line.mjs';
 import { ownsPurchaseCapacity } from './seller-purchase-capacity.mjs';
 import { storedCause } from './seller-admission-transaction.mjs';
 import { sellerStoreInternals } from './seller-transport-auth.mjs';
 
-const UNPAID_ROUTES = [PATHS.context, PATHS.proposals, PATHS.commitments, PATHS.commitmentSignature, PATHS.payments];
 const MISMATCH_CODE = 'kit_journal_accounting_mismatch';
 // A plan is built again when a row or allocation moved after it was read; the store has one writer, so a repeat is rare.
 const MAX_PLAN_ATTEMPTS = 3;
@@ -57,13 +56,17 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
     const keys = new Map(rows.map((row) => [row.key, row]));
     const held = new Set();
     const operations = new Map();
-    const unpaidOperation = (jobId, operationId) => {
+    const unpaidOperation = (jobId, operationId, key, damaged = false) => {
       if (!operations.has(jobId)) {
         const seller = sellerOf(jobId);
         if (!seller) return false;
         operations.set(jobId, UNPAID_ROUTES.map(path => wireOperationId({ jobId, seller, path })));
       }
-      return operations.get(jobId).includes(operationId);
+      if (operations.get(jobId).includes(operationId)) return true;
+      const seller = sellerOf(jobId);
+      if (operationId !== wireOperationId({ jobId, seller, path: PATHS.payments })) return false;
+      if (damaged) return !!db.prepare('SELECT 1 FROM kit_unpaid_reports WHERE jobId = ? AND key = ?').get(jobId, key);
+      return !!retiredReports(db, jobId, seller)?.reports?.some(report => report.saved.key === key);
     };
     for (const nonce of nonces.values()) {
       let row;
@@ -77,12 +80,12 @@ export function createAccountingReconciler({ store, capacity, journal, inspectOp
           AND o.closed = 1 AND a.state = 'released'
           AND (NOT EXISTS (SELECT 1 FROM kit_payment_transactions WHERE jobId = r.job) OR EXISTS (SELECT 1 FROM kit_unpaid_keys WHERE jobId = r.job))
           AND NOT EXISTS (SELECT 1 FROM kit_reservations WHERE jobId = r.job AND route = ? AND state <> 'refused')`).get(jobId, PATHS.payments)
-          || !unpaidOperation(jobId, nonce.operationId)) throw error;
+          || !unpaidOperation(jobId, nonce.operationId, nonce.key, true)) throw error;
         if (!held.has(jobId)) process.stderr.write(`Seller order ${JSON.stringify(jobId)} held. Restore its saved request line and index from a verified backup and restart.\n`);
         held.add(jobId);
         continue;
       }
-      if (row && !unpaidOperation(row.jobId, nonce.operationId)) throw mismatch(`nonce key ${nonce.key} is outside its unpaid order`);
+      if (row && !unpaidOperation(row.jobId, nonce.operationId, nonce.key)) throw mismatch(`nonce key ${nonce.key} is outside its unpaid order`);
       // A refused reservation may share an older journal key. Its refusal stays with its own order.
       if (row && charge && charge.state !== 'refused') throw mismatch(`nonce key ${nonce.key} names two accounting requests`);
       row ??= charge;

@@ -52,6 +52,35 @@ function commandRefusal(row, binding, seller) {
 
 // null means there are no reports, false means keep the order. The returned
 // records are compared again inside the transaction that retires the place.
+// A compacted wire attempt keeps its refusal instead of the reservation and
+// attempt rows. Match the complete set of indexed requests, late reports and
+// transaction claims. A missing or unrelated rejection cannot release a job.
+export function archivedReports(db, jobId, seller, requests, ordinarySlot = false) {
+  const operationId = wireOperationId({ jobId, seller, path });
+  const expected = new Map(requests.filter(r => r.operationId === operationId).map(r => [r.key, r]));
+  const late = db.prepare('SELECT * FROM kit_late_payment_reports WHERE jobId = ?').all(jobId);
+  for (const row of late) expected.set(sha256Hex(canonicalize({ jobId, binding: row.binding, tx: row.tx })), row);
+  const claims = new Set(db.prepare('SELECT tx FROM kit_payment_transactions WHERE jobId = ?').all(jobId).map(r => r.tx));
+  const rows = db.prepare('SELECT * FROM kit_unpaid_reports WHERE jobId = ?').all(jobId);
+  if (!expected.size && !claims.size && !rows.length) return null;
+  if (rows.length !== expected.size || !rows.length) return false;
+  const reports = [];
+  for (const { key, tx, reason } of rows) {
+    const saved = expected.get(key), claim = db.prepare('SELECT * FROM kit_payment_transactions WHERE tx = ?').get(tx);
+    if (!saved || !claim || !PROVES_OTHER.has(reason) || !/^[0-9a-f]{64}$/.test(tx)
+      || claim.operationId !== wireOperationId({ jobId: claim.jobId, seller, path })
+      || (saved.operationId ? !['new', 'recover'].includes(saved.state) : saved.tx !== tx || saved.reason !== reason)) return false;
+    claims.delete(tx);
+    reports.push({ saved: { key }, claim, reason });
+  }
+  if (claims.size) {
+    // Phase 0 keeps an already retired place free through a later attempt. It supplies no refusal proof.
+    return ordinarySlot && db.prepare(`SELECT 1 FROM kit_reservations
+      WHERE jobId = ? AND route = ? AND operationId = ? AND state IN ('new','recover')`).get(jobId, path, operationId) ? null : false;
+  }
+  return { reports };
+}
+
 export function paymentReports(db, { jobId, seller, binding, view }) {
   const claims = db.prepare('SELECT * FROM kit_payment_transactions WHERE jobId = ?').all(jobId);
   const commands = db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'delegated_command_requests'").get()
