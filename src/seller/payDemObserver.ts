@@ -598,7 +598,8 @@ export async function observePayDemTransferCore(
     return unreadable("signed nonce");
   }
 
-  // Confirmation proves inclusion. Execution also needs the payment's balance edits.
+  // Confirmation proves inclusion. Execution of a payment also needs its balance edits.
+  // A transfer to the payer's own account pays nobody and only shows which transaction used the nonce.
   const totalDebitOs = transaction.status === "confirmed"
     ? confirmedEditDebitOs(transaction, {
       payer,
@@ -607,11 +608,12 @@ export async function observePayDemTransferCore(
       postFork: true,
     })
     : null;
+  const executed = transaction.status === "confirmed" && nonce !== null &&
+    (totalDebitOs !== null || payer === payee);
   return {
     status: "included",
-    ...(totalDebitOs !== null && nonce !== null
-      ? { execution: "executed" as const, nonce, totalDebitOs: totalDebitOs.toString() }
-      : {}),
+    ...(executed ? { execution: "executed" as const, nonce } : {}),
+    ...(totalDebitOs === null ? {} : { totalDebitOs: totalDebitOs.toString() }),
     txHash: requestedHash,
     payer,
     payee,
