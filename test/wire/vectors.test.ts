@@ -1,3 +1,4 @@
+import { expectedRevision, phaseOneWire, vectorPath } from "./revisionCases.js";
 import { fixtureBinder } from "./authorityFixture.js";
 import { journalFixture } from "./requestJournalFixture.js";
 import { agreementFixture } from "./agreementFixture.js";
@@ -35,7 +36,7 @@ interface Vector {
   input: Record<string, any>;
   expect: { ok: boolean; code?: string; detail?: string; readbackOnly?: boolean };
 }
-const file = JSON.parse(readFileSync(new URL("../../vectors/dacs-seller-http-v1.json", import.meta.url), "utf8"));
+const file = JSON.parse(readFileSync(vectorPath, "utf8"));
 const vectors = file.vectors as Vector[];
 const b = (text: string) => Buffer.from(text, "base64url");
 const rawBodyText = (text: string) => b(text).toString("utf8");
@@ -347,12 +348,13 @@ describe("dacs-seller-http/v1 vectors", () => {
     ]) expect(ids).toContain(required);
   });
 
-  it("every correctly signed message whose tuple is not exactly TP-1's names a profile refusal", () => {
+  it(phaseOneWire ? "every correctly signed message whose tuple is not exactly this program's own names a profile refusal"
+    : "every correctly signed message whose tuple is not exactly TP-1's names a profile refusal", () => {
     // The revision vectors match the identifier and base; none is admitted on them alone.
     const revisionVectors = vectors.filter((v) => /profile-(?:revision|identifier-and-base)/.test(v.id) && !v.id.includes("purchase") && v.id !== "request/profile-revision-duplicate-member");
     expect(revisionVectors.length).toBe(27);
     for (const v of revisionVectors) expect(v.expect.code, v.id).toMatch(/^tp1_profile_(?:revision_missing|revision_unknown|mismatch)$/);
-    expect(file.identity.profile).toEqual({ id: "dacs-testnet-tp1", revision: "TP-1", base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: file.identity.record.chainIdentity, pinVersion: file.identity.record.pinVersion });
+    expect(file.identity.profile).toEqual({ id: "dacs-testnet-tp1", revision: expectedRevision, ...(phaseOneWire ? { modules: wire.TESTNET_PROFILE_TP1.tuple } : {}), base: "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20", chainIdentity: file.identity.record.chainIdentity, pinVersion: file.identity.record.pinVersion });
     // Each received one is correctly signed by its party, under its own domain, over the tuple it names.
     const received = revisionVectors.filter((v) => v.kind !== "signing");
     expect(received.length).toBe(24);

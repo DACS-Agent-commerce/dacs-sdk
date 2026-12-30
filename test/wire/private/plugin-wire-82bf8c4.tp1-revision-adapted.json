@@ -1,0 +1,966 @@
+{
+  "fixture": "plugin-wire-82bf8c4.tp1-revision-adapted",
+  "nature": "Second adaptation of plugin-wire-82bf8c4.original for testnet profile TP-1, derived from plugin-wire-82bf8c4.tp1-adapted. NOT verbatim: every message differs from the original by exactly the changes listed and the key substitution K-1, and was re-signed in one run.",
+  "publicationNote": "Metadata redacted for publication on 2026-10-18; the same cases were re-signed with fresh test keys by the pinned adapter.",
+  "derivedFrom": [
+    {
+      "fixture": "plugin-wire-82bf8c4.original",
+      "sha256": "4be1730d77d9cfdc2d840b876dee6adc0d261b70a7a903add2515751c905121b"
+    },
+    {
+      "fixture": "plugin-wire-82bf8c4.tp1-adapted",
+      "sha256": "89be02a422d5063281cab8e7b9e9f0dd27650a4da06dd66e6d4927161a988a35"
+    }
+  ],
+  "generator": {
+    "path": "scripts/wire/adapt-tp1-revision-fixture.mjs",
+    "sha256": "f8e496bbbe0813dbfc44c1cf0b911c8389b440a929620cf912442f71ba3b3b64"
+  },
+  "changes": [
+    {
+      "id": "D6-1",
+      "what": "request signing domain",
+      "from": "dacs-chatgpt-plugin:loopback-seller-peer:v1:",
+      "to": "dacs-seller-http:v1:request:"
+    },
+    {
+      "id": "D6-2",
+      "what": "response signing domain (the original signs responses under the request domain)",
+      "from": "dacs-chatgpt-plugin:loopback-seller-peer:v1:",
+      "to": "dacs-seller-http:v1:response:"
+    },
+    {
+      "id": "D6-3",
+      "what": "delegation signing domain",
+      "from": "dacs-chatgpt-plugin:seller-session-delegation:v1:",
+      "to": "dacs-seller-http:v1:delegation:"
+    },
+    {
+      "id": "D6-4",
+      "what": "new exact member `profile` {id, base, chainIdentity, pinVersion} in request, response and delegation payloads",
+      "from": null,
+      "to": "profile"
+    },
+    {
+      "id": "D6-5",
+      "what": "exact revision and module versions in every profile member",
+      "from": null,
+      "to": "profile.revision"
+    }
+  ],
+  "keySubstitution": {
+    "id": "K-1",
+    "what": "The pre-revision adaptation's run-time keys were discarded. Four new run-time keys replace them one for one; each message is signed by the substitute of the key that signed it there, over the same bytes of the new message, and a message that carried another message's signature carries that message's new signature. Every claim and session key in the messages is substituted the same way.",
+    "parties": {
+      "buyer": {
+        "from": "did:demos:agent:2002fd818ac2a900da591fff013b7c5b4b0354d698ce1a56e42808bb6e84182c",
+        "to": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4"
+      },
+      "seller": {
+        "from": "did:demos:agent:28d80c2163008429ada59684df0261bb921b3198464cb8cc2f23333fe4dbc5d4",
+        "to": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69"
+      },
+      "session": {
+        "from": "did:demos:agent:5eb31d92eed78891a14d8109f7859f2d1cb83695008ab67febb636a7de7199e5",
+        "to": "did:demos:agent:1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6"
+      },
+      "other": {
+        "from": "did:demos:agent:7edd1784a8da02c58a3ad31004d48999f4814e1f03ea064e7f1bfa49ecaf9a02",
+        "to": "did:demos:agent:fd41ff08dd62df416d0de28139af0022fd09b5ec097d1789699e0ef84f220364"
+      }
+    }
+  },
+  "syntheticIdentityRecord": {
+    "label": "SYNTHETIC test-only record; not the approved record; not a Demos chain identity",
+    "record": {
+      "format": "dacs-testnet-identity-record/v1",
+      "recordId": "synthetic-test-only/wire-fixture/ff8c13f0",
+      "network": "demos-testnet",
+      "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+      "pinVersion": "synthetic-test-only/1",
+      "provenance": {
+        "approvedBy": "SYNTHETIC test generator; approves nothing outside tests",
+        "approvedAt": "2026-10-14T12:00:00.000Z",
+        "source": "generated at run time; not a Demos chain identity"
+      }
+    },
+    "digest": "41a62c23baefcd880c7d4fff86f51dfd18380e00a898cc38579f86f62efa1bf8"
+  },
+  "keys": "Ed25519 keys were generated at run time and discarded; this file holds public keys and signatures only.",
+  "now": 1791979200000,
+  "parties": {
+    "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+    "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+    "session": "did:demos:agent:1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+    "other": "did:demos:agent:fd41ff08dd62df416d0de28139af0022fd09b5ec097d1789699e0ef84f220364"
+  },
+  "job": {
+    "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+    "otherJobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4J",
+    "listingPin": {
+      "listingId": "wire-fixture-report",
+      "version": 1,
+      "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+    },
+    "otherListingPin": {
+      "listingId": "wire-fixture-report",
+      "version": 2,
+      "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+    },
+    "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+    "path": "/dacs/v1/commitments"
+  },
+  "localBindings": {
+    "buyer": {
+      "endpoint": "https://rpc-a.wire-fixture.invalid/",
+      "transportAuthority": "test-transport-a",
+      "connectionId": "conn-a-1"
+    },
+    "seller": {
+      "endpoint": "https://rpc-b.wire-fixture.invalid/",
+      "transportAuthority": "test-transport-b",
+      "connectionId": "conn-b-1"
+    }
+  },
+  "note": "No originalVerdict: the original module was not run on these messages. plugin-wire-82bf8c4.tp1-adapted records its verdicts on the pre-revision adaptation; it refuses every profile-bearing message.",
+  "valid": {
+    "request": {
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlZLYUhTRFQ3RE85V2xsLUJ1NlJrSmhDbEVWeVpySHhubVBqRzExUld1ZlRMOTJuMHY1WGVONEFocGs5QVMwenQ4UXZiLW5QanZxMFZwWUlQSGN2RUNRIn0",
+      "signingBytes": "dacs-seller-http:v1:request:{\"agreementHash\":\"7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e\",\"bodyHash\":\"be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db\",\"buyer\":\"did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4\",\"expiresAt\":1791979230000,\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4H\",\"kind\":\"request\",\"listingPin\":{\"contentHash\":\"97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6\",\"listingId\":\"wire-fixture-report\",\"version\":1},\"method\":\"POST\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\",\"path\":\"/dacs/v1/commitments\",\"profile\":{\"base\":\"d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20\",\"chainIdentity\":\"fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d\",\"id\":\"dacs-testnet-tp1\",\"modules\":{\"CORE\":\"0.3\",\"DACS-1\":\"0.7\",\"DACS-2\":\"0.6\",\"DACS-3\":\"0.5\",\"DACS-4\":\"0.8\",\"DACS-5\":\"0.5\"},\"pinVersion\":\"synthetic-test-only/1\",\"revision\":\"PLACEHOLDER-PHASE1-REVISION\"},\"seller\":\"did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69\",\"version\":\"1\"}",
+      "bodyText": "{\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4H\"}"
+    },
+    "response": {
+      "request": {
+        "version": "1",
+        "kind": "request",
+        "method": "POST",
+        "path": "/dacs/v1/commitments",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "listingPin": {
+          "listingId": "wire-fixture-report",
+          "version": 1,
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+        },
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "expiresAt": 1791979230000,
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        }
+      },
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "95525cfbfc204421e3c2ff6c03f46169e7f6f9c3a1fba44bc2f443d62c631578",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979260000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "response",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "requestHash": "a7d96328ed39b8ed03e173b65d93592cc383d870edd311d7c6fdc37cd947ad76",
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "status": 200,
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiI5NTUyNWNmYmZjMjA0NDIxZTNjMmZmNmMwM2Y0NjE2OWU3ZjZmOWMzYTFmYmE0NGJjMmY0NDNkNjJjNjMxNTc4IiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXNwb25zZSIsImxpc3RpbmdQaW4iOnsiY29udGVudEhhc2giOiI5N2IyNmQxYmNiMTczOWVkMjI1OWE2NjQ2YmJiM2E4MDQ3ZDYwYzhjMWY2MzRmYzlmZDBmZmQyMWU1OTIxOGI2IiwibGlzdGluZ0lkIjoid2lyZS1maXh0dXJlLXJlcG9ydCIsInZlcnNpb24iOjF9LCJtZXRob2QiOiJQT1NUIiwibm9uY2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWCIsInBhdGgiOiIvZGFjcy92MS9jb21taXRtZW50cyIsInByb2ZpbGUiOnsiYmFzZSI6ImQ0NWMwYTI5MjAwNmIyZmQyZTQwZDJkYmUwY2Q3ZWQ1MThhZDBmMjAiLCJjaGFpbklkZW50aXR5IjoiZmE5NTcyYTA3N2JiYzU4MzUxOTMzNmVlOWE4ZTQyNGExZjZiMzZjZmI1OWMyMjA4YjI2NTdjZTgwMzQwODM3ZCIsImlkIjoiZGFjcy10ZXN0bmV0LXRwMSIsIm1vZHVsZXMiOnsiQ09SRSI6IjAuMyIsIkRBQ1MtMSI6IjAuNyIsIkRBQ1MtMiI6IjAuNiIsIkRBQ1MtMyI6IjAuNSIsIkRBQ1MtNCI6IjAuOCIsIkRBQ1MtNSI6IjAuNSJ9LCJwaW5WZXJzaW9uIjoic3ludGhldGljLXRlc3Qtb25seS8xIiwicmV2aXNpb24iOiJQTEFDRUhPTERFUi1QSEFTRTEtUkVWSVNJT04ifSwicmVxdWVzdEhhc2giOiJhN2Q5NjMyOGVkMzliOGVkMDNlMTczYjY1ZDkzNTkyY2MzODNkODcwZWRkMzExZDdjNmZkYzM3Y2Q5NDdhZDc2Iiwic2VsbGVyIjoiZGlkOmRlbW9zOmFnZW50OjNmYWJlY2FkZTA5NzM1NWM4OWY4MmM0NzRmM2E1ZDVlNWRlOTY1MzUyYzhhMGQ5Yjg2N2UwNTQ1Yjg4NTVhNjkiLCJzdGF0dXMiOjIwMCwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoieHJLaU9qZFNTNE9jME9WazZ5Z1JNdFlwNFVfR0hsN09VeGo3eHdNTDdyWDhwRFJoTlA3WTRyUl9hUWRlaWU4MmJlLVNWZnd1aU16eHRxZkdFbU1jQ2cifQ",
+      "signingBytes": "dacs-seller-http:v1:response:{\"agreementHash\":\"7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e\",\"bodyHash\":\"95525cfbfc204421e3c2ff6c03f46169e7f6f9c3a1fba44bc2f443d62c631578\",\"buyer\":\"did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4\",\"expiresAt\":1791979260000,\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4H\",\"kind\":\"response\",\"listingPin\":{\"contentHash\":\"97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6\",\"listingId\":\"wire-fixture-report\",\"version\":1},\"method\":\"POST\",\"nonce\":\"AAECAwQFBgcICQoLDA0ODxAREhMUFRYX\",\"path\":\"/dacs/v1/commitments\",\"profile\":{\"base\":\"d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20\",\"chainIdentity\":\"fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d\",\"id\":\"dacs-testnet-tp1\",\"modules\":{\"CORE\":\"0.3\",\"DACS-1\":\"0.7\",\"DACS-2\":\"0.6\",\"DACS-3\":\"0.5\",\"DACS-4\":\"0.8\",\"DACS-5\":\"0.5\"},\"pinVersion\":\"synthetic-test-only/1\",\"revision\":\"PLACEHOLDER-PHASE1-REVISION\"},\"requestHash\":\"a7d96328ed39b8ed03e173b65d93592cc383d870edd311d7c6fdc37cd947ad76\",\"seller\":\"did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69\",\"status\":200,\"version\":\"1\"}",
+      "status": 200,
+      "text": "{\"status\":\"committed\"}"
+    },
+    "delegation": {
+      "payload": {
+        "version": "1",
+        "kind": "seller-session-delegation",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "listingPin": {
+          "listingId": "wire-fixture-report",
+          "version": 1,
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+        },
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "notBefore": 1791979199000,
+        "expiresAt": 1791982800000,
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        }
+      },
+      "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00",
+      "signingBytes": "dacs-seller-http:v1:delegation:{\"buyer\":\"did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4\",\"expiresAt\":1791982800000,\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4H\",\"kind\":\"seller-session-delegation\",\"listingPin\":{\"contentHash\":\"97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6\",\"listingId\":\"wire-fixture-report\",\"version\":1},\"notBefore\":1791979199000,\"profile\":{\"base\":\"d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20\",\"chainIdentity\":\"fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d\",\"id\":\"dacs-testnet-tp1\",\"modules\":{\"CORE\":\"0.3\",\"DACS-1\":\"0.7\",\"DACS-2\":\"0.6\",\"DACS-3\":\"0.5\",\"DACS-4\":\"0.8\",\"DACS-5\":\"0.5\"},\"pinVersion\":\"synthetic-test-only/1\",\"revision\":\"PLACEHOLDER-PHASE1-REVISION\"},\"seller\":\"did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69\",\"sessionPublicKey\":\"1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6\",\"version\":\"1\"}"
+    },
+    "delegatedRequest": {
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "FxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJkZWxlZ2F0aW9uIjp7InBheWxvYWQiOnsiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk4MjgwMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJzZWxsZXItc2Vzc2lvbi1kZWxlZ2F0aW9uIiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm5vdEJlZm9yZSI6MTc5MTk3OTE5OTAwMCwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInNlc3Npb25QdWJsaWNLZXkiOiIxNzgwYmE1MzUwZWM2ZWFmMjc5YmEwNTRmNGE2ZmUwY2NhMjE5Y2UxYzQzMjI1MGYwNmU4ZWQyMDU3YzcwYmE2IiwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoiMHhmNzIxYmQ4MmI2NGZlYTQ1MjFmOWYxNmM2NDkwYmZmZDFjMDdmYmQ1ZTMzM2E2Y2QwNTBkOThjOWRkMTEyZDNlZTdmYjE1MTIwMmEyY2E2YjlmODM4ZWM1NjE2YzA5NWZiNTAzY2NlNjQyNjA2YzQ0MGNiMzgwYmY0NTMyYWIwMCJ9LCJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkZ4WVZGQk1TRVJBUERnME1Dd29KQ0FjR0JRUURBZ0VBIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6ImVYWHdTenEtWnY0SUhYa2x3akplSHNjaE5MWXZHa3d6SjdjNWF3OXNFRXIwWXJBWExHY2V0U3ppcEI3OU5rRGJoTEpFR3cxQW1RR3BqWlB2eWNsM0R3In0",
+      "bodyText": "{\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4H\"}"
+    }
+  },
+  "requestNegatives": [
+    {
+      "id": "request/wrong-signer",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IkozZktIQkNWYUp4eER6NjRJcHgwRTM2NkxjaXc1eWlRM29OcDRoRUFONDR2T1hFbjEwSTJZaG1lSjlrUGJmOUhMT1F2bmZuS2NYTUNPVXNLN0NTTkJnIn0"
+    },
+    {
+      "id": "request/extra-field",
+      "payload": null,
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiZXh0cmEiOiJ4Iiwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlF1Q2Z2SHJjTThuRFZFTzlCSm1tbGlBVkJBc2R0emdPaVVQRVA1OXIyY3FiQmVOQ2kxRWY3VVAyZWhuUjg0blFDYXFWY3lNTjRwTUViVFE4bjBlMEN3In0"
+    },
+    {
+      "id": "request/bad-nonce",
+      "payload": null,
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6InNob3J0IiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlF1Q2Z2SHJjTThuRFZFTzlCSm1tbGlBVkJBc2R0emdPaVVQRVA1OXIyY3FiQmVOQ2kxRWY3VVAyZWhuUjg0blFDYXFWY3lNTjRwTUViVFE4bjBlMEN3In0"
+    },
+    {
+      "id": "request/expired",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979199999,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTE5OTk5OSwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IjJYOWJBVFZZMUFBd2VNSjFGLXpjME9RQXJnWkZHZlBad2YzaVBnQ25BSDAtQldqMTZrbEtCTGdILXdydENfaWtXdjBzOENVa09TVl9HdFEzTG12WkRRIn0"
+    },
+    {
+      "id": "request/lifetime-over-60s",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979260001,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMSwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6InlHUGZ5OXJqNVhTZG1yNzYtdjdvQ0lHLUQwRDF4cGRCZnprekRyUHVoRTVtMkp4SUJtZTBvMEU0ZzcyYTZ3cGw0bWNXNE03aUJtdWZXeHdobXBxY0F3In0"
+    },
+    {
+      "id": "request/wrong-listing",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlZLYUhTRFQ3RE85V2xsLUJ1NlJrSmhDbEVWeVpySHhubVBqRzExUld1ZlRMOTJuMHY1WGVONEFocGs5QVMwenQ4UXZiLW5QanZxMFZwWUlQSGN2RUNRIn0",
+      "server": {
+        "listingPin": {
+          "listingId": "wire-fixture-report",
+          "version": 2,
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+        }
+      }
+    },
+    {
+      "id": "request/wrong-audience",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlZLYUhTRFQ3RE85V2xsLUJ1NlJrSmhDbEVWeVpySHhubVBqRzExUld1ZlRMOTJuMHY1WGVONEFocGs5QVMwenQ4UXZiLW5QanZxMFZwWUlQSGN2RUNRIn0",
+      "server": {
+        "seller": "other"
+      }
+    },
+    {
+      "id": "request/body-mismatch",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlZLYUhTRFQ3RE85V2xsLUJ1NlJrSmhDbEVWeVpySHhubVBqRzExUld1ZlRMOTJuMHY1WGVONEFocGs5QVMwenQ4UXZiLW5QanZxMFZwWUlQSGN2RUNRIn0",
+      "bodyText": "{\"jobId\":\"01K7FZ8Q9W3V5T2R1N0M8K6J4J\"}"
+    },
+    {
+      "id": "request/delegation-required",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979230000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYX",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkFBRUNBd1FGQmdjSUNRb0xEQTBPRHhBUkVoTVVGUllYIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6IlZLYUhTRFQ3RE85V2xsLUJ1NlJrSmhDbEVWeVpySHhubVBqRzExUld1ZlRMOTJuMHY1WGVONEFocGs5QVMwenQ4UXZiLW5QanZxMFZwWUlQSGN2RUNRIn0",
+      "requireDelegation": true
+    },
+    {
+      "id": "request/delegated-outlives-delegation",
+      "payload": {
+        "agreementHash": "7fa131a575e918dd57dc4aa5815183ec34da45431c7ee5291fb498fa1580336e",
+        "bodyHash": "be82cbbce3e35bd4dc3d901d360c3ce4eacca0d76655e55fe9a5fa0a8b9388db",
+        "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+        "expiresAt": 1791979260000,
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+        "kind": "request",
+        "listingPin": {
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6",
+          "listingId": "wire-fixture-report",
+          "version": 1
+        },
+        "method": "POST",
+        "nonce": "FxYVFBMSERAPDg0MCwoJCAcGBQQDAgEA",
+        "path": "/dacs/v1/commitments",
+        "profile": {
+          "id": "dacs-testnet-tp1",
+          "revision": "PLACEHOLDER-PHASE1-REVISION",
+          "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+          "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+          "pinVersion": "synthetic-test-only/1",
+          "modules": {
+            "CORE": "0.3",
+            "DACS-1": "0.7",
+            "DACS-2": "0.6",
+            "DACS-3": "0.5",
+            "DACS-4": "0.8",
+            "DACS-5": "0.5"
+          }
+        },
+        "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+        "version": "1"
+      },
+      "header": "eyJkZWxlZ2F0aW9uIjp7InBheWxvYWQiOnsiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTIzMDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJzZWxsZXItc2Vzc2lvbi1kZWxlZ2F0aW9uIiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm5vdEJlZm9yZSI6MTc5MTk3OTE5OTAwMCwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInNlc3Npb25QdWJsaWNLZXkiOiIxNzgwYmE1MzUwZWM2ZWFmMjc5YmEwNTRmNGE2ZmUwY2NhMjE5Y2UxYzQzMjI1MGYwNmU4ZWQyMDU3YzcwYmE2IiwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoiMHhhM2YxOTM4OTZhYmVlZmM2MWZkMzRkMDQxOWUxZjk2MmI2ZWFiMWNlNDI0ZDRhODIxNWUxMTU0YjY5ZTlmZjIyYzg2ZTIzMDJlMzA1ODU2OGRkMjhlM2ZjZWVlYTVlOTQwYTE4MzYzYTkxNWQyNGE1YjhkM2YxZGZmNmQzMGEwMCJ9LCJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiJiZTgyY2JiY2UzZTM1YmQ0ZGMzZDkwMWQzNjBjM2NlNGVhY2NhMGQ3NjY1NWU1NWZlOWE1ZmEwYThiOTM4OGRiIiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXF1ZXN0IiwibGlzdGluZ1BpbiI6eyJjb250ZW50SGFzaCI6Ijk3YjI2ZDFiY2IxNzM5ZWQyMjU5YTY2NDZiYmIzYTgwNDdkNjBjOGMxZjYzNGZjOWZkMGZmZDIxZTU5MjE4YjYiLCJsaXN0aW5nSWQiOiJ3aXJlLWZpeHR1cmUtcmVwb3J0IiwidmVyc2lvbiI6MX0sIm1ldGhvZCI6IlBPU1QiLCJub25jZSI6IkZ4WVZGQk1TRVJBUERnME1Dd29KQ0FjR0JRUURBZ0VBIiwicGF0aCI6Ii9kYWNzL3YxL2NvbW1pdG1lbnRzIiwicHJvZmlsZSI6eyJiYXNlIjoiZDQ1YzBhMjkyMDA2YjJmZDJlNDBkMmRiZTBjZDdlZDUxOGFkMGYyMCIsImNoYWluSWRlbnRpdHkiOiJmYTk1NzJhMDc3YmJjNTgzNTE5MzM2ZWU5YThlNDI0YTFmNmIzNmNmYjU5YzIyMDhiMjY1N2NlODAzNDA4MzdkIiwiaWQiOiJkYWNzLXRlc3RuZXQtdHAxIiwibW9kdWxlcyI6eyJDT1JFIjoiMC4zIiwiREFDUy0xIjoiMC43IiwiREFDUy0yIjoiMC42IiwiREFDUy0zIjoiMC41IiwiREFDUy00IjoiMC44IiwiREFDUy01IjoiMC41In0sInBpblZlcnNpb24iOiJzeW50aGV0aWMtdGVzdC1vbmx5LzEiLCJyZXZpc2lvbiI6IlBMQUNFSE9MREVSLVBIQVNFMS1SRVZJU0lPTiJ9LCJzZWxsZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6M2ZhYmVjYWRlMDk3MzU1Yzg5ZjgyYzQ3NGYzYTVkNWU1ZGU5NjUzNTJjOGEwZDliODY3ZTA1NDViODg1NWE2OSIsInZlcnNpb24iOiIxIn0sInNpZ25hdHVyZSI6InJielRHV2dEUDVWMF9MSGtYX29OWGtQWVhoakIwM3JxQzFYWGZ2VDVNVk9BTGVMcHVzdzgtWGFDQllUZUJJWkg5c3hTR3pNaWljaHRTQXk2RHY5eERnIn0",
+      "requireDelegation": true
+    }
+  ],
+  "delegationNegatives": [
+    {
+      "id": "delegation/expired",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "time": 1791982800000
+      }
+    },
+    {
+      "id": "delegation/not-yet-valid",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "time": 1791979198000
+      }
+    },
+    {
+      "id": "delegation/wrong-seller-scope",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "seller": "other"
+      }
+    },
+    {
+      "id": "delegation/wrong-listing-scope",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "listingPin": {
+          "listingId": "wire-fixture-report",
+          "version": 2,
+          "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+        }
+      }
+    },
+    {
+      "id": "delegation/wrong-job-scope",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4J"
+      }
+    },
+    {
+      "id": "delegation/beyond-deadline",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {
+        "deadline": 1791982799999
+      }
+    },
+    {
+      "id": "delegation/bad-signature",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979199000,
+          "expiresAt": 1791982800000,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0x8a443eb209beda7c2d25d69c62d34eedeba237cb5561b444e7bab09bdb790bd8d32e6964771b25f8109846c9f78ff665de3724db2de13c6933630c67ad7b3e01"
+      },
+      "scope": {}
+    },
+    {
+      "id": "delegation/lifetime-over-24h",
+      "delegation": {
+        "payload": {
+          "version": "1",
+          "kind": "seller-session-delegation",
+          "buyer": "did:demos:agent:358537866fd1dd019ba09fe81448d53862c738611f519ee9105fe95061bd26c4",
+          "sessionPublicKey": "1780ba5350ec6eaf279ba054f4a6fe0cca219ce1c432250f06e8ed2057c70ba6",
+          "seller": "did:demos:agent:3fabecade097355c89f82c474f3a5d5e5de965352c8a0d9b867e0545b8855a69",
+          "listingPin": {
+            "listingId": "wire-fixture-report",
+            "version": 1,
+            "contentHash": "97b26d1bcb1739ed2259a6646bbb3a8047d60c8c1f634fc9fd0ffd21e59218b6"
+          },
+          "jobId": "01K7FZ8Q9W3V5T2R1N0M8K6J4H",
+          "notBefore": 1791979200000,
+          "expiresAt": 1792065600001,
+          "profile": {
+            "id": "dacs-testnet-tp1",
+            "revision": "PLACEHOLDER-PHASE1-REVISION",
+            "base": "d45c0a292006b2fd2e40d2dbe0cd7ed518ad0f20",
+            "chainIdentity": "fa9572a077bbc583519336ee9a8e424a1f6b36cfb59c2208b2657ce80340837d",
+            "pinVersion": "synthetic-test-only/1",
+            "modules": {
+              "CORE": "0.3",
+              "DACS-1": "0.7",
+              "DACS-2": "0.6",
+              "DACS-3": "0.5",
+              "DACS-4": "0.8",
+              "DACS-5": "0.5"
+            }
+          }
+        },
+        "signature": "0xf721bd82b64fea4521f9f16c6490bffd1c07fbd5e333a6cd050d98c9dd112d3ee7fb151202a2ca6b9f838ec5616c095fb503cce642606c440cb380bf4532ab00"
+      },
+      "scope": {}
+    }
+  ],
+  "responseNegatives": [
+    {
+      "id": "response/wrong-status",
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiI5NTUyNWNmYmZjMjA0NDIxZTNjMmZmNmMwM2Y0NjE2OWU3ZjZmOWMzYTFmYmE0NGJjMmY0NDNkNjJjNjMxNTc4IiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXNwb25zZSIsImxpc3RpbmdQaW4iOnsiY29udGVudEhhc2giOiI5N2IyNmQxYmNiMTczOWVkMjI1OWE2NjQ2YmJiM2E4MDQ3ZDYwYzhjMWY2MzRmYzlmZDBmZmQyMWU1OTIxOGI2IiwibGlzdGluZ0lkIjoid2lyZS1maXh0dXJlLXJlcG9ydCIsInZlcnNpb24iOjF9LCJtZXRob2QiOiJQT1NUIiwibm9uY2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWCIsInBhdGgiOiIvZGFjcy92MS9jb21taXRtZW50cyIsInByb2ZpbGUiOnsiYmFzZSI6ImQ0NWMwYTI5MjAwNmIyZmQyZTQwZDJkYmUwY2Q3ZWQ1MThhZDBmMjAiLCJjaGFpbklkZW50aXR5IjoiZmE5NTcyYTA3N2JiYzU4MzUxOTMzNmVlOWE4ZTQyNGExZjZiMzZjZmI1OWMyMjA4YjI2NTdjZTgwMzQwODM3ZCIsImlkIjoiZGFjcy10ZXN0bmV0LXRwMSIsIm1vZHVsZXMiOnsiQ09SRSI6IjAuMyIsIkRBQ1MtMSI6IjAuNyIsIkRBQ1MtMiI6IjAuNiIsIkRBQ1MtMyI6IjAuNSIsIkRBQ1MtNCI6IjAuOCIsIkRBQ1MtNSI6IjAuNSJ9LCJwaW5WZXJzaW9uIjoic3ludGhldGljLXRlc3Qtb25seS8xIiwicmV2aXNpb24iOiJQTEFDRUhPTERFUi1QSEFTRTEtUkVWSVNJT04ifSwicmVxdWVzdEhhc2giOiJhN2Q5NjMyOGVkMzliOGVkMDNlMTczYjY1ZDkzNTkyY2MzODNkODcwZWRkMzExZDdjNmZkYzM3Y2Q5NDdhZDc2Iiwic2VsbGVyIjoiZGlkOmRlbW9zOmFnZW50OjNmYWJlY2FkZTA5NzM1NWM4OWY4MmM0NzRmM2E1ZDVlNWRlOTY1MzUyYzhhMGQ5Yjg2N2UwNTQ1Yjg4NTVhNjkiLCJzdGF0dXMiOjIwMCwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoieHJLaU9qZFNTNE9jME9WazZ5Z1JNdFlwNFVfR0hsN09VeGo3eHdNTDdyWDhwRFJoTlA3WTRyUl9hUWRlaWU4MmJlLVNWZnd1aU16eHRxZkdFbU1jQ2cifQ",
+      "status": 201,
+      "text": "{\"status\":\"committed\"}"
+    },
+    {
+      "id": "response/wrong-body",
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiI5NTUyNWNmYmZjMjA0NDIxZTNjMmZmNmMwM2Y0NjE2OWU3ZjZmOWMzYTFmYmE0NGJjMmY0NDNkNjJjNjMxNTc4IiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXNwb25zZSIsImxpc3RpbmdQaW4iOnsiY29udGVudEhhc2giOiI5N2IyNmQxYmNiMTczOWVkMjI1OWE2NjQ2YmJiM2E4MDQ3ZDYwYzhjMWY2MzRmYzlmZDBmZmQyMWU1OTIxOGI2IiwibGlzdGluZ0lkIjoid2lyZS1maXh0dXJlLXJlcG9ydCIsInZlcnNpb24iOjF9LCJtZXRob2QiOiJQT1NUIiwibm9uY2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWCIsInBhdGgiOiIvZGFjcy92MS9jb21taXRtZW50cyIsInByb2ZpbGUiOnsiYmFzZSI6ImQ0NWMwYTI5MjAwNmIyZmQyZTQwZDJkYmUwY2Q3ZWQ1MThhZDBmMjAiLCJjaGFpbklkZW50aXR5IjoiZmE5NTcyYTA3N2JiYzU4MzUxOTMzNmVlOWE4ZTQyNGExZjZiMzZjZmI1OWMyMjA4YjI2NTdjZTgwMzQwODM3ZCIsImlkIjoiZGFjcy10ZXN0bmV0LXRwMSIsIm1vZHVsZXMiOnsiQ09SRSI6IjAuMyIsIkRBQ1MtMSI6IjAuNyIsIkRBQ1MtMiI6IjAuNiIsIkRBQ1MtMyI6IjAuNSIsIkRBQ1MtNCI6IjAuOCIsIkRBQ1MtNSI6IjAuNSJ9LCJwaW5WZXJzaW9uIjoic3ludGhldGljLXRlc3Qtb25seS8xIiwicmV2aXNpb24iOiJQTEFDRUhPTERFUi1QSEFTRTEtUkVWSVNJT04ifSwicmVxdWVzdEhhc2giOiJhN2Q5NjMyOGVkMzliOGVkMDNlMTczYjY1ZDkzNTkyY2MzODNkODcwZWRkMzExZDdjNmZkYzM3Y2Q5NDdhZDc2Iiwic2VsbGVyIjoiZGlkOmRlbW9zOmFnZW50OjNmYWJlY2FkZTA5NzM1NWM4OWY4MmM0NzRmM2E1ZDVlNWRlOTY1MzUyYzhhMGQ5Yjg2N2UwNTQ1Yjg4NTVhNjkiLCJzdGF0dXMiOjIwMCwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoieHJLaU9qZFNTNE9jME9WazZ5Z1JNdFlwNFVfR0hsN09VeGo3eHdNTDdyWDhwRFJoTlA3WTRyUl9hUWRlaWU4MmJlLVNWZnd1aU16eHRxZkdFbU1jQ2cifQ",
+      "status": 200,
+      "text": "{\"status\":\"other\"}"
+    },
+    {
+      "id": "response/other-signer",
+      "header": "eyJwYXlsb2FkIjp7ImFncmVlbWVudEhhc2giOiI3ZmExMzFhNTc1ZTkxOGRkNTdkYzRhYTU4MTUxODNlYzM0ZGE0NTQzMWM3ZWU1MjkxZmI0OThmYTE1ODAzMzZlIiwiYm9keUhhc2giOiI5NTUyNWNmYmZjMjA0NDIxZTNjMmZmNmMwM2Y0NjE2OWU3ZjZmOWMzYTFmYmE0NGJjMmY0NDNkNjJjNjMxNTc4IiwiYnV5ZXIiOiJkaWQ6ZGVtb3M6YWdlbnQ6MzU4NTM3ODY2ZmQxZGQwMTliYTA5ZmU4MTQ0OGQ1Mzg2MmM3Mzg2MTFmNTE5ZWU5MTA1ZmU5NTA2MWJkMjZjNCIsImV4cGlyZXNBdCI6MTc5MTk3OTI2MDAwMCwiam9iSWQiOiIwMUs3Rlo4UTlXM1Y1VDJSMU4wTThLNko0SCIsImtpbmQiOiJyZXNwb25zZSIsImxpc3RpbmdQaW4iOnsiY29udGVudEhhc2giOiI5N2IyNmQxYmNiMTczOWVkMjI1OWE2NjQ2YmJiM2E4MDQ3ZDYwYzhjMWY2MzRmYzlmZDBmZmQyMWU1OTIxOGI2IiwibGlzdGluZ0lkIjoid2lyZS1maXh0dXJlLXJlcG9ydCIsInZlcnNpb24iOjF9LCJtZXRob2QiOiJQT1NUIiwibm9uY2UiOiJBQUVDQXdRRkJnY0lDUW9MREEwT0R4QVJFaE1VRlJZWCIsInBhdGgiOiIvZGFjcy92MS9jb21taXRtZW50cyIsInByb2ZpbGUiOnsiYmFzZSI6ImQ0NWMwYTI5MjAwNmIyZmQyZTQwZDJkYmUwY2Q3ZWQ1MThhZDBmMjAiLCJjaGFpbklkZW50aXR5IjoiZmE5NTcyYTA3N2JiYzU4MzUxOTMzNmVlOWE4ZTQyNGExZjZiMzZjZmI1OWMyMjA4YjI2NTdjZTgwMzQwODM3ZCIsImlkIjoiZGFjcy10ZXN0bmV0LXRwMSIsIm1vZHVsZXMiOnsiQ09SRSI6IjAuMyIsIkRBQ1MtMSI6IjAuNyIsIkRBQ1MtMiI6IjAuNiIsIkRBQ1MtMyI6IjAuNSIsIkRBQ1MtNCI6IjAuOCIsIkRBQ1MtNSI6IjAuNSJ9LCJwaW5WZXJzaW9uIjoic3ludGhldGljLXRlc3Qtb25seS8xIiwicmV2aXNpb24iOiJQTEFDRUhPTERFUi1QSEFTRTEtUkVWSVNJT04ifSwicmVxdWVzdEhhc2giOiJhN2Q5NjMyOGVkMzliOGVkMDNlMTczYjY1ZDkzNTkyY2MzODNkODcwZWRkMzExZDdjNmZkYzM3Y2Q5NDdhZDc2Iiwic2VsbGVyIjoiZGlkOmRlbW9zOmFnZW50OjNmYWJlY2FkZTA5NzM1NWM4OWY4MmM0NzRmM2E1ZDVlNWRlOTY1MzUyYzhhMGQ5Yjg2N2UwNTQ1Yjg4NTVhNjkiLCJzdGF0dXMiOjIwMCwidmVyc2lvbiI6IjEifSwic2lnbmF0dXJlIjoiR09wSGNlMGhHcmM2amtqdVcyLTVBVnMzX256czY1YjBTQTI2Uy0wWGRuTzY3VDAyblA4ZXdPTWtvM2lnMkc4Q2JJbHMwa0hyQm5Fd1l0VEJESUVuQkEifQ",
+      "status": 200,
+      "text": "{\"status\":\"committed\"}"
+    }
+  ]
+}

@@ -24,7 +24,7 @@ function party() {
 }
 async function world() {
   const buyer = party(), seller = party();
-  const profile: wire.Tp1WireProfile = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION,
+  const profile: Omit<wire.Tp1WireProfile, "modules"> = { id: wire.TP1_PROFILE_ID, revision: wire.TP1_PROFILE_REVISION, base: wire.TP1_BASE_REVISION,
     chainIdentity: wire.TP1_APPROVED_IDENTITY_RECORD.chainIdentity, pinVersion: wire.TP1_APPROVED_IDENTITY_RECORD.pinVersion };
   const connections = new Map([[local.endpoint, { local: { ...local }, chainIdentity: profile.chainIdentity,
     provenance: "independent-test-attestation/generation-1" }]]);

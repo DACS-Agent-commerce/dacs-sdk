@@ -996,6 +996,7 @@ export const WEIGHTS = {
     "test/wire/registerEvidence.test.ts": 1.8,
     "test/wire/requestJournal.test.ts": 21.4,
     "test/wire/retainedStageAdmission.test.ts": 3.1,
+    "test/wire/talkRelay.test.ts": 1.2,
     "test/wire/tp1RoundTrip.test.ts": 1.8,
     "test/wire/vectors.test.ts": 3.4,
     "test/write-attempt-guard-package.test.ts": 4.8,

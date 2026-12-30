@@ -82,6 +82,23 @@ it("checks bounded runs in keys and values without normalization", () => {
   }
 });
 
+it("checks only primitive strings when the host cannot identify proxies", () => {
+  const trap = vi.fn();
+  const proxy = new Proxy({}, { get: trap, ownKeys: trap });
+  vi.stubGlobal("process", undefined);
+  try {
+    assertNewText(marks(30));
+    expect(() => assertNewText(marks(31))).toThrow(/at offset 30$/);
+    for (const value of [proxy, { nested: proxy }, new Proxy(() => {}, {})]) {
+      expect(() => assertNewText(value)).toThrow(TypeError);
+    }
+    expect(() => assertCombiningMarkLimit(proxy as string)).toThrow(TypeError);
+    expect(trap).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
+
 it("matches the runtime's NFD for every code point", () => {
   const counts = new Int8Array(0x110000);
   for (const [count, group] of ranges) {
@@ -292,6 +309,29 @@ it("waits for owner history matching the complete Listing before repeating a ver
     await expect(check({ ...draft, signature: "stored" })).resolves.toBeUndefined();
     await expect(assertNewListingText(draft as never, async () => ({ status: "indeterminate", reason: "unavailable" })))
       .rejects.toMatchObject({ cause: limit });
+  } finally {
+    spy.mockRestore();
+  }
+});
+
+
+
+
+it("refuses a 256 KiB string promptly in a wire response below its byte limit", async () => {
+  const { DacsError } = await import("../../src/errors.js");
+  const { admitWireResponseBody, DACS_SELLER_HTTP_LIMITS } = await import("../../src/wire/index.js");
+  const text = marks(131072);
+  expect(Buffer.byteLength(text)).toBe(256 * 1024);
+  const bytes = Buffer.from(JSON.stringify({ note: text }));
+  expect(bytes.length).toBeLessThan(DACS_SELLER_HTTP_LIMITS.maxResponseBodyBytes);
+  const spy = vi.spyOn(String.prototype, "normalize");
+  try {
+    const read = vi.fn(() => admitWireResponseBody(bytes));
+    const start = performance.now();
+    expect(read).toThrow(DacsError);
+    expect(performance.now() - start).toBeLessThan(800);
+    expect(read.mock.results[0]?.value).toMatchObject({ code: "canonical.combining_mark_limit" });
+    expect(spy).not.toHaveBeenCalled();
   } finally {
     spy.mockRestore();
   }
